@@ -524,8 +524,20 @@ pub(super) fn lookup_branch_heads(
     })
 }
 
+/// Whether `existing` carries check-rollup detail for the exact same pull
+/// request revision that a sparse `incoming` listing omitted.
+fn keeps_richer_pull_request(existing: &PullRequest, incoming: &PullRequest) -> bool {
+    existing.number == incoming.number
+        && existing.state == incoming.state
+        && existing.updated_at == incoming.updated_at
+        && existing.head_ref_oid == incoming.head_ref_oid
+        && existing.status_check_rollup.is_some()
+        && incoming.status_check_rollup.is_none()
+}
+
 /// Persists a batch of resolved branch-head PR entries into `root`, keeping
-/// newer concurrent writes intact and bounding cache size.
+/// newer concurrent writes (and fresh check-rollup detail for the same PR
+/// revision) intact and bounding cache size.
 pub(super) fn record_branch_heads(
     root: &Path,
     updates: Vec<(String, CachedBranchHead)>,
@@ -536,7 +548,14 @@ pub(super) fn record_branch_heads(
         &BRANCH_HEADS,
         updates,
         |existing| existing.expires_at > now_unix,
-        |existing, incoming| existing.recorded_at > incoming.recorded_at,
+        |existing, incoming| {
+            existing.recorded_at > incoming.recorded_at
+                || matches!(
+                    (&existing.pull_request, &incoming.pull_request),
+                    (Some(existing_pr), Some(incoming_pr))
+                        if keeps_richer_pull_request(existing_pr, incoming_pr)
+                )
+        },
         |item| (item.recorded_at, item.expires_at),
     )
 }
@@ -644,7 +663,8 @@ pub(super) fn lookup_numbered_batch(
 }
 
 /// Persists a batch of numbered PR/issue entries into `root`, pruning expired
-/// entries and keeping newer concurrent writes intact.
+/// entries and keeping newer concurrent writes (and fresh check-rollup detail
+/// for the same PR revision) intact.
 pub(super) fn record_numbered_batch(
     root: &Path,
     updates: Vec<(String, CachedNumbered)>,
@@ -655,7 +675,16 @@ pub(super) fn record_numbered_batch(
         &NUMBERED_ITEMS,
         updates,
         |existing| existing.expires_at > now_unix,
-        |existing, incoming| existing.recorded_at > incoming.recorded_at,
+        |existing, incoming| {
+            existing.recorded_at > incoming.recorded_at
+                || matches!(
+                    (&existing.value, &incoming.value),
+                    (
+                        CachedNumberedValue::PullRequest(existing_pr),
+                        CachedNumberedValue::PullRequest(incoming_pr),
+                    ) if keeps_richer_pull_request(existing_pr, incoming_pr)
+                )
+        },
         |item| (item.recorded_at, item.expires_at),
     )
 }
@@ -890,5 +919,131 @@ mod tests {
             lookup_entry::<(u64, String)>(&root, &spec, "newest", |_| true).map(|entry| entry.0),
             Some(30)
         );
+    }
+
+    #[test]
+    fn sparse_incoming_pr_does_not_clobber_fresh_detailed_cache_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let repo = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        let oid = "a".repeat(40);
+        let detailed: PullRequest = serde_json::from_value(serde_json::json!({
+            "number": 42,
+            "title": "Detailed PR",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feature",
+            "headRefOid": oid,
+            "baseRefName": "main",
+            "updatedAt": "2026-12-01T00:00:00Z",
+            "url": "https://github.com/owner/repo/pull/42",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun",
+                "name": "ci",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS"
+            }]
+        }))
+        .unwrap();
+        let mut sparse_same_rev = detailed.clone();
+        sparse_same_rev.status_check_rollup = None;
+
+        let mut sparse_newer_rev = sparse_same_rev.clone();
+        sparse_newer_rev.updated_at = "2026-12-01T00:05:00Z".into();
+
+        let bh_key = branch_head_fingerprint("cred", &repo, &repo, "feature", &oid);
+        let num_key = numbered_fingerprint("cred", &repo, 42);
+
+        record_branch_heads(
+            &root,
+            vec![(
+                bh_key.clone(),
+                CachedBranchHead {
+                    recorded_at: 100,
+                    expires_at: 400,
+                    pull_request: Some(detailed.clone()),
+                },
+            )],
+            100,
+        )
+        .unwrap();
+        record_numbered_batch(
+            &root,
+            vec![(
+                num_key.clone(),
+                CachedNumbered {
+                    recorded_at: 100,
+                    expires_at: 400,
+                    value: CachedNumberedValue::PullRequest(Box::new(detailed.clone())),
+                },
+            )],
+            100,
+        )
+        .unwrap();
+
+        // A later sparse read of the exact same revision must keep the detailed rollup.
+        record_branch_heads(
+            &root,
+            vec![(
+                bh_key.clone(),
+                CachedBranchHead {
+                    recorded_at: 110,
+                    expires_at: 410,
+                    pull_request: Some(sparse_same_rev.clone()),
+                },
+            )],
+            110,
+        )
+        .unwrap();
+        record_numbered_batch(
+            &root,
+            vec![(
+                num_key.clone(),
+                CachedNumbered {
+                    recorded_at: 110,
+                    expires_at: 410,
+                    value: CachedNumberedValue::PullRequest(Box::new(sparse_same_rev)),
+                },
+            )],
+            110,
+        )
+        .unwrap();
+
+        let bh = lookup_branch_heads(&root, std::slice::from_ref(&bh_key), 120)
+            .pop()
+            .flatten()
+            .and_then(|entry| entry.pull_request)
+            .unwrap();
+        assert!(bh.status_check_rollup.is_some());
+        let num = lookup_numbered_batch(&root, std::slice::from_ref(&num_key), 120)
+            .pop()
+            .flatten()
+            .unwrap();
+        assert!(matches!(
+            num.value,
+            CachedNumberedValue::PullRequest(pr) if pr.status_check_rollup.is_some()
+        ));
+
+        // A newer PR revision replaces the older entry even when sparse.
+        record_branch_heads(
+            &root,
+            vec![(
+                bh_key.clone(),
+                CachedBranchHead {
+                    recorded_at: 130,
+                    expires_at: 430,
+                    pull_request: Some(sparse_newer_rev.clone()),
+                },
+            )],
+            130,
+        )
+        .unwrap();
+        let bh_updated = lookup_branch_heads(&root, std::slice::from_ref(&bh_key), 135)
+            .pop()
+            .flatten()
+            .and_then(|entry| entry.pull_request)
+            .unwrap();
+        assert_eq!(bh_updated.updated_at, "2026-12-01T00:05:00Z");
+        assert!(bh_updated.status_check_rollup.is_none());
     }
 }
