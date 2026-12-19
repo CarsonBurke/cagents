@@ -1342,6 +1342,7 @@ mod tests {
                 path: "src/example.rs".into(),
                 kind: chat::ChangeKind::Updated,
                 diff: diff.clone(),
+                patch_too_large: false,
             }],
             status: chat::ToolStatus::Succeeded,
         };

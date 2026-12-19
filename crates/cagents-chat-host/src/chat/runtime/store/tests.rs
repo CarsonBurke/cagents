@@ -2645,6 +2645,7 @@ fn change(path: &str, diff: String) -> crate::chat::FileChange {
         path: path.into(),
         kind: crate::chat::ChangeKind::Updated,
         diff,
+        patch_too_large: false,
     }
 }
 /// Each part's changes, as `(path, patch)`.

@@ -8294,6 +8294,7 @@ fn console_lines_summarize_steps_without_their_payloads() {
         path: path.into(),
         kind,
         diff: "+SECRET_DIFF".into(),
+        patch_too_large: false,
     };
     let changes = |changes| {
         item(
@@ -8694,6 +8695,7 @@ fn console_counts_the_files_a_paged_edit_adds_in_each_part() {
         path: path.into(),
         kind: chat::ChangeKind::Updated,
         diff: String::new(),
+        patch_too_large: false,
     };
     let part = |id: &str, paths: &[&str]| {
         std::sync::Arc::new(chat::Item {

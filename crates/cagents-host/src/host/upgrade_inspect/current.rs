@@ -1076,6 +1076,7 @@ mod tests {
                                         kind: crate::chat::ChangeKind::Updated,
                                         diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
                                         lines: crate::chat::LineOrigin::File,
+                                        patch_too_large: false,
                                     }],
                                     status: crate::chat::ToolStatus::Succeeded,
                                 },

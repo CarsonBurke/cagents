@@ -186,6 +186,9 @@ struct Tally<'a> {
     changed: u64,
     /// Whether a patch of it is still being read.
     pending: bool,
+    /// Whether any edit on this file had its patch omitted for exceeding the
+    /// per-edit size bound (#7995).
+    patch_too_large: bool,
 }
 
 /// The files `edits` changed, in the order they were first changed, and
@@ -219,11 +222,13 @@ fn tally<'a>(edits: &[Edit<'a>], directory: &Path) -> (Vec<Tally<'a>>, Vec<usize
                         lines: Vec::new(),
                         changed: 0,
                         pending: false,
+                        patch_too_large: false,
                     });
                     tallies.len() - 1
                 }
             };
             let tally = &mut tallies[at];
+            tally.patch_too_large |= change.patch_too_large;
             if let ChangeKind::Renamed { from } = &change.kind {
                 tally.from.get_or_insert(from);
                 let before = turn::edited_file(tally.path, directory);
@@ -437,7 +442,7 @@ impl Runtime {
                 // A deleted file's card is its heading alone.
                 _ if !tally.change(directory).shows_lines() => edit_card::estimate(0, 0),
                 Some((changed, lines, opened)) => edit_card::estimate(
-                    lines + usize::from(*changed > *lines as u64),
+                    lines + usize::from(*changed > *lines as u64 || tally.patch_too_large),
                     opened.saturating_sub(1),
                 ),
                 None => edit_card::estimate(edit_card::PREVIEW_LINES, 0),
@@ -519,6 +524,7 @@ impl Runtime {
                         lines,
                         hidden,
                         pending: tally.pending,
+                        patch_too_large: tally.patch_too_large,
                     },
                     key: FileChangeKey {
                         source: FileChangeSource::Conversation,
@@ -627,6 +633,7 @@ mod tests {
                         path: (*path).into(),
                         kind: kind.clone(),
                         diff: (*diff).into(),
+                        patch_too_large: false,
                     })
                     .collect(),
                 status,
@@ -1149,6 +1156,51 @@ mod tests {
         assert_eq!(
             normalize_lexical_path(Path::new("/repo/work"), "/other/dir/./file.rs"),
             PathBuf::from("/other/dir/file.rs")
+        );
+    }
+
+    #[test]
+    fn oversized_patch_distinguishes_card_and_estimate_from_empty_patch() {
+        let empty_only = edit(
+            "e-huge",
+            ToolStatus::Succeeded,
+            &[
+                ("src/huge.rs", ChangeKind::Updated, ""),
+                ("src/empty.rs", ChangeKind::Updated, ""),
+            ],
+        );
+        let mut oversized = empty_only.clone();
+        if let ItemContent::Changes { changes, .. } = &mut oversized.content {
+            changes[0].patch_too_large = true;
+        }
+        assert_ne!(
+            super::ChangeToken::of(&empty_only.content),
+            super::ChangeToken::of(&oversized.content),
+            "ChangeToken must distinguish an oversized omitted patch from an empty patch"
+        );
+        let runtime = exchange(vec![oversized]);
+        let turn = &runtime.turns[0];
+        let edits = runtime.turn_edits(turn);
+        assert_eq!(edits.files.len(), 2);
+        assert!(edits.files[0].file.patch_too_large);
+        assert!(!edits.files[1].file.patch_too_large);
+        assert!(
+            edits.files[0]
+                .file
+                .name()
+                .contains("Patch too large to show")
+        );
+        assert!(
+            !edits.files[1]
+                .file
+                .name()
+                .contains("Patch too large to show")
+        );
+        // Estimate includes the 1-line caption for the oversized card and 0
+        // body lines for the empty-patch card.
+        assert_eq!(
+            runtime.turn_edits_estimate(turn),
+            edit_card::estimate(1, 0) + edit_card::estimate(0, 0) + step::GAP_S
         );
     }
 }

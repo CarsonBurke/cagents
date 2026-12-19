@@ -635,6 +635,7 @@ fn failures_are_counted_alike_across_every_kind_of_step() {
                 path: path.into(),
                 kind: ChangeKind::Updated,
                 diff: String::new(),
+                patch_too_large: false,
             }],
             status,
         },
@@ -1971,6 +1972,7 @@ fn tool_rows_say_what_they_did_and_groups_count_them_once() {
         path: path.into(),
         kind: chat::ChangeKind::Updated,
         diff: String::new(),
+        patch_too_large: false,
     };
     let edits = ItemContent::Changes {
         changes: vec![change("a.rs"), change("b.rs")],

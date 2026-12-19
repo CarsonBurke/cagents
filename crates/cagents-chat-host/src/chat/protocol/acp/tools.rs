@@ -663,6 +663,7 @@ fn diff(block: &Value) -> Option<FileChange> {
         path: path.to_owned(),
         kind,
         diff: super::super::claude_edits::unified(before.unwrap_or_default(), after, ""),
+        patch_too_large: false,
     })
 }
 

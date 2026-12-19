@@ -1617,7 +1617,7 @@ impl ChangeToken {
                                 chat::ChangeKind::Deleted => 1,
                                 chat::ChangeKind::Updated => 2,
                                 chat::ChangeKind::Renamed { .. } => 3,
-                            },
+                            } | (u64::from(change.patch_too_large) << 2),
                         );
                         match &change.kind {
                             chat::ChangeKind::Renamed { from } => tail_digest(digest, from),
@@ -1983,8 +1983,13 @@ fn contains_text(content: &ItemContent, directory: &str, query: &str) -> bool {
                 || turn::command_directory(working_directory, std::path::Path::new(directory))
                     .is_some_and(|shown| find::contains(&shown, query))
         }
-        ItemContent::Changes { changes, .. } => changes.iter().any(|change| {
-            find::contains(&change.diff, query) || find::contains(&change.path, query) || matches!(&change.kind, chat::ChangeKind::Renamed { from } if find::contains(from, query))
+        ItemContent::Changes { changes, status } => changes.iter().any(|change| {
+            find::contains(&change.diff, query)
+                || find::contains(&change.path, query)
+                || matches!(&change.kind, chat::ChangeKind::Renamed { from } if find::contains(from, query))
+                || (change.patch_too_large
+                    && !matches!(status, chat::ToolStatus::Running | chat::ToolStatus::Waiting)
+                    && find::contains("Patch too large to show", query))
         }),
         ItemContent::Tool {
             name,

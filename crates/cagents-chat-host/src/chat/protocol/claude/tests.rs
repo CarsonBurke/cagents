@@ -5549,6 +5549,7 @@ fn an_edit_is_a_file_change_that_its_result_completes() {
             path: "/workspace/src/app.rs".into(),
             kind: ChangeKind::Updated,
             diff: "@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n".into(),
+            patch_too_large: false,
         }],
         status: ToolStatus::Running,
     };
@@ -5563,6 +5564,7 @@ fn an_edit_is_a_file_change_that_its_result_completes() {
             path: "/workspace/src/app.rs".into(),
             kind: ChangeKind::Updated,
             diff: "@@ -41,3 +41,3 @@\n fn main() {\n-    let a = 1;\n+    let a = 2;\n }\n".into(),
+            patch_too_large: false,
         }],
         status: ToolStatus::Succeeded,
     };
@@ -5666,6 +5668,7 @@ fn a_write_is_an_addition_until_its_result_says_it_overwrote() {
                     path: "notes.md".into(),
                     kind,
                     diff: diff.into(),
+                    patch_too_large: false,
                 }],
                 status: ToolStatus::Succeeded,
             }]

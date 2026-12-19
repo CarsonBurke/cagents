@@ -1032,6 +1032,7 @@ impl Runtime {
                     lines,
                     hidden,
                     pending,
+                    patch_too_large: change.patch_too_large,
                 };
                 let control = format!("step-edit-card.{}.{index}", item.id);
                 let id = card_control_id(target.card, &control);
