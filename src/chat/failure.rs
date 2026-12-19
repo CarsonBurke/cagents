@@ -1292,6 +1292,17 @@ mod tests {
             *body = "Something else".into();
         }
         assert_eq!(command_stop_text(&other), None);
+        for (from, sender) in [("cagents", ""), (RUNTIME_NOTICE_FROM, "teammate")] {
+            let mut named = notice.clone();
+            if let super::super::ItemContent::Delivery {
+                from: f, sender: s, ..
+            } = &mut named.content
+            {
+                *f = from.into();
+                *s = sender.into();
+            }
+            assert_eq!(command_stop_text(&named), None, "{from} {sender}");
+        }
         assert!(!mark_provider_error(Provider::Claude, &mut notice.clone()));
     }
 

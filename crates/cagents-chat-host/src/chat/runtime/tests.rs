@@ -1318,12 +1318,19 @@ fn a_stopped_command_is_a_notice_at_its_place_not_the_conversations_error() {
         Some(report.as_str())
     );
 
+    // What the actor forwards from recording it is the item alone, which
+    // leaves the conversation's state without an error.
+    assert!(
+        published
+            .iter()
+            .all(|event| matches!(event, Event::Item(item) if item.id == notice.id)),
+        "{published:?}"
+    );
     let mut state = Snapshot::default();
     let mut indices = BTreeMap::new();
     for event in published {
         apply_event(&mut state, &mut indices, event);
     }
-    apply_event(&mut state, &mut indices, Event::Item(notice));
     assert_eq!(state.error, None, "the conversation did not fail");
 }
 

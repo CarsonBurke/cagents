@@ -351,7 +351,8 @@ stop_agent() {
 # build or test can: it waits to be moved to a command cgroup of its own,
 # limits that cgroup to 32 MiB and allocates past it, so the kernel ends it
 # and cagents reports the stop while the turn goes on. Outside a cagents
-# process scope it ends at once and nothing is reported.
+# process scope it ends at once and nothing is reported; should it not be
+# moved within 10 seconds, it ends then.
 tools_file=$config/fixture-tools.jsonl
 out_of_memory_command() {
     python3 -I -c '
@@ -359,9 +360,11 @@ import os, sys, time
 deadline = time.monotonic() + 10
 while True:
     leaf = open("/proc/self/cgroup").read().strip().rpartition("::")[2]
-    if os.path.basename(leaf).startswith("command-"):
+    name = os.path.basename(leaf)
+    if name.startswith("command-"):
         break
-    if time.monotonic() > deadline:
+    # Only a provider leaf has its commands moved out of it.
+    if name != "provider" or time.monotonic() > deadline:
         sys.exit(0)
     time.sleep(0.05)
 for name, value in (("memory.swap.max", "0"), ("memory.max", "32M")):

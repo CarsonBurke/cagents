@@ -659,7 +659,7 @@ fn a_notice_mid_exchange_stays_where_it_happened() {
 /// The daemon records a stopped command in the transcript itself, so a
 /// window that attaches after it happened, with nothing of its own to place
 /// it, draws the notice where it happened, and the conversation reports no
-/// error while the agent works on.
+/// error once the agent has carried on and finished.
 #[test]
 fn a_recorded_command_stop_is_drawn_where_it_happened_in_any_window() {
     let provider = Provider::Claude;
@@ -677,7 +677,7 @@ fn a_recorded_command_stop_is_drawn_where_it_happened_in_any_window() {
         ],
     );
     publish_runtime(&mut runtime, &handle, |next| {
-        next.busy = true;
+        next.busy = false;
         next.items.push(Arc::new(tool("second-tool")));
         next.items.push(Arc::new(text(
             "answer",
@@ -704,6 +704,11 @@ fn a_recorded_command_stop_is_drawn_where_it_happened_in_any_window() {
     );
     // One compact line: its report is behind the disclosure.
     assert!(runtime.notice_has_details(incident, &incident.summary));
+    // That the agent was told stays true after the turn, so it stays shown.
+    assert_eq!(
+        notice_advice(incident, false),
+        Some("The agent was told the command failed.")
+    );
     let key = incident.key.clone();
     // It ends the work under way when it happened; the retry and the
     // answer that followed are drawn after it.

@@ -313,13 +313,12 @@ pub(super) struct State {
 /// The runtime's record of a command stopped for memory is one too, drawn
 /// where it happened.
 fn provider_item_text(provider: Provider, item: &chat::Item) -> Option<&str> {
+    if let Some(text) = chat::failure::provider_error_text(provider, item)
+        .or_else(|| chat::failure::command_stop_text(item))
+    {
+        return Some(text);
+    }
     match &item.content {
-        _ if chat::failure::provider_error_text(provider, item).is_some() => {
-            chat::failure::provider_error_text(provider, item)
-        }
-        _ if chat::failure::command_stop_text(item).is_some() => {
-            chat::failure::command_stop_text(item)
-        }
         ItemContent::Tool {
             name,
             output,
@@ -1934,13 +1933,9 @@ impl Runtime {
         // What to do next is advice for now. Once the conversation no longer
         // reports the failure, the notice is a record of what happened, and
         // advice such as "Try again in a moment" no longer holds.
-        // A stopped command's next step is what already happened, so it
-        // holds for as long as the notice does.
-        let advice = (line == Line::Incident
-            && !cleared
-            && (incident.current() || incident.kind == Some(FailureKind::CommandOutOfMemory))
-            && !incident.guidance.is_empty())
-        .then_some(incident.guidance);
+        let advice = (line == Line::Incident)
+            .then(|| notice_advice(incident, cleared))
+            .flatten();
         if let Some(advice) = advice {
             words.push(
                 design::caption(advice)
@@ -2188,6 +2183,16 @@ enum Line {
     /// update: work under way rather than a failure, which asks nothing of
     /// the reader.
     Restoring,
+}
+
+/// What a timeline notice says to do next, beneath what happened. Advice
+/// holds only while the conversation reports the failure; a stopped
+/// command's says what already happened, so it holds as long as the notice.
+fn notice_advice(incident: &Incident, cleared: bool) -> Option<&'static str> {
+    (!cleared
+        && (incident.current() || incident.kind == Some(FailureKind::CommandOutOfMemory))
+        && !incident.guidance.is_empty())
+    .then_some(incident.guidance)
 }
 
 /// Whether a notice is drawn as a card, set apart from the timeline, rather
