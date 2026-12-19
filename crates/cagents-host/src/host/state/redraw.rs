@@ -681,7 +681,13 @@ pub(super) fn record_event_from(
         }
         let mut ownership_changed = match &wire_event {
             WireTerminalEvent::ResumeHintChanged { hint } => {
-                record.set_resume_hint(hint.as_deref())
+                if record.set_resume_hint(hint.as_deref()) {
+                    host.presentation()
+                        .set_resume_hint(terminal_id, &record.handle, hint.clone());
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         };

@@ -380,6 +380,10 @@ pub(super) fn start_publishing(
             .get_mut(&session.id)
             .ok_or_else(|| error("The proven source terminal no longer exists"))?;
         if record.set_resume_hint(hint.as_deref()) {
+            let handle = record.handle.clone();
+            state
+                .presentation
+                .set_resume_hint(session.id, &handle, hint.clone());
             state.inventory_generation += 1;
         }
     }

@@ -49,16 +49,9 @@ pub(in crate::host) fn observe(
     use crate::model::agent_recovery::{ObservedProgram, observed_program};
     let ancestry = crate::daemon::hosted_ancestry(socket, peer).ok()?;
     let root = ancestry.processes.last()?;
-    let (terminal, launch) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.terminals.iter().find_map(|(id, record)| {
-            let identity = record.handle.holder_identity()?;
-            (!record.handle.is_completed()
-                && identity.root == *root
-                && identity.holder == ancestry.host)
-                .then(|| (*id, record.execution_launch().clone()))
-        })?
-    };
+    let (terminal, launch) = host
+        .presentation()
+        .find_live_by_holder(&ancestry.host, root)?;
     let mut agents = Vec::new();
     for process in &ancestry.processes {
         if let ObservedProgram::Agent(launch) = observed_program(process.pid, process.start)? {

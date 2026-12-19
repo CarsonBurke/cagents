@@ -525,18 +525,12 @@ pub(super) fn source(
         Chat(Launch, Option<String>),
         Terminal(crate::terminal::TerminalHandle, Option<String>),
     }
-    let found = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(record) = state.chats.get(&id) {
-            Some(Found::Chat(
-                record.session.launch.clone(),
-                record.handle.confirmed_session_id(),
-            ))
-        } else {
-            state.terminals.get(&id).map(|record| {
-                Found::Terminal(record.handle.clone(), record.session.resume_hint.clone())
-            })
-        }
+    let found = if let Some((launch, confirmed)) = host.chat_presentation().transcript_source(id) {
+        Some(Found::Chat(launch, confirmed))
+    } else {
+        host.presentation()
+            .transcript_source(id)
+            .map(|(handle, resume_hint)| Found::Terminal(handle, resume_hint))
     };
     let found = match found {
         Some(found) => found,
@@ -2094,5 +2088,63 @@ mod tests {
         println!(
             "{scenario}: {took:?}, rchar delta {read_bytes}, peak RSS {rss_kib} KiB, page SHA-256 {page_hash:x}"
         );
+    }
+
+    #[test]
+    fn transcript_source_does_not_block_on_host_mutex() {
+        let host = crate::host::service::test_host();
+        let chat_id = TerminalId::new();
+        let session = crate::chat::Session {
+            id: chat_id,
+            launch: Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+                session_id: Some("session-lock-free".into()),
+                draft_model: None,
+            },
+            proof: Some(host.proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+        };
+        let handle = crate::chat::runtime::Handle::fixture_waiting_remote();
+        let execution_instance = uuid::Uuid::new_v4();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            chat_id,
+            crate::host::chat::Record {
+                execution_instance,
+                console_recipe: None,
+                paired_terminal: None,
+                session,
+                handle,
+                source_process: None,
+                completion_observed: false,
+                returning_terminal: false,
+                stream,
+            },
+        );
+
+        let _guard = host.lock().unwrap();
+        let worker_host = std::sync::Arc::clone(&host);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done_tx.send(source(&worker_host, chat_id, false, None));
+        });
+        let resolved = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("transcript::source must not block on HostMutex")
+            .expect("hosted chat source");
+        assert_eq!(
+            resolved.launch.session_id.as_deref(),
+            Some("session-lock-free")
+        );
+        worker.join().unwrap();
     }
 }

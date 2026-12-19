@@ -3091,8 +3091,12 @@ impl HostState {
         record.screen_lost_after_crash = screen_lost;
         // The worker learns a conversation's identity only from output it
         // sees, which the previous daemon already saw.
-        if let Some(hint) = resume_hint {
-            record.set_resume_hint(Some(hint));
+        if let Some(hint) = resume_hint
+            && record.set_resume_hint(Some(hint))
+        {
+            let handle = record.handle.clone();
+            self.presentation
+                .set_resume_hint(recovery.source.id, &handle, Some(hint.to_owned()));
         }
         self.adopt_upgrade_lineage(
             &recovery.source,
@@ -3176,10 +3180,13 @@ impl HostState {
             crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
         self.inventory_changed();
         self.terminal_completions.watch(terminal_id, &handle);
+        let execution_launch = execution_recipe.as_ref().unwrap_or(&session.launch).clone();
         self.presentation.register_worker(
             terminal_id,
             handle.clone(),
             session.launch.working_directory.clone(),
+            execution_launch,
+            session.resume_hint.clone(),
             crate::agent_execution::console_agent(&session.launch).is_some(),
         );
         self.terminals.insert(
