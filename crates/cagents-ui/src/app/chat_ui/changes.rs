@@ -520,7 +520,10 @@ impl State {
             Some(at) => {
                 self.patch_index = at;
                 let patch = &page.patches[at];
-                if patch.diff == shown.diff && patch.lines == shown.lines {
+                if patch.diff == shown.diff
+                    && patch.lines == shown.lines
+                    && patch.patch_too_large == shown.patch_too_large
+                {
                     self.loaded_patch = Some((page.request_id, at));
                 }
             }
@@ -626,9 +629,16 @@ fn kind(kind: &chat::ChangeKind) -> &'static str {
     }
 }
 
-fn totals(additions: Option<u64>, deletions: Option<u64>) -> String {
+fn totals(
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    patch_too_large: bool,
+    succeeded: u64,
+) -> String {
     match (additions, deletions) {
         (Some(added), Some(deleted)) => format!("+{added} −{deleted}"),
+        _ if patch_too_large && succeeded > 1 => "Some patches too large".into(),
+        _ if patch_too_large => "Patch too large to show".into(),
         _ => "Line totals unavailable".into(),
     }
 }
@@ -658,8 +668,13 @@ fn patch_label(patch: &chat::FileChangePatch, index: usize) -> String {
     } else {
         ""
     };
+    let oversized = if patch.patch_too_large {
+        " · Patch too large"
+    } else {
+        ""
+    };
     format!(
-        "{} {}{state}{history}{ownership}{continued}",
+        "{} {}{state}{history}{ownership}{continued}{oversized}",
         kind(&patch.kind),
         index + 1
     )
@@ -836,7 +851,12 @@ impl Runtime {
                     "{} · {} · {}",
                     applied,
                     self.change_source(&file.key),
-                    totals(file.additions, file.deletions)
+                    totals(
+                        file.additions,
+                        file.deletions,
+                        file.patch_too_large,
+                        file.succeeded,
+                    )
                 );
                 if file.succeeded > 0 {
                     detail.push_str(&format!(
@@ -1106,9 +1126,11 @@ impl Runtime {
                         }
                         if patch.diff.is_empty() {
                             rows.push(
-                                design::caption(
-                                    "The provider reported this edit without a text patch.",
-                                )
+                                design::caption(if patch.patch_too_large {
+                                    "Patch too large to show."
+                                } else {
+                                    "The provider reported this edit without a text patch."
+                                })
                                 .into(),
                             );
                         } else {
@@ -1655,6 +1677,7 @@ mod tests {
                 additions: None,
                 deletions: None,
                 imported,
+                patch_too_large: false,
             };
         let at = |relative: &str| root.join(relative).to_string_lossy().into_owned();
         let files = vec![
@@ -1728,6 +1751,7 @@ mod tests {
                 offset,
                 total_bytes: offset + diff.len(),
                 diff: diff.into(),
+                patch_too_large: false,
             }],
             next: None,
             error: None,
@@ -1930,8 +1954,8 @@ mod tests {
 
     #[test]
     fn unknown_totals_are_not_presented_as_zero() {
-        assert_eq!(totals(Some(7), Some(3)), "+7 −3");
-        assert_eq!(totals(None, Some(3)), "Line totals unavailable");
+        assert_eq!(totals(Some(7), Some(3), false, 1), "+7 −3");
+        assert_eq!(totals(None, Some(3), false, 1), "Line totals unavailable");
     }
 
     /// A query the agent's process did not answer in time leaves the panel
@@ -2003,6 +2027,7 @@ mod tests {
                     additions: Some(1),
                     deletions: Some(0),
                     imported: 0,
+                    patch_too_large: false,
                 })
                 .collect(),
             total_files: files.len(),
@@ -2108,6 +2133,7 @@ mod tests {
             offset: 0,
             total_bytes: diff.len(),
             diff: diff.into(),
+            patch_too_large: false,
         };
         let reply = |id, revision, patches| {
             chat::FileChangeReply::Patches(chat::FileChangePage {
@@ -2518,6 +2544,7 @@ mod tests {
             additions: Some(1),
             deletions: Some(0),
             imported: 0,
+            patch_too_large: false,
         };
         let files = vec![
             file(
@@ -2777,5 +2804,32 @@ mod tests {
             "multi-file edit clicks should reuse the editor pane beside the chat"
         );
         assert_eq!(app.workspace.focused(), Some(editor));
+    }
+
+    #[test]
+    fn files_changed_totals_and_labels_distinguish_oversized_patches() {
+        assert_eq!(totals(Some(3), Some(1), true, 1), "+3 −1");
+        assert_eq!(totals(None, None, true, 1), "Patch too large to show");
+        assert_eq!(totals(None, None, true, 2), "Some patches too large");
+        assert_eq!(totals(None, None, false, 1), "Line totals unavailable");
+
+        let oversized = chat::FileChangePatch {
+            ownership_unverified: false,
+            item_id: "big".into(),
+            kind: chat::ChangeKind::Updated,
+            status: chat::ToolStatus::Succeeded,
+            imported: false,
+            offset: 0,
+            total_bytes: 0,
+            diff: String::new(),
+            lines: chat::LineOrigin::File,
+            patch_too_large: true,
+        };
+        let empty = chat::FileChangePatch {
+            patch_too_large: false,
+            ..oversized.clone()
+        };
+        assert!(patch_label(&oversized, 0).contains("Patch too large"));
+        assert!(!patch_label(&empty, 0).contains("Patch too large"));
     }
 }

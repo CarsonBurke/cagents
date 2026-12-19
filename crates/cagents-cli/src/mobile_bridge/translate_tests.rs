@@ -220,6 +220,7 @@ fn a_file_change_counts_lines_without_the_patch_headers() {
         diff: "--- a/src/old.rs\n+++ b/src/new.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n+added\n same\n"
             .into(),
         lines: chat::LineOrigin::File,
+        patch_too_large: false,
     };
     assert_eq!(
         file_change(&change, &place().directory),
@@ -1012,6 +1013,7 @@ fn edits_are_counted_by_their_files() {
         kind: chat::ChangeKind::Updated,
         diff: String::new(),
         lines: chat::LineOrigin::File,
+        patch_too_large: false,
     };
     let edits = |changes, status| chat::ItemContent::Changes { changes, status };
     let done = chat::ToolStatus::Succeeded;
@@ -1070,6 +1072,7 @@ fn a_file_change_previews_its_first_changed_lines() {
         diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,3 @@\n fn run() {\n-        let a = 1;\n+        let a = 2;\n }\n@@ -40 +40,2 @@\n-const RETRIES: u32 = 1;\n+const RETRIES: u32 = 3;\n+const MORE: u32 = 4;\n"
             .into(),
         lines: chat::LineOrigin::File,
+        patch_too_large: false,
     };
     assert_eq!(
         file_change(&change, &place().directory).preview,

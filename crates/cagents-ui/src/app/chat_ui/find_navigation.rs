@@ -1495,11 +1495,18 @@ fn contains_checked(
             }
             return Some(false);
         }
-        ItemContent::Changes { changes, .. } => {
+        ItemContent::Changes { changes, status } => {
+            let pending = matches!(
+                status,
+                chat::ToolStatus::Running | chat::ToolStatus::Waiting
+            );
             for change in changes {
                 texts.extend([change.path.as_str(), change.diff.as_str()]);
                 if let chat::ChangeKind::Renamed { from } = &change.kind {
                     texts.push(from)
+                }
+                if change.patch_too_large && !pending {
+                    texts.push("Patch too large to show");
                 }
             }
         }

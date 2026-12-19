@@ -1947,6 +1947,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
                         kind: ChangeKind::Updated,
                         diff: String::new(),
                         lines: crate::chat::LineOrigin::File,
+                        patch_too_large: false,
                     }],
                     status: ToolStatus::Succeeded,
                 },

@@ -667,6 +667,7 @@ mod tests {
                     path: path.into(),
                     kind: chat::ChangeKind::Updated,
                     diff: "-a\n+b\n".into(),
+                    patch_too_large: false,
                 }],
                 status: ToolStatus::Succeeded,
             },

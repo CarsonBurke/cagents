@@ -11071,6 +11071,7 @@ fn a_lone_file_step_names_its_file_on_the_collapsed_strip() {
                 path: "/project/src/platform/a.rs".into(),
                 kind: chat::ChangeKind::Updated,
                 diff: String::new(),
+                patch_too_large: false,
             }],
             status: chat::ToolStatus::Failed,
         },
@@ -13473,6 +13474,7 @@ fn file_change_review_fits_narrow_and_wide_panes_and_names_delegated_proposals()
             additions: None,
             deletions: None,
             imported: 1,
+            patch_too_large: false,
         }],
         ..chat::FileChangesSummary::default()
     });
@@ -13633,6 +13635,7 @@ fn a_reported_patch_is_drawn_as_rows_that_fit_and_name_their_controls() {
             offset: 0,
             total_bytes: diff.len(),
             diff,
+            patch_too_large: false,
         }],
         next: None,
         error: None,
@@ -13720,6 +13723,7 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
             deletions: Some(1),
             imported: 0,
             ownership_unverified: false,
+            patch_too_large: false,
         })
         .collect();
     let summary = chat::FileChangesSummary {
@@ -16906,6 +16910,7 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
                 kind: chat::ChangeKind::Updated,
                 diff: "@@ -1,1 +1,2 @@\n export const x = 1;\n+export const y = 2;\n".into(),
                 lines: chat::LineOrigin::default(),
+                patch_too_large: false,
             }],
             status: chat::ToolStatus::Succeeded,
         },
@@ -16990,6 +16995,7 @@ fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
                 kind: chat::ChangeKind::Updated,
                 diff: "@@ -1,1 +1,2 @@\n pub fn a() {}\n+pub fn b() {}\n".into(),
                 lines: chat::LineOrigin::default(),
+                patch_too_large: false,
             }],
             status: chat::ToolStatus::Succeeded,
         },
@@ -17235,6 +17241,7 @@ fn single_work_step_with_thoughts_across_tools_edits_pauses_and_failures_renders
                 kind: chat::ChangeKind::Updated,
                 diff: "@@ -1,1 +1,2 @@\n fn main() {}\n+fn helper() {}\n".into(),
                 lines: chat::LineOrigin::default(),
+                patch_too_large: false,
             }],
             status: chat::ToolStatus::Succeeded,
         },

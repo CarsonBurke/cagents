@@ -801,6 +801,7 @@ mod tests {
                     from: "src/old.rs".into(),
                 },
                 diff: String::new(),
+                patch_too_large: false,
             }],
             status: ToolStatus::Succeeded,
         };
@@ -930,6 +931,7 @@ mod tests {
                 path: "a.rs".into(),
                 kind: ChangeKind::Updated,
                 diff: String::new(),
+                patch_too_large: false,
             }],
             status,
         };
@@ -955,6 +957,7 @@ mod tests {
                     path: (*path).into(),
                     kind: ChangeKind::Updated,
                     diff: String::new(),
+                    patch_too_large: false,
                 })
                 .collect(),
             status: ToolStatus::Succeeded,

@@ -183,6 +183,8 @@ impl Codex {
                 }
             })
             .collect::<Vec<_>>();
+        let mut changes = changes;
+        bound_edit_patches(&mut changes, MAX_ITEM_BYTES);
         let id = format!("{turn}/diff");
         if changes.is_empty() {
             if std::mem::take(&mut state.shown) {

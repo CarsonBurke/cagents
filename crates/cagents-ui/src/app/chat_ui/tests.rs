@@ -6267,6 +6267,7 @@ fn find_matches_displayed_command_labels_directories_and_changed_paths() {
             path: "src/Über.rs".into(),
             kind: chat::ChangeKind::Updated,
             diff: "+line".into(),
+            patch_too_large: false,
         }],
         status: chat::ToolStatus::Succeeded,
     };
@@ -30749,6 +30750,7 @@ fn every_step_a_copy_control_is_offered_on_resolves_to_text() {
             path: "src/app.rs".to_owned(),
             diff: "@@\n-old\n+new\n".to_owned(),
             kind: chat::ChangeKind::Updated,
+            patch_too_large: false,
         }],
         status: chat::ToolStatus::Succeeded,
     };
@@ -30805,6 +30807,7 @@ fn change_token_separates_renames_that_differ_only_in_their_source() {
             kind: chat::ChangeKind::Renamed {
                 from: from.to_owned(),
             },
+            patch_too_large: false,
         }],
         status: chat::ToolStatus::Succeeded,
     };

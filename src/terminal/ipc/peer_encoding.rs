@@ -53,6 +53,11 @@ pub const PLAN_AND_RESET_READINGS: u16 = 184;
 /// is read as an excerpt, whose numbers place nothing.
 pub const PATCH_LINE_ORIGIN: u16 = 195;
 
+/// The first protocol whose file changes, patch pages, and file summaries mark
+/// patches omitted because they exceeded the per-edit size bound (#7995). A
+/// client or source before it omits the flag (defaulting to `false`).
+pub const PATCH_TOO_LARGE: u16 = 309;
+
 /// The first protocol whose agent activity says what a waiting agent waits
 /// for. An older client is told it waits, as it was before.
 pub const WAIT_KINDS: u16 = 199;
@@ -972,6 +977,7 @@ mod tests {
             },
             diff: "@@ -4 +4 @@\n-a\n+b\n".into(),
             lines,
+            patch_too_large: false,
         };
         // As the older protocol has it: three fields, then the next value.
         let before = postcard::to_stdvec(&(
@@ -1036,6 +1042,7 @@ mod tests {
             total_bytes: 40,
             diff: "+b\n".into(),
             lines,
+            patch_too_large: false,
         };
         let before = postcard::to_stdvec(&(
             vec![(
@@ -1070,6 +1077,93 @@ mod tests {
             .unwrap(),
             (vec![patch(LineOrigin::Excerpt)], 7)
         );
+    }
+
+    /// `patch_too_large` crosses `PATCH_TOO_LARGE` in both directions for
+    /// `FileChange`, `FileChangePatch`, and `FileChangeSummary`.
+    #[test]
+    fn file_changes_cross_the_patch_too_large_protocol_in_both_directions() {
+        use crate::chat::{
+            ChangeKind, FileChange, FileChangeKey, FileChangePatch, FileChangeSource,
+            FileChangeSummary, LineOrigin, ToolStatus,
+        };
+        let older = PATCH_TOO_LARGE - 1;
+
+        let change = FileChange {
+            path: "src/huge.rs".into(),
+            kind: ChangeKind::Updated,
+            diff: String::new(),
+            lines: LineOrigin::File,
+            patch_too_large: true,
+        };
+        let older_change_bytes =
+            encoding_for(older, || postcard::to_stdvec(&(&change, 9u8)).unwrap());
+        let expected_before = postcard::to_stdvec(&(
+            ("src/huge.rs", ChangeKind::Updated, "", LineOrigin::File),
+            9u8,
+        ))
+        .unwrap();
+        assert_eq!(older_change_bytes, expected_before);
+        let decoded_older: (FileChange, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_change_bytes)).unwrap();
+        assert!(!decoded_older.0.patch_too_large);
+        assert_eq!(decoded_older.0.lines, LineOrigin::File);
+        assert_eq!(decoded_older.1, 9);
+        let current_bytes = postcard::to_stdvec(&(&change, 9u8)).unwrap();
+        let decoded_current: (FileChange, u8) = postcard::from_bytes(&current_bytes).unwrap();
+        assert_eq!(decoded_current, (change, 9));
+
+        let patch = FileChangePatch {
+            ownership_unverified: false,
+            item_id: "big".into(),
+            kind: ChangeKind::Added,
+            status: ToolStatus::Succeeded,
+            imported: false,
+            offset: 0,
+            total_bytes: 0,
+            diff: String::new(),
+            lines: LineOrigin::File,
+            patch_too_large: true,
+        };
+        let older_patch_bytes =
+            encoding_for(older, || postcard::to_stdvec(&(&patch, 5u8)).unwrap());
+        let decoded_older_patch: (FileChangePatch, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_patch_bytes)).unwrap();
+        assert!(!decoded_older_patch.0.patch_too_large);
+        assert_eq!(decoded_older_patch.0.lines, LineOrigin::File);
+        assert_eq!(decoded_older_patch.1, 5);
+        let current_patch_bytes = postcard::to_stdvec(&(&patch, 5u8)).unwrap();
+        let decoded_current_patch: (FileChangePatch, u8) =
+            postcard::from_bytes(&current_patch_bytes).unwrap();
+        assert_eq!(decoded_current_patch, (patch, 5));
+
+        let summary = FileChangeSummary {
+            ownership_unverified: false,
+            resolved_path: Some("/repo/src/huge.rs".into()),
+            revision: 3,
+            key: FileChangeKey {
+                source: FileChangeSource::Conversation,
+                path: "src/huge.rs".into(),
+            },
+            kind: ChangeKind::Updated,
+            succeeded: 1,
+            pending: 0,
+            failed: 0,
+            additions: None,
+            deletions: None,
+            imported: 0,
+            patch_too_large: true,
+        };
+        let older_summary_bytes =
+            encoding_for(older, || postcard::to_stdvec(&(&summary, 4u8)).unwrap());
+        let decoded_older_summary: (FileChangeSummary, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_summary_bytes)).unwrap();
+        assert!(!decoded_older_summary.0.patch_too_large);
+        assert_eq!(decoded_older_summary.1, 4);
+        let current_summary_bytes = postcard::to_stdvec(&(&summary, 4u8)).unwrap();
+        let decoded_current_summary: (FileChangeSummary, u8) =
+            postcard::from_bytes(&current_summary_bytes).unwrap();
+        assert_eq!(decoded_current_summary, (summary, 4));
     }
 
     /// A chat launch crosses the protocol that added its draft model both

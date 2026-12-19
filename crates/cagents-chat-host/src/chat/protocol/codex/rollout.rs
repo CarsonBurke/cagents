@@ -1327,17 +1327,33 @@ fn recorded_changes(changes: &Value) -> Vec<FileChange> {
         .iter()
         .map(|(path, change)| {
             let text = |key: &str| change[key].as_str().unwrap_or_default();
-            let (path, kind, diff) = match change["type"].as_str() {
-                Some("add") => (
-                    path.clone(),
-                    ChangeKind::Added,
-                    super::content_patch("", text("content")),
-                ),
-                Some("delete") => (
-                    path.clone(),
-                    ChangeKind::Deleted,
-                    super::content_patch(text("content"), ""),
-                ),
+            let (path, kind, diff, pre_dropped) = match change["type"].as_str() {
+                Some("add") => {
+                    let content = text("content");
+                    if content.len() > budget {
+                        (path.clone(), ChangeKind::Added, String::new(), true)
+                    } else {
+                        (
+                            path.clone(),
+                            ChangeKind::Added,
+                            super::content_patch("", content),
+                            false,
+                        )
+                    }
+                }
+                Some("delete") => {
+                    let content = text("content");
+                    if content.len() > budget {
+                        (path.clone(), ChangeKind::Deleted, String::new(), true)
+                    } else {
+                        (
+                            path.clone(),
+                            ChangeKind::Deleted,
+                            super::content_patch(content, ""),
+                            false,
+                        )
+                    }
+                }
                 _ => {
                     let (path, kind) = match change["move_path"].as_str() {
                         Some(moved) if !moved.is_empty() => {
@@ -1345,21 +1361,31 @@ fn recorded_changes(changes: &Value) -> Vec<FileChange> {
                         }
                         _ => (path.clone(), ChangeKind::Updated),
                     };
-                    (path, kind, text("unified_diff").to_owned())
+                    let raw = text("unified_diff");
+                    if raw.len() > budget {
+                        (path, kind, String::new(), true)
+                    } else {
+                        (path, kind, raw.to_owned(), false)
+                    }
                 }
             };
-            let diff = match budget.checked_sub(diff.len()) {
-                Some(left) => {
-                    budget = left;
-                    diff
+            let (diff, patch_too_large) = if pre_dropped {
+                (String::new(), true)
+            } else {
+                match budget.checked_sub(diff.len()) {
+                    Some(left) => {
+                        budget = left;
+                        (diff, false)
+                    }
+                    None => (String::new(), true),
                 }
-                None => String::new(),
             };
             FileChange {
                 lines: crate::chat::LineOrigin::File,
                 path,
                 kind,
                 diff,
+                patch_too_large,
             }
         })
         .collect()
@@ -1961,11 +1987,20 @@ mod tests {
         };
         let diffs: Vec<_> = changes
             .iter()
-            .map(|change| (change.path.as_str(), change.diff.as_str()))
+            .map(|change| {
+                (
+                    change.path.as_str(),
+                    change.diff.as_str(),
+                    change.patch_too_large,
+                )
+            })
             .collect();
         assert_eq!(
             diffs,
-            [("/repo/a.rs", "@@ -1 +1 @@\n-a\n+b\n"), ("/repo/b.rs", "")]
+            [
+                ("/repo/a.rs", "@@ -1 +1 @@\n-a\n+b\n", false),
+                ("/repo/b.rs", "", true)
+            ]
         );
     }
 

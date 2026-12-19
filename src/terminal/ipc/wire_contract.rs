@@ -7,11 +7,12 @@ use super::{
     BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
     CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS,
     IMAGE_REFUSAL, INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES,
-    PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER,
-    PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION,
-    RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope,
-    TERMINAL_COPY_ERRORS, TERMINAL_HOOKS, TERMINAL_LINEAGE_PROTOCOL, TERMINAL_SCHEDULED_RUNS,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
+    PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS,
+    PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
+    READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
+    ServerEnvelope, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS, TERMINAL_LINEAGE_PROTOCOL,
+    TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -59,6 +60,21 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::chat::file_change::FileChangePatch",
         &["lines"],
         PATCH_LINE_ORIGIN,
+    ),
+    (
+        "cagents::chat::file_change::FileChange",
+        &["patch_too_large"],
+        PATCH_TOO_LARGE,
+    ),
+    (
+        "cagents::chat::file_change::FileChangePatch",
+        &["patch_too_large"],
+        PATCH_TOO_LARGE,
+    ),
+    (
+        "cagents::chat::file_change::FileChangeSummary",
+        &["patch_too_large"],
+        PATCH_TOO_LARGE,
     ),
     (
         "cagents::workspace_model::ModelChannel",
@@ -246,6 +262,21 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         "cagents::chat::file_change::FileChangePatch",
         &["lines"],
         PATCH_LINE_ORIGIN,
+    ),
+    (
+        "cagents::chat::file_change::FileChange",
+        &["patch_too_large"],
+        PATCH_TOO_LARGE,
+    ),
+    (
+        "cagents::chat::file_change::FileChangePatch",
+        &["patch_too_large"],
+        PATCH_TOO_LARGE,
+    ),
+    (
+        "cagents::chat::file_change::FileChangeSummary",
+        &["patch_too_large"],
+        PATCH_TOO_LARGE,
     ),
     (
         "cagents::chat::Usage",

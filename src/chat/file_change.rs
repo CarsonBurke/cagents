@@ -52,6 +52,10 @@ pub struct FileChange {
     /// or source, which said nothing about it.
     #[serde(default)]
     pub lines: LineOrigin,
+    /// Whether the provider's patch for this file was omitted because it
+    /// exceeded the per-edit size bound (#7995).
+    #[serde(default)]
+    pub patch_too_large: bool,
 }
 
 #[cfg(feature = "host")]
@@ -62,59 +66,104 @@ impl FileChange {
             self.kind = ChangeKind::Updated;
         }
         let patch_changed = diff.is_some_and(|diff| {
-            let changed = self.lines != LineOrigin::File || self.diff != diff;
+            let changed =
+                self.lines != LineOrigin::File || self.diff != diff || self.patch_too_large;
             self.diff = diff;
             self.lines = LineOrigin::File;
+            self.patch_too_large = false;
             changed
         });
         kind_changed || patch_changed
     }
 }
 
-/// As derived, except that a client from before [`LineOrigin`] is sent the
-/// fields it decodes.
+/// As derived, except that clients from before [`LineOrigin`] or
+/// [`crate::terminal_ipc::PATCH_TOO_LARGE`] are sent only the fields they decode.
 impl Serialize for FileChange {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
-            return Self::serialize(self, serializer);
+        if crate::terminal_ipc::encoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
+            #[derive(Serialize)]
+            #[serde(rename = "FileChange")]
+            struct BeforeLineOrigin<'a> {
+                path: &'a str,
+                kind: &'a ChangeKind,
+                diff: &'a str,
+            }
+            return BeforeLineOrigin {
+                path: &self.path,
+                kind: &self.kind,
+                diff: &self.diff,
+            }
+            .serialize(serializer);
         }
-        #[derive(Serialize)]
-        #[serde(rename = "FileChange")]
-        struct Before<'a> {
-            path: &'a str,
-            kind: &'a ChangeKind,
-            diff: &'a str,
+        if crate::terminal_ipc::encoding_before(crate::terminal_ipc::PATCH_TOO_LARGE) {
+            #[derive(Serialize)]
+            #[serde(rename = "FileChange")]
+            struct BeforePatchTooLarge<'a> {
+                path: &'a str,
+                kind: &'a ChangeKind,
+                diff: &'a str,
+                lines: LineOrigin,
+            }
+            return BeforePatchTooLarge {
+                path: &self.path,
+                kind: &self.kind,
+                diff: &self.diff,
+                lines: self.lines,
+            }
+            .serialize(serializer);
         }
-        Before {
-            path: &self.path,
-            kind: &self.kind,
-            diff: &self.diff,
-        }
-        .serialize(serializer)
+        Self::serialize(self, serializer)
     }
 }
 
-/// As derived, except that one from a source before [`LineOrigin`] has no
-/// origin to read and is taken as an excerpt.
+/// As derived, except that older wire sources decode without `lines` and/or
+/// `patch_too_large`.
 impl<'de> Deserialize<'de> for FileChange {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if !crate::terminal_ipc::decoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
-            return Self::deserialize(deserializer);
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
+            #[derive(Deserialize)]
+            #[serde(rename = "FileChange")]
+            struct BeforeLineOrigin {
+                path: String,
+                kind: ChangeKind,
+                diff: String,
+            }
+            let BeforeLineOrigin { path, kind, diff } =
+                BeforeLineOrigin::deserialize(deserializer)?;
+            return Ok(Self {
+                path,
+                kind,
+                diff,
+                lines: LineOrigin::Excerpt,
+                patch_too_large: false,
+            });
         }
-        #[derive(Deserialize)]
-        #[serde(rename = "FileChange")]
-        struct Before {
-            path: String,
-            kind: ChangeKind,
-            diff: String,
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::PATCH_TOO_LARGE) {
+            #[derive(Deserialize)]
+            #[serde(rename = "FileChange")]
+            struct BeforePatchTooLarge {
+                path: String,
+                kind: ChangeKind,
+                diff: String,
+                #[serde(default)]
+                lines: LineOrigin,
+            }
+            let BeforePatchTooLarge {
+                path,
+                kind,
+                diff,
+                lines,
+            } = BeforePatchTooLarge::deserialize(deserializer)?;
+            return Ok(Self {
+                path,
+                kind,
+                diff,
+                lines,
+                patch_too_large: false,
+            });
         }
-        let Before { path, kind, diff } = Before::deserialize(deserializer)?;
-        Ok(Self {
-            path,
-            kind,
-            diff,
-            lines: LineOrigin::Excerpt,
-        })
+        Self::deserialize(deserializer)
     }
 }
 
@@ -136,6 +185,7 @@ pub struct FileChangeKey {
     pub path: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct FileChangeSummary {
     pub ownership_unverified: bool,
     /// Absolute opening pathname from a known provider cwd (or absolute
@@ -154,7 +204,74 @@ pub struct FileChangeSummary {
     /// Replayed contributions whose ownership this process did not observe.
     /// These may be inherited by a fork; they are not this run's edits.
     pub imported: u64,
+    /// Whether any edit on this file had its patch omitted for exceeding the
+    /// per-edit size bound (#7995).
+    #[serde(default)]
+    pub patch_too_large: bool,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "FileChangeSummary")]
+struct SummaryBefore<Resolved, Key, Kind> {
+    ownership_unverified: bool,
+    resolved_path: Resolved,
+    revision: u64,
+    key: Key,
+    kind: Kind,
+    succeeded: u64,
+    pending: u64,
+    failed: u64,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    imported: u64,
+}
+
+impl Serialize for FileChangeSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::PATCH_TOO_LARGE) {
+            return Self::serialize(self, serializer);
+        }
+        SummaryBefore {
+            ownership_unverified: self.ownership_unverified,
+            resolved_path: self.resolved_path.as_deref(),
+            revision: self.revision,
+            key: &self.key,
+            kind: &self.kind,
+            succeeded: self.succeeded,
+            pending: self.pending,
+            failed: self.failed,
+            additions: self.additions,
+            deletions: self.deletions,
+            imported: self.imported,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FileChangeSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !crate::terminal_ipc::decoding_before(crate::terminal_ipc::PATCH_TOO_LARGE) {
+            return Self::deserialize(deserializer);
+        }
+        let before =
+            SummaryBefore::<Option<String>, FileChangeKey, ChangeKind>::deserialize(deserializer)?;
+        Ok(Self {
+            ownership_unverified: before.ownership_unverified,
+            resolved_path: before.resolved_path,
+            revision: before.revision,
+            key: before.key,
+            kind: before.kind,
+            succeeded: before.succeeded,
+            pending: before.pending,
+            failed: before.failed,
+            additions: before.additions,
+            deletions: before.deletions,
+            imported: before.imported,
+            patch_too_large: false,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChangesCoverage {
     pub has_unloaded_history: bool,
@@ -192,6 +309,10 @@ pub struct FileChangePatch {
     /// What the edit's line numbers count from, as [`FileChange::lines`].
     #[serde(default)]
     pub lines: LineOrigin,
+    /// Whether this edit's patch was omitted for exceeding the per-edit size
+    /// bound (#7995).
+    #[serde(default)]
+    pub patch_too_large: bool,
 }
 
 /// The fields of a [`FileChangePatch`] before [`LineOrigin`], in order.
@@ -208,46 +329,92 @@ pub(super) struct PatchBefore<Text, Kind> {
     diff: Text,
 }
 
-/// As derived, except that a client from before [`LineOrigin`] is sent the
-/// fields it decodes.
+/// The fields of a [`FileChangePatch`] before [`crate::terminal_ipc::PATCH_TOO_LARGE`], in order.
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "FileChangePatch")]
+struct PatchBeforeTooLarge<Text, Kind> {
+    ownership_unverified: bool,
+    item_id: Text,
+    kind: Kind,
+    status: ToolStatus,
+    imported: bool,
+    offset: usize,
+    total_bytes: usize,
+    diff: Text,
+    #[serde(default)]
+    lines: LineOrigin,
+}
+
+/// As derived, except that clients from before [`LineOrigin`] or
+/// [`crate::terminal_ipc::PATCH_TOO_LARGE`] are sent only the fields they decode.
 impl Serialize for FileChangePatch {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
-            return Self::serialize(self, serializer);
+        if crate::terminal_ipc::encoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
+            return PatchBefore {
+                ownership_unverified: self.ownership_unverified,
+                item_id: self.item_id.as_str(),
+                kind: &self.kind,
+                status: self.status,
+                imported: self.imported,
+                offset: self.offset,
+                total_bytes: self.total_bytes,
+                diff: self.diff.as_str(),
+            }
+            .serialize(serializer);
         }
-        PatchBefore {
-            ownership_unverified: self.ownership_unverified,
-            item_id: self.item_id.as_str(),
-            kind: &self.kind,
-            status: self.status,
-            imported: self.imported,
-            offset: self.offset,
-            total_bytes: self.total_bytes,
-            diff: self.diff.as_str(),
+        if crate::terminal_ipc::encoding_before(crate::terminal_ipc::PATCH_TOO_LARGE) {
+            return PatchBeforeTooLarge {
+                ownership_unverified: self.ownership_unverified,
+                item_id: self.item_id.as_str(),
+                kind: &self.kind,
+                status: self.status,
+                imported: self.imported,
+                offset: self.offset,
+                total_bytes: self.total_bytes,
+                diff: self.diff.as_str(),
+                lines: self.lines,
+            }
+            .serialize(serializer);
         }
-        .serialize(serializer)
+        Self::serialize(self, serializer)
     }
 }
 
-/// As derived, except that one from a source before [`LineOrigin`] is taken
-/// as an excerpt.
+/// As derived, except that older wire sources decode without `lines` and/or
+/// `patch_too_large`.
 impl<'de> Deserialize<'de> for FileChangePatch {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if !crate::terminal_ipc::decoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
-            return Self::deserialize(deserializer);
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::PATCH_LINE_ORIGIN) {
+            let before = PatchBefore::<String, ChangeKind>::deserialize(deserializer)?;
+            return Ok(Self {
+                ownership_unverified: before.ownership_unverified,
+                item_id: before.item_id,
+                kind: before.kind,
+                status: before.status,
+                imported: before.imported,
+                offset: before.offset,
+                total_bytes: before.total_bytes,
+                diff: before.diff,
+                lines: LineOrigin::Excerpt,
+                patch_too_large: false,
+            });
         }
-        let before = PatchBefore::<String, ChangeKind>::deserialize(deserializer)?;
-        Ok(Self {
-            ownership_unverified: before.ownership_unverified,
-            item_id: before.item_id,
-            kind: before.kind,
-            status: before.status,
-            imported: before.imported,
-            offset: before.offset,
-            total_bytes: before.total_bytes,
-            diff: before.diff,
-            lines: LineOrigin::Excerpt,
-        })
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::PATCH_TOO_LARGE) {
+            let before = PatchBeforeTooLarge::<String, ChangeKind>::deserialize(deserializer)?;
+            return Ok(Self {
+                ownership_unverified: before.ownership_unverified,
+                item_id: before.item_id,
+                kind: before.kind,
+                status: before.status,
+                imported: before.imported,
+                offset: before.offset,
+                total_bytes: before.total_bytes,
+                diff: before.diff,
+                lines: before.lines,
+                patch_too_large: false,
+            });
+        }
+        Self::deserialize(deserializer)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

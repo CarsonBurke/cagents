@@ -908,6 +908,7 @@ pub(super) fn change(result: &Value) -> Option<FileChange> {
             (None, _) => ChangeKind::Updated,
         },
         diff: diff.into(),
+        patch_too_large: false,
     })
 }
 /// OMP times a command against a monotonic clock, so its wall time arrives as a

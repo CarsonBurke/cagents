@@ -911,6 +911,7 @@ mod tests {
                             kind: chat::ChangeKind::Updated,
                             diff: String::new(),
                             lines: chat::LineOrigin::File,
+                            patch_too_large: false,
                         })
                         .collect(),
                 },
@@ -964,6 +965,7 @@ mod tests {
                         kind: chat::ChangeKind::Updated,
                         diff: String::new(),
                         lines: chat::LineOrigin::File,
+                        patch_too_large: false,
                     }],
                 },
             })],

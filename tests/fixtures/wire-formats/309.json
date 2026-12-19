@@ -8114,6 +8114,10 @@
           {
             "Container": "cagents::chat::file_change::LineOrigin"
           }
+        ],
+        [
+          "patch_too_large",
+          "Bool"
         ]
       ]
     },
@@ -8214,6 +8218,10 @@
           {
             "Container": "cagents::chat::file_change::LineOrigin"
           }
+        ],
+        [
+          "patch_too_large",
+          "Bool"
         ]
       ]
     },
@@ -8291,6 +8299,10 @@
         [
           "imported",
           "U64"
+        ],
+        [
+          "patch_too_large",
+          "Bool"
         ]
       ]
     },

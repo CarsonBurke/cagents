@@ -8645,6 +8645,7 @@ fn file_change_rename_points_at_the_destination_and_keeps_the_source() {
                 from: "src/old.rs".into()
             },
             diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+            patch_too_large: false,
         }
     );
     assert_eq!(changes[1].kind, ChangeKind::Updated);
@@ -11612,4 +11613,47 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
         }}))
         .unwrap();
     assert!(!codex.can_reopen_after_idle_retirement());
+}
+
+#[test]
+fn live_file_change_bounds_oversized_patches_with_flag_instead_of_rejecting_item() {
+    let mut codex = adapter();
+    codex.thread = Some("parent".into());
+    let huge = format!("@@ -0,0 +1 @@\n+{}\n", "x".repeat(MAX_ITEM_BYTES));
+    let step = codex
+        .receive(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": "parent",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc-huge",
+                    "status": "completed",
+                    "changes": [
+                        {"path": "/repo/small.rs", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+                        {"path": "/repo/huge.rs", "kind": {"type": "update"}, "diff": huge}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+    let item = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Item(item) if item.id == "turn-1/fc-huge" => Some(item),
+            _ => None,
+        })
+        .expect("bounded fileChange item");
+    let ItemContent::Changes { changes, .. } = &item.content else {
+        panic!("expected Changes");
+    };
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].path, "/repo/small.rs");
+    assert!(!changes[0].diff.is_empty());
+    assert!(!changes[0].patch_too_large);
+    assert_eq!(changes[1].path, "/repo/huge.rs");
+    assert!(changes[1].diff.is_empty());
+    assert!(changes[1].patch_too_large);
 }

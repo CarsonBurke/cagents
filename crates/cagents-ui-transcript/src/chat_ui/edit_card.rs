@@ -559,6 +559,9 @@ pub struct File {
     /// Whether a patch of it is still being read, in the background: the
     /// card keeps the room of its lines, which it does not show yet.
     pub pending: bool,
+    /// Whether an edit to this file had its patch omitted because it exceeded
+    /// the per-edit size bound (#7995).
+    pub patch_too_large: bool,
 }
 
 /// About how tall a card drawing `lines` lines under its heading, with
@@ -600,6 +603,8 @@ impl File {
         }
         if self.pending {
             name.push_str(" · Reading the changes");
+        } else if self.patch_too_large {
+            name.push_str(" · Patch too large to show");
         }
         name
     }
@@ -630,6 +635,12 @@ impl File {
         ];
         if let Some(counts) = self.counts.and_then(counts_label) {
             head.push(ui_controls::change_counts(&counts));
+        } else if !self.change.shows_lines() && !self.pending && self.patch_too_large {
+            head.push(
+                design::caption("Patch too large to show")
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
         }
         let mut rows: Vec<Element<'static, M>> = vec![
             widget::container(
@@ -673,17 +684,33 @@ impl File {
             };
             rows.push(line(shown, kind, &palette));
         }
-        if self.hidden > 0 {
+        let footer = if self.pending {
+            None
+        } else if self.hidden > 0 && self.patch_too_large {
+            Some(format!(
+                "{} more {} · Patch too large to show",
+                self.hidden,
+                if self.hidden == 1 { "line" } else { "lines" }
+            ))
+        } else if self.hidden > 0 {
+            Some(format!(
+                "{} more {}",
+                self.hidden,
+                if self.hidden == 1 { "line" } else { "lines" }
+            ))
+        } else if self.patch_too_large {
+            Some("Patch too large to show".into())
+        } else {
+            None
+        };
+        if let Some(caption) = footer {
             rows.push(
                 widget::container(
-                    design::caption(format!(
-                        "{} more {}",
-                        self.hidden,
-                        if self.hidden == 1 { "line" } else { "lines" }
-                    ))
-                    .line_height(iced::widget::text::LineHeight::Absolute(
-                        iced::Pixels(LINE_HEIGHT),
-                    )),
+                    ui_controls::FadeText::caption(caption)
+                        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
+                            LINE_HEIGHT,
+                        )))
+                        .width(Length::Fill),
                 )
                 .padding(iced::Padding::ZERO.left(MARKER_WIDTH + space::XS))
                 .width(Length::Fill)
@@ -1057,6 +1084,7 @@ mod tests {
                     .collect(),
                 hidden,
                 pending: false,
+                patch_too_large: false,
             };
             let mut card = file.view::<()>(None, widget::Id::unique());
             let mut tree = Tree::new(card.as_widget());
@@ -1102,5 +1130,51 @@ mod tests {
         assert_eq!(counts_label((3, 0)).as_deref(), Some("+3"));
         assert_eq!(counts_label((0, 7)).as_deref(), Some("−7"));
         assert_eq!(counts_label((0, 0)), None);
+    }
+
+    #[test]
+    fn oversized_patch_card_reports_and_measures_its_caption() {
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let renderer = crate::tests::headless_renderer();
+        let measure = |file: &File, width: f32| {
+            let mut card = file.view::<()>(None, widget::Id::unique());
+            let mut tree = Tree::new(card.as_widget());
+            card.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)),
+                )
+                .size()
+                .height
+        };
+        let edited = File {
+            path: "src/huge.rs".into(),
+            change: Change::Edited,
+            counts: None,
+            lines: Vec::new(),
+            hidden: 0,
+            pending: false,
+            patch_too_large: true,
+        };
+        assert!(edited.name().contains("Patch too large to show"));
+        assert_eq!(measure(&edited, 600.0), estimate(1, 0));
+        // Narrow viewports must stay single-line so virtualized scroll height
+        // matches `estimate` without wrapping or clipping.
+        assert_eq!(measure(&edited, 180.0), estimate(1, 0));
+
+        let mixed = File {
+            hidden: 12,
+            ..edited.clone()
+        };
+        assert_eq!(measure(&mixed, 180.0), estimate(1, 0));
+
+        let deleted = File {
+            change: Change::Deleted,
+            ..edited.clone()
+        };
+        assert!(deleted.name().contains("Patch too large to show"));
+        assert_eq!(measure(&deleted, 600.0), estimate(0, 0));
+        assert_eq!(measure(&deleted, 180.0), estimate(0, 0));
     }
 }

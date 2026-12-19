@@ -1858,7 +1858,8 @@ fn command_intent(actions: &Value) -> (CommandAction, String) {
 /// the file ended up while the entry's own `path` is where it came from.
 fn file_changes(value: &Value) -> Result<Vec<FileChange>, String> {
     let entries = array(value, "changes")?;
-    let mut changes = Vec::with_capacity(entries.len());
+    let mut parsed = Vec::with_capacity(entries.len());
+    let mut overhead: usize = 0;
     for change in entries {
         let original = string(change, "path")?;
         let descriptor = &change["kind"];
@@ -1883,19 +1884,74 @@ fn file_changes(value: &Value) -> Result<Vec<FileChange>, String> {
         // Reporting an absent patch as an empty one would render a real
         // edit as a change that touched nothing.
         let diff = string(change, "diff")?;
-        let diff = match kind {
-            ChangeKind::Added => content_patch("", diff),
-            ChangeKind::Deleted => content_patch(diff, ""),
-            _ => diff.into(),
+        overhead = overhead
+            .saturating_add(path.len())
+            .saturating_add(match &kind {
+                ChangeKind::Renamed { from } => from.len(),
+                _ => 0,
+            });
+        parsed.push((path, kind, diff));
+    }
+    let mut budget = MAX_ITEM_BYTES.saturating_sub(overhead);
+    let mut changes = Vec::with_capacity(parsed.len());
+    for (path, kind, raw_diff) in parsed {
+        let (diff, patch_too_large) = if raw_diff.is_empty() {
+            (String::new(), false)
+        } else if raw_diff.len() > budget {
+            // Skip allocating a formatted unified patch for an added/deleted
+            // file that already exceeds the remaining item budget.
+            (String::new(), true)
+        } else {
+            let formatted = match kind {
+                ChangeKind::Added => content_patch("", raw_diff),
+                ChangeKind::Deleted => content_patch(raw_diff, ""),
+                _ => raw_diff.into(),
+            };
+            match budget.checked_sub(formatted.len()) {
+                Some(left) => {
+                    budget = left;
+                    (formatted, false)
+                }
+                None => (String::new(), true),
+            }
         };
         changes.push(FileChange {
             lines: crate::chat::LineOrigin::File,
             path,
             kind,
             diff,
+            patch_too_large,
         });
     }
     Ok(changes)
+}
+
+/// Drops patches that exceed `max_bytes` across an edit while keeping each
+/// file's path and kind and marking the omitted patch as `patch_too_large`.
+fn bound_edit_patches(changes: &mut [FileChange], max_bytes: usize) {
+    let overhead: usize = changes
+        .iter()
+        .map(|change| {
+            change.path.len()
+                + match &change.kind {
+                    ChangeKind::Renamed { from } => from.len(),
+                    _ => 0,
+                }
+        })
+        .sum();
+    let mut budget = max_bytes.saturating_sub(overhead);
+    for change in changes {
+        if change.diff.is_empty() {
+            continue;
+        }
+        match budget.checked_sub(change.diff.len()) {
+            Some(left) => budget = left,
+            None => {
+                change.diff.clear();
+                change.patch_too_large = true;
+            }
+        }
+    }
 }
 /// The patch a file added or deleted with `before` or `after` as its content.
 ///
@@ -2009,6 +2065,7 @@ fn turn_diff_changes(diff: &str) -> Vec<FileChange> {
                         .chain(std::iter::once(body.to_owned()))
                         .collect()
                 },
+                patch_too_large: false,
             })
         })
         .collect()
@@ -2553,18 +2610,20 @@ fn parse_item_with_windows(
         } else {
             MAX_ITEM_BYTES
         };
-        if bytes > MAX_ITEM_BYTES
-            && let ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } =
-                &mut item.content
-        {
-            let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
-            // Completed items replace streamed items, so apply the same bound.
-            let full = std::mem::take(output);
-            if done {
-                clip_display_output(output, &full, limit, &mut window);
-            } else {
-                // A running item keeps streaming, so it leaves room to append.
-                append_display_output(output, &full, limit, &mut window);
+        if bytes > MAX_ITEM_BYTES {
+            match &mut item.content {
+                ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } => {
+                    let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
+                    // Completed items replace streamed items, so apply the same bound.
+                    let full = std::mem::take(output);
+                    if done {
+                        clip_display_output(output, &full, limit, &mut window);
+                    } else {
+                        // A running item keeps streaming, so it leaves room to append.
+                        append_display_output(output, &full, limit, &mut window);
+                    }
+                }
+                _ => {}
             }
         }
         if item.content.byte_len() > limit {
