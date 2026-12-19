@@ -160,9 +160,9 @@ pub(super) fn start_publishing(
         retained_actor::ReconciledStartup::Retained(startup) => Some(startup.as_ref()),
         _ => None,
     };
-    // A named Claude Start in place of an owner an earlier boot left runs under
-    // the account home that owner used.
-    if session.launch.provider == Provider::Claude
+    // A named Start in place of a retained owner an earlier boot left runs
+    // under the account home that owner used.
+    if chat::runtime::supports_retained_json_lines(session.launch.provider)
         && session.launch.session_id.is_some()
         && !session.native_continuity.retains_provider()
         && super::super::agent_execution::registry(host).is_ok()

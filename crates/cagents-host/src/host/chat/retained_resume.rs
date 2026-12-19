@@ -316,12 +316,7 @@ pub(super) fn ensure_prior_boot_account_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<(), SetupError> {
-    let boot = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .boot_id
-        .clone();
+    let boot = host.proof().boot_id.clone();
     let newest = super::super::agent_execution::registry(host)
         .map_err(SetupError::Unavailable)?
         .lock()
