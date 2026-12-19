@@ -616,7 +616,9 @@ impl Cagents {
             Some(CardRuntime::PullRequests(pane)) => self.pull_request_card_view(id, pane),
             Some(CardRuntime::Settings) => self.settings_pane(),
             Some(CardRuntime::Accounts) => self.accounts_pane(),
-            Some(CardRuntime::Automations) if self.commands.shown() => self.command_pane_view(),
+            Some(CardRuntime::Automations) if self.automation_ui.shows_commands() => {
+                self.command_pane_view()
+            }
             Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
             Some(CardRuntime::Work) if self.work_ui.shows_worktrees() => self
                 .worktrees_ui

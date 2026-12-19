@@ -677,7 +677,7 @@ impl Cagents {
             return;
         }
         if !self.pane_is_active(*card)
-            || self.commands.shown()
+            || self.automation_ui.shows_commands()
             || !self.workspace.is_in_viewport(*card)
         {
             return;
@@ -1096,7 +1096,6 @@ impl Cagents {
                 }
                 // Reading a historical receipt is not run attention retirement
                 // or a claim that this system condition still holds now.
-                self.commands_hidden();
                 let open = self.open_utility_card(CardKind::Automations);
                 Task::batch([open, self.activate_main_window(None)])
             }
@@ -1284,7 +1283,6 @@ impl Cagents {
                     ));
                     return self.activate_main_window(None);
                 }
-                self.commands_hidden();
                 let open = self.open_utility_card(CardKind::Automations);
                 let read = self.update_automation_ui(crate::automation_ui::Action::InspectRun(run));
                 Task::batch([open, read, self.activate_main_window(None)])

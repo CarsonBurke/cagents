@@ -929,7 +929,7 @@ impl Cagents {
             return "Agents";
         }
         // So is the Automations pane while it shows Commands.
-        if card.kind == CardKind::Automations && self.commands.shown() {
+        if card.kind == CardKind::Automations && self.automation_ui.shows_commands() {
             return "Commands";
         }
         if let CardKind::Browser(session) = &card.kind {

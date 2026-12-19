@@ -67,12 +67,14 @@ impl Cagents {
                     Message::ChatUi(chat_ui::Action::DismissCloseRefusal(target)),
                 )
             }),
-            CardRuntime::Automations => self.automation_ui.question().map(|(_, question)| {
-                (
-                    question,
-                    Message::AutomationUi(crate::automation_ui::Action::CancelConfirmation),
-                )
-            }),
+            CardRuntime::Automations if !self.automation_ui.shows_commands() => {
+                self.automation_ui.question().map(|(_, question)| {
+                    (
+                        question,
+                        Message::AutomationUi(crate::automation_ui::Action::CancelConfirmation),
+                    )
+                })
+            }
             _ => None,
         }
     }

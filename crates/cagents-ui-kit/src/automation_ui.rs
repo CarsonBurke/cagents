@@ -991,9 +991,11 @@ enum ListStatus {
 
 /// The pane's three peer views. A run opened from Automations or Run history
 /// stays inside it, so leaving the run returns there. Commands is drawn by
-/// [`crate::command_ui`], which heads it with the same [`section_tabs`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// [`crate::command_ui`], which heads it with the same [`section_tabs`], while
+/// [`State`] owns which section the pane currently shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
+    #[default]
     Automations,
     RunHistory,
     Commands,
@@ -1160,7 +1162,11 @@ pub struct State {
     history_status: HistoryStatus,
     history_next: Option<HistoryCursor>,
     history_refresh: Option<HistoryRefresh>,
-    all_history: bool,
+    /// Which of the Automations pane's three peer views is shown (#7937).
+    section: Section,
+    /// The non-Commands section (`Automations` or `RunHistory`) to return to
+    /// when leaving `Section::Commands` without picking an explicit section.
+    last_automation_section: Section,
     run: Option<RunDetail>,
     error: Option<String>,
     /// A command failure belongs to the user's action, not to later reads.
@@ -1193,6 +1199,71 @@ pub struct State {
 }
 
 impl State {
+    /// Which of the Automations pane's three peer views is shown (#7937).
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    /// Whether the Automations pane currently shows its Commands section.
+    pub fn shows_commands(&self) -> bool {
+        self.section == Section::Commands
+    }
+
+    /// Switches the Automations pane to its Commands section, remembering the
+    /// current non-Commands section to return to when leaving Commands.
+    pub fn show_commands(&mut self) {
+        if self.section != Section::Commands {
+            self.last_automation_section = self.section;
+            self.section = Section::Commands;
+        }
+    }
+
+    /// Leaves the Commands section back to whichever Automations view was
+    /// active before entering it (`Automations` or `RunHistory`).
+    pub fn leave_commands(&mut self) {
+        if self.section == Section::Commands {
+            self.section = match self.last_automation_section {
+                Section::RunHistory => Section::RunHistory,
+                Section::Automations | Section::Commands => Section::Automations,
+            };
+        }
+    }
+
+    fn set_section(&mut self, section: Section) {
+        if section != Section::Commands {
+            self.last_automation_section = section;
+        }
+        self.section = section;
+    }
+
+    /// Updates the underlying Automations view section (`Automations` or
+    /// `RunHistory`) without yanking the user away if `Section::Commands` is
+    /// currently visible.
+    fn set_automation_section(&mut self, section: Section) {
+        if self.shows_commands() {
+            self.last_automation_section = section;
+        } else {
+            self.set_section(section);
+        }
+    }
+
+    /// The underlying Automations section (`Automations` or `RunHistory`), even
+    /// while `Section::Commands` is shown over it.
+    fn automation_section(&self) -> Section {
+        if self.shows_commands() {
+            match self.last_automation_section {
+                Section::RunHistory => Section::RunHistory,
+                Section::Automations | Section::Commands => Section::Automations,
+            }
+        } else {
+            self.section
+        }
+    }
+
+    fn is_all_history(&self) -> bool {
+        self.section == Section::RunHistory
+    }
+
     /// Whether the receipt still displays the evidence captured by its explicit open.
     pub fn shows_run_read(&self, read: RunRead) -> bool {
         self.run.as_ref().and_then(RunRead::from_detail) == Some(read)
@@ -1228,7 +1299,8 @@ impl State {
     /// it may be out of date, and no read is in flight, nor an editor or a
     /// question open, which a read would wait for anyway.
     pub fn read_owed(&self) -> bool {
-        (self.changed || self.list_pages_owed)
+        !self.shows_commands()
+            && (self.changed || self.list_pages_owed)
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -1369,7 +1441,7 @@ impl State {
         self.selected = None;
         self.run = None;
         self.forget_lifecycle();
-        self.all_history = false;
+        self.set_section(Section::Automations);
         self.clear_error();
         self.notice = None;
         self.lifecycle_notice = Some(LifecycleNotice {
@@ -1657,8 +1729,13 @@ impl State {
 
     fn refresh_older_history(&mut self, newest: Option<HistoryKey>, more: bool) -> Option<Effect> {
         let scope = self.selected.as_ref().map(|automation| automation.id);
-        if (!self.all_history && scope.is_none()) || !more {
+        if (self.automation_section() != Section::RunHistory && scope.is_none()) || !more {
             self.history_refresh = None;
+            return None;
+        }
+        if self.shows_commands() {
+            self.history_refresh = None;
+            self.changed = true;
             return None;
         }
         let Some(newest) = newest else {
@@ -1771,7 +1848,9 @@ impl State {
         page: crate::automations::HistoryPage,
     ) {
         let current_scope = self.selected.as_ref().map(|automation| automation.id);
-        if current_scope != refresh.scope || (!self.all_history && current_scope.is_none()) {
+        if current_scope != refresh.scope
+            || (self.automation_section() != Section::RunHistory && current_scope.is_none())
+        {
             return;
         }
         let valid = self.valid_history_page(refresh.scope, before, &page);
@@ -1814,7 +1893,7 @@ impl State {
     /// Whether the selected automation's decisions are shown, so the
     /// application keeps the titles of the sessions they name current.
     pub fn shows_decisions(&self) -> bool {
-        self.decisions.is_some()
+        !self.shows_commands() && self.decisions.is_some()
     }
 
     pub fn set_session_titles(&mut self, titles: HashMap<crate::model::TerminalId, String>) {
@@ -1852,7 +1931,7 @@ impl State {
         if !std::mem::take(&mut self.list_owed)
             || self.selected.is_none()
             || self.run.is_some()
-            || self.all_history
+            || self.section != Section::Automations
             || self.draft.is_some()
             || self.confirmation.is_some()
         {
@@ -1865,6 +1944,10 @@ impl State {
     /// lifecycle receipts while shown, why the system paused it, then the
     /// list beside it.
     fn read_after_history(&mut self) -> Option<Effect> {
+        if self.shows_commands() {
+            self.changed = true;
+            return None;
+        }
         self.read_decisions()
             .or_else(|| self.read_after_decisions())
     }
@@ -2041,7 +2124,12 @@ impl State {
             ) if *sequence == expected && result.is_ok()
         );
         // Only a background read reads the list beside an open automation;
-        // anything the person does in between settles what it owed.
+        // anything the person does in between settles what it owed. Ignore
+        // Refresh/Tick while Commands is showing so they don't mutate pending
+        // state, errors, or confirmations behind Commands.
+        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
+            return None;
+        }
         if !matches!(action, Action::Tick | Action::Received { .. }) {
             self.list_owed = false;
         }
@@ -2087,7 +2175,8 @@ impl State {
     /// cause, which acknowledging its notice on opening would otherwise
     /// leave only in the Lifecycle list (#7955).
     fn read_pause_cause(&mut self) -> Option<Effect> {
-        if self.lifecycle_notice.is_some()
+        if self.shows_commands()
+            || self.lifecycle_notice.is_some()
             || self.discard_draft.is_some()
             || self.draft.is_some()
             || self.confirmation.is_some()
@@ -2158,9 +2247,29 @@ impl State {
     }
 
     fn apply(&mut self, action: Action) -> Option<Effect> {
-        // The application answers it before this view sees it.
         if matches!(action, Action::ShowCommands) {
+            self.show_commands();
             return None;
+        }
+        if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
+            return None;
+        }
+        // Switching back to an Automations view from Commands always reveals
+        // the Automations surface first so any retained draft, notice, or
+        // in-flight mutation is visible rather than hidden behind Commands.
+        // Supersede any stale non-mutating read started before entering
+        // Commands so the clicked tab takes effect cleanly.
+        if self.shows_commands()
+            && matches!(
+                action,
+                Action::Browse | Action::AllHistory | Action::Select(_)
+            )
+        {
+            self.leave_commands();
+            if self.pending.is_some_and(|(_, pending)| !pending.command()) {
+                self.pending = None;
+                self.changed = true;
+            }
         }
         if self.lifecycle_notice.is_some() {
             // This surface is historical only. Retained callbacks from the
@@ -2199,7 +2308,9 @@ impl State {
                 std::sync::Arc::try_unwrap(result).unwrap_or_else(|result| (*result).clone());
             if let Pending::RefreshHistory { scope } = pending {
                 let current_scope = self.selected.as_ref().map(|automation| automation.id);
-                if scope != current_scope || (scope.is_none() && !self.all_history) {
+                if scope != current_scope
+                    || (scope.is_none() && self.automation_section() != Section::RunHistory)
+                {
                     return None;
                 }
                 match &result {
@@ -2389,13 +2500,17 @@ impl State {
                     self.selected = Some(*automation);
                     if matches!(pending, Pending::Save) {
                         self.draft = None;
-                        self.all_history = false;
+                        self.set_automation_section(Section::Automations);
                         self.history.clear();
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
                         self.notice = Some(
                             "Saved. Review the launch settings before enabling or running.".into(),
                         );
+                    }
+                    if self.shows_commands() {
+                        self.changed = true;
+                        return None;
                     }
                     // The loaded page stays until this read succeeds, so a
                     // failed reload leaves the poll refreshing it in place.
@@ -2579,7 +2694,7 @@ impl State {
             // a user's draft, consent, or an in-flight mutation.
             self.selected = None;
             self.forget_lifecycle();
-            self.all_history = false;
+            self.set_section(Section::Automations);
             self.run = None;
             self.history.clear();
             self.history_next = None;
@@ -2614,7 +2729,7 @@ impl State {
             self.changed = true;
         }
         if matches!(action, Action::Tick) {
-            if self.draft.is_some() || self.confirmation.is_some() {
+            if self.shows_commands() || self.draft.is_some() || self.confirmation.is_some() {
                 return None;
             }
             self.pass_failed = false;
@@ -2627,7 +2742,7 @@ impl State {
             // beside it holds every automation rather than that one.
             if std::mem::take(&mut self.list_wanted)
                 && matches!(self.list_status, ListStatus::Unread)
-                && !self.all_history
+                && !self.is_all_history()
             {
                 return self.request(
                     Pending::RefreshList,
@@ -2650,7 +2765,7 @@ impl State {
                     Request::Show { id: automation.id },
                 );
             }
-            if self.all_history {
+            if self.is_all_history() {
                 return self.request(
                     Pending::RefreshHistory { scope: None },
                     Request::History {
@@ -2683,7 +2798,9 @@ impl State {
         }
         if matches!(
             action,
-            Action::New
+            Action::Browse
+                | Action::AllHistory
+                | Action::New
                 | Action::Select(_)
                 | Action::Edit
                 | Action::CancelEdit
@@ -2703,14 +2820,15 @@ impl State {
         self.confirmation = None;
         match action {
             Action::Browse => {
-                if self.selected.is_some() || self.run.is_some() || self.all_history {
+                if self.selected.is_some() || self.run.is_some() || self.is_all_history() {
                     self.notice = None;
                 }
+                self.draft = None;
                 self.run = None;
                 self.selected = None;
                 self.forget_lifecycle();
                 self.decisions = None;
-                self.all_history = false;
+                self.set_section(Section::Automations);
                 return self.request(
                     Pending::List { append: false },
                     Request::List {
@@ -2726,7 +2844,7 @@ impl State {
                         Request::ShowFiring { id: run.firing.id },
                     );
                 }
-                if self.all_history {
+                if self.is_all_history() {
                     return self.request(
                         Pending::History { append: false },
                         Request::History {
@@ -2822,12 +2940,12 @@ impl State {
             Action::Select(id) => {
                 if self.selected.as_ref().map(|automation| automation.id) != Some(id)
                     || self.run.is_some()
-                    || self.all_history
+                    || self.is_all_history()
                 {
                     self.notice = None;
                 }
                 self.draft = None;
-                self.all_history = false;
+                self.set_section(Section::Automations);
                 self.selected = None;
                 self.forget_lifecycle();
                 if self
@@ -3097,10 +3215,11 @@ impl State {
             }
             Action::History | Action::MoreHistory | Action::AllHistory => {
                 if matches!(action, Action::AllHistory) {
-                    if !self.all_history || self.selected.is_some() || self.run.is_some() {
+                    if !self.is_all_history() || self.selected.is_some() || self.run.is_some() {
                         self.notice = None;
                     }
-                    self.all_history = true;
+                    self.draft = None;
+                    self.set_section(Section::RunHistory);
                     self.history.clear();
                     self.history_next = None;
                     self.history_status = HistoryStatus::Unrequested;
@@ -3108,7 +3227,7 @@ impl State {
                     self.forget_lifecycle();
                     self.run = None;
                 }
-                if self.all_history || self.selected.is_some() {
+                if self.is_all_history() || self.selected.is_some() {
                     let append = matches!(action, Action::MoreHistory);
                     return self.request(
                         Pending::History { append },
@@ -3164,17 +3283,6 @@ impl State {
 
     pub fn view(&self) -> Element<'_, Action> {
         crate::ui_controls::responsive(move |size| self.view_layout(size)).into()
-    }
-
-    /// Which of the pane's views this state draws: Automations or Run
-    /// history, as Commands is the application's to swap in. A run keeps the
-    /// view it was opened from.
-    fn section(&self) -> Section {
-        if self.all_history {
-            Section::RunHistory
-        } else {
-            Section::Automations
-        }
     }
 
     /// What returns the view on screen to its root, while something is open
@@ -3410,7 +3518,7 @@ impl State {
         let list_failure = match &self.list_status {
             ListStatus::Failed(error)
                 if browsing
-                    && !self.all_history
+                    && !self.is_all_history()
                     && self.selected.is_none()
                     && self.rows.is_empty()
                     && !busy =>
@@ -3423,7 +3531,7 @@ impl State {
         let history_failure = match &self.history_status {
             HistoryStatus::Failed(error)
                 if browsing
-                    && (self.all_history || self.selected.is_some())
+                    && (self.is_all_history() || self.selected.is_some())
                     && self.history.is_empty() =>
             {
                 Some(error.as_str())
@@ -3536,7 +3644,7 @@ impl State {
             ));
         } else {
             if self.run.is_none() {
-                if !self.all_history {
+                if !self.is_all_history() {
                     let query = self.search.to_lowercase();
                     for row in self.rows.iter().filter(|row| {
                         row.name.to_lowercase().contains(&query)
@@ -3871,7 +3979,7 @@ impl State {
                 }) {
                     content = content.push(self.decisions_view(decisions, calendar, busy));
                 }
-                if self.selected.is_some() || self.all_history {
+                if self.selected.is_some() || self.is_all_history() {
                     if self.selected.is_some() {
                         content = content.push(crate::design::title("Run history"));
                     }
@@ -3895,13 +4003,13 @@ impl State {
                             None
                         }
                         HistoryStatus::Loaded if self.history.is_empty() => Some(
-                            crate::ui_controls::placeholder(if self.all_history {
+                            crate::ui_controls::placeholder(if self.is_all_history() {
                                 "No run history available"
                             } else {
                                 "No runs yet"
                             })
                             .icon(crate::ui_controls::Icon::History.handle())
-                            .detail(if self.all_history {
+                            .detail(if self.is_all_history() {
                                 "Runs of every automation appear here, newest first."
                             } else if self
                                 .selected
@@ -3920,7 +4028,7 @@ impl State {
                     if let Some(empty) = empty {
                         // History alone centers its state; under a selected
                         // automation it follows the details.
-                        if self.all_history {
+                        if self.is_all_history() {
                             scrolls = false;
                             content = content.push(empty);
                         } else {
@@ -3965,7 +4073,7 @@ impl State {
                                     "{}{} · {}{}",
                                     // Under one automation, its name would
                                     // repeat on every row.
-                                    if self.all_history {
+                                    if self.is_all_history() {
                                         format!("{} · ", firing.name)
                                     } else {
                                         String::new()

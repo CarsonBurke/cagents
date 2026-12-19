@@ -547,7 +547,7 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
         assert!(state.pending.is_none());
     }
     let empty = State {
-        all_history: true,
+        section: Section::RunHistory,
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -623,7 +623,7 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
     let mut newer = history_firing(100, FiringState::Running);
     newer.automation = selected.id;
     let mut state = State {
-        all_history: true,
+        section: Section::RunHistory,
         rows: vec![selected.summary(Some(loaded.state))],
         history: vec![loaded.clone()],
         history_status: HistoryStatus::Loaded,
@@ -1356,7 +1356,7 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
     // the root leaves for the list.
     let mut owner = automation();
     owner.id = firing.automation;
-    state.all_history = false;
+    state.set_section(Section::Automations);
     state.selected = Some(owner);
     state.run = Some(detail.clone());
     assert_eq!(selected(&state, false), Section::Automations);
@@ -1370,7 +1370,84 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
         state.update(Section::RunHistory.enter()),
         Some(Effect::Request { .. })
     ));
-    assert!(state.selected.is_none() && state.all_history);
+    assert!(state.selected.is_none() && state.section() == Section::RunHistory);
+}
+
+#[test]
+fn commands_section_suppresses_automation_polls_and_returns_to_prior_section() {
+    let mut state = State {
+        changed: true,
+        ..Default::default()
+    };
+    assert_eq!(state.section(), Section::Automations);
+    assert!(!state.shows_commands());
+    assert!(state.read_owed());
+
+    // Enter Run history, then Commands.
+    let _ = state.update(Action::AllHistory);
+    state.pending = None;
+    assert_eq!(state.section(), Section::RunHistory);
+
+    assert!(state.update(Action::ShowCommands).is_none());
+    assert_eq!(state.section(), Section::Commands);
+    assert!(state.shows_commands());
+    assert!(
+        !state.read_owed(),
+        "Commands suppresses background automation polls"
+    );
+    assert!(state.update(Action::Tick).is_none());
+    assert!(state.update(Action::Refresh).is_none());
+
+    // Leaving Commands without picking a specific tab returns to Run history.
+    state.leave_commands();
+    assert_eq!(state.section(), Section::RunHistory);
+    assert!(!state.shows_commands());
+
+    // Re-entering Commands with a dirty draft still leaves Commands when
+    // Browse, AllHistory, or Select arrives, opening the discard-draft dialog
+    // instead of corrupting the draft behind Commands.
+    state.set_section(Section::Automations);
+    let _ = state.update(Action::New);
+    let _ = state.update(Action::Field(Field::Name, "Nightly".into()));
+    assert!(state.draft_dirty());
+    state.show_commands();
+    assert!(state.shows_commands());
+    let _ = state.update(Action::AllHistory);
+    assert!(!state.shows_commands());
+    assert!(state.draft_dialog_open());
+    assert_eq!(state.section(), Section::Automations);
+
+    // Refresh while on Commands does not clear an open error or confirmation.
+    let mut guarded = State {
+        error: Some("Save failed".into()),
+        error_is_command: true,
+        ..Default::default()
+    };
+    guarded.show_commands();
+    assert!(guarded.update(Action::Refresh).is_none());
+    assert_eq!(guarded.error.as_deref(), Some("Save failed"));
+
+    // Completing an in-flight Pending::Save while the user is on Commands
+    // does not yank them out of Commands and defers history reads via `changed`.
+    let saved = automation();
+    let mut saving = State {
+        section: Section::Commands,
+        last_automation_section: Section::RunHistory,
+        pending: Some((7, Pending::Save)),
+        ..Default::default()
+    };
+    assert!(
+        saving
+            .update(Action::Received {
+                sequence: 7,
+                result: std::sync::Arc::new(Ok(Response::Automation(Box::new(saved)))),
+            })
+            .is_none()
+    );
+    assert!(saving.shows_commands());
+    assert!(saving.changed);
+    saving.leave_commands();
+    assert_eq!(saving.section(), Section::Automations);
 }
 
 #[test]
@@ -1820,7 +1897,7 @@ fn a_run_trail_never_leaves_run_history_or_links_an_automation_it_cannot_show() 
     // Opened from Run history: the automation may have been removed, and
     // the loaded page must survive, so the name is not a way out.
     let mut state = State {
-        all_history: true,
+        section: Section::RunHistory,
         history: vec![detail.firing.clone()],
         history_status: HistoryStatus::Loaded,
         run: Some(detail.clone()),
@@ -1833,7 +1910,7 @@ fn a_run_trail_never_leaves_run_history_or_links_an_automation_it_cannot_show() 
         buttons(&state, 900.0)
     );
     // Opened from an alert with no list behind it: unknown, so unlinked.
-    state.all_history = false;
+    state.set_section(Section::Automations);
     state.history.clear();
     assert!(!links_name(&state), "{:?}", buttons(&state, 900.0));
     // A listed automation can be shown.
@@ -1870,7 +1947,7 @@ fn the_current_tab_returns_to_its_view_from_anything_open_beneath_it() {
         tab(&state, "Back to the automation list"),
         "a run is left through its tab"
     );
-    state.all_history = true;
+    state.set_section(Section::RunHistory);
     assert!(tab(&state, "Back to Run history"));
 }
 
@@ -1951,7 +2028,7 @@ fn a_long_name_gives_up_width_before_the_trail_around_it() {
     owner.definition.name =
         "Summarize every pull request opened against the release branch overnight".to_owned();
     let state = State {
-        all_history: true,
+        section: Section::RunHistory,
         run: Some(run_of(&owner)),
         ..Default::default()
     };
@@ -2181,7 +2258,7 @@ fn background_history_refresh_preserves_older_pages_and_updates_active_rows() {
             id: older.id,
         };
         let mut state = State {
-            all_history: true,
+            section: Section::RunHistory,
             history: vec![newest.clone(), older.clone()],
             history_next: Some(cursor.clone()),
             history_status: HistoryStatus::Loaded,
@@ -2261,7 +2338,7 @@ fn background_new_runs_join_the_top_and_keep_the_older_pages_beneath() {
         id: original.last().unwrap().id,
     };
     let mut state = State {
-        all_history: true,
+        section: Section::RunHistory,
         history: original.clone(),
         history_next: Some(cursor.clone()),
         history_status: HistoryStatus::Loaded,
@@ -2350,7 +2427,7 @@ fn background_new_runs_join_the_top_and_keep_the_older_pages_beneath() {
 fn an_initially_empty_history_can_populate_one_bounded_page_automatically() {
     use crate::automations::{FiringState, HistoryPage};
     let mut state = State {
-        all_history: true,
+        section: Section::RunHistory,
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -2428,7 +2505,7 @@ fn all_automation_history_is_independent_of_current_definition_selection() {
         panic!("global history request expected")
     };
     assert!(state.selected.is_none());
-    assert!(state.all_history);
+    assert_eq!(state.section(), Section::RunHistory);
     state.pending = None;
     assert!(matches!(
         state.update(Action::Tick),
@@ -3568,7 +3645,7 @@ fn a_pane_left_open_keeps_a_bounded_history() {
             .map(|i| history_firing(10_000 + i, FiringState::Succeeded))
             .collect::<Vec<_>>();
         let mut state = State {
-            all_history: true,
+            section: Section::RunHistory,
             history: loaded.clone(),
             history_next: Some(history_cursor(history_key(loaded.last().unwrap()))),
             history_status: HistoryStatus::Loaded,

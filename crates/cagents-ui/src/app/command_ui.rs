@@ -20,16 +20,10 @@ pub(super) struct Commands {
     stale: bool,
     reading_proposals: bool,
     stale_proposals: bool,
-    /// Whether the Automations pane shows its Commands view.
-    shown: bool,
     pub(super) pane: crate::command_ui::State,
 }
 
 impl Commands {
-    pub(super) fn shown(&self) -> bool {
-        self.shown
-    }
-
     pub(super) fn find(&self, id: uuid::Uuid) -> Option<&Summary> {
         self.rows.iter().find(|row| row.id == id)
     }
@@ -254,10 +248,7 @@ impl Cagents {
             Some(Effect::Run(command)) => self.start_command_run(
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),
-            Some(Effect::Show(section)) => {
-                self.commands_hidden();
-                self.update_automation_ui(section.enter())
-            }
+            Some(Effect::Show(section)) => self.update_automation_ui(section.enter()),
             Some(Effect::Reload) => {
                 self.commands.catalog = Catalog::Reading;
                 let _ = self
@@ -273,7 +264,7 @@ impl Cagents {
     /// Shows the Automations pane on its Commands view, opening the pane if
     /// it is closed.
     pub(super) fn show_commands(&mut self) -> Task<Message> {
-        self.commands.shown = true;
+        self.automation_ui.show_commands();
         self.refresh_command_choices();
         let _ = self
             .commands
@@ -288,11 +279,6 @@ impl Cagents {
             self.update_commands(Action::Changed)
         };
         Task::batch([open, read])
-    }
-
-    /// The Automations pane goes back to its own views.
-    pub(super) fn commands_hidden(&mut self) {
-        self.commands.shown = false;
     }
 
     /// Opens the Commands view on a new command's editor.

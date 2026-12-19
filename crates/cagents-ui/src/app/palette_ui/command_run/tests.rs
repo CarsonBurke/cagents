@@ -228,7 +228,10 @@ fn shift_enter_edits_the_selected_command_instead_of_running_it() {
     assert!(app.palette_key_event(&shift_enter).is_some());
     assert!(app.palette.query.is_none(), "the palette closes");
     assert!(app.palette.command_run.is_none(), "nothing ran");
-    assert!(app.commands.shown(), "the Commands view opens on it");
+    assert!(
+        app.automation_ui.shows_commands(),
+        "the Commands view opens on it"
+    );
 }
 
 #[test]
@@ -489,7 +492,10 @@ fn shift_enter_in_the_search_field_edits_the_selected_command() {
         enter_press(keyboard::Modifiers::SHIFT),
     );
     assert!(app.palette.command_run.is_none(), "nothing ran");
-    assert!(app.commands.shown(), "the Commands view opens on it");
+    assert!(
+        app.automation_ui.shows_commands(),
+        "the Commands view opens on it"
+    );
 }
 
 #[test]
@@ -503,7 +509,7 @@ fn a_captured_enter_the_field_did_not_answer_chooses_nothing() {
             captured: true,
         }));
         assert!(app.palette.command_run.is_none(), "nothing ran");
-        assert!(!app.commands.shown(), "nothing was edited");
+        assert!(!app.automation_ui.shows_commands(), "nothing was edited");
         assert!(app.palette_shows_commands(), "the commands stay open");
     }
 }
@@ -642,7 +648,10 @@ fn shift_enter_on_a_focused_row_edits_its_command_instead_of_running_it() {
         enter_press(keyboard::Modifiers::SHIFT),
     );
     assert!(app.palette.command_run.is_none(), "nothing ran");
-    assert!(app.commands.shown(), "the Commands view opens");
+    assert!(
+        app.automation_ui.shows_commands(),
+        "the Commands view opens"
+    );
     assert_eq!(
         app.commands.pane.open_command(),
         Some(triage.id),
