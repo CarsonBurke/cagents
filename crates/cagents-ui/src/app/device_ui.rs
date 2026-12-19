@@ -168,6 +168,16 @@ pub(super) struct State {
     pub(super) probe: LostProbe,
 }
 
+impl State {
+    /// Clears per-project disconnection and probe-backoff tracking when a
+    /// project leaves the window.
+    pub(super) fn forget_project(&mut self, project: ProjectId) {
+        self.disconnected.remove(&project);
+        self.probe.forget(project);
+        self.probe.retain(&self.disconnected);
+    }
+}
+
 /// The notice a project's read raises when it loses the connection.
 fn lost_read_notice(project: &str, reason: &str) -> String {
     format!("Couldn’t read project {project}: {reason}")
@@ -329,6 +339,10 @@ impl LostProbe {
     /// Forgets what is kept for projects no longer lost.
     fn retain(&mut self, lost: &HashSet<ProjectId>) {
         self.benched.retain(|project, _| lost.contains(project));
+        self.reading.retain(|project, _| lost.contains(project));
+        if self.last.is_some_and(|project| !lost.contains(&project)) {
+            self.last = None;
+        }
         if lost.is_empty() {
             self.at = None;
             self.failures = 0;

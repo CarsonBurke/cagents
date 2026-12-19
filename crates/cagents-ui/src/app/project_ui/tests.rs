@@ -4535,3 +4535,83 @@ fn deletion_dialog_names_the_kept_branch_and_none_for_a_detached_head() {
     row.detached = true;
     assert_eq!(app.worktree_retained_branch(&target), None);
 }
+
+#[test]
+fn teardown_project_runtime_clears_per_project_caches_and_preserves_other_projects() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let doomed = ProjectId::new();
+    let survivor = ProjectId::new();
+    let repo = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+
+    let doomed_refresh = CancellationToken::new();
+    let survivor_refresh = CancellationToken::new();
+    let doomed_pr = CancellationToken::new();
+    let survivor_pr = CancellationToken::new();
+
+    app.refresh_ui
+        .projects
+        .insert(doomed, doomed_refresh.clone());
+    app.refresh_ui
+        .projects
+        .insert(survivor, survivor_refresh.clone());
+    app.refresh_ui.schedule_remote_started(doomed);
+    app.github_availability.insert(
+        doomed,
+        GitHubAvailability::Failed {
+            detail: "offline".into(),
+        },
+    );
+    app.github_availability.insert(
+        survivor,
+        GitHubAvailability::Failed {
+            detail: "offline".into(),
+        },
+    );
+    app.device_ui.disconnected.insert(doomed);
+    app.device_ui.probe.reading(doomed, Instant::now());
+    app.device_ui.probe.lost(doomed, Instant::now());
+    app.review_repositories.insert(doomed, repo.clone());
+    app.review_repositories.insert(survivor, repo);
+    app.repository_generations.insert(doomed, 7);
+    app.repository_generations.insert(survivor, 9);
+    app.repository_pr_cancellations
+        .insert(doomed, doomed_pr.clone());
+    app.repository_pr_cancellations
+        .insert(survivor, survivor_pr.clone());
+    app.channel_ui
+        .retired_worktree_projects
+        .insert(PathBuf::from("/tmp/doomed-wt"), doomed);
+    app.channel_ui
+        .retired_worktree_projects
+        .insert(PathBuf::from("/tmp/survivor-wt"), survivor);
+
+    app.teardown_project_runtime(doomed);
+
+    assert!(doomed_refresh.is_cancelled());
+    assert!(doomed_pr.is_cancelled());
+    assert!(!survivor_refresh.is_cancelled());
+    assert!(!survivor_pr.is_cancelled());
+    assert!(!app.refresh_ui.projects.contains_key(&doomed));
+    assert!(app.refresh_ui.projects.contains_key(&survivor));
+    assert!(!app.github_availability.contains_key(&doomed));
+    assert!(app.github_availability.contains_key(&survivor));
+    assert!(!app.device_ui.disconnected.contains(&doomed));
+    assert!(app.device_ui.probe.due_at().is_none());
+    assert!(!app.review_repositories.contains_key(&doomed));
+    assert!(app.review_repositories.contains_key(&survivor));
+    assert!(!app.repository_generations.contains_key(&doomed));
+    assert_eq!(app.repository_generations.get(&survivor), Some(&9));
+    assert!(!app.repository_pr_cancellations.contains_key(&doomed));
+    assert!(app.repository_pr_cancellations.contains_key(&survivor));
+    assert!(
+        !app.channel_ui
+            .retired_worktree_projects
+            .contains_key(Path::new("/tmp/doomed-wt"))
+    );
+    assert_eq!(
+        app.channel_ui
+            .retired_worktree_projects
+            .get(Path::new("/tmp/survivor-wt")),
+        Some(&survivor)
+    );
+}

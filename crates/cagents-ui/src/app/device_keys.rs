@@ -46,7 +46,6 @@ impl ProjectDevices {
         self.0.is_empty()
     }
 
-    #[allow(dead_code, reason = "used when a window shows several devices (#5592)")]
     pub(super) fn forget(&mut self, project: ProjectId) {
         self.0.remove(&project);
     }
