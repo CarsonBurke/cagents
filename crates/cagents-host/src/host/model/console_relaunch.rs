@@ -43,7 +43,7 @@ impl ConsoleRelaunch {
             || self.closed_holder.terminal != self.source.id
             || self.console.id != self.source.id
             || self.target.id != self.source.id
-            || self.source.launch.provider != crate::agent::Provider::Claude
+            || !crate::chat::runtime::supports_retained_json_lines(self.source.launch.provider)
             || !self.source.native_continuity.is_supported_retained_actor()
             || crate::agent_execution::console_agent(&self.console.launch) != Some(self.agent)
             || recipe != self.target.launch
@@ -228,7 +228,7 @@ impl Registry {
         let agent: Agent = self.agent(intent.agent)?;
         if agent.closed
             || agent.spec.surface != Surface::Terminal
-            || agent.spec.provider != crate::agent::Provider::Claude
+            || agent.spec.provider != intent.source.launch.provider
             || agent.console.as_ref() != Some(&intent.console)
             || !agent.session.as_ref().is_some_and(|s| retained.contains(s))
         {

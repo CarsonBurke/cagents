@@ -80,7 +80,7 @@ pub fn retained_continuity(provider: crate::agent::Provider) -> chat::NativeCont
 }
 
 /// Whether `provider` requires UUID-formatted conversation session IDs.
-pub(super) fn requires_uuid_session_id(provider: crate::agent::Provider) -> bool {
+pub fn requires_uuid_session_id(provider: crate::agent::Provider) -> bool {
     matches!(
         provider,
         crate::agent::Provider::Claude

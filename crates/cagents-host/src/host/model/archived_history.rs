@@ -60,7 +60,7 @@ impl Registry {
             || ownership.owner() != retirement.owner()
             || &ownership.owner().boot != boot
             || source != retirement.source()
-            || source.launch.provider != crate::agent::Provider::Claude
+            || !crate::chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.id != ownership.source().id
             || source.launch != ownership.source().launch
             || source.terminal.is_some()
@@ -82,7 +82,7 @@ impl Registry {
             })
             || retirement.confirmed_session().is_none()
             || retirement.confirmed_session() != source.launch.session_id.as_deref()
-            || ownership.scope().is_err()
+            || (source.launch.provider != crate::agent::Provider::Omp && ownership.scope().is_err())
             || ownership.scope() != retirement.scope()
         {
             return Ok(None);
