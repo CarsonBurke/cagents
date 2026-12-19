@@ -568,6 +568,10 @@ impl Cagents {
             Ok(Some(surface)) if current => {
                 self.terminal_recovery.retained_outputs.remove(&terminal);
                 let previous = self.card_keyboard_focus(card);
+                let _ = surface.set_theme(
+                    self.effective_terminal_theme(),
+                    self.settings.terminal_minimum_contrast,
+                );
                 self.cards.insert(card, CardRuntime::Terminal(surface));
                 let mut tasks = vec![self.drain_terminal(card, 0)];
                 // If the relaunch button held focus, give it to the screen so

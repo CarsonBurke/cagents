@@ -477,9 +477,10 @@ impl Cagents {
     }
 
     pub(super) fn apply_terminal_theme(&mut self, theme: crate::terminal::TerminalTheme) {
+        let minimum_contrast = self.settings.terminal_minimum_contrast;
         for runtime in self.cards.values() {
             if let CardRuntime::Terminal(surface) = runtime
-                && let Err(error) = surface.set_theme(theme)
+                && let Err(error) = surface.set_theme(theme, minimum_contrast)
             {
                 self.status = Some(TransientNotice::error(format!(
                     "Could not apply terminal theme: {error}"
@@ -846,7 +847,9 @@ impl Cagents {
         {
             // Also re-applies the terminal theme.
             tasks.push(self.synchronize_appearance(previous.ui_scale));
-        } else if previous.terminal_theme != self.settings.terminal_theme {
+        } else if previous.terminal_theme != self.settings.terminal_theme
+            || previous.terminal_minimum_contrast != self.settings.terminal_minimum_contrast
+        {
             self.synchronize_terminal_theme();
         }
         // A named app theme colours code under Match app, so changing the app

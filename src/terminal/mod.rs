@@ -19,7 +19,8 @@ mod startup;
 mod theme;
 mod types;
 pub use theme::{
-    LegibleInk, MINIMUM_TEXT_CONTRAST, PaneColors, TerminalPalette, TerminalTheme, ThemeColor,
+    ENHANCED_TEXT_CONTRAST, FAINT_ALPHA, LegibleInk, MINIMUM_TEXT_CONTRAST, PaneColors,
+    TerminalMinimumContrast, TerminalPalette, TerminalTheme, ThemeColor,
 };
 
 /// Raw PTY bytes retained per terminal transcript. Full-screen apps repaint

@@ -69,13 +69,23 @@ fn scrollback_options_keep_legacy_json_and_positional_wire_bytes() {
         let decoded: TerminalSpawnOptions =
             serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
         assert_eq!(decoded.max_scrollback_bytes, budget);
+        assert_eq!(
+            decoded.minimum_contrast,
+            crate::terminal::TerminalMinimumContrast::Standard
+        );
         let mut old_frame = Vec::new();
         write_frame(&mut old_frame, &legacy).unwrap();
         let mut new_frame = Vec::new();
-        write_frame(&mut new_frame, &decoded).unwrap();
+        encoding_for(TERMINAL_MINIMUM_CONTRAST - 1, || {
+            write_frame(&mut new_frame, &decoded)
+        })
+        .unwrap();
         assert_eq!(old_frame, new_frame);
         assert_eq!(
-            read_frame::<TerminalSpawnOptions>(&mut Cursor::new(&old_frame)).unwrap(),
+            decoding_from(TERMINAL_MINIMUM_CONTRAST - 1, || {
+                read_frame::<TerminalSpawnOptions>(&mut Cursor::new(&old_frame))
+            })
+            .unwrap(),
             Some(decoded)
         );
         assert_eq!(

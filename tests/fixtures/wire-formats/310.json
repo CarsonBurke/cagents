@@ -6,6 +6,46 @@
     "Container": "cagents::terminal::ipc::types::ServerEnvelope"
   },
   "containers": {
+    "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw": {
+      "Struct": [
+        [
+          "0",
+          "U16"
+        ],
+        [
+          "1",
+          "U16"
+        ],
+        [
+          "2",
+          "U32"
+        ],
+        [
+          "3",
+          "U32"
+        ],
+        [
+          "4",
+          "U64"
+        ],
+        [
+          "5",
+          "Bool"
+        ],
+        [
+          "6",
+          {
+            "Container": "cagents::terminal::theme::TerminalTheme"
+          }
+        ],
+        [
+          "7",
+          {
+            "Container": "cagents::terminal::theme::TerminalMinimumContrast"
+          }
+        ]
+      ]
+    },
     "cagents::account::Account": {
       "Struct": [
         [
@@ -12650,7 +12690,7 @@
               [
                 "options",
                 {
-                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
+                  "Container": "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw"
                 }
               ]
             ]
@@ -12903,6 +12943,12 @@
                 "theme",
                 {
                   "Container": "cagents::terminal::theme::TerminalTheme"
+                }
+              ],
+              [
+                "minimum_contrast",
+                {
+                  "Container": "cagents::terminal::theme::TerminalMinimumContrast"
                 }
               ]
             ]
@@ -13557,7 +13603,7 @@
               [
                 "options",
                 {
-                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
+                  "Container": "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw"
                 }
               ]
             ]
@@ -14328,7 +14374,7 @@
               [
                 "options",
                 {
-                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
+                  "Container": "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw"
                 }
               ]
             ]
@@ -17313,40 +17359,6 @@
         ]
       ]
     },
-    "cagents::terminal::ipc::types::TerminalSpawnOptions": {
-      "Struct": [
-        [
-          "0",
-          "U16"
-        ],
-        [
-          "1",
-          "U16"
-        ],
-        [
-          "2",
-          "U32"
-        ],
-        [
-          "3",
-          "U32"
-        ],
-        [
-          "4",
-          "U64"
-        ],
-        [
-          "5",
-          "Bool"
-        ],
-        [
-          "6",
-          {
-            "Container": "cagents::terminal::theme::TerminalTheme"
-          }
-        ]
-      ]
-    },
     "cagents::terminal::ipc::types::TerminalVisibility": {
       "Enum": [
         [
@@ -17460,6 +17472,22 @@
         [
           "bracketed_paste",
           "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::theme::TerminalMinimumContrast": {
+      "Enum": [
+        [
+          "off",
+          "Unit"
+        ],
+        [
+          "standard",
+          "Unit"
+        ],
+        [
+          "high",
+          "Unit"
         ]
       ]
     },

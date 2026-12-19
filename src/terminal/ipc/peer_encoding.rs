@@ -265,6 +265,14 @@ pub fn before_agent_names<T>(_: &T) -> bool {
 /// such a firing as one started by hand, as the registry's downgrade keeps it.
 pub const AUTOMATION_TRIGGERS: u16 = 305;
 
+/// `TerminalSpawnOptions` and `ClientRequest::SetTheme` carry the user's
+/// `minimum_contrast` setting so the terminal host enforces Off, 3:1, or 4.5:1.
+pub const TERMINAL_MINIMUM_CONTRAST: u16 = 310;
+
+pub fn before_terminal_minimum_contrast<T>(_: &T) -> bool {
+    encoding_before(TERMINAL_MINIMUM_CONTRAST)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -1255,5 +1263,57 @@ mod tests {
         assert!(!decoding_before(PATCH_LINE_ORIGIN));
         // Encoding for an older client is a separate scope.
         encoding_for(older, || assert!(!decoding_before(PATCH_LINE_ORIGIN)));
+    }
+
+    #[test]
+    fn terminal_minimum_contrast_crosses_protocol_310_in_both_directions() {
+        use super::super::{ClientRequest, TerminalSpawnOptions};
+        use crate::model::TerminalId;
+        use crate::terminal::{TerminalMinimumContrast, TerminalTheme};
+
+        let older = TERMINAL_MINIMUM_CONTRAST - 1;
+        let options = TerminalSpawnOptions {
+            minimum_contrast: TerminalMinimumContrast::High,
+            ..TerminalSpawnOptions::default()
+        };
+        let older_bytes = encoding_for(older, || postcard::to_stdvec(&(&options, 9u8)).unwrap());
+        let current_bytes = postcard::to_stdvec(&(&options, 9u8)).unwrap();
+        assert_ne!(older_bytes, current_bytes);
+        let decoded_older: (TerminalSpawnOptions, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_bytes)).unwrap();
+        assert_eq!(
+            decoded_older.0.minimum_contrast,
+            TerminalMinimumContrast::Standard
+        );
+        assert_eq!(decoded_older.1, 9);
+        let decoded_current: (TerminalSpawnOptions, u8) =
+            postcard::from_bytes(&current_bytes).unwrap();
+        assert_eq!(
+            decoded_current.0.minimum_contrast,
+            TerminalMinimumContrast::High
+        );
+        assert_eq!(decoded_current.1, 9);
+
+        let request = ClientRequest::SetTheme {
+            terminal_id: TerminalId::new(),
+            theme: TerminalTheme::Light,
+            minimum_contrast: TerminalMinimumContrast::Off,
+        };
+        let older_req = encoding_for(older, || postcard::to_stdvec(&(&request, 5u8)).unwrap());
+        let current_req = postcard::to_stdvec(&(&request, 5u8)).unwrap();
+        assert_ne!(older_req, current_req);
+        let decoded_older_req: (ClientRequest, u8) =
+            decoding_from(older, || postcard::from_bytes(&older_req)).unwrap();
+        assert!(matches!(
+            decoded_older_req.0,
+            ClientRequest::SetTheme {
+                theme: TerminalTheme::Light,
+                minimum_contrast: TerminalMinimumContrast::Standard,
+                ..
+            }
+        ));
+        assert_eq!(decoded_older_req.1, 5);
+        let decoded_current_req: (ClientRequest, u8) = postcard::from_bytes(&current_req).unwrap();
+        assert_eq!(decoded_current_req, (request, 5));
     }
 }

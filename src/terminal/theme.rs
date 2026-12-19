@@ -165,8 +165,10 @@ mod tests {
         for (name, palette) in presets.chain(panes) {
             let mut ink = LegibleInk::default();
             for (index, color) in palette.ansi.into_iter().enumerate() {
-                let drawn =
-                    ThemeColor::from(ink.ink("x", color.into(), palette.background.into(), true));
+                let (drawn_rgb, faint) =
+                    ink.ink("x", color.into(), palette.background.into(), true, false);
+                assert!(!faint);
+                let drawn = ThemeColor::from(drawn_rgb);
                 let had = color.contrast(palette.background);
                 let reached = drawn.contrast(palette.background);
                 if had >= MINIMUM_TEXT_CONTRAST {
@@ -191,12 +193,17 @@ mod tests {
         // blue-gray hue as they are lifted.
         let dark = TerminalTheme::Dark.palette();
         for slot in [0, 8] {
-            let drawn = ThemeColor::from(LegibleInk::default().ink(
-                "x",
-                dark.ansi[slot].into(),
-                dark.background.into(),
-                true,
-            ));
+            let drawn = ThemeColor::from(
+                LegibleInk::default()
+                    .ink(
+                        "x",
+                        dark.ansi[slot].into(),
+                        dark.background.into(),
+                        true,
+                        false,
+                    )
+                    .0,
+            );
             let (r, g, b) = drawn.rgb();
             assert!(b > g && g > r, "{drawn:?}");
             assert!(drawn.contrast(dark.background) >= MINIMUM_TEXT_CONTRAST);
@@ -212,13 +219,16 @@ mod tests {
         let black = rgb(dark.ansi[0].0);
         let yellow = rgb(dark.ansi[3].0);
         let mut ink = LegibleInk::default();
-        assert_eq!(ink.ink("x", black, yellow, true), black);
+        assert_eq!(ink.ink("x", black, yellow, true, false), (black, false));
         // White text on a black bar reads against the bar, not the screen.
         let white = rgb(dark.ansi[15].0);
-        assert_eq!(ink.ink("x", white, black, true), white);
+        assert_eq!(ink.ink("x", white, black, true, false), (white, false));
         // The cache answers for the pair it was asked about only.
-        assert_ne!(ink.ink("x", black, rgb(dark.background.0), true), black);
-        assert_eq!(ink.ink("x", black, yellow, true), black);
+        assert_ne!(
+            ink.ink("x", black, rgb(dark.background.0), true, false).0,
+            black
+        );
+        assert_eq!(ink.ink("x", black, yellow, true, false), (black, false));
     }
 
     #[test]
@@ -226,7 +236,17 @@ mod tests {
         let (black, background) = (rgb(0x3b4252), rgb(0x101010));
         let mut ink = LegibleInk::default();
         for text in ["\u{2500}", "\u{2580}", "\u{2588}", "\u{e0b0}", "\u{1fb00}"] {
-            assert_eq!(ink.ink(text, black, background, true), black, "{text:?}");
+            assert_eq!(
+                ink.ink(text, black, background, true, false),
+                (black, false),
+                "{text:?}"
+            );
+            // Faint box-drawing line art keeps its designed color and faint alpha.
+            assert_eq!(
+                ink.ink(text, black, background, true, true),
+                (black, true),
+                "faint {text:?}"
+            );
         }
         // A space or an empty cell is lifted with the text around it, so a
         // selection, drawn in the foreground, stays one color across the
@@ -240,13 +260,96 @@ mod tests {
             "\u{e0a0}",
             "\u{1fbf7}",
         ] {
-            assert_ne!(ink.ink(text, black, background, true), black, "{text:?}");
+            assert_ne!(
+                ink.ink(text, black, background, true, false).0,
+                black,
+                "{text:?}"
+            );
         }
         // Text a program drew in its background's own color was hidden on
         // purpose; a theme color that is its background, as Solarized
         // Dark's bright black is, still reads.
-        assert_eq!(ink.ink("~", background, background, false), background);
-        assert_ne!(ink.ink("~", background, background, true), background);
+        assert_eq!(
+            ink.ink("~", background, background, false, false),
+            (background, false)
+        );
+        assert_ne!(
+            ink.ink("~", background, background, true, false).0,
+            background
+        );
+    }
+
+    #[test]
+    fn minimum_contrast_levels_dim_text_and_box_drawing() {
+        let dark_bg = rgb(0x101010);
+        let dark_fg = rgb(0xd8d8d8);
+        let faint_inlay = rgb(0x4c566a);
+        let light_bg = rgb(0xffffff);
+        let light_fg = rgb(0x24292f);
+
+        // Off preserves exact foreground colors and faint alpha untouched.
+        let mut off = LegibleInk::new(TerminalMinimumContrast::Off);
+        assert_eq!(
+            off.ink("x", faint_inlay, dark_bg, false, false),
+            (faint_inlay, false)
+        );
+        assert_eq!(off.ink("x", dark_fg, dark_bg, true, true), (dark_fg, true));
+        assert_eq!(
+            off.ink("\u{2500}", faint_inlay, dark_bg, true, true),
+            (faint_inlay, true)
+        );
+
+        // 3:1 (Standard) lifts faint truecolor and SGR 2 dim text to >= 3.0,
+        // composites dim text into opaque RGB (faint = false), and leaves
+        // already-legible dim text visibly dimmed without over-lifting.
+        let mut std_ink = LegibleInk::new(TerminalMinimumContrast::Standard);
+        let (inlay_std, inlay_faint) = std_ink.ink("x", faint_inlay, dark_bg, false, false);
+        assert!(!inlay_faint);
+        assert!(ThemeColor::from(inlay_std).contrast(dark_bg.into()) >= MINIMUM_TEXT_CONTRAST);
+
+        let (dim_dark_std, keep_faint) = std_ink.ink("x", dark_fg, dark_bg, true, true);
+        assert!(!keep_faint);
+        let full_dark_contrast = ThemeColor::from(dark_fg).contrast(dark_bg.into());
+        let dim_dark_contrast = ThemeColor::from(dim_dark_std).contrast(dark_bg.into());
+        assert_eq!(dim_dark_std, blend_faint(dark_fg, dark_bg));
+        assert!(
+            dim_dark_contrast >= MINIMUM_TEXT_CONTRAST
+                && dim_dark_contrast < full_dark_contrast * 0.6,
+            "dim dark text should stay visibly dimmer than full foreground: {dim_dark_contrast} vs {full_dark_contrast}"
+        );
+
+        let (dim_inlay_std, keep_faint) = std_ink.ink("x", faint_inlay, dark_bg, false, true);
+        assert!(!keep_faint);
+        assert!(ThemeColor::from(dim_inlay_std).contrast(dark_bg.into()) >= MINIMUM_TEXT_CONTRAST);
+
+        // 4.5:1 (High) reaches >= 4.5 even for SGR 2 dim text on pure white
+        // light backgrounds where 50% alpha alone could never exceed ~3.95:1.
+        let mut high = LegibleInk::new(TerminalMinimumContrast::High);
+        for (fg, bg) in [
+            (faint_inlay, dark_bg),
+            (dark_fg, dark_bg),
+            (light_fg, light_bg),
+        ] {
+            for faint in [false, true] {
+                let (drawn, keep_faint) = high.ink("x", fg, bg, true, faint);
+                assert!(!keep_faint);
+                let reached = ThemeColor::from(drawn).contrast(bg.into());
+                assert!(
+                    reached >= ENHANCED_TEXT_CONTRAST,
+                    "fg={fg:?} bg={bg:?} faint={faint} reached={reached}"
+                );
+            }
+        }
+        // Box-drawing stays untouched even under 4.5:1 + faint.
+        assert_eq!(
+            high.ink("\u{256d}", faint_inlay, dark_bg, true, true),
+            (faint_inlay, true)
+        );
+        // Program-hidden text (fg == bg, !themed) stays hidden under all modes.
+        assert_eq!(
+            high.ink("~", dark_bg, dark_bg, false, true),
+            (dark_bg, true)
+        );
     }
 
     /// On a mid-tone ground, where either side could reach the ratio, a
@@ -465,6 +568,90 @@ fn linear_channel(channel: u8) -> f32 {
 /// while every color stays as designed where it is a cell's background.
 pub const MINIMUM_TEXT_CONTRAST: f32 = 3.0;
 
+/// WCAG AA contrast floor for ordinary body text, offered as the higher
+/// terminal minimum-contrast setting.
+pub const ENHANCED_TEXT_CONTRAST: f32 = 4.5;
+
+/// Alpha applied to SGR 2 (dim/faint) cells when rendered uncomposited
+/// (for example when minimum text contrast is Off, or on box-drawing glyphs).
+pub const FAINT_ALPHA: u8 = 128;
+
+/// User-selectable minimum contrast floor applied to terminal text cells
+/// against their own background color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalMinimumContrast {
+    /// Show exact theme and truecolor foregrounds (including SGR 2 dim alpha).
+    Off,
+    /// Lift low-contrast text to at least 3:1 (WCAG large-text floor).
+    #[default]
+    Standard,
+    /// Lift low-contrast text to at least 4.5:1 (WCAG body-text floor).
+    High,
+}
+
+impl TerminalMinimumContrast {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Standard, Self::High];
+
+    pub const fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Off => None,
+            Self::Standard => Some(MINIMUM_TEXT_CONTRAST),
+            Self::High => Some(ENHANCED_TEXT_CONTRAST),
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Standard => "standard",
+            Self::High => "high",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Standard => "3:1",
+            Self::High => "4.5:1",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "off" => Some(Self::Off),
+            "standard" => Some(Self::Standard),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// Composite an SGR 2 (dim/faint) foreground over `background` at [`FAINT_ALPHA`]
+/// in linear light (matching GPU alpha blending on sRGB render targets) so
+/// composited dim text matches uncomposited faint box-drawing glyphs and the
+/// minimum contrast floor is evaluated against what the reader actually sees.
+fn blend_faint(foreground: super::Rgb, background: super::Rgb) -> super::Rgb {
+    let fg = ThemeColor::from(foreground).linear();
+    let bg = ThemeColor::from(background).linear();
+    let alpha = f32::from(FAINT_ALPHA) / 255.0;
+    let inv = 1.0 - alpha;
+    let encode = |channel: f32| -> u8 {
+        let linear = channel.clamp(0.0, 1.0);
+        let srgb = if linear <= 0.003_130_8 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    super::Rgb {
+        red: encode(fg[0] * alpha + bg[0] * inv),
+        green: encode(fg[1] * alpha + bg[1] * inv),
+        blue: encode(fg[2] * alpha + bg[2] * inv),
+    }
+}
+
 impl From<super::Rgb> for ThemeColor {
     fn from(color: super::Rgb) -> Self {
         Self::from_rgb(color.red, color.green, color.blue)
@@ -479,11 +666,16 @@ impl From<ThemeColor> for super::Rgb {
 }
 
 /// The ink a terminal draws each cell's text with: its own color where that
-/// reads at [`MINIMUM_TEXT_CONTRAST`] against the cell's background, and
-/// otherwise that color moved, keeping its hue, just far enough to. A color
-/// that is too faint as text is unchanged as a background, so a black bar
-/// stays black while black text on it can be read, and dark text on a
-/// bright chip keeps its contrast.
+/// reads at the configured [`TerminalMinimumContrast`] floor against the cell's
+/// background, and otherwise that color moved, keeping its hue, just far enough
+/// to. A color that is too faint as text is unchanged as a background, so a
+/// black bar stays black while black text on it can be read, and dark text on
+/// a bright chip keeps its contrast.
+///
+/// SGR 2 (dim/faint) text is composited against its cell background at
+/// [`FAINT_ALPHA`] *before* applying the contrast floor, returning an opaque
+/// legible ink (`keep_faint_alpha = false`) so half-alpha cannot drag dim text
+/// back below the configured floor (including 4.5:1 on light themes).
 ///
 /// Text a program drew in exactly its background's color is left hidden,
 /// as it meant, unless the theme rather than the program put the two
@@ -493,16 +685,26 @@ impl From<ThemeColor> for super::Rgb {
 ///
 /// Block, box-drawing and Powerline glyphs are drawings whose edges meet
 /// the cells beside them, such as a half block pairing two colors into an
-/// image's pixels, so they keep their colors.
+/// image's pixels, so they keep their designed colors and faint alpha.
 ///
 /// Neighbouring cells almost always share their colors, so the last answer
 /// is kept for the next cell.
 #[derive(Debug, Default)]
 pub struct LegibleInk {
-    last: Option<(super::Rgb, super::Rgb, super::Rgb)>,
+    minimum_contrast: TerminalMinimumContrast,
+    last: Option<(super::Rgb, super::Rgb, bool, super::Rgb)>,
 }
 
 impl LegibleInk {
+    pub fn new(minimum_contrast: TerminalMinimumContrast) -> Self {
+        Self {
+            minimum_contrast,
+            last: None,
+        }
+    }
+
+    /// Returns `(drawn_foreground, keep_faint_alpha)`.
+    ///
     /// `themed` says the text's color is one of the theme's sixteen ANSI
     /// colors and the cell's background is the terminal's own, so the theme
     /// rather than the program chose both.
@@ -512,7 +714,11 @@ impl LegibleInk {
         foreground: super::Rgb,
         background: super::Rgb,
         themed: bool,
-    ) -> super::Rgb {
+        faint: bool,
+    ) -> (super::Rgb, bool) {
+        let Some(ratio) = self.minimum_contrast.ratio() else {
+            return (foreground, faint);
+        };
         // A space or an empty cell, such as a wide glyph's second half, is
         // lifted with its neighbours, because a selection and an underline
         // are drawn in a cell's foreground. Text a program drew in its own
@@ -520,18 +726,23 @@ impl LegibleInk {
         // filler past a buffer's end.
         if text.chars().next().is_some_and(is_cell_drawing) || (foreground == background && !themed)
         {
-            return foreground;
+            return (foreground, faint);
         }
-        if let Some((from, on, ink)) = self.last
-            && (from, on) == (foreground, background)
+        if let Some((from, on, was_faint, ink)) = self.last
+            && (from, on, was_faint) == (foreground, background, faint)
         {
-            return ink;
+            return (ink, false);
         }
-        let ink = ThemeColor::from(foreground)
-            .keeping_contrast(background.into(), MINIMUM_TEXT_CONTRAST)
+        let base = if faint {
+            blend_faint(foreground, background)
+        } else {
+            foreground
+        };
+        let ink = ThemeColor::from(base)
+            .keeping_contrast(background.into(), ratio)
             .into();
-        self.last = Some((foreground, background, ink));
-        ink
+        self.last = Some((foreground, background, faint, ink));
+        (ink, false)
     }
 }
 

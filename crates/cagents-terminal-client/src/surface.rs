@@ -207,8 +207,9 @@ impl TerminalSurface {
     pub fn set_theme(
         &self,
         theme: cagents::terminal::TerminalTheme,
+        minimum_contrast: cagents::terminal::TerminalMinimumContrast,
     ) -> Result<(), TerminalSendError> {
-        self.handle.set_theme(theme)
+        self.handle.set_theme(theme, minimum_contrast)
     }
 
     pub fn search(

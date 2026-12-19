@@ -72,6 +72,7 @@ pub(super) struct GlobalPaneEnv {
     system_is_dark: bool,
     system_is_high_contrast: bool,
     terminal_theme: crate::terminal::TerminalTheme,
+    terminal_minimum_contrast: crate::terminal::TerminalMinimumContrast,
     // Shared props read directly by the pure terminal pane builder.
     surface_scale: FloatBits,
     modal_open: bool,
@@ -468,6 +469,7 @@ impl Cagents {
             system_is_dark: system.is_dark,
             system_is_high_contrast: system.is_high_contrast,
             terminal_theme: self.settings.terminal_theme,
+            terminal_minimum_contrast: self.settings.terminal_minimum_contrast,
             surface_scale: FloatBits(effective_surface_scale(
                 self.window_geometry.scale_factor,
                 self.settings.ui_scale,

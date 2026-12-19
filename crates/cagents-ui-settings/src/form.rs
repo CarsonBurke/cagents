@@ -84,6 +84,7 @@ pub enum SettingsField {
     TerminalScrollSpeed,
     TerminalCursorStyle,
     TerminalTheme,
+    TerminalMinimumContrast,
     MaxHotCards,
     HibernationDelayMs,
     WorkStaleAfterDays,
@@ -315,6 +316,7 @@ impl SettingsField {
             Self::TerminalScrollSpeed => "Scroll speed",
             Self::TerminalCursorStyle => "Cursor shape",
             Self::TerminalTheme => "Color theme",
+            Self::TerminalMinimumContrast => "Minimum text contrast",
             Self::MaxHotCards => "Maximum hot panes",
             Self::HibernationDelayMs => "Hibernation delay (ms)",
             Self::WorkStaleAfterDays => "Stale after (days)",
@@ -447,6 +449,7 @@ impl SettingsField {
             | Self::TerminalScrollSpeed
             | Self::TerminalCursorStyle
             | Self::TerminalTheme
+            | Self::TerminalMinimumContrast
             | Self::TerminalFontSize
             | Self::TerminalFontFamily
             | Self::TerminalScrollbackMib
@@ -706,6 +709,7 @@ pub struct SettingsDraft {
     pub(crate) terminal_scroll_speed: String,
     pub(crate) terminal_cursor_style: String,
     pub(crate) terminal_theme: String,
+    pub(crate) terminal_minimum_contrast: String,
     pub(crate) has_custom_terminal_theme: bool,
     pub(crate) max_hot_cards: String,
     pub(crate) hibernation_delay_ms: String,
@@ -849,6 +853,7 @@ impl SettingsDraft {
             }
             .into(),
             terminal_theme: settings.terminal_theme.id().into(),
+            terminal_minimum_contrast: settings.terminal_minimum_contrast.key().into(),
             has_custom_terminal_theme: settings.custom_terminal_theme.is_some(),
             max_hot_cards: settings.max_hot_cards.to_string(),
             hibernation_delay_ms: settings.hibernation_delay_ms.to_string(),
@@ -928,6 +933,7 @@ impl SettingsDraft {
             SettingsField::TerminalScrollSize => self.terminal_scroll_size = value,
             SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
             SettingsField::TerminalTheme => self.terminal_theme = value,
+            SettingsField::TerminalMinimumContrast => self.terminal_minimum_contrast = value,
             SettingsField::TerminalCursorStyle => self.terminal_cursor_style = value,
             SettingsField::MaxHotCards => self.max_hot_cards = value,
             SettingsField::HibernationDelayMs => self.hibernation_delay_ms = value,
@@ -1561,6 +1567,15 @@ pub fn settings_update(
                 None => Err(
                     "Choose a preset or configure custom_terminal_theme in settings.toml.".into(),
                 ),
+            }
+        }
+        SettingsField::TerminalMinimumContrast => {
+            match terminal::TerminalMinimumContrast::from_key(value) {
+                Some(contrast) => {
+                    next.terminal_minimum_contrast = contrast;
+                    Ok(())
+                }
+                None => Err("Choose Off, 3:1, or 4.5:1 for minimum text contrast.".into()),
             }
         }
         SettingsField::UiScale => value

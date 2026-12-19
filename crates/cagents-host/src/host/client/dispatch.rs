@@ -1252,9 +1252,15 @@ pub(super) fn process_admitted_request(
                 .focus_client(client_id, terminal_id, focused)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
-        ClientRequest::SetTheme { terminal_id, theme } => {
+        ClientRequest::SetTheme {
+            terminal_id,
+            theme,
+            minimum_contrast,
+        } => {
             let handle = host.presentation().history_handle(client_id, terminal_id)?;
-            handle.set_theme(theme).map_err(send_error)?;
+            handle
+                .set_theme(theme, minimum_contrast)
+                .map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::SearchTerminal {

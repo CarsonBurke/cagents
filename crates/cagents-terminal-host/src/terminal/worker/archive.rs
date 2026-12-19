@@ -26,6 +26,7 @@ struct Style {
     foreground: Rgb,
     background: Rgb,
     style: CellStyle,
+    themed: bool,
 }
 
 #[derive(Clone)]
@@ -56,10 +57,19 @@ impl Row {
         };
         for (index, cell) in row.cells.iter().enumerate().take(usize::from(columns)) {
             let column = index as u16;
+            let themed = if cell.foreground == cell.background {
+                point(column)
+                    .and_then(|point| point.style())
+                    .map(|style| super::visual::themed_text(&style))
+                    .map_err(|e| e.to_string())?
+            } else {
+                false
+            };
             if let Some(style) = result.styles.last_mut().filter(|style| {
                 style.foreground == cell.foreground
                     && style.background == cell.background
                     && style.style == cell.style
+                    && style.themed == themed
             }) {
                 style.end = column + 1;
             } else {
@@ -69,6 +79,7 @@ impl Row {
                     foreground: cell.foreground,
                     background: cell.background,
                     style: cell.style,
+                    themed,
                 });
             }
             if cell.text.is_empty() {
@@ -129,17 +140,27 @@ impl Row {
         &self.text[start..end]
     }
 
-    fn view(&self, columns: u16) -> Arc<RowSnapshot> {
+    fn view(&self, columns: u16, ink: &mut crate::terminal::LegibleInk) -> Arc<RowSnapshot> {
         let mut cells = vec![CellSnapshot::default(); usize::from(columns)];
-        for style in &self.styles {
-            for cell in &mut cells[usize::from(style.start)..usize::from(style.end)] {
-                cell.foreground = style.foreground;
-                cell.background = style.background;
-                cell.style = style.style;
-            }
-        }
         for (index, cell) in self.cells.iter().enumerate() {
             cells[usize::from(cell.column)].text = self.cell_text(index).into();
+        }
+        for style in &self.styles {
+            for cell in &mut cells[usize::from(style.start)..usize::from(style.end)] {
+                let (foreground, faint) = ink.ink(
+                    cell.text.as_str(),
+                    style.foreground,
+                    style.background,
+                    style.themed,
+                    style.style.faint,
+                );
+                cell.foreground = foreground;
+                cell.background = style.background;
+                cell.style = CellStyle {
+                    faint,
+                    ..style.style
+                };
+            }
         }
         Arc::new(RowSnapshot {
             cells,
@@ -191,6 +212,7 @@ impl Row {
 pub(super) struct History {
     rows: Arc<[Row]>,
     base: RenderSnapshot,
+    minimum_contrast: crate::terminal::TerminalMinimumContrast,
     /// Exclusive end of the last row with content or intentional styling.
     /// Kept separately from retained rows: blank screen padding stays scrollable.
     meaningful_end: usize,
@@ -229,6 +251,7 @@ impl History {
         terminal: &mut Terminal<'static>,
         _base: &RenderSnapshot,
         budget: usize,
+        minimum_contrast: crate::terminal::TerminalMinimumContrast,
     ) -> Result<Self, String> {
         #[cfg(test)]
         let budget = CAPTURE_BUDGET.get().unwrap_or(budget);
@@ -244,7 +267,13 @@ impl History {
                 let start = end.saturating_sub(height);
                 terminal.scroll_viewport(ScrollViewport::Row(start as usize));
                 let view = visual
-                    .capture(terminal, 0, true, None)
+                    .capture(
+                        terminal,
+                        0,
+                        true,
+                        None,
+                        crate::terminal::TerminalMinimumContrast::Off,
+                    )
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "The completed terminal view is unavailable".to_owned())?;
                 metadata.get_or_insert_with(|| (*view).clone());
@@ -306,6 +335,7 @@ impl History {
             Ok(Self {
                 rows: rows.into(),
                 base,
+                minimum_contrast,
                 meaningful_end,
                 active_start,
                 omitted,
@@ -321,9 +351,10 @@ impl History {
         snapshot.detached = false;
         let first = self.base.scroll.offset as usize;
         let end = (first + usize::from(self.base.rows)).min(self.rows.len());
+        let mut ink = crate::terminal::LegibleInk::new(self.minimum_contrast);
         snapshot.lines = self.rows[first..end]
             .iter()
-            .map(|row| row.view(self.base.columns))
+            .map(|row| row.view(self.base.columns, &mut ink))
             .collect::<Vec<_>>()
             .into();
         Arc::new(snapshot)
@@ -353,9 +384,10 @@ impl History {
             .min(snapshot.scroll.max_offset());
         let first = snapshot.scroll.offset as usize;
         let end = (first + snapshot.rows as usize).min(self.rows.len());
+        let mut ink = crate::terminal::LegibleInk::new(self.minimum_contrast);
         snapshot.lines = self.rows[first..end]
             .iter()
-            .map(|row| row.view(snapshot.columns))
+            .map(|row| row.view(snapshot.columns, &mut ink))
             .collect::<Vec<_>>()
             .into();
         Arc::new(snapshot)
@@ -391,7 +423,11 @@ impl History {
         self.base.scroll.offset = 0;
     }
 
-    pub(super) fn set_theme(&mut self, theme: crate::terminal::TerminalTheme) {
+    pub(super) fn set_theme(
+        &mut self,
+        theme: crate::terminal::TerminalTheme,
+        minimum_contrast: crate::terminal::TerminalMinimumContrast,
+    ) -> bool {
         let palette = theme.palette();
         let color = |value: crate::terminal::ThemeColor| {
             let (red, green, blue) = value.rgb();
@@ -399,18 +435,28 @@ impl History {
         };
         let foreground = color(palette.foreground);
         let background = color(palette.background);
-        for row in Arc::make_mut(&mut self.rows) {
-            for style in &mut row.styles {
-                if style.foreground == self.base.foreground {
-                    style.foreground = foreground;
-                }
-                if style.background == self.base.background {
-                    style.background = background;
+        let theme_changed =
+            foreground != self.base.foreground || background != self.base.background;
+        let contrast_changed = minimum_contrast != self.minimum_contrast;
+        if !theme_changed && !contrast_changed {
+            return false;
+        }
+        if theme_changed {
+            for row in Arc::make_mut(&mut self.rows) {
+                for style in &mut row.styles {
+                    if style.foreground == self.base.foreground {
+                        style.foreground = foreground;
+                    }
+                    if style.background == self.base.background {
+                        style.background = background;
+                    }
                 }
             }
+            self.base.foreground = foreground;
+            self.base.background = background;
         }
-        self.base.foreground = foreground;
-        self.base.background = background;
+        self.minimum_contrast = minimum_contrast;
+        true
     }
 
     pub(super) fn source(&self) -> Source {
@@ -518,6 +564,7 @@ mod tests {
             &mut terminal,
             &RenderSnapshot::empty(),
             super::super::holder::MAX_SCREEN,
+            crate::terminal::TerminalMinimumContrast::default(),
         )
         .unwrap();
         let source = history.source();
@@ -569,6 +616,7 @@ mod tests {
             &mut terminal,
             &RenderSnapshot::empty(),
             super::super::holder::MAX_SCREEN,
+            crate::terminal::TerminalMinimumContrast::default(),
         )
         .unwrap();
         assert_eq!(history.base.scroll.offset, 0);
@@ -625,6 +673,7 @@ mod tests {
             &mut terminal,
             &RenderSnapshot::empty(),
             super::super::holder::MAX_SCREEN,
+            crate::terminal::TerminalMinimumContrast::default(),
         )
         .unwrap()
     }
@@ -738,7 +787,13 @@ mod tests {
                 .collect::<String>(),
         );
         terminal.scroll_viewport(ScrollViewport::Row(2));
-        let history = History::capture(&mut terminal, &RenderSnapshot::empty(), 2000).unwrap();
+        let history = History::capture(
+            &mut terminal,
+            &RenderSnapshot::empty(),
+            2000,
+            crate::terminal::TerminalMinimumContrast::default(),
+        )
+        .unwrap();
         assert!(history.omitted > 0);
         assert_eq!(history.base.scroll.offset, 0);
         assert_eq!(terminal.scrollbar().unwrap().offset, 2);
@@ -762,6 +817,85 @@ mod tests {
                 .unwrap()
                 .0
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn completed_archive_reapplies_minimum_contrast_and_remaps_dim_across_theme_switches() {
+        use crate::terminal::{TerminalMinimumContrast, TerminalTheme, ThemeColor};
+
+        let mut terminal = Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 24,
+            rows: 4,
+            max_scrollback: 1024,
+        })
+        .unwrap();
+        let dark = TerminalTheme::Dark.palette();
+        let (dr, dg, db) = dark.foreground.rgb();
+        let (br, bg, bb) = dark.background.rgb();
+        terminal
+            .set_default_fg_color(Some(ghostty_vt::style::RgbColor {
+                r: dr,
+                g: dg,
+                b: db,
+            }))
+            .unwrap();
+        terminal
+            .set_default_bg_color(Some(ghostty_vt::style::RgbColor {
+                r: br,
+                g: bg,
+                b: bb,
+            }))
+            .unwrap();
+        terminal.vt_write(
+            b"\x1b[2mDIM\x1b[0m \x1b[38;2;46;52;64mLOW\x1b[0m \x1b[2m\xe2\x94\x80\x1b[0m",
+        );
+
+        let mut history = History::capture(
+            &mut terminal,
+            &RenderSnapshot::empty(),
+            1024 * 1024,
+            TerminalMinimumContrast::Standard,
+        )
+        .unwrap();
+
+        // No-op update does not trigger a republish.
+        assert!(!history.set_theme(TerminalTheme::Dark, TerminalMinimumContrast::Standard));
+
+        // Toggling Off -> High on the retained archive without mutating stored rows.
+        let rows_before = Arc::as_ptr(&history.rows);
+        assert!(history.set_theme(TerminalTheme::Dark, TerminalMinimumContrast::Off));
+        assert_eq!(Arc::as_ptr(&history.rows), rows_before);
+        let off = history.snapshot(1);
+        assert!(off.lines[0].cells[0].style.faint);
+        assert_eq!(
+            off.lines[0].cells[4].foreground,
+            Rgb {
+                red: 46,
+                green: 52,
+                blue: 64
+            }
+        );
+
+        assert!(history.set_theme(TerminalTheme::Dark, TerminalMinimumContrast::High));
+        assert_eq!(Arc::as_ptr(&history.rows), rows_before);
+        let high = history.snapshot(2);
+        let dim = &high.lines[0].cells[0];
+        assert!(!dim.style.faint);
+        assert!(ThemeColor::from(dim.foreground).contrast(ThemeColor::from(dim.background)) >= 4.5);
+        let low = &high.lines[0].cells[4];
+        assert!(ThemeColor::from(low.foreground).contrast(ThemeColor::from(low.background)) >= 4.5);
+        let box_cell = &high.lines[0].cells[8];
+        assert!(box_cell.style.faint);
+
+        // Switching Dark -> Light remaps archived SGR 2 dim default-fg text cleanly.
+        assert!(history.set_theme(TerminalTheme::Light, TerminalMinimumContrast::Standard));
+        let light = history.snapshot(3);
+        let light_dim = &light.lines[0].cells[0];
+        assert!(!light_dim.style.faint);
+        assert!(
+            ThemeColor::from(light_dim.foreground).contrast(ThemeColor::from(light_dim.background))
+                >= crate::terminal::MINIMUM_TEXT_CONTRAST
         );
     }
 }
