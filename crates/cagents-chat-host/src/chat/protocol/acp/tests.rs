@@ -5867,6 +5867,22 @@ fn antigravity_background_subagents_end_as_their_conversations_show() {
         look(&mut acp),
         [("tool:first".into(), ToolStatus::Succeeded)]
     );
+    // A start for the lint, streamed out of order after the finish closed
+    // it, neither reopens the lint nor lists the subagent working.
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "lint", "lint", "in_progress"),
+        ))
+        .unwrap();
+    assert!(listed(&step).is_empty(), "{:?}", listed(&step));
+    assert!(
+        child_steps(&step)
+            .iter()
+            .all(|(_, _, status)| !status.is_live()),
+        "{:?}",
+        child_steps(&step)
+    );
     // The lint's end, streamed late, leaves it as it finished.
     let step = acp
         .receive(update(
