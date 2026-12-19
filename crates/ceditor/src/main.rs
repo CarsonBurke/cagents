@@ -74,6 +74,7 @@ fn main() -> std::process::ExitCode {
     // in ceditor's data directory.
     cagents::instance::install_panic_hook(PRODUCT);
     cagents::instance::install_tracing(PRODUCT, DEFAULT_LOG_FILTER);
+    cagents::github::polling::share_cooldowns();
     let result = run(arguments);
     if result.is_err() {
         cagents::instance::report_startup_failure();
