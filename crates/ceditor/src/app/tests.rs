@@ -551,41 +551,68 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
                     result: Ok(Arc::new(loaded.clone())),
                 },
             )));
-            // This request is already in flight before the checkout modal.
-            drop(app.update(Message::PullRequestReview(
-                card,
-                pull_request_review::Action::Refresh,
-            )));
+            if phase == 3 {
+                // This refresh is already in flight before the checkout modal.
+                drop(app.update(Message::PullRequestReview(
+                    card,
+                    pull_request_review::Action::Refresh,
+                )));
+            }
             app.begin_review_checkout(card, target.clone());
             let id = app
                 .checkout_dialog
-                .as_mut()
+                .as_ref()
                 .unwrap()
-                .fixture_prepared(prepared.clone());
+                .operation_id_for_test();
             let mut pending = None;
+            let mut pending_ticket = None;
+            if phase != 3 {
+                // Deliver Prepared(ReconcileExisting) so ceditor closes the modal
+                // and delegates the existing-checkout offer to tab.review.
+                drop(app.update(Message::Checkout(checkout::Action::Prepared(
+                    id,
+                    Ok(Box::new(prepared.clone())),
+                ))));
+                assert!(
+                    app.checkout_dialog.is_none(),
+                    "existing-checkout preparation must hand off to inline review offer"
+                );
+                assert!(app.tab(card).unwrap().review.existing_checkout_offered());
+            }
             if phase == 1 {
-                pending = Some(app.update(Message::Checkout(checkout::Action::ReconcileExisting)));
+                pending = Some(app.update(Message::PullRequestReview(
+                    card,
+                    pull_request_review::Action::ExistingCheckout(
+                        pull_request_review::checkout_ui::Action::Confirm,
+                    ),
+                )));
             }
             if phase == 2 {
-                let task = app.update(Message::Checkout(checkout::Action::ReconcileExisting));
+                let task = app.update(Message::PullRequestReview(
+                    card,
+                    pull_request_review::Action::ExistingCheckout(
+                        pull_request_review::checkout_ui::Action::Confirm,
+                    ),
+                ));
                 run_tasks(&mut app, task);
                 assert_eq!(
-                    app.checkout_dialog.as_ref().unwrap().completed_for_test(),
-                    Some(root.as_path()),
-                    "phase={phase}, changed_source={changed_source}, error={:?}, busy={}, receipt={:?}",
-                    app.checkout_dialog.as_ref().unwrap().error_for_test(),
-                    app.checkout_dialog.as_ref().unwrap().busy(),
-                    app.checkout_dialog
-                        .as_ref()
+                    app.tab(card)
                         .unwrap()
-                        .retained_receipt_for_test(),
+                        .review
+                        .existing_checkout_completed()
+                        .map(|receipt| receipt.path()),
+                    Some(root.as_path()),
+                    "phase={phase}, changed_source={changed_source}, error={:?}",
+                    app.tab(card).unwrap().review.existing_checkout_error(),
                 );
             }
             let completed_receipt = if phase == 4 {
-                app.checkout_dialog
-                    .as_mut()
-                    .unwrap()
-                    .fixture_pending_existing();
+                pending_ticket = Some(
+                    app.tab_mut(card)
+                        .unwrap()
+                        .review
+                        .fixture_existing_checkout_pending(),
+                );
                 Some(
                     service
                         .reconcile_existing_pr_checkout(&plan, &CancellationToken::new())
@@ -594,11 +621,21 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
             } else {
                 None
             };
-            let token = app
-                .checkout_dialog
-                .as_ref()
-                .unwrap()
-                .cancellation_for_test();
+            if phase != 3 {
+                // A review refresh starts while the offer/reconciliation is active.
+                drop(app.update(Message::PullRequestReview(
+                    card,
+                    pull_request_review::Action::Refresh,
+                )));
+            }
+            let token = if phase == 3 {
+                None
+            } else {
+                app.tab(card)
+                    .unwrap()
+                    .review
+                    .existing_checkout_cancellation()
+            };
             let mut refreshed = loaded.clone();
             if changed_source {
                 refreshed
@@ -632,19 +669,29 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
                 } else {
                     current.pull_request.head_ref_name == "renamed"
                 },
-                "in-flight Loaded must actually adopt metadata behind the modal"
+                "in-flight Loaded must actually adopt metadata behind the review"
             );
             if let Some(token) = token {
                 assert!(token.is_cancelled());
             }
             match phase {
                 0 => {
-                    let task = app.update(Message::Checkout(checkout::Action::ReconcileExisting));
+                    let task = app.update(Message::PullRequestReview(
+                        card,
+                        pull_request_review::Action::ExistingCheckout(
+                            pull_request_review::checkout_ui::Action::Confirm,
+                        ),
+                    ));
                     run_tasks(&mut app, task);
                 }
                 1 => run_tasks(&mut app, pending.take().unwrap()),
                 2 => {
-                    let task = app.update(Message::Checkout(checkout::Action::Open(root.clone())));
+                    let task = app.update(Message::PullRequestReview(
+                        card,
+                        pull_request_review::Action::ExistingCheckout(
+                            pull_request_review::checkout_ui::Action::Open,
+                        ),
+                    ));
                     run_tasks(&mut app, task);
                 }
                 3 => {
@@ -655,30 +702,145 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
                     run_tasks(&mut app, task);
                 }
                 _ => {
-                    let task = app.update(Message::Checkout(checkout::Action::ExistingFinished(
-                        id,
-                        Ok(Box::new(completed_receipt.unwrap())),
-                    )));
+                    let task = app.update(Message::PullRequestReview(
+                        card,
+                        pull_request_review::Action::ExistingCheckout(
+                            pull_request_review::checkout_ui::Action::Finished {
+                                generation,
+                                ticket: pending_ticket.unwrap(),
+                                result: Ok(completed_receipt.unwrap()),
+                            },
+                        ),
+                    ));
                     run_tasks(&mut app, task);
                 }
             }
-            let dialog = app
-                .checkout_dialog
-                .as_ref()
-                .expect("stale owner must not open/close checkout");
-            if phase == 4 {
-                assert_eq!(
-                    dialog.retained_receipt_for_test().unwrap().path(),
-                    root.as_path()
-                );
+            if phase == 3 {
+                let dialog = app
+                    .checkout_dialog
+                    .as_ref()
+                    .expect("stale Prepared must stay in dialog with an error");
+                assert!(!dialog.busy());
+                assert!(dialog.completed_for_test().is_none());
+                assert!(dialog.error_for_test().is_some());
+                assert!(!app.tab(card).unwrap().review.existing_checkout_offered());
+            } else {
+                let review = &app.tab(card).unwrap().review;
+                assert!(review.restart_blocker().is_none());
+                assert!(review.existing_checkout_completed().is_none());
+                assert!(review.existing_checkout_error().is_some());
             }
-            assert!(!dialog.busy());
-            assert!(dialog.completed_for_test().is_none());
-            assert!(dialog.error_for_test().is_some());
             assert_eq!(app.tabs.len(), 1);
             assert_eq!(git(&root, &["rev-parse", "HEAD"]), head.as_str());
         }
     }
+}
+
+#[test]
+fn ceditor_delegated_existing_checkout_blocks_close_and_dismisses_on_escape() {
+    if isolated_checkout_fixture_case(
+        "app::tests::ceditor_delegated_existing_checkout_blocks_close_and_dismisses_on_escape",
+    ) {
+        return;
+    }
+    let fixture = pull_request_review::checkout_ui::test_support::ExistingCheckout::new();
+    let plan = fixture.plan();
+    let mut app = editor();
+    let card = add(&mut app, fixture.repository.to_str().unwrap(), None);
+    app.tab_mut(card).unwrap().git = true;
+    app.tab_mut(card).unwrap().review = pull_request_review::State::new(
+        Arc::new(GitHubService::system("gh")),
+        RepositoryService::system("git"),
+    );
+    fixture.open_review(&mut app.tab_mut(card).unwrap().review);
+    app.sidebar_open = true;
+    app.sidebar_panel = WorktreePanel::Files;
+    app.begin_review_checkout(card, fixture.target());
+    let id = app
+        .checkout_dialog
+        .as_ref()
+        .unwrap()
+        .operation_id_for_test();
+    let prepared = pull_request_review::checkout::PreparedCheckout::reconciling(plan, "feature");
+    drop(app.update(Message::Checkout(checkout::Action::Prepared(
+        id,
+        Ok(Box::new(prepared)),
+    ))));
+    assert!(app.checkout_dialog.is_none());
+    assert!(app.tab(card).unwrap().review.existing_checkout_offered());
+
+    // Escape does not dismiss an existing-checkout offer while the Pull requests
+    // panel is hidden behind another sidebar panel.
+    let escape = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    };
+    drop(app.update(Message::Key(escape.clone(), false)));
+    assert!(
+        app.tab(card).unwrap().review.existing_checkout_offered(),
+        "Escape must not dismiss an offer on a hidden sidebar panel"
+    );
+
+    // While reconciliation is running, confirming a pending close modal,
+    // closing the tab (directly or via close_or_prompt after an awaited save),
+    // or closing the window is blocked without leaving `closing` stuck.
+    let _ticket = app
+        .tab_mut(card)
+        .unwrap()
+        .review
+        .fixture_existing_checkout_pending();
+    app.closing = Some(card);
+    app.close_confirmed = false;
+    drop(app.update(Message::ConfirmClose));
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.closing.is_none());
+    assert!(!app.close_confirmed);
+    assert!(app.notice.is_some());
+    app.notice = None;
+    drop(app.update(Message::CloseTab(card)));
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.notice.is_some());
+    app.notice = None;
+    drop(app.close_or_prompt(card));
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.notice.is_some());
+    app.notice = None;
+    drop(app.update(Message::CloseWindow));
+    assert!(!app.exiting);
+    assert!(app.notice.is_some());
+
+    // Re-offer (not busy) with PullRequests panel visible: Escape dismisses it.
+    let plan = fixture.plan();
+    let generation = app.tab(card).unwrap().review.selection_generation();
+    drop(
+        app.tab_mut(card)
+            .unwrap()
+            .review
+            .update(pull_request_review::Action::ExistingCheckout(
+                pull_request_review::checkout_ui::Action::Finished {
+                    generation,
+                    ticket: _ticket,
+                    result: Err("cancelled".into()),
+                },
+            )),
+    );
+    drop(app.tab_mut(card).unwrap().review.offer_existing_checkout(
+        fixture.target(),
+        plan,
+        "Set upstream.".into(),
+    ));
+    app.sidebar_panel = WorktreePanel::PullRequests;
+    assert!(app.tab(card).unwrap().review.existing_checkout_offered());
+    drop(app.update(Message::Key(escape, false)));
+    assert!(
+        !app.tab(card).unwrap().review.existing_checkout_offered(),
+        "Escape must dismiss the inline existing-checkout offer when visible"
+    );
 }
 
 #[test]

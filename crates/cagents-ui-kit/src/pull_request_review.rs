@@ -2311,6 +2311,7 @@ impl State {
         }
         self.context = Some(loaded.context.clone());
         self.range = Some(loaded.range.clone());
+        self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
         if self.selected.is_none()
             && let Some(path) = self.restore_selection.take()

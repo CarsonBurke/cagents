@@ -2,8 +2,8 @@ use super::*;
 use cagents::{
     model::OperationId,
     repository::{
-        CreateWorktreeRequest, PrCheckoutDisposition, VerifiedPrCheckout, WorktreeInput,
-        WorktreeOperationReport, WorktreeOperationState,
+        CreateWorktreeRequest, PrWorktreeCreationConsent, WorktreeInput, WorktreeOperationReport,
+        WorktreeOperationState,
     },
 };
 use cagents_ui_kit::pull_request_review::CheckoutTarget;
@@ -33,12 +33,16 @@ pub(crate) enum Action {
         Result<Box<cagents_ui_kit::pull_request_review::checkout::PreparedCheckout>, String>,
     ),
     Create,
-    ReconcileExisting,
-    ExistingFinished(OperationId, Result<Box<VerifiedPrCheckout>, String>),
     Finished(OperationId, Result<Box<WorktreeOperationReport>, String>),
     Cancel,
     Edit,
     Open(PathBuf),
+}
+
+struct PreparedNewCheckout {
+    base: String,
+    creation_consent: Option<PrWorktreeCreationConsent>,
+    notice: String,
 }
 
 pub(super) struct Dialog {
@@ -51,39 +55,20 @@ pub(super) struct Dialog {
     cancellation: Option<CancellationToken>,
     error: Option<String>,
     completed: Option<PathBuf>,
-    existing_receipt: Option<VerifiedPrCheckout>,
     accepted: bool,
-    prepared: Option<cagents_ui_kit::pull_request_review::checkout::PreparedCheckout>,
+    prepared: Option<PreparedNewCheckout>,
 }
 impl Dialog {
     pub(super) fn busy(&self) -> bool {
         self.cancellation.is_some()
     }
     #[cfg(test)]
-    pub(super) fn fixture_pending_existing(&mut self) -> OperationId {
-        self.accepted = true;
-        self.cancellation = Some(CancellationToken::new());
-        self.id
-    }
-    #[cfg(test)]
-    pub(super) fn fixture_prepared(
-        &mut self,
-        prepared: cagents_ui_kit::pull_request_review::checkout::PreparedCheckout,
-    ) -> OperationId {
-        self.prepared = Some(prepared);
+    pub(super) fn operation_id_for_test(&self) -> OperationId {
         self.id
     }
     #[cfg(test)]
     pub(super) fn completed_for_test(&self) -> Option<&Path> {
         self.completed.as_deref()
-    }
-    #[cfg(test)]
-    pub(super) fn cancellation_for_test(&self) -> Option<CancellationToken> {
-        self.cancellation.clone()
-    }
-    #[cfg(test)]
-    pub(super) fn retained_receipt_for_test(&self) -> Option<&VerifiedPrCheckout> {
-        self.existing_receipt.as_ref()
     }
     #[cfg(test)]
     pub(super) fn error_for_test(&self) -> Option<&str> {
@@ -148,7 +133,6 @@ impl Editor {
             cancellation: None,
             error: None,
             completed: None,
-            existing_receipt: None,
             accepted: false,
             prepared: None,
         });
@@ -199,10 +183,7 @@ impl Editor {
 
     pub(super) fn checkout_action(&mut self, action: Action) -> Task<Message> {
         let origin_current = self.checkout_origin_is_current();
-        if matches!(
-            &action,
-            Action::Resolve | Action::Create | Action::ReconcileExisting | Action::Open(_)
-        ) && !origin_current
+        if matches!(&action, Action::Resolve | Action::Create | Action::Open(_)) && !origin_current
         {
             self.invalidate_stale_checkout();
             return Task::none();
@@ -254,21 +235,11 @@ impl Editor {
                 }
             }
             Action::Open(path) => {
-                if self.checkout_dialog.as_ref().is_some_and(|d| {
-                    d.completed.as_ref() == Some(&path)
-                        && d.prepared
-                            .as_ref()
-                            .and_then(|plan| plan.reconciliation.as_ref())
-                            .is_none_or(|plan| {
-                                d.existing_receipt.as_ref().is_some_and(|receipt| {
-                                    cagents_ui_kit::pull_request_review::checkout::verified_existing_path(
-                                        &d.target, plan, receipt,
-                                    )
-                                    .as_ref()
-                                        == Ok(&path)
-                                })
-                            })
-                }) {
+                if self
+                    .checkout_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.completed.as_ref() == Some(&path))
+                {
                     self.checkout_dialog = None;
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     return Self::open(path, self.selection_epoch);
@@ -382,15 +353,65 @@ impl Editor {
                             dialog.error = Some("Prepared checkout no longer matches the owning PR. Prepare it again.".into());
                             return Task::none();
                         }
-                        if let Err(error) = plan.validate(false) {
-                            dialog.error = Some(error);
-                            return Task::none();
-                        }
-                        dialog.branch = plan.branch_input.clone();
-                        let existing = plan.reconciliation.is_some();
-                        dialog.prepared = Some(*plan);
-                        if !existing {
-                            return self.checkout_action(Action::Resolve);
+                        let require_pr_consent = dialog.target.pull_request.is_some();
+                        match (*plan).into_plan(require_pr_consent) {
+                            Ok(
+                                cagents_ui_kit::pull_request_review::checkout::PreparedPlan::ReconcileExisting {
+                                    reconciliation,
+                                    notice,
+                                },
+                            ) => {
+                                let target = dialog.target.clone();
+                                let review_card = dialog.review_owner.as_ref().map(|(card, _, _)| *card);
+                                let Some(card) = review_card.filter(|card| self.tab(*card).is_some())
+                                else {
+                                    if let Some(dialog) = self.checkout_dialog.as_mut() {
+                                        dialog.error = Some(
+                                            "The owning pull request review is no longer open. Prepare checkout again."
+                                                .into(),
+                                        );
+                                    }
+                                    return Task::none();
+                                };
+                                self.checkout_dialog = None;
+                                let focus = self
+                                    .tab_mut(card)
+                                    .expect("verified owning review tab")
+                                    .review
+                                    .offer_existing_checkout(target, *reconciliation, notice);
+                                if self.active == Some(card)
+                                    && !self.modal_open()
+                                    && self.tab(card).is_some_and(|tab| {
+                                        self.review_panel_visible(tab)
+                                            && tab.review.review_escape().is_none()
+                                    })
+                                {
+                                    return focus
+                                        .map(move |action| Message::PullRequestReview(card, action))
+                                        .map(cosmic::Action::App);
+                                }
+                            }
+                            Ok(
+                                cagents_ui_kit::pull_request_review::checkout::PreparedPlan::CreateNew {
+                                    repository: _,
+                                    branch_input,
+                                    base,
+                                    creation_consent,
+                                    notice,
+                                },
+                            ) => {
+                                dialog.branch = branch_input;
+                                dialog.prepared = Some(PreparedNewCheckout {
+                                    base,
+                                    creation_consent: creation_consent.map(|consent| *consent),
+                                    notice,
+                                });
+                                return self.checkout_action(Action::Resolve);
+                            }
+                            Err(error) => {
+                                dialog.error = Some(error);
+                                return Task::none();
+                            }
                         }
                     }
                     Err(error) => dialog.error = Some(error),
@@ -412,91 +433,6 @@ impl Editor {
                             Err(error) => dialog.error = Some(error),
                         }
                     }
-                }
-            }
-            Action::ReconcileExisting => {
-                if !self
-                    .checkout_dialog
-                    .as_ref()
-                    .and_then(|dialog| dialog.prepared.as_ref())
-                    .is_some_and(|plan| self.checkout_plan_is_current(plan))
-                {
-                    return Task::none();
-                }
-                let Some(dialog) = self
-                    .checkout_dialog
-                    .as_mut()
-                    .filter(|dialog| !dialog.busy() && !dialog.accepted)
-                else {
-                    return Task::none();
-                };
-                let Some(plan) = dialog
-                    .prepared
-                    .as_ref()
-                    .and_then(|prepared| prepared.reconciliation.clone())
-                else {
-                    return Task::none();
-                };
-                if plan.request().expected_head != dialog.target.head {
-                    return Task::none();
-                }
-                dialog.accepted = true;
-                dialog.error = None;
-                let cancellation = CancellationToken::new();
-                dialog.cancellation = Some(cancellation.clone());
-                let id = dialog.id;
-                return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        RepositoryService::system("git")
-                            .reconcile_existing_pr_checkout(&plan, &cancellation)
-                            .map_err(|error| error.to_string())
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result)
-                    .map(Box::new);
-                    Message::Checkout(Action::ExistingFinished(id, result))
-                });
-            }
-            Action::ExistingFinished(id, result) => {
-                let Some(dialog) = self
-                    .checkout_dialog
-                    .as_mut()
-                    .filter(|dialog| dialog.id == id)
-                else {
-                    return Task::none();
-                };
-                dialog.cancellation = None;
-                if let Ok(receipt) = &result {
-                    dialog.existing_receipt = Some(VerifiedPrCheckout::clone(receipt));
-                }
-                if !origin_current {
-                    dialog.completed = None;
-                    dialog.error = Some("The pull request changed while it was being checked out. The checkout was kept; open it once the review updates.".into());
-                    return Task::none();
-                }
-                match result {
-                    Ok(receipt) => {
-                        let path = dialog
-                            .prepared
-                            .as_ref()
-                            .and_then(|prepared| prepared.reconciliation.as_ref())
-                            .ok_or_else(|| {
-                                "The checkout plan was replaced. Prepare checkout again.".to_owned()
-                            })
-                            .and_then(|plan| {
-                                cagents_ui_kit::pull_request_review::checkout::verified_existing_path(
-                                    &dialog.target,
-                                    plan,
-                                    &receipt,
-                                )
-                            });
-                        match path {
-                            Ok(path) => dialog.completed = Some(path),
-                            Err(error) => dialog.error = Some(error),
-                        }
-                    }
-                    Err(error) => dialog.error = Some(error),
                 }
             }
             Action::Create => {
@@ -679,18 +615,7 @@ impl Editor {
         let dialog = self.checkout_dialog.as_ref()?;
         let action = |a| Message::Checkout(a);
         let mut body = vec![
-            widget::text::title3(
-                if dialog
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|prepared| prepared.reconciliation.is_some())
-                {
-                    "Open existing PR worktree"
-                } else {
-                    "Create PR worktree"
-                },
-            )
-            .into(),
+            widget::text::title3("Create PR worktree").into(),
             design::caption(format!(
                 "PR #{} · {}",
                 dialog.target.number,
@@ -707,39 +632,6 @@ impl Editor {
                 widget::button::suggested("Open worktree")
                     .on_press(action(Action::Open(path.clone())))
                     .into(),
-            );
-        } else if let Some(plan) = dialog
-            .prepared
-            .as_ref()
-            .and_then(|prepared| prepared.reconciliation.as_ref())
-        {
-            body.push(
-                widget::text::body(format!("Existing worktree: {}", plan.path().display())).into(),
-            );
-            if dialog.accepted && !dialog.busy() {
-                body.push(design::caption("Inspect this outcome, then close and prepare checkout again before retrying.").into());
-            }
-            body.push(
-                widget::button::suggested(if dialog.busy() {
-                    "Reconciling checkout…"
-                } else {
-                    match plan.disposition() {
-                        PrCheckoutDisposition::OpenPreservingLocal => "Keep existing local work",
-                        PrCheckoutDisposition::RepairTrackingPreservingLocal => {
-                            "Configure upstream and open local work"
-                        }
-                        PrCheckoutDisposition::AlreadyCurrent => "Verify existing worktree",
-                        PrCheckoutDisposition::FastForward => "Update existing worktree",
-                        PrCheckoutDisposition::RepairTracking => "Set PR upstream",
-                        PrCheckoutDisposition::FastForwardAndRepair => {
-                            "Update worktree and set PR upstream"
-                        }
-                    }
-                })
-                .on_press_maybe(
-                    (!dialog.busy() && !dialog.accepted).then(|| action(Action::ReconcileExisting)),
-                )
-                .into(),
             );
         } else if let Some(request) = &dialog.request {
             body.push(

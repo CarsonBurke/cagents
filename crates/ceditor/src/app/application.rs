@@ -288,6 +288,18 @@ impl Application for Editor {
                     let card = self.active.unwrap();
                     return self.update(Message::Repository(RepositoryAction::CloseFind { card }));
                 }
+                if !*captured
+                    && let Some(tab) = self.current()
+                    && self.review_panel_visible(tab)
+                    && let Some(dismiss) = tab
+                        .review
+                        .pane_question()
+                        .map(|(_, action)| action)
+                        .or_else(|| tab.review.review_escape())
+                {
+                    let id = tab.id;
+                    return self.handle_review(id, dismiss);
+                }
             }
             // Quick open counts as a modal, and the guard below drops every
             // key while a modal is up. A palette whose whole point is staying
@@ -561,6 +573,14 @@ impl Application for Editor {
                     {
                         self.notice =
                             Some("Cancel or finish the worktree operation before closing.".into());
+                        return Task::none();
+                    }
+                    if let Some(reason) = self
+                        .tabs
+                        .iter()
+                        .find_map(|tab| tab.review.restart_blocker())
+                    {
+                        self.notice = Some(reason.to_owned());
                         return Task::none();
                     }
                     // Shutdown removes runtime tabs to honor dirty-buffer guards;
