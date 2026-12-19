@@ -997,13 +997,14 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     std::fs::remove_dir_all(&drop_ins).unwrap();
     std::fs::remove_file(managed.join("managed-settings.json")).unwrap();
 
-    // 6. Fail-closed cases: when a lower layer already enabled the sandbox,
-    // an unreadable higher layer stays Enabled; when lower layers are disabled,
-    // malformed JSON, non-bool enabled, unknown flag, unknown setting source,
+    // 6. Fail-closed cases: any unreadable layer fails closed to `Unreadable`
+    // (`Tier::Ask`), even when another layer sets `sandbox.enabled: true`
+    // (`Tier::AutoEdit`), keeping layer combination strictly monotonic (#8594).
+    // Malformed JSON, non-bool enabled, unknown flag, unknown setting source,
     // non-file entry, relative cwd, and missing HOME all fail closed to
     // Unreadable.
     std::fs::write(project.join(".claude/settings.local.json"), "{broken").unwrap();
-    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
+    assert_eq!(check(&recipe, &[]), ClaudeSandbox::Unreadable);
     std::fs::write(
         project.join(".claude/settings.json"),
         r#"{"sandbox":{"enabled":false}}"#,

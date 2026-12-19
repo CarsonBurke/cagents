@@ -583,10 +583,14 @@ pub(super) fn claude_settings_sandbox_in(
         }
     }
 
-    if enabled {
-        ClaudeSandbox::Enabled
-    } else if unreadable {
+    // Prefer `Unreadable` (`Tier::Ask`) over `Enabled` (`Tier::AutoEdit`) so an
+    // unreadable layer stays strictly monotonic and cannot be raised from `Ask`
+    // to `AutoEdit` by writing `sandbox.enabled: true` into a writable layer
+    // (#8594).
+    if unreadable {
         ClaudeSandbox::Unreadable
+    } else if enabled {
+        ClaudeSandbox::Enabled
     } else {
         ClaudeSandbox::Disabled
     }

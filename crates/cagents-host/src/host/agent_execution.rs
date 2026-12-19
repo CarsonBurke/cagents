@@ -170,8 +170,10 @@ fn session_ceiling(
                 source.launch.provider,
                 mode.as_deref(),
                 &source.launch.recipe,
-            )
-            .with_sandbox(launched_sandbox);
+            );
+            let ceiling = launched_sandbox
+                .into_iter()
+                .fold(ceiling, Ceiling::restricted);
             // What the provider's reported mode omits, such as Antigravity
             // settings' sandbox or rules, caps it rather than refusing every
             // child and the session's own terminals (#7859, #7872).
