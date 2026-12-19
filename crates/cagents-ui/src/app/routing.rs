@@ -132,56 +132,6 @@ pub(super) fn is_tab_press(event: &keyboard::Event) -> Option<bool> {
     }
 }
 
-pub(super) fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
-    matches!(
-        action,
-        RepositoryAction::FilesLoaded { .. }
-            | RepositoryAction::FileLoaded { .. }
-            | RepositoryAction::FileLoadedAt { .. }
-            | RepositoryAction::DocumentChanged { .. }
-            | RepositoryAction::DocumentReloaded { .. }
-            | RepositoryAction::DiffLoaded { .. }
-            | RepositoryAction::DiffBasisResolved { .. }
-            | RepositoryAction::DiffBasisRefreshed { .. }
-            | RepositoryAction::SaveFinished { .. }
-            | RepositoryAction::DeviceSaveFinished { .. }
-            | RepositoryAction::RetainedSaveFinished { .. }
-            // A dropped page render leaves the viewer reading "Rendering
-            // page" for a page it will never draw, because the fence that
-            // accepts the result is the only thing that clears it.
-            | RepositoryAction::PdfPageRendered { .. }
-            | RepositoryAction::WorkingDiffDue { .. }
-            | RepositoryAction::WorkingDiffLoaded { .. }
-            | RepositoryAction::FindLoaded { .. }
-            | RepositoryAction::FindReplacementLoaded { .. }
-            | RepositoryAction::AutoSaveDue { .. }
-            | RepositoryAction::ReadingDue { .. }
-            // Refusing these strands the card's file list and markdown preview
-            // behind their own debounce until the next self-heal.
-            | RepositoryAction::FileListUnchanged { .. }
-            | RepositoryAction::MarkdownDue { .. }
-            | RepositoryAction::DiagramsRendered { .. }
-    )
-}
-
-/// The discard confirmation's own two answers.
-///
-/// The dialog is mounted by [`Cagents::dialog`] rather than by
-/// `sidebar::view`, so it is the one surface whose commands must survive the
-/// modal guard - refusing them would strand the dialog with no way out. It
-/// is exactly two variants, and neither can destroy anything the dialog did
-/// not already count and show.
-pub(super) fn answers_discard_confirmation(action: &SidebarAction) -> bool {
-    matches!(
-        action,
-        SidebarAction::ConfirmDiscard { .. }
-            | SidebarAction::CancelDiscard
-            | SidebarAction::ConfirmStageConflictMarkers { .. }
-            | SidebarAction::ConfirmAbortOperation { .. }
-            | SidebarAction::CancelGitConfirmation
-    )
-}
-
 pub(super) use sidebar::{commit_report, mutation_report, push_report};
 
 pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
@@ -234,7 +184,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
-        Message::Repository(action) => !repository_action_allowed_while_modal(action),
+        Message::Repository(action) => !action.allowed_while_modal(),
         Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::CloseContext(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
         Message::ChatUi(action) => !action.allowed_while_modal(),
         // The pointer's coming and going is reported whatever is open, so a
@@ -283,7 +233,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
         Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
-            !answers_discard_confirmation(action) && !matches!(action, SidebarAction::ListHover(_))
+            !action.answers_confirmation() && !matches!(action, SidebarAction::ListHover(_))
         }
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)

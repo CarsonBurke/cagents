@@ -299,16 +299,7 @@ impl Application for Editor {
                 return task;
             }
             if self.modal_open()
-                && !matches!(
-                    &message,
-                    Message::Sidebar(
-                        SidebarAction::ConfirmDiscard { .. }
-                            | SidebarAction::CancelDiscard
-                            | SidebarAction::ConfirmStageConflictMarkers { .. }
-                            | SidebarAction::ConfirmAbortOperation { .. }
-                            | SidebarAction::CancelGitConfirmation
-                    )
-                )
+                && !matches!(&message, Message::Sidebar(action) if action.answers_confirmation())
                 && matches!(
                     &message,
                     Message::Choose(_)
@@ -995,16 +986,7 @@ impl Application for Editor {
                     if matches!(action, SidebarAction::OpenSettings) {
                         return self.update(Message::Settings);
                     }
-                    if self.modal_open()
-                        && !matches!(
-                            action,
-                            SidebarAction::ConfirmDiscard { .. }
-                                | SidebarAction::CancelDiscard
-                                | SidebarAction::ConfirmStageConflictMarkers { .. }
-                                | SidebarAction::ConfirmAbortOperation { .. }
-                                | SidebarAction::CancelGitConfirmation
-                        )
-                    {
+                    if self.modal_open() && !action.answers_confirmation() {
                         return Task::none();
                     }
                     if let Some(id) = self.active {
@@ -1085,32 +1067,9 @@ impl Application for Editor {
                     if key.is_some_and(|key| tab.navigation.active_worktree() != Some(key)) {
                         return Task::none();
                     }
-                    if let SidebarAction::ConfirmDiscard { key, request } = &action {
-                        // Only the exact request displayed by the mounted dialog
-                        // may destroy files; stale or forged confirmations do nothing.
-                        if !request.confirmed
-                            || !tab.navigation.pending_discard().is_some_and(|pending| {
-                                pending.key == *key
-                                    && pending.request.worktree == request.worktree
-                                    && pending.request.tracked == request.tracked
-                                    && pending.request.untracked == request.untracked
-                            })
-                        {
-                            return Task::none();
-                        }
-                    }
-                    // Only the confirmation the mounted dialog describes runs.
-                    if matches!(
-                        action,
-                        SidebarAction::ConfirmStageConflictMarkers { .. }
-                            | SidebarAction::ConfirmAbortOperation { .. }
-                    ) && tab
-                        .navigation
-                        .pending_git_confirmation()
-                        .map(sidebar::GitConfirmation::confirm_action)
-                        .as_ref()
-                        != Some(&action)
-                    {
+                    // Only the confirmation the mounted dialog describes runs;
+                    // stale or forged confirmations do nothing.
+                    if !tab.navigation.accepts_confirmation(&action) {
                         return Task::none();
                     }
                     if let SidebarAction::RequestDiscard { request, .. } = &action

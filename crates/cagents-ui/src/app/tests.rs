@@ -6266,50 +6266,80 @@ fn pending_browser_navigation_waits_for_the_queued_file_list_refresh() {
 #[test]
 fn modal_rejects_editor_input_but_accepts_async_repository_completions() {
     let card = CardId::new();
-    assert!(repository_action_allowed_while_modal(
-        &RepositoryAction::FindReplacementLoaded {
+    assert!(
+        RepositoryAction::FindReplacementLoaded {
             card,
             ticket: card.as_uuid(),
             result: Ok(None)
         }
-    ));
-    assert!(repository_action_allowed_while_modal(
-        &RepositoryAction::FindLoaded {
+        .allowed_while_modal()
+    );
+    assert!(
+        RepositoryAction::FindLoaded {
             card,
             ticket: card.as_uuid(),
             result: Ok(Some(Default::default())),
         }
-    ));
+        .allowed_while_modal()
+    );
     let editor = RepositoryAction::EditorAction {
         card,
         action: cosmic::widget::text_editor::Action::Edit(
             cosmic::widget::text_editor::Edit::Paste(Arc::new("blocked".into())),
         ),
     };
-    assert!(!repository_action_allowed_while_modal(&editor));
+    assert!(!editor.allowed_while_modal());
     let identity = repository_widget::AsyncIdentity {
         card,
         worktree: PathBuf::from("/repo"),
         path: PathBuf::from("file.txt"),
         generation: 1,
     };
-    assert!(repository_action_allowed_while_modal(
-        &RepositoryAction::FileLoaded {
-            identity,
+    assert!(
+        RepositoryAction::FileLoaded {
+            identity: identity.clone(),
             result: Err(crate::editor::FileIoError::Io("fixture".into())),
         }
-    ));
+        .allowed_while_modal()
+    );
+    assert!(
+        RepositoryAction::DirectoryListed {
+            identity: identity.clone(),
+            result: Ok(Vec::new()),
+        }
+        .allowed_while_modal()
+    );
+    assert!(
+        RepositoryAction::DirectorySearchLoaded {
+            card,
+            generation: 1,
+            query: "main".into(),
+            result: Ok(repository_widget::FileMatches::default()),
+        }
+        .allowed_while_modal()
+    );
+    assert!(
+        RepositoryAction::DiskComparisonLoaded {
+            identity: identity.clone(),
+            revision: 1,
+            disk_hash: blake3::hash(b""),
+            result: Err("fixture".into()),
+        }
+        .allowed_while_modal()
+    );
+    assert!(RepositoryAction::FileListUnchanged { identity }.allowed_while_modal());
     // A dropped page render is not a lost frame: the viewer reads
     // "Rendering page" until the result lands, so refusing it while an
     // inspector or a dialog is open would strand the document viewer on a
     // page it never draws.
-    assert!(repository_action_allowed_while_modal(
-        &RepositoryAction::PdfPageRendered {
+    assert!(
+        RepositoryAction::PdfPageRendered {
             card,
             request: 1,
             result: Err("fixture".into()),
         }
-    ));
+        .allowed_while_modal()
+    );
     for message in [
         Message::NewTerminal,
         Message::NewEditor,
@@ -17339,7 +17369,7 @@ fn only_the_discard_confirmations_own_answers_survive_the_modal_guard() {
         SidebarAction::CancelDiscard,
     ] {
         assert!(
-            answers_discard_confirmation(&action),
+            action.answers_confirmation(),
             "{action:?} is one of the dialog's own two answers"
         );
         assert!(
@@ -17366,7 +17396,7 @@ fn only_the_discard_confirmations_own_answers_survive_the_modal_guard() {
         SidebarAction::Refresh,
     ] {
         assert!(
-            !answers_discard_confirmation(&action),
+            !action.answers_confirmation(),
             "{action:?} is a pane command and must stand down behind a dialog"
         );
         assert!(user_workspace_message_blocked_while_modal(

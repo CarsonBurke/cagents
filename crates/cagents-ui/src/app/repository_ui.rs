@@ -102,7 +102,7 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
-        if self.modal_is_open() && !repository_action_allowed_while_modal(&action) {
+        if self.modal_is_open() && !action.allowed_while_modal() {
             return ControlFlow::Break(Task::none());
         }
         let card = action.card();

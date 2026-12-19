@@ -16469,6 +16469,72 @@ fn a_git_confirmation_stays_with_its_worktree() {
     );
 }
 
+#[test]
+fn accepts_confirmation_requires_an_exact_mounted_dialog_match() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let key = main_key();
+    let request = DiscardRequest {
+        worktree: key.canonical_path.clone(),
+        tracked: vec![PathSelection::new(repo_path("f.txt"))],
+        untracked: Vec::new(),
+        confirmed: false,
+    };
+    let forged_discard = SidebarAction::ConfirmDiscard {
+        key: key.clone(),
+        request: DiscardRequest {
+            confirmed: true,
+            ..request.clone()
+        },
+    };
+    let forged_abort = SidebarAction::ConfirmAbortOperation {
+        key: key.clone(),
+        kind: OperationKind::Rebase,
+    };
+
+    // Without a mounted dialog, confirmations are refused while ordinary actions pass.
+    assert!(!state.accepts_confirmation(&forged_discard));
+    assert!(!state.accepts_confirmation(&forged_abort));
+    assert!(state.accepts_confirmation(&SidebarAction::Refresh));
+
+    // Mounting a discard dialog admits only the exact confirmed request.
+    state.apply(&SidebarAction::RequestDiscard {
+        key: key.clone(),
+        request: request.clone(),
+    });
+    assert!(state.accepts_confirmation(&forged_discard));
+    assert!(!state.accepts_confirmation(&SidebarAction::ConfirmDiscard {
+        key: key.clone(),
+        request: DiscardRequest {
+            confirmed: false,
+            ..request.clone()
+        },
+    }));
+    assert!(!state.accepts_confirmation(&SidebarAction::ConfirmDiscard {
+        key: key.clone(),
+        request: DiscardRequest {
+            confirmed: true,
+            tracked: vec![PathSelection::new(repo_path("other.txt"))],
+            ..request
+        },
+    }));
+    assert!(!state.accepts_confirmation(&forged_abort));
+
+    // Mounting a Git confirmation admits only its exact `confirm_action`.
+    state.apply(&SidebarAction::CancelDiscard);
+    state.apply(&SidebarAction::RequestAbortOperation {
+        key: key.clone(),
+        kind: OperationKind::Rebase,
+    });
+    assert!(state.accepts_confirmation(&forged_abort));
+    assert!(
+        !state.accepts_confirmation(&SidebarAction::ConfirmAbortOperation {
+            key,
+            kind: OperationKind::Merge,
+        })
+    );
+}
+
 fn picking(kind: OperationKind) -> crate::repository::InProgressOperation {
     crate::repository::InProgressOperation {
         kind,

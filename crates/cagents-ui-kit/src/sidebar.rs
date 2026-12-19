@@ -3722,6 +3722,25 @@ pub enum SidebarAction {
     ResizeFinished,
 }
 
+impl SidebarAction {
+    /// Whether this action answers one of the sidebar's own confirmation
+    /// dialogs (discard or destructive Git confirmation).
+    ///
+    /// Those dialogs are mounted as modals by the host application, so their
+    /// Confirm and Cancel actions must survive the modal guard; refusing them
+    /// would strand the dialog with no way out.
+    pub fn answers_confirmation(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmDiscard { .. }
+                | Self::CancelDiscard
+                | Self::ConfirmStageConflictMarkers { .. }
+                | Self::ConfirmAbortOperation { .. }
+                | Self::CancelGitConfirmation
+        )
+    }
+}
+
 /// One position in a row or column that may be empty.
 ///
 mod chrome;
