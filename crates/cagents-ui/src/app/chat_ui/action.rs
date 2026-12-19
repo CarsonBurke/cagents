@@ -1,5 +1,21 @@
 use super::*;
 
+/// Result of asking the daemon's `chat.account_route.v1` which account a new
+/// local draft should start on.
+#[derive(Clone, Debug)]
+pub enum CapacityRouteOutcome {
+    /// The daemon selected and reserved an account for the draft.
+    Routed(crate::terminal_ipc::named::ChatAccountRouteReply),
+    /// The daemon could not answer (offline, busy, or predates the route), so
+    /// the window may fall back to the draft's shown account when it is not
+    /// blocked.
+    Fallback,
+    /// The daemon explicitly refused the send (for example, all accounts are
+    /// blocked after refreshing stale alternates, or daemon shutdown
+    /// committed).
+    Refused { refusal: SendRefusal, note: String },
+}
+
 #[derive(Clone)]
 pub enum Action {
     PreparationAvailable,
@@ -181,13 +197,11 @@ pub enum Action {
     Submit(Target, PromptMode),
     RoutingUsageReady(Target, Arc<()>),
     RoutingUsageTimedOut(Target, Arc<()>),
-    /// The daemon chose the account a draft's Send starts on, or `None`
-    /// when it could not, and the draft starts on its own account.
-    CapacityRouted(
-        Target,
-        Arc<()>,
-        Option<crate::terminal_ipc::named::ChatAccountRouteReply>,
-    ),
+    /// The daemon chose the account a draft's Send starts on, refused the send
+    /// (for example because all accounts are blocked or the daemon is shutting
+    /// down), or was unavailable so the window falls back to the draft's own
+    /// account when unblocked.
+    CapacityRouted(Target, Arc<()>, CapacityRouteOutcome),
     /// A press of one of the composer's send controls. It submits like
     /// [`Action::Submit`], then returns the keyboard to the draft: the control
     /// shows only while there is a draft, so the one just pressed is gone

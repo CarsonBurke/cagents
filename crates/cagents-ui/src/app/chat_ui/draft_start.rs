@@ -960,7 +960,7 @@ impl Cagents {
         // A fresher reading on another account cannot replace the one whose
         // permission mode was checked. Only this candidate must remain valid.
         let can_route = self
-            .automatic_chat_source(target, PromptMode::Send)
+            .automatic_device_draft_source(target, PromptMode::Send)
             .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
             && self.routing_account_available(&account);
         if !can_route {
@@ -987,6 +987,9 @@ impl Cagents {
                 .any(|offered| offered == mode)
         {
             set_draft_permission_mode(&mut checkpoint.candidate.launch.recipe, provider, mode);
+        }
+        if let Some(runtime) = self.chat_card_runtime_mut(target) {
+            runtime.routed_chat = None;
         }
         self.checkpoint_draft_start(checkpoint)
     }
@@ -1086,18 +1089,14 @@ impl Cagents {
                 "The draft changed while checking permission settings. Review it and send again.",
             );
         }
-        if let Some(account) = &account {
-            let can_route = self
-                .automatic_chat_source(target, PromptMode::Send)
-                .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
-                && self.routing_account_available(account);
-            if !can_route {
-                return self.decline_send(
-                    target,
-                    SendRefusal::AccountUnavailable,
-                    "The available account changed while checking permission settings. Send again to retry.",
-                );
-            }
+        if let Some(account) = &account
+            && !self.can_start_routed_draft_on(target, account)
+        {
+            return self.decline_send(
+                target,
+                SendRefusal::AccountUnavailable,
+                "The available account changed while checking permission settings. Send again to retry.",
+            );
         }
         let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
@@ -1151,6 +1150,9 @@ impl Cagents {
             )
         {
             checkpoint.expected_permission = shown;
+        }
+        if let Some(runtime) = self.chat_card_runtime_mut(target) {
+            runtime.routed_chat = None;
         }
         self.checkpoint_draft_start(checkpoint)
     }

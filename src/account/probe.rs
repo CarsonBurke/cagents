@@ -55,7 +55,7 @@ pub use reset_consume::consume;
 /// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Total time account routing can wait for provider evidence.
-pub const ROUTING_TIMEOUT: Duration = Duration::from_secs(12);
+pub use super::routing::ROUTING_TIMEOUT;
 /// How much of a CLI's stdout a probe reads before giving up on it.
 pub const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 

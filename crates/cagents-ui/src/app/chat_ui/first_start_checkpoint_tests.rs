@@ -307,11 +307,12 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
         .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
     let source = draft.session.clone();
     app.replace_chat_conversation(target.card, source.clone());
-    let (account, generation, _) = app
-        .automatic_chat_account(target, PromptMode::Send)
+    let (source_account, runtime_ref) = app
+        .automatic_device_draft_source(target, PromptMode::Send)
         .unwrap();
+    assert!(runtime_ref.is_draft());
+    let account = app.available_routing_account(&source_account).unwrap();
     assert_eq!(account.id(), alternate);
-    assert_eq!(generation, None);
 
     let mut candidate = source.clone();
     candidate.id = TerminalId::new();

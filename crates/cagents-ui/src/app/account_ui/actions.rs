@@ -4003,6 +4003,38 @@ impl Cagents {
         })
     }
 
+    pub(in crate::app) fn routing_account_listed(&self, account: &Account) -> bool {
+        self.account_ui
+            .account(&account.id())
+            .is_some_and(|state| state.account == *account && self.account_ui.listed(state))
+    }
+
+    pub(in crate::app) fn listed_provider_account(
+        &self,
+        provider: Provider,
+        id: &AccountId,
+    ) -> Option<Account> {
+        self.account_ui
+            .account(id)
+            .filter(|state| state.account.provider == provider && self.account_ui.listed(state))
+            .map(|state| state.account.clone())
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn set_provider_automatic_for_test(
+        &mut self,
+        provider: Provider,
+        automatic: bool,
+    ) {
+        if automatic {
+            self.account_ui.registry.set_automatic(provider);
+        } else {
+            self.account_ui
+                .registry
+                .set_default(&Account::system(provider));
+        }
+    }
+
     /// While Send checks stale backups, prefer the first confirmed account in
     /// the account list. Report whether an earlier account is still checking.
     pub(in crate::app) fn routing_alternate_in_order(
