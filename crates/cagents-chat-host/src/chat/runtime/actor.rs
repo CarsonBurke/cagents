@@ -454,6 +454,14 @@ impl Actor {
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
+                if self
+                    .adapter
+                    .observation_deadline()
+                    .is_some_and(|at| at <= now)
+                    && let Some(step) = self.adapter.observe(now)
+                {
+                    self.provider_step(step)?;
+                }
             }
             if !frames_ready
                 && !provider_exited
@@ -642,11 +650,14 @@ impl Actor {
                 -1
             };
             let ([first, second], poll_timeout) = self.metadata_poll(timeout);
-            let poll_timeout = Self::poll_timeout_at(
-                poll_timeout,
+            let deadline = [
                 self.adapter.outcome_deadline(),
-                Instant::now(),
-            );
+                self.adapter.observation_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let poll_timeout = Self::poll_timeout_at(poll_timeout, deadline, Instant::now());
             let mut fds = [
                 libc::pollfd {
                     fd: self.wake.as_raw_fd(),
@@ -2754,7 +2765,13 @@ impl Actor {
             };
             state.request_readings.insert(request.id.clone(), reading);
         }
-        apply_projected_event(state, &mut self.indices, event, preview_observed);
+        apply_projected_event(
+            state,
+            &mut self.indices,
+            &mut self.retired,
+            event,
+            preview_observed,
+        );
         if !state.request_readings.is_empty() {
             let requests = &state.requests;
             state

@@ -273,6 +273,68 @@ fn request_kind_roundtrips_and_legacy_json_requires_explicit_approval() {
     assert_eq!(sent, postcard::to_stdvec(&request).unwrap());
 }
 
+/// Many subagents launched, most finished, a few at work, one asking, one
+/// on its own background work, one failed, and rows known only from a
+/// listing: the status line's counts are the live phases of exactly the rows
+/// the Agents list shows as live.
+#[test]
+fn a_subagent_fleet_is_counted_by_the_phase_each_row_shows() {
+    let row = |status, waiting, detail: &str| Subagent {
+        id: String::new(),
+        kind: String::new(),
+        description: String::new(),
+        status,
+        model: None,
+        waiting,
+        detail: detail.into(),
+        background: false,
+        items: Vec::new(),
+    };
+    let mut snapshot = Snapshot::default();
+    snapshot
+        .subagents
+        .extend((0..20).map(|_| row(ToolStatus::Succeeded, false, "")));
+    snapshot.subagents.extend([
+        row(ToolStatus::Running, false, ""),
+        row(ToolStatus::Running, false, ""),
+        row(ToolStatus::Running, false, ""),
+        row(ToolStatus::Running, true, ""),
+        row(ToolStatus::Waiting, false, ""),
+        row(ToolStatus::Failed, false, ""),
+        row(ToolStatus::Stopped, false, ""),
+        row(ToolStatus::Ended, false, ""),
+        row(ToolStatus::Denied, false, ""),
+        row(ToolStatus::Running, false, UNLOADED_CHILD_RUNNING),
+        row(ToolStatus::Succeeded, false, UNLOADED_CHILD),
+        row(ToolStatus::Waiting, false, UNLOADED_CHILD),
+    ]);
+    let activity = snapshot.subagent_activity();
+    assert_eq!(
+        (
+            activity.working,
+            activity.waiting,
+            activity.on_background_work,
+            activity.failed.len(),
+        ),
+        (3, 1, 1, 1)
+    );
+    let live = snapshot
+        .subagents
+        .iter()
+        .filter(|agent| agent.is_live())
+        .count();
+    assert_eq!(
+        live,
+        activity.working + activity.waiting + activity.on_background_work
+    );
+    let earlier = snapshot
+        .subagents
+        .iter()
+        .filter(|agent| agent.phase() == SubagentPhase::Earlier)
+        .count();
+    assert_eq!(earlier, 3);
+}
+
 #[test]
 fn an_agent_waiting_on_its_background_work_keeps_its_conversation_working_without_asking_for_the_user()
  {

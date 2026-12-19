@@ -1621,6 +1621,7 @@ impl Acp {
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
+        self.subagents.turn_started(self.session.as_deref());
         self.first_prompt_started = true;
         self.first_model = None;
         self.first_reasoning = None;

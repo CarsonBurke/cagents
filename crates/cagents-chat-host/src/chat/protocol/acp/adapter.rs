@@ -630,6 +630,23 @@ impl Adapter for Acp {
             .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
     }
 
+    fn observation_deadline(&self) -> Option<Instant> {
+        self.subagents.next_look()
+    }
+
+    fn observe(&mut self, now: Instant) -> Option<Step> {
+        let mut events = self.subagents.look(now, self.session.as_deref());
+        if !events.is_empty() {
+            // The last subagent at work may have finished, leaving the turn
+            // waiting only on background commands.
+            self.awaits_background(&mut events);
+        }
+        (!events.is_empty()).then(|| Step {
+            events,
+            ..Step::default()
+        })
+    }
+
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {
         // The same reading of the action as answering it: an offered option
         // by its kind, and otherwise the request cancelled.

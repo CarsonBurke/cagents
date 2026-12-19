@@ -9,6 +9,8 @@ pub(crate) struct HistoryHarness {
     store: Store,
     pub snapshot: Snapshot,
     pub completions: Vec<Event>,
+    /// Kept across batches, as the actor keeps it.
+    retired: super::super::Retired,
 }
 
 impl Default for HistoryHarness {
@@ -17,6 +19,7 @@ impl Default for HistoryHarness {
             store: Store::new().unwrap(),
             snapshot: Snapshot::default(),
             completions: Vec::new(),
+            retired: Default::default(),
         }
     }
 }
@@ -65,7 +68,13 @@ impl HistoryHarness {
                 Arc::make_mut(&mut self.snapshot.notification_preview).observe(&event);
             }
             for event in self.store.apply(event).unwrap() {
-                super::super::apply_projected_event(&mut self.snapshot, &mut indices, event, true);
+                super::super::apply_projected_event(
+                    &mut self.snapshot,
+                    &mut indices,
+                    &mut self.retired,
+                    event,
+                    true,
+                );
             }
         }
         let window = self.store.window_reusing(&mut self.snapshot.items).unwrap();

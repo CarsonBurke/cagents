@@ -455,6 +455,7 @@ impl LocalHandle {
                     queued: 0,
                     stderr: VecDeque::new(),
                     indices: BTreeMap::new(),
+                    retired: Retired::default(),
                     retained: 0,
                     history_error: None,
                     login_recovery: None,

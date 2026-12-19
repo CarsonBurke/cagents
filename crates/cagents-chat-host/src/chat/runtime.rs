@@ -51,8 +51,8 @@ mod projection;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
-    MAX_SUBAGENT_HISTORY_BYTES, apply_projected_event, record_turn_outcome, recover_history_error,
-    recover_login_error, stop_snapshot_steps, stop_snapshot_subagents,
+    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, record_turn_outcome,
+    recover_history_error, recover_login_error, stop_snapshot_steps, stop_snapshot_subagents,
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
@@ -1079,6 +1079,7 @@ struct Actor {
     queued: usize,
     stderr: VecDeque<u8>,
     indices: BTreeMap<String, usize>,
+    retired: Retired,
     retained: usize,
     /// Only the active error published by the most recent history failure.
     /// Recovery must not erase an unrelated provider/cache error.
