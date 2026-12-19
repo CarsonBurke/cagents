@@ -5458,7 +5458,7 @@ fn presentation_release_of_a_listed_passive_terminal_needs_no_global_admission()
         ));
         assert_eq!(app.residency(pane.id), &Residency::Cold);
         assert!(app.saved_terminals.entries.is_empty());
-        assert!(app.restored_agent_attaches.is_empty());
+        assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
         assert!(!app.terminal_start_in_flight(pane.id));
         assert!(app.durable.pending_terminal_creations.is_empty());
     }
@@ -6781,7 +6781,7 @@ fn closed_terminal_shared_adoption_preserves_closure_and_both_drafts() {
     assert_eq!(app.shared_views.restorations.len(), 1);
     assert!(app.shared_views.adoptions.is_empty());
     assert_eq!(*app.durable, before);
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
     Arc::make_mut(&mut app.durable)
         .cards
         .push(canonical.clone());
@@ -7297,7 +7297,7 @@ fn a_refused_terminal_creation_fails_instead_of_loading_forever() {
     assert!(matches!(app.cards.get(&id), Some(CardRuntime::Failed(_))));
     assert!(!app.shared_views.retained.contains(&id));
     assert!(!app.durable.local_only_cards.contains(&id));
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -8736,7 +8736,7 @@ fn retry_pending_terminal_preserves_the_reserved_identity() {
     let source = fresh_terminal_session(LaunchRecipe::shell(PathBuf::from("/repo")).unwrap());
     drop(app.insert_terminal_card(source.clone(), None));
     let card = app.workspace.focused().unwrap();
-    app.terminal_starts.lock().unwrap().clear();
+    app.terminal_adoption.starts.lock().unwrap().clear();
     Arc::make_mut(&mut app.durable)
         .pending_terminal_creations
         .remove(&card);
@@ -8764,7 +8764,7 @@ fn retry_pending_terminal_preserves_the_reserved_identity() {
         CardKind::Terminal(source.clone())
     );
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
 
     drop(app.retry_card(card));
 
@@ -8773,7 +8773,13 @@ fn retry_pending_terminal_preserves_the_reserved_identity() {
         CardKind::Terminal(source)
     );
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
-    assert!(app.terminal_starts.lock().unwrap().contains_key(&card));
+    assert!(
+        app.terminal_adoption
+            .starts
+            .lock()
+            .unwrap()
+            .contains_key(&card)
+    );
 }
 
 #[test]
@@ -8784,11 +8790,11 @@ fn restored_pending_terminal_waits_for_registry_then_rehydrates() {
     let session = fresh_terminal_session(LaunchRecipe::shell(PathBuf::from("/repo")).unwrap());
     drop(app.insert_terminal_card(session.clone(), None));
     let id = app.workspace.focused().unwrap();
-    app.terminal_starts.lock().unwrap().clear();
+    app.terminal_adoption.starts.lock().unwrap().clear();
     app.shared_views.attached.insert(id);
     app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
     drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hydrating { epoch: 1 });
     app.lifecycle.register(
@@ -8805,7 +8811,13 @@ fn restored_pending_terminal_waits_for_registry_then_rehydrates() {
     app.workspace_model.identity = uuid::Uuid::new_v4();
     app.workspace_model.views = vec![view];
     drop(app.reconcile_shared_views());
-    assert!(app.terminal_starts.lock().unwrap().contains_key(&id));
+    assert!(
+        app.terminal_adoption
+            .starts
+            .lock()
+            .unwrap()
+            .contains_key(&id)
+    );
 }
 
 /// A window restored with a terminal nobody has opened, while its registry
@@ -8819,7 +8831,7 @@ fn restored_unopened_terminal() -> (Cagents, CardId, uuid::Uuid) {
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
     app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
-    app.terminal_starts.lock().unwrap().clear();
+    app.terminal_adoption.starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_exposure(id, Exposure::Offscreen);
     app.set_residency(id, Residency::Hibernated);
@@ -8851,7 +8863,7 @@ fn restored_window_local_terminal_held_for_registry_restores_as_saved_once_it_an
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
     app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
-    app.terminal_starts.lock().unwrap().clear();
+    app.terminal_adoption.starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
     app.lifecycle
@@ -8865,7 +8877,7 @@ fn restored_window_local_terminal_held_for_registry_restores_as_saved_once_it_an
         "the lifecycle counts the held terminal as hydrating"
     );
     assert!(
-        app.terminal_starts.lock().unwrap().is_empty(),
+        app.terminal_adoption.starts.lock().unwrap().is_empty(),
         "a possibly shared terminal waits for the registry"
     );
 
@@ -8885,14 +8897,17 @@ fn restored_window_local_terminal_held_for_registry_restores_as_saved_once_it_an
     );
     // The one start in flight is the saved terminal's metadata-only
     // inspection, which attaches only an exact existing terminal.
-    assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
+    assert_eq!(
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
+        Some(&1)
+    );
     // Neither the lifecycle nor a later reconciliation starts the saved
     // command alongside it.
     drop(app.reconcile_lifecycle(&HashSet::from([id]), &HashSet::new(), &HashSet::new()));
     drop(app.reconcile_shared_views());
     drop(app.reconcile_lifecycle(&HashSet::from([id]), &HashSet::new(), &HashSet::new()));
     assert_eq!(
-        app.terminal_starts.lock().unwrap().get(&id),
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
         Some(&1),
         "a saved recipe is not run without the user asking"
     );
@@ -8913,14 +8928,14 @@ fn restored_terminal_held_for_registry_restores_as_saved_once_it_is_unavailable(
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
     app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
-    app.terminal_starts.lock().unwrap().clear();
+    app.terminal_adoption.starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
     app.lifecycle
         .register(id, Exposure::Visible, Residency::Hibernated, Instant::now());
     drop(app.reconcile_lifecycle(&HashSet::from([id]), &HashSet::new(), &HashSet::new()));
     assert!(
-        app.terminal_starts.lock().unwrap().is_empty(),
+        app.terminal_adoption.starts.lock().unwrap().is_empty(),
         "a possibly shared terminal waits for the registry"
     );
 
@@ -8930,7 +8945,10 @@ fn restored_terminal_held_for_registry_restores_as_saved_once_it_is_unavailable(
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
-    assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
+    assert_eq!(
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
+        Some(&1)
+    );
 }
 
 /// A terminal nobody has opened is held just the same, and the gate waits
@@ -8946,7 +8964,10 @@ fn unopened_terminal_no_view_lists_restores_as_saved_once_the_registry_answers()
     drop(app.apply_workspace_model_update(test_server::connected(model)));
     assert!(!app.shared_views.attached.contains(&id));
     assert!(app.saved_terminal_current(id).is_some());
-    assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
+    assert_eq!(
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
+        Some(&1)
+    );
     assert!(matches!(
         app.lifecycle.state(id),
         Some((_, Residency::Hibernated))
@@ -8964,13 +8985,16 @@ fn unopened_terminal_never_runs_its_recipe_when_the_registry_is_unavailable() {
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
-    assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
+    assert_eq!(
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
+        Some(&1)
+    );
     let CardKind::Terminal(session) = app.card_state(id).unwrap().kind.clone() else {
         panic!("a terminal card");
     };
     drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
     assert_eq!(
-        app.terminal_starts.lock().unwrap().get(&id),
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
         Some(&1),
         "opening it does not start anything beyond the inspection"
     );
@@ -9002,7 +9026,8 @@ fn terminal_that_cannot_restore_as_saved_only_attaches_when_the_registry_is_unav
     assert!(app.terminal_start_held(id, false));
     drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
     assert!(
-        app.terminal_starts
+        app.terminal_adoption
+            .starts
             .lock()
             .unwrap()
             .get(&id)
@@ -9032,7 +9057,7 @@ fn saved_terminal_listed_in_a_view_later_hydrates_as_shared() {
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
     app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
-    app.terminal_starts.lock().unwrap().clear();
+    app.terminal_adoption.starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
     app.lifecycle
@@ -9046,7 +9071,10 @@ fn saved_terminal_listed_in_a_view_later_hydrates_as_shared() {
     };
     drop(app.apply_workspace_model_update(test_server::connected(model)));
     assert!(app.saved_terminal_current(id).is_some());
-    assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
+    assert_eq!(
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
+        Some(&1)
+    );
 
     let mut view = View::empty(a);
     view.panes
@@ -9060,7 +9088,7 @@ fn saved_terminal_listed_in_a_view_later_hydrates_as_shared() {
     );
     drop(app.reconcile_lifecycle(&HashSet::from([id]), &HashSet::new(), &HashSet::new()));
     assert_eq!(
-        app.terminal_starts.lock().unwrap().get(&id),
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
         Some(&2),
         "the attach-only start runs beside the inspection it replaces"
     );
@@ -9081,13 +9109,13 @@ fn restored_shared_terminal_held_for_registry_attaches_once_it_answers() {
     app.shared_views = State::for_workspace(&app.durable);
     app.shared_views.initialized.insert(Scope::Channel(a));
     app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
-    app.terminal_starts.lock().unwrap().clear();
+    app.terminal_adoption.starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
     app.lifecycle
         .register(id, Exposure::Visible, Residency::Hibernated, Instant::now());
     drop(app.reconcile_lifecycle(&HashSet::from([id]), &HashSet::new(), &HashSet::new()));
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
 
     let mut view = View::empty(a);
     view.panes
@@ -9100,7 +9128,10 @@ fn restored_shared_terminal_held_for_registry_attaches_once_it_answers() {
     };
     drop(app.apply_workspace_model_update(test_server::connected(model)));
     drop(app.reconcile_lifecycle(&HashSet::from([id]), &HashSet::new(), &HashSet::new()));
-    assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
+    assert_eq!(
+        app.terminal_adoption.starts.lock().unwrap().get(&id),
+        Some(&1)
+    );
     assert!(app.shared_views.attached.contains(&id));
     assert!(app.saved_terminal_current(id).is_none());
 }
@@ -9124,7 +9155,7 @@ fn explicit_terminal_creation_is_durable_and_waits_for_reservation() {
     drop(app.insert_terminal_card(session, Some((0, 0))));
     let id = app.workspace.focused().unwrap();
     assert!(app.durable.pending_terminal_creations.contains(&id));
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
     assert!(std::iter::from_fn(||rx.try_recv().ok()).any(|edit| matches!(edit,
         ModelEdit::ChangeView { operation, change: Change::Insert { pane, before }, .. }
             if operation == id.as_uuid() && pane.id == id && pane.pending_terminal_start && before == Some(first.id))));
@@ -9151,7 +9182,7 @@ fn explicit_terminal_creation_is_durable_and_waits_for_reservation() {
         panic!()
     };
     drop(app.start_terminal(id, session, true, TerminalStartIntent::Background));
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
     app.workspace_model.identity = uuid::Uuid::new_v4();
     app.shared_views.initialized.insert(Scope::Channel(a));
     let mut view = View::empty(a);
@@ -9159,7 +9190,13 @@ fn explicit_terminal_creation_is_durable_and_waits_for_reservation() {
     app.workspace_model.views = vec![view];
     drop(app.reconcile_shared_views());
     assert!(!app.durable.pending_terminal_creations.contains(&id));
-    assert!(app.terminal_starts.lock().unwrap().contains_key(&id));
+    assert!(
+        app.terminal_adoption
+            .starts
+            .lock()
+            .unwrap()
+            .contains_key(&id)
+    );
 }
 
 #[test]
@@ -9176,7 +9213,7 @@ fn automatic_terminal_waits_for_authoritative_empty_view_reservation() {
     ));
     let id = app.workspace.focused().unwrap();
     assert!(app.shared_views.defaults.contains_key(&id));
-    assert!(app.terminal_starts.lock().unwrap().is_empty());
+    assert!(app.terminal_adoption.starts.lock().unwrap().is_empty());
     assert!(std::iter::from_fn(||rx.try_recv().ok()).any(|edit|matches!(edit,ModelEdit::ChangeView {change:Change::InsertIfEmpty {pane},..} if pane.id==id)));
     let mut view = View::empty(a);
     view.panes
@@ -9184,7 +9221,13 @@ fn automatic_terminal_waits_for_authoritative_empty_view_reservation() {
     app.workspace_model.views = vec![view];
     drop(app.reconcile_shared_views());
     assert!(!app.shared_views.defaults.contains_key(&id));
-    assert!(app.terminal_starts.lock().unwrap().contains_key(&id));
+    assert!(
+        app.terminal_adoption
+            .starts
+            .lock()
+            .unwrap()
+            .contains_key(&id)
+    );
 }
 fn unpublished_default_chat() -> (
     Cagents,

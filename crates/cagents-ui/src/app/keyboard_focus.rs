@@ -4,6 +4,51 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::{keyboard, widget};
 
+/// Main-window keyboard focus handoff, hover-focus anchor, held-key repeat
+/// filtering, and latest-input trace owned by [`Cagents`].
+#[derive(Default)]
+pub(super) struct State {
+    /// A focused chat pane whose message input was not drawn when the pane
+    /// was focused, which takes the keyboard once it is; see
+    /// [`Cagents::focus_pane_keyboard`].
+    pub(super) keyboard_owed: Option<CardId>,
+    /// Whether a surface, such as an account popover or the image dialog,
+    /// has just answered an Escape on its own, so the key reaching the
+    /// window after is spent rather than answered a second time.
+    pub(super) escape_answered: bool,
+    /// The key last pressed and the surface that acted on it, so the
+    /// window's own handlers refuse the repeats of a press that reached
+    /// another surface; see [`held_key`].
+    pub(super) held_key: held_key::HeldKey,
+    /// The pane focus-follows-mouse gave focus to, and the pane the person
+    /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
+    pub(super) hover_focus: Option<HoverFocus>,
+    /// The main window's latest input, whichever widget or overlay took it;
+    /// hover activation reads it. See [`crate::input_trace`].
+    pub(super) input_trace: crate::input_trace::InputTrace,
+}
+
+impl State {
+    #[cfg(test)]
+    pub(super) fn take_escape_answered(&mut self) -> bool {
+        std::mem::take(&mut self.escape_answered)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_card_references(&mut self, card: CardId) {
+        if self.keyboard_owed == Some(card) {
+            self.keyboard_owed = None;
+        }
+        if let Some(hover) = &mut self.hover_focus {
+            if hover.card == card {
+                self.hover_focus = None;
+            } else if hover.explicit == Some(card) {
+                hover.explicit = None;
+            }
+        }
+    }
+}
+
 impl Cagents {
     /// The id of the column title button.
     ///
@@ -103,7 +148,7 @@ impl Cagents {
     /// the person chose another control in between.
     pub(super) fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
         let claim = self.claim_automation_pane(card);
-        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
         let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
         let focus = if *offscreen_keyboard == Some(card) {
             *offscreen_keyboard = None;
@@ -118,7 +163,7 @@ impl Cagents {
         &mut self,
         card: CardId,
     ) -> Task<Message> {
-        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
         workspace_widget::focus_unless_held_outside(
             self.workspace_scroll_id.clone(),
             self.card_keyboard_focus(card),
@@ -142,7 +187,7 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
         workspace_widget::focus_card_if_outside(
             self.card_container_id(card),
             self.card_keyboard_focus(card),
@@ -178,7 +223,7 @@ impl Cagents {
         if !self.card_holds_keyboard(card) || self.automation_pane_needs_open(card) {
             return Task::none();
         }
-        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
         workspace_widget::focus_if_unheld(self.card_keyboard_focus(card)).map(cosmic::Action::App)
     }
 
@@ -187,17 +232,17 @@ impl Cagents {
     /// control the person chose meanwhile keeps it. A debt for a pane that is
     /// no longer focused lapses.
     pub(super) fn settle_owed_keyboard(&mut self) -> Task<Message> {
-        let Some(card) = self.keyboard_owed else {
+        let Some(card) = self.input_focus.keyboard_owed else {
             return Task::none();
         };
         if self.workspace.focused() != Some(card) || !self.is_chat_card(card) {
-            self.keyboard_owed = None;
+            self.input_focus.keyboard_owed = None;
             return Task::none();
         }
         if !self.chat_input_drawn(card) || !self.card_holds_keyboard(card) {
             return Task::none();
         }
-        self.keyboard_owed = None;
+        self.input_focus.keyboard_owed = None;
         workspace_widget::focus_after_loading(
             self.card_header_widget_id(card),
             self.card_keyboard_focus(card),
@@ -213,7 +258,7 @@ impl Cagents {
         let keyboard::Event::KeyPressed { key, .. } = event else {
             return false;
         };
-        if self.hover_focus.is_none()
+        if self.input_focus.hover_focus.is_none()
             || self.workspace_inputs_blocked()
             || matches!(
                 key,
@@ -231,11 +276,11 @@ impl Cagents {
         {
             return false;
         }
-        let chosen = self.hover_focus.is_some_and(|hover| {
+        let chosen = self.input_focus.hover_focus.is_some_and(|hover| {
             !hover.keyboard_outside && self.workspace.focused() == Some(hover.card)
         });
         if chosen {
-            self.hover_focus = None;
+            self.input_focus.hover_focus = None;
         }
         chosen
     }
@@ -252,7 +297,7 @@ impl Cagents {
             WorkspaceViewportEvent::PointerEntered(card)
                 if self.workspace.focused() == Some(card) && previous != Some(card) =>
             {
-                let (explicit, remembered) = match self.hover_focus {
+                let (explicit, remembered) = match self.input_focus.hover_focus {
                     Some(hover) if Some(hover.card) == previous => (
                         hover.explicit,
                         if hover.rested {
@@ -264,7 +309,7 @@ impl Cagents {
                     _ => (previous, previous),
                 };
                 // Coming back to the pane last chosen leaves it chosen.
-                self.hover_focus = (explicit != Some(card)).then_some(HoverFocus {
+                self.input_focus.hover_focus = (explicit != Some(card)).then_some(HoverFocus {
                     card,
                     explicit,
                     keyboard_outside: false,
@@ -272,12 +317,12 @@ impl Cagents {
                     remembered,
                 });
             }
-            WorkspaceViewportEvent::PointerFocused { .. } => self.hover_focus = None,
+            WorkspaceViewportEvent::PointerFocused { .. } => self.input_focus.hover_focus = None,
             // Parking the pointer on a pane while typing elsewhere, such
             // as in sidebar search, is not stopping there to read it.
             WorkspaceViewportEvent::PointerRested(card) => {
                 let focused = self.workspace.focused();
-                if let Some(hover) = &mut self.hover_focus
+                if let Some(hover) = &mut self.input_focus.hover_focus
                     && hover.card == card
                     && focused == Some(card)
                     && !hover.keyboard_outside
@@ -292,14 +337,17 @@ impl Cagents {
     /// Whether `card` holds the focus only because the pointer passed over
     /// it. Such a pane is neither where a new pane opens nor read.
     pub(super) fn hover_focused(&self, card: CardId) -> bool {
-        self.hover_focus.is_some_and(|hover| hover.card == card)
+        self.input_focus
+            .hover_focus
+            .is_some_and(|hover| hover.card == card)
     }
 
     /// The pane whose rest would change what is remembered: the one holding
     /// focus only because the pointer entered it, while the keyboard is in
     /// it and it has not been rested on yet.
     pub(super) fn rest_wanted(&self) -> Option<CardId> {
-        self.hover_focus
+        self.input_focus
+            .hover_focus
             .filter(|hover| {
                 !hover.rested
                     && !hover.keyboard_outside
@@ -313,7 +361,7 @@ impl Cagents {
     /// the pointer only passed over.
     pub(super) fn placement_anchor(&self) -> Option<CardId> {
         let focused = self.workspace.focused();
-        match self.hover_focus {
+        match self.input_focus.hover_focus {
             Some(hover) if Some(hover.card) == focused => hover.explicit,
             _ => focused,
         }
@@ -332,7 +380,8 @@ impl Cagents {
             self.card_state(card)
                 .is_some_and(|state| state.existence.is_open())
         };
-        self.hover_focus
+        self.input_focus
+            .hover_focus
             .filter(|hover| Some(hover.card) == focused && !hover.rested)
             .and_then(|hover| hover.remembered)
             .filter(|&card| {
@@ -356,7 +405,7 @@ impl Cagents {
         event: keyboard::Event,
         captured: bool,
     ) -> (Task<Message>, Projection) {
-        self.held_key.note(&event);
+        self.input_focus.held_key.note(&event);
         // The palette's search field marks the Enter it answers just before
         // that press arrives here; whatever answers the press spends the
         // mark, so no later Enter, such as a focused row's, inherits it.
@@ -371,7 +420,7 @@ impl Cagents {
         // the chain too would answer it twice, such as by closing the menu
         // whose question an account popover withdrew, or the Files dialog
         // the image viewer just closed back to.
-        if std::mem::take(&mut self.escape_answered) && is_escape_press(&event) {
+        if std::mem::take(&mut self.input_focus.escape_answered) && is_escape_press(&event) {
             return (Task::none(), Projection::Unchanged);
         }
         // An open page menu has every key until it closes.
@@ -804,7 +853,7 @@ impl Cagents {
                 ))
             })
             .collect();
-        self.keyboard_owed = None;
+        self.input_focus.keyboard_owed = None;
         tasks.push(
             iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                 .map(cosmic::Action::App),
@@ -871,5 +920,40 @@ impl Cagents {
             }
             _ => self.card_header_widget_id(card),
         }
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn state_tracks_escape_consumption_and_card_cleanup() {
+        let mut state = State::default();
+        let hovered = CardId::new();
+        let explicit = CardId::new();
+        state.keyboard_owed = Some(hovered);
+        state.escape_answered = true;
+        state.hover_focus = Some(HoverFocus {
+            card: hovered,
+            explicit: Some(explicit),
+            keyboard_outside: false,
+            rested: false,
+            remembered: None,
+        });
+
+        assert!(state.take_escape_answered());
+        assert!(!state.take_escape_answered());
+
+        state.clear_card_references(explicit);
+        assert_eq!(state.keyboard_owed, Some(hovered));
+        assert_eq!(
+            state.hover_focus.as_ref().and_then(|hover| hover.explicit),
+            None
+        );
+
+        state.clear_card_references(hovered);
+        assert_eq!(state.keyboard_owed, None);
+        assert!(state.hover_focus.is_none());
     }
 }

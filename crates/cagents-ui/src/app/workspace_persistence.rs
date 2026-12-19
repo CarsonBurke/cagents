@@ -706,7 +706,7 @@ impl Cagents {
         // Attention belongs to the native parent. Reveal its transcript before
         // acknowledging it, but only after navigation has actually succeeded.
         let (transcript, read) = if self.workspace.focused() == Some(id) {
-            self.hover_focus = None;
+            self.input_focus.hover_focus = None;
             let parent = match self.cards.get(&id) {
                 Some(CardRuntime::Chat(runtime)) => Some(runtime.target),
                 _ => None,

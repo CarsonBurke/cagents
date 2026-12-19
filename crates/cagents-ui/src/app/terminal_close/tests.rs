@@ -1819,7 +1819,7 @@ fn a_hidden_terminal_owes_the_keyboard_to_a_chat_still_starting() {
     assert!(app.owes_chat_input(chat));
     drop(app.update(Message::CloseCard(card)));
     assert_eq!(app.workspace.focused(), Some(chat));
-    assert_eq!(app.keyboard_owed, Some(chat));
+    assert_eq!(app.input_focus.keyboard_owed, Some(chat));
 }
 
 /// Each takes the workspace's only removal once the daemon has answered, so

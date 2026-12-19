@@ -329,7 +329,7 @@ impl Cagents {
             // The keyboard went to the pane beside it, or is owed to a chat
             // still starting there until its input is drawn.
             Some(next) if next != card => {
-                self.keyboard_owed = self.owes_chat_input(next).then_some(next);
+                self.input_focus.keyboard_owed = self.owes_chat_input(next).then_some(next);
                 viewport
             }
             // With no pane left in sight, the toolbar has it.
@@ -1182,7 +1182,7 @@ impl Cagents {
         // A neighbour that is a chat still starting has no input to take the
         // keyboard yet; it is owed the keyboard once the input is drawn.
         if let crate::workspace::FocusTarget::Card(next) = handoff.target {
-            self.keyboard_owed = self.owes_chat_input(next).then_some(next);
+            self.input_focus.keyboard_owed = self.owes_chat_input(next).then_some(next);
         }
         workspace_widget::focus_handoff_then(
             handoff,

@@ -186,7 +186,7 @@ impl Cagents {
             holds |= self.browser_menu_open() || self.window_overlay_holds_surface();
         }
         let chooses_pane = !holds
-            && self.hover_focus.is_some_and(|hover| {
+            && self.input_focus.hover_focus.is_some_and(|hover| {
                 !hover.keyboard_outside && self.workspace.focused() == Some(hover.card)
             });
         Interest {
@@ -304,13 +304,13 @@ impl KeyState {
     fn capture(app: &Cagents) -> Self {
         Self {
             interest: app.key_interest(),
-            hover_focus: app.hover_focus,
+            hover_focus: app.input_focus.hover_focus,
             keyboard_modifiers: app.keyboard_modifiers,
             workspace_cycle_modifiers: app.workspace_cycle_modifiers,
             tab_history: format!("{:?}", app.tab_history),
             dictation_held: app.chat_ui.dictation.held_key(),
-            escape_answered: app.escape_answered,
-            keyboard_owed: app.keyboard_owed,
+            escape_answered: app.input_focus.escape_answered,
+            keyboard_owed: app.input_focus.keyboard_owed,
         }
     }
 }

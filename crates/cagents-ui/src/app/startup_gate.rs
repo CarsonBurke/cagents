@@ -949,7 +949,10 @@ impl Cagents {
                 inspections.push(card.id);
             } else if matches!(self.cards.get(&card.id), Some(CardRuntime::Loading))
                 && self.saved_terminal_current(card.id).is_none()
-                && !self.restored_agent_attaches.contains(&card.id)
+                && !self
+                    .terminal_adoption
+                    .restored_agent_attaches
+                    .contains(&card.id)
             {
                 let is_visible = visible
                     .as_ref()
@@ -962,7 +965,7 @@ impl Cagents {
             }
         }
         for id in visible_attaches.into_iter().chain(background_attaches) {
-            self.restored_agent_attaches.push_back(id);
+            self.terminal_adoption.restored_agent_attaches.push_back(id);
         }
         let mut tasks = inspections
             .into_iter()

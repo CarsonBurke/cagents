@@ -4781,7 +4781,7 @@ fn an_automation_arriving_in_the_selected_channel_preserves_keyboard_focus() {
         });
         // The sidebar search receives the keyboard before this model edge.
         // Any focus debt created here would pull it into the loading chat.
-        app.keyboard_owed = None;
+        app.input_focus.keyboard_owed = None;
         app.workspace.take_widget_focus_request();
         model.sequence += 1;
         model.views[0].revision += 1;
@@ -4797,7 +4797,7 @@ fn an_automation_arriving_in_the_selected_channel_preserves_keyboard_focus() {
             assert_eq!(app.workspace.focused(), Some(pane.id));
         }
         assert_eq!(app.workspace.take_widget_focus_request(), None);
-        assert_eq!(app.keyboard_owed, None);
+        assert_eq!(app.input_focus.keyboard_owed, None);
     }
 }
 
@@ -4848,7 +4848,7 @@ fn a_passive_automation_replacement_keeps_its_slot_without_moving_keyboard_focus
     drop(app.apply_workspace_model_update(connected(model.clone())));
     assert_eq!(app.workspace.focused(), Some(previous_pane.id));
     assert!(app.shared_views.attached.contains(&previous_pane.id));
-    app.keyboard_owed = None;
+    app.input_focus.keyboard_owed = None;
     app.workspace.take_widget_focus_request();
 
     model.sequence += 1;
@@ -4864,7 +4864,7 @@ fn a_passive_automation_replacement_keeps_its_slot_without_moving_keyboard_focus
     assert_eq!(app.workspace.focused(), Some(next_pane.id));
     assert!(app.card_state(previous_pane.id).is_none());
     assert_eq!(app.workspace.take_widget_focus_request(), None);
-    assert_eq!(app.keyboard_owed, None);
+    assert_eq!(app.input_focus.keyboard_owed, None);
 }
 
 #[test]

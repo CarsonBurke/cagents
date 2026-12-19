@@ -54,7 +54,7 @@ fn restored_omp_attaches_for_background_metadata_without_opening_or_replaying() 
     super::super::saved_terminal::tests::complete_inspection(&mut app, original.id, Ok(None));
     assert!(app.saved_terminal_ready(original.id));
     assert_eq!(app.terminal_starts_in_flight(), 0);
-    assert!(app.restored_agent_attaches.is_empty());
+    assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
     assert_eq!(app.card_state(original.id).unwrap().kind, original.kind);
     assert_eq!(app.workspace.focused(), Some(control.id));
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);

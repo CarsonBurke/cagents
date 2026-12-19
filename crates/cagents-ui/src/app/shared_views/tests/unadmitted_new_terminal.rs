@@ -220,7 +220,15 @@ fn a_new_terminal_its_view_refuses_says_why_until_retried() {
         failure(&window, card),
         Some("The channel is no longer open.")
     );
-    assert!(window.app.terminal_starts.lock().unwrap().is_empty());
+    assert!(
+        window
+            .app
+            .terminal_adoption
+            .starts
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
     // No later view closes it or inserts it again on its own.
     for _ in 0..2 {
         drop(window.app.reconcile_shared_views());
@@ -236,7 +244,15 @@ fn a_new_terminal_its_view_refuses_says_why_until_retried() {
         Some(CardRuntime::Loading)
     ));
     assert_eq!(inserts(&window.rx, card), 1);
-    assert!(window.app.terminal_starts.lock().unwrap().is_empty());
+    assert!(
+        window
+            .app
+            .terminal_adoption
+            .starts
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 
     // Refused again, it says so again.
     refuse(&mut window, card, "the channel is no longer open");

@@ -2444,7 +2444,7 @@ impl Cagents {
                 Some(Task::none())
             }
             Action::EscapeImageDialog => {
-                self.escape_answered = true;
+                self.input_focus.escape_answered = true;
                 Some(self.close_device_image())
             }
             Action::ImageNext(host, forward) => {

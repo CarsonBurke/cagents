@@ -141,7 +141,7 @@ impl Cagents {
                 }
                 if self.daemon_health_ui.confirmation {
                     // An Enter held on Restart does not cancel what failed.
-                    self.held_key.forget();
+                    self.input_focus.held_key.forget();
                     self.daemon_health_ui.focus = 0;
                     self.focus_daemon_health_if_exposed()
                 } else {
@@ -274,7 +274,7 @@ impl Cagents {
             && !modifiers.control()
             && !modifiers.alt()
             && !modifiers.logo()
-            && self.held_key.admits(
+            && self.input_focus.held_key.admits(
                 event,
                 held_key::Surface::DaemonHealth(self.daemon_health_ui.generation),
             )

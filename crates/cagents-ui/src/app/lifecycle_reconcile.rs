@@ -196,10 +196,11 @@ impl Cagents {
         }
         // Focus moved by anything but the pointer entering a pane was chosen.
         if self
+            .input_focus
             .hover_focus
             .is_some_and(|hover| Some(hover.card) != focused)
         {
-            self.hover_focus = None;
+            self.input_focus.hover_focus = None;
         }
         // Every focus move converges here, including tab cycling and closing a
         // pane. Also revoke ownership when the terminal runtime is replaced.
@@ -999,7 +1000,9 @@ impl Cagents {
                     .register(card, exposure, Residency::Hibernated, Instant::now());
                 self.set_residency(card, Residency::Hibernated);
                 self.cards.insert(card, CardRuntime::Loading);
-                self.restored_agent_attaches.push_back(card);
+                self.terminal_adoption
+                    .restored_agent_attaches
+                    .push_back(card);
                 return (
                     Task::batch([title_save, rejoin_look, self.attach_next_restored_agent()]),
                     Projection::Full,

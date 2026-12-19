@@ -976,7 +976,7 @@ impl Cagents {
                 self.focus_workspace_card(id)
             }
             Message::HoverKeyboardHeldOutside(card) => {
-                if let Some(hover) = self.hover_focus.as_mut().filter(|hover| hover.card == card) {
+                if let Some(hover) = self.input_focus.hover_focus.as_mut().filter(|hover| hover.card == card) {
                     hover.keyboard_outside = true;
                     hover.rested = false;
                 }
@@ -2515,7 +2515,7 @@ impl Cagents {
                         if previous == self.workspace.focused()
                             && let Some(card) = previous
                         {
-                            self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                            self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
                             Task::batch([
                                 task,
                                 workspace_widget::focus_card_if_outside(

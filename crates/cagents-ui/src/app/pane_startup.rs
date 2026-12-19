@@ -88,7 +88,7 @@ impl Cagents {
         self.begin_terminal_start(card);
         tracing::debug!(target: "cagents::pane_open", stage = "start_dispatched", ?card);
         let config = self.terminal_config(visible);
-        let sender = self.terminal_wake_tx.clone();
+        let sender = self.terminal_adoption.wake_tx.clone();
         // The card's own device, resolved here where the card is known. One
         // that isn't connected fails the start rather than reaching another.
         let endpoint = match self.card_endpoint(card) {
@@ -219,7 +219,7 @@ impl Cagents {
     ) -> Task<Message> {
         self.begin_terminal_start(card);
         let config = self.terminal_config(false);
-        let sender = self.terminal_wake_tx.clone();
+        let sender = self.terminal_adoption.wake_tx.clone();
         let terminal = session.id;
         let shared = self.attaches_as_shared(card);
         let existing_only = self
@@ -310,7 +310,7 @@ impl Cagents {
         let mut task = Task::none();
         // Only the attach that ends this loop changes any state.
         let mut views_ready = None;
-        while let Some(card) = self.restored_agent_attaches.pop_front() {
+        while let Some(card) = self.terminal_adoption.restored_agent_attaches.pop_front() {
             // A card being opened has a start of its own. One that is cold
             // has none coming while it is off screen, which is how a shared
             // view projects a pane it has not shown yet.
@@ -349,7 +349,9 @@ impl Cagents {
             }
         }
         for card in held.into_iter().rev() {
-            self.restored_agent_attaches.push_front(card);
+            self.terminal_adoption
+                .restored_agent_attaches
+                .push_front(card);
         }
         task
     }

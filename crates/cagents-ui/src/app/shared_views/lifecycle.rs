@@ -693,7 +693,8 @@ impl Cagents {
             // while lifecycle hydration was admitted. Once its authoritative
             // descriptor arrives, admit that exact identity again.
             let no_start = !self
-                .terminal_starts
+                .terminal_adoption
+                .starts
                 .lock()
                 .expect("terminal starts lock")
                 .contains_key(&pane.id);
