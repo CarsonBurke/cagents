@@ -53,12 +53,16 @@ fn a_failed_read_keeps_the_commands_last_read() {
 }
 
 #[test]
-fn proposals_waiting_are_counted_on_the_automations_tab() {
+fn proposals_waiting_are_counted_through_the_shared_approval_reader() {
     let mut app = app();
-    let _ = app.update_commands(Action::ProposalsChanged);
-    assert!(app.commands.reading_proposals);
-    let _ = app.update_commands(Action::ProposalsRead(Arc::new(Ok(Vec::new()))));
-    assert!(!app.commands.reading_proposals);
+    app.refresh_ui.focused = true;
+    let _ = app.command_requests_changed();
+    assert!(app.automation_approval.reading());
+    let _ = app.update_automation_approval(super::super::automation_approval::Action::Read {
+        generation: 1,
+        result: Arc::new(Ok(super::super::automation_approval::Pending::default())),
+    });
+    assert!(!app.automation_approval.reading());
     assert_eq!(app.commands.pane.pending_proposals(), 0);
 }
 

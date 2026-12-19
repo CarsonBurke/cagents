@@ -413,6 +413,12 @@ impl Cagents {
                 self.open_agent_pane(agent, " Its result remains available in run history.")
                     .unwrap_or_else(Task::none)
             }
+            Some(Effect::ReviewProposal { id, revision }) => {
+                self.update_automation_approval(super::automation_approval::Action::Open {
+                    id,
+                    revision,
+                })
+            }
         }
     }
 

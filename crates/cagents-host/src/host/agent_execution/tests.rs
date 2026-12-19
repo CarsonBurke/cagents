@@ -11210,7 +11210,11 @@ fn only_the_person_approves_removes_or_overrides_an_agents_saved_commands() {
     ) else {
         panic!("the person approves the proposal");
     };
-    let ProposalState::Approved { command, revision } = approved.state else {
+    let ProposalState::Approved {
+        target: command,
+        revision,
+    } = approved.state
+    else {
         panic!("{approved:?}");
     };
     let Response::Command(saved) = request(&agent, Request::Show { id: command }) else {

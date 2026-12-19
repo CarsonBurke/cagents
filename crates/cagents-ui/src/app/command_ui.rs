@@ -7,19 +7,16 @@ use super::automation_ui::transport;
 use super::request_failure::{self, Activity};
 use super::*;
 use crate::command_ui::{Catalog, Effect};
-use crate::commands::{MAX_PAGE, ProposalSummary, Request, Response, Summary};
+use crate::commands::{MAX_PAGE, Request, Response, Summary};
 
 #[derive(Default)]
 pub(super) struct Commands {
     pub(super) rows: Vec<Summary>,
     pub(super) catalog: Catalog,
-    proposals: Vec<ProposalSummary>,
     /// A read is in flight; another change while it is reads once more
     /// after it, rather than racing it.
     reading: bool,
     stale: bool,
-    reading_proposals: bool,
-    stale_proposals: bool,
     pub(super) pane: crate::command_ui::State,
 }
 
@@ -33,9 +30,7 @@ impl Commands {
 pub enum Action {
     /// The daemon's command list changed, or the window started watching it.
     Changed,
-    ProposalsChanged,
     Read(Arc<Result<Vec<Summary>, String>>),
-    ProposalsRead(Arc<Result<Vec<ProposalSummary>, String>>),
     Pane(crate::command_ui::Action),
 }
 
@@ -88,25 +83,6 @@ fn read_catalog() -> Result<Vec<Summary>, String> {
     )
 }
 
-fn read_proposals() -> Result<Vec<ProposalSummary>, String> {
-    read_pages(
-        Activity::ViewCommands,
-        |after| Request::Proposals {
-            after,
-            limit: MAX_PAGE as u32,
-        },
-        |response| match response {
-            Response::Proposals(rows) => Ok(rows),
-            // Only the user approves; a window an agent runs in has none to
-            // show.
-            Response::Refused(crate::commands::RunError::PermissionDenied(_)) => Ok(Vec::new()),
-            Response::Refused(error) => Err(error.to_string()),
-            _ => Err("The daemon answered the command requests with something else".into()),
-        },
-        |row| row.id,
-    )
-}
-
 /// Runs a saved-command request off the UI thread, on a connection that may
 /// start the daemon, as a request the reader made.
 pub(super) fn send(request: Request) -> iced::Task<Result<Response, String>> {
@@ -148,14 +124,6 @@ impl Cagents {
                 self.commands.reading = true;
                 background(read_catalog, Action::Read)
             }
-            Action::ProposalsChanged => {
-                if self.commands.reading_proposals {
-                    self.commands.stale_proposals = true;
-                    return Task::none();
-                }
-                self.commands.reading_proposals = true;
-                background(read_proposals, Action::ProposalsRead)
-            }
             Action::Read(result) => {
                 self.commands.reading = false;
                 match &*result {
@@ -183,21 +151,6 @@ impl Cagents {
                 };
                 Task::batch([reread, self.command_pane_effect(effect)])
             }
-            Action::ProposalsRead(result) => {
-                self.commands.reading_proposals = false;
-                match &*result {
-                    Ok(rows) => self.commands.proposals = rows.clone(),
-                    Err(error) => tracing::debug!(%error, "command request read failed"),
-                }
-                self.commands.pane.set_proposals(&self.commands.proposals);
-                self.automation_ui
-                    .set_command_requests(self.commands.proposals.len());
-                if std::mem::take(&mut self.commands.stale_proposals) {
-                    self.update_commands(Action::ProposalsChanged)
-                } else {
-                    Task::none()
-                }
-            }
             Action::Pane(action) => {
                 if matches!(action, crate::command_ui::Action::Run) && self.refuse_workspace_write()
                 {
@@ -210,7 +163,6 @@ impl Cagents {
                     crate::command_ui::Action::New
                         | crate::command_ui::Action::Edit
                         | crate::command_ui::Action::Select(_)
-                        | crate::command_ui::Action::SelectProposal(_)
                 ) {
                     self.refresh_command_choices();
                 }
@@ -257,6 +209,12 @@ impl Cagents {
                     .set_catalog(&self.commands.rows, Catalog::Reading);
                 self.update_commands(Action::Changed)
             }
+            Some(Effect::ReviewProposal { id, revision }) => {
+                self.update_automation_approval(super::automation_approval::Action::Open {
+                    id,
+                    revision,
+                })
+            }
             Some(Effect::Focus(id)) => iced::widget::operation::focus(id).map(cosmic::Action::App),
         }
     }
@@ -270,7 +228,7 @@ impl Cagents {
             .commands
             .pane
             .set_catalog(&self.commands.rows, self.commands.catalog.clone());
-        self.commands.pane.set_proposals(&self.commands.proposals);
+        self.sync_pending_proposal_views();
         let open = self.open_utility_card(CardKind::Automations);
         // A window that has not read the list yet, or failed to, reads it now.
         let read = if self.commands.catalog == Catalog::Read {
@@ -278,7 +236,12 @@ impl Cagents {
         } else {
             self.update_commands(Action::Changed)
         };
-        Task::batch([open, read])
+        let proposals = if self.automation_approval.has_read_commands() {
+            Task::none()
+        } else {
+            self.command_requests_changed()
+        };
+        Task::batch([open, read, proposals])
     }
 
     /// Opens the Commands view on a new command's editor.

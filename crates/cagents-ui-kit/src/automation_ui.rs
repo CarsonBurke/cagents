@@ -137,6 +137,8 @@ pub enum Action {
     Search(String),
     New,
     Select(Uuid),
+    /// Opens a pending automation proposal in the shared approval modal.
+    SelectProposal(Uuid),
     Edit,
     CancelEdit,
     KeepDraft(u64),
@@ -219,6 +221,7 @@ pub enum Effect {
     Request { sequence: u64, request: Request },
     OpenRun(RunDetail),
     ReadRun(RunRead),
+    ReviewProposal { id: Uuid, revision: u64 },
 }
 
 /// Run history can reopen a retained chat or a live terminal.
@@ -1012,14 +1015,19 @@ impl Section {
         }
     }
 
-    /// The tab's accessible name and tooltip, given how many commands agents
-    /// asked to save are waiting for approval.
-    fn description(self, waiting: usize) -> Cow<'static, str> {
+    /// The tab's accessible name and tooltip, given how many agent proposals
+    /// are waiting for approval in each section.
+    fn description(self, waiting: PendingRequests) -> Cow<'static, str> {
         match self {
+            Self::Automations if waiting.automations > 0 => format!(
+                "Automations and their schedules, {} waiting for approval",
+                waiting.automations
+            )
+            .into(),
             Self::Automations => "Automations and their schedules".into(),
             Self::RunHistory => "Runs of every automation, including removed ones".into(),
-            Self::Commands if waiting > 0 => {
-                format!("Saved commands, {waiting} waiting for approval").into()
+            Self::Commands if waiting.commands > 0 => {
+                format!("Saved commands, {} waiting for approval", waiting.commands).into()
             }
             Self::Commands => "Saved commands".into(),
         }
@@ -1046,14 +1054,21 @@ impl Section {
     }
 }
 
+/// Pending agent proposals waiting for user approval, counted per section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingRequests {
+    pub automations: usize,
+    pub commands: usize,
+}
+
 /// The pane's view switcher, the same from every view. `current` is selected,
 /// and choosing it raises `root`, which returns from whatever is open beneath
 /// it; any other tab raises what `enter` gives for it. While `busy`, no tab
-/// publishes. Commands counts `waiting`, the commands agents asked to save
-/// that wait for approval.
+/// publishes. Automations and Commands each count the pending proposals
+/// waiting for approval in `waiting`.
 pub fn section_tabs<A: Clone>(
     current: Section,
-    waiting: usize,
+    waiting: PendingRequests,
     root: Option<A>,
     busy: bool,
     enter: impl Fn(Section) -> A,
@@ -1067,6 +1082,11 @@ pub fn section_tabs<A: Clone>(
             } else {
                 Some(enter(section))
             };
+            let pending = match section {
+                Section::Automations => waiting.automations,
+                Section::RunHistory => 0,
+                Section::Commands => waiting.commands,
+            };
             crate::ui_controls::ViewTab {
                 label: section.label().into(),
                 description: if returns {
@@ -1074,9 +1094,9 @@ pub fn section_tabs<A: Clone>(
                 } else {
                     section.description(waiting)
                 },
-                count: (section == Section::Commands && waiting > 0).then(|| {
+                count: (pending > 0).then(|| {
                     (
-                        waiting.to_string().into(),
+                        pending.to_string().into(),
                         crate::ui_controls::CountTone::Warning,
                     )
                 }),
@@ -1109,6 +1129,10 @@ pub struct State {
     sequence: u64,
     pending: Option<(u64, Pending)>,
     rows: Vec<Summary>,
+    /// Pending automation proposals waiting for user approval, mirrored into
+    /// the top of the Automations list and delegating review to the shared
+    /// approval modal.
+    proposals: Vec<crate::automations::ProposalSummary>,
     list_status: ListStatus,
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
@@ -1181,8 +1205,8 @@ pub struct State {
     archived_accounts: Vec<AccountChoice>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
-    /// The commands agents asked to save, counted on the Commands tab.
-    command_requests: usize,
+    /// Pending proposals waiting for approval, counted on the pane's tabs.
+    pending_requests: PendingRequests,
     /// The automations the system paused that the user hasn't looked at
     /// since, which Automations counts. Their rows carry the unread mark
     /// until one is opened.
@@ -2087,8 +2111,16 @@ impl State {
         )
     }
 
-    pub fn set_command_requests(&mut self, count: usize) {
-        self.command_requests = count;
+    pub fn set_pending_requests(
+        &mut self,
+        proposals: &[crate::automations::ProposalSummary],
+        command_requests: usize,
+    ) {
+        self.proposals = proposals.to_vec();
+        self.pending_requests = PendingRequests {
+            automations: self.proposals.len(),
+            commands: command_requests,
+        };
     }
 
     /// The automations the system paused until the user acts, whose pause
@@ -2250,6 +2282,19 @@ impl State {
         if matches!(action, Action::ShowCommands) {
             self.show_commands();
             return None;
+        }
+        if let Action::SelectProposal(id) = action {
+            if self
+                .pending
+                .is_some_and(|(_, pending)| !pending.background_read())
+            {
+                return None;
+            }
+            let proposal = self.proposals.iter().find(|proposal| proposal.id == id)?;
+            return Some(Effect::ReviewProposal {
+                id: proposal.id,
+                revision: proposal.revision,
+            });
         }
         if self.shows_commands() && matches!(action, Action::Refresh | Action::Tick) {
             return None;
@@ -3302,7 +3347,7 @@ impl State {
     fn view_tabs(&self, busy: bool) -> Vec<crate::ui_controls::ViewTab<'static, Action>> {
         section_tabs(
             self.section(),
-            self.command_requests,
+            self.pending_requests,
             self.section_root(),
             busy,
             Section::enter,
@@ -3646,6 +3691,53 @@ impl State {
             if self.run.is_none() {
                 if !self.is_all_history() {
                     let query = self.search.to_lowercase();
+                    let matching_proposals: Vec<_> = self
+                        .proposals
+                        .iter()
+                        .filter(|proposal| {
+                            query.is_empty()
+                                || proposal.name.to_lowercase().contains(&query)
+                                || proposal
+                                    .repository
+                                    .to_string_lossy()
+                                    .to_lowercase()
+                                    .contains(&query)
+                        })
+                        .collect();
+                    if !matching_proposals.is_empty() {
+                        listing.push(crate::design::section_heading("Waiting for approval").into());
+                        for proposal in matching_proposals {
+                            listing.push(
+                                widget::button::custom(
+                                    widget::column::with_children(vec![
+                                        crate::design::heading(&proposal.name).into(),
+                                        crate::design::caption(
+                                            "An agent asked to schedule this automation",
+                                        )
+                                        .into(),
+                                        crate::design::caption(crate::ui_controls::display_path(
+                                            &proposal.repository,
+                                        ))
+                                        .into(),
+                                    ])
+                                    .spacing(space::XXS),
+                                )
+                                .name(format!("Review automation request {}", proposal.name))
+                                .class(crate::sidebar::sidebar_button_style(false))
+                                .padding(space::S)
+                                .height(Length::Shrink)
+                                .width(Length::Fill)
+                                .on_press_maybe(
+                                    (!busy).then_some(Action::SelectProposal(proposal.id)),
+                                )
+                                .into(),
+                            );
+                        }
+                        if !self.rows.is_empty() {
+                            listing.push(crate::design::section_heading("Automations").into());
+                        }
+                    }
+                    let proposal_entries = listing.len();
                     for row in self.rows.iter().filter(|row| {
                         row.name.to_lowercase().contains(&query)
                             || [row.directory.to_string_lossy(), scope_label(row)]
@@ -3730,7 +3822,10 @@ impl State {
                         }
                         listing.push(crate::ui_controls::owned(row.id, row_content));
                     }
-                    if listing.is_empty() && !self.rows.is_empty() {
+                    if listing.len() == proposal_entries
+                        && (!self.rows.is_empty()
+                            || (!self.proposals.is_empty() && proposal_entries == 0))
+                    {
                         listing.push(
                             crate::design::caption(if self.more {
                                 "No loaded automations match."

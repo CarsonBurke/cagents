@@ -756,7 +756,10 @@ fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), Ap
                 }
             };
             let state = match proposal.state {
-                ProposalState::Approved { command, revision } => {
+                ProposalState::Approved {
+                    target: command,
+                    revision,
+                } => {
                     format!("Approved command {command} at revision {revision}")
                 }
                 state => proposal_state(state).into(),
@@ -788,7 +791,7 @@ fn proposal_state(state: ProposalState) -> &'static str {
     match state {
         ProposalState::Pending => "Awaiting user approval",
         ProposalState::Approved { .. } => "Approved",
-        ProposalState::Rejected => "Rejected",
+        ProposalState::Declined => "Rejected",
     }
 }
 

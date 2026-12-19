@@ -1451,23 +1451,47 @@ fn commands_section_suppresses_automation_polls_and_returns_to_prior_section() {
 }
 
 #[test]
-fn the_commands_tab_counts_the_commands_waiting_for_approval() {
+fn the_section_tabs_count_the_proposals_waiting_for_approval() {
     let mut state = State::default();
     let tabs = state.view_tabs(false);
     assert!(tabs.iter().all(|tab| tab.count.is_none()));
     assert!(matches!(tabs[2].on_press, Some(Action::ShowCommands)));
+    assert_eq!(tabs[0].description, "Automations and their schedules");
     assert_eq!(tabs[2].description, "Saved commands");
 
-    state.set_command_requests(2);
+    let proposal_id = Uuid::from_u128(55);
+    let proposal = crate::automations::ProposalSummary {
+        id: proposal_id,
+        revision: 4,
+        repository: std::path::PathBuf::from("/fixture"),
+        name: "Weekday recap".into(),
+    };
+    state.set_pending_requests(std::slice::from_ref(&proposal), 2);
     let tabs = state.view_tabs(false);
     let counts: Vec<_> = tabs
         .iter()
         .map(|tab| tab.count.as_ref().map(|(count, _)| count.as_ref()))
         .collect();
-    assert_eq!(counts, [None, None, Some("2")]);
+    assert_eq!(counts, [Some("1"), None, Some("2")]);
+    assert_eq!(
+        tabs[0].description,
+        "Automations and their schedules, 1 waiting for approval"
+    );
     assert_eq!(
         tabs[2].description,
         "Saved commands, 2 waiting for approval"
+    );
+    assert!(matches!(
+        state.update(Action::SelectProposal(proposal_id)),
+        Some(Effect::ReviewProposal {
+            id,
+            revision: 4,
+        }) if id == proposal_id
+    ));
+    assert!(
+        state
+            .update(Action::SelectProposal(Uuid::from_u128(99)))
+            .is_none()
     );
 }
 

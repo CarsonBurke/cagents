@@ -301,17 +301,57 @@ pub struct Proposal {
     pub target_identity: DirectoryIdentity,
     pub channel_title: Option<String>,
     pub created_ms: u64,
+    #[serde(with = "proposal_state_wire")]
     pub state: ProposalState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProposalState {
-    Pending,
-    Approved {
-        automation: Uuid,
-        execution_revision: u64,
-    },
-    Declined,
+pub use crate::proposals::ProposalState;
+
+mod proposal_state_wire {
+    use super::ProposalState;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use uuid::Uuid;
+
+    #[derive(Serialize, Deserialize)]
+    enum Wire {
+        Pending,
+        Approved {
+            automation: Uuid,
+            execution_revision: u64,
+        },
+        Declined,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &ProposalState,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire = match *value {
+            ProposalState::Pending => Wire::Pending,
+            ProposalState::Approved { target, revision } => Wire::Approved {
+                automation: target,
+                execution_revision: revision,
+            },
+            ProposalState::Declined => Wire::Declined,
+        };
+        wire.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ProposalState, D::Error> {
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Pending => ProposalState::Pending,
+            Wire::Approved {
+                automation,
+                execution_revision,
+            } => ProposalState::Approved {
+                target: automation,
+                revision: execution_revision,
+            },
+            Wire::Declined => ProposalState::Declined,
+        })
+    }
 }
 
 /// Pending lists do not load or transfer every saved prompt and precheck.

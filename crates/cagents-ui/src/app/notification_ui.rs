@@ -421,11 +421,11 @@ fn observe(
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
     // Changes made before watching were not pushed to this window.
+    // AutomationRequestsChanged(None) reads both automation and command proposals.
     for action in [
         Action::AutomationRequestsChanged(None),
         Action::AutomationsChanged,
         Action::CommandsChanged,
-        Action::CommandRequestsChanged,
     ] {
         sender
             .send_blocking(action)
@@ -1111,9 +1111,7 @@ impl Cagents {
                 Task::none()
             }
             Action::CommandsChanged => self.update_commands(super::command_ui::Action::Changed),
-            Action::CommandRequestsChanged => {
-                self.update_commands(super::command_ui::Action::ProposalsChanged)
-            }
+            Action::CommandRequestsChanged => self.command_requests_changed(),
             Action::Snapshot(snapshot) => {
                 self.notification_ui.snapshot_host = self.notification_ui.host.clone();
                 self.notification_ui.snapshot_backend = lifecycle_backend();
