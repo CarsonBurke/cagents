@@ -15,7 +15,7 @@ use url::Url;
 use super::{
     BrowserError, BrowserEvent, BrowserInput, BrowserMouseButton, BrowserRestoreState, ButtonState,
     DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState, engine,
-    fallback::{SubsurfacePosition, WaylandSubsurfaceFactory},
+    subsurface::{SubsurfacePosition, WaylandSubsurfaceFactory},
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -698,9 +698,9 @@ impl BrowserHandle {
         restore: BrowserRestoreState,
         agent: Option<super::AgentPane>,
         visible: bool,
-        fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
+        subsurface: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     ) -> Result<Self, BrowserError> {
-        match fallback.as_ref().map(|factory| factory.availability()) {
+        match subsurface.as_ref().map(|factory| factory.availability()) {
             Some(super::CapabilityProbe::Available) => {}
             Some(super::CapabilityProbe::Unavailable(reason)) => {
                 return Err(BrowserError::Capability(reason));
@@ -725,7 +725,7 @@ impl BrowserHandle {
             events: events.clone(),
             restore,
             visible,
-            fallback_factory: fallback,
+            subsurface_factory: subsurface,
             teardown,
         };
         engine::register(registration, agent)?;
