@@ -2968,6 +2968,11 @@ impl Runtime {
                 .into()
             })
         };
+        if self.parent_transcript_selected()
+            && let Some(notice) = self.account_route_notice_view()
+        {
+            content.push(notice);
+        }
         if let Some(panel) = completion_panel {
             content.push(
                 widget::container(panel)

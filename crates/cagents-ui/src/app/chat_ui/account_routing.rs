@@ -1289,11 +1289,26 @@ impl Cagents {
         mode: PromptMode,
     ) -> Task<Message> {
         if generation.is_none() {
+            let notice = self.chat_runtime(target).and_then(|runtime| {
+                let current = self.chat_account(
+                    runtime.session.launch.provider,
+                    &runtime.session.launch.recipe,
+                );
+                (current.is_some() && current.as_ref() != Some(&account.id())).then(|| {
+                    self.build_account_route_notice(
+                        runtime.session.launch.provider,
+                        &runtime.session.launch.recipe,
+                        &account,
+                        crate::commands::RoutingReason::SelectedAccount,
+                        true,
+                    )
+                })
+            });
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.update_holds = held_for_update;
             }
-            return self.start_chat_draft_for_account(target, Some(account));
+            return self.start_chat_draft_for_account_with_notice(target, Some(account), notice);
         }
         if account.provider == Provider::Antigravity {
             return self.decline_send(
@@ -1338,7 +1353,7 @@ impl Cagents {
         };
         let chat = *runtime.routed_chat.get_or_insert_with(TerminalId::new);
         let Some(request) = self.capacity_route_request(target, chat) else {
-            return self.start_routed_draft(target, None, chat);
+            return self.start_routed_draft(target, None, chat, None);
         };
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
@@ -1579,27 +1594,27 @@ impl Cagents {
             return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
         }
         let current = self.chat_account(route.launch.provider, &route.launch.recipe);
-        let account = match outcome {
+        let current_blocked = current
+            .as_ref()
+            .and_then(|id| self.known_account(id))
+            .is_some_and(|account| self.routing_account_blocked(&account));
+        let (account, notice) = match outcome {
             CapacityRouteOutcome::Refused { refusal, note } => {
                 return self.decline_send(target, refusal, note);
             }
             CapacityRouteOutcome::Fallback => {
-                if current
-                    .as_ref()
-                    .and_then(|id| self.known_account(id))
-                    .is_some_and(|account| self.routing_account_blocked(&account))
-                {
+                if current_blocked {
                     return self.decline_send(
                         target,
                         SendRefusal::AccountUnavailable,
                         "No other account has confirmed usage available. Your message is kept.",
                     );
                 }
-                None
+                (None, None)
             }
             CapacityRouteOutcome::Routed(routed) => {
                 if current.as_ref() == Some(&routed.account) {
-                    None
+                    (None, None)
                 } else {
                     if !self.draft_routes_through_daemon(target) {
                         return self.decline_send(
@@ -1617,7 +1632,21 @@ impl Cagents {
                             "The chosen account is no longer available. Review it and send again.",
                         );
                     };
-                    Some(account)
+                    let notice = current.is_some().then(|| {
+                        let failover = current_blocked
+                            && matches!(
+                                routed.reason,
+                                crate::commands::RoutingReason::SelectedAccount
+                            );
+                        self.build_account_route_notice(
+                            route.launch.provider,
+                            &route.launch.recipe,
+                            &account,
+                            routed.reason,
+                            failover,
+                        )
+                    });
+                    (Some(account), notice)
                 }
             }
         };
@@ -1625,7 +1654,35 @@ impl Cagents {
         if let Some(runtime) = self.chat_card_runtime_mut(target) {
             runtime.update_holds = held_for_update;
         }
-        self.start_routed_draft(target, account, route.chat)
+        self.start_routed_draft(target, account, route.chat, notice)
+    }
+
+    fn build_account_route_notice(
+        &self,
+        provider: Provider,
+        previous_recipe: &LaunchRecipe,
+        account: &Account,
+        reason: crate::commands::RoutingReason,
+        previous_blocked: bool,
+    ) -> AccountRouteNotice {
+        let account_id = account.id();
+        let account_label = self.account_label(&account_id).unwrap_or_else(|| {
+            format!(
+                "another {} account",
+                crate::account::probe::cli_name(provider)
+            )
+        });
+        let previous_label = self
+            .chat_account_name(provider, previous_recipe)
+            .map(str::to_owned);
+        AccountRouteNotice {
+            account_id,
+            account_label,
+            previous_label,
+            previous_blocked,
+            reason,
+            expanded: false,
+        }
     }
 
     /// Starts `target`'s draft as `chat`. Once a start has begun under that
@@ -1635,8 +1692,9 @@ impl Cagents {
         target: Target,
         account: Option<Account>,
         chat: TerminalId,
+        notice: Option<AccountRouteNotice>,
     ) -> Task<Message> {
-        let task = self.start_chat_draft_as(target, account, chat);
+        let task = self.start_chat_draft_as_with_notice(target, account, chat, notice);
         let began = self.chat_ui.phases.contains_key(&target.card)
             || self.chat_ui.draft_checkpoints.contains_key(&target.card);
         if let Some(runtime) = self.chat_card_runtime_mut(target)

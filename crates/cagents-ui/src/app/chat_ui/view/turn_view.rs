@@ -1447,6 +1447,90 @@ impl Runtime {
         )
     }
 
+    /// Explains why a newly sent draft started on a different account than the
+    /// draft showed under Automatic routing, with on-demand details and dismiss.
+    pub(super) fn account_route_notice_view(&self) -> Option<Element<'_, Message>> {
+        if self.is_draft() {
+            return None;
+        }
+        let notice = self.account_route_notice.as_ref()?;
+        let toggle_label = if notice.expanded {
+            "Hide details"
+        } else {
+            "Details"
+        };
+        let toggle_name = if notice.expanded {
+            "Hide routing details"
+        } else {
+            "Show routing details"
+        };
+        let toggle = widget::button::custom(
+            widget::row::with_children(vec![
+                design::caption(toggle_label)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+                widget::icon(
+                    if notice.expanded {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    }
+                    .handle(),
+                )
+                .size(design::COMPACT_ICON_SIZE)
+                .into(),
+            ])
+            .spacing(step::GAP_XS)
+            .align_y(Alignment::Center),
+        )
+        .padding([2.0, step::GAP_XS])
+        .class(crate::ui_controls::control_style(notice.expanded, None))
+        .name(toggle_name)
+        .id(card_control_id(self.target.card, "chat-routing-details"))
+        .on_press(action(Action::ToggleRoutingNotice(self.target)));
+        let dismiss = crate::ui_controls::icon_button(Icon::Close, "Dismiss routing notice")
+            .compact()
+            .id(card_control_id(self.target.card, "chat-routing-dismiss"))
+            .on_press(action(Action::DismissRoutingNotice(self.target)))
+            .into();
+        let header = widget::row::with_children(vec![
+            crate::ui_controls::passive_icon(Icon::Info, design::COMPACT_ICON_SIZE),
+            design::caption(notice.summary())
+                .live(Live::Polite)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into(),
+            toggle.into(),
+            dismiss,
+        ])
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center);
+        // Keep a stable Column wrapper across collapsed and expanded states so
+        // toggling Details retains keyboard focus on the button and does not
+        // recreate the polite live-region summary text.
+        let mut rows: Vec<Element<'_, Message>> = vec![header.into()];
+        if notice.expanded {
+            rows.push(
+                design::caption(notice.details())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        Some(
+            widget::container(widget::column::with_children(rows).spacing(step::GAP_XS))
+                .width(Length::Fill)
+                .padding([space::XS, step::GAP_S])
+                .class(design::surface(
+                    Some(design::sunken),
+                    [design::RADIUS_M; 4],
+                    true,
+                ))
+                .into(),
+        )
+    }
+
     /// Says, where the queue was, that what a provider which did not come
     /// back was holding is now the reader's draft, and was not sent again.
     pub(super) fn restored_waiting_notice(&self) -> Option<Element<'_, Message>> {

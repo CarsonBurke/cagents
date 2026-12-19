@@ -366,6 +366,8 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                let attached_account =
+                    self.chat_account(session.launch.provider, &session.launch.recipe);
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
@@ -398,6 +400,13 @@ impl Cagents {
                     runtime.close_account_picker();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
+                        runtime.account_route_notice = None;
+                    } else if runtime
+                        .account_route_notice
+                        .as_ref()
+                        .is_some_and(|notice| attached_account.as_ref() != Some(&notice.account_id))
+                    {
+                        runtime.account_route_notice = None;
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());

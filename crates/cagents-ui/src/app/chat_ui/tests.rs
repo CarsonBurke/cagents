@@ -6686,6 +6686,295 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
 }
 
 #[test]
+fn account_route_notice_formats_every_reason_in_user_terms() {
+    use crate::account::routing::{ScoredWindow, UsageGap};
+    use crate::commands::RoutingReason;
+    use crate::ui_controls::Calendar;
+    use jiff::{Timestamp, tz::TimeZone};
+
+    // Fixed instant: Wed 2026-12-02 12:00:00 UTC.
+    let now_ts: Timestamp = "2026-12-02T12:00:00Z".parse().unwrap();
+    let now_ms = u64::try_from(now_ts.as_millisecond()).unwrap();
+    let calendar = Calendar::new(now_ts, TimeZone::UTC);
+    let hour = 3_600_000u64;
+    let day = 24 * hour;
+
+    let make = |reason: RoutingReason, previous_blocked: bool| AccountRouteNotice {
+        account_id: "codex/00000000-0000-4000-8000-000000000002"
+            .parse()
+            .unwrap(),
+        account_label: "second@invalid".into(),
+        previous_label: Some("first@invalid".into()),
+        previous_blocked,
+        reason,
+        expanded: false,
+    };
+
+    // Safe capacity routing resetting tomorrow.
+    let safe_tomorrow = make(
+        RoutingReason::Capacity {
+            remaining_basis_points: 6000,
+            committed_basis_points: 0,
+            risk_basis_points: 100,
+            risk_window: ScoredWindow::Weekly,
+            safe: true,
+            reset_ms: Some(now_ms + day + 2 * hour),
+        },
+        false,
+    );
+    assert_eq!(
+        safe_tomorrow.summary_with(&calendar),
+        "Started on second@invalid — more of its allowance resets tomorrow"
+    );
+    let details = safe_tomorrow.details_with(&calendar);
+    assert!(details.contains("first@invalid"));
+    assert!(details.contains("60% of its allowance left"));
+    assert!(details.contains("tomorrow at 14:00"));
+    assert!(details.contains("expire unused"));
+
+    // Safe capacity routing resetting later today with committed work.
+    let safe_today = make(
+        RoutingReason::Capacity {
+            remaining_basis_points: 4500,
+            committed_basis_points: 1200,
+            risk_basis_points: 200,
+            risk_window: ScoredWindow::Weekly,
+            safe: true,
+            reset_ms: Some(now_ms + 4 * hour),
+        },
+        false,
+    );
+    assert_eq!(
+        safe_today.summary_with(&calendar),
+        "Started on second@invalid — more of its allowance resets today"
+    );
+    assert!(
+        safe_today
+            .details_with(&calendar)
+            .contains("about 12% expected for work in progress")
+    );
+
+    // Unsafe/tight capacity routing names risk and window allowance in details.
+    let tight = make(
+        RoutingReason::Capacity {
+            remaining_basis_points: 1500,
+            committed_basis_points: 300,
+            risk_basis_points: 4500,
+            risk_window: ScoredWindow::Session,
+            safe: false,
+            reset_ms: Some(now_ms + 3 * day),
+        },
+        false,
+    );
+    assert_eq!(
+        tight.summary_with(&calendar),
+        "Started on second@invalid — least likely to stall ongoing work"
+    );
+    let tight_details = tight.details_with(&calendar);
+    assert!(tight_details.contains("~45% chance"));
+    assert!(tight_details.contains("the session allowance"));
+
+    // Safe capacity routing resetting within 5 minutes must not produce
+    // "on now" or "just now" from clock-skew clamping.
+    let safe_soon_today = make(
+        RoutingReason::Capacity {
+            remaining_basis_points: 5000,
+            committed_basis_points: 0,
+            risk_basis_points: 100,
+            risk_window: ScoredWindow::Session,
+            safe: true,
+            reset_ms: Some(now_ms + 120_000),
+        },
+        false,
+    );
+    assert_eq!(
+        safe_soon_today.summary_with(&calendar),
+        "Started on second@invalid — more of its allowance resets today"
+    );
+    assert!(
+        safe_soon_today
+            .details_with(&calendar)
+            .contains("resets today at 12:02")
+    );
+
+    // Blocked previous account failover names the unavailable draft account.
+    let blocked = make(RoutingReason::SelectedAccount, true);
+    assert_eq!(
+        blocked.summary_with(&calendar),
+        "Started on second@invalid — first@invalid wasn't available"
+    );
+    assert!(
+        blocked
+            .details_with(&calendar)
+            .contains("wasn't available for a new chat")
+    );
+
+    // Defensive variants (PaceSurplus, MissingUsage, SelectedAccount, UserOverride)
+    // never leak internal type names.
+    for notice in [
+        safe_tomorrow,
+        safe_today,
+        tight,
+        blocked,
+        make(
+            RoutingReason::Capacity {
+                remaining_basis_points: 8000,
+                committed_basis_points: 0,
+                risk_basis_points: 0,
+                risk_window: ScoredWindow::Other,
+                safe: true,
+                reset_ms: None,
+            },
+            false,
+        ),
+        make(
+            RoutingReason::PaceSurplus {
+                remaining_basis_points: 7000,
+                window_remaining_basis_points: 5000,
+                in_flight_debit_basis_points: 0,
+                reset_ms: Some(now_ms + day),
+            },
+            false,
+        ),
+        make(
+            RoutingReason::MissingUsage {
+                gap: UsageGap::Stale,
+            },
+            false,
+        ),
+        make(RoutingReason::SelectedAccount, false),
+        make(RoutingReason::UserOverride, false),
+    ] {
+        let combined = format!(
+            "{} {}",
+            notice.summary_with(&calendar),
+            notice.details_with(&calendar)
+        );
+        assert!(combined.starts_with("Started on second@invalid — "));
+        for jargon in ["RoutingReason", "basis_points", "ScoredWindow", "AccountId"] {
+            assert!(
+                !combined.contains(jargon),
+                "user-facing copy must not leak {jargon}: {combined}"
+            );
+        }
+    }
+}
+
+#[test]
+fn routed_draft_installs_toggles_dismisses_and_clears_routing_notice() {
+    use crate::account::routing::ScoredWindow;
+    use crate::commands::RoutingReason;
+    use crate::terminal_ipc::named::ChatAccountRouteReply;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("route-notice.sqlite3"),
+        "chat-route-notice",
+    );
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    let initial_account = app
+        .chat_account(
+            Provider::Codex,
+            &chat_runtime(&app, card).session.launch.recipe,
+        )
+        .expect("draft shows an initial account");
+    assert_ne!(initial_account, alternate);
+
+    let send_and_route = |app: &mut Cagents, target: Target, outcome: CapacityRouteOutcome| {
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Hello routed chat"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+        drop(app.handle_chat_ui(Action::CapacityRouted(target, receipt, outcome)));
+    };
+
+    // Routing to the SAME account produces no notice on the checkpoint.
+    send_and_route(
+        &mut app,
+        target,
+        CapacityRouteOutcome::Routed(ChatAccountRouteReply {
+            account: initial_account.clone(),
+            reason: RoutingReason::SelectedAccount,
+        }),
+    );
+    assert!(app.chat_ui.draft_checkpoints[&card].route_notice.is_none());
+
+    // Routing to a DIFFERENT account with Capacity attaches the notice to the
+    // checkpoint, installs it when checkpointed, toggles details, dismisses,
+    // and clears on rollback (`unqueue`).
+    let card2 = draft_chat(&mut app);
+    let target2 = chat_runtime(&app, card2).target;
+    let reason = RoutingReason::Capacity {
+        remaining_basis_points: 6000,
+        committed_basis_points: 0,
+        risk_basis_points: 100,
+        risk_window: ScoredWindow::Weekly,
+        safe: true,
+        reset_ms: None,
+    };
+    send_and_route(
+        &mut app,
+        target2,
+        CapacityRouteOutcome::Routed(ChatAccountRouteReply {
+            account: alternate.clone(),
+            reason: reason.clone(),
+        }),
+    );
+    let attempt = app.chat_ui.draft_checkpoints[&card2].attempt;
+    assert!(
+        app.chat_ui.draft_checkpoints[&card2].route_notice.is_some(),
+        "switching accounts carries a routing notice on the checkpoint"
+    );
+    drop(app.handle_chat_ui(Action::DraftStartCheckpointed(target2, attempt, Ok(()))));
+    let notice = chat_runtime(&app, card2)
+        .account_route_notice
+        .as_ref()
+        .expect("checkpointed start installs the routing notice");
+    assert_eq!(notice.account_id, alternate);
+    assert_eq!(notice.reason, reason);
+    assert!(!notice.expanded);
+
+    // Toggle details on and off.
+    drop(app.handle_chat_ui(Action::ToggleRoutingNotice(target2)));
+    assert!(
+        chat_runtime(&app, card2)
+            .account_route_notice
+            .as_ref()
+            .unwrap()
+            .expanded
+    );
+    drop(app.handle_chat_ui(Action::ToggleRoutingNotice(target2)));
+    assert!(
+        !chat_runtime(&app, card2)
+            .account_route_notice
+            .as_ref()
+            .unwrap()
+            .expanded
+    );
+
+    // Rollback via unqueue clears the notice so a reverted draft shows none.
+    assert!(app.chat_runtime_mut(target2).unwrap().unqueue().is_some());
+    assert!(chat_runtime(&app, card2).account_route_notice.is_none());
+
+    // Explicit dismiss clears the notice.
+    app.chat_runtime_mut(target2).unwrap().account_route_notice = Some(AccountRouteNotice {
+        account_id: alternate,
+        account_label: "second@invalid".into(),
+        previous_label: Some("first@invalid".into()),
+        previous_blocked: false,
+        reason,
+        expanded: false,
+    });
+    drop(app.handle_chat_ui(Action::DismissRoutingNotice(target2)));
+    assert!(chat_runtime(&app, card2).account_route_notice.is_none());
+}
+
+#[test]
 fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
