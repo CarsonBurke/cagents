@@ -657,7 +657,7 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .handle = second.clone();
+        .replace_handle_for_test(second.clone());
     let error = super::super::chat::close_captured(&host, target).unwrap_err();
     assert_eq!(
         error.code,
@@ -687,7 +687,7 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .handle = real_handle.clone();
+        .replace_handle_for_test(real_handle.clone());
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );

@@ -1238,8 +1238,7 @@ pub(crate) struct HostState {
     /// readable after their provider and any paired console have stopped.
     stopped_automation_chats: BTreeMap<TerminalId, uuid::Uuid>,
     /// Conditional provider closes awaiting a definitive outcome.
-    pub(super) retiring_providers:
-        BTreeMap<TerminalId, Arc<super::chat::capacity::provider_retirement::Completion>>,
+    pub(super) retiring_providers: super::chat::presentation::RetiringProviders,
     /// The provider process in each terminal that showed, by calling it, that
     /// it runs the hook cagents installs for it. Lost with the daemon; the
     /// provider's next hook call shows it again.
@@ -1551,7 +1550,9 @@ impl HostState {
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
             stopped_automation_chats: BTreeMap::new(),
-            retiring_providers: BTreeMap::new(),
+            retiring_providers: super::chat::presentation::RetiringProviders::new(
+                chat_presentation.clone(),
+            ),
             terminal_hooks: SharedTerminalHooks::default(),
             execution_startups: BTreeMap::new(),
             #[cfg(target_os = "linux")]

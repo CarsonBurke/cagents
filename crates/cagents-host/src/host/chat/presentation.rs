@@ -29,7 +29,7 @@ use crate::{
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::Deref,
     path::PathBuf,
     sync::{
@@ -180,6 +180,7 @@ pub(in crate::host) struct SharedChatPresentation {
     proof: Arc<HostSessionProof>,
     watchers: SharedWatchers,
     streams: Arc<Mutex<BTreeMap<TerminalId, Arc<Mutex<ChatStream>>>>>,
+    retiring_providers: Arc<Mutex<BTreeSet<TerminalId>>>,
     has_unconfirmed_deliberate_closes: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     has_deferred_native: Arc<AtomicBool>,
@@ -191,10 +192,32 @@ impl SharedChatPresentation {
             proof,
             watchers,
             streams: Arc::new(Mutex::new(BTreeMap::new())),
+            retiring_providers: Arc::new(Mutex::new(BTreeSet::new())),
             has_unconfirmed_deliberate_closes: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             has_deferred_native: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn mark_retiring(&self, id: TerminalId) {
+        self.retiring_providers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id);
+    }
+
+    pub(super) fn clear_retiring(&self, id: TerminalId) {
+        self.retiring_providers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+    }
+
+    pub(in crate::host) fn is_retiring(&self, id: TerminalId) -> bool {
+        self.retiring_providers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&id)
     }
 
     #[cfg(target_os = "linux")]
@@ -331,6 +354,59 @@ impl SharedChatPresentation {
                     .handle
                     .provider_running()
                     .then(|| (id, guard.provider, guard.handle.clone()))
+            })
+            .collect()
+    }
+
+    pub(in crate::host) fn handle(&self, id: TerminalId) -> Option<Handle> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some(guard.handle.clone())
+    }
+
+    pub(in crate::host) fn provider_and_handle(
+        &self,
+        id: TerminalId,
+    ) -> Option<(Provider, Handle)> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some((guard.provider, guard.handle.clone()))
+    }
+
+    pub(in crate::host) fn availability(&self, id: TerminalId) -> super::Availability {
+        let Some(handle) = self.handle(id) else {
+            return super::Availability::Exited;
+        };
+        super::Availability::of(&handle, self.is_retiring(id))
+    }
+
+    pub(in crate::host) fn availability_and_handle(
+        &self,
+        id: TerminalId,
+    ) -> Option<(super::Availability, Handle)> {
+        let handle = self.handle(id)?;
+        let availability = super::Availability::of(&handle, self.is_retiring(id));
+        Some((availability, handle))
+    }
+
+    pub(in crate::host) fn live_availabilities(
+        &self,
+    ) -> Vec<(TerminalId, Handle, super::Availability)> {
+        let retiring = self
+            .retiring_providers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let handle = stream
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .handle
+                    .clone();
+                let availability = super::Availability::of(&handle, retiring.contains(&id));
+                (availability != super::Availability::Exited).then_some((id, handle, availability))
             })
             .collect()
     }
@@ -522,6 +598,48 @@ impl<'a> IntoIterator for &'a mut ChatRecords {
     }
 }
 
+/// Map wrapper around `HostState::retiring_providers` that mirrors membership
+/// into [`SharedChatPresentation`] so `availability` queries never need
+/// `HostMutex<HostState>`.
+pub(in crate::host) struct RetiringProviders {
+    entries: BTreeMap<TerminalId, Arc<super::capacity::provider_retirement::Completion>>,
+    presentation: SharedChatPresentation,
+}
+
+impl RetiringProviders {
+    pub(in crate::host) fn new(presentation: SharedChatPresentation) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            presentation,
+        }
+    }
+
+    pub(in crate::host) fn insert(
+        &mut self,
+        id: TerminalId,
+        completion: Arc<super::capacity::provider_retirement::Completion>,
+    ) -> Option<Arc<super::capacity::provider_retirement::Completion>> {
+        self.presentation.mark_retiring(id);
+        self.entries.insert(id, completion)
+    }
+
+    pub(in crate::host) fn remove(
+        &mut self,
+        id: &TerminalId,
+    ) -> Option<Arc<super::capacity::provider_retirement::Completion>> {
+        self.presentation.clear_retiring(*id);
+        self.entries.remove(id)
+    }
+}
+
+impl Deref for RetiringProviders {
+    type Target = BTreeMap<TerminalId, Arc<super::capacity::provider_retirement::Completion>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
 impl Record {
     pub(in crate::host) fn stream(&self) -> MutexGuard<'_, ChatStream> {
         self.stream.lock().unwrap_or_else(|p| p.into_inner())
@@ -542,6 +660,12 @@ impl Record {
     pub(in crate::host) fn set_launch_session_id(&mut self, session_id: Option<String>) {
         self.session.launch.session_id.clone_from(&session_id);
         self.stream().initial_session_id = session_id;
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn replace_handle_for_test(&mut self, handle: Handle) {
+        self.handle = handle;
+        self.sync_stream_actor_for_test();
     }
 
     #[cfg(test)]

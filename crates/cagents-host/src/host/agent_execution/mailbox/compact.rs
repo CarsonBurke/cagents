@@ -343,15 +343,12 @@ impl Handle {
             request,
             ..
         } = pending;
-        let (availability, held) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let availability = state
-                .chats
-                .get(session)
-                .filter(|record| record.handle.same_attachment(conversation))
-                .map_or(Availability::Exited, |_| state.chat_availability(*session));
-            (availability, state.held_followups.is_held(*session))
-        };
+        let availability = host
+            .chat_presentation()
+            .availability_and_handle(*session)
+            .filter(|(_, handle)| handle.same_attachment(conversation))
+            .map_or(Availability::Exited, |(availability, _)| availability);
+        let held = host.held_followups().is_held(*session);
         if availability == Availability::Exited && !conversation.provider_parked() {
             return (
                 Err("The session's provider is no longer running".into()),
