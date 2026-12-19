@@ -644,15 +644,12 @@ pub enum NativeContinuity {
     Durable {
         provider_version: String,
     },
-    /// The exact Claude reducer, Store and pipes remain in an authenticated
+    /// The exact JSON-lines reducer, Store and pipes remain in an authenticated
     /// helper, including before the provider reports a conversation ID.
+    ///
+    /// Wire variant name is kept frozen across protocols 156..=308; the
+    /// enclosing `Session.launch.provider` identifies the provider.
     RetainedClaudeActor {
-        protocol: u32,
-    },
-    /// A JSON-lines provider's exact reducer, Store and pipes remain in an
-    /// authenticated out-of-process helper, including before the provider
-    /// reports a conversation ID.
-    RetainedActor {
         protocol: u32,
     },
 }
@@ -661,17 +658,16 @@ impl NativeContinuity {
     /// Current retained-actor helper protocol version.
     pub const RETAINED_ACTOR_PROTOCOL: u32 = 2;
 
-    /// Returns the retained-actor continuity marker for `provider`, preserving
-    /// the legacy `RetainedClaudeActor` variant for Claude wire/disk
-    /// compatibility and using `RetainedActor` for other JSON-lines providers.
+    /// Returns the retained-actor continuity marker for `provider`, reusing the
+    /// frozen `RetainedClaudeActor` wire variant for all JSON-lines providers
+    /// so postcard protocol compatibility back to protocol 156 is preserved.
     pub fn retained_actor_for(provider: Provider) -> Self {
         match provider {
-            Provider::Claude => Self::RetainedClaudeActor {
-                protocol: Self::RETAINED_ACTOR_PROTOCOL,
-            },
-            Provider::Omp | Provider::Antigravity | Provider::Muse => Self::RetainedActor {
-                protocol: Self::RETAINED_ACTOR_PROTOCOL,
-            },
+            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => {
+                Self::RetainedClaudeActor {
+                    protocol: Self::RETAINED_ACTOR_PROTOCOL,
+                }
+            }
             Provider::Codex => Self::ReconnectOnly,
         }
     }
@@ -680,9 +676,7 @@ impl NativeContinuity {
     /// backed by an out-of-process retained actor helper.
     pub fn retained_actor_protocol(&self) -> Option<u32> {
         match self {
-            Self::RetainedClaudeActor { protocol } | Self::RetainedActor { protocol } => {
-                Some(*protocol)
-            }
+            Self::RetainedClaudeActor { protocol } => Some(*protocol),
             Self::ReconnectOnly | Self::Durable { .. } => None,
         }
     }
@@ -835,20 +829,6 @@ impl Session {
         match continuity {
             NativeContinuity::ReconnectOnly => true,
             NativeContinuity::RetainedClaudeActor { protocol } => {
-                *protocol == NativeContinuity::RETAINED_ACTOR_PROTOCOL
-                    && self.launch.provider == Provider::Claude
-                    && self.owned_codex_listener.is_none()
-                    && self
-                        .proof
-                        .as_ref()
-                        .is_some_and(crate::model::HostSessionProof::is_complete)
-                    && self
-                        .launch
-                        .session_id
-                        .as_ref()
-                        .is_none_or(|id| uuid::Uuid::parse_str(id).is_ok())
-            }
-            NativeContinuity::RetainedActor { protocol } => {
                 *protocol == NativeContinuity::RETAINED_ACTOR_PROTOCOL
                     && matches!(
                         self.launch.provider,
