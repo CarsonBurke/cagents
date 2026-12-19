@@ -67,17 +67,45 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
     let mut app = app();
     app.commands.catalog = Catalog::Read;
     let _ = app.show_commands();
-    assert!(app.commands.shown());
+    assert!(app.automation_ui.shows_commands());
+    assert_eq!(
+        app.automation_ui.section(),
+        crate::automation_ui::Section::Commands
+    );
     let pane = app
         .workspace
         .focused()
         .expect("the Commands view is focused");
     let card = app.card_state(pane).unwrap();
     assert_eq!(app.card_display_title(card), "Commands");
+    assert_eq!(
+        app.card_labels(Some(&CardKind::Automations)).type_label,
+        "Commands"
+    );
     let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Show(
         crate::automation_ui::Section::Automations,
     )));
-    assert!(!app.commands.shown());
+    assert!(!app.automation_ui.shows_commands());
+    assert_eq!(
+        app.automation_ui.section(),
+        crate::automation_ui::Section::Automations
+    );
     let card = app.card_state(pane).unwrap();
     assert_eq!(app.card_display_title(card), "Automations");
+    assert_eq!(
+        app.card_labels(Some(&CardKind::Automations)).type_label,
+        "Automations"
+    );
+
+    // Switching from Commands to Run history updates the single section state.
+    let _ = app.show_commands();
+    assert!(app.automation_ui.shows_commands());
+    let _ = app.update_commands(Action::Pane(crate::command_ui::Action::Show(
+        crate::automation_ui::Section::RunHistory,
+    )));
+    assert_eq!(
+        app.automation_ui.section(),
+        crate::automation_ui::Section::RunHistory
+    );
+    assert!(!app.automation_ui.shows_commands());
 }
