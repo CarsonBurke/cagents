@@ -6576,6 +6576,89 @@ fn new_panes_keep_the_selected_channel_when_launch_directory_changes() {
     }
 }
 
+/// A draft whose provider has several accounts asks the daemon which one
+/// its Send starts on, and starts there under the identity the daemon
+/// reserved that account for. An edit while it chooses sends nothing.
+#[test]
+fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
+    use crate::terminal_ipc::named::ChatAccountRouteReply;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("route-test.sqlite3"),
+        "chat-route-test",
+    );
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    assert!(chat_runtime(&app, card).automatic_account_enabled());
+    let routed = |account: &AccountId| {
+        Some(ChatAccountRouteReply {
+            account: account.clone(),
+            reason: crate::commands::RoutingReason::SelectedAccount,
+        })
+    };
+    let send = |app: &mut Cagents, text: &str| {
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text(text));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let route = &app.chat_ui.capacity_routes[&target];
+        (route.receipt.clone(), route.chat)
+    };
+
+    // Changing the draft while the daemon chooses sends nothing.
+    let (receipt, first) = send(&mut app, "First message");
+    assert!(
+        app.chat_composer_read_only(card),
+        "the draft waits, read-only, while its account is chosen"
+    );
+    // A second press while it chooses waits for the same answer.
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(Arc::ptr_eq(
+        &app.chat_ui.capacity_routes[&target].receipt,
+        &receipt
+    ));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Edited message"));
+    drop(app.handle_chat_ui(Action::CapacityRouted(target, receipt, routed(&alternate))));
+    assert!(!app.chat_ui.capacity_routes.contains_key(&target));
+    assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Edited message"
+    );
+
+    // Cancel, beside the wait, takes the message back to edit.
+    send(&mut app, "Cancelled message");
+    drop(app.handle_chat_ui(Action::CancelAutomaticSend(card)));
+    assert!(!app.chat_ui.capacity_routes.contains_key(&target));
+    assert!(!app.chat_composer_read_only(card));
+
+    // An answer for an earlier press is ignored. Sending again routes under
+    // the same identity, which moves its reservation instead of adding one.
+    let (receipt, chat) = send(&mut app, "Routed message");
+    assert_eq!(chat, first);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        Arc::new(()),
+        routed(&alternate),
+    )));
+    assert!(app.chat_ui.capacity_routes.contains_key(&target));
+    assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+
+    drop(app.handle_chat_ui(Action::CapacityRouted(target, receipt, routed(&alternate))));
+    let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(checkpoint.candidate.id, chat);
+    assert_eq!(
+        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+        Some(alternate)
+    );
+}
+
 #[test]
 fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -13188,7 +13271,19 @@ fn start_with(app: &mut Cagents, target: Target, action: Action) {
             "chat-submit-test",
         );
     }
-    let task = app.update(Message::ChatUi(action));
+    let mut task = app.update(Message::ChatUi(action));
+    // No daemon answers here, so a draft that asked which account to start
+    // on starts on its own, as it does with a daemon that cannot choose.
+    if let Some(receipt) = app
+        .chat_ui
+        .capacity_routes
+        .get(&target)
+        .map(|route| route.receipt.clone())
+    {
+        task = app.update(Message::ChatUi(Action::CapacityRouted(
+            target, receipt, None,
+        )));
+    }
     settle_first_start_checkpoint(app, target.card, task);
     if directory.is_some() {
         drop(app.session.take());

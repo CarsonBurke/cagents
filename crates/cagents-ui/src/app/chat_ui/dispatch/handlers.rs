@@ -652,7 +652,7 @@ impl Cagents {
             return task;
         }
         if runtime.is_draft() {
-            return self.start_chat_draft(target);
+            return self.route_chat_draft(target);
         }
         if runtime.can_send_after_idle_resume() {
             let revision = runtime.revision;

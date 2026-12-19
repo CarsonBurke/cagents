@@ -485,6 +485,7 @@ impl Cagents {
     ///
     /// The conversation starts under a new identity, so it never meets
     /// anything an earlier start of this card may have left in the daemon.
+    #[cfg(test)]
     pub(super) fn start_chat_draft(&mut self, target: Target) -> Task<Message> {
         self.start_chat_draft_for_account(target, None)
     }
@@ -494,14 +495,36 @@ impl Cagents {
         target: Target,
         account: Option<Account>,
     ) -> Task<Message> {
-        self.start_chat_draft_on(target, account, draft_start_backend())
+        self.start_chat_draft_as(target, account, TerminalId::new())
     }
 
+    /// Starts the draft under `id`, the identity its account was routed and
+    /// reserved for.
+    pub(super) fn start_chat_draft_as(
+        &mut self,
+        target: Target,
+        account: Option<Account>,
+        id: TerminalId,
+    ) -> Task<Message> {
+        self.start_chat_draft_with(target, account, draft_start_backend(), id)
+    }
+
+    #[cfg(test)]
     pub(super) fn start_chat_draft_on(
         &mut self,
         target: Target,
         account: Option<Account>,
         backend: Option<(String, String, String)>,
+    ) -> Task<Message> {
+        self.start_chat_draft_with(target, account, backend, TerminalId::new())
+    }
+
+    fn start_chat_draft_with(
+        &mut self,
+        target: Target,
+        account: Option<Account>,
+        backend: Option<(String, String, String)>,
+        id: TerminalId,
     ) -> Task<Message> {
         if self.shared_views.reopening.is_some() {
             return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
@@ -587,7 +610,7 @@ impl Cagents {
             },
             None => source.clone(),
         };
-        candidate.id = TerminalId::new();
+        candidate.id = id;
         let provider = candidate.launch.provider;
         let recipe = &mut candidate.launch.recipe;
         let mut verify_route = None;

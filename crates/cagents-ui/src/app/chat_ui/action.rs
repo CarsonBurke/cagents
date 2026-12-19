@@ -181,6 +181,13 @@ pub enum Action {
     Submit(Target, PromptMode),
     RoutingUsageReady(Target, Arc<()>),
     RoutingUsageTimedOut(Target, Arc<()>),
+    /// The daemon chose the account a draft's Send starts on, or `None`
+    /// when it could not, and the draft starts on its own account.
+    CapacityRouted(
+        Target,
+        Arc<()>,
+        Option<crate::terminal_ipc::named::ChatAccountRouteReply>,
+    ),
     /// A press of one of the composer's send controls. It submits like
     /// [`Action::Submit`], then returns the keyboard to the draft: the control
     /// shows only while there is a draft, so the one just pressed is gone
@@ -804,6 +811,7 @@ impl Action {
             Self::Submit(..) => "Submit",
             Self::RoutingUsageReady(..) => "RoutingUsageReady",
             Self::RoutingUsageTimedOut(..) => "RoutingUsageTimedOut",
+            Self::CapacityRouted(..) => "CapacityRouted",
             Self::SubmitControl(..) => "SubmitControl",
             Self::SubmitDraftWithPermission(..) => "SubmitDraftWithPermission",
             Self::HistoryOlder(..) => "HistoryOlder",
@@ -1004,6 +1012,7 @@ impl Action {
                 | Self::DraftStartCheckpointed(..)
                 | Self::RoutingUsageReady(..)
                 | Self::RoutingUsageTimedOut(..)
+                | Self::CapacityRouted(..)
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)

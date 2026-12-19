@@ -26,6 +26,8 @@ enum ViewTransition<'a> {
     /// A new provider is starting on the conversation of one that stopped.
     Resuming,
     CheckingAccountUsage,
+    /// The daemon is choosing which account a new conversation starts on.
+    ChoosingAccount,
     PreparingAutomaticDraft,
     /// The conversation is moving to another account, named where known.
     MovingAccount {
@@ -105,6 +107,7 @@ impl From<bool> for ViewTransition<'_> {
 fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'static, Message> {
     let text = match transition {
         ViewTransition::CheckingAccountUsage => "Checking usage on other accounts…".into(),
+        ViewTransition::ChoosingAccount => "Choosing an account for this conversation…".into(),
         ViewTransition::FirstStart => "Starting this conversation…".into(),
         ViewTransition::PreparingAutomaticDraft => "Preparing to send on another account…".into(),
         ViewTransition::MovingAccount {
@@ -128,9 +131,9 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         _ => "Updating this conversation…".into(),
     };
     let send = match transition {
-        ViewTransition::CheckingAccountUsage | ViewTransition::PreparingAutomaticDraft => {
-            PendingSend::Waiting
-        }
+        ViewTransition::CheckingAccountUsage
+        | ViewTransition::ChoosingAccount
+        | ViewTransition::PreparingAutomaticDraft => PendingSend::Waiting,
         ViewTransition::MovingAccount {
             send: Some(send), ..
         } => send,
@@ -2806,6 +2809,14 @@ impl Cagents {
             {
                 ViewTransition::CheckingAccountUsage
             }
+            ViewTransition::Idle
+                if matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Chat(runtime)) if self.chat_ui.capacity_routes.contains_key(&runtime.target)
+                ) =>
+            {
+                ViewTransition::ChoosingAccount
+            }
             transition => transition,
         }
     }
@@ -2862,6 +2873,10 @@ impl Cagents {
             }
             ViewTransition::CheckingAccountUsage => {
                 "Checking usage on other accounts. Cancel to keep editing your message.".into()
+            }
+            ViewTransition::ChoosingAccount => {
+                "Choosing an account for this conversation. Cancel to keep editing your message."
+                    .into()
             }
             ViewTransition::WaitingForWorkspace => {
                 "This conversation is waiting for the shared workspace. Try sending in a moment; your message is kept."

@@ -182,13 +182,26 @@ handoff; after it finishes, cagents verifies the account before accepting its
 new identity. This explicit re-login intent belongs to the window that started
 it; reopening a window does not authorize an unexpected change of identity.
 
-Automatic keeps using the current account until the provider reports that its
-allowance is exhausted or its login needs attention, then chooses an account
-with a recent successful quota report. Unknown, stale, reset, conflicting and
-archived accounts are excluded. Of eligible accounts, it chooses the largest
-reported remaining allowance, breaking ties consistently. New native chats
-and unpinned CLI agent launches use this policy. Shell terminals apply it
-to Claude and Codex, whose homes are environment variables.
+Automatic routes each new conversation by capacity when it starts. New native
+chats, unpinned CLI agent launches and commands ask the daemon, which counts
+every conversation it hosts and every launch it has just routed. Among the
+provider's accounts with a recent successful quota report, it treats an account
+as safe when the work already on it and the new conversation are unlikely to
+exhaust it before its reset. Among safe accounts, it chooses the one whose
+allowance would otherwise expire unused; when every account is at risk, it
+chooses the one where running out stalls the least work. Unknown, stale,
+conflicting and archived accounts are excluded, and the account the draft shows
+stays the choice wherever evidence for another is lacking. Choosing an account
+reserves it for that conversation until the daemon hosts it, so chats sent
+together spread across accounts instead of all starting on the one that looked
+emptiest. A chat sent in a device window, or to a daemon that predates this
+routing, starts on the account its draft shows.
+
+A started conversation keeps its account until the provider reports that its
+allowance is exhausted or its login needs attention; see below. Shell
+terminals for Claude and Codex, whose homes are environment variables, keep
+using the current account until its provider reports it exhausted, then open
+on the eligible account with the most reported allowance left.
 
 Selecting an account in a chat pins that conversation, even if it was already
 using that account. Selecting a provider default or a project account pins

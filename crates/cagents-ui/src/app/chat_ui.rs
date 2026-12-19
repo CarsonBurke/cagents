@@ -672,6 +672,18 @@ struct RoutingSend {
     settings: SendSettings,
 }
 
+/// A draft's Send while the daemon chooses the account it starts on; see
+/// [`crate::terminal_ipc::named::ChatAccountRoute`].
+struct CapacityRoute {
+    receipt: Arc<()>,
+    /// The identity the conversation starts under, which the daemon's
+    /// reservation names.
+    chat: TerminalId,
+    revision: u64,
+    launch: chat::Launch,
+    settings: SendSettings,
+}
+
 struct SendSettings {
     permission_mode: Option<String>,
     model: Option<String>,
@@ -1018,6 +1030,8 @@ pub(super) struct State {
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
     routing_sends: HashMap<Target, RoutingSend>,
+    /// Drafts whose Send waits for the daemon to choose their account.
+    capacity_routes: HashMap<Target, CapacityRoute>,
     /// Cards whose first message waits for its scope's admission. Each one's
     /// `Queued::admission` holds the start; this only finds them.
     admission_holds: HashSet<CardId>,
@@ -1173,6 +1187,7 @@ impl Default for State {
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
             routing_sends: HashMap::new(),
+            capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
@@ -1290,6 +1305,7 @@ impl State {
             reopening_checkpoints: _,
             draft_checkpoints: _,
             routing_sends: _,
+            capacity_routes: _,
             explicit_starts: _,
             first_send_rollbacks: _,
             drafts: _,
@@ -3866,6 +3882,11 @@ pub(super) struct Runtime {
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,
+    /// The identity the daemon last reserved an account for, for this
+    /// draft's conversation. A Send that didn't start it routes again under
+    /// the same identity, which moves that reservation rather than adding
+    /// another beside it.
+    pub(super) routed_chat: Option<TerminalId>,
     /// The outstanding check for whether this conversation has restored prompts.
     restored_wait: Option<update_held::RestoredWait>,
     resume_guards: Vec<ResumeGuard>,

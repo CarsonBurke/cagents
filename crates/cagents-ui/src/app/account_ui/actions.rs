@@ -3953,6 +3953,18 @@ impl Cagents {
         self.account_ui.new_work_account(provider, now_ms())
     }
 
+    /// Whether a new conversation of `provider` has more than one listed
+    /// account the daemon could route it to. OMP keeps its own logins.
+    pub(in crate::app) fn routes_new_chats(&self, provider: Provider) -> bool {
+        provider != Provider::Omp
+            && self
+                .account_ui
+                .of(provider)
+                .filter(|state| self.account_ui.listed(state))
+                .nth(1)
+                .is_some()
+    }
+
     pub(in crate::app) fn automatic_accounts_for_directory(
         &self,
         provider: Provider,

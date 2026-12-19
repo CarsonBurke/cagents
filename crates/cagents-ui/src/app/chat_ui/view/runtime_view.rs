@@ -3159,6 +3159,7 @@ impl Runtime {
             let cancels_send = matches!(
                 transition,
                 ViewTransition::CheckingAccountUsage
+                    | ViewTransition::ChoosingAccount
                     | ViewTransition::PreparingAutomaticDraft
                     | ViewTransition::MovingAccount {
                         send: Some(PendingSend::Waiting),
