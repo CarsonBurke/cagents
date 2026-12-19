@@ -1086,7 +1086,7 @@ impl Cagents {
                     Err(error) => {
                         // An Enter held on the decision does not dismiss
                         // the failure it reports.
-                        self.held_key.forget();
+                        self.input_focus.held_key.forget();
                         state.error = Some(error.to_string());
                         state.focus = 0;
                         approval_focus(state.generation, 0)
@@ -1137,7 +1137,7 @@ impl Cagents {
                 && !modifiers.logo()
                 // Only an Enter pressed on this approval answers it, not
                 // one held from the approval it replaced.
-                && self.held_key.admits(
+                && self.input_focus.held_key.admits(
                     event,
                     held_key::Surface::AutomationApproval(self.automation_approval.generation),
                 ))

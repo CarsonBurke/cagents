@@ -366,7 +366,7 @@ impl Cagents {
                 Task::none()
             }
             keyboard::Key::Named(Named::Enter) => {
-                if self.held_key.admits(
+                if self.input_focus.held_key.admits(
                     event,
                     held_key::Surface::WorkspaceSwitcher(self.chrome_ui.workspace_preview_since),
                 ) {

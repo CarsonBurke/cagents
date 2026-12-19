@@ -887,15 +887,23 @@ impl Cagents {
             if unlisted {
                 self.shared_views.attached.remove(&card);
                 if self.prepare_saved_terminal(card, &session) {
-                    self.restored_agent_attaches
+                    self.terminal_adoption
+                        .restored_agent_attaches
                         .retain(|queued| *queued != card);
                     tasks.push(self.inspect_saved_terminal(card));
                     continue;
                 }
                 if !(confirmed && opening) {
                     self.shared_views.attached.insert(card);
-                    if !confirmed && !self.restored_agent_attaches.contains(&card) {
-                        self.restored_agent_attaches.push_back(card);
+                    if !confirmed
+                        && !self
+                            .terminal_adoption
+                            .restored_agent_attaches
+                            .contains(&card)
+                    {
+                        self.terminal_adoption
+                            .restored_agent_attaches
+                            .push_back(card);
                     }
                     continue;
                 }
@@ -1827,6 +1835,7 @@ impl Cagents {
                 .iter()
                 .any(|id| selected.contains(id))
             || self
+                .terminal_adoption
                 .restored_agent_attaches
                 .iter()
                 .any(|id| selected.contains(id))

@@ -84,7 +84,7 @@ fn workspace_element(app: &Cagents) -> Element<'_, Message> {
         &app.settings.keyboard_shortcuts,
         app.focused_pane(),
         false,
-        &app.input_trace,
+        &app.input_focus.input_trace,
         WIDTH,
         app.workspace_scroll_id.clone(),
         |context| app.workspace_card_view(context.id, context.focused, false),

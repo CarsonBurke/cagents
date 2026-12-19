@@ -513,7 +513,7 @@ impl Cagents {
         let (popup, highlight) = (open.popup, open.highlight);
         let surface = held_key::Surface::BrowserMenu(popup);
         match highlight {
-            Some(index) if self.held_key.admits(event, surface) => {
+            Some(index) if self.input_focus.held_key.admits(event, surface) => {
                 self.update_browser_menu(popup, Action::Choose(index))
             }
             _ => Task::none(),

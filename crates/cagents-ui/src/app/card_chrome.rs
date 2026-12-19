@@ -720,7 +720,9 @@ impl Cagents {
             return CaptionSource::Location(Cow::Borrowed(&session.current_url));
         }
         match &card.kind {
-            CardKind::Terminal(session) if self.relaunched_terminals.contains(&session.id) => {
+            CardKind::Terminal(session)
+                if self.terminal_adoption.relaunched.contains(&session.id) =>
+            {
                 CaptionSource::Relaunched(Cow::Borrowed(&session.launch.working_directory))
             }
             kind => CaptionSource::of_kind(kind),
@@ -1104,14 +1106,14 @@ impl Cagents {
         self.presence.remove(&card);
         self.released_repository_navigation.remove(&card);
         self.held_workspace_resizes.remove(&card);
-        self.terminal_crash_notices.remove(&card);
+        self.terminal_adoption.crash_notices.remove(&card);
         self.uncertain_terminal_proofs.remove(&card);
         self.preparing_pr_checkouts.remove(&card);
         self.hidden_closes.remove(&card);
         self.closed_terminal_cards.remove(&card);
         self.proven_gone_cards.remove(&card);
-        if self.keyboard_owed == Some(card) {
-            self.keyboard_owed = None;
+        if self.input_focus.keyboard_owed == Some(card) {
+            self.input_focus.keyboard_owed = None;
         }
         if self.latency_focus == Some(card) {
             self.latency_focus = None;
@@ -1123,7 +1125,8 @@ impl Cagents {
         {
             self.workspace_resize = None;
         }
-        self.restored_agent_attaches
+        self.terminal_adoption
+            .restored_agent_attaches
             .retain(|target| *target != card);
         self.recent_panes.retain(|target| *target != card);
         self.tab_history.retain(|target| target != card);

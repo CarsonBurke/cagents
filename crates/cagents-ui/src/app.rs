@@ -438,38 +438,13 @@ pub struct Cagents {
     /// closed editor, or one still loading. A shared view reopening the same
     /// pane, or a retried attach, puts the editor back there.
     released_repository_navigation: HashMap<CardId, crate::model::RepositoryNavigation>,
-    /// A focused chat pane whose message input was not drawn when the pane
-    /// was focused, which takes the keyboard once it is; see
-    /// [`Cagents::focus_pane_keyboard`].
-    keyboard_owed: Option<CardId>,
-    /// Whether a surface, such as an account popover or the image dialog,
-    /// has just answered an Escape on its own, so the key reaching the
-    /// window after is spent rather than answered a second time.
-    escape_answered: bool,
-    /// The key last pressed and the surface that acted on it, so the
-    /// window's own handlers refuse the repeats of a press that reached
-    /// another surface; see [`held_key`].
-    held_key: held_key::HeldKey,
-    /// The pane focus-follows-mouse gave focus to, and the pane the person
-    /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
-    hover_focus: Option<HoverFocus>,
+    /// Keyboard focus handoff, hover-focus anchor, held-key repeat filtering,
+    /// and main-window input trace.
+    input_focus: keyboard_focus::State,
     /// See [`REPORTED_TITLE_SAVE_DELAY`].
     reported_title_save: ReportedTitleSave,
-    /// The main window's latest input, whichever widget or overlay took it;
-    /// hover activation reads it. See [`crate::input_trace`].
-    input_trace: crate::input_trace::InputTrace,
-    terminal_wake_tx: async_channel::Sender<TerminalWakeup>,
-    terminal_wake_rx: async_channel::Receiver<TerminalWakeup>,
-    hosted_terminals_rx: async_channel::Receiver<terminal_adoption::InventoryObservation>,
-    pending_terminal_lineage: HashMap<TerminalId, uuid::Uuid>,
-    /// Terminal starts this window has dispatched and not yet accounted for.
-    ///
-    /// Adoption must not claim a terminal a start is about to claim, and a
-    /// start can change the identity it ends up with, so the only safe answer
-    /// is to know whether any start is outstanding. The counter is atomic for
-    /// interior mutability - the start path holds `&self` - and never for
-    /// concurrency: every mutation happens on the update thread.
-    terminal_starts: std::sync::Mutex<HashMap<CardId, usize>>,
+    /// Hosted terminal observation, startup accounting, and adoption state.
+    terminal_adoption: terminal_adoption::State,
     terminal_failure: terminal_failure::State,
     terminal_save: terminal_save::State,
     /// Terminal IDs each device's daemon reserved for new panes.
@@ -477,13 +452,6 @@ pub struct Cagents {
     workspace_resize: Option<(CardId, uuid::Uuid, CardKind, f32)>,
     held_workspace_resizes: HashMap<CardId, (uuid::Uuid, CardKind, f32)>,
     saved_terminals: saved_terminal::State,
-    /// Observations held back while a start was outstanding.
-    pending_adoptions: Vec<TerminalSession>,
-    /// Restored agent terminals that are not on screen, attached one at a
-    /// time after startup so their rows show what the agent is doing.
-    restored_agent_attaches: VecDeque<CardId>,
-    relaunched_terminals: HashSet<TerminalId>,
-    terminal_crash_notices: HashMap<CardId, crate::model::HostSessionProof>,
     /// The shared sidebar model as this window last saw it.
     shared_views: shared_views::State,
     workspace_model: workspace_model_sync::WindowModel,
@@ -838,7 +806,7 @@ impl Cagents {
     /// leaves the parent's news unread.
     fn read_scrolled_pane(&mut self, id: CardId) -> Task<Message> {
         if self.workspace.focused() == Some(id) {
-            self.hover_focus = None;
+            self.input_focus.hover_focus = None;
         }
         if self.sidebar_state.has_card_update(id) && self.shows_own_transcript(id) {
             self.mark_cards_read(vec![id])
@@ -853,7 +821,7 @@ impl Cagents {
         if self.workspace.focused() != Some(id) {
             return Task::none();
         }
-        self.hover_focus = None;
+        self.input_focus.hover_focus = None;
         self.acknowledge_active_pane()
     }
 
@@ -1298,7 +1266,9 @@ impl Cagents {
                         // agent is doing, which takes an attached connection
                         // but no visible surface.
                         if agent_ui::observes_terminal_agent(&session) {
-                            self.restored_agent_attaches.push_back(card.id);
+                            self.terminal_adoption
+                                .restored_agent_attaches
+                                .push_back(card.id);
                         }
                         self.cards.insert(card.id, CardRuntime::Loading);
                     }
@@ -1610,21 +1580,17 @@ impl Application for Cagents {
                 LspManager::new(settings.language_servers.clone())
                     .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions),
             ),
-            terminal_wake_tx,
-            terminal_wake_rx,
-            hosted_terminals_rx,
-            pending_terminal_lineage: HashMap::new(),
-            terminal_starts: std::sync::Mutex::new(HashMap::new()),
+            terminal_adoption: terminal_adoption::State::new(
+                terminal_wake_tx,
+                terminal_wake_rx,
+                hosted_terminals_rx,
+            ),
             terminal_failure: terminal_failure::State::default(),
             terminal_save: terminal_save::State::default(),
             terminal_ids: Default::default(),
             workspace_resize: None,
             held_workspace_resizes: HashMap::new(),
             saved_terminals: saved_terminal::State::default(),
-            pending_adoptions: Vec::new(),
-            restored_agent_attaches: VecDeque::new(),
-            relaunched_terminals: HashSet::new(),
-            terminal_crash_notices: HashMap::new(),
             shared_views,
             workspace_model: Default::default(),
             browser_agents,
@@ -1839,12 +1805,8 @@ impl Application for Cagents {
             pending_repository_reconciliation: Vec::new(),
             observed_run: None,
             released_repository_navigation: HashMap::new(),
-            keyboard_owed: None,
-            escape_answered: false,
-            held_key: held_key::HeldKey::default(),
-            hover_focus: None,
+            input_focus: keyboard_focus::State::default(),
             reported_title_save: ReportedTitleSave::default(),
-            input_trace: crate::input_trace::InputTrace::default(),
         };
         // One notice per lost card, not a single joined line, so distinct
         // failures stay distinct. The alternative this replaces was losing
@@ -2025,7 +1987,7 @@ impl Application for Cagents {
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
             Subscription::run_with(
-                TerminalWakeSource(self.terminal_wake_rx.clone()),
+                TerminalWakeSource(self.terminal_adoption.wake_rx.clone()),
                 terminal_wake_stream,
             )
             .map(|wake| Message::TerminalWake {
@@ -2033,7 +1995,7 @@ impl Application for Cagents {
                 generation: wake.generation,
             }),
             Subscription::run_with(
-                HostedTerminalSource(self.hosted_terminals_rx.clone()),
+                HostedTerminalSource(self.terminal_adoption.hosted_rx.clone()),
                 hosted_terminal_stream,
             )
             .map(|observation| match observation {
@@ -2392,7 +2354,7 @@ impl Application for Cagents {
                 &self.settings.keyboard_shortcuts,
                 self.focused_pane(),
                 self.settings.focus_follows_mouse,
-                &self.input_trace,
+                &self.input_focus.input_trace,
                 self.workspace.viewport_width(),
                 self.workspace_scroll_id.clone(),
                 move |context| self.workspace_card_element(context.id, context.focused, &pane_env),
@@ -2515,7 +2477,7 @@ impl Application for Cagents {
             surface,
             self.workspace.is_animating() || self.pane_inspectors.is_animating(),
         );
-        let surface = crate::input_trace::observe(surface, &self.input_trace);
+        let surface = crate::input_trace::observe(surface, &self.input_focus.input_trace);
         let surface = crate::file_drop::surface(surface, self.core.scale_factor());
         let surface = crate::reorder::channel_scope(
             surface,

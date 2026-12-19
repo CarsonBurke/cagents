@@ -530,7 +530,7 @@ impl Cagents {
             tracing::debug!(%card, terminal = %session.id, "rejoining a terminal that lost its connection");
             self.rejoining_terminals.in_flight.insert(card);
             self.begin_terminal_start(card);
-            let sender = self.terminal_wake_tx.clone();
+            let sender = self.terminal_adoption.wake_tx.clone();
             let terminal = session.id;
             let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {

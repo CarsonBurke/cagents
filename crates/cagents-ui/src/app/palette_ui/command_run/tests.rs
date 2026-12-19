@@ -432,7 +432,7 @@ fn enter_held_on_one_palette_page_chooses_nothing_on_the_next() {
     };
     // The Enter that chose an entry opening the commands, on the page
     // before them.
-    assert!(app.held_key.admits(
+    assert!(app.input_focus.held_key.admits(
         &enter(false),
         crate::app::held_key::Surface::Palette(app.palette.page())
     ));

@@ -7947,7 +7947,7 @@ fn restored_agents_attach_one_at_a_time_after_visible_cards_start() {
     for (index, card) in cards.iter().enumerate() {
         assert_eq!(app.terminal_starts_in_flight(), 1);
         assert!(app.terminal_start_in_flight(card.id));
-        assert!(app.restored_agent_attaches.is_empty());
+        assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
         assert_eq!(app.card_state(card.id).unwrap().kind, card.kind);
         let result = if index == cards.len() - 1 {
             Err("the daemon is unavailable".into())
@@ -7979,7 +7979,7 @@ fn startup_qualification_attaches_offscreen_shell_omp_and_custom_terminal_owners
     for card in &terminals {
         assert_eq!(app.terminal_starts_in_flight(), 1);
         assert!(app.terminal_start_in_flight(card.id));
-        assert!(app.restored_agent_attaches.is_empty());
+        assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
         assert_ne!(
             app.startup_pane_check(),
             Ok(true),
@@ -8005,9 +8005,11 @@ fn a_queued_agent_attach_yields_to_the_cards_own_start() {
         Residency::Hydrating { epoch: 1 },
         Instant::now(),
     );
-    app.restored_agent_attaches.push_back(agent.id);
+    app.terminal_adoption
+        .restored_agent_attaches
+        .push_back(agent.id);
     drop(app.attach_next_restored_agent());
-    assert!(app.restored_agent_attaches.is_empty());
+    assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
     assert_eq!(app.terminal_starts_in_flight(), 0);
 }
 
@@ -8057,10 +8059,12 @@ fn an_agent_waits_out_its_worktrees_deletion_for_its_row_attach() {
     let target = app
         .project_ui
         .begin_deleting(session.launch.working_directory.clone());
-    app.restored_agent_attaches.push_back(card);
+    app.terminal_adoption
+        .restored_agent_attaches
+        .push_back(card);
     drop(app.attach_next_restored_agent());
     assert_eq!(app.terminal_starts_in_flight(), 0);
-    assert_eq!(app.restored_agent_attaches, [card]);
+    assert_eq!(app.terminal_adoption.restored_agent_attaches, [card]);
 
     let _ = app.update(Message::ProjectUi(project_ui::Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
@@ -8070,10 +8074,15 @@ fn an_agent_waits_out_its_worktrees_deletion_for_its_row_attach() {
     // The card is started, by the row attach or by the sweep hydrating it
     // outright, and no hibernated agent is left waiting on the deletion.
     assert_eq!(app.terminal_starts_in_flight(), 1);
-    assert!(app.restored_agent_attaches.iter().all(|queued| !matches!(
-        app.lifecycle.state(*queued),
-        Some((_, Residency::Hibernated))
-    )));
+    assert!(
+        app.terminal_adoption
+            .restored_agent_attaches
+            .iter()
+            .all(|queued| !matches!(
+                app.lifecycle.state(*queued),
+                Some((_, Residency::Hibernated))
+            ))
+    );
 }
 
 /// An attach for the row keeps the card hibernated, so it streams no
@@ -8084,7 +8093,9 @@ fn an_attached_agent_stays_hibernated_until_its_card_is_opened() {
 
     let directory = tempfile::tempdir().unwrap();
     let (mut app, card, session) = hibernated_agent_app(None);
-    app.restored_agent_attaches.push_back(card);
+    app.terminal_adoption
+        .restored_agent_attaches
+        .push_back(card);
     drop(app.attach_next_restored_agent());
     assert_eq!(app.terminal_starts_in_flight(), 1);
     let _ = app.update(Message::RestoredAgentAttached {
@@ -8128,7 +8139,9 @@ fn an_agent_opened_during_its_row_attach_keeps_one_connection() {
 
     let directory = tempfile::tempdir().unwrap();
     let (mut app, card, session) = hibernated_agent_app(None);
-    app.restored_agent_attaches.push_back(card);
+    app.terminal_adoption
+        .restored_agent_attaches
+        .push_back(card);
     drop(app.attach_next_restored_agent());
     drop(app.reconcile_lifecycle(&HashSet::from([card]), &HashSet::new(), &HashSet::new()));
     assert_eq!(app.terminal_starts_in_flight(), 2);
@@ -8236,7 +8249,7 @@ fn a_hibernated_agent_that_loses_its_daemon_is_only_attached_again() {
     // The attach-only path took it up again; a relaunch would have made
     // the card hydrate.
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
-    assert!(app.restored_agent_attaches.is_empty());
+    assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
     assert_eq!(app.terminal_starts_in_flight(), 1);
     assert_eq!(
         app.lifecycle.state(card),
@@ -13935,27 +13948,19 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         pending_repository_reconciliation: Vec::new(),
         observed_run: None,
         released_repository_navigation: HashMap::new(),
-        keyboard_owed: None,
-        escape_answered: false,
-        held_key: held_key::HeldKey::default(),
-        hover_focus: None,
+        input_focus: keyboard_focus::State::default(),
         reported_title_save: ReportedTitleSave::default(),
-        input_trace: crate::input_trace::InputTrace::default(),
-        terminal_wake_tx,
-        terminal_wake_rx,
-        hosted_terminals_rx: async_channel::unbounded().1,
-        pending_terminal_lineage: HashMap::new(),
-        terminal_starts: std::sync::Mutex::new(HashMap::new()),
+        terminal_adoption: terminal_adoption::State::new(
+            terminal_wake_tx,
+            terminal_wake_rx,
+            async_channel::unbounded().1,
+        ),
         terminal_failure: terminal_failure::State::default(),
         terminal_save: terminal_save::State::default(),
         terminal_ids: Default::default(),
         workspace_resize: None,
         held_workspace_resizes: HashMap::new(),
         saved_terminals: saved_terminal::State::default(),
-        pending_adoptions: Vec::new(),
-        restored_agent_attaches: VecDeque::new(),
-        relaunched_terminals: HashSet::new(),
-        terminal_crash_notices: HashMap::new(),
         shared_views: shared_views::State::default(),
         workspace_model: Default::default(),
         // A fixture's model is complete as it stands: its browser panes are
@@ -18894,7 +18899,9 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
             640.0,
         ),
     );
-    app.terminal_crash_notices.insert(card, proof.clone());
+    app.terminal_adoption
+        .crash_notices
+        .insert(card, proof.clone());
     app.uncertain_terminal_proofs.insert(card, proof);
     app.preparing_pr_checkouts
         .insert(card, crate::model::OperationId::new());
@@ -18907,7 +18914,7 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.pull_request_inspector
         .searches
         .insert(other, "keep".into());
-    app.keyboard_owed = Some(card);
+    app.input_focus.keyboard_owed = Some(card);
     app.latency_focus = Some(card);
     app.set_terminal_review_owner(Some(card));
     app.workspace_resize = Some((
@@ -18916,8 +18923,12 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
         app.card_state(card).unwrap().kind.clone(),
         640.0,
     ));
-    app.restored_agent_attaches.push_back(card);
-    app.restored_agent_attaches.push_back(other);
+    app.terminal_adoption
+        .restored_agent_attaches
+        .push_back(card);
+    app.terminal_adoption
+        .restored_agent_attaches
+        .push_back(other);
     app.recent_panes.push(card);
     app.recent_panes.push(other);
     app.tab_history = crate::tab_history::TabHistory::from_recent([card, other]);
@@ -18932,7 +18943,7 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     assert!(!app.presence.contains_key(&card));
     assert!(!app.released_repository_navigation.contains_key(&card));
     assert!(!app.held_workspace_resizes.contains_key(&card));
-    assert!(!app.terminal_crash_notices.contains_key(&card));
+    assert!(!app.terminal_adoption.crash_notices.contains_key(&card));
     assert!(!app.uncertain_terminal_proofs.contains_key(&card));
     assert!(!app.preparing_pr_checkouts.contains_key(&card));
     assert!(!app.hidden_closes.contains(&card));
@@ -18940,12 +18951,20 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     assert!(!app.proven_gone_cards.contains(&card));
     assert!(!app.pull_request_inspector.searches.contains_key(&card));
     assert!(app.pull_request_inspector.searches.contains_key(&other));
-    assert_eq!(app.keyboard_owed, None);
+    assert_eq!(app.input_focus.keyboard_owed, None);
     assert_eq!(app.latency_focus, None);
     assert_eq!(app.terminal_ui.review_card, None);
     assert!(app.workspace_resize.is_none());
-    assert!(!app.restored_agent_attaches.contains(&card));
-    assert!(app.restored_agent_attaches.contains(&other));
+    assert!(
+        !app.terminal_adoption
+            .restored_agent_attaches
+            .contains(&card)
+    );
+    assert!(
+        app.terminal_adoption
+            .restored_agent_attaches
+            .contains(&other)
+    );
     assert!(!app.recent_panes.contains(&card));
     assert!(app.recent_panes.contains(&other));
     assert!(!app.tab_history.recent().contains(&card));

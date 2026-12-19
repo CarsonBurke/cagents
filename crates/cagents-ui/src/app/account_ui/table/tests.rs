@@ -1183,7 +1183,7 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
         app.account_ui.table.rename.is_some(),
         "and the rename beneath it carries on"
     );
-    assert!(!app.escape_answered, "the key is spent once");
+    assert!(!app.input_focus.escape_answered, "the key is spent once");
 }
 
 #[test]

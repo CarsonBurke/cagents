@@ -921,6 +921,7 @@ impl Cagents {
             // palette entry that started the run, takes no action here.
             let page = self.palette.page();
             if !self
+                .input_focus
                 .held_key
                 .admits(event, held_key::Surface::Palette(page))
             {

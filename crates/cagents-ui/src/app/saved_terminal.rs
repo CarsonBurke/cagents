@@ -455,7 +455,7 @@ impl Cagents {
         self.saved_terminals.active = Some(request);
         // Capture caller scope and selected local endpoint before deferring.
         // A scoped caller cannot fall through to the ordinary User attachment.
-        let sender = self.terminal_wake_tx.clone();
+        let sender = self.terminal_adoption.wake_tx.clone();
         self.begin_terminal_start(card);
         self.saved_terminals.outstanding.insert(request, card);
         cosmic::task::future(async move {

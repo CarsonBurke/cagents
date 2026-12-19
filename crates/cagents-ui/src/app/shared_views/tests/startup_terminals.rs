@@ -408,7 +408,7 @@ fn reopened_shared_window_qualifies_offscreen_terminals_without_opening_them() {
     run_gate(&mut window, directory.path(), false);
     let app = &window.app;
     assert_eq!(app.terminal_starts_in_flight(), 0);
-    assert!(app.restored_agent_attaches.is_empty());
+    assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
     for card in [window.cached.id, window.projected()] {
         assert_hibernated_attachment(app, card);
     }
@@ -513,7 +513,7 @@ fn reopened_shared_window_reports_a_refused_offscreen_attach() {
     run_gate(&mut window, directory.path(), true);
     let app = &window.app;
     assert_eq!(app.terminal_starts_in_flight(), 0);
-    assert!(app.restored_agent_attaches.is_empty());
+    assert!(app.terminal_adoption.restored_agent_attaches.is_empty());
     assert_hibernated_attachment(app, window.projected());
     assert!(matches!(
         app.cards.get(&window.cached.id),
@@ -871,7 +871,7 @@ fn an_existing_only_restore_reports_an_offscreen_terminal_missing_from_a_ready_d
         let outcome = crate::app::attach_initial_terminal_over(
             card,
             source,
-            window.app.terminal_wake_tx.clone(),
+            window.app.terminal_adoption.wake_tx.clone(),
             daemon.socket,
             daemon.client,
         )
@@ -985,14 +985,24 @@ fn shared_agent_rows_attach_from_their_descriptor_when_the_daemon_has_no_registr
     let card = window.cached.id;
     drop(window.app.update(Message::VerifyStartupPanes));
     assert!(!window.app.shared_views_ready_for_startup());
-    assert!(window.app.restored_agent_attaches.is_empty());
-    window.app.restored_agent_attaches.push_back(card);
+    assert!(
+        window
+            .app
+            .terminal_adoption
+            .restored_agent_attaches
+            .is_empty()
+    );
+    window
+        .app
+        .terminal_adoption
+        .restored_agent_attaches
+        .push_back(card);
     drop(window.app.attach_next_restored_agent());
     assert!(
         !window.app.terminal_start_in_flight(card),
         "held while the registry may still answer"
     );
-    assert_eq!(window.app.restored_agent_attaches, [card]);
+    assert_eq!(window.app.terminal_adoption.restored_agent_attaches, [card]);
     drop(
         window
             .app
@@ -1001,7 +1011,13 @@ fn shared_agent_rows_attach_from_their_descriptor_when_the_daemon_has_no_registr
             )),
     );
     assert!(window.app.terminal_start_in_flight(card));
-    assert!(window.app.restored_agent_attaches.is_empty());
+    assert!(
+        window
+            .app
+            .terminal_adoption
+            .restored_agent_attaches
+            .is_empty()
+    );
     assert!(
         !window.app.attaches_as_shared(card),
         "attached from its saved descriptor, not a registry pane"
@@ -1115,7 +1131,13 @@ fn a_detached_offscreen_attach_is_reported_rather_than_awaited() {
     focus_channel(&mut window);
     run_gate(&mut window, directory.path(), true);
     assert_eq!(window.app.terminal_starts_in_flight(), 0);
-    assert!(window.app.restored_agent_attaches.is_empty());
+    assert!(
+        window
+            .app
+            .terminal_adoption
+            .restored_agent_attaches
+            .is_empty()
+    );
     let report = window.app.startup_pane_check().unwrap_err();
     assert!(report.contains(REFUSAL), "{report}");
 }
@@ -1168,7 +1190,7 @@ fn reopened_observed_window(with_projected: bool) -> Window {
     drop(app.initialize_runtimes());
     assert_eq!(app.workspace.focused(), Some(active_pane.id));
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), [active_pane.id]);
-    assert_eq!(app.restored_agent_attaches, [cached.id]);
+    assert_eq!(app.terminal_adoption.restored_agent_attaches, [cached.id]);
     assert_eq!(app.terminal_starts_in_flight(), 0);
     Window {
         app,
@@ -1372,7 +1394,10 @@ fn restored_observed_row_waits_for_its_own_seed_ack_after_connected() {
         if panes.iter().map(|pane| pane.id).collect::<Vec<_>>() == order)
     );
     assert_eq!(window.app.terminal_starts_in_flight(), 0);
-    assert_eq!(window.app.restored_agent_attaches, [window.cached.id]);
+    assert_eq!(
+        window.app.terminal_adoption.restored_agent_attaches,
+        [window.cached.id]
+    );
     let receipt = seed_reply(&mut model, &mut seeds, Scope::Channel(window.active));
     drop(window.app.apply_workspace_model_update(receipt));
     assert_eq!(
@@ -1380,7 +1405,10 @@ fn restored_observed_row_waits_for_its_own_seed_ack_after_connected() {
         0,
         "another scope's ACK cannot admit this row"
     );
-    assert_eq!(window.app.restored_agent_attaches, [window.cached.id]);
+    assert_eq!(
+        window.app.terminal_adoption.restored_agent_attaches,
+        [window.cached.id]
+    );
     assert_eq!(window.app.workspace.focused(), focused);
     assert_eq!(window.app.workspace.order().collect::<Vec<_>>(), order);
     let receipt = seed_reply(&mut model, &mut seeds, Scope::Channel(window.hidden));
@@ -1402,7 +1430,13 @@ fn restored_observed_row_waits_for_its_own_seed_ack_after_connected() {
         rehosted(&saved)
     );
     assert_eq!(window.app.terminal_starts_in_flight(), 0);
-    assert!(window.app.restored_agent_attaches.is_empty());
+    assert!(
+        window
+            .app
+            .terminal_adoption
+            .restored_agent_attaches
+            .is_empty()
+    );
     assert_eq!(window.app.workspace.focused(), focused);
     assert_eq!(window.app.workspace.order().collect::<Vec<_>>(), order);
 }
@@ -1440,7 +1474,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
         );
         drop(window.app.update(Message::VerifyStartupPanes));
         let target = window.projected();
-        assert_eq!(window.app.restored_agent_attaches, [target, other.id]);
+        assert_eq!(
+            window.app.terminal_adoption.restored_agent_attaches,
+            [target, other.id]
+        );
         // Both new scopes are introduced by a real model Read. Only the
         // moved target's scope is acknowledged below; the other has no
         // authoritative view yet and must still wait for its seed receipt.
@@ -1493,7 +1530,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
         assert!(destination_seeds.contains_key(&Scope::Channel(destination)));
         assert!(destination_seeds.contains_key(&Scope::Channel(unready)));
         assert!(!window.app.shared_views_ready_for_startup());
-        assert_eq!(window.app.restored_agent_attaches, [target, other.id]);
+        assert_eq!(
+            window.app.terminal_adoption.restored_agent_attaches,
+            [target, other.id]
+        );
         let receipt = seed_reply(
             &mut model,
             &mut destination_seeds,
@@ -1521,7 +1561,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
                 window.app.terminal_start_in_flight(other.id),
                 "an admitted row passes the held target"
             );
-            assert_eq!(window.app.restored_agent_attaches, [target]);
+            assert_eq!(
+                window.app.terminal_adoption.restored_agent_attaches,
+                [target]
+            );
             let source = session(&other);
             drop(window.app.update(Message::RestoredAgentAttached {
                 card: other.id,
@@ -1532,7 +1575,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
                 ))),
             }));
             assert_eq!(window.app.terminal_starts_in_flight(), 0);
-            assert_eq!(window.app.restored_agent_attaches, [target]);
+            assert_eq!(
+                window.app.terminal_adoption.restored_agent_attaches,
+                [target]
+            );
             target_ack(&mut window.app);
         }
         assert!(
@@ -1562,7 +1608,13 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
             }));
         }
         assert_eq!(window.app.terminal_starts_in_flight(), 0);
-        assert!(window.app.restored_agent_attaches.is_empty());
+        assert!(
+            window
+                .app
+                .terminal_adoption
+                .restored_agent_attaches
+                .is_empty()
+        );
         for card in [window.cached.id, target, other.id] {
             assert_hibernated_attachment(&window.app, card);
         }
@@ -1975,7 +2027,13 @@ fn confirmed_absence_settles_an_active_startup_gate_without_retrying_the_termina
 
     drop(window.app.update(Message::VerifyStartupPanes));
     assert!(!window.app.terminal_start_in_flight(card));
-    assert!(window.app.restored_agent_attaches.is_empty());
+    assert!(
+        window
+            .app
+            .terminal_adoption
+            .restored_agent_attaches
+            .is_empty()
+    );
 }
 
 /// What a window saved when it closed for the update, while the registry still

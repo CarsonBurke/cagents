@@ -668,7 +668,7 @@ impl Cagents {
                 // behind another pane leaves the keyboard with the
                 // one in use.
                 if self.workspace.focused() == Some(target.card) {
-                    self.keyboard_owed = Some(target.card);
+                    self.input_focus.keyboard_owed = Some(target.card);
                 }
                 let restored_queue = self.check_saved_reopened_queue_scope(target.card);
                 if reattach {

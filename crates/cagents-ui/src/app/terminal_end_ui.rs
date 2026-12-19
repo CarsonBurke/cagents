@@ -528,7 +528,7 @@ impl Cagents {
             }
             self.retained_outputs
                 .insert(session.id, RetainedOutput::Attaching);
-            let sender = self.terminal_wake_tx.clone();
+            let sender = self.terminal_adoption.wake_tx.clone();
             let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
                 let terminal = session.id;

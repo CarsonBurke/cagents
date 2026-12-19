@@ -1456,6 +1456,7 @@ impl Cagents {
             ..
         } = event
             && !self
+                .input_focus
                 .held_key
                 .admits(event, held_key::Surface::Palette(self.palette.page()))
         {

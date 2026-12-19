@@ -1678,7 +1678,7 @@ impl Cagents {
                 stored.chain(self.refresh_forecasts())
             }
             Action::Escape(opener) => {
-                self.escape_answered = true;
+                self.input_focus.escape_answered = true;
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {

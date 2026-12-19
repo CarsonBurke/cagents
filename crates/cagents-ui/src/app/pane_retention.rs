@@ -795,7 +795,7 @@ mod tests {
             &app.settings.keyboard_shortcuts,
             app.focused_pane(),
             app.settings.focus_follows_mouse,
-            &app.input_trace,
+            &app.input_focus.input_trace,
             app.workspace.viewport_width(),
             app.workspace_scroll_id.clone(),
             move |context| app.workspace_card_element(context.id, context.focused, &env),
