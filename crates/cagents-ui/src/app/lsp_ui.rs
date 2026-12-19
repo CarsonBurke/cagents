@@ -117,8 +117,16 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn replace_manager(&mut self, manager: LspManager) {
         self.manager = manager;
+        self.contexts.clear();
+        self.documents.clear();
+        self.pending_jumps.clear();
+    }
+
+    pub(super) fn replace_from_settings(&mut self, settings: &AppSettings) {
+        self.manager.replace_from_settings(settings);
         self.contexts.clear();
         self.documents.clear();
         self.pending_jumps.clear();

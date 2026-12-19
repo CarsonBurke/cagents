@@ -2621,6 +2621,34 @@ impl LspManager {
         }
     }
 
+    /// Builds a manager configured from [`crate::settings::AppSettings`],
+    /// applying both the server table and clamped lifecycle limits.
+    #[must_use]
+    pub fn from_settings(settings: &crate::settings::AppSettings) -> Self {
+        Self::new(settings.language_servers.clone())
+            .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions)
+    }
+
+    /// Whether this manager's server table and clamped lifecycle limits still
+    /// match `settings`.
+    #[must_use]
+    pub fn matches_settings(&self, settings: &crate::settings::AppSettings) -> bool {
+        self.servers == settings.language_servers
+            && self.lifecycle()
+                == (
+                    settings.lsp_idle_timeout_seconds.clamp(1, 604_800),
+                    settings.lsp_max_sessions.clamp(1, 64),
+                )
+    }
+
+    /// Starts asynchronous shutdown of outgoing sessions and replaces this
+    /// manager with a fresh one configured from `settings` gated behind that
+    /// shutdown so admission caps never overlap.
+    pub fn replace_from_settings(&mut self, settings: &crate::settings::AppSettings) {
+        let predecessor = self.begin_shutdown();
+        *self = Self::from_settings(settings).after_shutdown(predecessor);
+    }
+
     /// Channel the application subscribes to for server-pushed events. Clones
     /// share one queue, so exactly one consumer should drain it.
     #[must_use]
@@ -3184,7 +3212,7 @@ impl LspManager {
     /// Limits apply to future admissions; busy sessions are never evicted.
     #[must_use]
     pub fn with_lifecycle(mut self, idle_seconds: u64, session_cap: usize) -> Self {
-        self.idle_timeout = Duration::from_secs(idle_seconds.clamp(1, 604800));
+        self.idle_timeout = Duration::from_secs(idle_seconds.clamp(1, 604_800));
         self.session_cap = session_cap.clamp(1, 64);
         self.process_slots = Arc::new(tokio::sync::Semaphore::new(self.session_cap));
         self
