@@ -30,9 +30,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(feature = "ui", feature = "host"))]
+use std::io::{self, Write};
 use std::{
     fs::OpenOptions,
-    io::{self, Read, Write},
+    io::Read,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -40,7 +41,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "account-workload.bin";
-#[cfg(any(feature = "ui", feature = "host"))]
 const VERSION: u32 = 1;
 /// How long a knot or a span of coverage is kept after it ended, matching
 /// the usage history's [`super::history::RETENTION`].
@@ -58,7 +58,6 @@ pub const KNOT_SPACING_MS: u64 = 60_000;
 pub const MAX_SPANS: usize = 512;
 /// Larger than any file this writes at its bounds (30 accounts of full
 /// series are under 1.5 MB), so a larger file is not one cagents wrote.
-#[cfg(any(feature = "ui", feature = "host"))]
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// How long past its last knot a series' load is taken to hold, in
 /// milliseconds. The daemon moves the knot well within it while anything
@@ -331,13 +330,11 @@ impl Workload {
     }
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 /// The workload file beside the usage cache in `directory`.
 pub(super) fn path(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 /// Reads the workload file. A missing, oversized, damaged or other-version
 /// file reads as empty, which learns nothing and leaves the priors.
 pub(super) fn read(path: &Path) -> Workload {

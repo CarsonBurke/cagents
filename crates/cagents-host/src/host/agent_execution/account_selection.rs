@@ -8,7 +8,7 @@ use crate::{
     account::{
         Account, AccountId,
         cache::{Cache, RoutingEntry},
-        capacity,
+        capacity, forecasts,
         home::Homes,
         probe,
         registry::{Registry, Store},
@@ -103,11 +103,14 @@ impl<'a> Routing<'a> {
     }
 
     /// Reserves `account` for a launch until it starts or is abandoned.
+    /// `decision`, what routing expected of the accounts it compared, is
+    /// recorded once the launch is handed its reservation.
     pub(in crate::host) fn reserve(
         mut self,
         account: &Account,
         autonomous: bool,
         now: u64,
+        decision: Option<forecasts::Decision>,
     ) -> ReservationGuard {
         self.held.next += 1;
         let token = self.held.next;
@@ -121,6 +124,7 @@ impl<'a> Routing<'a> {
         ReservationGuard {
             shared: Arc::clone(self.shared),
             token: Some(token),
+            decision,
         }
     }
 }
@@ -130,6 +134,8 @@ impl<'a> Routing<'a> {
 pub(in crate::host) struct ReservationGuard {
     shared: SharedReservations,
     token: Option<u64>,
+    /// What routing expected, until the launch goes ahead.
+    decision: Option<forecasts::Decision>,
 }
 
 impl ReservationGuard {
@@ -145,6 +151,9 @@ impl ReservationGuard {
     }
 
     fn claim(mut self, claim: Claim) {
+        if let Some(decision) = self.decision.take() {
+            super::account_workload::decided(decision);
+        }
         let Some(token) = self.token.take() else {
             return;
         };
@@ -228,7 +237,11 @@ pub(in crate::host) fn route_chat(
         accounts.proposal = Proposal { autonomous: false };
         selected = accounts.select_chat(request).map_err(invalid)?;
     }
-    let routing::Selected { account, score } = selected;
+    let routing::Selected {
+        account,
+        score,
+        decision,
+    } = selected;
     if accounts.registry.automatic(request.provider)
         && request.repository.as_deref().is_none_or(|repository| {
             accounts
@@ -252,7 +265,12 @@ pub(in crate::host) fn route_chat(
         ));
     }
     routing
-        .reserve(&account, accounts.proposal.autonomous, accounts.now)
+        .reserve(
+            &account,
+            accounts.proposal.autonomous,
+            accounts.now,
+            decision,
+        )
         .bind_chat(request.chat);
     Ok(ChatAccountRouteReply {
         account: account.id(),
@@ -483,6 +501,7 @@ impl AccountSelection {
         let unrouted = |account| routing::Selected {
             account,
             score: None,
+            decision: None,
         };
         let homes = self.homes.as_ref();
         match &spec.account {
@@ -566,6 +585,7 @@ impl AccountSelection {
             return Ok(routing::Selected {
                 account: preferred,
                 score: None,
+                decision: None,
             });
         }
         Ok(routing::select_cached(
@@ -891,6 +911,44 @@ mod tests {
         let spread = route(two, loaded);
         assert_eq!(spread.account, other.id(), "{spread:?}");
         assert_eq!(reserved().len(), 2);
+
+        // Each route queued what it expected of both accounts, to be scored
+        // once their windows reset.
+        let decisions = super::super::account_workload::take_decided();
+        let chosen: Vec<_> = decisions
+            .iter()
+            .map(|decision| {
+                assert_eq!(decision.accounts.len(), 2, "{decision:?}");
+                let [chosen] = decision
+                    .accounts
+                    .iter()
+                    .filter(|prediction| prediction.chosen)
+                    .collect::<Vec<_>>()[..]
+                else {
+                    panic!("{decision:?}");
+                };
+                assert_eq!(chosen.windows[0].key, "Weekly");
+                assert!(
+                    chosen.windows[0].with_proposed.mean_ppm > chosen.windows[0].committed.mean_ppm
+                );
+                chosen.key.clone()
+            })
+            .collect();
+        let key = |id: &crate::account::AccountId| {
+            [&first, &second]
+                .into_iter()
+                .find(|account| account.id() == *id)
+                .and_then(|account| account.cache_key())
+                .unwrap()
+        };
+        assert_eq!(
+            chosen,
+            [
+                key(&routed.account),
+                key(&again.account),
+                key(&spread.account)
+            ]
+        );
     }
 
     #[test]

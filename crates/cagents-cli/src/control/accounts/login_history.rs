@@ -67,7 +67,7 @@ fn human(history: &[AccountHistory]) -> String {
     text
 }
 
-fn timestamp(ms: u64) -> String {
+pub(super) fn timestamp(ms: u64) -> String {
     let seconds = i64::try_from(ms / 1_000).unwrap_or(i64::MAX);
     cagents::chat::local_time(seconds).map_or_else(
         || format!("{ms} ms since Unix epoch"),

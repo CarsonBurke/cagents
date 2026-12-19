@@ -21,9 +21,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(feature = "ui", feature = "host"))]
+use std::io::{self, Write};
 use std::{
     fs::OpenOptions,
-    io::{self, Read, Write},
+    io::Read,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -33,7 +34,6 @@ use serde::{Deserialize, Serialize};
 use super::{Identity, RESET_TOLERANCE, UsageSnapshot, WindowKind, observations::Entry};
 
 pub const FILE_NAME: &str = "account-usage-history.bin";
-#[cfg(any(feature = "ui", feature = "host", test))]
 const VERSION: u32 = 1;
 /// How long a run is kept after it ended, in seconds: two weeks, enough to
 /// see this week beside the last.
@@ -43,7 +43,6 @@ pub const RETENTION: u64 = 14 * 86_400;
 pub const MAX_POINTS: usize = 1_024;
 /// Larger than any file this writes at its bounds (30 windows of full
 /// series are about 0.4 MB), so a larger file is not one cagents wrote.
-#[cfg(any(feature = "ui", feature = "host"))]
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// Readings further apart than this, in seconds, leave a gap: more than
 /// four of the periodic refreshes a visible window makes were missed, so
@@ -315,13 +314,11 @@ impl UsageHistory {
     }
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 /// The history file beside the usage cache in `directory`.
 pub(super) fn path(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 /// Reads the history file. A missing, oversized, damaged or other-version
 /// file reads as empty: history only ever adds context to a current reading.
 pub(super) fn read(path: &Path) -> UsageHistory {

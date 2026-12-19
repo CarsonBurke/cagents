@@ -197,6 +197,15 @@ together spread across accounts instead of all starting on the one that looked
 emptiest. A chat sent in a device window, or to a daemon that predates this
 routing, starts on the account its draft shows.
 
+How fast work draws on an allowance starts from a conservative estimate. The
+daemon measures how long each account's conversations work between usage
+readings and refines the estimate for windows every conversation on the
+account spends from. Each time it compares accounts, it records what it
+expected each one to spend before its window resets. Once a window has reset,
+`cagents account forecasts` shows how often accounts that were expected to run
+out actually did, how the spending that followed compared with the forecast,
+and the rates learned for each account. Use `--json` for the full report.
+
 A started conversation keeps its account until the provider reports that its
 allowance is exhausted or its login needs attention; see below. Shell
 terminals for Claude and Codex, whose homes are environment variables, keep

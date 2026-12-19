@@ -97,6 +97,11 @@ pub enum AccountCommand {
         #[arg(long)]
         account: Option<crate::account::AccountId>,
     },
+    /// Show how well automatic routing forecast each account's consumption.
+    #[command(
+        after_help = "Reads this installation's routing decisions from the last two weeks, scored once each account's window has reset, and the rates learned from measured work."
+    )]
+    Forecasts,
     /// Show each account's plan, usage windows, resets and extra usage in detail.
     #[command(
         after_help = "Inside a cagents session, also shows the caller's context occupancy and account. Reads the selected daemon's last usage readings and probes no provider unless --refresh asks. For one line per account, use account list."

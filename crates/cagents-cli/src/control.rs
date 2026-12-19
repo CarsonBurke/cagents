@@ -656,16 +656,22 @@ where
     }
 
     if let TopCommand::Account {
-        command: AccountCommand::LoginHistory { account },
+        command: command @ (AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts),
     } = &cli.command
     {
-        let result = if local {
-            accounts::login_history(account.as_ref())
-        } else {
-            Err(AppError::new(
+        let result = match (command, local) {
+            (AccountCommand::LoginHistory { account }, true) => {
+                accounts::login_history(account.as_ref())
+            }
+            (AccountCommand::LoginHistory { .. }, false) => Err(AppError::new(
                 "login_history_local_only",
                 "Sign-in history is local to this installation. Run this command on that device.",
-            ))
+            )),
+            (_, true) => accounts::forecasts(),
+            (_, false) => Err(AppError::new(
+                "forecasts_local_only",
+                "Routing forecasts are local to this installation. Run this command on that device.",
+            )),
         };
         return match result {
             Ok(output) => {

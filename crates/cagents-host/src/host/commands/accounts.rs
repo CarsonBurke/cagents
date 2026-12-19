@@ -29,8 +29,15 @@ pub(super) fn select(
     let mut routing = Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
     let (spec, decision) = select_from(definition, target, ceiling, override_account, &accounts)?;
-    let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
-    let reservation = routing.reserve(&account, accounts.proposal().autonomous, accounts.now());
+    let selected = accounts
+        .select_scored(&spec)
+        .map_err(RunError::Unavailable)?;
+    let reservation = routing.reserve(
+        &selected.account,
+        accounts.proposal().autonomous,
+        accounts.now(),
+        selected.decision,
+    );
     Ok((spec, decision, reservation))
 }
 
@@ -92,7 +99,7 @@ fn select_from(
         };
         for id in candidates {
             spec.account = id.cloned();
-            let Ok(routing::Selected { account, score }) = accounts.select_scored(&spec) else {
+            let Ok(routing::Selected { account, score, .. }) = accounts.select_scored(&spec) else {
                 refusals.push(
                     provider,
                     spec.account.clone(),

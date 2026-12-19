@@ -7,6 +7,8 @@ use cagents::{
     control::grammar::DefaultChoice,
 };
 
+mod forecasts;
+pub(super) use forecasts::execute as forecasts;
 mod link;
 mod login_history;
 pub(super) use login_history::execute as login_history;
@@ -83,6 +85,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             return removal::archive(account, move_to, yes);
         }
         AccountCommand::LoginHistory { account } => return login_history(account.as_ref()),
+        AccountCommand::Forecasts => return forecasts(),
         AccountCommand::List { provider, ids } => {
             let mut client = control_daemon_client()?;
             let report = read_report(&mut client, effective_authority(), list::query(provider))?;

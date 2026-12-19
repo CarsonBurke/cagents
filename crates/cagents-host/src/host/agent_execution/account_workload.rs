@@ -9,17 +9,22 @@
 //! [`MIN_FLUSH_MS`]; while anything works, every [`HEARTBEAT_MS`] so readers
 //! can extend the count; and while nothing works, every
 //! [`workload::IDLE_HEARTBEAT_MS`] to record that the daemon was measuring.
+//!
+//! The same thread writes the forecasts of routing decisions whose launches
+//! went ahead (see [`crate::account::forecasts`]), which routing only
+//! queues, so that choosing an account never waits on the disk.
 
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use crate::{
     account::{
         cache::Cache,
+        forecasts::Decision,
         home::Homes,
         registry::Store,
         workload::{self, Load, Workload},
@@ -43,6 +48,62 @@ const HEARTBEAT_MS: u64 = 2 * 60_000;
 /// the computer sleeping: nothing is counted across them, and coverage
 /// starts again.
 const MAX_STEP_MS: u64 = 4 * 15_000;
+/// The longest a queued decision waits to be written, in milliseconds.
+const DECISIONS_FLUSH_MS: u64 = 2 * 60_000;
+/// Queued decisions written at once without waiting.
+const DECISIONS_BATCH: usize = 32;
+/// The most decisions queued; past this, as when nothing writes them, the
+/// oldest go.
+const MAX_QUEUED_DECISIONS: usize = 256;
+
+/// Decisions whose launches went ahead, until the sampler writes them.
+static DECIDED: Mutex<Decisions> = Mutex::new(Decisions(Vec::new()));
+
+/// Queues `decision`, made for a launch that went ahead, to be recorded.
+pub(super) fn decided(decision: Decision) {
+    DECIDED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(decision);
+}
+
+/// Takes every queued decision, for a test to inspect.
+#[cfg(test)]
+pub(super) fn take_decided() -> Vec<Decision> {
+    DECIDED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take_due(0, true)
+}
+
+/// Routing decisions waiting to be written, oldest first.
+#[derive(Debug, Default)]
+struct Decisions(Vec<Decision>);
+
+impl Decisions {
+    fn push(&mut self, decision: Decision) {
+        if self.0.len() >= MAX_QUEUED_DECISIONS {
+            self.0.remove(0);
+        }
+        self.0.push(decision);
+    }
+
+    /// The queued decisions, where they are due to be written at `now`:
+    /// enough of them, the oldest waited long enough, or the daemon is
+    /// stopping.
+    fn take_due(&mut self, now: u64, stopping: bool) -> Vec<Decision> {
+        let due = self.0.first().is_some_and(|oldest| {
+            stopping
+                || self.0.len() >= DECISIONS_BATCH
+                || now.saturating_sub(oldest.at) >= DECISIONS_FLUSH_MS
+        });
+        if due {
+            std::mem::take(&mut self.0)
+        } else {
+            Vec::new()
+        }
+    }
+}
 
 /// Starts sampling the conversations `host` hosts.
 pub(in crate::host) fn start(host: &SharedHost) -> io::Result<()> {
@@ -53,14 +114,22 @@ pub(in crate::host) fn start(host: &SharedHost) -> io::Result<()> {
     let host = Arc::downgrade(host);
     let mut sampler = Sampler::default();
     service::periodic("cagents-account-workload", TICK, move || {
-        let Some(host) = host.upgrade() else {
-            return service::Next::Stop;
-        };
-        if crate::daemon::termination_requested() {
-            return service::Next::Stop;
-        }
         let Some(now) = crate::chat::now_ms() else {
             return service::Next::Continue;
+        };
+        let host = host.upgrade();
+        let stopping = host.is_none() || crate::daemon::termination_requested();
+        let decisions = DECIDED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_due(now, stopping);
+        if !decisions.is_empty()
+            && let Err(error) = cache.record_forecasts(decisions)
+        {
+            tracing::debug!(%error, "routing forecasts could not be recorded");
+        }
+        let Some(host) = host.filter(|_| !stopping) else {
+            return service::Next::Stop;
         };
         let chats = host.chat_presentation().running_provider_handles();
         drop(host);

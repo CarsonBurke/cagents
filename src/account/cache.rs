@@ -1057,6 +1057,20 @@ impl Cache {
         Ok(())
     }
 
+    /// Adds `decisions`, routing decisions whose launches went ahead, to the
+    /// forecasts scored against the usage history; see
+    /// [`super::forecasts`].
+    #[cfg(feature = "host")]
+    pub fn record_forecasts(&self, decisions: Vec<super::forecasts::Decision>) -> io::Result<()> {
+        crate::secure_file::prepare_private_directory(&self.directory)?;
+        let _lock = self.lock(libc::LOCK_EX)?;
+        let now = crate::chat::now_ms()
+            .ok_or_else(|| io::Error::other("The system clock is before the Unix epoch"))?;
+        let mut forecasts = super::forecasts::read(&super::forecasts::path(&self.directory));
+        forecasts.record(decisions, now);
+        super::forecasts::write(&self.directory, &mut forecasts)
+    }
+
     /// Path of the usage history file, whose modification time says when
     /// [`Cache::history`] has something new.
     pub fn history_path(&self) -> PathBuf {
