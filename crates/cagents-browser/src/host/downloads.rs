@@ -190,26 +190,28 @@ fn interrupted_because(reason: DownloadInterruptReason) -> &'static str {
     }
 }
 
-/// Whether Chromium can resume a download stopped for `reason`. Permanent
-/// failures transition straight to [`DownloadState::Failed`] so the UI offers
-/// "Try again" and releases the [`MAX_DOWNLOADS`] slot rather than leaving a
-/// no-op "Resume" row (#8120).
+/// Whether Chromium can resume a download stopped for `reason`. Only
+/// transient network, server, truncated-transfer, and filesystem errors are
+/// allowlisted; permanent, security, restart-only (`FILE_FAILED`,
+/// `FILE_ACCESS_DENIED`, `FILE_NAME_TOO_LONG`, `FILE_TOO_LARGE`,
+/// `FILE_HASH_MISMATCH`, `FILE_SAME_AS_SOURCE`, `FILE_TOO_SHORT`,
+/// `SERVER_NO_RANGE`), user/crash stops, and unknown future reasons transition
+/// straight to [`DownloadState::Failed`] so the UI offers "Try again" and
+/// releases the [`MAX_DOWNLOADS`] slot rather than leaving a stuck "Resume"
+/// row (#8120).
 fn is_resumable_interruption(reason: DownloadInterruptReason) -> bool {
     type Reason = DownloadInterruptReason;
-    !matches!(
+    matches!(
         reason,
-        Reason::SERVER_FORBIDDEN
-            | Reason::SERVER_BAD_CONTENT
-            | Reason::SERVER_UNAUTHORIZED
-            | Reason::SERVER_CERT_PROBLEM
-            | Reason::FILE_BLOCKED
-            | Reason::FILE_VIRUS_INFECTED
-            | Reason::FILE_SECURITY_CHECK_FAILED
-            | Reason::NETWORK_INVALID_REQUEST
-            | Reason::SERVER_CROSS_ORIGIN_REDIRECT
-            | Reason::USER_CANCELED
-            | Reason::USER_SHUTDOWN
-            | Reason::CRASH
+        Reason::NETWORK_FAILED
+            | Reason::NETWORK_TIMEOUT
+            | Reason::NETWORK_DISCONNECTED
+            | Reason::NETWORK_SERVER_DOWN
+            | Reason::SERVER_FAILED
+            | Reason::SERVER_UNREACHABLE
+            | Reason::SERVER_CONTENT_LENGTH_MISMATCH
+            | Reason::FILE_NO_SPACE
+            | Reason::FILE_TRANSIENT_ERROR
     )
 }
 
@@ -503,25 +505,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permanent_interruptions_are_not_resumable_and_transient_ones_are() {
+    fn only_allowlisted_transient_interruptions_are_resumable() {
         type Reason = DownloadInterruptReason;
-        for permanent in [
+        for non_resumable in [
+            Reason::NONE,
             Reason::SERVER_FORBIDDEN,
             Reason::SERVER_BAD_CONTENT,
             Reason::SERVER_UNAUTHORIZED,
             Reason::SERVER_CERT_PROBLEM,
+            Reason::SERVER_NO_RANGE,
+            Reason::SERVER_CROSS_ORIGIN_REDIRECT,
+            Reason::FILE_FAILED,
+            Reason::FILE_ACCESS_DENIED,
+            Reason::FILE_NAME_TOO_LONG,
+            Reason::FILE_TOO_LARGE,
             Reason::FILE_BLOCKED,
             Reason::FILE_VIRUS_INFECTED,
             Reason::FILE_SECURITY_CHECK_FAILED,
+            Reason::FILE_TOO_SHORT,
+            Reason::FILE_HASH_MISMATCH,
+            Reason::FILE_SAME_AS_SOURCE,
             Reason::NETWORK_INVALID_REQUEST,
-            Reason::SERVER_CROSS_ORIGIN_REDIRECT,
             Reason::USER_CANCELED,
             Reason::USER_SHUTDOWN,
             Reason::CRASH,
         ] {
             assert!(
-                !is_resumable_interruption(permanent),
-                "{permanent:?} should fail directly instead of offering Resume"
+                !is_resumable_interruption(non_resumable),
+                "{non_resumable:?} should fail directly instead of offering Resume"
             );
         }
         for resumable in [
@@ -529,10 +540,11 @@ mod tests {
             Reason::NETWORK_DISCONNECTED,
             Reason::NETWORK_FAILED,
             Reason::NETWORK_SERVER_DOWN,
+            Reason::SERVER_FAILED,
+            Reason::SERVER_UNREACHABLE,
+            Reason::SERVER_CONTENT_LENGTH_MISMATCH,
             Reason::FILE_NO_SPACE,
             Reason::FILE_TRANSIENT_ERROR,
-            Reason::FILE_TOO_SHORT,
-            Reason::SERVER_CONTENT_LENGTH_MISMATCH,
         ] {
             assert!(
                 is_resumable_interruption(resumable),
