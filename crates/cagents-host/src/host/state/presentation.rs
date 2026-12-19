@@ -113,23 +113,30 @@ pub(super) struct PresentationState {
 pub(in crate::host) struct SharedPresentation {
     proof: Arc<HostSessionProof>,
     watchers: watchers::SharedWatchers,
-    inner: Arc<Mutex<PresentationState>>,
+    inner: Arc<crate::host::lock::LeafMutex<PresentationState>>,
 }
 
 impl SharedPresentation {
     pub(in crate::host) fn new(
         proof: Arc<HostSessionProof>,
         watchers: watchers::SharedWatchers,
+        leaf_watch: Arc<crate::host::lock::LeafWatchSet>,
     ) -> Self {
         Self {
             proof,
             watchers,
-            inner: Arc::new(Mutex::new(PresentationState::default())),
+            inner: Arc::new(crate::host::lock::LeafMutex::watched(
+                "terminal_presentation",
+                crate::host::lock::rank::PRESENTATION,
+                leaf_watch,
+                PresentationState::default(),
+            )),
         }
     }
 
-    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, PresentationState> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    #[track_caller]
+    pub(super) fn lock(&self) -> crate::host::lock::LeafGuard<'_, PresentationState> {
+        self.inner.lock()
     }
 
     pub(super) fn proof(&self) -> &Arc<HostSessionProof> {

@@ -57,13 +57,10 @@ pub(in crate::host) fn interactive(
         && match &request {
             ClientRequest::ChatCommand { command, .. }
             | ClientRequest::ChatDeliver { command, .. } => {
-                let handle = host.chat_presentation().stream(id).map(|stream| {
-                    stream
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .handle
-                        .clone()
-                });
+                let handle = host
+                    .chat_presentation()
+                    .stream(id)
+                    .map(|stream| stream.lock().handle.clone());
                 !handle.is_some_and(|handle| answers_grant(&handle, agent.spec.provider, command))
             }
             _ => true,
