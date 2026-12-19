@@ -11,7 +11,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
         || record.current_session() != *source
         || source.terminal.is_some()
         || record.paired_terminal.is_some()
-        || record.returning_terminal
+        || record.returning_terminal()
         || !handle.is_completed()
         || handle.is_read_only_history()
         || handle.is_close_only()

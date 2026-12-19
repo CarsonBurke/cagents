@@ -311,7 +311,6 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
             paired_terminal: None,
             source_process: None,
             completion_observed: true,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -476,7 +475,6 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
             handle: __handle,
             source_process: None,
             completion_observed: true,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -1064,7 +1062,11 @@ fn update_review_blocks_a_pending_return_after_the_provider_stops() {
     let mut state = host.lock().unwrap();
     // The replacement failed after the provider closed. The original
     // record still owns the pending handoff and its retry.
-    state.chats.get_mut(&source.id).unwrap().returning_terminal = true;
+    state
+        .chats
+        .get_mut(&source.id)
+        .unwrap()
+        .set_returning_terminal(true);
     let review = state.upgrade_impact(Policy::Interrupt).unwrap();
     assert!(review.blocked());
     assert_eq!(review.sessions.len(), 1, "{:?}", review.sessions);
@@ -2124,7 +2126,11 @@ fn saved_history_preparation_retries_pending_transitions_without_changing_identi
                         },
                     );
                 }
-                3 => state.chats.get_mut(&source.id).unwrap().returning_terminal = true,
+                3 => state
+                    .chats
+                    .get_mut(&source.id)
+                    .unwrap()
+                    .set_returning_terminal(true),
                 _ => unreachable!(),
             }
         }
@@ -2144,7 +2150,11 @@ fn saved_history_preparation_retries_pending_transitions_without_changing_identi
             state.set_shutting_down(false);
             state.chat_spawning.remove(&source.id);
             state.native_actor_startups.remove(&source.id);
-            state.chats.get_mut(&source.id).unwrap().returning_terminal = false;
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .set_returning_terminal(false);
         }
         // The global shutdown gate may refuse before examining identity.
         // Once admission reopens, a different recipe remains permanent.
@@ -2400,7 +2410,6 @@ fn history_preview_preserves_an_attached_view_and_unrelated_live_consent() {
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });

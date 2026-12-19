@@ -1432,7 +1432,6 @@ fn final_adoption_preserves_an_unflushed_inactive_attachment() {
                         handle: __handle,
                         source_process: None,
                         completion_observed: false,
-                        returning_terminal: false,
                         stream: __stream,
                     }
                 })

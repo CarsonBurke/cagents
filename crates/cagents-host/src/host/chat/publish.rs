@@ -210,11 +210,7 @@ pub(super) fn start_publishing(
     )?;
     // Main has no immutable captured-home authority for legacy/native
     // reattachment. Refuse that path during mutation rather than infer it.
-    let already_hosted = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .contains_key(&session.id);
+    let already_hosted = host.chat_presentation().contains(session.id);
     if already_hosted
         || source.is_some()
         || session.terminal.is_some()
@@ -795,7 +791,7 @@ pub(super) fn start_publishing(
         }
         let mut replacing = None;
         let recovering = if let Some(record) = state.chats.get(&session.id) {
-            if record.returning_terminal {
+            if record.returning_terminal() {
                 if record.session.launch.provider != session.launch.provider
                     || record.session.launch.recipe != session.launch.recipe
                     || record.handle.session_id() != session.launch.session_id
@@ -1494,7 +1490,6 @@ pub(super) fn start_publishing(
             source_process,
             stream,
             completion_observed: false,
-            returning_terminal: false,
         };
         let reservation = state
             .chat_spawning

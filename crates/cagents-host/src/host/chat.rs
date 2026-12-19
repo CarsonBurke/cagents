@@ -135,9 +135,6 @@ pub(super) struct Record {
     pub(super) source_process: Option<crate::model::agent_recovery::AgentProcess>,
     pub(super) stream: Arc<std::sync::Mutex<presentation::ChatStream>>,
     pub completion_observed: bool,
-    // A failed terminal spawn must keep the closed actor's execution context
-    // retryable and must not disappear through recovery or daemon upgrade.
-    pub(super) returning_terminal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +242,14 @@ impl Record {
     /// Only the last visible subscriber leaving changes the actor's visibility.
     pub(super) fn detach(&mut self, client: ClientId) -> bool {
         self.stream().detach(client)
+    }
+
+    pub(in crate::host) fn returning_terminal(&self) -> bool {
+        self.stream().returning_terminal
+    }
+
+    pub(in crate::host) fn set_returning_terminal(&mut self, value: bool) {
+        self.stream().returning_terminal = value;
     }
 
     /// The conversation as its actor now holds it: the source it started
@@ -1002,9 +1007,9 @@ fn changed_for_instance(
         claude_settings.unwatch(id);
     }
     let released = completed && !record.handle.owns_work();
-    let mobile_ended = released && !record.returning_terminal;
+    let mobile_ended = released && !record.returning_terminal();
     let queue_ended =
-        (completed && !record.returning_terminal && !record.handle.is_read_only_history())
+        (completed && !record.returning_terminal() && !record.handle.is_read_only_history())
             .then(|| record.current_session());
     if let Update::Observed { generation } = &update {
         let mut stream = record.stream();
@@ -1175,26 +1180,23 @@ fn announce_exited_queues_after_attach(
     attached: &Session,
     resident: uuid::Uuid,
 ) {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down() || attached.proof.as_ref() != Some(state.proof()) {
+    if host.shutting_down() || attached.proof.as_ref() != Some(host.proof()) {
         return;
     }
-    let Some(record) = state.chats.get(&attached.id).filter(|record| {
-        record.execution_instance == resident
-            && !record.returning_terminal
-            && !record.handle.is_read_only_history()
-            && record.has_subscriber(client)
-    }) else {
+    let Some((check_prior, announce_current)) = host
+        .chat_presentation()
+        .exited_queue_attach_check(client, requested, attached, resident)
+    else {
         return;
     };
-    let Some(delivery) = state.clients.get(&client) else {
+    let Some(delivery) = host.watchers().delivery(client) else {
         return;
     };
     let announce = |execution, current| {
         let _ = delivery.push(ServerEnvelope {
             version: PROTOCOL_VERSION,
             request_id: None,
-            proof: state.proof().clone(),
+            proof: host.proof().clone(),
             message: ServerMessage::ChatQueueEnded {
                 source: attached.clone(),
                 execution,
@@ -1202,16 +1204,14 @@ fn announce_exited_queues_after_attach(
             },
         });
     };
-    if record.handle.actor_identity().is_none()
+    if check_prior
         && let Some(execution) = host
             .exited_queue_archive()
             .prior_execution(requested, attached, resident)
     {
         announce(execution, false);
     }
-    if completed_queue_owner(record, requested, Some(resident))
-        && completed_queue_owner(record, attached, Some(resident))
-    {
+    if announce_current {
         announce(resident, true);
     }
 }
@@ -2432,7 +2432,7 @@ fn codex_terminal_view(
             }
             return Ok(response);
         }
-        if record.returning_terminal {
+        if record.returning_terminal() {
             return Err(unavailable("The CLI view is already opening."));
         }
         let completed = if let Some(terminal) = state.terminals.get(&chat_id) {
@@ -2462,7 +2462,7 @@ fn codex_terminal_view(
             .chats
             .get_mut(&chat_id)
             .expect("attached actor")
-            .returning_terminal = true;
+            .set_returning_terminal(true);
         completed
     };
     let previous_console = session.terminal.clone();
@@ -2519,7 +2519,7 @@ fn codex_terminal_view(
                 .get_mut(&chat_id)
                 .filter(|record| owners.target.matches(record))
             {
-                record.returning_terminal = false;
+                record.set_returning_terminal(false);
             }
             return Err(error);
         }
@@ -2564,7 +2564,7 @@ fn codex_terminal_view(
                 .get_mut(&chat_id)
                 .filter(|record| owners.target.matches(record))
             {
-                record.returning_terminal = false;
+                record.set_returning_terminal(false);
             }
             return Err(error);
         }
@@ -2644,7 +2644,7 @@ fn codex_terminal_view(
             .unwrap_or(false);
         record.set_launch_session_id(before.launch.session_id.clone());
         record.source_process = source_process;
-        record.returning_terminal = false;
+        record.set_returning_terminal(false);
         owners = paired_close::Owners::capture(&state, &state.chats[&chat_id])?;
         state.inventory_changed();
         drop(state);
@@ -2668,7 +2668,7 @@ fn codex_terminal_view(
                 .get_mut(&chat_id)
                 .filter(|record| owners.target.matches(record))
             {
-                record.returning_terminal = false;
+                record.set_returning_terminal(false);
             }
             if !state
                 .terminals
@@ -3188,7 +3188,7 @@ impl TerminalViewReservation<'_> {
                 owners.target.source.id == terminal_id
                     && owners.require_locked(state, closing).is_ok()
                     && state.chats.get(&terminal_id).is_some_and(|record| {
-                        record.returning_terminal
+                        record.returning_terminal()
                             && record.session.launch.provider == Provider::Codex
                             && record.session.terminal.is_none()
                             && record.paired_terminal.is_none()
@@ -3736,7 +3736,7 @@ fn close_captured_with_startup(
 /// fences it.
 pub(super) fn lists_chat_record(state: &HostState, record: &Record) -> bool {
     record.handle.owns_work()
-        || record.returning_terminal
+        || record.returning_terminal()
         || state
             .native_actor_startups
             .get(&record.session.id)

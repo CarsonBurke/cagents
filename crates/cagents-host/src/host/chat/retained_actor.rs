@@ -1349,7 +1349,6 @@ mod startup_retryability_tests {
                 paired_terminal: None,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -1417,7 +1416,6 @@ mod startup_retryability_tests {
                         paired_terminal: None,
                         source_process: None,
                         completion_observed: false,
-                        returning_terminal: false,
                         stream: __stream,
                     }
                 });
@@ -1915,7 +1913,7 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
             || record.handle.actor_identity().is_none()
             || !record.handle.is_completed()
             || record.handle.is_close_only()
-            || record.returning_terminal
+            || record.returning_terminal()
         {
             return Ok(false);
         }
@@ -1972,7 +1970,7 @@ pub(super) fn finish_outdated_exited_attachment(
             || !record.handle.is_completed()
             || record.handle.is_close_only()
             || super::capacity::has_ui_subscribers(record)
-            || record.returning_terminal
+            || record.returning_terminal()
             || record.paired_terminal.is_some()
             || record
                 .session
@@ -2562,7 +2560,7 @@ fn restore_actor_inner(
         subscribers,
         observations,
     );
-    let record = Record {
+    let mut record = Record {
         execution_instance: identity.instance,
         console_recipe: replacement
             .as_ref()
@@ -2574,8 +2572,10 @@ fn restore_actor_inner(
         source_process: None,
         stream,
         completion_observed: false,
-        returning_terminal: !publish_snapshot,
     };
+    if !publish_snapshot {
+        record.set_returning_terminal(true);
+    }
     let response = if publish_snapshot {
         session_snapshot(&record.session, &record.handle).map_err(SetupError::Unavailable)?
     } else {
@@ -2951,7 +2951,7 @@ fn close_with_target_inner(
                 .chats
                 .get(&requested.id)
                 .filter(|record| {
-                    !record.returning_terminal
+                    !record.returning_terminal()
                         && !record.handle.owns_work()
                         && record.handle.actor_identity().is_none()
                         && (record.handle.is_completed() || record.handle.is_read_only_history())

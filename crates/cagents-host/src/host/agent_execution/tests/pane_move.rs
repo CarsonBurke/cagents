@@ -703,7 +703,6 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
                     handle: __handle,
                     source_process: None,
                     completion_observed: false,
-                    returning_terminal: false,
                     stream: __stream,
                 }
             });

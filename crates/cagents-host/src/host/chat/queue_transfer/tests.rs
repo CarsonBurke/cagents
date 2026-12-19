@@ -394,7 +394,6 @@ fn a_lost_close_reply_does_not_make_the_exact_receipt_unreadable() {
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });

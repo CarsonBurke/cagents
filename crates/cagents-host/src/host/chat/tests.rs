@@ -92,7 +92,6 @@ pub(in crate::host) fn completion_wake_record(
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -697,7 +696,6 @@ IFS= read -r finish < finish
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -832,7 +830,6 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -902,7 +899,6 @@ fn retained_read_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHe
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -1326,7 +1322,6 @@ fn chat_read_reports_remote_endpoint_failure_without_retiring_owned_chat() {
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -2583,7 +2578,7 @@ fn muse_return_refuses_an_unrepresentable_live_mode_before_closing() {
     assert!(!handle.is_completed());
     {
         let state = host.lock().unwrap();
-        assert!(!state.chats[&chat_id].returning_terminal);
+        assert!(!state.chats[&chat_id].returning_terminal());
         assert!(state.terminals.is_empty());
     }
     handle.close().unwrap();
@@ -2752,7 +2747,7 @@ exec /usr/bin/python3 "$root/fake-acp-agent.py" "$@"
     assert!(handle.is_completed());
     {
         let state = host.lock().unwrap();
-        assert!(!state.chats[&chat_id].returning_terminal);
+        assert!(!state.chats[&chat_id].returning_terminal());
         assert_eq!(state.terminals.len(), usize::from(converted));
         assert!(state.handoff_terminals.is_empty());
     }
@@ -3957,7 +3952,6 @@ done
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -4512,7 +4506,6 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -4871,7 +4864,6 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -5031,7 +5023,6 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
                 source_process: None,
                 stream,
                 completion_observed: false,
-                returning_terminal: false,
             },
         );
         queue
@@ -5170,7 +5161,6 @@ fn a_schedule_reaches_a_hidden_subscriber_as_its_outline() {
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -5296,7 +5286,6 @@ fn acknowledgement_race(before_rearm: bool) {
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });

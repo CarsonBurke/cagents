@@ -172,7 +172,7 @@ pub(super) fn admit_account_recovery(
         })?;
         if record.current_session() != *source
             || record.handle.confirmed_session_id() != source.launch.session_id
-            || record.returning_terminal
+            || record.returning_terminal()
             || record.paired_terminal.is_some()
             || state.chat_handoffs.contains_key(&source.id)
             || state.chat_spawning.contains_key(&source.id)
@@ -472,7 +472,7 @@ pub(in crate::host) fn resume_direct(
             || (!resume.login_refusal && source.launch.session_id.is_none())
             || ((resume.login_refusal || resume.permission_mode.is_none())
                 && (source.terminal.is_some() || record.paired_terminal.is_some()))
-            || record.returning_terminal
+            || record.returning_terminal()
             || record.handle.actor_identity().is_some()
             || record.handle.is_read_only_history()
         {
@@ -623,7 +623,7 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         || source.launch.session_id.is_none()
         || source.terminal.is_some()
         || record.paired_terminal.is_some()
-        || record.returning_terminal
+        || record.returning_terminal()
         || !record.handle.provider_parked()
         || record.handle.failure().is_some()
         || record.handle.launch_account_scope().is_err()

@@ -303,7 +303,6 @@ fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     }

@@ -376,7 +376,6 @@ fn answer_sync_fixture() -> (tempfile::TempDir, SharedHost, AnswerSync, Run, Han
             handle: __handle,
             source_process: None,
             completion_observed: false,
-            returning_terminal: false,
             stream: __stream,
         }
     });
@@ -780,7 +779,6 @@ impl ScriptedActors {
                     handle: __handle,
                     source_process: None,
                     completion_observed: false,
-                    returning_terminal: false,
                     stream: __stream,
                 }
             });

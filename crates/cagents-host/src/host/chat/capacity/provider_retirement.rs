@@ -102,7 +102,7 @@ fn exited_outdated_candidate(
         || !handle.is_completed()
         || handle.is_close_only()
         || has_ui_subscribers(record)
-        || record.returning_terminal
+        || record.returning_terminal()
         || record.paired_terminal.is_some()
         || record
             .session
@@ -1986,12 +1986,20 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
 
         {
             let mut state = host.lock().unwrap();
-            state.chats.get_mut(&source.id).unwrap().returning_terminal = true;
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .set_returning_terminal(true);
             assert!(
                 idle_candidate(&state, source.id, &state.chats[&source.id]).is_none(),
                 "outdated actor returning to a terminal must never be selected"
             );
-            state.chats.get_mut(&source.id).unwrap().returning_terminal = false;
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .set_returning_terminal(false);
             assert!(idle_candidate(&state, source.id, &state.chats[&source.id]).is_some());
 
             // An unconfirmed retained actor (no confirmed_session_id) must never
@@ -2020,7 +2028,6 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                     paired_terminal: None,
                     source_process: None,
                     completion_observed: true,
-                    returning_terminal: false,
                     stream: __stream,
                 }
             };

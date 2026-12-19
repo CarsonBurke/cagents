@@ -1356,7 +1356,6 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
                     handle: __handle,
                     source_process: None,
                     completion_observed: false,
-                    returning_terminal: false,
                     stream: __stream,
                 }
             });
@@ -2192,7 +2191,6 @@ fn completed_close_preserves_a_replacement_worker_and_exact_native_pair() {
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -3379,7 +3377,6 @@ fn assert_completed_native_confirmation_case(
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });
@@ -3546,7 +3543,6 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
                 handle: __handle,
                 source_process: None,
                 completion_observed: false,
-                returning_terminal: false,
                 stream: __stream,
             }
         });

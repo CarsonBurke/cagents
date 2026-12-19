@@ -571,7 +571,7 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
         .chats
         .get_mut(&fixture.original.id)
         .unwrap()
-        .returning_terminal = true;
+        .set_returning_terminal(true);
     let mut other_account = fixture.original.clone();
     other_account.launch.recipe.environment.insert(
         "CLAUDE_CONFIG_DIR".into(),
@@ -591,7 +591,7 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
     assert_eq!(session, resolved);
     assert!(snapshot.ready);
     assert!(!fixture.handle().is_close_only());
-    assert!(!fixture.host.lock().unwrap().chats[&resolved.id].returning_terminal);
+    assert!(!fixture.host.lock().unwrap().chats[&resolved.id].returning_terminal());
     assert_eq!(
         fixture.handle().actor_identity(),
         Some(fixture.identity.clone())
