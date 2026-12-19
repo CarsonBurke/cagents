@@ -68,9 +68,16 @@ pub(super) const SHARED_MASTER_PERSIST_SECONDS: u32 = if crate::instance::IS_DEV
     180
 };
 /// How long a process waits for another's dial before connecting on its own.
-/// It exceeds `ConnectTimeout`, so when the device does not answer, the
+/// It exceeds what the dialling process may spend before its dial records
+/// anything: its first scope trial (two tries where systemd predates 254),
+/// `ssh -G`, then `ConnectTimeout`. So when the device does not answer, the
 /// waiting process finds the dial's record instead of making the same dial.
-pub(super) const DIAL_WAIT: Duration = Duration::from_secs(16);
+pub(super) const DIAL_WAIT: Duration = Duration::from_secs(
+    2 * CONFIGURATION_TIMEOUT.as_secs()
+        + CONFIGURATION_TIMEOUT.as_secs()
+        + super::CONNECT_TIMEOUT.as_secs()
+        + 1,
+);
 /// How often a waiting process looks again.
 pub(super) const DIAL_POLL: Duration = Duration::from_millis(200);
 /// How long a session that joined a listening master has to reach the
@@ -102,11 +109,25 @@ static LEADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// Lets this process start the shared masters others join, unless it was
 /// started in a cagents terminal or by an agent. Called once by a window.
 /// Every other process only joins a master that is already there.
+///
+/// A process that leads tries its scope at once, off the caller's thread, so
+/// that its first dial, which holds the dial lock while others wait, seldom
+/// waits for that trial too.
 pub fn lead_shared_ssh_masters() {
     let launched = crate::account::LAUNCH_MARKERS
         .iter()
         .any(|marker| std::env::var_os(marker).is_some());
     LEADS.store(!launched, std::sync::atomic::Ordering::Relaxed);
+    if !launched && cfg!(target_os = "linux") {
+        let tried = thread::Builder::new()
+            .name("cagents-scope-trial".into())
+            .spawn(|| {
+                scope::USER.available();
+            });
+        if let Err(error) = tried {
+            tracing::debug!(%error, "could not try a shared SSH scope ahead of a dial");
+        }
+    }
 }
 
 /// Whether this process may start a shared master now: it was let lead, and
@@ -317,9 +338,10 @@ impl Destination {
             }
         };
         // While the device may be down, this session dials for all, so it
-        // takes the lock before deciding its route. Its first scope trial
-        // and `ssh -G`, each bounded at 5 s and usually milliseconds, then
-        // count against the others' `DIAL_WAIT`.
+        // takes the lock before deciding its route. Its first scope trial,
+        // usually done ahead of any dial, and `ssh -G`, each usually
+        // milliseconds, then count against the others' `DIAL_WAIT`, which
+        // leaves room for their bounds.
         let held = if in_doubt {
             match take_lock() {
                 Ok(dial) => Some(dial),

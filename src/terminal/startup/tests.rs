@@ -1041,6 +1041,34 @@ fn scoped_launch_passes_reserved_lease_through_the_scope_launcher() {
     assert!(command.status().unwrap().success());
 }
 
+/// systemd before 254 refuses `--expand-environment=no`, which would leave
+/// the daemon without a scope, so it is passed only for a path it protects.
+#[test]
+fn scoped_launch_turns_off_expansion_only_for_a_path_it_would_change() {
+    let unexpanded = |binary: &str| {
+        daemon_launch_command(
+            Path::new(binary),
+            crate::notifications::Application::Cagents,
+            true,
+        )
+        .get_args()
+        .any(|argument| argument == "--expand-environment=no")
+    };
+    assert!(!unexpanded("/opt/cagents/bin/cagentsd"));
+    assert!(unexpanded("/home/me/$HOME/cagentsd"));
+    let with_argument = daemon_command(
+        Path::new("/opt/cagents/bin/cagentsd"),
+        crate::notifications::Application::Cagents,
+        true,
+        &["$HOME".as_ref()],
+    );
+    assert!(
+        with_argument
+            .get_args()
+            .any(|argument| argument == "--expand-environment=no")
+    );
+}
+
 #[test]
 fn systemd_scope_preserves_environment_arguments_and_isolates_cgroup() {
     #[cfg(target_os = "linux")]
@@ -1080,18 +1108,22 @@ fn systemd_scope_preserves_environment_arguments_and_isolates_cgroup() {
             }
         )
     };
-    let mut command = daemon_launch_command(
+    // This argument and environment value must survive systemd without
+    // manager-side variable expansion or replacement by manager state.
+    let script = "test \"$CAGENTS_DAEMON_LEASE_FD\" = 199 && test -e /proc/self/fd/199 || exit 8; sed -n 's/^0:://p' /proc/self/cgroup > \"$1\"; printf '%s\\n%s\\n' \"$2\" \"$CAGENTS_SCOPE_TEST\" >> \"$1\"; sleep 30 & echo $! >> \"$1\"";
+    let mut command = daemon_command(
         Path::new("/bin/sh"),
         crate::notifications::Application::Cagents,
         true,
+        &[
+            "-c".as_ref(),
+            script.as_ref(),
+            "fixture".as_ref(),
+            output.as_os_str(),
+            "$HOME".as_ref(),
+        ],
     );
-    // This argument and environment value must survive systemd without
-    // manager-side variable expansion or replacement by manager state.
-    command
-        .env("CAGENTS_SCOPE_TEST", "caller-value")
-        .args(["-c", "test \"$CAGENTS_DAEMON_LEASE_FD\" = 199 && test -e /proc/self/fd/199 || exit 8; sed -n 's/^0:://p' /proc/self/cgroup > \"$1\"; printf '%s\\n%s\\n' \"$2\" \"$CAGENTS_SCOPE_TEST\" >> \"$1\"; sleep 30 & echo $! >> \"$1\"", "fixture"])
-        .arg(&output)
-        .arg("$HOME");
+    command.env("CAGENTS_SCOPE_TEST", "caller-value");
     command
         .stdout(stdout.try_clone().unwrap())
         .stderr(stderr.try_clone().unwrap());

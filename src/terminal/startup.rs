@@ -671,15 +671,37 @@ fn daemon_launch_command(
     application: crate::notifications::Application,
     scoped: bool,
 ) -> Command {
+    daemon_command(daemon_binary, application, scoped, &[])
+}
+
+/// The daemon's command, with `extra` arguments after its own, as a test
+/// gives a stand-in daemon.
+fn daemon_command(
+    daemon_binary: &Path,
+    application: crate::notifications::Application,
+    scoped: bool,
+    extra: &[&std::ffi::OsStr],
+) -> Command {
+    let mut arguments = Vec::with_capacity(extra.len() + 1);
+    if application == crate::notifications::Application::Ceditor {
+        arguments.push(std::ffi::OsStr::new(
+            crate::instance::CEDITOR_NOTIFICATION_ARGUMENT,
+        ));
+    }
+    arguments.extend_from_slice(extra);
     let mut command = if scoped {
         let mut command = Command::new("systemd-run");
-        command.args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--expand-environment=no",
-        ]);
+        command.args(["--user", "--scope", "--quiet", "--collect"]);
+        // systemd may expand `$` in the command; only an argument with one
+        // can change. systemd before 254 refuses the option that turns that
+        // off, and the daemon would then start without a scope, so it is
+        // passed only when an argument needs it.
+        if std::iter::once(daemon_binary.as_os_str())
+            .chain(arguments.iter().copied())
+            .any(|argument| argument.as_encoded_bytes().contains(&b'$'))
+        {
+            command.arg("--expand-environment=no");
+        }
         // Scope names are per launch rather than per installation: detached
         // provider/terminal holders can outlive their daemon during upgrades.
         command.arg(format!("--unit=cagentsd-{}", uuid::Uuid::new_v4()));
@@ -689,9 +711,7 @@ fn daemon_launch_command(
         Command::new(daemon_binary)
     };
     crate::install_guard::sanitize_child_environment(&mut command);
-    if application == crate::notifications::Application::Ceditor {
-        command.arg(crate::instance::CEDITOR_NOTIFICATION_ARGUMENT);
-    }
+    command.args(arguments);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
