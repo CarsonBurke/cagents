@@ -18,6 +18,9 @@ pub(in crate::host) fn collect(
     model: &Registry,
     scan: &mut Scan,
 ) -> Result<usize, String> {
+    if host.startup_state() != StartupState::Ready || host.lifecycle().shutting_down() {
+        return Ok(0);
+    }
     let (notifications, generation, evidence) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.startup_state() != StartupState::Ready || state.shutting_down() {

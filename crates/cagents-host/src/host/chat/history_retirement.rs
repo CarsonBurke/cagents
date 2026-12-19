@@ -42,6 +42,11 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
 }
 
 pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
+    if host.lifecycle().shutting_down()
+        || host.startup_state() != crate::terminal_ipc::StartupState::Ready
+    {
+        return Ok(());
+    }
     let (candidates, model_path, gate) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down()
