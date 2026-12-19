@@ -50,7 +50,7 @@ pub(super) use browser_panes::{
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
-pub(super) use rename::rename;
+pub(super) use rename::{remove_agent_name, rename};
 
 fn unavailable(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::Internal, message, false)
@@ -330,6 +330,21 @@ fn edit_then_guarded<T, G>(
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
     let edit = super::agent_execution::terminals::attribute_names(host, origin, edit);
+    commit_then_guarded(host, origin, edit, resumed, guard, then)
+}
+
+/// As [`edit_then_guarded`] for a canonical `edit`, whose names stand as
+/// given rather than as `origin` may give them: only for an edit the daemon
+/// built itself from the registry's current pane, such as the person
+/// removing an agent's name, which a window's own update can never do.
+fn commit_then_guarded<T, G>(
+    host: &SharedHost,
+    origin: ClientId,
+    edit: ModelEdit,
+    resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
+    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
+) -> Result<(DeltaApplied, T), ProtocolError> {
     // Classifying a named retained resume may read durable recovery records.
     // Carry the checked pair into the transaction without repeating that read
     // while holding the workspace writer or HostState.

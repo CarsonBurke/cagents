@@ -18,6 +18,8 @@ pub(super) enum Activity {
     /// Taking over or returning an agent's browser page, or opening its
     /// page's popup beside it.
     ControlBrowser,
+    /// Removing the name an agent gave a pane or channel.
+    RemoveAgentNames,
     ViewCommands,
     ChangeCommands,
     RunCommands,
@@ -78,6 +80,7 @@ impl Activity {
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
             Self::ControlBrowser => "hand over browser pages",
+            Self::RemoveAgentNames => "remove names agents gave",
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
             Self::RunCommands => "run saved commands",
@@ -142,6 +145,7 @@ impl Failure {
                 | Activity::ViewCandidates
                 | Activity::ChangeCandidates
                 | Activity::ControlBrowser
+                | Activity::RemoveAgentNames
                 | Activity::ViewCommands
                 | Activity::ChangeCommands
                 | Activity::RunCommands => error.reason(),

@@ -7,14 +7,14 @@
 //! would and lets the edge reach them.
 use super::{
     super::agent_execution::terminals::{self, Mover, PaneAct},
-    edit_then_guarded,
+    commit_then_guarded, edit_then_guarded,
     pane_move::shows,
     snapshot,
 };
 use crate::{
     host::state::{ClientId, SharedHost},
     model::{CardId, ChannelId},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode, named::RemoveAgentName},
     workspace_model::{
         ModelEdit, RenameTarget, Renamed, WorkspaceModel,
         views::{Change, Pane, Scope, View},
@@ -37,28 +37,81 @@ pub(in crate::host) fn rename(
             error
         }
     })?;
-    let by_agent = matches!(mover, Mover::Agent { .. });
+    let layer = match mover {
+        Mover::Person { .. } => Layer::Person,
+        Mover::Agent { .. } => Layer::Agent,
+    };
+    let (pane, channel, sequence, _) = retrying(|| match target {
+        RenameTarget::Pane(pane) => rename_pane(host, origin, &mover, layer, pane, name),
+        RenameTarget::Channel(channel) => {
+            rename_channel(host, origin, &mover, layer, channel, name)
+        }
+    })?;
+    Ok(Renamed {
+        pane,
+        channel,
+        by_agent: layer == Layer::Agent,
+        sequence,
+    })
+}
+
+/// The person removes the name an agent gave a pane or channel, which then
+/// shows the person's name, or else its automatic title. An agent removes
+/// its own name with [`rename`] and an empty name instead. Nothing stops an
+/// agent from naming it again: the person's own name outranks any agent's.
+pub(in crate::host) fn remove_agent_name(
+    host: &SharedHost,
+    origin: ClientId,
+    target: RemoveAgentName,
+) -> Result<crate::terminal_ipc::named::RemoveAgentNameReply, ProtocolError> {
+    let mover = terminals::mover(host, origin)?;
+    if matches!(mover, Mover::Agent { .. }) {
+        return Err(denied(
+            "Only the person can remove a name an agent gave. Remove your own with `--clear`",
+        ));
+    }
+    let (pane, channel, sequence, removed) = retrying(|| match target {
+        RemoveAgentName::Pane(id) => rename_pane(host, origin, &mover, Layer::Agent, Some(id), ""),
+        RemoveAgentName::Channel(id) => {
+            rename_channel(host, origin, &mover, Layer::Agent, Some(id), "")
+        }
+    })?;
+    let person = match (pane, channel) {
+        (Some(pane), _) => pane.user_title,
+        (None, Some(channel)) => (channel.title_source == crate::model::ChannelTitleSource::Manual
+            && !channel.title.is_empty())
+        .then_some(channel.title),
+        (None, None) => None,
+    };
+    Ok(crate::terminal_ipc::named::RemoveAgentNameReply {
+        removed,
+        person,
+        sequence,
+    })
+}
+
+/// Which of the names a pane or channel holds an edit changes: the
+/// person's, which shows first, or the one an agent gave it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Person,
+    Agent,
+}
+
+/// `rename` again while it conflicts with another edit, up to [`ATTEMPTS`]
+/// times.
+fn retrying(
+    mut rename: impl FnMut() -> Result<Outcome, ProtocolError>,
+) -> Result<Outcome, ProtocolError> {
     let mut conflicts = 0;
     loop {
-        let renamed = match target {
-            RenameTarget::Pane(pane) => rename_pane(host, origin, &mover, pane, name),
-            RenameTarget::Channel(channel) => rename_channel(host, origin, &mover, channel, name),
-        };
-        match renamed {
+        match rename() {
             Err(error)
                 if error.code == ProtocolErrorCode::ViewConflict && conflicts + 1 < ATTEMPTS =>
             {
                 conflicts += 1;
             }
-            Err(error) => return Err(error),
-            Ok((pane, channel, sequence)) => {
-                return Ok(Renamed {
-                    pane,
-                    channel,
-                    by_agent,
-                    sequence,
-                });
-            }
+            outcome => return outcome,
         }
     }
 }
@@ -74,16 +127,20 @@ fn shown_name(name: &str, normalized: Option<String>) -> Result<Option<String>, 
     Ok(normalized)
 }
 
+/// The pane or channel as it now is, the model sequence that includes it,
+/// and whether the rename changed it.
 type Outcome = (
     Option<Pane>,
     Option<crate::workspace_model::ModelChannel>,
     u64,
+    bool,
 );
 
 fn rename_pane(
     host: &SharedHost,
     origin: ClientId,
     mover: &Mover,
+    layer: Layer,
     pane: Option<CardId>,
     name: &str,
 ) -> Result<Outcome, ProtocolError> {
@@ -92,12 +149,12 @@ fn rename_pane(
     let (view, found) = locate_pane(&model, mover, pane)?;
     terminals::authorize_pane(host, mover, found, PaneAct::Rename)?;
     let mut renamed = found.clone();
-    match mover {
-        Mover::Person { .. } => renamed.user_title = name,
-        Mover::Agent { .. } => renamed.agent_title = name,
+    match layer {
+        Layer::Person => renamed.user_title = name,
+        Layer::Agent => renamed.agent_title = name,
     }
     if renamed == *found {
-        return Ok((Some(renamed), None, model.sequence));
+        return Ok((Some(renamed), None, model.sequence, false));
     }
     let id = found.id;
     let edit = ModelEdit::ChangeView {
@@ -108,9 +165,13 @@ fn rename_pane(
             before: found.clone(),
             pane: renamed,
         },
-    };
+    }
+    .canonicalized()
+    .map_err(refused)?;
     let scope = view.scope.clone();
-    let (applied, pane) = edit_then_guarded(
+    // Built from the registry's own pane, changing only `layer`'s name, so
+    // it commits as given: a person's update otherwise keeps the agent's.
+    let (applied, pane) = commit_then_guarded(
         host,
         origin,
         edit,
@@ -127,13 +188,14 @@ fn rename_pane(
         },
     )?;
     let pane = pane.ok_or_else(|| refused("The pane closed while it was renamed"))?;
-    Ok((Some(pane), None, applied.receipt.sequence))
+    Ok((Some(pane), None, applied.receipt.sequence, true))
 }
 
 fn rename_channel(
     host: &SharedHost,
     origin: ClientId,
     mover: &Mover,
+    layer: Layer,
     channel: Option<ChannelId>,
     name: &str,
 ) -> Result<Outcome, ProtocolError> {
@@ -161,18 +223,18 @@ fn rename_channel(
         ))
     })?;
     authorize_channel(host, mover, &model, id)?;
-    let edit = match mover {
-        Mover::Person { .. } => {
+    let edit = match layer {
+        Layer::Person => {
             let named = current.title_source == crate::model::ChannelTitleSource::Manual
                 && !current.title.is_empty();
             if (named && current.title == title) || (!named && title.is_empty()) {
-                return Ok((None, Some(current.clone()), model.sequence));
+                return Ok((None, Some(current.clone()), model.sequence, false));
             }
             ModelEdit::RetitleChannel { id, title }
         }
-        Mover::Agent { .. } => {
+        Layer::Agent => {
             if current.agent_title.as_deref().unwrap_or_default() == title {
-                return Ok((None, Some(current.clone()), model.sequence));
+                return Ok((None, Some(current.clone()), model.sequence, false));
             }
             ModelEdit::AgentRetitleChannel { id, title }
         }
@@ -186,7 +248,7 @@ fn rename_channel(
         |registry, _| Ok(registry.channel(id).ok().flatten()),
     )?;
     let channel = channel.ok_or_else(|| refused("The channel closed while it was renamed"))?;
-    Ok((None, Some(channel), applied.receipt.sequence))
+    Ok((None, Some(channel), applied.receipt.sequence, true))
 }
 
 /// An agent names a channel that shows a pane it controls, as it would

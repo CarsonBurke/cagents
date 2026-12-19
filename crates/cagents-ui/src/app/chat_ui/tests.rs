@@ -17240,7 +17240,8 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
     assert!(!edits().iter().any(suggestion));
     assert_eq!(app.durable.channels[0].title, "Roadmap");
     // The rename field shows the name clearing gives back.
-    let (placeholder, caption, submit) = app.channel_rename_copy(id, true);
+    let (placeholder, caption, submit) =
+        app.channel_rename_copy(id, super::super::chrome_ui::RenameDraft::Blank);
     assert_eq!(
         (placeholder.as_ref(), caption, submit),
         (

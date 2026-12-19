@@ -355,6 +355,10 @@ pub enum Action {
     RenameChanged(String),
     RenameSubmit,
     RenameCancel,
+    /// The daemon answered the person's removal of an agent's name: the
+    /// registry's edge renames the pane or channel, so only a refusal says
+    /// anything.
+    AgentNameRemoved(Result<(), String>),
     CloseOthers(CardId),
     CloseToRight(CardId),
     Clone(CardId),
@@ -387,6 +391,17 @@ pub enum Action {
 enum RenameTarget {
     Pane(CardId),
     Channel(crate::model::ChannelId),
+}
+
+/// What submitting a rename's draft does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenameDraft {
+    /// Clears a name: the person's, or else the one an agent gave.
+    Blank,
+    /// Keeps the name only an agent gave as the person's own.
+    AgentsName,
+    /// Names it.
+    Named,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1125,6 +1140,14 @@ impl Cagents {
                 Task::none()
             }
             Action::RenameCancel => self.dismiss_rename(),
+            Action::AgentNameRemoved(result) => {
+                if let Err(error) = result {
+                    self.status = Some(TransientNotice::error(format!(
+                        "Couldn't remove the agent's name: {error}"
+                    )));
+                }
+                Task::none()
+            }
             Action::RenameSubmit => {
                 if self.chrome_ui.rename.is_some() && self.refuse_workspace_write() {
                     return Task::none();
@@ -1141,24 +1164,15 @@ impl Cagents {
                         RenameTarget::Pane(id) if self.chrome_ui.user_titles.contains_key(&id) => {
                             self.use_automatic_pane_name(id)
                         }
+                        // Only an agent named it: clearing removes that name.
+                        target if self.agent_name(target).is_some() => {
+                            self.remove_agent_name(target)
+                        }
                         RenameTarget::Channel(_) | RenameTarget::Pane(_) => Task::none(),
                     };
                 };
-                // The field opens with the agent's name; submitting it as it
-                // was leaves the name the agent's to change, not the person's.
-                let agents_unchanged = match target {
-                    RenameTarget::Pane(id) => {
-                        !self.chrome_ui.user_titles.contains_key(&id)
-                            && self.chrome_ui.agent_names.get(&id) == Some(&title)
-                    }
-                    RenameTarget::Channel(id) => {
-                        !self.channel_has_given_name(id)
-                            && self.channel_ui.agent_names.get(&id) == Some(&title)
-                    }
-                };
-                if agents_unchanged {
-                    return self.dismiss_rename();
-                }
+                // Submitting the agent's name as the field opened with it
+                // makes it the person's, which no agent then changes.
                 let restore = self.dismiss_rename();
                 let id = match target {
                     RenameTarget::Pane(id) => id,
@@ -2607,6 +2621,64 @@ impl Cagents {
         })
     }
 
+    /// The name an agent gave rename `target`, which shows while the person
+    /// has given none.
+    fn agent_name(&self, target: RenameTarget) -> Option<&str> {
+        match target {
+            RenameTarget::Pane(id) => self.chrome_ui.agent_names.get(&id),
+            RenameTarget::Channel(id) => self.channel_ui.agent_names.get(&id),
+        }
+        .map(String::as_str)
+    }
+
+    /// What rename `target`'s `draft` would do to a name only an agent gave
+    /// it: keep it as the person's, or remove it.
+    fn rename_draft(&self, target: RenameTarget, draft: &str) -> RenameDraft {
+        let Some(name) = normalize_card_name(draft) else {
+            return RenameDraft::Blank;
+        };
+        let given = match target {
+            RenameTarget::Pane(id) => self.chrome_ui.user_titles.contains_key(&id),
+            RenameTarget::Channel(id) => self.channel_has_given_name(id),
+        };
+        if !given && self.agent_name(target) == Some(name.as_str()) {
+            RenameDraft::AgentsName
+        } else {
+            RenameDraft::Named
+        }
+    }
+
+    /// Asks the daemon, as the person, to remove the name an agent gave
+    /// rename `target`. Every window, this one too, then shows the person's
+    /// name or the automatic title as the registry's edge arrives.
+    fn remove_agent_name(&mut self, target: RenameTarget) -> Task<Message> {
+        use super::{request_failure::Activity, work_ui::transport};
+        use crate::terminal_ipc::named::RemoveAgentName;
+        let restore = self.dismiss_rename();
+        let target = match target {
+            RenameTarget::Pane(id) => RemoveAgentName::Pane(id),
+            RenameTarget::Channel(id) => RemoveAgentName::Channel(id),
+        };
+        let context = transport::Context::capture();
+        let removal = cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let activity = Activity::RemoveAgentNames;
+                let scoped = context.is_scoped();
+                let mut client =
+                    context.connect_for(false, transport::Purpose::Mutation, activity)?;
+                match client.remove_agent_name(target) {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => Err("restart cagents to update it, then try again".to_owned()),
+                    Err(error) => Err(super::request_failure::message(error, activity, scoped)),
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            Message::ChromeUi(Action::AgentNameRemoved(result))
+        });
+        Task::batch([restore, removal])
+    }
+
     /// Gives channel `id` back the name its conversation gives it, which an
     /// empty rename asks for. The channel shows as new until its primary
     /// chat, in whichever window runs it, offers that name again.
@@ -2702,93 +2774,141 @@ impl Cagents {
 
     /// The rename field's placeholder, its caption, and the label of the
     /// button that submits it (none while submitting does nothing), for pane
-    /// `id` with a `blank` draft or not. A blank draft gives back the name an
-    /// agent gave the pane, or else its automatic tab title, which the
-    /// placeholder shows.
+    /// `id` with `draft`. A blank draft gives back the name an agent gave the
+    /// pane, or else its automatic tab title, which the placeholder shows; a
+    /// blank draft where only an agent named it removes that name.
     pub(super) fn pane_rename_copy(
         &self,
         id: CardId,
-        blank: bool,
+        draft: RenameDraft,
     ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
         let given = self.chrome_ui.user_titles.get(&id).map(String::as_str);
         let agent = self.chrome_ui.agent_names.get(&id).map(String::as_str);
-        let revealed = agent.map(Cow::Borrowed).or_else(|| {
+        let automatic = || {
             self.card_state(id)
                 .map(|card| self.card_automatic_title(card))
                 .filter(|own| !own.is_empty() && Some(own.as_ref()) != given)
-        });
+        };
+        // Clearing the person's name reveals the agent's; clearing where
+        // only an agent named it removes the agent's.
+        let revealed = match given {
+            Some(_) => agent.map(Cow::Borrowed).or_else(automatic),
+            None => automatic(),
+        };
+        use RenameDraft::{AgentsName, Blank, Named};
+        let (caption, submit) = match (draft, given.is_some(), agent.is_some()) {
+            (Named, true, true) => (
+                "Clear the name to use the one an agent gave it.",
+                Some("Rename"),
+            ),
+            (Named, true, false) => (
+                "Clear the name to use the pane's automatic title.",
+                Some("Rename"),
+            ),
+            (Named, false, true) => (
+                "An agent named this pane. A name you give shows instead.",
+                Some("Rename"),
+            ),
+            (Named | AgentsName, false, false) | (AgentsName, true, _) => ("", Some("Rename")),
+            (AgentsName, false, true) => (
+                "An agent named this pane. Keep the name to make it yours, or clear it to remove the agent's name.",
+                Some("Keep name"),
+            ),
+            (Blank, true, true) => (
+                "The pane takes the name an agent gave it.",
+                Some("Use agent's name"),
+            ),
+            (Blank, true, false) => (
+                "The pane goes back to its automatic title.",
+                Some("Use automatic name"),
+            ),
+            (Blank, false, true) => (
+                "The pane goes back to its automatic title. An agent can name it again.",
+                Some("Remove agent's name"),
+            ),
+            // Nothing to clear: nobody named the pane.
+            (Blank, false, false) => ("Name cannot be blank.", None),
+        };
         (
             revealed.unwrap_or(Cow::Borrowed("Pane name")),
-            match (blank, given.is_some(), agent.is_some()) {
-                (false, true, true) => "Clear the name to use the one an agent gave it.",
-                (false, true, false) => "Clear the name to use the pane's automatic title.",
-                (false, false, true) => "An agent named this pane. A name you give shows instead.",
-                (false, false, false) => "",
-                (true, true, true) => "The pane takes the name an agent gave it.",
-                (true, true, false) => "The pane goes back to its automatic title.",
-                (true, false, true) => {
-                    "Name cannot be blank. An agent named this pane; a name you give shows instead."
-                }
-                (true, false, false) => "Name cannot be blank.",
-            },
-            match (blank, given.is_some(), agent.is_some()) {
-                (false, ..) => Some("Rename"),
-                (true, true, true) => Some("Use agent's name"),
-                (true, true, false) => Some("Use automatic name"),
-                // Nothing to clear: the person gave the pane no name.
-                (true, false, _) => None,
-            },
+            caption,
+            submit,
         )
     }
 
     /// The rename field's placeholder, its caption, and the label of the
     /// button that submits it (none while submitting does nothing), for
-    /// channel `id` with a `blank` draft or not. A blank draft gives back the
-    /// conversation's name, which the placeholder shows where it is known.
+    /// channel `id` with `draft`. A blank draft gives back the conversation's
+    /// name, which the placeholder shows where it is known.
     pub(super) fn channel_rename_copy(
         &self,
         id: crate::model::ChannelId,
-        blank: bool,
+        draft: RenameDraft,
     ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
         let given = self.channel_has_given_name(id);
         let agent = self.channel_ui.agent_names.get(&id).map(String::as_str);
         let automatic = self.automatic_channel_name(id);
+        let revealed = if given {
+            agent.or(automatic)
+        } else {
+            automatic
+        };
+        use RenameDraft::{AgentsName, Blank, Named};
+        let (caption, submit) = match (draft, given, agent, automatic) {
+            (Named, true, Some(_), _) => (
+                "Clear the name to use the one an agent gave it.",
+                Some("Rename"),
+            ),
+            (Named, true, None, _) => (
+                "Clear the name to use its conversation's name.",
+                Some("Rename"),
+            ),
+            (Named, false, Some(_), _) => (
+                "An agent named this channel. A name you give shows instead.",
+                Some("Rename"),
+            ),
+            (Named | AgentsName, false, None, _) | (AgentsName, true, ..) => ("", Some("Rename")),
+            (AgentsName, false, Some(_), _) => (
+                "An agent named this channel. Keep the name to make it yours, or clear it to remove the agent's name.",
+                Some("Keep name"),
+            ),
+            (Blank, true, Some(_), _) => (
+                "The channel takes the name an agent gave it.",
+                Some("Use agent's name"),
+            ),
+            (Blank, false, Some(_), Some(_)) => (
+                "The channel takes its conversation's name. An agent can name it again.",
+                Some("Remove agent's name"),
+            ),
+            (Blank, false, Some(_), None) => (
+                "The channel stays unnamed until its conversation names it. An agent can name it again.",
+                Some("Remove agent's name"),
+            ),
+            // Nothing to clear where nobody named the channel.
+            (Blank, given, None, Some(_)) => (
+                "The channel takes its conversation's name.",
+                given.then_some("Use automatic name"),
+            ),
+            (Blank, given, None, None) => (
+                "The channel stays unnamed until its conversation names it.",
+                given.then_some("Use automatic name"),
+            ),
+        };
         (
-            agent
-                .or(automatic)
-                .map_or("Channel name".into(), Cow::Borrowed),
-            match (blank, given, agent, automatic) {
-                (false, true, Some(_), _) => "Clear the name to use the one an agent gave it.",
-                (false, true, None, _) => "Clear the name to use its conversation's name.",
-                (false, false, Some(_), _) => {
-                    "An agent named this channel. A name you give shows instead."
-                }
-                (false, false, None, _) => "",
-                (true, true, Some(_), _) => "The channel takes the name an agent gave it.",
-                (true, false, Some(_), _) => {
-                    "Name cannot be blank. An agent named this channel; a name you give shows instead."
-                }
-                (true, _, _, Some(_)) => "The channel takes its conversation's name.",
-                (true, _, _, None) => "The channel stays unnamed until its conversation names it.",
-            },
-            match (blank, given, agent) {
-                (false, ..) => Some("Rename"),
-                (true, true, Some(_)) => Some("Use agent's name"),
-                (true, true, None) => Some("Use automatic name"),
-                // Nothing to clear: the person gave the channel no name.
-                (true, false, _) => None,
-            },
+            revealed.map_or("Channel name".into(), Cow::Borrowed),
+            caption,
+            submit,
         )
     }
 
     pub(super) fn pane_rename_surface(&self) -> Option<Element<'_, Message>> {
         let (target, draft) = self.chrome_ui.rename.as_ref()?;
-        let blank = normalize_card_name(draft).is_none();
+        let kind = self.rename_draft(*target, draft);
         // Clearing a given name gives a channel back the name its
         // conversation gives it, and a pane its own title.
         let (placeholder, caption, submit) = match target {
-            RenameTarget::Pane(id) => self.pane_rename_copy(*id, blank),
-            RenameTarget::Channel(id) => self.channel_rename_copy(*id, blank),
+            RenameTarget::Pane(id) => self.pane_rename_copy(*id, kind),
+            RenameTarget::Channel(id) => self.channel_rename_copy(*id, kind),
         };
         let hold = self.workspace_write_hold_reason();
         let caption = hold.unwrap_or(caption);

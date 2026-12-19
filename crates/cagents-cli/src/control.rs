@@ -3188,6 +3188,9 @@ enum ResolvedChannel {
         channel: Option<ChannelId>,
         name: String,
     },
+    RemoveAgentName {
+        channel: ChannelId,
+    },
 }
 
 trait ResolveChannel {
@@ -3276,6 +3279,11 @@ impl ResolveChannel for ChannelCommand {
                 limit,
             },
             Self::Close { channel_id } => ResolvedChannel::Close { channel_id },
+            Self::Rename {
+                channel: Some(channel),
+                agent_name: true,
+                ..
+            } => ResolvedChannel::RemoveAgentName { channel },
             Self::Rename { name, channel, .. } => ResolvedChannel::Rename {
                 channel,
                 name: name.unwrap_or_default(),
@@ -3293,6 +3301,10 @@ fn channel_output(
         ResolvedChannel::Rename { channel, name } => {
             channels::rename_channel(client, channel, &name)
         }
+        ResolvedChannel::RemoveAgentName { channel } => channels::remove_agent_name(
+            client,
+            cagents::terminal_ipc::named::RemoveAgentName::Channel(channel),
+        ),
         ResolvedChannel::Spawn {
             repository,
             name,

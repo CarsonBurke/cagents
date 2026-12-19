@@ -912,6 +912,10 @@ pub enum ChannelCommand {
         /// it was given, or else its automatic title.
         #[arg(long)]
         clear: bool,
+        /// With `--clear`, remove the name an agent gave the channel instead
+        /// of yours. Only the person can; name the channel with `--channel`.
+        #[arg(long, requires_all = ["clear", "channel"])]
+        agent_name: bool,
     },
 }
 
@@ -936,6 +940,10 @@ pub enum PaneCommand {
         /// was given, or else its automatic title.
         #[arg(long)]
         clear: bool,
+        /// With `--clear`, remove the name an agent gave the pane instead of
+        /// yours. Only the person can; name the pane with `--pane`.
+        #[arg(long, requires_all = ["clear", "pane"])]
+        agent_name: bool,
     },
 }
 

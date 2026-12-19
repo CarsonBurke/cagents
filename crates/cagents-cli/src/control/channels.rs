@@ -1,6 +1,7 @@
 use super::*;
 use cagents::{
     model::{CardId, CardKind},
+    terminal_ipc::named::RemoveAgentName,
     workspace_model::{
         PaneDestination, PaneMove,
         views::{Pane, Scope, View},
@@ -203,9 +204,60 @@ pub(super) fn execute_pane(
     command: PaneCommand,
     context: &ProjectChannelContext,
 ) -> Result<CommandOutput, AppError> {
-    let PaneCommand::Rename { name, pane, .. } = command;
+    let PaneCommand::Rename {
+        name,
+        pane,
+        agent_name,
+        ..
+    } = command;
     let mut client = context.connect(true)?;
-    rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default())
+    match (agent_name, pane) {
+        (true, Some(pane)) => {
+            let model = client.read_workspace_model().map_err(protocol_error)?;
+            let pane = find_pane(&model, &pane)?.1.id;
+            remove_agent_name(&mut client, RemoveAgentName::Pane(pane))
+        }
+        (_, pane) => rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default()),
+    }
+}
+
+/// Removes the name an agent gave a pane or channel, as the person: the
+/// daemon refuses an agent session.
+pub(super) fn remove_agent_name(
+    client: &mut ControlClient,
+    target: RemoveAgentName,
+) -> Result<CommandOutput, AppError> {
+    let removed = client
+        .remove_agent_name(target)
+        .map_err(refusal)?
+        .ok_or_else(|| {
+            AppError::new(
+                "unsupported",
+                "The running daemon is older than this command. Restart cagents to update it",
+            )
+        })?;
+    let (command, which) = match target {
+        RemoveAgentName::Pane(id) => ("pane.rename", format!("pane {id}")),
+        RemoveAgentName::Channel(id) => ("channel.rename", format!("channel {id}")),
+    };
+    let human = match (removed.removed, &removed.person) {
+        (false, _) => format!("No agent named {which}; nothing to remove."),
+        (true, Some(person)) => format!(
+            "Removed the name an agent gave {which}; it still shows your name \"{person}\"."
+        ),
+        (true, None) => {
+            format!("Removed the name an agent gave {which}; it shows its automatic title.")
+        }
+    };
+    Ok(CommandOutput {
+        command,
+        data: json!({
+            "removed": removed.removed,
+            "person": removed.person,
+            "sequence": removed.sequence,
+        }),
+        human,
+    })
 }
 
 /// Names the pane `target` names, or the calling agent session's own, or
@@ -859,12 +911,12 @@ mod tests {
         let cli = parse(&["pane", "rename", "Lead"]).unwrap();
         assert!(matches!(
             cli.command,
-            TopCommand::Pane { command: PaneCommand::Rename { name: Some(name), pane: None, clear: false } } if name == "Lead"
+            TopCommand::Pane { command: PaneCommand::Rename { name: Some(name), pane: None, clear: false, agent_name: false } } if name == "Lead"
         ));
         let cli = parse(&["pane", "rename", "--clear", "--pane", "abc"]).unwrap();
         assert!(matches!(
             cli.command,
-            TopCommand::Pane { command: PaneCommand::Rename { name: None, pane: Some(pane), clear: true } } if pane == "abc"
+            TopCommand::Pane { command: PaneCommand::Rename { name: None, pane: Some(pane), clear: true, agent_name: false } } if pane == "abc"
         ));
         assert!(parse(&["pane", "rename"]).is_err(), "a name or --clear");
         assert!(parse(&["pane", "rename", "Lead", "--clear"]).is_err());
@@ -884,9 +936,31 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            TopCommand::Channel { command: ChannelCommand::Rename { name: Some(name), channel: Some(id), clear: false } } if name == "Release" && id == channel
+            TopCommand::Channel { command: ChannelCommand::Rename { name: Some(name), channel: Some(id), clear: false, agent_name: false } } if name == "Release" && id == channel
         ));
         assert!(parse(&["channel", "rename"]).is_err());
+        // The person removes an agent's name only with a clear and a target.
+        let cli = parse(&["pane", "rename", "--clear", "--agent-name", "--pane", "abc"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Pane { command: PaneCommand::Rename { name: None, pane: Some(pane), clear: true, agent_name: true } } if pane == "abc"
+        ));
+        let cli = parse(&[
+            "channel",
+            "rename",
+            "--clear",
+            "--agent-name",
+            "--channel",
+            &channel.to_string(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Channel { command: ChannelCommand::Rename { name: None, channel: Some(id), clear: true, agent_name: true } } if id == channel
+        ));
+        assert!(parse(&["pane", "rename", "--agent-name", "--pane", "abc"]).is_err());
+        assert!(parse(&["pane", "rename", "--clear", "--agent-name"]).is_err());
+        assert!(parse(&["channel", "rename", "--clear", "--agent-name"]).is_err());
     }
 
     #[test]
