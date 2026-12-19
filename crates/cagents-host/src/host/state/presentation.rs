@@ -134,25 +134,18 @@ impl SharedPresentation {
         &self.watchers
     }
 
-    pub(super) fn register_worker(
-        &self,
-        id: TerminalId,
-        handle: TerminalHandle,
-        working_directory: PathBuf,
-        execution_launch: crate::model::LaunchRecipe,
-        resume_hint: Option<String>,
-        is_console_agent: bool,
-    ) {
+    pub(super) fn register_worker_from_record(&self, id: TerminalId, record: &TerminalRecord) {
         self.lock().workers.insert(
             id,
             PresentationWorker {
-                handle,
-                working_directory,
-                execution_launch,
-                resume_hint,
-                conversation_title: None,
-                display_title: None,
-                is_console_agent,
+                handle: record.handle.clone(),
+                working_directory: record.current_directory().to_path_buf(),
+                execution_launch: record.execution_launch().clone(),
+                resume_hint: record.session.resume_hint.clone(),
+                conversation_title: record.conversation_title().map(str::to_owned),
+                display_title: record.display_title.clone(),
+                is_console_agent: crate::agent_execution::console_agent(&record.session.launch)
+                    .is_some(),
                 notification_closed: false,
                 watermark: 0,
             },
@@ -1327,6 +1320,73 @@ pub(in crate::host) struct RedrawAcknowledgement {
     pub source: u64,
     /// Whether to send the subscriber the screen it was skipped for.
     pub owed: bool,
+}
+
+/// Authoritative map of hosted terminal records that keeps
+/// [`SharedPresentation::workers`] registered in lockstep on every insertion
+/// or removal.
+pub(in crate::host) struct TerminalRecords {
+    records: BTreeMap<TerminalId, TerminalRecord>,
+    presentation: SharedPresentation,
+}
+
+impl TerminalRecords {
+    pub(super) fn new(presentation: SharedPresentation) -> Self {
+        Self {
+            records: BTreeMap::new(),
+            presentation,
+        }
+    }
+
+    pub(in crate::host) fn insert(
+        &mut self,
+        id: TerminalId,
+        record: TerminalRecord,
+    ) -> Option<TerminalRecord> {
+        self.presentation.register_worker_from_record(id, &record);
+        self.records.insert(id, record)
+    }
+
+    pub(in crate::host) fn remove(&mut self, id: &TerminalId) -> Option<TerminalRecord> {
+        self.presentation.remove_worker(*id);
+        self.records.remove(id)
+    }
+
+    pub(in crate::host) fn get_mut(&mut self, id: &TerminalId) -> Option<&mut TerminalRecord> {
+        self.records.get_mut(id)
+    }
+
+    pub(in crate::host) fn values_mut(
+        &mut self,
+    ) -> std::collections::btree_map::ValuesMut<'_, TerminalId, TerminalRecord> {
+        self.records.values_mut()
+    }
+}
+
+impl std::ops::Deref for TerminalRecords {
+    type Target = BTreeMap<TerminalId, TerminalRecord>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl<'a> IntoIterator for &'a TerminalRecords {
+    type Item = (&'a TerminalId, &'a TerminalRecord);
+    type IntoIter = std::collections::btree_map::Iter<'a, TerminalId, TerminalRecord>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut TerminalRecords {
+    type Item = (&'a TerminalId, &'a mut TerminalRecord);
+    type IntoIter = std::collections::btree_map::IterMut<'a, TerminalId, TerminalRecord>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter_mut()
+    }
 }
 
 /// Validates a capture taken outside the lock, once the lock is held again.
