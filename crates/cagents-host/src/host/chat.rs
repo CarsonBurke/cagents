@@ -130,7 +130,7 @@ pub(super) struct Record {
     pub(super) paired_terminal: Option<crate::terminal::TerminalHandle>,
     // Retain the exact CLI/account that authorized a shared Codex attachment.
     pub(super) source_process: Option<crate::model::agent_recovery::AgentProcess>,
-    pub(super) stream: Arc<std::sync::Mutex<presentation::ChatStream>>,
+    pub(super) stream: Arc<crate::host::lock::LeafMutex<presentation::ChatStream>>,
     pub completion_observed: bool,
 }
 
@@ -803,7 +803,7 @@ fn changed_for_instance(
         let Some(stream_arc) = host.chat_presentation().stream(id) else {
             return;
         };
-        let stream = stream_arc.lock().unwrap_or_else(|p| p.into_inner());
+        let stream = stream_arc.lock();
         // Validate the producer under the same leaf stream lock that publishes
         // its update. A retired callback must never target a replacement
         // sharing this pane ID.
@@ -1137,11 +1137,7 @@ fn session_snapshot(session: &Session, handle: &Handle) -> Result<ServerResponse
 /// subagents, when it knows any.
 pub(super) fn agent_addresses(host: &SharedHost, chat_id: TerminalId) -> Option<ServerMessage> {
     let stream = host.chat_presentation().stream(chat_id)?;
-    let handle = stream
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .handle
-        .clone();
+    let handle = stream.lock().handle.clone();
     // Read outside HostState: a retained actor answers from its last
     // published metadata, a local one from its own lock.
     let addresses = handle.agent_addresses();
@@ -1150,11 +1146,7 @@ pub(super) fn agent_addresses(host: &SharedHost, chat_id: TerminalId) -> Option<
 
 pub(super) fn active_model(host: &SharedHost, chat_id: TerminalId) -> Option<ServerMessage> {
     let stream = host.chat_presentation().stream(chat_id)?;
-    let handle = stream
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .handle
-        .clone();
+    let handle = stream.lock().handle.clone();
     let (revision, model) = handle.active_model();
     Some(ServerMessage::ChatActiveModel {
         chat_id,

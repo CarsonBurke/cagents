@@ -23,6 +23,7 @@ use crate::{
     chat::runtime::Handle,
     host::{
         delivery::publish,
+        lock::{LeafGuard, LeafMutex, LeafWatchSet, rank},
         state::{ClientId, watchers::SharedWatchers},
     },
     model::{HostSessionProof, TerminalId},
@@ -33,7 +34,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -73,14 +74,18 @@ impl ChatStream {
         session: &crate::chat::Session,
         subscribers: BTreeMap<ClientId, bool>,
         observations: BTreeMap<ClientId, Observation>,
-    ) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self::new(
-            handle,
-            execution_instance,
-            session.clone(),
-            subscribers,
-            observations,
-        )))
+    ) -> Arc<LeafMutex<Self>> {
+        Arc::new(LeafMutex::new(
+            "chat_stream",
+            rank::CHAT_STREAM,
+            Self::new(
+                handle,
+                execution_instance,
+                session.clone(),
+                subscribers,
+                observations,
+            ),
+        ))
     }
 
     pub(super) fn current_session(&self) -> crate::chat::Session {
@@ -198,8 +203,9 @@ impl ChatStream {
 pub(in crate::host) struct SharedChatPresentation {
     proof: Arc<HostSessionProof>,
     watchers: SharedWatchers,
-    streams: Arc<Mutex<BTreeMap<TerminalId, Arc<Mutex<ChatStream>>>>>,
-    retiring_providers: Arc<Mutex<BTreeSet<TerminalId>>>,
+    leaf_watch: Arc<LeafWatchSet>,
+    streams: Arc<LeafMutex<BTreeMap<TerminalId, Arc<LeafMutex<ChatStream>>>>>,
+    retiring_providers: Arc<LeafMutex<BTreeSet<TerminalId>>>,
     has_unconfirmed_deliberate_closes: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     has_deferred_native: Arc<AtomicBool>,
@@ -217,12 +223,27 @@ pub(super) enum CompletedQueueLookup {
 }
 
 impl SharedChatPresentation {
-    pub(in crate::host) fn new(proof: Arc<HostSessionProof>, watchers: SharedWatchers) -> Self {
+    pub(in crate::host) fn new(
+        proof: Arc<HostSessionProof>,
+        watchers: SharedWatchers,
+        leaf_watch: Arc<LeafWatchSet>,
+    ) -> Self {
         Self {
             proof,
             watchers,
-            streams: Arc::new(Mutex::new(BTreeMap::new())),
-            retiring_providers: Arc::new(Mutex::new(BTreeSet::new())),
+            streams: Arc::new(LeafMutex::watched(
+                "chat_presentation",
+                rank::PRESENTATION,
+                Arc::clone(&leaf_watch),
+                BTreeMap::new(),
+            )),
+            retiring_providers: Arc::new(LeafMutex::watched(
+                "retiring_providers",
+                rank::LEAF,
+                Arc::clone(&leaf_watch),
+                BTreeSet::new(),
+            )),
+            leaf_watch,
             has_unconfirmed_deliberate_closes: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             has_deferred_native: Arc::new(AtomicBool::new(false)),
@@ -230,24 +251,15 @@ impl SharedChatPresentation {
     }
 
     pub(super) fn mark_retiring(&self, id: TerminalId) {
-        self.retiring_providers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id);
+        self.retiring_providers.lock().insert(id);
     }
 
     pub(super) fn clear_retiring(&self, id: TerminalId) {
-        self.retiring_providers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&id);
+        self.retiring_providers.lock().remove(&id);
     }
 
     pub(in crate::host) fn is_retiring(&self, id: TerminalId) -> bool {
-        self.retiring_providers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&id)
+        self.retiring_providers.lock().contains(&id)
     }
 
     #[cfg(target_os = "linux")]
@@ -270,43 +282,28 @@ impl SharedChatPresentation {
             .store(value, Ordering::Release);
     }
 
-    pub(super) fn register(&self, id: TerminalId, stream: Arc<Mutex<ChatStream>>) {
-        self.streams
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, stream);
+    pub(super) fn register(&self, id: TerminalId, stream: Arc<LeafMutex<ChatStream>>) {
+        stream.attach_watch(Arc::clone(&self.leaf_watch));
+        self.streams.lock().insert(id, stream);
     }
 
     pub(super) fn unregister(&self, id: TerminalId) {
-        self.streams
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&id);
+        self.streams.lock().remove(&id);
     }
 
     #[cfg(test)]
     pub(super) fn clear(&self) {
-        self.streams
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.streams.lock().clear();
     }
 
     /// Clones the per-chat stream handle and immediately releases the outer
     /// map mutex so concurrent conversations never contend with each other.
-    pub(in crate::host) fn stream(&self, id: TerminalId) -> Option<Arc<Mutex<ChatStream>>> {
-        self.streams
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&id)
-            .cloned()
+    pub(in crate::host) fn stream(&self, id: TerminalId) -> Option<Arc<LeafMutex<ChatStream>>> {
+        self.streams.lock().get(&id).cloned()
     }
 
     pub(in crate::host) fn contains(&self, id: TerminalId) -> bool {
-        self.streams
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&id)
+        self.streams.lock().contains_key(&id)
     }
 
     /// Whether `id` is currently hosted under the given native execution
@@ -319,11 +316,7 @@ impl SharedChatPresentation {
         let Some(stream) = self.stream(id) else {
             return false;
         };
-        stream
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .execution_instance
-            == instance
+        stream.lock().execution_instance == instance
     }
 
     /// Captures the authoritative session and actor handle for a matching native
@@ -334,7 +327,7 @@ impl SharedChatPresentation {
         instance: uuid::Uuid,
     ) -> Option<(crate::chat::Session, Handle)> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         (guard.execution_instance == instance)
             .then(|| (guard.session.clone(), guard.handle.clone()))
     }
@@ -346,7 +339,7 @@ impl SharedChatPresentation {
         id: TerminalId,
     ) -> Option<(crate::chat::Launch, Option<String>)> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some((
             guard.session.launch.clone(),
             guard.handle.confirmed_session_id(),
@@ -355,12 +348,7 @@ impl SharedChatPresentation {
 
     /// Captures all hosted chat IDs without acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn chat_ids(&self) -> std::collections::HashSet<TerminalId> {
-        self.streams
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .copied()
-            .collect()
+        self.streams.lock().keys().copied().collect()
     }
 
     /// Whether `source` matches a non-completed chat hosted by this daemon,
@@ -369,7 +357,7 @@ impl SharedChatPresentation {
         let Some(stream) = self.stream(source.id) else {
             return false;
         };
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         !guard.handle.is_completed()
             && crate::agent_execution::same_chat_process(&guard.session, source)
     }
@@ -381,7 +369,7 @@ impl SharedChatPresentation {
         source: &crate::chat::Session,
     ) -> Option<Handle> {
         let stream = self.stream(source.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         crate::agent_execution::same_chat_process(&guard.session, source)
             .then(|| guard.handle.clone())
     }
@@ -394,7 +382,7 @@ impl SharedChatPresentation {
         source: &crate::chat::Session,
     ) -> Option<Handle> {
         let stream = self.stream(source.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         (guard.handle.provider_running()
             && crate::agent_execution::same_chat_process(&guard.session, source))
         .then(|| guard.handle.clone())
@@ -408,7 +396,7 @@ impl SharedChatPresentation {
         source: &crate::chat::Session,
     ) -> Option<(crate::chat::Session, Handle)> {
         let stream = self.stream(source.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         (guard.handle.provider_running()
             && crate::agent_execution::same_chat_process(&guard.session, source))
         .then(|| (guard.session.clone(), guard.handle.clone()))
@@ -421,7 +409,7 @@ impl SharedChatPresentation {
         source: &crate::chat::Session,
     ) -> Option<uuid::Uuid> {
         let stream = self.stream(source.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         (guard.handle.is_completed()
             && crate::agent_execution::same_chat_process(&guard.session, source))
         .then_some(guard.execution_instance)
@@ -434,7 +422,7 @@ impl SharedChatPresentation {
         id: TerminalId,
     ) -> Option<(crate::chat::Session, Handle)> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         (!guard.handle.is_completed()).then(|| (guard.session.clone(), guard.handle.clone()))
     }
 
@@ -445,7 +433,7 @@ impl SharedChatPresentation {
         source: &crate::chat::Session,
     ) -> Option<Handle> {
         let stream = self.stream(source.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         (!guard.handle.is_completed()
             && crate::agent_execution::same_chat_process(&guard.session, source))
         .then(|| guard.handle.clone())
@@ -455,13 +443,7 @@ impl SharedChatPresentation {
     /// `HostMutex<HostState>`.
     pub(in crate::host) fn session(&self, id: TerminalId) -> Option<crate::chat::Session> {
         let stream = self.stream(id)?;
-        Some(
-            stream
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .session
-                .clone(),
-        )
+        Some(stream.lock().session.clone())
     }
 
     /// Returns the queue-recipient account scope fingerprint for `session`
@@ -474,7 +456,7 @@ impl SharedChatPresentation {
             return None;
         }
         let stream = self.stream(session.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         if guard.current_session() != *session
             || guard.returning_terminal
             || !guard.handle.is_ready()
@@ -498,7 +480,7 @@ impl SharedChatPresentation {
         execution: Option<uuid::Uuid>,
     ) -> Option<(uuid::Uuid, Handle)> {
         let stream = self.stream(source.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         guard
             .completed_queue_owner(source, execution)
             .then(|| (guard.execution_instance, guard.handle.clone()))
@@ -515,7 +497,7 @@ impl SharedChatPresentation {
         let Some(stream) = self.stream(source.id) else {
             return CompletedQueueLookup::None;
         };
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         if guard.completed_queue_owner(source, execution) {
             return CompletedQueueLookup::Resident(guard.execution_instance, guard.handle.clone());
         }
@@ -537,7 +519,7 @@ impl SharedChatPresentation {
     ) -> bool {
         match used_resident {
             Some((instance, handle)) => self.stream(source.id).is_some_and(|stream| {
-                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = stream.lock();
                 guard.completed_queue_owner(source, execution)
                     && guard.execution_instance == instance
                     && guard.handle.same_attachment(handle)
@@ -546,13 +528,8 @@ impl SharedChatPresentation {
             None => {
                 mismatch
                     || execution.is_none_or(|execution| {
-                        self.stream(source.id).is_none_or(|stream| {
-                            stream
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .execution_instance
-                                != execution
-                        })
+                        self.stream(source.id)
+                            .is_none_or(|stream| stream.lock().execution_instance != execution)
                     })
             }
         }
@@ -569,7 +546,7 @@ impl SharedChatPresentation {
         resident: uuid::Uuid,
     ) -> Option<(bool, bool)> {
         let stream = self.stream(attached.id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         if guard.execution_instance != resident
             || guard.returning_terminal
             || guard.handle.is_read_only_history()
@@ -596,7 +573,7 @@ impl SharedChatPresentation {
             .filter(|&id| id != exclude)
             .filter_map(|id| {
                 let stream = self.stream(id)?;
-                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = stream.lock();
                 guard.is_live_chat().then(|| guard.current_session())
             })
             .collect()
@@ -605,13 +582,8 @@ impl SharedChatPresentation {
     /// Whether `id` is hosted as a close-only cleanup attachment, checked
     /// without acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn is_close_only(&self, id: TerminalId) -> bool {
-        self.stream(id).is_some_and(|stream| {
-            stream
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .handle
-                .is_close_only()
-        })
+        self.stream(id)
+            .is_some_and(|stream| stream.lock().handle.is_close_only())
     }
 
     /// Verifies that the hosted chat for `session.id` still matches `session`,
@@ -628,7 +600,7 @@ impl SharedChatPresentation {
                 "Native attachment changed while its exact snapshot was loading",
             ));
         };
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         if guard.session == *session
             && guard.execution_instance == execution_instance
             && guard.handle.same_attachment(handle)
@@ -658,13 +630,12 @@ impl SharedChatPresentation {
         let streams: Vec<_> = self
             .streams
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .filter(|&(&id, _)| id != terminal)
             .map(|(_, stream)| stream.clone())
             .collect();
         streams.into_iter().any(|stream| {
-            let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+            let guard = stream.lock();
             guard.session.terminal.is_none()
                 && guard.session.proof.as_ref() == Some(self.proof.as_ref())
                 && guard.handle.hosts_live_native_provider(provider)
@@ -681,7 +652,6 @@ impl SharedChatPresentation {
         let streams: Vec<_> = self
             .streams
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .filter(|(id, _)| !exclude.contains(id))
             .map(|(&id, stream)| (id, stream.clone()))
@@ -689,7 +659,7 @@ impl SharedChatPresentation {
         streams
             .into_iter()
             .filter_map(|(id, stream)| {
-                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = stream.lock();
                 let conversation = guard
                     .handle
                     .confirmed_session_id()
@@ -707,19 +677,14 @@ impl SharedChatPresentation {
         let streams: Vec<_> = self
             .streams
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(&id, stream)| (id, stream.clone()))
             .collect();
-        let retiring: BTreeSet<TerminalId> = self
-            .retiring_providers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let retiring: BTreeSet<TerminalId> = self.retiring_providers.lock().clone();
         streams
             .into_iter()
             .map(|(id, stream)| {
-                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = stream.lock();
                 (
                     id,
                     guard.session.launch.provider,
@@ -739,7 +704,7 @@ impl SharedChatPresentation {
     ) -> Option<(Provider, PathBuf, Handle, bool)> {
         let stream = self.stream(id)?;
         let retiring = self.is_retiring(id);
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some((
             guard.session.launch.provider,
             guard.session.launch.recipe.working_directory.clone(),
@@ -754,23 +719,21 @@ impl SharedChatPresentation {
         let streams: Vec<_> = self
             .streams
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(&id, stream)| (id, stream.clone()))
             .collect();
         streams
             .into_iter()
             .map(|(id, stream)| {
-                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = stream.lock();
                 (id, guard.subscribers.keys().copied().collect())
             })
             .collect()
     }
 
-    fn snapshot_streams(&self) -> Vec<(TerminalId, Arc<Mutex<ChatStream>>)> {
+    fn snapshot_streams(&self) -> Vec<(TerminalId, Arc<LeafMutex<ChatStream>>)> {
         self.streams
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(id, stream)| (*id, Arc::clone(stream)))
             .collect()
@@ -780,27 +743,24 @@ impl SharedChatPresentation {
         let Some(stream) = self.stream(id) else {
             return false;
         };
-        stream
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .unsubscribed_history()
+        stream.lock().unsubscribed_history()
     }
 
     pub(in crate::host) fn working_directory(&self, id: TerminalId) -> Option<PathBuf> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some(guard.session.launch.recipe.working_directory.clone())
     }
 
     pub(in crate::host) fn provider(&self, id: TerminalId) -> Option<Provider> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some(guard.session.launch.provider)
     }
 
     pub(in crate::host) fn title(&self, id: TerminalId) -> Option<String> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         guard.handle.title()
     }
 
@@ -809,7 +769,7 @@ impl SharedChatPresentation {
         id: TerminalId,
     ) -> Option<(Provider, crate::model::LaunchRecipe, Option<String>)> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some((
             guard.session.launch.provider,
             guard.session.launch.recipe.clone(),
@@ -827,12 +787,7 @@ impl SharedChatPresentation {
         self.snapshot_streams()
             .into_iter()
             .filter_map(|(id, stream)| {
-                let provider = stream
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .session
-                    .launch
-                    .provider;
+                let provider = stream.lock().session.launch.provider;
                 predicate(provider).then_some(id)
             })
             .collect()
@@ -842,7 +797,7 @@ impl SharedChatPresentation {
         self.snapshot_streams()
             .into_iter()
             .filter_map(|(id, stream)| {
-                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = stream.lock();
                 (!guard.handle.is_completed())
                     .then(|| (id, guard.session.launch.provider, guard.handle.clone()))
             })
@@ -853,7 +808,7 @@ impl SharedChatPresentation {
         self.snapshot_streams()
             .into_iter()
             .filter_map(|(id, stream)| {
-                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = stream.lock();
                 guard
                     .handle
                     .provider_running()
@@ -864,7 +819,7 @@ impl SharedChatPresentation {
 
     pub(in crate::host) fn handle(&self, id: TerminalId) -> Option<Handle> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some(guard.handle.clone())
     }
 
@@ -873,7 +828,7 @@ impl SharedChatPresentation {
         id: TerminalId,
     ) -> Option<(Provider, Handle)> {
         let stream = self.stream(id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some((guard.session.launch.provider, guard.handle.clone()))
     }
 
@@ -896,19 +851,11 @@ impl SharedChatPresentation {
     pub(in crate::host) fn live_availabilities(
         &self,
     ) -> Vec<(TerminalId, Handle, super::Availability)> {
-        let retiring = self
-            .retiring_providers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let retiring = self.retiring_providers.lock().clone();
         self.snapshot_streams()
             .into_iter()
             .filter_map(|(id, stream)| {
-                let handle = stream
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .handle
-                    .clone();
+                let handle = stream.lock().handle.clone();
                 let availability = super::Availability::of(&handle, retiring.contains(&id));
                 (availability != super::Availability::Exited).then_some((id, handle, availability))
             })
@@ -924,7 +871,7 @@ impl SharedChatPresentation {
         let stream = self.stream(chat_id).ok_or_else(|| {
             unavailable("Exact native chat is not hosted; explicit recovery is required")
         })?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         guard.require_attached(client)?;
         if reads_cache && !guard.is_visible_to(client) {
             return Err(super::error(crate::chat::failure::cache_read::HIDDEN));
@@ -942,7 +889,7 @@ impl SharedChatPresentation {
         let stream = self.stream(chat_id).ok_or_else(|| {
             unavailable("Exact native chat is not hosted; explicit recovery is required")
         })?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         guard.require_attached(client)?;
         if !guard.handle.same_attachment(handle) || !guard.is_visible_to(client) {
             return Err(super::error(changed));
@@ -958,7 +905,7 @@ impl SharedChatPresentation {
         chat_id: TerminalId,
     ) -> Option<Result<Handle, ProtocolError>> {
         let stream = self.stream(chat_id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         if let Err(err) = guard.require_attached(client) {
             return Some(Err(err));
         }
@@ -979,7 +926,7 @@ impl SharedChatPresentation {
         visible: bool,
     ) -> Option<Result<(), ProtocolError>> {
         let stream = self.stream(chat_id)?;
-        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = stream.lock();
         Some(guard.set_visibility(client, visible))
     }
 
@@ -991,7 +938,7 @@ impl SharedChatPresentation {
         chat_id: TerminalId,
     ) -> Option<Result<DetachOutcome, ProtocolError>> {
         let stream = self.stream(chat_id)?;
-        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = stream.lock();
         if let Err(err) = guard.require_attached(client) {
             return Some(Err(err));
         }
@@ -1012,7 +959,7 @@ impl SharedChatPresentation {
         epoch: u64,
     ) -> Option<Result<bool, ProtocolError>> {
         let stream = self.stream(chat_id)?;
-        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = stream.lock();
         Some(guard.acknowledge(client, epoch))
     }
 
@@ -1024,7 +971,7 @@ impl SharedChatPresentation {
         chat_id: TerminalId,
     ) -> Option<Result<(), ProtocolError>> {
         let stream = self.stream(chat_id)?;
-        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = stream.lock();
         Some(guard.require_attached(client))
     }
 
@@ -1165,8 +1112,9 @@ impl Deref for RetiringProviders {
 }
 
 impl Record {
-    pub(in crate::host) fn stream(&self) -> MutexGuard<'_, ChatStream> {
-        self.stream.lock().unwrap_or_else(|p| p.into_inner())
+    #[track_caller]
+    pub(in crate::host) fn stream(&self) -> LeafGuard<'_, ChatStream> {
+        self.stream.lock()
     }
 
     pub(in crate::host) fn session(&self) -> crate::chat::Session {

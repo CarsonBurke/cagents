@@ -143,34 +143,34 @@ impl SharedUpgradeEvidence {
 ///
 /// Lock order: `HostMutex<HostState>` -> `SharedHeldFollowups`. Never acquire
 /// `HostMutex<HostState>` while holding this lock.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(in crate::host) struct SharedHeldFollowups(
-    Arc<Mutex<BTreeMap<TerminalId, BTreeSet<ClientId>>>>,
+    Arc<super::lock::LeafMutex<BTreeMap<TerminalId, BTreeSet<ClientId>>>>,
 );
 
 impl SharedHeldFollowups {
+    pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
+        Self(Arc::new(super::lock::LeafMutex::watched(
+            "held_followups",
+            super::lock::rank::HELD_FOLLOWUPS,
+            leaf_watch,
+            BTreeMap::new(),
+        )))
+    }
+
     pub(in crate::host) fn is_held(&self, chat_id: TerminalId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&chat_id)
+        self.0.lock().contains_key(&chat_id)
     }
 
     pub(in crate::host) fn has_client(&self, client: ClientId) -> bool {
         self.0
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .values()
             .any(|holders| holders.contains(&client))
     }
 
     pub(in crate::host) fn held_chats(&self) -> Vec<TerminalId> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .copied()
-            .collect()
+        self.0.lock().keys().copied().collect()
     }
 
     pub(in crate::host) fn set_held(
@@ -179,7 +179,7 @@ impl SharedHeldFollowups {
         client: ClientId,
         held: bool,
     ) -> bool {
-        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.0.lock();
         if held {
             map.entry(chat_id).or_default().insert(client)
         } else {
@@ -194,7 +194,7 @@ impl SharedHeldFollowups {
     }
 
     pub(in crate::host) fn release_client(&self, client: ClientId) -> bool {
-        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.0.lock();
         let mut released = false;
         map.retain(|_, holders| {
             released |= holders.remove(&client);
@@ -205,10 +205,7 @@ impl SharedHeldFollowups {
 
     #[cfg(test)]
     pub(in crate::host) fn clear_chat(&self, chat_id: TerminalId) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&chat_id);
+        self.0.lock().remove(&chat_id);
     }
 }
 
@@ -534,34 +531,54 @@ impl StartupCustody {
 
 /// Leaf-locked device identity shared between [`HostLock`] and [`HostState`] so
 /// client handshakes never acquire `HostMutex<HostState>` just to read it.
-#[derive(Clone, Default)]
-pub(in crate::host) struct SharedDeviceId(Arc<Mutex<Option<crate::device::DeviceId>>>);
+#[derive(Clone)]
+pub(in crate::host) struct SharedDeviceId(
+    Arc<super::lock::LeafMutex<Option<crate::device::DeviceId>>>,
+);
 
 impl SharedDeviceId {
+    pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
+        Self(Arc::new(super::lock::LeafMutex::watched(
+            "device_id",
+            super::lock::rank::LEAF,
+            leaf_watch,
+            None,
+        )))
+    }
+
     pub(in crate::host) fn get(&self) -> Option<crate::device::DeviceId> {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+        *self.0.lock()
     }
 
     pub(in crate::host) fn set(&self, device_id: Option<crate::device::DeviceId>) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = device_id;
+        *self.0.lock() = device_id;
     }
 }
 
 /// Leaf-locked wakeup sender for the background history-reader retirement
 /// worker, shared between [`HostLock`] and [`HostState`] so callers never
 /// acquire `HostMutex<HostState>` merely to nudge history retirement.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(in crate::host) struct SharedHistoryRetirement(
-    Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+    Arc<super::lock::LeafMutex<Option<std::sync::mpsc::SyncSender<()>>>>,
 );
 
 impl SharedHistoryRetirement {
+    pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
+        Self(Arc::new(super::lock::LeafMutex::watched(
+            "history_retirement",
+            super::lock::rank::LEAF,
+            leaf_watch,
+            None,
+        )))
+    }
+
     pub(in crate::host) fn set(&self, sender: Option<std::sync::mpsc::SyncSender<()>>) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = sender;
+        *self.0.lock() = sender;
     }
 
     pub(in crate::host) fn recheck(&self) {
-        if let Some(worker) = self.0.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(worker) = self.0.lock().as_ref() {
             let _ = worker.try_send(());
         }
     }
@@ -573,12 +590,21 @@ impl SharedHistoryRetirement {
 ///
 /// Lock order: `HostMutex<HostState>` -> `SharedChatBindings`. Never acquire
 /// `HostMutex<HostState>` while holding this lock.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(in crate::host) struct SharedChatBindings(
-    Arc<Mutex<BTreeMap<TerminalId, super::chat::PendingBinding>>>,
+    Arc<super::lock::LeafMutex<BTreeMap<TerminalId, super::chat::PendingBinding>>>,
 );
 
 impl SharedChatBindings {
+    pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
+        Self(Arc::new(super::lock::LeafMutex::watched(
+            "chat_bindings",
+            super::lock::rank::LEAF,
+            leaf_watch,
+            BTreeMap::new(),
+        )))
+    }
+
     pub(in crate::host) fn insert_bounded(
         &self,
         id: TerminalId,
@@ -586,7 +612,7 @@ impl SharedChatBindings {
         now: Instant,
         limit: usize,
     ) -> bool {
-        let mut bindings = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut bindings = self.0.lock();
         bindings.retain(|_, existing| existing.is_live(now));
         if bindings.len() >= limit && !bindings.contains_key(&id) {
             return false;
@@ -600,7 +626,7 @@ impl SharedChatBindings {
         id: TerminalId,
         token: &str,
     ) -> Option<super::chat::PendingBinding> {
-        let mut bindings = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut bindings = self.0.lock();
         let matched = bindings
             .get(&id)
             .is_some_and(|binding| binding.matches_token(token));
@@ -608,20 +634,16 @@ impl SharedChatBindings {
     }
 
     pub(in crate::host) fn contains_key(&self, id: &TerminalId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(id)
+        self.0.lock().contains_key(id)
     }
 
     pub(in crate::host) fn is_empty(&self) -> bool {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        self.0.lock().is_empty()
     }
 
     pub(in crate::host) fn working_directories(&self) -> Vec<PathBuf> {
         self.0
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .values()
             .map(|binding| binding.working_directory().to_owned())
             .collect()
@@ -640,52 +662,47 @@ pub(in crate::host) type ExecutionStartup = (
 ///
 /// Lock order: `HostMutex<HostState>` -> `SharedExecutionStartups`. Never
 /// acquire `HostMutex<HostState>` while holding this lock.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(in crate::host) struct SharedExecutionStartups(
-    Arc<Mutex<BTreeMap<crate::model::AgentId, ExecutionStartup>>>,
+    Arc<super::lock::LeafMutex<BTreeMap<crate::model::AgentId, ExecutionStartup>>>,
 );
 
 impl SharedExecutionStartups {
+    pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
+        Self(Arc::new(super::lock::LeafMutex::watched(
+            "execution_startups",
+            super::lock::rank::LEAF,
+            leaf_watch,
+            BTreeMap::new(),
+        )))
+    }
+
     pub(in crate::host) fn insert(&self, agent: crate::model::AgentId, entry: ExecutionStartup) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(agent, entry);
+        self.0.lock().insert(agent, entry);
     }
 
     pub(in crate::host) fn get(&self, agent: &crate::model::AgentId) -> Option<ExecutionStartup> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(agent)
-            .cloned()
+        self.0.lock().get(agent).cloned()
     }
 
     pub(in crate::host) fn contains_key(&self, agent: &crate::model::AgentId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(agent)
+        self.0.lock().contains_key(agent)
     }
 
     pub(in crate::host) fn remove(
         &self,
         agent: &crate::model::AgentId,
     ) -> Option<ExecutionStartup> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(agent)
+        self.0.lock().remove(agent)
     }
 
     pub(in crate::host) fn is_empty(&self) -> bool {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        self.0.lock().is_empty()
     }
 
     pub(in crate::host) fn sessions(&self) -> Vec<crate::agent_execution::HostedSession> {
         self.0
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .values()
             .map(|(session, _)| session.clone())
             .collect()
@@ -695,11 +712,7 @@ impl SharedExecutionStartups {
         &self,
         mut f: impl FnMut((&crate::model::AgentId, &ExecutionStartup)) -> Option<T>,
     ) -> Option<T> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find_map(&mut f)
+        self.0.lock().iter().find_map(&mut f)
     }
 }
 
@@ -709,21 +722,30 @@ impl SharedExecutionStartups {
 ///
 /// Lock order: `HostMutex<HostState>` -> `SharedTerminalHooks`. Never acquire
 /// `HostMutex<HostState>` or `SharedPresentation` while holding this lock.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(in crate::host) struct SharedTerminalHooks(
-    Arc<Mutex<BTreeMap<TerminalId, super::agent_execution::mailbox::TerminalHookProof>>>,
+    Arc<
+        super::lock::LeafMutex<
+            BTreeMap<TerminalId, super::agent_execution::mailbox::TerminalHookProof>,
+        >,
+    >,
 );
 
 impl SharedTerminalHooks {
+    pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
+        Self(Arc::new(super::lock::LeafMutex::watched(
+            "terminal_hooks",
+            super::lock::rank::LEAF,
+            leaf_watch,
+            BTreeMap::new(),
+        )))
+    }
+
     pub(in crate::host) fn get(
         &self,
         id: TerminalId,
     ) -> Option<super::agent_execution::mailbox::TerminalHookProof> {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&id)
-            .copied()
+        self.0.lock().get(&id).copied()
     }
 
     pub(in crate::host) fn insert(
@@ -731,10 +753,7 @@ impl SharedTerminalHooks {
         id: TerminalId,
         proof: super::agent_execution::mailbox::TerminalHookProof,
     ) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, proof);
+        self.0.lock().insert(id, proof);
     }
 
     pub(in crate::host) fn snapshot(
@@ -745,7 +764,6 @@ impl SharedTerminalHooks {
     )> {
         self.0
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(&id, &proof)| (id, proof))
             .collect()
@@ -758,7 +776,7 @@ impl SharedTerminalHooks {
         id: TerminalId,
         expected: super::agent_execution::mailbox::TerminalHookProof,
     ) {
-        let mut hooks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut hooks = self.0.lock();
         if hooks.get(&id).copied() == Some(expected) {
             hooks.remove(&id);
         }
@@ -823,6 +841,7 @@ fn announce_model_edit_parts(
 /// it so callers do not serialize on `HostMutex<HostState>` just to reach them.
 pub(crate) struct HostLock {
     state: Arc<super::lock::HostMutex<HostState>>,
+    leaf_watch: Arc<super::lock::LeafWatchSet>,
     proof: Arc<HostSessionProof>,
     execution: execution::ExecutionCoordination,
     services: services::ServiceHandles,
@@ -862,6 +881,7 @@ pub(crate) struct HostLock {
 
 impl HostLock {
     pub(crate) fn new(state: HostState) -> Self {
+        let leaf_watch = Arc::clone(&state.leaf_watch);
         let proof = Arc::clone(&state.proof);
         let execution = state.execution.clone();
         let services = state.services.clone();
@@ -899,6 +919,7 @@ impl HostLock {
         let device_id = state.device_id.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
+            leaf_watch,
             proof,
             execution,
             services,
@@ -938,7 +959,14 @@ impl HostLock {
     }
 
     pub(crate) fn watch(&self, limit: Duration) -> std::io::Result<super::lock::StallWatch> {
-        self.state.watch(limit)
+        self.state
+            .watch_with_leaves(Some(Arc::clone(&self.leaf_watch)), limit)
+    }
+
+    pub(crate) fn lock_contention_snapshot(&self) -> Vec<super::lock::LockContention> {
+        let mut stats = vec![self.state.contention()];
+        stats.extend(self.leaf_watch.contention_snapshot());
+        stats
     }
 
     pub(crate) fn proof(&self) -> &HostSessionProof {
@@ -1373,12 +1401,22 @@ impl ClientStanding {
 /// on `HostMutex<HostState>`.
 ///
 /// Lock order: `HostMutex<HostState>` -> `SharedClientStanding` -> `SharedPeers`.
-#[derive(Clone, Default)]
-pub(in crate::host) struct SharedClientStanding(Arc<std::sync::Mutex<ClientStanding>>);
+#[derive(Clone)]
+pub(in crate::host) struct SharedClientStanding(Arc<super::lock::LeafMutex<ClientStanding>>);
 
 impl SharedClientStanding {
-    pub(in crate::host) fn lock(&self) -> std::sync::MutexGuard<'_, ClientStanding> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
+        Self(Arc::new(super::lock::LeafMutex::watched(
+            "client_standing",
+            super::lock::rank::CLIENT_STANDING,
+            leaf_watch,
+            ClientStanding::default(),
+        )))
+    }
+
+    #[track_caller]
+    pub(in crate::host) fn lock(&self) -> super::lock::LeafGuard<'_, ClientStanding> {
+        self.0.lock()
     }
 
     pub(in crate::host) fn record_peer(
@@ -1562,6 +1600,7 @@ pub(crate) struct HostState {
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
+    pub(super) leaf_watch: Arc<super::lock::LeafWatchSet>,
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
     pub(super) codex_listeners: super::chat::SharedCodexListenerRoots,
@@ -1891,13 +1930,19 @@ impl HostState {
         self.recover_holders = true;
     }
     pub(crate) fn new(proof: HostSessionProof) -> Self {
+        let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
-        let watchers_state = watchers::SharedWatchers::new(Arc::clone(&proof));
-        let presentation =
-            presentation::SharedPresentation::new(Arc::clone(&proof), watchers_state.clone());
+        let watchers_state =
+            watchers::SharedWatchers::new(Arc::clone(&proof), Arc::clone(&leaf_watch));
+        let presentation = presentation::SharedPresentation::new(
+            Arc::clone(&proof),
+            watchers_state.clone(),
+            Arc::clone(&leaf_watch),
+        );
         let chat_presentation = super::chat::presentation::SharedChatPresentation::new(
             Arc::clone(&proof),
             watchers_state.clone(),
+            Arc::clone(&leaf_watch),
         );
         let chats = super::chat::presentation::ChatRecords::new(chat_presentation.clone());
         let lifecycle = SharedLifecycle::default();
@@ -1909,7 +1954,7 @@ impl HostState {
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
             proof,
-            device_id: SharedDeviceId::default(),
+            device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),
             ),
@@ -1944,7 +1989,7 @@ impl HostState {
             workspace_deferred_native: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             workspace_deferred_interaction: BTreeMap::new(),
-            client_standing: SharedClientStanding::default(),
+            client_standing: SharedClientStanding::new(Arc::clone(&leaf_watch)),
             peers: Default::default(),
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
@@ -1957,8 +2002,8 @@ impl HostState {
             retiring_providers: super::chat::presentation::RetiringProviders::new(
                 chat_presentation.clone(),
             ),
-            terminal_hooks: SharedTerminalHooks::default(),
-            execution_startups: SharedExecutionStartups::default(),
+            terminal_hooks: SharedTerminalHooks::new(Arc::clone(&leaf_watch)),
+            execution_startups: SharedExecutionStartups::new(Arc::clone(&leaf_watch)),
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),
             watchers_state,
@@ -1978,7 +2023,7 @@ impl HostState {
             chat_presentation,
             chats,
             claude_settings: super::chat::settings_watch::Watcher::new(),
-            held_followups: SharedHeldFollowups::default(),
+            held_followups: SharedHeldFollowups::new(Arc::clone(&leaf_watch)),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
@@ -1987,7 +2032,7 @@ impl HostState {
             chat_close_reservations: BTreeMap::new(),
             pane_chat_starts: BTreeMap::new(),
             historical_chat_retirements: BTreeMap::new(),
-            chat_bindings: SharedChatBindings::default(),
+            chat_bindings: SharedChatBindings::new(Arc::clone(&leaf_watch)),
             native_closing: BTreeMap::new(),
             native_actor_outcomes: Default::default(),
             native_execution_observations: Default::default(),
@@ -2001,11 +2046,12 @@ impl HostState {
             unconfirmed_deliberate_closes: BTreeMap::new(),
             upgrade_chats: BTreeMap::new(),
             chat_resolutions: BTreeMap::new(),
-            history_retirement: SharedHistoryRetirement::default(),
+            history_retirement: SharedHistoryRetirement::new(Arc::clone(&leaf_watch)),
             exited_queue_transfers: Default::default(),
             chat_inventory_transfers: Default::default(),
             exited_queue_archive: Default::default(),
             upgrade_evidence: Default::default(),
+            leaf_watch,
         }
     }
 

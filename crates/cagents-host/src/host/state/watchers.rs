@@ -15,12 +15,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use super::ClientId;
 use crate::{
-    host::delivery::{DeliveryQueue, Outbound, publish},
+    host::{
+        delivery::{DeliveryQueue, Outbound, publish},
+        lock::{LeafMutex, LeafWatchSet, rank},
+    },
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         MobileBridgeEndpoints, MobileWatch, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
@@ -54,14 +57,22 @@ struct WatchersInner {
 #[derive(Clone)]
 pub(in crate::host) struct SharedWatchers {
     proof: Arc<HostSessionProof>,
-    inner: Arc<Mutex<WatchersInner>>,
+    inner: Arc<LeafMutex<WatchersInner>>,
 }
 
 impl SharedWatchers {
-    pub(in crate::host) fn new(proof: Arc<HostSessionProof>) -> Self {
+    pub(in crate::host) fn new(
+        proof: Arc<HostSessionProof>,
+        leaf_watch: Arc<LeafWatchSet>,
+    ) -> Self {
         Self {
             proof,
-            inner: Arc::new(Mutex::new(WatchersInner::default())),
+            inner: Arc::new(LeafMutex::watched(
+                "watchers",
+                rank::WATCHERS,
+                leaf_watch,
+                WatchersInner::default(),
+            )),
         }
     }
 
@@ -70,32 +81,19 @@ impl SharedWatchers {
         client_id: ClientId,
         delivery: Arc<DeliveryQueue>,
     ) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .deliveries
-            .insert(client_id, delivery);
+        self.inner.lock().deliveries.insert(client_id, delivery);
     }
 
     pub(in crate::host) fn contains_client(&self, client_id: ClientId) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .deliveries
-            .contains_key(&client_id)
+        self.inner.lock().deliveries.contains_key(&client_id)
     }
 
     pub(in crate::host) fn delivery(&self, client_id: ClientId) -> Option<Arc<DeliveryQueue>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .deliveries
-            .get(&client_id)
-            .cloned()
+        self.inner.lock().deliveries.get(&client_id).cloned()
     }
 
     pub(in crate::host) fn deliveries_for(&self, clients: &[ClientId]) -> Vec<Arc<DeliveryQueue>> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = self.inner.lock();
         clients
             .iter()
             .filter_map(|client| inner.deliveries.get(client).cloned())
@@ -109,7 +107,6 @@ impl SharedWatchers {
     ) -> bool {
         self.inner
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .deliveries
             .get(&client_id)
             .is_some_and(|current| Arc::ptr_eq(current, delivery))
@@ -122,7 +119,7 @@ impl SharedWatchers {
         &self,
         client_id: ClientId,
     ) -> Option<crate::notifications::Presence> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         inner.deliveries.remove(&client_id);
         inner.terminal_watchers.remove(&client_id);
         inner.model_watchers.remove(&client_id);
@@ -135,11 +132,7 @@ impl SharedWatchers {
 
     /// Subscribes `client_id` to terminal-inventory edges.
     pub(in crate::host) fn watch_terminals(&self, client_id: ClientId) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .terminal_watchers
-            .insert(client_id);
+        self.inner.lock().terminal_watchers.insert(client_id);
     }
 
     /// Whether any client other than `creator` is watching terminal-inventory
@@ -147,7 +140,6 @@ impl SharedWatchers {
     pub(in crate::host) fn has_other_terminal_watcher(&self, creator: ClientId) -> bool {
         self.inner
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .terminal_watchers
             .iter()
             .any(|&watcher| watcher != creator)
@@ -160,7 +152,7 @@ impl SharedWatchers {
         creator: ClientId,
         terminal: &TerminalDescriptor,
     ) {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = self.inner.lock();
         for &client_id in &inner.terminal_watchers {
             if client_id == creator {
                 continue;
@@ -178,11 +170,7 @@ impl SharedWatchers {
 
     /// Subscribes `client_id` to workspace-model edit broadcasts.
     pub(in crate::host) fn subscribe_model(&self, client_id: ClientId) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .model_watchers
-            .insert(client_id);
+        self.inner.lock().model_watchers.insert(client_id);
     }
 
     /// Tests whether any current workspace-model watcher matches `predicate`.
@@ -192,7 +180,6 @@ impl SharedWatchers {
     ) -> bool {
         self.inner
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .model_watchers
             .iter()
             .copied()
@@ -208,7 +195,7 @@ impl SharedWatchers {
         edit: &ModelEdit,
         effects: &EditEffects,
     ) {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = self.inner.lock();
         let deliveries = inner
             .model_watchers
             .iter()
@@ -232,7 +219,7 @@ impl SharedWatchers {
         Option<crate::notifications::Presence>,
         Option<crate::notifications::Target>,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         let activation = inner
             .notification_activation
             .remove(&presence.destination());
@@ -250,7 +237,7 @@ impl SharedWatchers {
         presence: crate::notifications::Presence,
         notifications: Option<&crate::host::notifications::Handle>,
     ) -> Vec<TerminalId> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         let mut dropped = Vec::new();
         for (&client, current) in &mut inner.notification_watchers {
             if current.destination() == presence.destination() {
@@ -271,7 +258,6 @@ impl SharedWatchers {
     pub(in crate::host) fn command_window_open(&self) -> bool {
         self.inner
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .notification_watchers
             .values()
             .any(|presence| presence.application == crate::notifications::Application::Cagents)
@@ -280,7 +266,6 @@ impl SharedWatchers {
     pub(in crate::host) fn window_claims_session(&self, session: TerminalId) -> bool {
         self.inner
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
             .notification_watchers
             .values()
             .any(|presence| presence.sessions.contains(&session))
@@ -294,7 +279,7 @@ impl SharedWatchers {
         if presence.sessions.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = self.inner.lock();
         let claimed: HashSet<_> = inner
             .notification_watchers
             .values()
@@ -322,7 +307,7 @@ impl SharedWatchers {
     }
 
     pub(in crate::host) fn notify_window_watchers(&self, message: ServerMessage) {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = self.inner.lock();
         for client in inner.notification_watchers.keys() {
             if let Some(delivery) = inner.deliveries.get(client) {
                 let _ = delivery.push(ServerEnvelope {
@@ -336,23 +321,19 @@ impl SharedWatchers {
     }
 
     pub(in crate::host) fn insert_mobile_watcher(&self, client: ClientId, topic: MobileWatch) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .mobile_watchers
-            .insert(
-                client,
-                MobileSubscription {
-                    topic,
-                    pending: false,
-                },
-            );
+        self.inner.lock().mobile_watchers.insert(
+            client,
+            MobileSubscription {
+                topic,
+                pending: false,
+            },
+        );
     }
 
     /// Rearm before taking the snapshot. A change racing that read is either
     /// visible in its result or advances the next snapshot.
     pub(in crate::host) fn mobile_snapshot_started(&self, client: ClientId, topic: MobileWatch) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         if let Some(watch) = inner.mobile_watchers.get_mut(&client)
             && watch.topic == topic
         {
@@ -380,7 +361,7 @@ impl SharedWatchers {
     }
 
     pub(in crate::host) fn mobile_changed(&self, topic: MobileWatch) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         Self::broadcast_mobile_locked(&self.proof, &mut inner, topic);
     }
 
@@ -389,7 +370,7 @@ impl SharedWatchers {
         client: ClientId,
         endpoints: MobileBridgeEndpoints,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         if inner.mobile_bridges.insert(client, endpoints).is_none() {
             Self::broadcast_mobile_locked(&self.proof, &mut inner, MobileWatch::BridgePresence);
         }
@@ -400,7 +381,7 @@ impl SharedWatchers {
         client: ClientId,
         include_endpoints: bool,
     ) -> (usize, Vec<MobileBridgeEndpoints>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         if let Some(watch) = inner.mobile_watchers.get_mut(&client)
             && watch.topic == MobileWatch::BridgePresence
         {
@@ -419,7 +400,7 @@ impl SharedWatchers {
     }
 
     pub(in crate::host) fn mobile_chat_ended(&self, id: TerminalId) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         Self::broadcast_mobile_locked(&self.proof, &mut inner, MobileWatch::Sessions);
         let topic = MobileWatch::Conversation(id);
         Self::broadcast_mobile_locked(&self.proof, &mut inner, topic);
@@ -429,7 +410,7 @@ impl SharedWatchers {
     }
 
     pub(in crate::host) fn notifications_changed(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         Self::broadcast_mobile_locked(&self.proof, &mut inner, MobileWatch::Notifications);
         for client in inner.notification_watchers.keys() {
             if let Some(delivery) = inner.deliveries.get(client) {
@@ -451,7 +432,7 @@ impl SharedWatchers {
         preferred: Option<&crate::notifications::Destination>,
     ) -> crate::notifications::Destination {
         use crate::notifications::{Application, Destination};
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock();
         let owner = inner
             .notification_watchers
             .iter()
@@ -502,28 +483,16 @@ impl SharedWatchers {
 
     #[cfg(test)]
     pub(in crate::host) fn notification_watchers_empty(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notification_watchers
-            .is_empty()
+        self.inner.lock().notification_watchers.is_empty()
     }
 
     #[cfg(test)]
     pub(in crate::host) fn mobile_pending(&self, client: ClientId) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .mobile_watchers[&client]
-            .pending
+        self.inner.lock().mobile_watchers[&client].pending
     }
 
     #[cfg(test)]
     pub(in crate::host) fn has_mobile_watcher(&self, client: ClientId) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .mobile_watchers
-            .contains_key(&client)
+        self.inner.lock().mobile_watchers.contains_key(&client)
     }
 }

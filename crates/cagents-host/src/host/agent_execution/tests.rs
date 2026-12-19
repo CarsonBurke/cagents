@@ -645,7 +645,8 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
     let (target, real_handle, session, instance) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source.id).unwrap();
-        let real_handle = std::mem::replace(&mut record.handle(), first);
+        let real_handle = record.handle();
+        record.set_handle_for_test(first);
         let session = record.session();
         let instance = record.execution_instance();
         let target = super::super::chat::CloseTarget::for_execution(
@@ -783,7 +784,8 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
     let (target, successor, original_source, original_instance) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source.id).unwrap();
-        let successor = std::mem::replace(&mut record.handle(), blocking.clone());
+        let successor = record.handle();
+        record.set_handle_for_test(blocking.clone());
         let original_source = record.session();
         let original_instance = record.execution_instance();
         let target = super::super::chat::CloseTarget::for_execution(

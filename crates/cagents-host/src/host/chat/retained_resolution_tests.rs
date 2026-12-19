@@ -631,24 +631,29 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
         {
             let mut state = fixture.host.lock().unwrap();
             let cleanup = state.chats.get_mut(&resolved.id).unwrap();
-            {
+            let (prev_subscribers, prev_observations) = {
                 let prev = previous.stream();
+                (
+                    prev.subscribers.clone(),
+                    prev.observations
+                        .iter()
+                        .map(|(&k, v)| {
+                            (
+                                k,
+                                Observation {
+                                    epoch: v.epoch,
+                                    after_generation: v.after_generation,
+                                    notified: v.notified,
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            };
+            {
                 let mut next = cleanup.stream();
-                next.subscribers = prev.subscribers.clone();
-                next.observations = prev
-                    .observations
-                    .iter()
-                    .map(|(&k, v)| {
-                        (
-                            k,
-                            Observation {
-                                epoch: v.epoch,
-                                after_generation: v.after_generation,
-                                notified: v.notified,
-                            },
-                        )
-                    })
-                    .collect();
+                next.subscribers = prev_subscribers;
+                next.observations = prev_observations;
             }
         }
         assert!(fixture.handle().is_close_only());

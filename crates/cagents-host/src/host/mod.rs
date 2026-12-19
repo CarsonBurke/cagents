@@ -2270,6 +2270,18 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());
     tracing::info!("cagents daemon is shutting down");
+    for stats in host.lock_contention_snapshot() {
+        if stats.contended_acquisitions > 0 {
+            tracing::info!(
+                lock = stats.name,
+                acquisitions = stats.acquisitions,
+                contended = stats.contended_acquisitions,
+                total_wait_ms = stats.total_wait_us / 1_000,
+                max_wait_ms = stats.max_wait_us / 1_000,
+                "daemon lock contention summary"
+            );
+        }
+    }
     if ordinary_exit_drain.is_some() {
         // Already fenced atomically with the final startup/core absence check.
         // Late accepted threads receive an already-closed queue, while the
