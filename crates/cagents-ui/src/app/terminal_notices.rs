@@ -66,6 +66,18 @@ pub(super) fn request_notice(
         .answering_gesture()
 }
 
+/// Copying the selection, which the terminal failed to read out. It answers
+/// what the reader just did, so it goes as a confirmation does.
+pub(super) fn copy_failed_notice(card: CardId, pane: &str, message: String) -> TransientNotice {
+    TransientNotice::warning(format!(
+        "{}. Try copying again.",
+        TerminalRequest::CopySelection.failed(pane)
+    ))
+    .with_details(message)
+    .with_key(key(card, TerminalTopic::Input))
+    .answering_gesture()
+}
+
 /// Clearing the scrollback, which the terminal refused.
 pub(super) fn scrollback_clear_notice(
     card: CardId,
@@ -254,6 +266,16 @@ mod tests {
         );
         assert!(large.message.ends_with("Paste it in smaller parts."));
         assert!(large.details.as_deref().unwrap().contains("bytes"));
+    }
+
+    #[test]
+    fn a_failed_copy_names_the_pane_and_keeps_the_terminal_report() {
+        let card = CardId::new();
+        let notice = copy_failed_notice(card, PANE, "selection is gone".into());
+        assert_eq!(notice.message, "Couldn't copy from “zsh 1”. Try copying again.");
+        assert_eq!(notice.details.as_deref(), Some("selection is gone"));
+        assert_eq!(notice.key, Some(key(card, TerminalTopic::Input)));
+        assert!(notice.answers_gesture);
     }
 
     #[test]

@@ -778,9 +778,10 @@ impl Cagents {
             Action::Switch(card) => return self.handle_chat_switch(card),
             Action::RetainedCopyCommitted(card, result) => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "The saved draft copy could not be stored: {error}. Keep this window open and retry saving."
-                    )));
+                    self.status = Some(TransientNotice::failure(
+                        "Couldn't save a copy of the draft. Keep this window open so the draft isn't lost, and try saving again.",
+                        error,
+                    ));
                 } else if !self
                     .card_state(card)
                     .is_some_and(|state| state.existence.is_open())
@@ -960,9 +961,10 @@ impl Cagents {
                 }
                 let retired = result.is_ok();
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "A conversation this app gave up could not be confirmed stopped: {error}"
-                    )));
+                    self.status = Some(TransientNotice::failure(
+                        "Couldn't confirm that a closed conversation stopped, so its agent may still be running.",
+                        error,
+                    ));
                 }
                 if self
                     .chat_ui
@@ -4248,9 +4250,13 @@ impl Cagents {
                 self.persist();
                 self.observe_agent_activity_for_card(target.card, None);
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "The chat could not be confirmed stopped: {error}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::warning(format!(
+                            "Couldn't confirm that the chat in {} stopped, so its agent may still be running.",
+                            self.notice_pane_or(target.card)
+                        ))
+                        .with_cause(error),
+                    );
                 }
                 return self.continue_card_close(target.card, false);
             }

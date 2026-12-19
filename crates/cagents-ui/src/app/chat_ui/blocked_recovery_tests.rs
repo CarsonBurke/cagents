@@ -2010,7 +2010,7 @@ fn blocked_fresh_abandoned_cleanup_keeps_captured_pair_receipt_required() {
         entry
             .notice
             .message
-            .contains("could not be confirmed stopped")
+            .starts_with("Couldn't confirm that a closed conversation stopped")
     }));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(

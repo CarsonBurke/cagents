@@ -697,11 +697,12 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .contains_key(&accepted.id)
     );
     assert_eq!(app.terminal_recovery.pending_handoffs.len(), 3);
+    // The receipt's own error stays beneath the notice's headline.
     let notices = app
         .notices
         .entries
         .iter()
-        .map(|entry| entry.notice.message.as_str())
+        .filter_map(|entry| entry.notice.details.as_deref())
         .collect::<Vec<_>>();
     assert!(
         notices
@@ -754,12 +755,13 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         .insert(terminal.id, terminal.clone());
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 0);
-    assert!(
-        app.notices
-            .entries
-            .iter()
-            .any(|entry| entry.notice.message.contains("session flush: refused"))
-    );
+    assert!(app.notices.entries.iter().any(|entry| {
+        entry
+            .notice
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains("session flush: refused"))
+    }));
 
     // The report names no pane or storage detail, and is withdrawn as soon
     // as a flush saves the return, even if the daemon refuses the receipt.

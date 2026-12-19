@@ -4756,7 +4756,7 @@ fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
     let recipe = session
         .launch
         .terminal_recipe()
-        .ok_or_else(|| "Cannot form a safe exact-session terminal resume command.".to_owned())?;
+        .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that resumes exactly this conversation.".to_owned())?;
     let id = TerminalId::new();
     let mut terminal = session
         .terminal
@@ -5003,7 +5003,7 @@ fn local_return_launch(
             recipe.arguments = interactive;
         }
         let mut recipe = crate::model::agent_recovery::fresh_recipe(&recipe)
-            .ok_or_else(|| "Cannot form a safe provider CLI launch command.".to_owned())?;
+            .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
         chat::apply_terminal_permission_mode(&mut recipe, session.launch.provider, mode)?;
         return Ok(recipe);
     }

@@ -103,6 +103,7 @@ mod window_lifecycle;
 mod window_state;
 mod workspace_persistence;
 mod worktree_pr_refresh;
+use card_chrome::PaneFailure;
 use card_helpers::*;
 use card_runtime::*;
 use lsp_ui::lsp_event_stream;

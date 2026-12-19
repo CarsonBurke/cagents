@@ -510,9 +510,10 @@ impl Cagents {
                     self.effective_terminal_theme(),
                     self.settings.terminal_minimum_contrast,
                 ) {
-                    self.status = Some(TransientNotice::error(format!(
-                        "Could not apply terminal theme: {error}"
-                    )));
+                    self.status = Some(super::settings_persistence::terminal_theme_failure(
+                        Some(&self.notice_pane_or(card)),
+                        error,
+                    ));
                 }
                 let visible = self
                     .terminal_start_visibility(card)
@@ -536,8 +537,8 @@ impl Cagents {
                     Err(error) => {
                         let error =
                             format!("could not apply restored terminal visibility: {error}");
-                        self.fail_runtime(card, error.clone());
-                        self.status = Some(TransientNotice::error(error));
+                        self.status =
+                            Some(self.fail_runtime_notice(card, error, PaneFailure::Open));
                         tasks.push(cosmic::task::message(Message::LifecycleSweep));
                     }
                 }
@@ -555,10 +556,8 @@ impl Cagents {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             Err(error) => {
-                self.fail_runtime(card, error.clone());
-                let notice = self.missing_terminal_notice(card);
                 self.status = Some(
-                    TransientNotice::error(notice.unwrap_or(error))
+                    self.fail_runtime_notice(card, error, PaneFailure::Open)
                         .with_key(NoticeKey::TerminalStart(card))
                         .answering_request_if(requested),
                 );
@@ -778,9 +777,10 @@ impl Cagents {
         let mut launch = match LaunchRecipe::shell(working_directory.clone()) {
             Ok(launch) => launch,
             Err(error) => {
-                self.status = Some(TransientNotice::error(format!(
-                    "could not create terminal: {error}"
-                )));
+                self.status = Some(TransientNotice::failure(
+                    "Couldn't open a terminal: no shell was found to run in it. Set SHELL to an installed shell, then try again.",
+                    error,
+                ));
                 return Task::none();
             }
         };
@@ -1455,8 +1455,8 @@ impl Cagents {
                         .insert(card_id, CardRuntime::Browser(Box::new(runtime)));
                 }
                 Err(error) => {
-                    startup_error = Some(error.clone());
-                    self.status = Some(TransientNotice::error(error));
+                    // Reported once the pane is registered, so the notice can name it.
+                    startup_error = Some(error);
                     self.cards.insert(card_id, CardRuntime::Loading);
                 }
             }
@@ -1492,7 +1492,7 @@ impl Cagents {
             },
         );
         if let Some(error) = startup_error {
-            self.fail_runtime(card_id, error);
+            self.status = Some(self.fail_runtime_notice(card_id, error, PaneFailure::Open));
         }
         let update = self
             .workspace

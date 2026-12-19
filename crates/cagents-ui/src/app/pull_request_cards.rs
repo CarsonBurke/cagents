@@ -542,7 +542,7 @@ impl Cagents {
             // Kept, not discarded: the description is the longest thing
             // the user types anywhere in the application, and a rejected
             // title is no reason to take it away from them.
-            self.status = Some(TransientNotice::error(error.to_string()));
+            self.status = Some(pull_request_refused(&error));
             self.dialogs.pull_request = Some(dialog);
             return iced::widget::operation::focus(pull_request_dialog_focus_id())
                 .map(cosmic::Action::App);
@@ -590,5 +590,53 @@ impl Cagents {
                 result,
             }
         })
+    }
+}
+
+/// A pull request GitHub refused or that couldn't be sent. The dialog comes
+/// back with everything typed into it.
+pub(super) const PULL_REQUEST_NOT_CREATED: &str =
+    "Couldn't create the pull request. Your title and description are kept, so you can try again.";
+
+/// A pull request the dialog can't send as written: what to change, with the
+/// check that refused it beneath.
+fn pull_request_refused(error: &crate::github_identity::GitHubValidationError) -> TransientNotice {
+    use crate::github_identity::GitHubValidationError;
+    let message = match error {
+        GitHubValidationError::InvalidField { field: "title", .. } => {
+            "The pull request needs a title on a single line, without special characters."
+        }
+        GitHubValidationError::InvalidField { field: "body", .. } => {
+            "The description contains a character GitHub can't take. Remove it and try again."
+        }
+        GitHubValidationError::InvalidField {
+            field: "base" | "head",
+            ..
+        } => "The pull request's branches can't be used. Choose its branches again.",
+        _ => {
+            "This project's GitHub details can't be used. Refresh, then reopen Create pull request."
+        }
+    };
+    TransientNotice::failure(message, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pull request the dialog can't send says what to change; the check's
+    /// field name stays in the details.
+    #[test]
+    fn a_refused_pull_request_says_what_to_change() {
+        let error = crate::github_identity::GitHubValidationError::InvalidField {
+            field: "title",
+            reason: "must be non-empty and contain no control characters".into(),
+        };
+        let notice = pull_request_refused(&error);
+        assert_eq!(
+            notice.message,
+            "The pull request needs a title on a single line, without special characters."
+        );
+        assert_eq!(notice.details, Some(error.to_string()));
     }
 }

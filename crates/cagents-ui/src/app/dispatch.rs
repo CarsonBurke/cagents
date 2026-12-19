@@ -2498,18 +2498,21 @@ impl Cagents {
                     Task::batch([promoted, self.open_link(url), reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
-                    self.status = Some(TransientNotice::error(failure.to_string()));
+                    self.status = Some(TransientNotice::failure(super::pull_request_cards::PULL_REQUEST_NOT_CREATED, failure));
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "pull request outcome is unknown; reconcile before retrying: {failure}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::warning(
+                            "GitHub may or may not have created the pull request. Check GitHub before creating it again, so it isn't created twice.",
+                        )
+                        .with_cause(failure),
+                    );
                     dialog.retry_confirmation = Some(false);
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
                 Err(error) => {
-                    self.status = Some(TransientNotice::error(error));
+                    self.status = Some(TransientNotice::failure(super::pull_request_cards::PULL_REQUEST_NOT_CREATED, error));
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
             },

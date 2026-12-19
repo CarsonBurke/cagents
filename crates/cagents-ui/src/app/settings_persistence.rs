@@ -478,14 +478,21 @@ impl Cagents {
 
     pub(super) fn apply_terminal_theme(&mut self, theme: crate::terminal::TerminalTheme) {
         let minimum_contrast = self.settings.terminal_minimum_contrast;
-        for runtime in self.cards.values() {
+        // One report however many terminals refused it, naming the pane
+        // when only one did.
+        let mut refused = None;
+        let mut count = 0_usize;
+        for (card, runtime) in &self.cards {
             if let CardRuntime::Terminal(surface) = runtime
                 && let Err(error) = surface.set_theme(theme, minimum_contrast)
             {
-                self.status = Some(TransientNotice::error(format!(
-                    "Could not apply terminal theme: {error}"
-                )));
+                count += 1;
+                refused.get_or_insert((*card, error));
             }
+        }
+        if let Some((card, error)) = refused {
+            let pane = (count == 1).then(|| self.notice_pane_or(card));
+            self.status = Some(terminal_theme_failure(pane.as_deref(), error));
         }
     }
 
@@ -992,9 +999,45 @@ impl Cagents {
     }
 }
 
+/// A terminal theme that didn't reach `pane`, or some terminals when it is
+/// `None`. The terminal keeps the colors it had, and choosing a theme in
+/// Settings applies it again.
+pub(super) fn terminal_theme_failure(
+    pane: Option<&str>,
+    cause: impl std::fmt::Display,
+) -> TransientNotice {
+    let subject = pane.unwrap_or("some terminals");
+    TransientNotice::failure(
+        format!(
+            "Couldn't change the colors of {subject}, so they stay as they were. Choose the terminal theme again in Settings to retry."
+        ),
+        cause,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A theme that didn't reach a terminal names it when it is one, keeps
+    /// the client's error beneath, and says how to try again.
+    #[test]
+    fn a_refused_terminal_theme_names_the_pane_and_how_to_retry() {
+        let notice = terminal_theme_failure(Some("“Terminal 2”"), "terminal worker has closed");
+        assert_eq!(
+            notice.message,
+            "Couldn't change the colors of “Terminal 2”, so they stay as they were. Choose the terminal theme again in Settings to retry."
+        );
+        assert_eq!(
+            notice.details.as_deref(),
+            Some("terminal worker has closed")
+        );
+        assert!(
+            terminal_theme_failure(None, "x")
+                .message
+                .contains("some terminals")
+        );
+    }
 
     #[test]
     fn settings_persistence_state_tracks_monotonic_generations_and_reset_cleanup() {

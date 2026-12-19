@@ -1025,7 +1025,14 @@ impl Cagents {
         let session = match self.new_draft_session(provider, working_directory.clone()) {
             Ok(session) => session,
             Err(error) => {
-                self.status = Some(TransientNotice::error(error));
+                // Only binding the folder's account to the launch can fail.
+                self.status = Some(TransientNotice::failure(
+                    format!(
+                        "Couldn't start a {} chat with the account chosen for this folder. Choose another account in Accounts, then try again.",
+                        provider.label()
+                    ),
+                    error,
+                ));
                 return Task::none();
             }
         };

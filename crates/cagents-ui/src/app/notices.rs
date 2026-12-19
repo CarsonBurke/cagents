@@ -524,10 +524,13 @@ impl SaveHealthState {
     }
 }
 
+/// The daemon hasn't yet heard that this window saved terminals it started.
+/// Nothing is lost: the window tells it again once saving works.
 pub(super) fn terminal_handoff_pending_notice(error: String) -> TransientNotice {
-    TransientNotice::error(format!(
-        "Terminal handoff acknowledgement is pending; it will retry after saving recovers or the window refreshes: {error}"
-    ))
+    TransientNotice::warning(
+        "This window couldn't yet confirm that it saved its new terminals. It will try again once saving works.",
+    )
+    .with_cause(error)
 }
 
 /// A card the window's saved state could not restore. The notice stands until

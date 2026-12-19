@@ -1195,6 +1195,68 @@ impl Cagents {
         self.fail_runtime_with(card, message, failure);
     }
 
+    /// Fails `card`'s runtime with `cause` and returns the notice reporting
+    /// it: what the failed pane itself says, when it explains the failure,
+    /// and otherwise `headline` naming the pane. `cause` stays beneath.
+    pub(super) fn fail_runtime_notice(
+        &mut self,
+        card: CardId,
+        cause: String,
+        headline: PaneFailure,
+    ) -> TransientNotice {
+        self.fail_runtime(card, cause.clone());
+        let message = self
+            .missing_terminal_notice(card)
+            .unwrap_or_else(|| headline.message(&self.pane_notice_name(card)));
+        self.keyed_for_terminal(card, TransientNotice::failure(message, cause))
+    }
+
+    /// A pane that stays loaded because unloading it out of view failed. Nothing
+    /// is lost, and the next sweep tries again.
+    pub(super) fn unload_failed_notice(&self, card: CardId, cause: String) -> TransientNotice {
+        let notice = TransientNotice::warning(format!(
+            "Couldn't unload {} while it's out of view, so it keeps using memory.",
+            self.pane_notice_name(card)
+        ))
+        .with_cause(cause);
+        self.keyed_for_terminal(card, notice)
+    }
+
+    /// How a pane failure names `card`: as its terminal's notices do for a
+    /// terminal, and otherwise by its tab's title or as "this pane".
+    fn pane_notice_name(&self, card: CardId) -> String {
+        if self.is_terminal_card(card) {
+            self.terminal_notice_pane(card)
+        } else {
+            self.notice_pane_or(card)
+        }
+    }
+
+    /// Files a terminal pane's failure under its terminal's runtime report, so
+    /// it replaces an older one and goes when the terminal starts, reconnects
+    /// or closes. Other panes' notices stay as they are.
+    fn keyed_for_terminal(&self, card: CardId, notice: TransientNotice) -> TransientNotice {
+        if self.is_terminal_card(card) {
+            notice.with_key(NoticeKey::Terminal(card, TerminalTopic::Runtime))
+        } else {
+            notice
+        }
+    }
+
+    fn is_terminal_card(&self, card: CardId) -> bool {
+        matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(_))
+        )
+    }
+
+    /// How a notice names `card` after a verb: by its tab's title, quoted,
+    /// or as "this pane" once the card is gone.
+    pub(super) fn notice_pane_or(&self, card: CardId) -> String {
+        self.notice_pane_name(card)
+            .unwrap_or_else(|| "this pane".to_owned())
+    }
+
     pub(super) fn fail_runtime_with(
         &mut self,
         card: CardId,
@@ -1523,8 +1585,8 @@ impl Cagents {
                             .insert(card, CardRuntime::Browser(Box::new(runtime)));
                     }
                     Err(error) => {
-                        self.fail_runtime(card, error.clone());
-                        self.status = Some(TransientNotice::error(error));
+                        self.status =
+                            Some(self.fail_runtime_notice(card, error, PaneFailure::Open));
                     }
                 }
                 Task::none()
@@ -1576,9 +1638,12 @@ impl Cagents {
                 Ok(join) => self.terminal_teardowns.push(join),
                 Err(error) => {
                     if let Err(shutdown_error) = fallback.shutdown() {
-                        self.status = Some(TransientNotice::error(format!(
-                            "could not stop terminal after reaper failure ({error}): {shutdown_error}"
-                        )));
+                        self.status = Some(TransientNotice::failure(
+                            "Couldn't stop a closed terminal, so its program may still be running. Check for it and end it from a terminal if you need to.",
+                            format!(
+                                "{shutdown_error} (after the background stop couldn't start: {error})"
+                            ),
+                        ));
                     }
                 }
             }
@@ -1602,6 +1667,25 @@ impl Cagents {
                     "terminal detach reaper failed; the client detached on the UI thread"
                 );
             }
+        }
+    }
+}
+
+/// What a pane failed to do, as a notice headline says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PaneFailure {
+    /// Starting or restoring the pane's terminal or browser.
+    Open,
+    /// Bringing back a pane that was unloaded while out of view.
+    Reload,
+}
+
+impl PaneFailure {
+    /// The headline naming `pane`, which reads after a verb.
+    pub(super) fn message(self, pane: &str) -> String {
+        match self {
+            Self::Open => format!("Couldn't open {pane}. Retry it from its pane."),
+            Self::Reload => format!("Couldn't reload {pane}. Retry it from its pane."),
         }
     }
 }
