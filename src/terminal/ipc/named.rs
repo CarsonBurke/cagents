@@ -1477,13 +1477,26 @@ mod tests {
             RelayReply::Authenticated,
             RelayReply::Acknowledged,
             RelayReply::Replied {
-                reach: crate::agent_execution::mailbox::Reach::Conversation,
+                reach: crate::device_trust::RelayReach::Conversation,
                 waits: true,
             },
         ] {
             let answered =
                 NamedEnvelope::new(298, 42, proof.clone(), feature, reply.clone()).unwrap();
             assert_eq!(answered.decode_payload::<RelayReply>().unwrap(), reply);
+        }
+        // Pin postcard variant discriminants for frozen `RelayReach` so future
+        // mailbox `Reach` changes cannot silently shift `device.relay.v1` bytes.
+        for (reach, wire_index) in [
+            (crate::device_trust::RelayReach::Conversation, 0u8),
+            (crate::device_trust::RelayReach::Inbox, 1u8),
+            (crate::device_trust::RelayReach::Offline, 2u8),
+            (crate::device_trust::RelayReach::Hooked, 3u8),
+        ] {
+            let reply = RelayReply::Replied { reach, waits: true };
+            let encoded = postcard::to_stdvec(&reply).unwrap();
+            assert_eq!(encoded, vec![3, wire_index, 1]);
+            assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
     }
 

@@ -129,7 +129,7 @@ pub(in crate::host) fn serve_at(
             .map_err(agent_acceptance_refusal)?;
             wake(host);
             Ok(RelayReply::Replied {
-                reach: delivery.sent.reach,
+                reach: delivery.sent.reach.into(),
                 waits: delivery.sent.message.wait_until_ms.is_some(),
             })
         }

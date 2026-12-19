@@ -11338,7 +11338,7 @@ fn a_linked_computers_daemon_relays_its_sessions_mail_once_and_their_replies() {
     registry
         .lock()
         .unwrap()
-        .note_peer_lineage(peer, laptop, linked)
+        .note_peer_lineage(peer, laptop, linked, 1)
         .unwrap();
     let party = |lineage| Party {
         lineage: Some(lineage),
@@ -11396,7 +11396,7 @@ fn a_linked_computers_daemon_relays_its_sessions_mail_once_and_their_replies() {
     registry
         .lock()
         .unwrap()
-        .note_peer_lineage(peer, other, desk)
+        .note_peer_lineage(peer, other, desk, 1)
         .unwrap();
     let elsewhere = message(device, desk, None, None, "And you?");
     registry.lock().unwrap().post_message(&elsewhere).unwrap();

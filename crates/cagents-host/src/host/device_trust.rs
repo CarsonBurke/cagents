@@ -817,7 +817,7 @@ pub(in crate::host) fn authenticate_at(
         && let Err(error) = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .note_peer_lineage(peer, claim.lineage, lineage)
+            .note_peer_lineage(peer, claim.lineage, lineage, super::agent_execution::now())
     {
         tracing::warn!(%error, "cannot record a linked computer's session; its mail here stays here");
     }

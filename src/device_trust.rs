@@ -278,6 +278,41 @@ pub enum Relay {
     },
 }
 
+/// How a relayed reply reaches its recipient on the device. Frozen for
+/// `device.relay.v1`: new mailbox [`crate::agent_execution::mailbox::Reach`]
+/// variants must map onto these four rather than adding a variant here,
+/// because postcard encodes unit enum variants by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayReach {
+    Conversation,
+    Inbox,
+    Offline,
+    Hooked,
+}
+
+impl From<crate::agent_execution::mailbox::Reach> for RelayReach {
+    fn from(reach: crate::agent_execution::mailbox::Reach) -> Self {
+        use crate::agent_execution::mailbox::Reach;
+        match reach {
+            Reach::Conversation => Self::Conversation,
+            Reach::Inbox => Self::Inbox,
+            Reach::Offline => Self::Offline,
+            Reach::Hooked => Self::Hooked,
+        }
+    }
+}
+
+impl From<RelayReach> for crate::agent_execution::mailbox::Reach {
+    fn from(reach: RelayReach) -> Self {
+        match reach {
+            RelayReach::Conversation => Self::Conversation,
+            RelayReach::Inbox => Self::Inbox,
+            RelayReach::Offline => Self::Offline,
+            RelayReach::Hooked => Self::Hooked,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayReply {
     Authenticated,
@@ -287,7 +322,7 @@ pub enum RelayReply {
     /// sender may wait for an answer: not when no one there can answer
     /// before a session starts or a usage limit resets.
     Replied {
-        reach: crate::agent_execution::mailbox::Reach,
+        reach: RelayReach,
         waits: bool,
     },
 }

@@ -1355,6 +1355,7 @@ impl Registry {
                 SELECT 1 FROM messages WHERE id=mailbox_attention_heads.message);",
         )
         .map_err(|e| e.to_string())?;
+        super::device_relay::prune_peer_lineages_in(&tx, before)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(removed)
     }

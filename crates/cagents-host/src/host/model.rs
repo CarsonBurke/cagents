@@ -96,7 +96,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 61;
+const SCHEMA_VERSION: u32 = 62;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -120,6 +120,7 @@ const AUTOMATION_TRIGGERS_SCHEMA: u32 = 60;
 /// The main checkout's channel is no longer named only after its branch or
 /// folder.
 const UNNAMED_MAIN_CHANNELS_SCHEMA: u32 = 61;
+const DEVICE_PEER_LINEAGE_SEEN_SCHEMA: u32 = 62;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2155,6 +2156,10 @@ fn migrate_through(
     if version < UNNAMED_MAIN_CHANNELS_SCHEMA && target >= UNNAMED_MAIN_CHANNELS_SCHEMA {
         main_channel_names::migrate(tx)?;
         schema::migration_checkpoint(UNNAMED_MAIN_CHANNELS_SCHEMA)?;
+    }
+    if version < DEVICE_PEER_LINEAGE_SEEN_SCHEMA && target >= DEVICE_PEER_LINEAGE_SEEN_SCHEMA {
+        device_relay::migrate_seen(tx)?;
+        schema::migration_checkpoint(DEVICE_PEER_LINEAGE_SEEN_SCHEMA)?;
     }
     Ok(())
 }
