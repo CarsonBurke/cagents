@@ -107,6 +107,13 @@ impl Point {
         self.used as f32 / 10_000.0
     }
 
+    /// Whether `next`, the run after this one, is in the same reset period:
+    /// it names the same reset and its figure has not fallen.
+    pub fn same_period(&self, next: &Self) -> bool {
+        same_reset(self.resets_at, next.resets_at)
+            && next.used.saturating_add(SAME_USED) >= self.used
+    }
+
     fn same_figure(&self, used: u32, resets_at: Option<i64>) -> bool {
         self.used.abs_diff(used) <= SAME_USED && same_reset(self.resets_at, resets_at)
     }
@@ -179,8 +186,7 @@ impl WindowHistory {
                 // said when one was due.
                 if index < half
                     && let Some((_, next)) = points.peek()
-                    && same_reset(point.resets_at, next.resets_at)
-                    && next.used.saturating_add(SAME_USED) >= point.used
+                    && point.same_period(next)
                     && next.from.saturating_sub(point.until) <= GAP
                 {
                     let (_, next) = points.next().expect("peeked");

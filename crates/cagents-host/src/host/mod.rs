@@ -1936,6 +1936,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 tracing::warn!(%error, "automatic account routing usage will not refresh in the background");
             }
         }
+        if let Err(error) = agent_execution::account_workload::start(&host) {
+            tracing::warn!(%error, "how fast accounts are used will not be learned");
+        }
         // The first daemon of a boot, if the person opted in, resumes what
         // an earlier boot ran beside the accept loop.
         let resume_host = Arc::downgrade(&host);

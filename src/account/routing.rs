@@ -44,6 +44,9 @@ pub struct CommandAccount<'a> {
     /// The conversations already working on this account, or reserved for it
     /// by launches that have yet to start.
     pub sessions: &'a [capacity::Session],
+    /// What the account's history says about how fast its work draws on
+    /// each window, which updates the priors.
+    pub evidence: Option<&'a capacity::learning::AccountEvidence>,
 }
 
 /// What is known of the conversation being placed.
@@ -486,13 +489,21 @@ fn command_basis(
             reset_ms,
             span_ms,
         });
+        let prior = capacity::Rate::prior(span_ms);
+        // A model's own allowance moves only with that model's work, which
+        // the learned rates, from all of the account's work, can't tell apart.
+        let learned = account
+            .evidence
+            .filter(|_| whole_account(variant.provider, pool_group, window))
+            .and_then(|evidence| evidence.get(&window.key));
         modeled.push(capacity::Window {
             remaining: f64::from(window.left()),
             observed_at: snapshot.window_observed_at(window),
             reset_ms,
             span_ms,
-            rate: capacity::Rate::prior(span_ms),
-            background_per_hour: 0.0,
+            rate: learned.map_or(prior, |evidence| evidence.rate(prior)),
+            background_per_hour: learned
+                .map_or(0.0, capacity::learning::Evidence::background_per_hour),
             weight: 0.0,
         });
     }
@@ -551,6 +562,29 @@ fn command_basis(
     })
 }
 
+/// The models or surface `window` is limited to, where it is.
+fn model_scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
+    match provider {
+        Provider::Claude => claude::window_scope(window).or_else(|| {
+            claude::stable_window_key(&window.key)
+                .split_once(':')
+                .map(|(_, scope)| scope)
+        }),
+        Provider::Codex if window.kind == WindowKind::Scoped => codex::window_scope(window),
+        Provider::Omp if window.kind == WindowKind::Scoped => omp::window_scope(window),
+        _ => None,
+    }
+}
+
+/// Whether every conversation on the account draws on `window`, so that
+/// rates learned from all of its work apply to it.
+fn whole_account(provider: Provider, pool_group: Option<&str>, window: &UsageWindow) -> bool {
+    pool_group.is_none()
+        && window.kind != WindowKind::Scoped
+        && model_scope(provider, window).is_none()
+        && super::model_pool(window).is_none()
+}
+
 fn command_window_kind(
     variant: &CommandVariant<'_>,
     pool_group: Option<&str>,
@@ -562,17 +596,7 @@ fn command_window_kind(
             .then(|| AntigravityPool::window_kind(bucket, window.span_secs));
     }
 
-    let scoped = match variant.provider {
-        Provider::Claude => claude::window_scope(window).or_else(|| {
-            claude::stable_window_key(&window.key)
-                .split_once(':')
-                .map(|(_, scope)| scope)
-        }),
-        Provider::Codex if window.kind == WindowKind::Scoped => codex::window_scope(window),
-        Provider::Omp if window.kind == WindowKind::Scoped => omp::window_scope(window),
-        _ => None,
-    };
-    if let Some(scope) = scoped {
+    if let Some(scope) = model_scope(variant.provider, window) {
         let model = variant.model?;
         let matches_scope = matches_model_scope(variant.provider, model, scope)
             || variant.provider == Provider::Codex
@@ -987,12 +1011,13 @@ pub fn available(snapshot: &UsageSnapshot, now: u64) -> bool {
 /// the registry names, and has allowance for the requested model.
 #[cfg(any(feature = "ui", feature = "host"))]
 #[allow(clippy::too_many_arguments)]
-pub fn select_cached(
+pub fn select_cached<'e>(
     registry: &super::registry::Registry,
     homes: Option<&super::home::Homes>,
     preferred: super::Account,
     entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
     load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
     proposal: Proposal,
     now: u64,
     model: Option<&str>,
@@ -1099,6 +1124,7 @@ pub fn select_cached(
                 usage: reading.map(|reading| &reading.entry.snapshot),
                 antigravity_models: catalogs[index],
                 sessions: &loads[index],
+                evidence: candidate.cache_key().and_then(|key| evidence(&key)),
             }
         })
         .collect();
@@ -1484,6 +1510,7 @@ mod tests {
                     preferred.clone(),
                     &cache.load_for_routing(now),
                     &|_| Vec::new(),
+                    &|_| None,
                     Proposal { autonomous: false },
                     now,
                     None,
@@ -1610,6 +1637,7 @@ mod tests {
                 preferred.clone(),
                 &cache.load_for_routing(now),
                 &|_| Vec::new(),
+                &|_| None,
                 Proposal { autonomous: false },
                 now,
                 model,

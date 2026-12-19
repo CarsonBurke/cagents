@@ -35,11 +35,12 @@
 //! disruption, counting the conversations already on each account that an
 //! exhaustion would stall.
 //!
-//! Rates come from the caller as a [`Rate`] per window: priors until the
-//! account's own history can be learned from. Everything here is pure
+//! Rates come from the caller as a [`Rate`] per window: the priors, updated
+//! by what [`learning`] finds in the account's own history. Everything here is pure
 //! arithmetic over the supplied evidence and Unix milliseconds.
 
 mod gamma;
+pub mod learning;
 
 use std::ops::Add;
 
