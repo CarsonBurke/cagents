@@ -5820,11 +5820,11 @@ fn antigravity_background_subagents_end_as_their_conversations_show() {
             .iter()
             .any(|(id, _, status, _)| *id == "tool:first" && status.is_some_and(|s| !s.is_live()))
     };
-    for call in ["build", "lint"] {
+    for (child, call) in [(CHILD, "build"), (CHILD, "lint"), (OTHER_CHILD, "serve")] {
         let step = acp
             .receive(update(
                 &session,
-                child_command(CHILD, call, call, "in_progress"),
+                child_command(child, call, call, "in_progress"),
             ))
             .unwrap();
         assert!(!ended(&step));
@@ -5875,8 +5875,41 @@ fn antigravity_background_subagents_end_as_their_conversations_show() {
         ))
         .unwrap();
     assert!(!ended(&step), "{:?}", listed(&step));
+    // New work it streams lists it working again.
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "deploy", "deploy", "in_progress"),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&step)
+            .iter()
+            .map(|(id, _, status, _)| (*id, *status))
+            .collect::<Vec<_>>(),
+        [("tool:first", Some(ToolStatus::Running))]
+    );
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "deploy", "deploy", "completed"),
+        ))
+        .unwrap();
+    assert!(ended(&step), "the stream alone ends work after the finish");
 
-    // The other's conversation never changes again.
+    // The other serves for longer than a quiet conversation is kept: the
+    // command it streams holds it.
+    for _ in 0..subagents::BACKGROUND_QUIET_LOOKS + 10 {
+        assert_eq!(look(&mut acp), []);
+    }
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(OTHER_CHILD, "serve", "serve", "completed"),
+        ))
+        .unwrap();
+    assert!(listed(&step).is_empty(), "{:?}", listed(&step));
+    // Then its conversation never changes again.
     let mut looks = 0;
     let quiet = loop {
         looks += 1;
@@ -5887,8 +5920,7 @@ fn antigravity_background_subagents_end_as_their_conversations_show() {
         assert!(looks < 2 * subagents::BACKGROUND_QUIET_LOOKS);
     };
     assert_eq!(quiet, [("tool:second".into(), ToolStatus::Ended)]);
-    // Counting the two looks since its turn ended that finished the first.
-    assert_eq!(looks + 2, subagents::BACKGROUND_QUIET_LOOKS);
+    assert_eq!(looks, subagents::BACKGROUND_QUIET_LOOKS);
     assert_eq!(acp.observation_deadline(), None, "none is left to watch");
 }
 

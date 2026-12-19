@@ -906,6 +906,7 @@ impl Subagents {
         // A subagent of an earlier turn that finished is let go.
         let watch = &mut self.watch;
         let settled = &mut self.settled;
+        let mut finished_now = Vec::new();
         self.background.retain(|id| {
             let finished = watch.get(id).is_none_or(|watch| watch.finished.is_some());
             if finished {
@@ -914,9 +915,19 @@ impl Subagents {
                     settled.pop_front();
                 }
                 settled.push_back(id.clone());
+                finished_now.push(id.clone());
             }
             !finished
         });
+        // What it streamed is over with it, so that new work it streams
+        // lists it working again.
+        for child in self
+            .children
+            .values_mut()
+            .filter(|child| finished_now.contains(&child.subagent))
+        {
+            events.extend(child.settle_steps(CallEnd::Forgotten));
+        }
         let working = self
             .live
             .iter()
@@ -959,7 +970,13 @@ impl Subagents {
             // One watched after its turn that has long shown nothing new is
             // let go.
             if background && !finished {
-                watch.quiet = if stamp.is_none() || watch.stamp == stamp {
+                // A command it streams, such as a server, can run for hours
+                // without its conversation changing; the stream ends that.
+                let streaming = self
+                    .children
+                    .values()
+                    .any(|child| child.subagent == *id && child.calls.has_confirmed_work());
+                watch.quiet = if !streaming && (stamp.is_none() || watch.stamp == stamp) {
                     watch.quiet + 1
                 } else {
                     0
