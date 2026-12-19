@@ -596,7 +596,6 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
             cursor: None,
             load_state: None,
             document: None,
-            downloads: Default::default(),
             profile: profile(app.workspace_model.browser_agents[0].lineage),
             driven: true,
             agent_connected: false,

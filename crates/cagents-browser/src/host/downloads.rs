@@ -63,6 +63,20 @@ fn with_downloads<R>(f: impl FnOnce(&mut HashMap<(PaneId, u32), Stage>) -> R) ->
     DOWNLOADS.with(|downloads| f(&mut downloads.borrow_mut()))
 }
 
+/// Whether `pane` currently owns any active or asked download.
+pub fn has_active(pane: PaneId) -> bool {
+    DOWNLOADS.with(|downloads| downloads.borrow().keys().any(|(of, _)| *of == pane))
+}
+
+/// Closes `pane` once it has been retired and its last active download has
+/// ended or been cancelled. Must be called outside any `DOWNLOADS` borrow and
+/// after emitting the terminal [`Event::Download`] for that download (#8120).
+fn maybe_close_retired(pane: PaneId) {
+    if host::is_retiring(pane) && !has_active(pane) {
+        host::close(pane);
+    }
+}
+
 fn report(pane: PaneId, id: u32, state: DownloadState) {
     host::send(Event::Download { pane, id, state }, Vec::new());
 }
@@ -113,8 +127,15 @@ pub fn before(
                 }
             };
         }
-        let under_way = downloads.keys().filter(|(of, _)| *of == pane).count();
-        if under_way >= MAX_DOWNLOADS {
+        // A retired pane exists only to finish downloads already under way;
+        // refuse any new download it tries to start before `about:blank` lands.
+        if host::is_retiring(pane) {
+            return Action::Cancel(callback);
+        }
+        // Enforce `MAX_DOWNLOADS` across all of the person's panes (including
+        // retired panes finishing downloads) so the cap matches the window's
+        // single download strip (#8120).
+        if downloads.len() >= MAX_DOWNLOADS {
             return Action::Refuse(callback);
         }
         downloads.insert(
@@ -266,10 +287,20 @@ pub fn updated(pane: PaneId, item: &DownloadItem, callback: Option<DownloadItemC
             }
             return Next::Nothing;
         };
-        if let Some(callback) = callback {
-            if *cancel {
+        if *cancel {
+            if let Some(callback) = callback {
                 return Next::Cancel(callback);
             }
+            if reason.is_some() {
+                let callback = match downloads.remove(&(pane, id)) {
+                    Some(Stage::Writing { callback, .. }) => callback,
+                    _ => None,
+                };
+                return Next::Failed("The download was cancelled.".to_owned(), callback);
+            }
+            return Next::Nothing;
+        }
+        if let Some(callback) = callback {
             *kept = Some(callback);
         }
         if let Some(reason) = reason {
@@ -295,6 +326,7 @@ pub fn updated(pane: PaneId, item: &DownloadItem, callback: Option<DownloadItemC
         *reported = Some(Instant::now());
         Next::Progress
     });
+    let mut removed = false;
     let state = match next {
         Next::Nothing => return,
         Next::Cancel(callback) => {
@@ -312,17 +344,27 @@ pub fn updated(pane: PaneId, item: &DownloadItem, callback: Option<DownloadItemC
             if let Some(callback) = callback {
                 callback.cancel();
             }
+            removed = true;
             DownloadState::Failed { reason }
         }
-        Next::Ended if item.is_complete() == 1 => DownloadState::Done {
-            path: text(&item.full_path()),
-            bytes: received(item),
-        },
-        Next::Ended => DownloadState::Failed {
-            reason: "The download was cancelled.".to_owned(),
-        },
+        Next::Ended if item.is_complete() == 1 => {
+            removed = true;
+            DownloadState::Done {
+                path: text(&item.full_path()),
+                bytes: received(item),
+            }
+        }
+        Next::Ended => {
+            removed = true;
+            DownloadState::Failed {
+                reason: "The download was cancelled.".to_owned(),
+            }
+        }
     };
     report(pane, id, state);
+    if removed {
+        maybe_close_retired(pane);
+    }
 }
 
 /// The UI's [`DownloadDecision`] for download `id` of `pane`.
@@ -354,6 +396,7 @@ pub fn decide(pane: PaneId, id: u32, decision: DownloadDecision) {
                         reason: "The file couldn't be written.".to_owned(),
                     },
                 );
+                maybe_close_retired(pane);
                 return;
             }
             let (reason, item_callback) = match pre_interrupted {
@@ -363,6 +406,7 @@ pub fn decide(pane: PaneId, id: u32, decision: DownloadDecision) {
                         item_callback.cancel();
                     }
                     report(pane, id, DownloadState::Failed { reason });
+                    maybe_close_retired(pane);
                     return;
                 }
                 Some((reason, true, item_callback)) => (Some(reason), item_callback),
@@ -416,7 +460,10 @@ pub fn decide(pane: PaneId, id: u32, decision: DownloadDecision) {
             enum CancelAction {
                 Active(DownloadItemCallback),
                 Interrupted(Option<DownloadItemCallback>),
-                Asked(BeforeDownloadCallback),
+                Asked(
+                    BeforeDownloadCallback,
+                    Option<(String, bool, Option<DownloadItemCallback>)>,
+                ),
                 Deferred,
             }
             let action = with_downloads(|downloads| match downloads.get_mut(&(pane, id)) {
@@ -428,15 +475,18 @@ pub fn decide(pane: PaneId, id: u32, decision: DownloadDecision) {
                 },
                 Some(Stage::Writing {
                     callback, cancel, ..
-                }) => match callback.take() {
-                    Some(callback) => CancelAction::Active(callback),
-                    None => {
-                        *cancel = true;
-                        CancelAction::Deferred
+                }) => {
+                    *cancel = true;
+                    match callback.take() {
+                        Some(callback) => CancelAction::Active(callback),
+                        None => CancelAction::Deferred,
                     }
-                },
+                }
                 Some(Stage::Asked { .. }) => match downloads.remove(&(pane, id)) {
-                    Some(Stage::Asked { callback, .. }) => CancelAction::Asked(callback),
+                    Some(Stage::Asked {
+                        callback,
+                        interrupted,
+                    }) => CancelAction::Asked(callback, interrupted),
                     _ => CancelAction::Deferred,
                 },
                 None => CancelAction::Deferred,
@@ -454,9 +504,17 @@ pub fn decide(pane: PaneId, id: u32, decision: DownloadDecision) {
                             reason: "The download was cancelled.".to_owned(),
                         },
                     );
+                    maybe_close_retired(pane);
                 }
-                // Unrun, it cancels the download before it writes.
-                CancelAction::Asked(callback) => drop(callback),
+                // Unrun, it cancels the download before it writes; drop any
+                // pre-interrupted item callback outside the `DOWNLOADS` borrow.
+                CancelAction::Asked(callback, interrupted) => {
+                    drop(callback);
+                    if let Some((_, _, Some(item_callback))) = interrupted {
+                        item_callback.cancel();
+                    }
+                    maybe_close_retired(pane);
+                }
                 CancelAction::Deferred => {}
             }
         }

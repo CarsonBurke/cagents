@@ -489,6 +489,13 @@ pub struct Cagents {
     /// Pages' questions whether they may read the clipboard.
     #[cfg(target_os = "linux")]
     browser_clipboard: browser_clipboard::State,
+    /// Files the person is downloading or has downloaded from in-app browser
+    /// panes, surviving pane closes (#8120).
+    #[cfg(target_os = "linux")]
+    browser_downloads: browser_downloads::Downloads,
+    /// Window-owned handle to the CEF download bridge (#8120).
+    #[cfg(target_os = "linux")]
+    browser_downloads_handle: crate::browser::BrowserDownloadsHandle,
     /// The chrome popup shown as a surface of its own, if one is.
     #[cfg(target_os = "linux")]
     chrome_popup: chrome_popup::State,
@@ -1531,6 +1538,10 @@ impl Application for Cagents {
             #[cfg(target_os = "linux")]
             browser_clipboard: browser_clipboard::State::default(),
             #[cfg(target_os = "linux")]
+            browser_downloads: browser_downloads::Downloads::default(),
+            #[cfg(target_os = "linux")]
+            browser_downloads_handle: crate::browser::BrowserDownloadsHandle::live(),
+            #[cfg(target_os = "linux")]
             chrome_popup: chrome_popup::State::default(),
             #[cfg(target_os = "linux")]
             chrome_tip: chrome_tip::State::default(),
@@ -1871,6 +1882,13 @@ impl Application for Cagents {
             part!("update", self.update_subscription()),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
+            #[cfg(target_os = "linux")]
+            part!(
+                "browser downloads",
+                self.browser_downloads_handle
+                    .subscription()
+                    .map(|(id, update)| Message::BrowserDownloadEvent { id, update })
+            ),
             Subscription::run_with(
                 TerminalWakeSource(self.terminal_adoption.wake_rx.clone()),
                 terminal_wake_stream,
@@ -2280,6 +2298,8 @@ impl Application for Cagents {
             self.missing_checkout_banner(),
             self.automation_request_notice(),
             workspace,
+            #[cfg(target_os = "linux")]
+            self.browser_downloads_strip(),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2632,7 +2652,6 @@ fn spawn_browser(
             profile,
             driven,
             agent_connected: false,
-            downloads: browser_downloads::Downloads::default(),
             address_focused: false,
             address_error: false,
             cursor: None,

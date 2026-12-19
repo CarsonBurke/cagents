@@ -63,6 +63,10 @@ struct Pane {
     /// UI moves it elsewhere first.
     restore_scroll: Option<wire::Scroll>,
     closing: bool,
+    /// Retired from its UI card while active downloads finish; hidden, muted,
+    /// navigated to `about:blank`, and closed automatically once its last
+    /// active download ends or is cancelled (#8120).
+    retiring: bool,
     frames: Frames,
     /// Chromium draws its frames in software and the host shares them in
     /// memory, in `buffers`; otherwise the GPU draws them and the host
@@ -469,6 +473,11 @@ pub fn browser(pane: PaneId) -> Option<Browser> {
     with_host(|host| host.panes.get(&pane)?.browser.clone())
 }
 
+/// Whether `pane` has been retired from its UI card while its downloads finish.
+pub fn is_retiring(pane: PaneId) -> bool {
+    with_host(|host| host.panes.get(&pane).is_some_and(|state| state.retiring))
+}
+
 /// Handles one request on the message loop. `None` is the UI closing its end.
 pub fn handle(request: Option<Request>) {
     let Some(request) = request else {
@@ -481,6 +490,35 @@ pub fn handle(request: Option<Request>) {
     let Some(request) = hold_during_paste(request) else {
         return;
     };
+    // A retired pane exists solely to keep its active CEF downloads alive;
+    // ignore late UI, navigation, input, or PDF requests for it.
+    match &request {
+        Request::Navigate { pane, .. }
+        | Request::Back { pane }
+        | Request::Forward { pane }
+        | Request::Reload { pane, .. }
+        | Request::Stop { pane }
+        | Request::Resize { pane, .. }
+        | Request::SetHidden { pane, .. }
+        | Request::SetFocus { pane, .. }
+        | Request::Pointer { pane, .. }
+        | Request::Touch { pane, .. }
+        | Request::Wheel { pane, .. }
+        | Request::Key { pane, .. }
+        | Request::Ime { pane, .. }
+        | Request::Paste { pane, .. }
+        | Request::ContextMenu { pane, .. }
+        | Request::SetDriven { pane, .. }
+        | Request::SetConnected { pane, .. }
+        | Request::StartDownload { pane, .. }
+        | Request::FetchPdf { pane, .. }
+        | Request::CancelPdfFetch { pane, .. }
+            if is_retiring(*pane) =>
+        {
+            return;
+        }
+        _ => {}
+    }
     // An input method empties its preedit just before it commits; anything
     // else after the empty preedit ends the composition without text.
     match &request {
@@ -692,6 +730,7 @@ pub fn handle(request: Option<Request>) {
             }
         }
         Request::Close { pane } => close(pane),
+        Request::Retire { pane } => retire(pane),
         Request::ReleaseProfile { profile } => release_profile(&profile),
         Request::Ping { serial } => send(Event::Pong { serial }, Vec::new()),
         Request::FrameChecked { imported } => frame_checked(imported),
@@ -1668,6 +1707,7 @@ fn open(
                 pending_url: None,
                 restore_scroll: scroll.filter(|scroll| !scroll.is_origin()),
                 closing: false,
+                retiring: false,
                 frames: Frames::default(),
                 software,
                 targets: Vec::new(),
@@ -1798,7 +1838,7 @@ fn set_hidden(pane: PaneId, hidden: bool) {
     }
 }
 
-fn close(pane: PaneId) {
+pub fn close(pane: PaneId) {
     cancel_drag(pane, false);
     let browser = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
@@ -1810,6 +1850,55 @@ fn close(pane: PaneId) {
     // A browser not created yet closes in on_after_created.
     if let Some(browser) = browser {
         browser.close_browser(1);
+    }
+}
+
+/// Retires `pane` so its active downloads can finish after its UI card closes,
+/// or closes it immediately if no downloads remain under way (#8120).
+fn retire(pane: PaneId) {
+    if !crate::downloads::has_active(pane) {
+        close(pane);
+        return;
+    }
+    cancel_drag(pane, false);
+    crate::pdf_fetch::pane_closing(pane);
+    let retired = with_host(|host| {
+        let mut state = host.panes.remove(&pane)?;
+        if state.closing || state.retiring {
+            host.panes.insert(pane, state);
+            return None;
+        }
+        state.retiring = true;
+        state.hidden = true;
+        state.focused = false;
+        state.pending_url = None;
+        state.restore_scroll = None;
+        state.menu = None;
+        state.held = None;
+        state.pastes.clear();
+        state.read = None;
+        state.input = Input::default();
+        let pool = release_targets(host, &mut state);
+        let browser = state.browser.clone();
+        host.panes.insert(pane, state);
+        Some((pool, browser))
+    });
+    let Some((pool, browser)) = retired else {
+        return;
+    };
+    if let Some(pool) = pool {
+        send(Event::PoolRetired { pane, pool }, Vec::new());
+    }
+    dismiss_dialog(pane);
+    if let Some(browser) = browser {
+        if let Some(host) = browser.host() {
+            host.set_audio_muted(1);
+            host.set_focus(0);
+            host.was_hidden(1);
+        }
+        if let Some(frame) = browser.main_frame() {
+            frame.load_url(Some(&CefString::from("about:blank")));
+        }
     }
 }
 
@@ -2649,6 +2738,9 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
     let software = with_host(|host| {
         host.accelerated = true;
         let state = host.panes.get_mut(&pane)?;
+        if state.retiring {
+            return None;
+        }
         state.painted = true;
         Some(state.software)
     });
@@ -3414,6 +3506,10 @@ pub fn painted_in_memory(pane: PaneId, popup: bool, dirty: &[Rect], frame: &Pixe
     let dirty: Vec<wire::Rect> = dirty.iter().map(wire_rect).collect();
     let repaint = with_host(|host| {
         let mut state = host.panes.remove(&pane)?;
+        if state.retiring {
+            host.panes.insert(pane, state);
+            return None;
+        }
         // Chromium paints in software a browser that asked for GPU frames
         // when its GPU compositing is off: the pane goes on in memory, from
         // whichever of its widgets paints first.

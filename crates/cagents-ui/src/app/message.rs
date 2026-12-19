@@ -514,7 +514,12 @@ pub enum Message {
     #[cfg(target_os = "linux")]
     BrowserDocument(CardId, browser_document::Action),
     #[cfg(target_os = "linux")]
-    BrowserDownload(CardId, browser_downloads::Action),
+    BrowserDownload(browser_downloads::Action),
+    #[cfg(target_os = "linux")]
+    BrowserDownloadEvent {
+        id: crate::browser::DownloadId,
+        update: crate::browser::DownloadUpdate,
+    },
     #[cfg(target_os = "linux")]
     BrowserDocumentOpened(Result<(), String>),
     #[cfg(target_os = "linux")]

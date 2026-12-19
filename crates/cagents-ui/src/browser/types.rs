@@ -424,6 +424,12 @@ pub enum DownloadUpdate {
     Refused {
         name: String,
     },
+    /// A `"Try again"` retry for a failed download was accepted by a live
+    /// person browser pane and will start under a new [`DownloadId`].
+    RetryStarted,
+    /// A `"Try again"` retry for a failed download could not start because no
+    /// live person browser pane was open when the engine handled it.
+    RetryUnavailable,
 }
 
 impl DownloadUpdate {
@@ -432,7 +438,11 @@ impl DownloadUpdate {
     pub(crate) fn is_edge(&self) -> bool {
         matches!(
             self,
-            Self::Started { .. } | Self::Finished { .. } | Self::Failed { .. }
+            Self::Started { .. }
+                | Self::Finished { .. }
+                | Self::Failed { .. }
+                | Self::RetryStarted
+                | Self::RetryUnavailable
         )
     }
 }
@@ -521,11 +531,6 @@ pub enum BrowserEvent {
     /// (`basic`) and the person hasn't been told yet. Only CEF says so, and
     /// never for agents' in-memory profiles.
     CookiesWithoutKeyring,
-    /// A download of the person's page. Only CEF has them.
-    Download {
-        id: DownloadId,
-        update: DownloadUpdate,
-    },
     /// Progress or outcome of an agent pane's host-side PDF fetch. Only CEF
     /// has them.
     PdfFetch {

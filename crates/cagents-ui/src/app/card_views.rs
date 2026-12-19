@@ -587,7 +587,7 @@ impl Cagents {
                 // The page's context menu is a popup of its own; a press in
                 // the window closes it, and only closes it on the page.
                 let page = crate::ui_controls::menu_anchor(page, self.browser_menu_close(id));
-                let page = match &browser.document {
+                match &browser.document {
                     Some(document) => iced::widget::stack![
                         page,
                         self.browser_document_view(id, document)
@@ -595,15 +595,6 @@ impl Cagents {
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
-                    None => page,
-                };
-                // The page's surface draws over anything laid over it, so
-                // the downloads take a row of their own beneath it.
-                match self.browser_downloads_view(id, &browser.downloads) {
-                    Some(downloads) => widget::column::with_children(vec![page, downloads])
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into(),
                     None => page,
                 }
             }

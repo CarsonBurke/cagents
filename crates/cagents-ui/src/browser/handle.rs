@@ -59,14 +59,6 @@ pub(crate) enum Command {
         id: u64,
         command: super::ContextMenuCommand,
     },
-    Download {
-        id: super::DownloadId,
-        decision: super::DownloadDecision,
-    },
-    /// Downloads `url` again, as the person asked.
-    RetryDownload {
-        url: String,
-    },
     /// Fetches an agent pane's PDF inside the CEF host using the pane's own
     /// request context.
     FetchPdf {
@@ -409,10 +401,6 @@ enum EventKind {
     Lifecycle,
     Refused,
     AgentConnected,
-    /// How far one download has got, by its id.
-    Download(super::DownloadId),
-    /// A download refused at the concurrent cap.
-    DownloadRefused,
     /// Progress of one agent PDF fetch.
     PdfFetch(u64),
 }
@@ -430,13 +418,6 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::Error(_) => Some(EventKind::Error),
         BrowserEvent::Refused { .. } => Some(EventKind::Refused),
         BrowserEvent::AgentConnected(_) => Some(EventKind::AgentConnected),
-        BrowserEvent::Download {
-            update: super::DownloadUpdate::Refused { .. },
-            ..
-        } => Some(EventKind::DownloadRefused),
-        BrowserEvent::Download { id, update } if !update.is_edge() => {
-            Some(EventKind::Download(*id))
-        }
         BrowserEvent::PdfFetch { job, update } if !update.is_edge() => {
             Some(EventKind::PdfFetch(*job))
         }
@@ -504,13 +485,9 @@ impl EventBus {
             return true;
         }
 
-        // A download's start and end are never dropped: its row would wait
-        // for them forever. There are at most two for each download, and a
-        // pane has only so many under way, and the person agrees to any
-        // more the page starts by itself.
-        if matches!(&event, BrowserEvent::Download { update, .. } if update.is_edge())
-            || matches!(&event, BrowserEvent::PdfFetch { update, .. } if update.is_edge())
-        {
+        // A PDF fetch's terminal edges are never dropped: its viewer would
+        // otherwise stay loading forever.
+        if matches!(&event, BrowserEvent::PdfFetch { update, .. } if update.is_edge()) {
             queue.push_back(event);
             drop(queue);
             let _ = self.wake_tx.try_send(());
@@ -779,20 +756,6 @@ impl BrowserHandle {
         self.mailbox.send(Command::ContextMenu { id, command })
     }
 
-    /// Where download `id` goes, or that it stops.
-    pub fn decide_download(
-        &self,
-        id: super::DownloadId,
-        decision: super::DownloadDecision,
-    ) -> Result<(), BrowserError> {
-        self.mailbox.send(Command::Download { id, decision })
-    }
-
-    /// Downloads `url` again in the page, as the person asked.
-    pub fn retry_download(&self, url: String) -> Result<(), BrowserError> {
-        self.mailbox.send(Command::RetryDownload { url })
-    }
-
     /// Fetches an agent pane's PDF inside the CEF host into `path`.
     pub fn fetch_pdf(
         &self,
@@ -823,19 +786,6 @@ impl BrowserHandle {
             .filter_map(|command| match command {
                 Command::FetchPdf { job, path, .. } => Some((job, Some(path))),
                 Command::CancelPdfFetch { job } => Some((job, None)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The download decisions sent to the page so far, in order.
-    #[cfg(test)]
-    pub(crate) fn sent_download_decisions(
-        &self,
-    ) -> Vec<(super::DownloadId, super::DownloadDecision)> {
-        std::iter::from_fn(|| self.mailbox.try_recv())
-            .filter_map(|command| match command {
-                Command::Download { id, decision } => Some((id, decision)),
                 _ => None,
             })
             .collect()
@@ -1616,88 +1566,6 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_keeps_every_download_s_start_and_end_and_its_latest_progress() {
-        use super::super::{DownloadId, DownloadUpdate};
-        let events = EventBus::new();
-        // Requests nothing replaces fill the queue.
-        for sequence in 0..EVENT_CAPACITY {
-            events.semantic(BrowserEvent::Delegate(
-                super::super::DelegateRequest::ClipboardRead {
-                    id: DelegateRequestId(sequence as u64),
-                },
-            ));
-        }
-        let download = |id, update| BrowserEvent::Download {
-            id: DownloadId::fixture(id),
-            update,
-        };
-        assert!(events.semantic(download(
-            1,
-            DownloadUpdate::Started {
-                name: "report.zip".into(),
-                url: "https://example.test/report.zip".into(),
-                total: None,
-                unasked: false,
-            },
-        )));
-        for received in [10, 20, 30] {
-            events.semantic(download(
-                1,
-                DownloadUpdate::Progress {
-                    received,
-                    total: None,
-                },
-            ));
-        }
-        assert!(events.semantic(download(
-            1,
-            DownloadUpdate::Finished {
-                path: "/cache/report.zip".into(),
-                bytes: 30,
-            },
-        )));
-
-        let downloads = std::iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|event| match event {
-                BrowserEvent::Download { id, update } => Some((id, update)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            matches!(
-                downloads.as_slice(),
-                [
-                    (_, DownloadUpdate::Started { .. }),
-                    (_, DownloadUpdate::Finished { bytes: 30, .. }),
-                ]
-            ),
-            "{downloads:?}"
-        );
-    }
-
-    #[test]
-    fn repeated_download_refusals_coalesce_to_the_latest() {
-        use super::super::{DownloadId, DownloadUpdate};
-        let events = EventBus::new();
-        for (id, name) in [(1, "a.zip"), (2, "b.zip"), (3, "c.zip")] {
-            assert!(events.semantic(BrowserEvent::Download {
-                id: DownloadId::fixture(id),
-                update: DownloadUpdate::Refused { name: name.into() },
-            }));
-        }
-        let refused = std::iter::from_fn(|| events.try_recv().ok())
-            .map(|event| match event {
-                BrowserEvent::Download {
-                    update: DownloadUpdate::Refused { name },
-                    ..
-                } => name,
-                other => panic!("{other:?}"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(refused, ["c.zip"]);
-    }
-
-    #[test]
     fn pdf_fetch_progress_coalesces_and_completion_edges_survive_a_full_queue() {
         use super::super::PdfFetchUpdate;
         let events = EventBus::new();
@@ -1758,33 +1626,6 @@ mod tests {
             })
             .collect();
         assert_eq!(progress, [30]);
-    }
-
-    #[test]
-    fn a_download_s_progress_is_replaced_in_place_by_its_own_alone() {
-        use super::super::{DownloadId, DownloadUpdate};
-        let events = EventBus::new();
-        let progress = |id, received| BrowserEvent::Download {
-            id: DownloadId::fixture(id),
-            update: DownloadUpdate::Progress {
-                received,
-                total: None,
-            },
-        };
-        for received in [1, 2, 3] {
-            assert!(events.semantic(progress(1, received)));
-            assert!(events.semantic(progress(2, received * 10)));
-        }
-        let queued = std::iter::from_fn(|| events.try_recv().ok())
-            .map(|event| match event {
-                BrowserEvent::Download {
-                    update: DownloadUpdate::Progress { received, .. },
-                    ..
-                } => received,
-                other => panic!("{other:?}"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(queued, [3, 30]);
     }
 
     #[test]
