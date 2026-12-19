@@ -6,8 +6,9 @@
 //!
 //! An agent opens files where it could rename the channel: its own, one
 //! showing a pane it controls, or any with Full approvals. The file must
-//! lie inside the channel's worktree, as its real path, past every symbolic
-//! link, lies. The edit is the `Insert` or `Update` a window would send, and
+//! lie, as its real path past every symbolic link, in a checkout of the
+//! channel's project: its main checkout or one of its worktrees, which the
+//! pane then shows. The edit is the `Insert` or `Update` a window would send, and
 //! every window applies it as it applies one of its own.
 use super::{
     super::agent_execution::terminals::{self, Mover, Reach},
@@ -82,11 +83,7 @@ fn open_once(
             "Channel {id} shows no pane of this session or the terminals and agents it started, so this agent can't open files in it. Open the file in your own channel, or message a session there with `cagents send`"
         )
     })?;
-    let worktree = channel
-        .checkout
-        .clone()
-        .unwrap_or_else(|| crate::workspace_model::primary_checkout(&channel.repository).into());
-    let (file, relative) = confine(&request.path, &worktree)?;
+    let (file, worktree, relative) = confine(&request.path, &checkouts(channel))?;
     let scope = Scope::Channel(channel.id);
     let view = model.views.iter().find(|view| view.scope == scope);
     let reveal = request.line.map(|line| LineReveal {
@@ -228,7 +225,7 @@ fn destination<'a>(
         }
         (None, []) => {
             return Err(refused(
-                "Your session has no saved pane in a channel yet, so the file has nowhere to open beside it. Name a channel with `--channel CHANNEL`",
+                "Your session has no pane in a channel, so the file has nowhere to open beside it. Name a channel with `--channel CHANNEL`",
             ));
         }
         (None, _) => {
@@ -285,33 +282,70 @@ fn shows_file(pane: &Pane, file: &Path) -> bool {
         .is_some_and(|shown| shown == file)
 }
 
-/// `path` as the real file it names inside `worktree`, and relative to it.
-fn confine(path: &Path, worktree: &Path) -> Result<(PathBuf, PathBuf), ProtocolError> {
-    let shown = path.display();
-    let root = std::fs::canonicalize(worktree).map_err(|_| {
-        refused(format!(
-            "The channel's worktree {} is missing, so no file opens there",
-            worktree.display()
+/// The checkouts of the channel's project a file opens from, canonical: the
+/// channel's own, the project's main checkout and its linked worktrees, so an
+/// agent working in a worktree of its own opens its own copy of a file.
+fn checkouts(channel: &ModelChannel) -> Vec<PathBuf> {
+    let mut checkouts = channel
+        .checkout
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([crate::workspace_model::primary_checkout(
+            &channel.repository,
+        )])
+        .filter_map(|checkout| std::fs::canonicalize(checkout).ok())
+        .chain(crate::workspace_model::linked_worktrees(
+            &channel.repository,
         ))
-    })?;
-    let file = std::fs::canonicalize(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            refused(format!(
-                "There is no file at {shown}. Check the path; a relative path is read from the current directory"
-            ))
-        } else {
-            refused(format!("Can't read {shown}: {error}"))
+        .collect::<Vec<_>>();
+    checkouts.sort();
+    checkouts.dedup();
+    checkouts
+}
+
+/// `path` as the real file it names in one of `checkouts`, the checkout
+/// holding it most closely, and the file relative to that checkout.
+///
+/// Outside them it says only that the path isn't the project's, without
+/// whether anything is there or where a link leads, so the request tells a
+/// caller nothing about files beyond the project.
+fn confine(
+    path: &Path,
+    checkouts: &[PathBuf],
+) -> Result<(PathBuf, PathBuf, PathBuf), ProtocolError> {
+    let shown = path.display();
+    if checkouts.is_empty() {
+        return Err(refused(
+            "This channel's project isn't on this computer any more, so no file opens there",
+        ));
+    }
+    let outside = || {
+        refused(format!(
+            "{shown} isn't a file of this channel's project, so it can't open in a pane there. Open a file in the project or one of its worktrees"
+        ))
+    };
+    let within = |path: &Path| {
+        checkouts
+            .iter()
+            .filter(|checkout| path.starts_with(checkout))
+            .max_by_key(|checkout| checkout.components().count())
+    };
+    let file = match std::fs::canonicalize(path) {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && within(&lexically_normal(path)).is_some() =>
+        {
+            return Err(refused(format!(
+                "There is no file at {shown}. Check the path; a relative path is read from your current directory"
+            )));
         }
-    })?;
+        Err(_) => return Err(outside()),
+    };
+    let checkout = within(&file).ok_or_else(outside)?.clone();
     let relative = file
-        .strip_prefix(&root)
-        .map_err(|_| {
-            refused(format!(
-                "{shown} leads to {}, outside this channel's worktree {}, so it can't open in a pane there. Open a file inside the worktree",
-                file.display(),
-                worktree.display()
-            ))
-        })?
+        .strip_prefix(&checkout)
+        .expect("the checkout holds the file")
         .to_path_buf();
     let metadata = std::fs::metadata(&file)
         .map_err(|error| refused(format!("Can't read {shown}: {error}")))?;
@@ -320,8 +354,24 @@ fn confine(path: &Path, worktree: &Path) -> Result<(PathBuf, PathBuf), ProtocolE
             "{shown} is a folder. Name a file inside it"
         )));
     }
-    if !metadata.is_file() || relative.as_os_str().is_empty() {
+    if !metadata.is_file() {
         return Err(refused(format!("{shown} isn't a file an editor can open")));
     }
-    Ok((file, relative))
+    Ok((file, checkout, relative))
+}
+
+/// `path` with its `.` and `..` components resolved by name alone.
+fn lexically_normal(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            component => normal.push(component),
+        }
+    }
+    normal
 }

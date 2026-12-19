@@ -7228,6 +7228,7 @@ fn a_new_line_for_an_open_editor_keeps_its_unsaved_document() {
     let runtime = Box::new(runtime);
     let viewer = std::ptr::from_ref::<RepositoryRuntime>(&runtime);
     app.cards.insert(pane.id, CardRuntime::Repository(runtime));
+    assert_ne!(app.workspace.focused(), Some(pane.id));
 
     let reveal = crate::model::LineReveal {
         line: 2,
@@ -7246,12 +7247,28 @@ fn a_new_line_for_an_open_editor_keeps_its_unsaved_document() {
     assert_eq!(runtime.descriptor.reveal, Some(reveal));
     assert_eq!(
         app.card_state(pane.id).unwrap().kind,
-        CardKind::Repository(revealed)
+        CardKind::Repository(revealed.clone())
     );
     assert!(
         app.notices.recent().next().is_none(),
         "a line to show is no change for the person to review"
     );
+
+    // While the person types in it, the cursor stays where they are.
+    let _ = app.workspace.focus_without_scrolling(pane.id);
+    assert_eq!(app.workspace.focused(), Some(pane.id));
+    let mut again = revealed;
+    again.reveal = Some(crate::model::LineReveal {
+        line: 1,
+        request: uuid::Uuid::new_v4(),
+    });
+    view.panes[0].kind = CardKind::Repository(again.clone());
+    drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&pane.id) else {
+        panic!("the editor pane must stay attached");
+    };
+    assert_eq!(runtime.cursor_position().map(|at| at.line), Some(1));
+    assert_eq!(runtime.descriptor.reveal, again.reveal);
 }
 
 #[test]

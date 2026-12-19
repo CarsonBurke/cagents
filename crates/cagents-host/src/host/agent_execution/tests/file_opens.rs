@@ -222,17 +222,14 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     assert_eq!(model().sequence, before);
     assert_eq!(strip(home).len(), 4);
 
-    // Only files inside the channel's worktree, by their real path.
+    // Only files of the channel's project, by their real path. Outside it
+    // the refusal says nothing of what is there.
+    let outside = "isn't a file of this channel's project";
     for (path, expected) in [
-        (root.join("secret.txt"), "outside this channel's worktree"),
-        (
-            project.join("escape.txt"),
-            "outside this channel's worktree",
-        ),
-        (
-            project.join("src/../../secret.txt"),
-            "outside this channel's worktree",
-        ),
+        (root.join("secret.txt"), outside),
+        (root.join("missing.txt"), outside),
+        (project.join("escape.txt"), outside),
+        (project.join("src/../../secret.txt"), outside),
         (project.join("src"), "is a folder"),
         (project.join("src/missing.rs"), "There is no file at"),
         ("src/lib.rs".into(), "absolute path"),
@@ -242,6 +239,10 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
             ProtocolErrorCode::InvalidRequest,
         );
         assert!(message.contains(expected), "{path:?}: {message}");
+        // Nor where a link leads.
+        if path.ends_with("escape.txt") {
+            assert!(!message.contains("secret"), "{message}");
+        }
     }
     let message = refused(
         open_as(AGENT, &project.join("src/lib.rs"), Some(0), None),
@@ -290,4 +291,36 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
         ProtocolErrorCode::InvalidRequest,
     );
     assert!(message.contains("No open channel"), "{message}");
+
+    // In a Git project, a file of a linked worktree, such as an agent's own,
+    // opens in that worktree rather than the main checkout.
+    let checkout = crate::workspace_model::CheckoutFixture::new();
+    std::fs::write(checkout.main.join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(checkout.linked.join("feature.rs"), "fn feature() {}\n").unwrap();
+    let git = ChannelId::new();
+    edit_as(
+        USER,
+        ModelEdit::CreateChannel {
+            id: git,
+            repository: checkout.repository.clone(),
+            title: "Git".into(),
+            title_source: ChannelTitleSource::Prompt,
+            checkout: None,
+        },
+    )
+    .unwrap();
+    for (path, worktree, relative) in [
+        (
+            checkout.linked.join("feature.rs"),
+            &checkout.linked,
+            "feature.rs",
+        ),
+        (checkout.main.join("main.rs"), &checkout.main, "main.rs"),
+    ] {
+        let opened = open_as(AGENT, &path, Some(1), Some(git)).unwrap();
+        let view = editor(&opened.pane);
+        assert_eq!(&view.worktree, worktree);
+        assert_eq!(view.repository, checkout.repository);
+        assert_eq!(view.selected_file.as_deref(), Some(Path::new(relative)));
+    }
 }

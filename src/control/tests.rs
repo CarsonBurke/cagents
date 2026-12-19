@@ -3840,7 +3840,11 @@ fn an_untagged_daemon_error_fails_the_pending_request_with_its_reason() {
 
 #[test]
 fn an_older_daemon_is_sent_no_file_to_open() {
-    let protocol = terminal::ipc::FILE_OPENS - 1;
+    // The newest released daemon this client still connects to.
+    let protocol = crate::update::source::protocols()
+        .filter(|&protocol| protocol < terminal::ipc::FILE_OPENS)
+        .max()
+        .expect("a released daemon from before file opens");
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
         let connect: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();

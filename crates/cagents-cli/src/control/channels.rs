@@ -247,7 +247,7 @@ pub(super) fn remove_agent_name(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running daemon is older than this command. Restart cagents to update it",
+                "The running daemon is older than this command. Ask the person to restart cagents to update it",
             )
         })?;
     let (command, which) = match target {
@@ -299,12 +299,9 @@ fn open_file(
         };
         format!("Opened {file}{at} in a pane {place}.")
     } else if let Some(line) = line {
-        format!(
-            "{file} was already open in pane {}; it now shows line {line} there.",
-            opened.pane.id
-        )
+        format!("{file} was already open there; it now shows line {line}.")
     } else {
-        format!("{file} was already open in pane {}.", opened.pane.id)
+        format!("{file} was already open there.")
     };
     Ok(CommandOutput {
         command: "pane.open",
@@ -464,7 +461,7 @@ fn versioned_refusal(error: ControlError) -> AppError {
     match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running daemon is older than this command. Restart cagents to update it",
+            "The running daemon is older than this command. Ask the person to restart cagents to update it",
         ),
         error => refusal(error),
     }
@@ -1536,6 +1533,11 @@ mod tests {
             target(&["pane", "open", "src/lib.rs:120"]),
             ("src/lib.rs".into(), Some(120), None)
         );
+        // A compiler's `PATH:LINE:COLUMN` opens at the line.
+        assert_eq!(
+            target(&["pane", "open", "src/lib.rs:120:5"]),
+            ("src/lib.rs".into(), Some(120), None)
+        );
         // Only digits after the last colon are a line.
         assert_eq!(
             target(&["pane", "open", "notes:draft.md"]),
@@ -1609,10 +1611,9 @@ mod tests {
         let output = open_file(&mut client, "/elsewhere".as_ref(), target, Some(to)).unwrap();
         drop(client);
         server.join().unwrap();
-        let pane = output.data["pane"].as_str().unwrap().to_owned();
         assert_eq!(
             output.human,
-            format!("src/lib.rs was already open in pane {pane}; it now shows line 120 there.")
+            "src/lib.rs was already open there; it now shows line 120."
         );
 
         let served = model.clone();

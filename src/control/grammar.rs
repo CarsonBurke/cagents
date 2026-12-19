@@ -953,7 +953,8 @@ pub enum PaneCommand {
     )]
     Open {
         /// The file, relative to the current directory, with an optional
-        /// line: `src/main.rs` or `src/main.rs:120`.
+        /// line: `src/main.rs`, `src/main.rs:120` or `src/main.rs:120:5`,
+        /// whose column is ignored.
         #[arg(value_parser = parse_file_target)]
         target: FileTarget,
         /// Open it in this channel rather than the one showing your pane.
@@ -969,8 +970,9 @@ pub struct FileTarget {
     pub line: Option<std::num::NonZeroU32>,
 }
 
-/// `PATH` or `PATH:LINE`. A path that itself ends in a colon and digits is
-/// read as the file when it exists.
+/// `PATH`, `PATH:LINE` or `PATH:LINE:COLUMN`, as compilers and searches
+/// print a place; the column is dropped. A path that itself ends in a colon
+/// and digits is read as the file when it exists.
 fn parse_file_target(value: &str) -> Result<FileTarget, String> {
     if value.trim().is_empty() {
         return Err("name a file to open".to_owned());
@@ -979,15 +981,25 @@ fn parse_file_target(value: &str) -> Result<FileTarget, String> {
         path: PathBuf::from(value),
         line: None,
     };
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     let Some((path, line)) = value.rsplit_once(':') else {
         return Ok(whole);
     };
-    if path.is_empty() || line.is_empty() || !line.bytes().all(|byte| byte.is_ascii_digit()) {
+    if path.is_empty() || !number(line) {
         return Ok(whole);
     }
     if std::path::Path::new(value).exists() {
         return Ok(whole);
     }
+    // `PATH:LINE:COLUMN`, unless `PATH:LINE` names a file.
+    let (path, line) = match path.rsplit_once(':') {
+        Some((file, row))
+            if !file.is_empty() && number(row) && !std::path::Path::new(path).exists() =>
+        {
+            (file, row)
+        }
+        _ => (path, line),
+    };
     let line = line
         .parse::<std::num::NonZeroU32>()
         .map_err(|_| format!("line {line} doesn't exist; lines count from 1"))?;

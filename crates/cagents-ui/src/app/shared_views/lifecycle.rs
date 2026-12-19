@@ -24,15 +24,23 @@ impl Cagents {
     /// loads, as a link to the line does: without taking the keyboard from
     /// whatever has it. The descriptor the pane publishes keeps the request,
     /// so this window never asks the others for it again.
+    ///
+    /// A pane the person is typing in, with the keyboard and edits not yet
+    /// saved, keeps its cursor: moving it would put their next keystrokes on
+    /// the agent's line.
     pub(super) fn reveal_line(
         &mut self,
         card: CardId,
         reveal: crate::model::LineReveal,
     ) -> Task<Message> {
+        let typing = self.workspace.focused() == Some(card);
         let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
         runtime.descriptor.reveal = Some(reveal);
+        if typing && runtime.is_dirty() {
+            return Task::none();
+        }
         repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)))
     }
 
