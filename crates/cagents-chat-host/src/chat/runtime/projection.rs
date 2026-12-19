@@ -283,6 +283,7 @@ pub(super) fn apply_projected_event(
             state.error = None;
             state.read_only_reason = None;
             state.plan.clear();
+            state.plan_turn = None;
             state.permission_mode = None;
             state.permissions = None;
             state.permission_denials.clear();
@@ -310,7 +311,15 @@ pub(super) fn apply_projected_event(
         }
         Event::OpeningTitle(title) => state.opening_title = Some(title),
         Event::OpeningHistoryComplete => {}
-        Event::Plan { steps } => state.plan = steps,
+        Event::Plan { steps } => {
+            if steps.is_empty() {
+                state.plan.clear();
+                state.plan_turn = None;
+            } else if state.plan != steps {
+                state.plan = steps;
+                state.plan_turn = Some(state.turn_generation);
+            }
+        }
         // About the account rather than the conversation: `step` forwards it
         // to the surfaces before the store, so it never reaches a snapshot.
         Event::AccountUsage(_)

@@ -128,12 +128,13 @@ impl Runtime {
     }
 
     /// Note the turn in which `snapshot`'s plan changed, returning whether the
-    /// installed snapshot's plan was pinned. A plan first seen, restored with
-    /// the conversation or published while this window was away, counts as
-    /// the current turn's.
+    /// installed snapshot's plan was pinned. Uses the host's `plan_turn` when
+    /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
         let pinned = view::pinned_plan(&self.snapshot, self.plan_turn).is_some();
-        if snapshot.plan != self.snapshot.plan {
+        if let Some(turn) = snapshot.plan_turn {
+            self.plan_turn = turn;
+        } else if snapshot.plan != self.snapshot.plan {
             self.plan_turn = snapshot.turn_generation;
         }
         pinned

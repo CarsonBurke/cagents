@@ -39478,6 +39478,49 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
     assert_eq!(runtime.plan_shown(), None, "it ended without doing so");
 }
 
+/// Reopening a pane or restarting the UI receives the host's `plan_turn` on
+/// the first snapshot, so an earlier turn's finished plan stays hidden and an
+/// earlier turn's unfinished plan does not spin as the current turn's work.
+#[test]
+fn a_reopened_pane_honors_the_hosts_plan_turn() {
+    use chat::PlanState::{Active, Done};
+    let steps = |states: &[chat::PlanState]| {
+        states
+            .iter()
+            .enumerate()
+            .map(|(index, status)| chat::PlanStep {
+                text: format!("Step {index}"),
+                status: *status,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // A finished plan from turn 1 does not come back when reopening on turn 2.
+    let (mut reopened_finished, handle) = live_runtime(Provider::Codex, Vec::new());
+    publish_runtime(&mut reopened_finished, &handle, |snapshot| {
+        snapshot.turn_generation = 2;
+        snapshot.busy = false;
+        snapshot.plan = steps(&[Done, Done]);
+        snapshot.plan_turn = Some(1);
+    });
+    assert_eq!(reopened_finished.plan_shown(), None);
+
+    // An unfinished plan from turn 1 stays visible without spinning while turn
+    // 2 runs, and hides once turn 2 finishes without touching it.
+    let (mut reopened_active, handle) = live_runtime(Provider::Codex, Vec::new());
+    publish_runtime(&mut reopened_active, &handle, |snapshot| {
+        snapshot.turn_generation = 2;
+        snapshot.busy = true;
+        snapshot.plan = steps(&[Done, Active]);
+        snapshot.plan_turn = Some(1);
+    });
+    assert_eq!(reopened_active.plan_shown(), Some(false));
+    publish_runtime(&mut reopened_active, &handle, |snapshot| {
+        snapshot.busy = false;
+    });
+    assert_eq!(reopened_active.plan_shown(), None);
+}
+
 /// Live elapsed times update inside their own widgets rather than through a
 /// 1 Hz app-level `Action::Tick` subscription, while the 15s automation-due
 /// tick stays active when an inspector lists upcoming scheduled runs.

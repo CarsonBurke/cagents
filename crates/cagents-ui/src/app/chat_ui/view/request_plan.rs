@@ -253,9 +253,10 @@ pub(super) const PLAN_MARKER: f32 = design::LEADING_ICON_SIZE as f32;
 /// an ellipsis, so one long step does not push the rest out of the card.
 pub(super) const PLAN_STEP_LINES: usize = 2;
 
-/// Whether `snapshot`'s plan, last changed in turn `plan_turn` (as
-/// `turn_generation` counts turns), is pinned over the conversation, and if so
-/// whether the agent is at work on its step in hand.
+/// Whether `snapshot`'s plan, last changed in `snapshot.plan_turn` (falling
+/// back to `fallback_plan_turn` for older daemons, as `turn_generation` counts
+/// turns), is pinned over the conversation, and if so whether the agent is at
+/// work on its step in hand.
 ///
 /// The plan is pinned through the turn that last changed it. Only that turn
 /// is at work on its step in hand: a later one may be about anything else
@@ -265,12 +266,13 @@ pub(super) const PLAN_STEP_LINES: usize = 2;
 /// it.
 pub(in crate::app::chat_ui) fn pinned_plan(
     snapshot: &chat::Snapshot,
-    plan_turn: u64,
+    fallback_plan_turn: u64,
 ) -> Option<bool> {
     let plan = snapshot.plan.as_slice();
     if plan.is_empty() {
         return None;
     }
+    let plan_turn = snapshot.plan_turn.unwrap_or(fallback_plan_turn);
     let current = plan_turn == snapshot.turn_generation;
     let finished = plan.iter().all(|step| step.status == chat::PlanState::Done);
     let resumable = !finished
