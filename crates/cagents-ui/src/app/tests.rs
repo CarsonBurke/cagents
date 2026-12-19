@@ -10349,12 +10349,12 @@ fn pane_clone_preserves_explicit_titles_across_later_process_reports() {
         let _ = app.update_chrome(chrome_ui::Action::RenameChanged("Release review".into()));
         let _ = app.update_chrome(chrome_ui::Action::RenameSubmit);
         app.chrome_ui.tabs_focus = Some(source);
-        let before_clone = app.settings_save_generation;
+        let before_clone = app.settings_persistence.save_generation;
         let _ = app.clone_focused_pane();
         let cloned = app.workspace.focused().unwrap();
         assert_ne!(cloned, source);
         assert_eq!(app.chrome_ui.tabs_focus, Some(cloned));
-        assert!(app.settings_save_generation > before_clone);
+        assert!(app.settings_persistence.save_generation > before_clone);
         // The copy keeps its own title beneath the name, not the name.
         assert_ne!(app.card_state(cloned).unwrap().title, "Release review");
         assert_eq!(app.chrome_ui.user_titles[&cloned], "Release review");
@@ -10388,7 +10388,7 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
         app.active_workspace_destination(),
     ));
     app.chrome_ui.tabs_focus = Some(source);
-    let before_reopen = app.settings_save_generation;
+    let before_reopen = app.settings_persistence.save_generation;
     let _ = app.run_workspace_command(
         workspace_widget::GlobalShortcut::ReopenPane,
         keyboard::Modifiers::empty(),
@@ -10396,7 +10396,7 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
     let reopened = app.workspace.focused().unwrap();
     assert_ne!(reopened, source);
     assert_eq!(app.chrome_ui.tabs_focus, Some(reopened));
-    assert!(app.settings_save_generation > before_reopen);
+    assert!(app.settings_persistence.save_generation > before_reopen);
     assert!(app.recently_closed.is_empty());
     assert_eq!(app.chrome_ui.user_titles[&reopened], "Release logs");
     assert_ne!(app.card_state(reopened).unwrap().title, "Release logs");
@@ -13572,7 +13572,7 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
     );
     for (shown, expected) in [(true, Hidden), (false, Expanded), (true, Hidden)] {
         assert_eq!(app.settings.sidebar_worktrees.shows_checkouts(), shown);
-        let generation = app.settings_save_generation;
+        let generation = app.settings_persistence.save_generation;
         drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
         assert_eq!(app.settings.sidebar_worktrees, expected);
         assert_eq!(
@@ -13586,7 +13586,7 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
             "a hidden default wins over the project's own mode, which then applies again"
         );
         assert!(
-            app.settings_save_generation > generation,
+            app.settings_persistence.save_generation > generation,
             "the toggle saves"
         );
     }
@@ -13636,7 +13636,7 @@ fn sidebar_checkouts_wait_for_their_experiment() {
         external.set_experiment(settings::Experiment::SidebarCheckouts, experiment);
         settings::save(&path, &external).unwrap();
         drop(app.update(Message::SharedPreferencesObserved {
-            generation: app.settings_ack_generation,
+            generation: app.settings_persistence.ack_generation,
             settings: Box::new(external),
         }));
     };
@@ -13650,7 +13650,7 @@ fn sidebar_checkouts_wait_for_their_experiment() {
             .contains(GlobalShortcut::ToggleCheckouts),
         "a chord bound to it reaches the pane"
     );
-    let generation = app.settings_save_generation;
+    let generation = app.settings_persistence.save_generation;
     drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
     drop(
         app.update(Message::Sidebar(SidebarAction::SetWorktreeDisplay {
@@ -13663,7 +13663,10 @@ fn sidebar_checkouts_wait_for_their_experiment() {
         app.settings.sidebar_worktree_overrides.get(&project),
         Some(&Expanded)
     );
-    assert_eq!(app.settings_save_generation, generation, "nothing saves");
+    assert_eq!(
+        app.settings_persistence.save_generation, generation,
+        "nothing saves"
+    );
 
     observe(&mut app, true);
     assert_eq!(app.sidebar_state.worktree_display(project), Expanded);
@@ -13765,7 +13768,7 @@ fn candidates_go_entirely_while_turned_off() {
         external.set_candidates_enabled(enabled);
         settings::save(&path, &external).unwrap();
         drop(app.update(Message::SharedPreferencesObserved {
-            generation: app.settings_ack_generation,
+            generation: app.settings_persistence.ack_generation,
             settings: Box::new(external),
         }));
     };
@@ -13830,7 +13833,7 @@ fn sidebar_preferences_observed_after_local_save_can_reset_external_override() {
         .insert(project, settings::SidebarWorktrees::Expanded);
     settings::save(&path, &external).unwrap();
     drop(app.update(Message::SharedPreferencesObserved {
-        generation: app.settings_ack_generation,
+        generation: app.settings_persistence.ack_generation,
         settings: Box::new(external),
     }));
     // A hidden default hides every project's checkouts; the project's
@@ -13863,7 +13866,7 @@ fn another_windows_skipped_question_is_adopted_and_its_reenable_survives_a_save(
     external.set_asks(CloseActiveTerminal, false);
     settings::save(&path, &external).unwrap();
     drop(app.update(Message::SharedPreferencesObserved {
-        generation: app.settings_ack_generation,
+        generation: app.settings_persistence.ack_generation,
         settings: Box::new(external),
     }));
     for question in [StopWorkingChat, CloseActiveTerminal] {
@@ -13982,14 +13985,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         save_health: None,
         session_recovery: session_recovery::State::default(),
         settings_draft: SettingsDraft::from_settings(&settings),
-        settings_base: Arc::new(settings.clone()),
-        settings_save_generation: 0,
-        pending_chat_preferences: HashMap::new(),
-        settings_ack_generation: 0,
-        settings_reset_generation: None,
-        settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
-        window_view_save_lane: Default::default(),
-        window_view_save_pending: false,
+        settings_persistence: settings_persistence::State::new(&settings),
         update_prepared: false,
         update_flush_pending: false,
         update_generation: 0,
@@ -17016,7 +17012,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     app.settings.set_sidebar_worktrees(Grouped);
     app.save_settings_now().unwrap();
     let stale = Message::SharedPreferencesObserved {
-        generation: app.settings_ack_generation,
+        generation: app.settings_persistence.ack_generation,
         settings: Box::new(settings::load(&path).unwrap()),
     };
     let project = ProjectId::new();
@@ -17032,7 +17028,10 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
         value: "used".into(),
     });
     settle_settings_task(&mut app, task);
-    assert_eq!(app.settings_save_generation, app.settings_ack_generation);
+    assert_eq!(
+        app.settings_persistence.save_generation,
+        app.settings_persistence.ack_generation
+    );
     let saved = settings::load(&path).unwrap();
     assert_eq!(saved.account_usage_display, Used);
     assert_eq!(saved.sidebar_worktrees, Hidden);
@@ -17043,7 +17042,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     assert_eq!(app.settings.account_usage_display, Used);
     assert_eq!(app.settings_draft.account_usage_display(), Used);
     assert_eq!(app.settings_draft.sidebar_worktrees(), Hidden);
-    for settings in [&app.settings, &*app.settings_base] {
+    for settings in [&app.settings, &*app.settings_persistence.base] {
         assert_eq!(settings.account_usage_display, Used);
         assert_eq!(settings.sidebar_worktrees, Hidden);
         assert_eq!(
@@ -17052,7 +17051,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
         );
     }
     {
-        let lane = app.settings_save_lane.lock().unwrap();
+        let lane = app.settings_persistence.save_lane.lock().unwrap();
         let baseline = &lane.as_ref().unwrap().settings;
         assert_eq!(baseline.account_usage_display, Used);
         assert_eq!(baseline.sidebar_worktrees, Hidden);
@@ -17082,7 +17081,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     external.sidebar_worktrees = Grouped;
     external.account_usage_display = Used;
     drop(app.update(Message::SharedPreferencesObserved {
-        generation: app.settings_ack_generation,
+        generation: app.settings_persistence.ack_generation,
         settings: Box::new(external),
     }));
     assert_eq!(app.settings.account_usage_display, Used);
@@ -17108,12 +17107,12 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
     let observed = settings::load(&path).unwrap();
     assert_eq!(observed.account_usage_display, Used);
     drop(second.update(Message::SharedPreferencesObserved {
-        generation: second.settings_ack_generation,
+        generation: second.settings_persistence.ack_generation,
         settings: Box::new(observed),
     }));
     assert_eq!(second.settings.account_usage_display, Used);
     assert_eq!(second.settings_draft.account_usage_display(), Used);
-    assert_eq!(second.settings_base.account_usage_display, Used);
+    assert_eq!(second.settings_persistence.base.account_usage_display, Used);
 
     // A later unrelated save must retain the observed preference, including
     // the baseline cached in this window's save lane.
@@ -17128,19 +17127,19 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         value: "left".into(),
     });
     drop(second.update(Message::SharedPreferencesObserved {
-        generation: second.settings_ack_generation,
+        generation: second.settings_persistence.ack_generation,
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert_eq!(second.settings.account_usage_display, Left);
     assert_eq!(second.settings_draft.account_usage_display(), Left);
     settle_settings_task(&mut second, task);
     drop(first.update(Message::SharedPreferencesObserved {
-        generation: first.settings_ack_generation,
+        generation: first.settings_persistence.ack_generation,
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert_eq!(first.settings.account_usage_display, Left);
     assert_eq!(first.settings_draft.account_usage_display(), Left);
-    assert_eq!(first.settings_base.account_usage_display, Left);
+    assert_eq!(first.settings_persistence.base.account_usage_display, Left);
     first.save_settings_now().unwrap();
     let saved = settings::load(&path).unwrap();
     assert_eq!(saved.account_usage_display, Left);
@@ -17170,12 +17169,12 @@ fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved()
     assert!(!observed.composer_status_bar.branch);
 
     drop(second.update(Message::SharedPreferencesObserved {
-        generation: second.settings_ack_generation,
+        generation: second.settings_persistence.ack_generation,
         settings: Box::new(observed),
     }));
     assert!(second.settings.composer_status_bar.cost);
     assert!(second.settings_draft.composer_status_bar().cost);
-    assert!(second.settings_base.composer_status_bar.cost);
+    assert!(second.settings_persistence.base.composer_status_bar.cost);
 
     // An unrelated save in the sibling window retains the synced preference.
     let task = second.update(Message::SettingsChanged {
@@ -17192,7 +17191,7 @@ fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved()
         value: "false".into(),
     });
     drop(second.update(Message::SharedPreferencesObserved {
-        generation: second.settings_ack_generation,
+        generation: second.settings_persistence.ack_generation,
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert!(!second.settings.composer_status_bar.cost);
@@ -17206,12 +17205,12 @@ fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved()
     });
     settle_settings_task(&mut second, task);
     drop(first.update(Message::SharedPreferencesObserved {
-        generation: first.settings_ack_generation,
+        generation: first.settings_persistence.ack_generation,
         settings: Box::new(settings::load(&path).unwrap()),
     }));
     assert!(first.settings.composer_status_bar.branch);
     assert!(first.settings_draft.composer_status_bar().branch);
-    assert!(first.settings_base.composer_status_bar.branch);
+    assert!(first.settings_persistence.base.composer_status_bar.branch);
     assert!(!first.settings.composer_status_bar.cost);
     first.save_settings_now().unwrap();
     let saved = settings::load(&path).unwrap();

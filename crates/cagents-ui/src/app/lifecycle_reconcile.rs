@@ -257,7 +257,7 @@ impl Cagents {
     }
 
     pub(super) fn save_window_view_soon(&mut self) -> Task<Message> {
-        if self.session.is_none() || std::mem::replace(&mut self.window_view_save_pending, true) {
+        if self.session.is_none() || !self.settings_persistence.mark_window_view_save_pending() {
             return Task::none();
         }
         cosmic::task::future(async {

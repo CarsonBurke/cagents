@@ -60,11 +60,11 @@ fn revealing_a_pane_saves_the_unfolded_sidebar_with_the_window_view() {
     let card = app.workspace.focused().unwrap();
     app.chrome_ui.projects_collapsed = true;
     let saved = persists();
-    let generation = app.settings_save_generation;
+    let generation = app.settings_persistence.save_generation;
     drop(app.update(Message::ChromeUi(chrome_ui::Action::Reveal(card))));
     assert!(!app.chrome_ui.projects_collapsed);
     assert!(
-        app.settings_save_generation > generation,
+        app.settings_persistence.save_generation > generation,
         "the view is saved"
     );
     assert!(
@@ -98,7 +98,7 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     app.session = Some(session);
     let old_settings = app.capture_settings_save().unwrap();
     let old_sidebar = serde_json::to_value(&old_settings.view.sidebar).unwrap();
-    let settings_generation = app.settings_save_generation;
+    let settings_generation = app.settings_persistence.save_generation;
     app.settings_write_blocked = true;
 
     let project = ProjectId::new();
@@ -111,14 +111,14 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
         SidebarAction::SetFilter(sidebar::SidebarFilter::Attention),
     ] {
         drop(app.update(Message::Sidebar(action)));
-        assert!(app.window_view_save_pending);
-        app.window_view_save_pending = false;
+        assert!(app.settings_persistence.window_view_save_pending);
+        app.settings_persistence.window_view_save_pending = false;
     }
     drop(app.update(Message::Sidebar(SidebarAction::ToggleInProgress)));
     drop(app.update(Message::FoldInProgress { refocus: false }));
     assert!(app.sidebar_state.in_progress_collapsed());
-    assert!(app.window_view_save_pending);
-    app.window_view_save_pending = false;
+    assert!(app.settings_persistence.window_view_save_pending);
+    app.settings_persistence.window_view_save_pending = false;
     drop(app.update(Message::Viewport {
         generation: app.workspace_view_generation,
         event: WorkspaceViewportEvent::Scrolled(workspace_widget::ViewportSample {
@@ -128,7 +128,7 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
         }),
     }));
     assert!(
-        app.window_view_save_pending,
+        app.settings_persistence.window_view_save_pending,
         "scrolling arms its own checkpoint"
     );
     let expected = app.capture_window_view();
@@ -140,7 +140,7 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     assert!(store.load_window_view().unwrap().is_none());
 
     let checkpoint = app.update(Message::WindowViewSaveDue);
-    assert!(!app.window_view_save_pending);
+    assert!(!app.settings_persistence.window_view_save_pending);
     let mut messages = iced::runtime::task::into_stream(checkpoint).unwrap();
     while let Some(message) = messages.next().await {
         if let iced::runtime::Action::Output(cosmic::Action::App(Message::WindowViewSaved(
@@ -150,7 +150,10 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
             result.unwrap();
         }
     }
-    assert_eq!(app.settings_save_generation, settings_generation);
+    assert_eq!(
+        app.settings_persistence.save_generation,
+        settings_generation
+    );
     assert!(!app.settings_path.as_ref().unwrap().exists());
     let saved = store.load_window_view().unwrap().unwrap();
     let restored: WindowView = serde_json::from_str(&saved).unwrap();
@@ -196,7 +199,7 @@ async fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
         serde_json::to_value(app.sidebar_state.saved_view()).unwrap()["query"],
         "query before close"
     );
-    assert!(app.window_view_save_pending);
+    assert!(app.settings_persistence.window_view_save_pending);
     assert!(store.load_window_view().unwrap().is_none());
 
     let reply =

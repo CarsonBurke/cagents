@@ -3,6 +3,85 @@
 use super::*;
 use cosmic::app::Task;
 
+/// Settings save-generation tracking, chat-preference dirty set, and
+/// serialized disk save lanes for both settings and window-view state.
+pub(super) struct State {
+    /// The settings last saved or adopted, shared with the save lane rather
+    /// than copied into every save.
+    pub(super) base: Arc<AppSettings>,
+    pub(super) save_generation: u64,
+    pub(super) pending_chat_preferences: HashMap<settings::ChatPreference, u64>,
+    pub(super) ack_generation: u64,
+    pub(super) reset_generation: Option<u64>,
+    pub(super) save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
+    pub(super) window_view_save_lane: Arc<std::sync::Mutex<u64>>,
+    pub(super) window_view_save_pending: bool,
+}
+
+impl State {
+    pub(super) fn new(settings: &AppSettings) -> Self {
+        Self {
+            base: Arc::new(settings.clone()),
+            save_generation: 0,
+            pending_chat_preferences: HashMap::new(),
+            ack_generation: 0,
+            reset_generation: None,
+            save_lane: Arc::new(std::sync::Mutex::new(None)),
+            window_view_save_lane: Default::default(),
+            window_view_save_pending: false,
+        }
+    }
+
+    pub(super) fn has_in_flight_save(&self) -> bool {
+        self.ack_generation < self.save_generation
+    }
+
+    pub(super) fn is_settled_at(&self, generation: u64) -> bool {
+        generation == self.ack_generation && self.save_generation == self.ack_generation
+    }
+
+    pub(super) fn record_chat_preference(&mut self, preference: settings::ChatPreference) {
+        self.pending_chat_preferences
+            .insert(preference, self.save_generation + 1);
+    }
+
+    pub(super) fn mark_reset_pending(&mut self) {
+        self.reset_generation = Some(self.save_generation + 1);
+    }
+
+    pub(super) fn advance_save_generation(&mut self) -> u64 {
+        self.save_generation += 1;
+        self.save_generation
+    }
+
+    /// Monotonically records a completed settings save, returning its saved
+    /// path when this generation supersedes or matches the latest ack.
+    pub(super) fn acknowledge_save(&mut self, saved: SettingsSaved) -> Option<PathBuf> {
+        if saved.generation < self.ack_generation {
+            return None;
+        }
+        self.ack_generation = saved.generation;
+        self.pending_chat_preferences
+            .retain(|_, generation| *generation > saved.generation);
+        self.base = saved.settings;
+        if self
+            .reset_generation
+            .is_some_and(|generation| saved.generation >= generation)
+        {
+            self.reset_generation = None;
+        }
+        Some(saved.path)
+    }
+
+    pub(super) fn mark_window_view_save_pending(&mut self) -> bool {
+        !std::mem::replace(&mut self.window_view_save_pending, true)
+    }
+
+    pub(super) fn take_window_view_save_pending(&mut self) -> bool {
+        std::mem::take(&mut self.window_view_save_pending)
+    }
+}
+
 impl Cagents {
     pub(super) fn utility_card(&self, kind: &CardKind) -> Option<CardId> {
         self.durable
@@ -230,12 +309,12 @@ impl Cagents {
     pub(super) fn next_window_view_save(&self) -> WindowViewSave {
         WindowViewSave {
             revision: crate::revision::next_revision(),
-            committed: Arc::clone(&self.window_view_save_lane),
+            committed: Arc::clone(&self.settings_persistence.window_view_save_lane),
         }
     }
 
     pub(super) fn checkpoint_window_view(&mut self) -> Task<Message> {
-        if !std::mem::take(&mut self.window_view_save_pending) {
+        if !self.settings_persistence.take_window_view_save_pending() {
             return Task::none();
         }
         let Some(session) = &self.session else {
@@ -278,34 +357,24 @@ impl Cagents {
         self.prune_pane_title_overrides();
         let view = self.capture_window_view();
         let view_save = self.next_window_view_save();
-        self.settings_save_generation += 1;
+        let generation = self.settings_persistence.advance_save_generation();
         Ok(SettingsSave {
-            generation: self.settings_save_generation,
+            generation,
             path,
-            base: Arc::clone(&self.settings_base),
+            base: Arc::clone(&self.settings_persistence.base),
             desired: self.settings.clone(),
             view,
             view_save,
             store: self.session.as_ref().map(SessionRuntime::operation_store),
-            lane: Arc::clone(&self.settings_save_lane),
-            chat_preferences: self.pending_chat_preferences.clone(),
-            reset_generation: self.settings_reset_generation,
+            lane: Arc::clone(&self.settings_persistence.save_lane),
+            chat_preferences: self.settings_persistence.pending_chat_preferences.clone(),
+            reset_generation: self.settings_persistence.reset_generation,
         })
     }
 
     pub(super) fn acknowledge_settings_save(&mut self, saved: SettingsSaved) {
-        if saved.generation >= self.settings_ack_generation {
-            self.settings_ack_generation = saved.generation;
-            self.pending_chat_preferences
-                .retain(|_, generation| *generation > saved.generation);
-            self.settings_base = saved.settings;
-            self.settings_path = Some(saved.path);
-            if self
-                .settings_reset_generation
-                .is_some_and(|generation| saved.generation >= generation)
-            {
-                self.settings_reset_generation = None;
-            }
+        if let Some(path) = self.settings_persistence.acknowledge_save(saved) {
+            self.settings_path = Some(path);
         }
     }
 
@@ -317,8 +386,7 @@ impl Cagents {
         if self.settings_path.is_none() || self.settings_write_blocked {
             return Task::none();
         }
-        self.pending_chat_preferences
-            .insert(preference, self.settings_save_generation + 1);
+        self.settings_persistence.record_chat_preference(preference);
         self.save_settings_task(false)
     }
 
@@ -343,10 +411,10 @@ impl Cagents {
 
     pub(super) fn save_settings_task(&mut self, reset: bool) -> Task<Message> {
         if reset {
-            self.settings_reset_generation = Some(self.settings_save_generation + 1);
+            self.settings_persistence.mark_reset_pending();
         }
         let save = self.capture_settings_save();
-        let generation = self.settings_save_generation;
+        let generation = self.settings_persistence.save_generation;
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || save?.run())
                 .await
@@ -514,7 +582,7 @@ impl Cagents {
         } else if !self.settings_invalid.is_empty() {
             Some(SettingsFeedback::Invalid)
         } else if !self.settings_pending.is_empty()
-            || self.settings_ack_generation < self.settings_save_generation
+            || self.settings_persistence.has_in_flight_save()
         {
             Some(SettingsFeedback::Pending)
         } else {
@@ -946,5 +1014,56 @@ impl Cagents {
         self.refresh_settings_feedback();
         let effects = self.synchronize_settings(&previous);
         Task::batch([save, effects])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_persistence_state_tracks_monotonic_generations_and_reset_cleanup() {
+        let defaults = AppSettings::default();
+        let mut state = State::new(&defaults);
+        assert!(state.is_settled_at(0));
+        assert!(!state.has_in_flight_save());
+
+        state.mark_reset_pending();
+        assert_eq!(state.reset_generation, Some(1));
+        let gen1 = state.advance_save_generation();
+        assert_eq!(gen1, 1);
+        assert!(state.has_in_flight_save());
+        assert!(!state.is_settled_at(0));
+
+        let gen2 = state.advance_save_generation();
+        assert_eq!(gen2, 2);
+
+        let path = PathBuf::from("/tmp/settings.toml");
+        assert_eq!(
+            state.acknowledge_save(SettingsSaved {
+                generation: 2,
+                path: path.clone(),
+                settings: Arc::new(defaults.clone()),
+            }),
+            Some(path.clone())
+        );
+        assert!(state.is_settled_at(2));
+        assert_eq!(state.reset_generation, None);
+
+        // Stale ack for generation 1 is ignored.
+        assert_eq!(
+            state.acknowledge_save(SettingsSaved {
+                generation: 1,
+                path: PathBuf::from("/tmp/stale.toml"),
+                settings: Arc::new(defaults),
+            }),
+            None
+        );
+        assert_eq!(state.ack_generation, 2);
+
+        assert!(state.mark_window_view_save_pending());
+        assert!(!state.mark_window_view_save_pending());
+        assert!(state.take_window_view_save_pending());
+        assert!(!state.take_window_view_save_pending());
     }
 }
