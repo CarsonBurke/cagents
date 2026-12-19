@@ -728,12 +728,9 @@ impl Cagents {
         // Read before anything persists the scope, which prunes the closed
         // card from its channel's membership.
         let emptied = self.close_emptied_channels(&[card]);
-        self.retire_lsp_card(card);
-        self.sidebar_state.forget_card_attention(card);
         let kept = self.keep_unsent_on_close(card);
         self.chat_discard(card);
-        self.cards.remove(&card);
-        self.lifecycle.remove(card);
+        self.teardown_removed_card(card);
         Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
         let operation_id = self.record_detached_close(card);
         if let Some(state) = self.card_state_mut(card) {
@@ -1283,9 +1280,6 @@ impl Cagents {
         // Its daemon's answer was only for this close. A pane the registry
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
-        self.closed_terminal_cards.remove(&id);
-        self.retire_lsp_card(id);
-        self.sidebar_state.forget_card_attention(id);
         self.chat_discard(id);
         if kept {
             self.report_kept_chat_work();
@@ -1301,34 +1295,7 @@ impl Cagents {
             .card_state(id)
             .filter(|card| card.kind.is_utility())
             .map(|card| card.kind.clone());
-        if let Some(runtime) = self.cards.remove(&id) {
-            match runtime {
-                CardRuntime::Terminal(_handle) => {
-                    // Explicit confirmation already obtained the daemon acknowledgement.
-                    // Dropping the surface only detaches; never send a second shutdown.
-                }
-                #[cfg(target_os = "linux")]
-                CardRuntime::Browser(browser) => {
-                    self.begin_browser_teardown(browser.handle);
-                }
-                CardRuntime::Loading
-                | CardRuntime::Failed(_)
-                | CardRuntime::Completed
-                | CardRuntime::Repository(_)
-                | CardRuntime::Chat(_)
-                | CardRuntime::PullRequests(_)
-                | CardRuntime::Settings
-                | CardRuntime::Accounts
-                | CardRuntime::Automations => {}
-                // A reopened board starts from the daemon's, not this one.
-                CardRuntime::Work => {
-                    self.work_ui.reset();
-                    self.worktrees_ui.reset();
-                    self.candidates_ui.reset();
-                }
-            }
-        }
-        self.lifecycle.remove(id);
+        self.teardown_removed_card(id);
         if let Some(CardKind::Terminal(session)) = self.card_state(id).map(|card| &card.kind) {
             let terminal = session.id;
             self.retained_outputs.remove(&terminal);
