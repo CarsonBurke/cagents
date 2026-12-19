@@ -138,6 +138,8 @@ impl Application for Editor {
             saved_session,
             owns_session,
             launch_requests: flags.launch_requests,
+            deferred_launches: Vec::new(),
+            notes_created: HashSet::new(),
             sidebar_open,
             pending_save_as: HashMap::new(),
             opening_saved_notes: HashMap::new(),
@@ -180,12 +182,9 @@ impl Application for Editor {
         tasks.push(app.next_launch_request());
         // What the command line named opens after the saved tabs, beside
         // them in the strip and in front of them.
-        let launched = (!targets.is_empty()).then(|| Self::open_targets(targets, 0));
-        tasks.push(match (startup_paths.is_empty(), launched) {
-            (true, launched) => launched.unwrap_or_else(Task::none),
-            (false, None) => Self::restore_session(startup_paths),
-            (false, Some(launched)) => Self::restore_session(startup_paths).chain(launched),
-        });
+        if !startup_paths.is_empty() || !targets.is_empty() {
+            tasks.push(Self::restore_session(startup_paths, targets));
+        }
         (app, Task::batch(tasks))
     }
     fn core(&self) -> &Core {
@@ -479,8 +478,14 @@ impl Application for Editor {
                     self.notice = Some(error);
                     Task::none()
                 }
-                Message::SessionOpened(epoch, opened) => {
+                Message::SessionOpened(epoch, opened, launched) => {
                     if self.exiting {
+                        // The saved tabs are still saved; what was named
+                        // waits for a cancelled close.
+                        self.restoring_session = false;
+                        let mut failures = Vec::new();
+                        self.defer_launched(launched, &mut failures);
+                        self.report_unopened(failures);
                         return Task::none();
                     }
                     let mut tasks = Vec::new();
@@ -493,8 +498,10 @@ impl Application for Editor {
                             Err(error) => failures.push(error),
                         }
                     }
-                    self.report_unopened(failures);
                     self.restoring_session = false;
+                    tasks.push(self.place_launched(epoch, launched, &mut failures));
+                    self.report_unopened(failures);
+                    tasks.push(self.open_deferred_launches());
                     Task::batch(tasks)
                 }
                 Message::LaunchRequested(request) => self.launch_requested(request),
@@ -689,7 +696,7 @@ impl Application for Editor {
                     self.closing = None;
                     self.close_confirmed = false;
                     self.exiting = false;
-                    self.resume_pending_files()
+                    Task::batch([self.resume_pending_files(), self.open_deferred_launches()])
                 }
                 Message::Reaped => iced::exit().map(cosmic::Action::App),
                 Message::ResolvedDiffBasis { card, basis } => {

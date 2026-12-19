@@ -4,9 +4,10 @@
 //! and listens on a socket beside it. A later launch hands its paths, with
 //! any `FILE:LINE` place and the desktop's activation token, to that editor
 //! and exits, so the two never restore and save the same session or keep
-//! two buffers of one file. `--new-instance` opens a separate editor
-//! instead; while another holds the lease it neither restores nor saves the
-//! tabs, so the editors can't overwrite each other's.
+//! two buffers of one file. `--new-instance` opens an editor apart from it
+//! that never takes the lease, so it neither restores nor saves the tabs,
+//! and no later launch opens anything in it: a tool waiting on it, as
+//! `EDITOR`, gets back only what it asked for.
 //!
 //! The lease and socket live in the user's runtime directory, named for the
 //! settings directory, so editors with their own configuration, such as a
@@ -15,15 +16,13 @@
 use cagents::instance::OwnedLock;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileTypeExt, OpenOptionsExt},
-            net::{UnixListener, UnixStream},
-        },
+    os::unix::{
+        ffi::OsStrExt,
+        fs::FileTypeExt,
+        net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -106,14 +105,24 @@ pub struct Request {
     pub activation_token: Option<String>,
 }
 
+/// Fields an older editor doesn't know are ignored and missing ones take
+/// their defaults, so adding one needs no new version.
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the socket waits for the window to take or turn down a request
+/// before taking it as accepted: a busy window still has it queued.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(2);
 /// How long a launch waits for an editor that holds the lease to answer: it
 /// binds its socket right after taking the lease, before it opens a window,
 /// so only one that is starting or closing takes any time at all.
 const FORWARD_PATIENCE: Duration = Duration::from_secs(3);
 const FORWARD_RETRY: Duration = Duration::from_millis(50);
+/// How long a launch waits on an editor that is closing, which may be
+/// asking about unsaved files: it either closes, and this launch takes its
+/// place, or stays open and takes the request.
+const CLOSING_PATIENCE: Duration = Duration::from_secs(30);
+const CLOSING_RETRY: Duration = Duration::from_millis(250);
 
 impl Request {
     pub fn new(targets: Vec<Target>, activation_token: Option<String>) -> Self {
@@ -124,14 +133,38 @@ impl Request {
         }
     }
 
-    /// For a launch from the desktop: the token its launcher passed on.
+    /// For a launch from the desktop: the Wayland activation token its
+    /// launcher passed on. X11's startup ID is not one.
     pub fn from_environment(targets: Vec<Target>) -> Self {
-        let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .filter_map(|token| token.into_string().ok())
-            .find(|token| !token.is_empty());
+        let token = std::env::var("XDG_ACTIVATION_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty());
         Self::new(targets, token)
+    }
+}
+
+/// A later launch's request, which the window takes, or turns down while it
+/// closes so the launch can wait to take its place.
+#[derive(Debug, Clone)]
+pub struct Handoff {
+    pub request: Request,
+    answer: mpsc::SyncSender<bool>,
+}
+
+impl Handoff {
+    /// `request`, and where its answer arrives.
+    pub fn new(request: Request) -> (Self, mpsc::Receiver<bool>) {
+        let (answer, answered) = mpsc::sync_channel(1);
+        (Self { request, answer }, answered)
+    }
+
+    pub fn accept(self) -> Request {
+        let _ = self.answer.try_send(true);
+        self.request
+    }
+
+    pub fn decline(self) {
+        let _ = self.answer.try_send(false);
     }
 }
 
@@ -151,7 +184,7 @@ pub struct Instance {
     /// Whether this editor restores and saves the saved tabs.
     pub owns_session: bool,
     /// Later launches' requests, while this editor holds the lease.
-    pub requests: Option<async_channel::Receiver<Request>>,
+    pub requests: Option<async_channel::Receiver<Handoff>>,
     /// Why this editor runs apart from the one that keeps the saved tabs.
     pub notice: Option<String>,
 }
@@ -163,6 +196,17 @@ impl Instance {
         Self {
             _lease: None,
             owns_session: true,
+            requests: None,
+            notice: None,
+        }
+    }
+
+    /// A window the reader asked to keep apart, which has nothing to
+    /// explain.
+    fn apart() -> Self {
+        Self {
+            _lease: None,
+            owns_session: false,
             requests: None,
             notice: None,
         }
@@ -203,6 +247,8 @@ struct Endpoint {
 impl Endpoint {
     fn new(runtime: &Path, product: &str, settings: &Path) -> Self {
         let directory = settings.parent().unwrap_or(settings);
+        // One directory reached by two names is still one editor's.
+        let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.into());
         // FNV-1a: stable across builds, so editors of different versions
         // agree on the name, which std's hasher does not promise.
         let hash = directory
@@ -220,11 +266,24 @@ impl Endpoint {
     }
 }
 
+/// How a launch relates to the editor already using its settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Hands its paths to that editor, or becomes it.
+    Join,
+    /// Opens a window of its own, which keeps the saved tabs only when no
+    /// other editor does, as a review alert's window does.
+    Alongside,
+    /// Opens a window of its own that never keeps the saved tabs or takes
+    /// later launches' paths, as `--new-instance` does.
+    Apart,
+}
+
 /// Hands `request` to the editor already using `settings`, or prepares this
-/// process to be that editor. With `separate`, it never hands anything over.
-pub fn start(product: &str, settings: &Path, request: &Request, separate: bool) -> Launch {
+/// process to be that editor, as `mode` asks.
+pub fn start(product: &str, settings: &Path, request: &Request, mode: Mode) -> Launch {
     match cagents::instance::runtime_directory() {
-        Ok(runtime) => start_in(&runtime, product, settings, request, separate),
+        Ok(runtime) => start_in(&runtime, product, settings, request, mode),
         Err(_) => Launch::Run(Instance::unmanaged()),
     }
 }
@@ -234,60 +293,70 @@ fn start_in(
     product: &str,
     settings: &Path,
     request: &Request,
-    separate: bool,
+    mode: Mode,
 ) -> Launch {
+    if mode == Mode::Apart {
+        return Launch::Run(Instance::apart());
+    }
     let endpoint = Endpoint::new(runtime, product, settings);
-    let deadline = Instant::now() + FORWARD_PATIENCE;
+    let mut waiting_noted = false;
+    let started = Instant::now();
+    let mut deadline = started + FORWARD_PATIENCE;
     loop {
         match try_lease(&endpoint.lock) {
             Ok(Some(lock)) => return Launch::Run(serve(lock, &endpoint.socket)),
             Ok(None) => {}
             // A lease nobody can take can't be held by anyone either.
-            Err(_) => return Launch::Run(Instance::unmanaged()),
+            Err(error) => {
+                tracing::warn!(lock = %endpoint.lock.display(), %error, "can't take the editor lease");
+                return Launch::Run(Instance::unmanaged());
+            }
         }
-        if separate {
+        if mode == Mode::Alongside {
+            return Launch::Run(Instance::apart());
+        }
+        let retry = match forward(&endpoint.socket, request) {
+            Ok(()) => return Launch::Forwarded,
+            Err(Refusal::Closing) => {
+                if !waiting_noted {
+                    waiting_noted = true;
+                    eprintln!("Waiting for the open ceditor window to finish closing…");
+                }
+                deadline = deadline.max(started + CLOSING_PATIENCE);
+                CLOSING_RETRY
+            }
+            Err(Refusal::Declined(reason)) => {
+                tracing::warn!(%reason, "the open editor refused this launch");
+                return Launch::Run(Instance::guest(format!(
+                    "The open ceditor window turned this launch down ({reason}), so this one opened separately and its tabs won't be reopened next time."
+                )));
+            }
+            // Starting: its socket is coming. Or closing: the lease is
+            // about to come free.
+            Err(Refusal::Unreachable(error)) => {
+                if Instant::now() >= deadline {
+                    tracing::warn!(socket = %endpoint.socket.display(), %error, "the open editor didn't answer");
+                }
+                FORWARD_RETRY
+            }
+        };
+        if Instant::now() >= deadline {
             return Launch::Run(Instance::guest(
-                "Another ceditor window keeps your saved tabs, so this window's tabs won't be reopened next time."
+                "The open ceditor window didn't answer, so this one opened separately and its tabs won't be reopened next time."
                     .into(),
             ));
         }
-        match forward(&endpoint.socket, request) {
-            Ok(()) => return Launch::Forwarded,
-            Err(error) if Instant::now() >= deadline => {
-                return Launch::Run(Instance::guest(format!(
-                    "The open ceditor window didn't answer ({error}), so this one opened separately and its tabs won't be reopened next time."
-                )));
-            }
-            // Starting or closing: its socket is coming, or the lease is
-            // about to come free.
-            Err(_) => std::thread::sleep(FORWARD_RETRY),
-        }
+        std::thread::sleep(retry);
     }
 }
 
 /// Takes the lease, or `None` while another editor holds it.
 fn try_lease(path: &Path) -> io::Result<Option<OwnedLock>> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("the editor lease is not a regular file"));
+    match cagents::instance::owned_lock(path, libc::LOCK_EX | libc::LOCK_NB) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
     }
-    // SAFETY: flock takes the live descriptor `file` owns and no pointers.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::WouldBlock {
-            Ok(None)
-        } else {
-            Err(error)
-        };
-    }
-    Ok(Some(OwnedLock::held(file)))
 }
 
 /// Listens for later launches. Without a socket the editor still keeps the
@@ -299,6 +368,9 @@ fn serve(lock: OwnedLock, socket: &Path) -> Instance {
             .name("ceditor-launch".into())
             .spawn(move || accept_requests(listener, sender))
     });
+    if let Err(error) = &listener {
+        tracing::warn!(socket = %socket.display(), %error, "later launches can't reach this editor");
+    }
     let bound = listener.is_ok();
     Instance {
         _lease: Some(Lease {
@@ -333,15 +405,24 @@ fn bind(socket: &Path) -> io::Result<UnixListener> {
     })
 }
 
-fn accept_requests(listener: UnixListener, requests: async_channel::Sender<Request>) {
+const CLOSING: &str = "closing";
+
+fn accept_requests(listener: UnixListener, requests: async_channel::Sender<Handoff>) {
     while let Ok((stream, _)) = cagents::descriptor::accept(&listener) {
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let reply = match read_request(&stream) {
-            Ok(request) => match requests.send_blocking(request) {
-                Ok(()) => "ok".to_owned(),
-                Err(_) => "error: the editor is closing".to_owned(),
-            },
+            Ok(request) => {
+                let (handoff, answered) = Handoff::new(request);
+                match requests.send_blocking(handoff) {
+                    Ok(()) => match answered.recv_timeout(ANSWER_PATIENCE) {
+                        Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => "ok".to_owned(),
+                        // Turned down, or dropped by a window that has gone.
+                        Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => CLOSING.to_owned(),
+                    },
+                    Err(_) => CLOSING.to_owned(),
+                }
+            }
             Err(error) => format!("error: {error}"),
         };
         let _ = writeln!(&stream, "{reply}");
@@ -370,24 +451,40 @@ fn read_request(stream: &UnixStream) -> io::Result<Request> {
     Ok(request)
 }
 
-fn forward(socket: &Path, request: &Request) -> io::Result<()> {
-    let stream = cagents::descriptor::with_socket_address(socket, |address| {
-        cagents::descriptor::connect_settled(address)
-    })?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let mut message = serde_json::to_vec(request)?;
-    message.push(b'\n');
-    (&stream).write_all(&message)?;
-    let mut reply = String::new();
-    BufReader::new((&stream).take(4096)).read_line(&mut reply)?;
+/// Why the running editor didn't take a request.
+#[derive(Debug)]
+enum Refusal {
+    /// It is closing; it takes the request if the closing is cancelled.
+    Closing,
+    /// It read the request and turned it down for good.
+    Declined(String),
+    /// It couldn't be reached, or didn't answer.
+    Unreachable(io::Error),
+}
+
+fn forward(socket: &Path, request: &Request) -> Result<(), Refusal> {
+    let exchange = || -> io::Result<String> {
+        let stream = cagents::descriptor::with_socket_address(socket, |address| {
+            cagents::descriptor::connect_settled(address)
+        })?;
+        stream.set_read_timeout(Some(ANSWER_PATIENCE + IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        let mut message = serde_json::to_vec(request)?;
+        message.push(b'\n');
+        (&stream).write_all(&message)?;
+        let mut reply = String::new();
+        BufReader::new((&stream).take(4096)).read_line(&mut reply)?;
+        Ok(reply)
+    };
+    let reply = exchange().map_err(Refusal::Unreachable)?;
     match reply.trim_end() {
         "ok" => Ok(()),
-        "" => Err(io::Error::new(
+        CLOSING => Err(Refusal::Closing),
+        "" => Err(Refusal::Unreachable(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the editor closed the connection",
-        )),
-        reply => Err(io::Error::other(
+        ))),
+        reply => Err(Refusal::Declined(
             reply.strip_prefix("error: ").unwrap_or(reply).to_owned(),
         )),
     }
@@ -496,27 +593,27 @@ mod tests {
             "ceditor",
             settings,
             &request("a"),
-            false,
+            Mode::Join,
         ));
         assert!(first.owns_session && first.notice.is_none());
         let requests = first.requests.clone().unwrap();
 
         let second = request("b");
+        let answering = answer(requests.clone(), true);
         assert!(matches!(
-            start_in(runtime.path(), "ceditor", settings, &second, false),
+            start_in(runtime.path(), "ceditor", settings, &second, Mode::Join),
             Launch::Forwarded
         ));
-        assert_eq!(requests.try_recv().unwrap(), second);
+        assert_eq!(answering.join().unwrap(), vec![second]);
 
         let separate = run(start_in(
             runtime.path(),
             "ceditor",
             settings,
             &request("c"),
-            true,
+            Mode::Alongside,
         ));
         assert!(!separate.owns_session && separate.requests.is_none());
-        assert!(separate.notice.is_some());
         assert!(requests.try_recv().is_err());
 
         // Another settings directory is another editor.
@@ -525,7 +622,7 @@ mod tests {
             "ceditor",
             Path::new("/fixture/ceditor/settings.toml"),
             &request("d"),
-            false,
+            Mode::Join,
         ));
         assert!(other.owns_session && other.requests.is_some());
 
@@ -540,9 +637,29 @@ mod tests {
             "ceditor",
             settings,
             &request("e"),
-            false,
+            Mode::Join,
         ));
         assert!(next.owns_session && next.requests.is_some());
+        drop(next);
+
+        // A window kept apart never takes the lease, even when it is free,
+        // while one alongside takes it then.
+        let apart = run(start_in(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request("f"),
+            Mode::Apart,
+        ));
+        assert!(!apart.owns_session && apart.requests.is_none() && apart.notice.is_none());
+        let alongside = run(start_in(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request("g"),
+            Mode::Alongside,
+        ));
+        assert!(alongside.owns_session && alongside.requests.is_some());
     }
 
     #[test]
@@ -554,13 +671,75 @@ mod tests {
             "ceditor",
             settings,
             &Request::new(Vec::new(), None),
-            false,
+            Mode::Join,
         ));
         let endpoint = Endpoint::new(runtime.path(), "ceditor", settings);
         let mut newer = Request::new(Vec::new(), None);
         newer.version = PROTOCOL_VERSION + 1;
-        let error = forward(&endpoint.socket, &newer).unwrap_err();
-        assert!(error.to_string().contains("version"), "{error}");
+        let Err(Refusal::Declined(reason)) = forward(&endpoint.socket, &newer) else {
+            panic!("a newer request was not declined");
+        };
+        assert!(reason.contains("version"), "{reason}");
         assert!(first.requests.unwrap().try_recv().is_err());
+    }
+
+    /// Answers the first request on `requests`, taking it or turning it
+    /// down, and returns what it was asked.
+    fn answer(
+        requests: async_channel::Receiver<Handoff>,
+        take: bool,
+    ) -> std::thread::JoinHandle<Vec<Request>> {
+        std::thread::spawn(move || {
+            let handoff = requests.recv_blocking().unwrap();
+            let request = handoff.request.clone();
+            if take {
+                handoff.accept();
+            } else {
+                handoff.decline();
+            }
+            vec![request]
+        })
+    }
+
+    #[test]
+    fn a_launch_waits_out_a_closing_editor_and_takes_its_place() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let request = Request::new(Vec::new(), None);
+        let first = run(start_in(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request,
+            Mode::Join,
+        ));
+        let requests = first.requests.clone().unwrap();
+        // The window turns the launch down while it closes, then exits.
+        let closing = std::thread::spawn(move || {
+            requests.recv_blocking().unwrap().decline();
+            drop(first);
+            requests
+        });
+        let next = run(start_in(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request,
+            Mode::Join,
+        ));
+        assert!(next.owns_session && next.notice.is_none());
+        drop(closing.join().unwrap());
+
+        // A closing cancelled takes the next attempt.
+        let requests = next.requests.clone().unwrap();
+        let cancelled = std::thread::spawn(move || {
+            requests.recv_blocking().unwrap().decline();
+            requests.recv_blocking().unwrap().accept()
+        });
+        assert!(matches!(
+            start_in(runtime.path(), "ceditor", settings, &request, Mode::Join),
+            Launch::Forwarded
+        ));
+        assert_eq!(cancelled.join().unwrap(), request);
     }
 }

@@ -37,9 +37,9 @@ const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 struct Arguments {
     /// Existing files or directories to open, each in its own tab
     paths: Vec<PathBuf>,
-    /// Start a separate editor rather than opening the paths in the one
-    /// already running. Its tabs aren't reopened next time while that one
-    /// keeps them
+    /// Open the paths in a window of their own, which returns when it
+    /// closes, as `EDITOR` requires. It doesn't reopen or save the saved
+    /// tabs, and later launches don't open anything in it
     #[arg(long)]
     new_instance: bool,
     /// Print the independent settings file path without opening a window
@@ -122,11 +122,17 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         .map(|path| launch::Target::parse(path, &cwd))
         .collect();
     let request = launch::Request::from_environment(targets);
-    // A review alert reopens the window it was shown in, which must be a
-    // window of its own.
-    let separate = arguments.new_instance || arguments.notification_window.is_some();
+    let mode = if arguments.new_instance {
+        launch::Mode::Apart
+    } else if arguments.notification_window.is_some() {
+        // A review alert reopens the window it was shown in, which must be
+        // a window of its own.
+        launch::Mode::Alongside
+    } else {
+        launch::Mode::Join
+    };
     // Held until the window closes: it keeps the saved tabs this editor's.
-    let instance = match launch::start(PRODUCT, &settings_path, &request, separate) {
+    let instance = match launch::start(PRODUCT, &settings_path, &request, mode) {
         launch::Launch::Forwarded => {
             // A launcher waiting on the window hears it is ready: the
             // running editor has the request and raises its window.

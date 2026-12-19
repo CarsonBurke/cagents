@@ -40,7 +40,7 @@ use cosmic::{
     widget,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -78,7 +78,7 @@ pub struct Flags {
     /// editor at a time does.
     pub owns_session: bool,
     /// What later launches hand over; see [`crate::launch`].
-    pub launch_requests: Option<async_channel::Receiver<crate::launch::Request>>,
+    pub launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Why this editor runs apart from the one that keeps the saved tabs.
     pub launch_notice: Option<String>,
 }
@@ -300,6 +300,9 @@ struct FileOperationDialog {
     error: Option<String>,
 }
 
+/// Files and folders a launch named, each with where to put the caret.
+pub type Launched = Vec<(Option<LineTarget>, Result<Opened, String>)>;
+
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
@@ -316,11 +319,12 @@ pub enum Message {
     /// The tab at this place in the strip; past the end, the last.
     GoToTab(usize),
     DocumentOpened(u64, Option<String>, Result<Opened, String>),
-    SessionOpened(u64, Vec<(bool, Result<Opened, String>)>),
+    /// The saved tabs, then what the command line named.
+    SessionOpened(u64, Vec<(bool, Result<Opened, String>)>, Launched),
     /// A later launch handed its paths to this editor.
-    LaunchRequested(crate::launch::Request),
+    LaunchRequested(crate::launch::Handoff),
     /// What a launch named, resolved in order, with where to put the caret.
-    LaunchOpened(u64, Vec<(Option<LineTarget>, Result<Opened, String>)>),
+    LaunchOpened(u64, Launched),
     FileResolved(CardId, u64, Result<PathBuf, String>),
     Select(CardId),
     TabStrip(chrome::TabStripEvent),
@@ -873,7 +877,15 @@ pub struct Editor {
     /// Whether this editor reopens and saves the saved tabs; see
     /// [`Flags::owns_session`].
     owns_session: bool,
-    launch_requests: Option<async_channel::Receiver<crate::launch::Request>>,
+    launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
+    /// What launches named while the saved tabs were reopening, opened
+    /// after them.
+    deferred_launches: Vec<crate::launch::Target>,
+    /// Scratch files of the notes this editor started, which only an
+    /// editor that doesn't keep the saved tabs needs: closing it removes
+    /// them, and no other note, such as one the editor keeping the tabs
+    /// has open.
+    notes_created: HashSet<PathBuf>,
     sidebar_open: bool,
     pending_save_as: HashMap<CardId, PendingSaveAs>,
     /// Notes written to their new file, whose tabs have yet to open it, and
