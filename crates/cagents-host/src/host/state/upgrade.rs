@@ -351,10 +351,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
             // final conversation.
             crate::chat::protocol::align_resume_identity(&mut launch).map_err(upgrade_error)?;
             if launch.terminal_recipe().is_none()
-                && !matches!(
-                    source.native_continuity,
-                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-                )
+                && !source.native_continuity.is_supported_retained_actor()
             {
                 return Err(upgrade_error(format!(
                     "Native chat {} has no exact resumable conversation; wait for provider initialization or close it explicitly",
@@ -1297,10 +1294,7 @@ pub(super) fn adopt_relaunched_agent(
         && started.proof == successor.proof
         && (started.native_continuity == successor.native_continuity
             || (started.native_continuity == crate::chat::NativeContinuity::ReconnectOnly
-                && matches!(
-                    successor.native_continuity,
-                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-                )))
+                && successor.native_continuity.is_supported_retained_actor()))
         && (crate::chat::Session {
             terminal: successor.terminal.clone(),
             native_continuity: successor.native_continuity.clone(),
@@ -2740,11 +2734,7 @@ pub(super) fn restore_interrupted_console(
     // The validated checkpoint has already matched this carried descriptor
     // to the chat's exact issued pair.
     let Some(chat) = checkpoint.chats.iter().find(|chat| {
-        chat.source.id == id
-            && matches!(
-                chat.source.native_continuity,
-                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+        chat.source.id == id && chat.source.native_continuity.is_supported_retained_actor()
     }) else {
         return Ok(false);
     };

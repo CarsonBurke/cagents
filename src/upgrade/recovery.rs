@@ -2342,10 +2342,7 @@ fn verified_console_terminal(
     let paired = census.chats.iter().any(|chat| {
         chat.id == known.id
             && chat.launch.provider == crate::agent::Provider::Claude
-            && matches!(
-                chat.native_continuity,
-                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            && chat.native_continuity.is_supported_retained_actor()
             && chat
                 .terminal
                 .as_ref()

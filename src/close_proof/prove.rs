@@ -409,10 +409,7 @@ pub fn agent_close_can_release(
             session.closes_without_hosted_actor()
                 // The daemon closes a retained actor that died without its
                 // retirement once nothing of it can still run.
-                || matches!(
-                    session.native_continuity,
-                    crate::chat::NativeContinuity::RetainedClaudeActor { .. }
-                )
+                || session.native_continuity.is_retained_actor()
                 || hosted.iter().any(|chat| chat.id == session.id)
                 // A scheduled agent is its automation's to end, so the daemon
                 // doesn't take this route for one.

@@ -1765,15 +1765,11 @@ impl Registry {
             || retirement_source.terminal != current.terminal
             || retirement_source.owned_codex_listener != current.owned_codex_listener
             || source.native_continuity != retirement_source.native_continuity
-            || !matches!(
-                current.native_continuity,
-                crate::chat::NativeContinuity::ReconnectOnly
-                    | crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
-            || !matches!(
-                retirement_source.native_continuity,
-                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !(current.native_continuity == crate::chat::NativeContinuity::ReconnectOnly
+                || current.native_continuity.is_supported_retained_actor())
+            || !retirement_source
+                .native_continuity
+                .is_supported_retained_actor()
             || !retirement_source.has_valid_native_continuity()
             || !current.has_valid_native_continuity()
             || current.terminal.is_some()
@@ -3819,7 +3815,7 @@ impl Registry {
             let agent = self.agent(run.agent)?;
             let retained_actor = agent.session.as_ref().filter(|source| {
                 matches!(source, HostedSession::Chat(chat) if
-                    matches!(chat.native_continuity, crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 })
+                    chat.native_continuity.is_supported_retained_actor()
                     && chat.has_valid_native_continuity())
             });
             if !agent.closed

@@ -902,10 +902,7 @@ impl Cagents {
                         // its own lifetime and never releases that archive here.
                         let archive_source =
                             (matches!(attempt.intent, chat::Intent::Start | chat::Intent::Resume)
-                                && !matches!(
-                                    attempt.session.native_continuity,
-                                    chat::NativeContinuity::RetainedClaudeActor { .. }
-                                ))
+                                && !attempt.session.native_continuity.is_retained_actor())
                             .then(|| attempt.session.clone());
                         self.restore_authenticated_chat_exit_queue(
                             target.card,

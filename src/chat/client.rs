@@ -1640,10 +1640,8 @@ impl ClientHandle {
         {
             return Err("Only an exact explicit history start can be retried".into());
         }
-        let retained_resume = matches!(
-            session.native_continuity,
-            super::NativeContinuity::RetainedClaudeActor { .. }
-        ) && session.launch.provider == crate::agent::Provider::Claude;
+        let retained_resume = session.native_continuity.is_retained_actor()
+            && session.launch.provider == crate::agent::Provider::Claude;
         let direct_acp_resume = session.launch.provider.speaks_acp() && session.terminal.is_none();
         if intent == Intent::Resume
             && (source.is_some()

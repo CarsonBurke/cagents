@@ -139,10 +139,7 @@ fn qualify_binding(
     if !proof.is_complete()
         || source.proof.as_ref() != Some(proof)
         || source.launch.provider != Provider::Claude
-        || !matches!(
-            source.native_continuity,
-            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-        )
+        || !source.native_continuity.is_supported_retained_actor()
         || !source.has_valid_native_continuity()
         || source.id != terminal.id
         || terminal.continuity.live_proof().as_ref() != Some(proof)

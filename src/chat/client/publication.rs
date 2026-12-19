@@ -95,10 +95,8 @@ impl UpgradeRecovery {
         {
             return Some(UpgradeRecoveryKind::StoppedHistory);
         }
-        if !matches!(
-            source.native_continuity,
-            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-        ) || !source.has_valid_native_continuity()
+        if !source.native_continuity.is_supported_retained_actor()
+            || !source.has_valid_native_continuity()
             || source.launch.session_id.is_none()
             || replacement.launch.session_id.is_none()
             || source.launch.session_id == replacement.launch.session_id

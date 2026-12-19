@@ -1872,14 +1872,10 @@ impl StateStore {
         // Retained actor recovery requires the immutable witness from the
         // authenticated Resolve/Attach/snapshot handshake. Descriptor values
         // alone cannot certify either an actor epoch or a learned identity.
-        if matches!(
-            source.native_continuity,
-            crate::chat::NativeContinuity::RetainedClaudeActor { .. }
-        ) || matches!(
-            replacement.native_continuity,
-            crate::chat::NativeContinuity::RetainedClaudeActor { .. }
-        ) || !(crate::chat::is_upgrade_recovery(source, replacement)
-            || crate::chat::is_upgrade_identity_learning(source, replacement))
+        if source.native_continuity.is_retained_actor()
+            || replacement.native_continuity.is_retained_actor()
+            || !(crate::chat::is_upgrade_recovery(source, replacement)
+                || crate::chat::is_upgrade_identity_learning(source, replacement))
         {
             return Err(invalid_state!(
                 "Upgrade recovery changed the saved conversation configuration or lacks complete distinct ownership proofs"

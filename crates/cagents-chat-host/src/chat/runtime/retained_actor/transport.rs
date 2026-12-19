@@ -54,7 +54,7 @@ pub(crate) use wire::run_helper_if_requested;
 use wire::*;
 
 const ARGUMENT: &str = "--cagents-native-actor";
-pub(super) const PROTOCOL: u32 = 2;
+pub(super) const PROTOCOL: u32 = chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL;
 
 /// Whether a provider's native protocol speaks line-delimited JSON and can run
 /// inside the out-of-process retained actor helper.

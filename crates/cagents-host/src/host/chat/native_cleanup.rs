@@ -126,7 +126,10 @@ fn close_retained_inner(
     }
     super::super::agent_execution::preflight_retirement(host, source)?;
     if chat::runtime::supports_retained_json_lines(source.launch.provider) {
-        if matches!(source.native_continuity, chat::NativeContinuity::RetainedClaudeActor { protocol } if protocol != 2)
+        if source
+            .native_continuity
+            .retained_actor_protocol()
+            .is_some_and(|protocol| protocol != chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL)
         {
             return Err(
                 "This retained actor protocol is unsupported; its owner was preserved".into(),

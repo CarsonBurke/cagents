@@ -853,10 +853,7 @@ pub(super) fn retired_queue_attestation_page(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         if state.chats.contains_key(&source.id)
-            || !matches!(
-                source.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !source.native_continuity.is_supported_retained_actor()
         {
             return Ok(None);
         }

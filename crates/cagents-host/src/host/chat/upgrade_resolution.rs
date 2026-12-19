@@ -158,10 +158,7 @@ impl Grant {
         expected.native_continuity = resolved.native_continuity.clone();
         if resolved != expected
             || resolved.proof.as_ref() != Some(&self.proof)
-            || !matches!(
-                resolved.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || !resolved.native_continuity.is_supported_retained_actor()
         {
             return Err(unavailable(
                 "The retained helper changed its exact published recovery descriptor",
@@ -315,10 +312,7 @@ fn resolve_with_policy(
         if record.handle.actor_identity().is_none() {
             // Existing local/Codex resolution keeps its ordinary attachment
             // contract. It cannot mint the retained-Claude transition witness.
-            if matches!(
-                resolved.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { .. }
-            ) {
+            if resolved.native_continuity.is_retained_actor() {
                 return Err(unavailable("Retained recovery lost its exact remote actor"));
             }
             if record.handle.is_read_only_history() {
