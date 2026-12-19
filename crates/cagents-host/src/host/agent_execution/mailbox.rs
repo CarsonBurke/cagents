@@ -1828,33 +1828,32 @@ impl Handle {
             })
             .collect();
         let mut told = self.0.limits.lock().unwrap_or_else(|p| p.into_inner());
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let proof = state.proof().clone();
-        let crate::host::state::HostState { chats, clients, .. } = &mut *state;
-        told.retain(|id, _| chats.contains_key(id));
-        for (id, record) in chats.iter() {
-            let limit = limits.get(id);
-            let stream = record.stream();
-            let known = told.entry(*id).or_insert_with(|| Told {
+        let proof = host.proof().clone();
+        let streams = host.chat_presentation().subscriber_snapshot();
+        let active: std::collections::HashSet<TerminalId> =
+            streams.iter().map(|(id, _)| *id).collect();
+        told.retain(|id, _| active.contains(id));
+        let watchers = host.watchers();
+        for (id, subscribers) in streams {
+            let limit = limits.get(&id);
+            let known = told.entry(id).or_insert_with(|| Told {
                 limit: None,
-                clients: stream.subscribers.keys().copied().collect(),
+                clients: subscribers.iter().copied().collect(),
             });
             if known.limit.as_ref() != limit {
                 known.limit = limit.cloned();
                 known.clients.clear();
             }
-            known
-                .clients
-                .retain(|client| stream.subscribers.contains_key(client));
-            for &client in stream.subscribers.keys() {
+            known.clients.retain(|client| subscribers.contains(client));
+            for client in subscribers {
                 if known.clients.contains(&client) {
                     continue;
                 }
-                let Some(delivery) = clients.get(&client) else {
+                let Some(delivery) = watchers.delivery(client) else {
                     continue;
                 };
                 let message = crate::terminal_ipc::ServerMessage::ChatLimit {
-                    chat_id: *id,
+                    chat_id: id,
                     limit: known.limit.clone(),
                 };
                 if delivery
@@ -2734,13 +2733,7 @@ impl Handle {
                     // A conversation gone meanwhile takes nothing more;
                     // the courier finds the lineage's next.
                     host.upgrade()
-                        .and_then(|host| {
-                            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                            state
-                                .chats
-                                .get(&session)
-                                .map(|record| record.handle.clone())
-                        })
+                        .and_then(|host| host.chat_presentation().handle(session))
                         .is_none_or(|handle| refusal_waits(&handle, entry))
                 });
                 let Some(courier) = courier else { return };

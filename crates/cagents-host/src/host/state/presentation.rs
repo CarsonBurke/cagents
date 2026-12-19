@@ -257,14 +257,23 @@ impl SharedPresentation {
         }
     }
 
-    pub(super) fn mark_notification_closed(&self, id: TerminalId, expected: &TerminalHandle) {
+    /// Fences attention alerts for `id` when `expected` matches the installed
+    /// worker (or no live worker is installed). Returns `false` when a
+    /// different replacement worker owns `id` so the caller leaves its alerts
+    /// alone.
+    pub(super) fn close_terminal_attention_fence(
+        &self,
+        id: TerminalId,
+        expected: Option<&TerminalHandle>,
+    ) -> bool {
         let mut inner = self.lock();
-        if let Some(worker) = inner
-            .workers
-            .get_mut(&id)
-            .filter(|worker| worker.handle.same_worker(expected))
-        {
-            worker.notification_closed = true;
+        match inner.workers.get_mut(&id) {
+            Some(worker) if expected.is_some_and(|handle| worker.handle.same_worker(handle)) => {
+                worker.notification_closed = true;
+                true
+            }
+            Some(_) => false,
+            None => true,
         }
     }
 

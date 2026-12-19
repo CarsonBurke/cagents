@@ -328,6 +328,25 @@ impl SharedChatPresentation {
         ))
     }
 
+    /// Captures each live chat's subscribed client IDs without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn subscriber_snapshot(&self) -> Vec<(TerminalId, Vec<ClientId>)> {
+        let streams: Vec<_> = self
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(&id, stream)| (id, stream.clone()))
+            .collect();
+        streams
+            .into_iter()
+            .map(|(id, stream)| {
+                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                (id, guard.subscribers.keys().copied().collect())
+            })
+            .collect()
+    }
+
     fn snapshot_streams(&self) -> Vec<(TerminalId, Arc<Mutex<ChatStream>>)> {
         self.streams
             .lock()
