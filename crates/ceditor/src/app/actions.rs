@@ -310,9 +310,7 @@ impl Editor {
     }
 
     #[cfg(test)]
-    pub(super) fn resolve_startup(
-        paths: Vec<crate::preferences::StartupPath>,
-    ) -> Vec<(bool, Result<Opened, String>)> {
+    pub(super) fn resolve_startup(paths: Vec<crate::preferences::StartupPath>) -> Vec<RestoredTab> {
         OpenBatch::new(RepositoryService::system("git")).restore(paths)
     }
 
@@ -331,7 +329,14 @@ impl Editor {
                 (restored, Self::resolve_targets(&mut batch, targets))
             })
             .await
-            .unwrap_or_else(|error| (vec![(false, Err(error.to_string()))], Vec::new()));
+            .unwrap_or_else(|error| {
+                let failed = RestoredTab {
+                    focus: false,
+                    view: None,
+                    opened: Err(error.to_string()),
+                };
+                (vec![failed], Vec::new())
+            });
             Message::SessionOpened(0, restored, launched)
         })
     }
@@ -363,6 +368,22 @@ impl Editor {
         while languages.last() == Some(&None) {
             languages.pop();
         }
+        let mut views: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| Self::saved_view(tab).filter(|view| *view != Default::default()))
+            .collect();
+        while views.last() == Some(&None) {
+            views.pop();
+        }
+        let size = self.window_normal_size;
+        let window = (size.width.is_finite() && size.height.is_finite()).then_some(
+            crate::preferences::WindowGeometry {
+                width: size.width,
+                height: size.height,
+                maximized: self.window_maximized,
+            },
+        );
         crate::preferences::Session {
             paths: self
                 .tabs
@@ -379,7 +400,41 @@ impl Editor {
             sidebar_open: self.sidebar_open,
             expanded_directories,
             languages,
+            views,
+            window,
         }
+    }
+
+    /// Where the file `tab` holds was left, which is the file the session
+    /// reopens it on: its caret, selection and scroll, and whether it shows
+    /// its preview. A tab on a folder, or on a change, has none.
+    pub(super) fn saved_view(tab: &Tab) -> Option<crate::preferences::TabView> {
+        // A preview asked for and not yet shown, as on a tab restored in the
+        // background and never visited.
+        let preview_pending = tab.pending_fragment.as_deref() == Some("");
+        if let Some(pending) = &tab.pending_file {
+            let OpenOrigin::Initial(editor) = pending.origin else {
+                return None;
+            };
+            return pending
+                .change
+                .is_none()
+                .then_some(crate::preferences::TabView {
+                    editor,
+                    preview: preview_pending,
+                });
+        }
+        tab.owned_file.as_ref()?;
+        let runtime = &tab.runtime;
+        Some(crate::preferences::TabView {
+            editor: runtime
+                .navigation()
+                .and_then(|navigation| navigation.editor),
+            preview: preview_pending
+                || (runtime.editor_text().is_some()
+                    && !runtime.shows_diff()
+                    && !runtime.editable_surface_visible()),
+        })
     }
 
     /// The language the reader chose for the file `tab` holds, which is the
@@ -467,6 +522,26 @@ impl Editor {
 
     pub(super) fn add(&mut self, opened: Opened, focus: bool) -> Task<Message> {
         self.add_at(opened, focus, None)
+    }
+
+    /// Adds a saved tab, its file opening as it was left.
+    pub(super) fn add_restored(
+        &mut self,
+        opened: Opened,
+        focus: bool,
+        view: crate::preferences::TabView,
+    ) -> Task<Message> {
+        let count = self.tabs.len();
+        let task = self.add_at(opened, focus, view.editor);
+        if view.preview
+            && self.tabs.len() > count
+            && let Some(tab) = self.tabs.last_mut()
+        {
+            // An empty fragment previews the file from its top once it
+            // loads, as Markdown or not at all.
+            tab.pending_fragment = Some(String::new());
+        }
+        task
     }
 
     /// Adds a tab for `opened`, its file opening at `editor` when given.
@@ -861,17 +936,11 @@ impl Editor {
             }
             return self.continue_exit();
         }
-        let (editor, preview) = self.tab(id).filter(|_| open).map_or((None, false), |tab| {
-            let runtime = &tab.runtime;
-            (
-                runtime
-                    .navigation()
-                    .and_then(|navigation| navigation.editor),
-                runtime.editor_text().is_some()
-                    && !runtime.shows_diff()
-                    && !runtime.editable_surface_visible(),
-            )
-        });
+        let crate::preferences::TabView { editor, preview } = self
+            .tab(id)
+            .filter(|_| open)
+            .and_then(Self::saved_view)
+            .unwrap_or_default();
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         if open {
             // Saved from the close prompt, the tab closes once the note's

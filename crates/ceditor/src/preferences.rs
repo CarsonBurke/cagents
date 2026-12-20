@@ -4,13 +4,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use cagents::model::EditorNavigation;
 use cagents_ui_kit::editor::language::DocumentLanguage;
 
 const fn default_sidebar_open() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     #[serde(with = "session_paths")]
     pub paths: Vec<PathBuf>,
@@ -27,40 +28,125 @@ pub struct Session {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "chosen_languages"
+        deserialize_with = "readable_entries"
     )]
     pub languages: Vec<Option<DocumentLanguage>>,
+    /// How each tab's file was left, in [`Session::paths`] order. A tab past
+    /// the end, or one showing a folder, has none.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "readable_entries"
+    )]
+    pub views: Vec<Option<TabView>>,
+    /// The window's size and state when it closed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable_entry"
+    )]
+    pub window: Option<WindowGeometry>,
 }
 
-/// Reads [`Session::languages`], taking a language this build does not know,
-/// as a later one may write, for no choice rather than refusing the session
-/// and every tab in it.
-fn chosen_languages<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<Option<DocumentLanguage>>, D::Error> {
+/// Where a tab's file was left: the caret, selection and scroll, and whether
+/// it showed its rendered preview rather than its text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TabView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorNavigation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+}
+
+/// The window's logical size, before any maximizing, and whether it was
+/// maximized.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WindowGeometry {
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowGeometry {
+    /// The largest side the window reopens at: twice it is still within
+    /// the 8192 pixels a GPU surface can always have, on a display scaled
+    /// by two. The window then fits its display; see `MonitorSize`.
+    pub const LARGEST: f32 = 4096.0;
+
+    /// The size to open at: within `minimum` and [`Self::LARGEST`], so a
+    /// damaged or hand-edited session, or one from a larger display, can't
+    /// open an unusable window.
+    pub fn size(self, minimum: (f32, f32)) -> Option<(f32, f32)> {
+        const LARGEST: f32 = WindowGeometry::LARGEST;
+        (self.width.is_finite() && self.height.is_finite()).then(|| {
+            (
+                self.width.clamp(minimum.0, LARGEST),
+                self.height.clamp(minimum.1, LARGEST),
+            )
+        })
+    }
+}
+
+/// An entry of the session this build may not be able to read, as a later
+/// one may write it.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Entry<T> {
+    Known(Option<T>),
+    Unknown(serde::de::IgnoredAny),
+}
+
+impl<T> Entry<T> {
+    fn value(self) -> Option<T> {
+        match self {
+            Self::Known(value) => value,
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+/// Reads one entry per tab, taking an entry this build can't read for none
+/// rather than refusing the session and every tab in it.
+fn readable_entries<'de, D, T>(deserializer: D) -> Result<Vec<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    // A list a later build wrote as something else reads as no entries,
+    // rather than losing the whole session.
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
-    enum Chosen {
-        Known(Option<DocumentLanguage>),
+    enum Entries<T> {
+        List(Vec<Entry<T>>),
         Unknown(serde::de::IgnoredAny),
     }
-    let chosen: Vec<Chosen> = serde::Deserialize::deserialize(deserializer)?;
-    Ok(chosen
-        .into_iter()
-        .map(|chosen| match chosen {
-            Chosen::Known(language) => language,
-            Chosen::Unknown(_) => None,
-        })
-        .collect())
+    Ok(
+        match <Entries<T> as serde::Deserialize>::deserialize(deserializer)? {
+            Entries::List(entries) => entries.into_iter().map(Entry::value).collect(),
+            Entries::Unknown(_) => Vec::new(),
+        },
+    )
+}
+
+/// [`readable_entries`] for a single entry.
+fn readable_entry<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(<Entry<T> as serde::Deserialize>::deserialize(deserializer)?.value())
 }
 
 /// A path to open at startup, as [`Session::startup_paths`] lists them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StartupPath {
     pub path: PathBuf,
     pub focus: bool,
     /// The language the reader chose for this file in the last session.
     pub language: Option<DocumentLanguage>,
+    /// Where the reader left this file in the last session.
+    pub view: Option<TabView>,
 }
 
 // UTF-8 paths retain the legacy JSON string representation. Unix filenames
@@ -154,6 +240,8 @@ impl Default for Session {
             sidebar_open: default_sidebar_open(),
             expanded_directories: BTreeMap::new(),
             languages: Vec::new(),
+            views: Vec::new(),
+            window: None,
         }
     }
 }
@@ -169,6 +257,7 @@ impl Session {
                 path: path.clone(),
                 focus: restore_focus && self.active == Some(index),
                 language: self.languages.get(index).copied().flatten(),
+                view: self.views.get(index).copied().flatten(),
             })
             .collect()
     }
@@ -521,6 +610,33 @@ mod tests {
                 vec!["src".into(), "src/nested".into()],
             )]),
             languages: vec![None, Some(DocumentLanguage::PlainText)],
+            views: vec![
+                Some(TabView {
+                    editor: Some(EditorNavigation {
+                        caret: cagents::model::EditorPosition {
+                            line: 40,
+                            column: 3,
+                        },
+                        selection: Some(cagents::model::EditorPosition {
+                            line: 41,
+                            column: 0,
+                        }),
+                        scroll_line: 30,
+                        scroll_vertical: 2.5,
+                        scroll_horizontal: 0.0,
+                    }),
+                    preview: false,
+                }),
+                Some(TabView {
+                    editor: None,
+                    preview: true,
+                }),
+            ],
+            window: Some(WindowGeometry {
+                width: 1024.0,
+                height: 700.0,
+                maximized: true,
+            }),
         };
         save_session(&settings, &session).unwrap();
         assert_eq!(load_session(&settings).unwrap(), session);
@@ -530,7 +646,7 @@ mod tests {
             active: Some(0),
             sidebar_open: true,
             expanded_directories: BTreeMap::new(),
-            languages: Vec::new(),
+            ..Session::default()
         };
         save_session(&settings, &replacement).unwrap();
         assert_eq!(load_session(&settings).unwrap(), replacement);
@@ -653,6 +769,55 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_view_this_build_cannot_read_keeps_the_session() {
+        let session: Session = serde_json::from_str(
+            r#"{"paths":["/a","/b","/c"],"active":0,"views":[{"preview":true},{"editor":{"caret":"later"}},null],"window":{"width":900.0,"height":600.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(session.paths.len(), 3);
+        assert_eq!(
+            session.views,
+            vec![
+                Some(TabView {
+                    editor: None,
+                    preview: true
+                }),
+                None,
+                None
+            ]
+        );
+        // JSON has no infinity: such a size reads back as null.
+        let unreadable: Session = serde_json::from_str(
+            r#"{"paths":["/a"],"active":null,"window":{"width":null,"height":600.0}}"#,
+        )
+        .unwrap();
+        assert_eq!((unreadable.paths.len(), unreadable.window), (1, None));
+        let window = session.window.unwrap();
+        assert!(!window.maximized);
+        assert_eq!(window.size((720.0, 480.0)), Some((900.0, 600.0)));
+        let tiny = WindowGeometry {
+            width: 10.0,
+            height: f32::INFINITY,
+            maximized: false,
+        };
+        assert_eq!(tiny.size((720.0, 480.0)), None);
+        assert_eq!(
+            WindowGeometry {
+                height: 1.0,
+                ..tiny
+            }
+            .size((720.0, 480.0)),
+            Some((720.0, 480.0))
+        );
+        // A list written as something else loses only that list.
+        let odd: Session =
+            serde_json::from_str(r#"{"paths":["/a"],"active":0,"views":5,"languages":"x"}"#)
+                .unwrap();
+        assert_eq!(odd.paths.len(), 1);
+        assert!(odd.views.is_empty() && odd.languages.is_empty());
+    }
+
+    #[test]
     fn explicit_files_take_startup_focus_from_the_restored_tabs() {
         let session = Session {
             paths: vec!["/project/b".into(), "/project/a.txt".into()],
@@ -660,11 +825,13 @@ mod tests {
             sidebar_open: true,
             expanded_directories: BTreeMap::new(),
             languages: vec![Some(DocumentLanguage::Markdown)],
+            ..Session::default()
         };
         let start = |path: &str, focus, language| StartupPath {
             path: path.into(),
             focus,
             language,
+            view: None,
         };
         assert_eq!(
             session.startup_paths(true),
