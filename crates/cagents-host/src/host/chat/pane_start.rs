@@ -542,14 +542,14 @@ pub(in crate::host) fn stale_source_update(
 ) -> Result<bool, ProtocolError> {
     let ModelEdit::ChangeView {
         scope,
-        change: Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. },
+        change: change @ (Change::Update { .. } | Change::UpdateTerminalSource { .. }),
         ..
     } = edit
     else {
         return Ok(false);
     };
     let (view, _) = registry.view_snapshot(scope).map_err(unavailable)?;
-    Ok(view.is_some_and(|view| view.source_update_conflicts(before, pane)))
+    Ok(view.is_some_and(|view| view.change_source_conflicts(change)))
 }
 
 /// Presentation edits remain independent. Changing a claimed launch, including

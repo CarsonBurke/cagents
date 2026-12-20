@@ -1232,6 +1232,7 @@ fn adopt_workspace_after_reopen(
     }
     drop(admission);
     workspace::titles::install(host);
+    workspace::terminal_metadata::install(host);
     tracing::info!("the shared workspace and its writers are available again");
     daemon::wake();
     if recover_model_effects && !stopping() {
@@ -1323,6 +1324,7 @@ fn initialize_serving_host(
         }
     };
     workspace::titles::install(host);
+    workspace::terminal_metadata::install(host);
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("workspace model opened", None);
     let notification_broker = match notifications::Broker::start(host, notification_application) {

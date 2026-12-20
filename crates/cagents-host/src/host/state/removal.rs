@@ -516,6 +516,29 @@ impl HostState {
                 && self.terminals.get(&id).is_some_and(|record| record.handle.execution_instance() == *instance))
     }
 
+    pub(in crate::host) fn terminal_metadata_target(
+        &self,
+        id: TerminalId,
+    ) -> Option<(crate::model::TerminalSession, TerminalRemovalBasis)> {
+        if self.shutting_down()
+            || self.ordinary_exit_cleanup_pending()
+            || self.removal_in_transition(id)
+            || self.terminal_retirements.contains_key(&id)
+        {
+            return None;
+        }
+        let record = self.terminals.get(&id)?;
+        let owner = self.proof().clone();
+        let instance = record.handle.execution_instance();
+        if !owner.is_complete() || instance.is_nil() {
+            return None;
+        }
+        Some((
+            record.session.clone(),
+            TerminalRemovalBasis::Worker { owner, instance },
+        ))
+    }
+
     pub(in crate::host) fn validate_view_removal(&self, edit: &ModelEdit) -> Result<(), EditError> {
         if let ModelEdit::ChangeView {
             change:
@@ -534,13 +557,24 @@ impl HostState {
             else {
                 return Err(EditError::RemovalConflict);
             };
-            if source.id != observed.id
-                || source.launch != observed.launch
-                || self.removal_in_transition(source.id)
-                || (self.terminals.contains_key(&source.id)
-                    && !self.current_metadata_worker(source.id, worker))
-            {
+            if !source.same_terminal(observed) || self.removal_in_transition(source.id) {
                 return Err(EditError::RemovalConflict);
+            }
+            if let Some(record) = self.terminals.get(&source.id) {
+                if !self.current_metadata_worker(source.id, worker) {
+                    return Err(EditError::RemovalConflict);
+                }
+                // A stale window cannot regress self-reported metadata behind
+                // the live worker's authoritative record. Report SourceConflict
+                // (ViewConflict) so the window settles via its conflict/retry
+                // path and preserves any co-bundled presentation edits.
+                if (source.resume_hint != observed.resume_hint
+                    && record.session.resume_hint != observed.resume_hint)
+                    || (source.transcript_path != observed.transcript_path
+                        && record.session.transcript_path != observed.transcript_path)
+                {
+                    return Err(EditError::SourceConflict);
+                }
             }
             return Ok(());
         }

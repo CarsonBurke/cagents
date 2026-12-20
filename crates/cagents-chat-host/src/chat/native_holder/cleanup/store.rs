@@ -1,7 +1,12 @@
 //! A boot-scoped ledger of ordinary releases. Payloads retain the original
 //! owner and scope, and the source index survives disposal of lineage chunks.
 
-use std::{collections::BTreeSet, io, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
@@ -82,26 +87,38 @@ impl Store {
         }
         let version =
             |db: &Connection| db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        match version(&connection).map_err(message)? {
-            1 => {}
-            0 if !write => return Ok(None),
-            0 => {
-                // A killed closer must not hide older committed proof from a
-                // read-only source inspection while its transaction recovers.
-                connection
-                    .pragma_update(None, "journal_mode", "WAL")
-                    .map_err(message)?;
-                let transaction = connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(message)?;
-                match version(&transaction).map_err(message)? {
-                    0 => transaction.execute_batch(SCHEMA).map_err(message)?,
-                    1 => {}
-                    _ => return Err("Unsupported native close receipt store version".into()),
+        // Two writers racing on a brand-new rollback-journal file can both
+        // upgrade SHARED -> RESERVED inside `PRAGMA journal_mode = WAL`, which
+        // SQLite resolves immediately with SQLITE_BUSY without invoking
+        // `busy_timeout`. Retry busy initialization up to `BUSY_TIMEOUT` and
+        // skip setting WAL once another writer won.
+        let initialized = retry_busy(|| -> Result<bool, InitError> {
+            match version(&connection)? {
+                1 => Ok(true),
+                0 if !write => Ok(false),
+                0 => {
+                    let mode: String =
+                        connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                    if !mode.eq_ignore_ascii_case("wal") {
+                        // A killed closer must not hide older committed proof from a
+                        // read-only source inspection while its transaction recovers.
+                        connection.pragma_update(None, "journal_mode", "WAL")?;
+                    }
+                    let transaction = connection
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    match version(&transaction)? {
+                        0 => transaction.execute_batch(SCHEMA)?,
+                        1 => {}
+                        _ => return Err(InitError::UnsupportedVersion),
+                    }
+                    transaction.commit()?;
+                    Ok(true)
                 }
-                transaction.commit().map_err(message)?;
+                _ => Err(InitError::UnsupportedVersion),
             }
-            _ => return Err("Unsupported native close receipt store version".into()),
+        })?;
+        if !initialized {
+            return Ok(None);
         }
         Ok(Some(Self(connection)))
     }
@@ -411,6 +428,54 @@ fn decode(payload: Vec<u8>, paired_closed: bool) -> Result<Receipt, String> {
     let mut receipt: Receipt = serde_json::from_slice(&payload).map_err(message)?;
     receipt.paired_closed = paired_closed;
     Ok(receipt)
+}
+
+enum InitError {
+    Sqlite(rusqlite::Error),
+    UnsupportedVersion,
+}
+
+impl From<rusqlite::Error> for InitError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                ..
+            },
+            _,
+        )
+    )
+}
+
+fn retry_busy<T>(mut op: impl FnMut() -> Result<T, InitError>) -> Result<T, String> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(InitError::UnsupportedVersion) => {
+                return Err("Unsupported native close receipt store version".into());
+            }
+            Err(InitError::Sqlite(error)) if is_busy(&error) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(message(error));
+                };
+                if remaining.is_zero() {
+                    return Err(message(error));
+                }
+                std::thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            Err(InitError::Sqlite(error)) => return Err(message(error)),
+        }
+    }
 }
 
 fn message(error: impl std::fmt::Display) -> String {

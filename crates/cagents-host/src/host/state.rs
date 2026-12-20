@@ -831,6 +831,34 @@ fn announce_model_edit_parts(
             titles.offer(super::workspace::titles::Target::Channel(*id));
         }
     }
+    if !effects.views.is_empty()
+        && let Some(metadata) = services.terminal_metadata()
+    {
+        // A terminal can report a resume hint or transcript path before a
+        // window inserts or seeds its pane into the shared view; re-offer any
+        // newly placed terminal pane so the live record catches up.
+        match edit.as_ref() {
+            ModelEdit::ChangeView {
+                change:
+                    crate::workspace_model::views::Change::Insert { pane, .. }
+                    | crate::workspace_model::views::Change::InsertIfEmpty { pane }
+                    | crate::workspace_model::views::Change::Update { pane, .. },
+                ..
+            } => {
+                if let crate::model::CardKind::Terminal(session) = &pane.kind {
+                    metadata.offer(session.id);
+                }
+            }
+            ModelEdit::SeedView { panes, .. } => {
+                for pane in panes {
+                    if let crate::model::CardKind::Terminal(session) = &pane.kind {
+                        metadata.offer(session.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The host handle shared across client workers, chat actors, and services.
@@ -3328,6 +3356,9 @@ impl HostState {
             let handle = record.handle.clone();
             self.presentation
                 .set_resume_hint(recovery.source.id, &handle, Some(hint.to_owned()));
+            if let Some(updates) = self.services.terminal_metadata() {
+                updates.offer(recovery.source.id);
+            }
         }
         self.adopt_upgrade_lineage(
             &recovery.source,

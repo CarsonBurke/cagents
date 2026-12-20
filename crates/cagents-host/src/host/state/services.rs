@@ -34,6 +34,7 @@ struct Inner {
     background_chat_closes: Option<Arc<super::super::chat::background_close::Journal>>,
     delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
     channel_titles: Option<super::super::workspace::titles::Updates>,
+    terminal_metadata: Option<super::super::workspace::terminal_metadata::Updates>,
     workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     execution_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     mailbox: Option<super::super::agent_execution::mailbox::Handle>,
@@ -61,6 +62,7 @@ impl Default for Inner {
             background_chat_closes: None,
             delivered_frames: None,
             channel_titles: None,
+            terminal_metadata: None,
             workspace_registry: None,
             execution_registry: None,
             mailbox: None,
@@ -372,6 +374,26 @@ impl ServiceHandles {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .channel_titles = updates;
+    }
+
+    pub(in crate::host) fn terminal_metadata(
+        &self,
+    ) -> Option<super::super::workspace::terminal_metadata::Updates> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .terminal_metadata
+            .clone()
+    }
+
+    pub(in crate::host) fn set_terminal_metadata(
+        &self,
+        updates: Option<super::super::workspace::terminal_metadata::Updates>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .terminal_metadata = updates;
     }
 
     pub(in crate::host) fn workspace_registry(

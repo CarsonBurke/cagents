@@ -685,6 +685,30 @@ impl View {
         updates_source(before, pane) && !holds(before) && !holds(pane)
     }
 
+    /// Whether a typed view change conflicts with the pane's current source.
+    ///
+    /// Worker-fenced [`Change::UpdateTerminalSource`] edits carry only
+    /// self-reported runtime fields (`continuity`, `resume_hint`,
+    /// `transcript_path`) for one terminal identity, so independent updates to
+    /// distinct fields merge three-way instead of conflicting. Unfenced
+    /// [`Change::Update`] edits keep exact whole-source conflict checks.
+    pub fn change_source_conflicts(&self, change: &Change) -> bool {
+        match change {
+            Change::Update { before, pane } => self.source_update_conflicts(before, pane),
+            Change::UpdateTerminalSource { before, pane, .. } => {
+                if !updates_source(before, pane) {
+                    return false;
+                }
+                let Some(current) = self.panes.iter().find(|current| current.id == before.id)
+                else {
+                    return true;
+                };
+                terminal_source_update_conflicts(before, pane, current)
+            }
+            _ => false,
+        }
+    }
+
     /// Typed changes preserve unrelated edits; the daemon fences them with the
     /// view revision and records operation IDs before acknowledging them.
     pub fn apply(&mut self, change: &Change) -> Result<bool, String> {
@@ -728,7 +752,11 @@ impl View {
                         existing.width_fraction = pane.width_fraction;
                     }
                     if before.kind != pane.kind {
-                        existing.kind = merged_kind(&before.kind, &pane.kind, &existing.kind);
+                        existing.kind = if matches!(change, Change::UpdateTerminalSource { .. }) {
+                            merged_terminal_source_kind(&before.kind, &pane.kind, &existing.kind)
+                        } else {
+                            merged_kind(&before.kind, &pane.kind, &existing.kind)
+                        };
                     }
                     if before.scope != pane.scope {
                         existing.scope = pane.scope.clone();
@@ -966,17 +994,95 @@ fn merged_kind(before: &CardKind, pane: &CardKind, current: &CardKind) -> CardKi
     CardKind::Chat(merged)
 }
 
+fn terminal_source_update_conflicts(before: &Pane, pane: &Pane, current: &Pane) -> bool {
+    if before.id != pane.id
+        || current.id != before.id
+        || before.pending_terminal_start != pane.pending_terminal_start
+        || current.pending_terminal_start != before.pending_terminal_start
+        || before.scope != pane.scope
+        || current.scope != before.scope
+    {
+        return updates_source(current, before) && updates_source(current, pane);
+    }
+    let (
+        CardKind::Terminal(before_terminal),
+        CardKind::Terminal(pane_terminal),
+        CardKind::Terminal(current_terminal),
+    ) = (&before.kind, &pane.kind, &current.kind)
+    else {
+        return updates_source(current, before) && updates_source(current, pane);
+    };
+    if !before_terminal.same_terminal(pane_terminal)
+        || !before_terminal.same_terminal(current_terminal)
+    {
+        return true;
+    }
+    // Uncontested transitions (including cold-boot / recovery adoption gaining
+    // or updating a live_proof) and idempotent echoes never conflict.
+    if !updates_source(current, before) || !updates_source(current, pane) {
+        return false;
+    }
+    // Live proofs fence worker generations: a replacement incarnation always conflicts.
+    if !current_terminal
+        .continuity
+        .live_proof()
+        .is_none_or(|proof| before_terminal.continuity.live_proof() == Some(proof))
+        || !pane_terminal
+            .continuity
+            .live_proof()
+            .is_none_or(|proof| before_terminal.continuity.live_proof() == Some(proof))
+    {
+        return true;
+    }
+    let continuity_ok = before_terminal.continuity == pane_terminal.continuity
+        || current_terminal.continuity == before_terminal.continuity
+        || current_terminal.continuity == pane_terminal.continuity;
+    let hint_ok = before_terminal.resume_hint == pane_terminal.resume_hint
+        || current_terminal.resume_hint == before_terminal.resume_hint
+        || current_terminal.resume_hint == pane_terminal.resume_hint;
+    let transcript_ok = before_terminal.transcript_path == pane_terminal.transcript_path
+        || current_terminal.transcript_path == before_terminal.transcript_path
+        || current_terminal.transcript_path == pane_terminal.transcript_path;
+    !(continuity_ok && hint_ok && transcript_ok)
+}
+
+fn merged_terminal_source_kind(before: &CardKind, pane: &CardKind, current: &CardKind) -> CardKind {
+    let (
+        CardKind::Terminal(before_terminal),
+        CardKind::Terminal(pane_terminal),
+        CardKind::Terminal(current_terminal),
+    ) = (before, pane, current)
+    else {
+        return merged_kind(before, pane, current);
+    };
+    if !before_terminal.same_terminal(pane_terminal)
+        || !before_terminal.same_terminal(current_terminal)
+    {
+        return pane.clone();
+    }
+    let mut merged = current_terminal.clone();
+    if before_terminal.continuity != pane_terminal.continuity {
+        merged.continuity = pane_terminal.continuity.clone();
+    }
+    if before_terminal.resume_hint != pane_terminal.resume_hint {
+        merged.resume_hint = pane_terminal.resume_hint.clone();
+    }
+    if before_terminal.transcript_path != pane_terminal.transcript_path {
+        merged.transcript_path = pane_terminal.transcript_path.clone();
+    }
+    CardKind::Terminal(merged)
+}
+
 /// Presentation edits do not renew Close consent. An original terminal may
-/// finish, and a native conversation may stop, without becoming a successor.
+/// finish, report a newer conversation hint or transcript path, and a native
+/// conversation may stop, without becoming a successor.
 pub fn same_removal_source(before: &Pane, current: &Pane) -> bool {
     before.id == current.id
         && before.scope == current.scope
         && before.pending_terminal_start == current.pending_terminal_start
         && match (&before.kind, &current.kind) {
             (CardKind::Terminal(before), CardKind::Terminal(current)) => {
-                let mut comparable = current.clone();
-                comparable.continuity = before.continuity.clone();
-                comparable == *before
+                before.same_terminal(current)
                     && current
                         .continuity
                         .live_proof()
@@ -2530,5 +2636,230 @@ mod draft_choice_merge_tests {
             view.reveal = Some(line_reveal(0, 99));
         }
         assert!(invalid_line.validate().is_err());
+    }
+
+    fn live_terminal_pane() -> Pane {
+        Pane {
+            id: CardId::new(),
+            title: "Codex".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            scope: None,
+            kind: CardKind::Terminal(TerminalSession {
+                id: TerminalId::new(),
+                launch: LaunchRecipe::shell(PathBuf::from("/repo")).unwrap(),
+                continuity: TerminalContinuity::Live {
+                    host_session_id: HostSessionId::new("host-1"),
+                    boot_id: BootId::new("boot-1"),
+                    host_incarnation: HostIncarnation::new("inc-1"),
+                },
+                transcript_path: None,
+                resume_hint: None,
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+            }),
+        }
+    }
+
+    fn terminal_worker_basis() -> TerminalRemovalBasis {
+        TerminalRemovalBasis::Worker {
+            owner: HostSessionProof {
+                host_session_id: HostSessionId::new("host-1"),
+                boot_id: BootId::new("boot-1"),
+                host_incarnation: HostIncarnation::new("inc-1"),
+            },
+            instance: uuid::Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn terminal_self_reports_preserve_removal_source_but_identity_changes_do_not() {
+        let before = live_terminal_pane();
+        let mut reported = before.clone();
+        if let CardKind::Terminal(session) = &mut reported.kind {
+            session.resume_hint = Some("codex resume session-1".into());
+            session.transcript_path = Some(PathBuf::from("/tmp/transcript.log"));
+        }
+        assert!(same_removal_source(&before, &reported));
+
+        let mut relaunched = before.clone();
+        if let CardKind::Terminal(session) = &mut relaunched.kind {
+            session.launch.arguments.push("--other".into());
+        }
+        assert!(!same_removal_source(&before, &relaunched));
+
+        let mut replacement = before.clone();
+        if let CardKind::Terminal(session) = &mut replacement.kind {
+            session.continuity = TerminalContinuity::Live {
+                host_session_id: HostSessionId::new("host-2"),
+                boot_id: BootId::new("boot-1"),
+                host_incarnation: HostIncarnation::new("inc-1"),
+            };
+        }
+        assert!(!same_removal_source(&before, &replacement));
+    }
+
+    #[test]
+    fn terminal_source_updates_merge_disjoint_runtime_fields_and_refuse_conflicts() {
+        let before = live_terminal_pane();
+        let mut with_hint_and_transcript = before.clone();
+        if let CardKind::Terminal(session) = &mut with_hint_and_transcript.kind {
+            session.resume_hint = Some("codex resume live-1".into());
+            session.transcript_path = Some(PathBuf::from("/tmp/t1.log"));
+        }
+        let mut ended = before.clone();
+        if let CardKind::Terminal(session) = &mut ended.kind {
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 42,
+                },
+            };
+        }
+        let worker = terminal_worker_basis();
+        let end_change = Change::UpdateTerminalSource {
+            before: before.clone(),
+            pane: ended.clone(),
+            worker: worker.clone(),
+        };
+        let mut view = View {
+            panes: vec![with_hint_and_transcript.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        // Window reporting Exited does not conflict with daemon's concurrent
+        // resume_hint / transcript_path updates and preserves both.
+        assert!(!view.change_source_conflicts(&end_change));
+        assert!(view.apply(&end_change).unwrap());
+        let CardKind::Terminal(merged) = &view.panes[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(merged.resume_hint.as_deref(), Some("codex resume live-1"));
+        assert_eq!(
+            merged.transcript_path.as_deref(),
+            Some(std::path::Path::new("/tmp/t1.log"))
+        );
+        assert!(matches!(
+            merged.continuity,
+            TerminalContinuity::Exited { .. }
+        ));
+
+        // Reverse order: daemon reporting a newer hint after Exited keeps Exited.
+        let mut hint_only = before.clone();
+        if let CardKind::Terminal(session) = &mut hint_only.kind {
+            session.resume_hint = Some("codex resume live-2".into());
+        }
+        let hint_change = Change::UpdateTerminalSource {
+            before: before.clone(),
+            pane: hint_only,
+            worker: worker.clone(),
+        };
+        let mut ended_view = View {
+            panes: vec![ended.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!ended_view.change_source_conflicts(&hint_change));
+        assert!(ended_view.apply(&hint_change).unwrap());
+        let CardKind::Terminal(merged) = &ended_view.panes[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(merged.resume_hint.as_deref(), Some("codex resume live-2"));
+        assert!(matches!(
+            merged.continuity,
+            TerminalContinuity::Exited { .. }
+        ));
+
+        // Two distinct concurrent resume_hint writes conflict so stale hints cannot win.
+        let mut stale_hint = before.clone();
+        if let CardKind::Terminal(session) = &mut stale_hint.kind {
+            session.resume_hint = Some("codex resume stale".into());
+        }
+        let stale_change = Change::UpdateTerminalSource {
+            before: before.clone(),
+            pane: stale_hint,
+            worker: worker.clone(),
+        };
+        let current_view = View {
+            panes: vec![with_hint_and_transcript],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(current_view.change_source_conflicts(&stale_change));
+
+        // A replacement live proof conflicts even for a hint-only update.
+        let mut replacement = before.clone();
+        if let CardKind::Terminal(session) = &mut replacement.kind {
+            session.continuity = TerminalContinuity::Live {
+                host_session_id: HostSessionId::new("host-2"),
+                boot_id: BootId::new("boot-1"),
+                host_incarnation: HostIncarnation::new("inc-1"),
+            };
+        }
+        let replaced_view = View {
+            panes: vec![replacement],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(replaced_view.change_source_conflicts(&hint_change));
+
+        // Uncontested transitions that gain or replace live_proof (e.g. cold
+        // recovery or daemon-upgrade adoption) and idempotent echoes succeed,
+        // while a diverged current still conflicts.
+        let mut relaunch = before.clone();
+        if let CardKind::Terminal(session) = &mut relaunch.kind {
+            session.continuity = TerminalContinuity::RelaunchAvailable {
+                recipe: session.launch.clone(),
+                last_exit: None,
+            };
+        }
+        let adopt_change = Change::UpdateTerminalSource {
+            before: relaunch.clone(),
+            pane: before.clone(),
+            worker: worker.clone(),
+        };
+        let uncontested = View {
+            panes: vec![relaunch.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!uncontested.change_source_conflicts(&adopt_change));
+        let echoed = View {
+            panes: vec![before.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!echoed.change_source_conflicts(&adopt_change));
+        let mut diverged = relaunch;
+        if let CardKind::Terminal(session) = &mut diverged.kind {
+            session.resume_hint = Some("codex resume diverged".into());
+        }
+        let diverged_view = View {
+            panes: vec![diverged],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(diverged_view.change_source_conflicts(&adopt_change));
+
+        let mut next_inc = before.clone();
+        if let CardKind::Terminal(session) = &mut next_inc.kind {
+            session.continuity = TerminalContinuity::Live {
+                host_session_id: HostSessionId::new("host-2"),
+                boot_id: BootId::new("boot-1"),
+                host_incarnation: HostIncarnation::new("inc-2"),
+            };
+        }
+        let upgrade_change = Change::UpdateTerminalSource {
+            before: before.clone(),
+            pane: next_inc.clone(),
+            worker,
+        };
+        let before_upgrade_view = View {
+            panes: vec![before],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!before_upgrade_view.change_source_conflicts(&upgrade_change));
+        let after_upgrade_view = View {
+            panes: vec![next_inc],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!after_upgrade_view.change_source_conflicts(&upgrade_change));
     }
 }
