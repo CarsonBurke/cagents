@@ -1006,10 +1006,13 @@ pub(super) fn terminal_theme_failure(
     pane: Option<&str>,
     cause: impl std::fmt::Display,
 ) -> TransientNotice {
-    let subject = pane.unwrap_or("some terminals");
+    let (subject, outcome) = match pane {
+        Some(pane) => (pane, "it keeps its previous colors"),
+        None => ("some terminals", "they keep their previous colors"),
+    };
     TransientNotice::failure(
         format!(
-            "Couldn't change the colors of {subject}, so they stay as they were. Choose the terminal theme again in Settings to retry."
+            "Couldn't apply the terminal theme to {subject}, so {outcome}. Choose the theme again in Settings to retry."
         ),
         cause,
     )
@@ -1026,7 +1029,7 @@ mod tests {
         let notice = terminal_theme_failure(Some("“Terminal 2”"), "terminal worker has closed");
         assert_eq!(
             notice.message,
-            "Couldn't change the colors of “Terminal 2”, so they stay as they were. Choose the terminal theme again in Settings to retry."
+            "Couldn't apply the terminal theme to “Terminal 2”, so it keeps its previous colors. Choose the theme again in Settings to retry."
         );
         assert_eq!(
             notice.details.as_deref(),
@@ -1035,7 +1038,7 @@ mod tests {
         assert!(
             terminal_theme_failure(None, "x")
                 .message
-                .contains("some terminals")
+                .contains("some terminals, so they keep their previous colors")
         );
     }
 
