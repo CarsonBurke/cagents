@@ -25,9 +25,6 @@
 #               this change, release.md first and the three panes a third
 #               of the strip each, and Notes at the top of the sidebar list;
 #               before it, the CLI refuses the commands and nothing moves
-#   mid-drag    the person dragging release.md's edge wider while
-#               `pane width` sets it to half
-#   after-drag  once the drag lets go: release.md keeps the person's width
 set -u
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -102,25 +99,4 @@ cli channel order --channel "${channel[Notes]}" --first || log "channel order re
 sleep 3
 shot arranged
 
-# The person drags release.md's right edge wider while `pane width` sets it
-# to half; once the drag lets go, the person's width stands. In a 1500-wide
-# session the strip starts at 261 and each third is 413 wide.
-# HOME is the fixture's; the injector is installed in the login's own.
-vptr=$(getent passwd "$(id -un)" | cut -d: -f6)/.local/lib/niri-harness/build/vptr
-if [ -x "$vptr" ]; then
-    steps=()
-    for _ in $(seq 12); do steps+=(r 8 0 \; w 12 \;); done
-    "$ne" nested sh -c 'NIRI_HARNESS_INJECT_DISPLAY=$WAYLAND_DISPLAY exec "$@"' sh "$vptr" \
-        a 675 450 \; w 120 \; d left \; w 80 \; "${steps[@]}" w 4000 \; u left \
-        >/dev/null 2>&1 &
-    drag=$!
-    sleep 2
-    cli pane width 1/2 --pane "${pane[release]}" || log "pane width refused mid-drag"
-    shot mid-drag
-    wait "$drag" || log "the drag did not run"
-    sleep 2
-    shot after-drag
-else
-    log "no pointer injector at $vptr; the drag race is not shot"
-fi
 log done

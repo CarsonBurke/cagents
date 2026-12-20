@@ -436,13 +436,13 @@ fn locate_pane<'a>(
             "Pane {id} isn't shared yet; arrange it in the window that shows it. `cagents ls` lists the sessions whose panes you can arrange"
         )),
         Unlocated::Unnamed => {
-            refused("Name the pane to arrange: its ID, its session's ID or its agent's name")
+            refused("Name the pane to arrange with `--pane PANE`: its ID, its session's ID or its agent's name")
         }
         Unlocated::NoSavedPane => {
-            refused("Your session has no saved pane in a channel yet. Name the pane to arrange")
+            refused("Your session has no saved pane in a channel yet. Name the pane to arrange with `--pane PANE`")
         }
         Unlocated::Several(ids) => refused(format!(
-            "Your session shows in more than one saved pane. Name the pane to arrange: {}",
+            "Your session shows in more than one saved pane. Name the pane to arrange with `--pane`: {}",
             listed(&ids)
         )),
     })
@@ -450,7 +450,7 @@ fn locate_pane<'a>(
 
 /// The channel showing the caller's own pane.
 fn own_channel(model: &WorkspaceModel, mover: &Mover) -> Result<ChannelId, ProtocolError> {
-    const NAME_IT: &str = "Name the channel to move: `cagents channel order CHANNEL --before CHANNEL`. List the channels with `cagents channel list`";
+    const NAME_IT: &str = "Name the channel to move: `cagents channel order --channel CHANNEL --first`. List the channels with `cagents channel list`";
     let (view, _) = find_pane(model, mover, None).map_err(|unlocated| match unlocated {
         Unlocated::Several(_) => refused(format!(
             "Your session shows in more than one saved pane, so it isn't clear which channel is yours. {NAME_IT}"
