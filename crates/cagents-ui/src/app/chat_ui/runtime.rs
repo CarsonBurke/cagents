@@ -1962,6 +1962,14 @@ impl Runtime {
             &turns,
             &self.snapshot.items,
         );
+        keep_previewed_rows_open(
+            &mut self.opened,
+            &mut self.find_disclosure,
+            &self.expanded,
+            &self.turns,
+            &self.snapshot.items,
+            &turns,
+        );
         let reports = reports_by_launch(&turns, &self.snapshot.items);
         // An open row a report newly folds into shows it, so it is prepared.
         let shown = reports.iter().any(|(id, &(launch, report))| {

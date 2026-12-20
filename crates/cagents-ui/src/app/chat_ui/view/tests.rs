@@ -6369,7 +6369,7 @@ fn a_one_command_strip_stays_on_one_line_with_its_duration_in_view() {
     let one_line = {
         let mut short = turn.clone();
         short.summary = "Ran ls".into();
-        let mut element = runtime.step_strip(&short, Vec::new);
+        let mut element = runtime.step_strip(&short, |_| Vec::new());
         let mut tree = Tree::new(element.as_widget());
         element
             .as_widget_mut()
@@ -6382,7 +6382,7 @@ fn a_one_command_strip_stays_on_one_line_with_its_duration_in_view() {
             .height
     };
     for width in [200.0, 320.0, 960.0] {
-        let mut element = runtime.step_strip(turn, Vec::new);
+        let mut element = runtime.step_strip(turn, |_| Vec::new());
         let (_, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 1000.0));
         assert_eq!(node.size().height, one_line, "one row at width {width}");
         assert_eq!(node.size().width, width, "the whole row is clickable");

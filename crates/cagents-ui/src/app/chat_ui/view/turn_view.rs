@@ -64,17 +64,33 @@ impl Runtime {
                 .iter()
                 .map(|index| (*index, turn::Slot::Prose))
                 .collect(),
-            TurnPart::Steps if steps_shown => turn
-                .steps
-                .iter()
-                .filter(|placed| {
-                    self.snapshot
-                        .items
-                        .get(placed.index)
-                        .is_some_and(|item| !turn::is_carded_edit(item))
-                })
-                .map(|placed| (placed.index, placed.slot))
-                .collect(),
+            TurnPart::Steps if steps_shown => {
+                // A live group previewing its newest rows draws only theirs.
+                let previewed = match self.strip_body(turn) {
+                    step::StripBody::Preview { earlier } if !self.flat_steps(turn) => {
+                        let rows = self.strip_rows(turn);
+                        Some(rows.get(earlier..).unwrap_or_default().to_vec())
+                    }
+                    _ => None,
+                };
+                turn.steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| {
+                        previewed
+                            .as_ref()
+                            .is_none_or(|rows| rows.contains(&step::StripRow::Step(*at)))
+                    })
+                    .map(|(_, placed)| placed)
+                    .filter(|placed| {
+                        self.snapshot
+                            .items
+                            .get(placed.index)
+                            .is_some_and(|item| !turn::is_carded_edit(item))
+                    })
+                    .map(|placed| (placed.index, placed.slot))
+                    .collect()
+            }
             TurnPart::Edits => turn
                 .steps
                 .iter()
@@ -197,10 +213,17 @@ impl Runtime {
     /// Estimated height for a `TurnPart::Steps` row before measurement.
     /// A flat turn draws every visible step/thought and each non-leading
     /// hidden-thinking pause directly; a grouped strip starts at its one-line
-    /// header height.
+    /// header height, and a live one previewing its newest rows adds them,
+    /// each with the air above it.
     pub(in crate::app::chat_ui) fn steps_row_estimate(&self, turn: &turn::Turn) -> f32 {
         if !self.flat_steps(turn) {
-            return TIMELINE_ROW;
+            let shown = match self.strip_body(turn) {
+                step::StripBody::Preview { earlier } => {
+                    self.strip_rows(turn).len() - earlier + usize::from(earlier > 0)
+                }
+                step::StripBody::Closed | step::StripBody::Open => 0,
+            };
+            return TIMELINE_ROW + shown as f32 * (TIMELINE_ROW + step::GAP_XS);
         }
         let rows = (self.strip_steps(turn).len() + self.flat_pauses(turn).count()).max(1);
         rows as f32 * TIMELINE_ROW + (rows - 1) as f32 * step::GAP_XS
@@ -744,6 +767,8 @@ impl Runtime {
                 (&turn.summary, self.strip_status(turn)).hash(&mut hasher);
                 self.opened.get(&turn.key).hash(&mut hasher);
                 self.tool_groups_expanded.hash(&mut hasher);
+                // The live group previews its newest rows.
+                turn.live.hash(&mut hasher);
                 (self.flat_steps(turn), turn.thinking, &turn.pauses).hash(&mut hasher);
                 // A running group's live timer reads the shared clock on redraw
                 // without rebuilding the row; a finished one hashes its settled
@@ -1110,26 +1135,25 @@ impl Runtime {
                         None => body,
                     };
                 }
-                let strip = self.step_strip(turn, || {
-                    let mut rows = Vec::with_capacity(turn.steps.len() + turn.pauses.len());
-                    let mut pauses = turn.pauses.iter().peekable();
-                    // Thinking with nothing to read is listed where it fell
-                    // among the steps, as a line of its own.
-                    let mut think = |rows: &mut Vec<_>, before: usize| {
-                        while let Some(pause) = pauses.next_if(|pause| pause.after <= before) {
-                            if let Some(item) = items.get(pause.index) {
-                                rows.push(pause_row(&item.id, pause.millis));
+                let strip = self.step_strip(turn, |shown| {
+                    let mut rows = Vec::with_capacity(shown.len());
+                    for &row in shown {
+                        let at = match row {
+                            // Thinking with nothing to read is listed where
+                            // it fell among the steps, as a line of its own.
+                            step::StripRow::Pause(pause) => {
+                                let pause = &turn.pauses[pause];
+                                if let Some(item) = items.get(pause.index) {
+                                    rows.push(pause_row(&item.id, pause.millis));
+                                }
+                                continue;
                             }
-                        }
-                    };
-                    for (at, placed_step) in turn.steps.iter().enumerate() {
-                        think(&mut rows, at);
+                            step::StripRow::Step(at) => at,
+                        };
+                        let placed_step = &turn.steps[at];
                         let Some((item, cached)) = placed(placed_step.index) else {
                             continue;
                         };
-                        if self.omitted_from_strip(item) {
-                            continue;
-                        }
                         let key = if self.colliding_row_ids.contains(&item.id) {
                             selection::logical_identity(&item.id, &[9, placed_step.index as u32])
                         } else {
@@ -1196,7 +1220,6 @@ impl Runtime {
                         row.anchor = true;
                         rows.push(row);
                     }
-                    think(&mut rows, turn.steps.len());
                     rows
                 });
                 // One measured strip supplies aliases for folded steps;

@@ -86,6 +86,13 @@ pub(super) struct Turn {
     /// transcript. Older running groups, such as one waiting on a background
     /// command, leave the activity indicator to newer work.
     pub(super) newest_running: bool,
+    /// Whether this is the work the agent is doing now: the newest group,
+    /// with nothing said after its steps, while the agent works. Unlike
+    /// [`Self::running`] it holds through the moments between one step
+    /// finishing and the next starting, so what shows the live work does
+    /// not flicker shut between steps, and it does not hold for an older
+    /// group still waiting on a background command.
+    pub(super) live: bool,
     /// A failure anywhere in the group, or its last resolved state otherwise.
     /// Collapsing the group must not hide a failed step behind later success.
     pub(super) outcome: Option<ToolStatus>,
@@ -157,6 +164,7 @@ impl Turn {
             running: false,
             thinking: false,
             newest_running: false,
+            live: false,
             outcome: None,
             failed: 0,
             denied: 0,
@@ -1155,6 +1163,16 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     }
     if let Some(turn) = newest_running.and_then(|at| turns.get_mut(at)) {
         turn.newest_running = true;
+    }
+    // The agent is at the newest group's work while it still takes steps:
+    // it has not spoken since them, nor asked the reader anything.
+    if presented.working()
+        && state == Open::Taking
+        && let Some(turn) = turns.last_mut()
+        && turn.prose.is_empty()
+        && !turn.steps.is_empty()
+    {
+        turn.live = true;
     }
     turns
 }
