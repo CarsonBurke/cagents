@@ -981,7 +981,7 @@ impl State {
         match &self.lost {
             Some(error) => placeholder("The Work board is unavailable")
                 .icon(Icon::Warning.handle())
-                .detail(format!("{error}. Retrying…"))
+                .detail(format!("{}. Retrying…", design::failure_cause(error)))
                 .into(),
             None => widget::container(
                 widget::row::with_children(vec![
