@@ -103,8 +103,9 @@ pub use project_list::{
     view, view_in_window, workspace_mark, worktree_indicators,
 };
 pub use worktree_panel::{
-    InspectorPanel, WorktreePanel, bound_source_control, discard_cancel_id, discard_confirm_id,
-    discard_confirmation_dialog, file_panel, files_inspector_panel, files_inspector_panel_for,
+    InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
+    discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
+    file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
     folded_git_inspector_panel, folded_git_inspector_panel_for, git_confirmation_cancel_id,
     git_confirmation_confirm_id, git_confirmation_dialog, git_inspector_panel,
     git_inspector_panel_for, git_panel, new_entry_control_id, resolve_group_command,

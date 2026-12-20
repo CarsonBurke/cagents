@@ -125,8 +125,31 @@ impl RepositoryRuntime {
                     return Task::none();
                 };
                 let prefix = &identity.path;
-                files
-                    .retain(|file| file.path == *prefix || file.path.strip_prefix(prefix).is_err());
+                let kept_dirs: std::collections::HashSet<&Path> = entries
+                    .iter()
+                    .filter(|entry| entry.directory)
+                    .map(|entry| entry.path.as_path())
+                    .collect();
+                files.retain(|file| {
+                    let Ok(relative) = file.path.strip_prefix(prefix) else {
+                        return true;
+                    };
+                    if relative.as_os_str().is_empty() {
+                        return true;
+                    }
+                    // Replace direct children of `prefix` with `entries`, while
+                    // preserving already-listed descendants under surviving
+                    // child folders so out-of-order nested listings never wipe
+                    // deeper entries.
+                    let mut components = relative.components();
+                    let Some(first) = components.next() else {
+                        return false;
+                    };
+                    if components.next().is_none() {
+                        return false;
+                    }
+                    kept_dirs.contains(prefix.join(first.as_os_str()).as_path())
+                });
                 files.extend(entries);
                 files.sort_by(|left, right| left.path.cmp(&right.path));
                 Task::none()

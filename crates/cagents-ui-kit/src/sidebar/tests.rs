@@ -18297,3 +18297,231 @@ fn worktree_holding_names_the_deepest_listed_worktree_or_folder() {
         model.project(folder).unwrap().folder_key()
     );
 }
+
+#[test]
+fn delete_focus_candidates_pick_siblings_parent_and_flat_neighbors() {
+    use crate::repository_widget::RepositoryFile;
+    let key = main_key();
+    let file = |path: &str, directory: bool| RepositoryFile {
+        path: PathBuf::from(path),
+        directory,
+        ..RepositoryFile::default()
+    };
+    let source = SourceControlModel::directory_listing(
+        key.clone(),
+        Arc::new(FolderListing {
+            files: vec![
+                file("docs", true),
+                file("docs/only.md", false),
+                file("src", true),
+                file("src/a.rs", false),
+                file("src/b.rs", false),
+                file("src/c.rs", false),
+                file("README.md", false),
+            ],
+            ..FolderListing::default()
+        }),
+    );
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::ToggleDirectory {
+        key: key.clone(),
+        path: repo_path("docs"),
+    });
+    state.apply(&SidebarAction::ToggleDirectory {
+        key: key.clone(),
+        path: repo_path("src"),
+    });
+
+    // Middle sibling -> next sibling first, then previous sibling, then parent.
+    let middle = delete_focus_candidates(&state, &source, &repo_path("src/b.rs"));
+    assert_eq!(middle[0], repo_path("src/c.rs"));
+    assert_eq!(middle[1], repo_path("src/a.rs"));
+    assert_eq!(middle[2], repo_path("src"));
+
+    // Last sibling -> previous sibling first, then parent.
+    let last = delete_focus_candidates(&state, &source, &repo_path("src/c.rs"));
+    assert_eq!(last[0], repo_path("src/b.rs"));
+    assert_eq!(last[1], repo_path("src"));
+
+    // Sole child inside a folder -> parent folder first.
+    let sole = delete_focus_candidates(&state, &source, &repo_path("docs/only.md"));
+    assert_eq!(sole[0], repo_path("docs"));
+
+    // Deleting an expanded folder skips all of its descendants.
+    let folder = delete_focus_candidates(&state, &source, &repo_path("src"));
+    assert_eq!(folder[0], repo_path("README.md"));
+    assert!(
+        folder
+            .iter()
+            .all(|path| !path.as_path().starts_with(Path::new("src"))),
+        "descendants of a deleted folder cannot be candidates: {folder:?}"
+    );
+
+    // Filtered flat mode picks the next/previous matching file.
+    state.apply(&SidebarAction::FilesQueryChanged {
+        key: key.clone(),
+        query: ".rs".into(),
+    });
+    let flat_mid = delete_focus_candidates(&state, &source, &repo_path("src/b.rs"));
+    assert_eq!(flat_mid, vec![repo_path("src/c.rs"), repo_path("src/a.rs")]);
+    assert_eq!(
+        file_row_page_for(&state, &source, &repo_path("src/b.rs")),
+        Some(0)
+    );
+    assert_eq!(
+        file_row_page_for(&state, &source, &repo_path("docs")),
+        None,
+        "directories are hidden in filtered flat mode"
+    );
+}
+
+#[test]
+fn focus_and_reveal_file_row_focuses_target_scrolls_it_and_keeps_rows_nameless() {
+    use crate::repository_widget::RepositoryFile;
+    use cosmic::iced::{
+        Rectangle, Vector,
+        advanced::widget::{
+            Operation,
+            operation::{Focusable, Outcome, Scrollable},
+        },
+        futures::{FutureExt, StreamExt},
+    };
+
+    let renderer = headless_renderer();
+    let key = main_key();
+    let files: Vec<RepositoryFile> = (0..25)
+        .map(|index| RepositoryFile {
+            path: PathBuf::from(format!("file_{index:02}.rs")),
+            ..RepositoryFile::default()
+        })
+        .collect();
+    let source = SourceControlModel::directory_listing(
+        key.clone(),
+        Arc::new(FolderListing {
+            files,
+            ..FolderListing::default()
+        }),
+    );
+    let mut model = panel_model();
+    model.file_management = true;
+    model.source_control = Some(source);
+    let state = panel_state(&model);
+
+    let mut element = file_panel(&model, &state, design::NAVIGATION_DEFAULT_WIDTH, false);
+    let mut tree = Tree::new(&element);
+    // Nameless-row invariant: none of the 25 file rows receives a widget Id.
+    let named = control_ids(&element);
+    assert!(
+        !named.iter().any(|id| id.contains("file_")),
+        "file rows must remain nameless to avoid take_all_named sweeps: {named:?}"
+    );
+
+    let viewport = Rectangle::with_size(Size::new(design::NAVIGATION_DEFAULT_WIDTH, 220.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+
+    // Focus a row far below the fold (file_20.rs) and run the chained reveal op.
+    let target = repo_path("file_20.rs");
+    let task: cosmic::iced::Task<()> = focus_and_reveal_file_row(
+        &key,
+        target.clone(),
+        Some(new_entry_control_id(&key, false)),
+    );
+    let mut stream = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let action = stream.next().now_or_never().unwrap().unwrap();
+    let cosmic::iced::runtime::Action::Widget(mut operation) = action else {
+        panic!("expected widget operation");
+    };
+    let mut passes = 0usize;
+    loop {
+        passes += 1;
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            operation.as_mut(),
+        );
+        match operation.finish() {
+            Outcome::Chain(next) => operation = next,
+            _ => break,
+        }
+    }
+    assert_eq!(passes, 2, "focus pass chains into scroll reveal pass");
+
+    // Verify the target row's Focusable button is focused and no other row is.
+    #[derive(Default)]
+    struct Inspect {
+        worktree_id: Option<WorktreeId>,
+        current: Option<RepoPath>,
+        focused_rows: Vec<RepoPath>,
+        scroll_y: Option<f32>,
+        scroll_id: Option<Id>,
+    }
+    impl Operation<()> for Inspect {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            visit(self);
+        }
+        fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+            match state.downcast_ref::<worktree_panel::FileRowMarker>() {
+                Some(worktree_panel::FileRowMarker::Enter { worktree_id, path })
+                    if Some(*worktree_id) == self.worktree_id =>
+                {
+                    self.current = Some(path.clone());
+                }
+                Some(worktree_panel::FileRowMarker::Exit) => {
+                    self.current = None;
+                }
+                _ => {}
+            }
+        }
+        fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused()
+                && let Some(path) = &self.current
+            {
+                self.focused_rows.push(path.clone());
+            }
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            _: Rectangle,
+            _: Rectangle,
+            translation: Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == self.scroll_id.as_ref() {
+                self.scroll_y = Some(translation.y);
+            }
+        }
+    }
+    let mut inspect = Inspect {
+        worktree_id: Some(key.worktree_id),
+        scroll_id: Some(files_scroll_id(&key)),
+        ..Inspect::default()
+    };
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut inspect);
+    assert_eq!(inspect.focused_rows, vec![target]);
+    assert!(
+        inspect.scroll_y.is_some_and(|y| y > 0.0),
+        "focusing an off-screen row must scroll the Files viewport: {:?}",
+        inspect.scroll_y
+    );
+
+    // Focusing an absent row falls back to the supplied header control.
+    let fallback = new_entry_control_id(&key, true);
+    let absent: cosmic::iced::Task<()> =
+        focus_and_reveal_file_row(&key, repo_path("missing.rs"), Some(fallback.clone()));
+    let (focused_row, focused_control) = test_support::focused_file_row_or_control(
+        absent,
+        &key,
+        &[repo_path("file_00.rs")],
+        std::slice::from_ref(&fallback),
+    );
+    assert_eq!(focused_row, None);
+    assert_eq!(focused_control, Some(fallback));
+}

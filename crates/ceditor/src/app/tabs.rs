@@ -19,6 +19,9 @@ pub struct Placement {
     change: Option<(PathBuf, ChangeArea)>,
     /// Where to put the caret once the file opens, as `path:line` names it.
     line: Option<LineTarget>,
+    /// Sidebar entry to focus (and fallback opener) once this tab's Files panel
+    /// lists it, used when New File opens beside a tab holding unsaved edits.
+    focus_sidebar: Option<(RepoPath, file_operations::FileDialogOpener)>,
 }
 
 /// A tab as it was when closed: its folder, the file it showed, and its
@@ -99,6 +102,7 @@ impl Editor {
             index: closed.index,
             change: None,
             line: None,
+            focus_sidebar: None,
         };
         cosmic::task::future(async move {
             let ClosedTab {
@@ -157,6 +161,7 @@ impl Editor {
             return task;
         }
         let mut tab = self.tabs.pop().expect("a tab was just added");
+        let added_id = tab.id;
         if let Some((path, area)) = placement.change {
             tab.pending_file = Some(PendingFile {
                 origin: OpenOrigin::Initial(None),
@@ -166,6 +171,7 @@ impl Editor {
                 line: None,
                 change: Some(area),
                 awaits_save: false,
+                focus_editor: true,
             });
         }
         if let Some(line) = placement.line
@@ -173,11 +179,45 @@ impl Editor {
         {
             pending.line = Some(line);
         }
+        let mut settle_git_focus = false;
+        if let Some((target, fallback)) = placement.focus_sidebar {
+            if let Some(pending) = tab.pending_file.as_mut() {
+                pending.focus_editor = false;
+            }
+            if let Some(key) = tab.navigation.active_worktree().cloned() {
+                for folder in target.as_path().ancestors().skip(1) {
+                    if let Ok(path) = RepoPath::parse(folder)
+                        && !tab.navigation.directory_is_expanded(&path)
+                    {
+                        tab.navigation.apply(&SidebarAction::ToggleDirectory {
+                            key: key.clone(),
+                            path,
+                        });
+                    }
+                }
+                let git = tab.git;
+                tab.pending_sidebar_focus = Some(file_operations::PendingSidebarFocus::for_appear(
+                    key,
+                    target,
+                    None,
+                    fallback,
+                    &tab.navigation,
+                    git,
+                    !git,
+                    false,
+                ));
+                settle_git_focus = git;
+            }
+        }
         let index = placement
             .after
             .and_then(|after| self.tabs.iter().position(|tab| tab.id == after))
             .map_or(placement.index, |index| index + 1);
         self.tabs.insert(index.min(self.tabs.len()), tab);
+        if settle_git_focus {
+            let focus = self.settle_pending_sidebar_focus(added_id, true, None, true, false);
+            return Task::batch([task, focus]);
+        }
         task
     }
 
@@ -190,6 +230,17 @@ impl Editor {
         path: PathBuf,
         change: Option<ChangeArea>,
         line: Option<LineTarget>,
+    ) -> Task<Message> {
+        self.open_beside_with_focus(id, path, change, line, None)
+    }
+
+    pub(super) fn open_beside_with_focus(
+        &mut self,
+        id: CardId,
+        path: PathBuf,
+        change: Option<ChangeArea>,
+        line: Option<LineTarget>,
+        focus_sidebar: Option<(RepoPath, file_operations::FileDialogOpener)>,
     ) -> Task<Message> {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return Task::none();
@@ -219,6 +270,7 @@ impl Editor {
             index: index + 1,
             change: change.map(|area| (path, area)),
             line,
+            focus_sidebar,
         };
         // A change opens on its folder; the file may be gone from disk.
         let file = placement.change.is_none().then_some(absolute);
@@ -249,6 +301,7 @@ impl Editor {
             index: index + 1,
             change: None,
             line: Some(line),
+            focus_sidebar: None,
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || Self::resolve_open(file))
@@ -342,6 +395,18 @@ impl Editor {
             .tab_mut(id)
             .and_then(|tab| tab.pending_file.take())
             .expect("checked above");
+        let focus_sidebar = (!pending.focus_editor)
+            .then(|| {
+                self.tab_mut(id)
+                    .and_then(|tab| tab.pending_sidebar_focus.take())
+                    .and_then(|pending_focus| match pending_focus.target {
+                        file_operations::SidebarFocusTarget::Appear { path, .. } => {
+                            Some((path, pending_focus.fallback))
+                        }
+                        _ => None,
+                    })
+            })
+            .flatten();
         if !failed {
             // History has no "beside": Back and Forward refuse, as they do
             // over edits autosave is off for.
@@ -351,7 +416,13 @@ impl Editor {
                 ));
                 return Task::none();
             }
-            return self.open_beside(id, pending.path, pending.change, pending.line);
+            return self.open_beside_with_focus(
+                id,
+                pending.path,
+                pending.change,
+                pending.line,
+                focus_sidebar,
+            );
         }
         let name = pending
             .path

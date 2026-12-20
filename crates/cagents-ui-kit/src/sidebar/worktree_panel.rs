@@ -1533,7 +1533,7 @@ fn files_section_parts<'a>(
             state.panel_selection.as_ref(),
             Some(PanelSelection { path, basis: None }) if *path == row.path
         );
-        let identity = panel_row(
+        let row_button = panel_row(
             &*chrome.accessible_name,
             if flat || page > 0 { 0 } else { row.depth },
             widget::row::with_children(vec![
@@ -1559,6 +1559,11 @@ fn files_section_parts<'a>(
             selected,
             modal_open,
         );
+        let identity = if menus.file_management {
+            file_row_target(key.worktree_id, row.path.clone(), row_button)
+        } else {
+            row_button
+        };
         rows = rows.push(file_context_controls(
             identity,
             key,
@@ -3867,4 +3872,431 @@ pub fn discard_cancel_id() -> Id {
 
 pub fn discard_confirm_id() -> Id {
     stable_id("discard.confirm")
+}
+
+/// Marker emitted around each rendered file-tree row during widget operations
+/// so focus can return to a specific path without assigning every row a named
+/// [`Id`] (which would make `Tree::take_all_named` sweep hundreds of rows).
+pub(super) enum FileRowMarker {
+    Enter {
+        worktree_id: WorktreeId,
+        path: RepoPath,
+    },
+    Exit,
+}
+
+fn file_row_target<'a, Message: 'a>(
+    worktree_id: WorktreeId,
+    path: RepoPath,
+    content: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(FileRowTarget {
+        enter: FileRowMarker::Enter { worktree_id, path },
+        content,
+    })
+}
+
+struct FileRowTarget<'a, Message> {
+    enter: FileRowMarker,
+    content: Element<'a, Message>,
+}
+
+impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for FileRowTarget<'_, Message>
+{
+    fn size(&self) -> cosmic::iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> cosmic::iced::Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<cosmic::iced::advanced::widget::Tree> {
+        vec![cosmic::iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut cosmic::iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &cosmic::iced::advanced::layout::Limits,
+    ) -> cosmic::iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        layout: cosmic::iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        let bounds = layout.bounds();
+        operation.custom(None, bounds, &mut self.enter);
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+        let mut exit = FileRowMarker::Exit;
+        operation.custom(None, bounds, &mut exit);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut cosmic::iced::advanced::widget::Tree,
+        event: &cosmic::iced::Event,
+        layout: cosmic::iced::advanced::Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, Message>,
+        viewport: &cosmic::iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &cosmic::iced::advanced::widget::Tree,
+        layout: cosmic::iced::advanced::Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &cosmic::iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &cosmic::iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &cosmic::iced::advanced::renderer::Style,
+        layout: cosmic::iced::advanced::Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &cosmic::iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut cosmic::iced::advanced::widget::Tree,
+        layout: cosmic::iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &cosmic::iced::Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<
+        cosmic::iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>,
+    > {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: cosmic::iced::advanced::Layout<'_>,
+        tree: &cosmic::iced::advanced::widget::Tree,
+        cursor: cosmic::iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+}
+
+/// All visible file rows across all pages for `source` under `state`'s filter
+/// and expanded folders, matching [`files_section_parts`], paired with whether
+/// the list is flattened by a filter query.
+fn all_visible_file_rows<'a>(
+    state: &SidebarState,
+    source: &'a SourceControlModel,
+) -> (Vec<&'a FileRow>, bool) {
+    if !matches!(source.data_state, SidebarDataState::Ready) {
+        return (Vec::new(), false);
+    }
+    let folded = fold(state.files_query().trim());
+    let flat = !folded.is_empty();
+    match &source.file_search {
+        FileSearch::Ready { query, files, .. }
+            if flat && fold(query.trim()).as_ref() == folded.as_ref() =>
+        {
+            return (files.iter().collect(), true);
+        }
+        FileSearch::Failed { query, .. }
+            if flat && fold(query.trim()).as_ref() == folded.as_ref() =>
+        {
+            return (Vec::new(), true);
+        }
+        _ => {}
+    }
+    if flat {
+        let rows = source
+            .files
+            .iter()
+            .filter(|row| !row.directory && row.chrome.folded.contains(folded.as_ref()))
+            .take(MAX_VISIBLE_FILE_ROWS)
+            .collect();
+        return (rows, true);
+    }
+    let mut visible = Vec::new();
+    let mut skip_below: Option<usize> = None;
+    for row in &source.files {
+        if let Some(depth) = skip_below {
+            if row.depth > depth {
+                continue;
+            }
+            skip_below = None;
+        }
+        visible.push(row);
+        if row.directory && !state.expanded_directories.contains(&row.path) {
+            skip_below = Some(row.depth);
+        }
+    }
+    (visible, false)
+}
+
+/// The 0-based page that shows `target` in the Files panel under `state`'s
+/// current filter and expanded directories, or `None` when `target` is absent,
+/// collapsed beneath a closed folder, or filtered out.
+pub fn file_row_page_for(
+    state: &SidebarState,
+    source: &SourceControlModel,
+    target: &RepoPath,
+) -> Option<usize> {
+    let (visible, flat) = all_visible_file_rows(state, source);
+    let index = visible.iter().position(|row| &row.path == target)?;
+    Some(if flat {
+        0
+    } else {
+        index / MAX_VISIBLE_FILE_ROWS
+    })
+}
+
+/// Surviving neighbor rows to focus after `deleted` (and any descendants of it)
+/// is removed from the Files panel, ordered from highest to lowest priority:
+/// next sibling, previous sibling, parent folder, then next/previous remaining
+/// visible row.
+pub fn delete_focus_candidates(
+    state: &SidebarState,
+    source: &SourceControlModel,
+    deleted: &RepoPath,
+) -> Vec<RepoPath> {
+    let (visible, flat) = all_visible_file_rows(state, source);
+    let Some(position) = visible.iter().position(|row| &row.path == deleted) else {
+        return Vec::new();
+    };
+    let deleted_path = deleted.as_path();
+    let survives = |row: &FileRow| !row.path.as_path().starts_with(deleted_path);
+    let mut candidates = Vec::with_capacity(5);
+    let mut push = |path: RepoPath| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if !flat {
+        let parent = deleted_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let same_parent = |row: &FileRow| {
+            row.path
+                .as_path()
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                == parent
+        };
+        if let Some(next_sibling) = visible[position + 1..]
+            .iter()
+            .find(|row| survives(row) && same_parent(row))
+        {
+            push(next_sibling.path.clone());
+        }
+        if let Some(previous_sibling) = visible[..position]
+            .iter()
+            .rev()
+            .find(|row| survives(row) && same_parent(row))
+        {
+            push(previous_sibling.path.clone());
+        }
+        if let Some(parent_path) = parent
+            && let Some(parent_row) = visible[..position]
+                .iter()
+                .rev()
+                .find(|row| row.path.as_path() == parent_path)
+        {
+            push(parent_row.path.clone());
+        }
+    }
+    if let Some(next_row) = visible[position + 1..].iter().find(|row| survives(row)) {
+        push(next_row.path.clone());
+    }
+    if let Some(previous_row) = visible[..position].iter().rev().find(|row| survives(row)) {
+        push(previous_row.path.clone());
+    }
+    candidates
+}
+
+/// Focus the file-tree row at `path` for `key` and scroll it into view inside
+/// the Files scrollable. When `path` is not mounted, focuses `fallback` if one
+/// is supplied.
+pub fn focus_and_reveal_file_row<T: Send + 'static>(
+    key: &ActiveWorktreeKey,
+    path: RepoPath,
+    fallback: Option<Id>,
+) -> cosmic::iced::Task<T> {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    struct FocusFileRow {
+        worktree_id: WorktreeId,
+        path: RepoPath,
+        scroll_id: Id,
+        fallback: Option<Id>,
+        in_target: bool,
+        bounds: Option<cosmic::iced::Rectangle>,
+    }
+    impl<T: 'static> Operation<T> for FocusFileRow {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn custom(
+            &mut self,
+            _: Option<&Id>,
+            _: cosmic::iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            match state.downcast_ref::<FileRowMarker>() {
+                Some(FileRowMarker::Enter { worktree_id, path }) => {
+                    self.in_target = *worktree_id == self.worktree_id && *path == self.path;
+                }
+                Some(FileRowMarker::Exit) => {
+                    self.in_target = false;
+                }
+                None => {}
+            }
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&Id>,
+            bounds: cosmic::iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if self.in_target && self.bounds.is_none() {
+                state.focus();
+                self.bounds = Some(bounds);
+            } else {
+                state.unfocus();
+            }
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            if let Some(bounds) = self.bounds {
+                operation::Outcome::Chain(Box::new(RevealFileRow {
+                    scroll_id: self.scroll_id.clone(),
+                    bounds,
+                }))
+            } else if let Some(fallback) = &self.fallback {
+                operation::Outcome::Chain(Box::new(FocusFallback {
+                    id: fallback.clone(),
+                }))
+            } else {
+                operation::Outcome::None
+            }
+        }
+    }
+    struct RevealFileRow {
+        scroll_id: Id,
+        bounds: cosmic::iced::Rectangle,
+    }
+    impl<T> Operation<T> for RevealFileRow {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: cosmic::iced::Rectangle,
+            content: cosmic::iced::Rectangle,
+            translation: cosmic::iced::Vector,
+            state: &mut dyn operation::Scrollable,
+        ) {
+            if id != Some(&self.scroll_id) {
+                return;
+            }
+            let row = self.bounds - translation;
+            let delta = reveal_scroll(
+                row.y - bounds.y..row.y - bounds.y + row.height,
+                0.0,
+                bounds.height,
+                content.height,
+                translation.y,
+            ) - translation.y;
+            if delta.abs() > 0.01 {
+                state.scroll_by(
+                    operation::scrollable::AbsoluteOffset { x: 0.0, y: delta },
+                    bounds,
+                    content,
+                );
+            }
+        }
+    }
+    struct FocusFallback {
+        id: Id,
+    }
+    impl<T> Operation<T> for FocusFallback {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _: cosmic::iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if id == Some(&self.id) {
+                state.focus();
+            } else {
+                state.unfocus();
+            }
+        }
+    }
+    cosmic::iced::advanced::widget::operate(FocusFileRow {
+        worktree_id: key.worktree_id,
+        path,
+        scroll_id: files_scroll_id(key),
+        fallback,
+        in_target: false,
+        bounds: None,
+    })
 }

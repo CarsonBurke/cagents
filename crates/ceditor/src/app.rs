@@ -261,6 +261,10 @@ struct PendingFile {
     /// Whether the open waits on the save that leaving the current file
     /// started; it is dropped if that save fails.
     awaits_save: bool,
+    /// Whether opening this file moves keyboard focus into the editor surface.
+    /// False for sidebar-driven reopens (renaming the open file, or creating a
+    /// new file from the sidebar) so focus stays on the sidebar row.
+    focus_editor: bool,
 }
 
 struct Tab {
@@ -306,6 +310,12 @@ struct Tab {
     /// Unsaved edits of a file renamed from the sidebar, to put over it once
     /// it opens under its new name, which is the first field.
     carried_text: Option<(PathBuf, String)>,
+    /// Sidebar row to return keyboard focus to once an async tree refresh
+    /// reflects a completed file operation.
+    pending_sidebar_focus: Option<file_operations::PendingSidebarFocus>,
+    /// File path whose next `FileLoaded` completion must not steal keyboard
+    /// focus away from the sidebar row.
+    suppress_editor_focus: Option<PathBuf>,
     /// The pull request review behind the sidebar's Pull requests panel. It
     /// lists the GitHub repository the worktree's remotes name and drives
     /// `runtime` through the files of whichever pull request is open.
@@ -1543,7 +1553,7 @@ fn dialog_overlay(surface: Element<'_, Message>, dismiss: Message) -> Element<'_
         .padding(16)
         .width(Length::Fill)
         .height(Length::Fill);
-    overlay_over_backdrop(centered.into(), dismiss)
+    cagents_ui_kit::interaction::notes_input(overlay_over_backdrop(centered.into(), dismiss))
 }
 
 /// A dialog held a fixed distance below the top of the window, for a

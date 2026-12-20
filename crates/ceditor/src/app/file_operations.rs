@@ -33,7 +33,118 @@ impl FileOperationKind {
     }
 }
 
+/// Where the user opened a file dialog from, so focus returns there on cancel
+/// (or when a created entry isn't listed, such as an empty folder in Git).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FileDialogOpener {
+    Row(RepoPath),
+    HeaderNewEntry { directory: bool },
+}
+
+/// Which sidebar entry keyboard focus should land on once an async tree
+/// refresh reflects a completed file operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SidebarFocusTarget {
+    Appear {
+        path: RepoPath,
+        excluded_fallback: Option<RepoPath>,
+    },
+    AfterDelete {
+        deleted: RepoPath,
+        candidates: Vec<RepoPath>,
+    },
+}
+
+/// Deferred sidebar focus restoration scheduled when a file operation succeeds
+/// and waits for `FilesLoaded`/`DirectoryListed` (plain folder) or `Snapshot`
+/// (Git worktree) to update the sidebar rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingSidebarFocus {
+    pub(super) key: ActiveWorktreeKey,
+    pub(super) target: SidebarFocusTarget,
+    pub(super) fallback: FileDialogOpener,
+    /// True until the post-mutation root listing or Git snapshot arrives.
+    pub(super) awaiting_refresh: bool,
+    /// True until a plain-folder filtered search finishes after the mutation.
+    pub(super) awaiting_search: bool,
+    /// Expanded plain-folder ancestor directories whose listing is expected
+    /// after the mutation before declaring a missing target settled.
+    pub(super) pending_directories: std::collections::BTreeSet<RepoPath>,
+}
+
+impl PendingSidebarFocus {
+    pub(super) fn for_appear(
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        excluded_fallback: Option<RepoPath>,
+        fallback: FileDialogOpener,
+        navigation: &SidebarState,
+        git: bool,
+        awaiting_refresh: bool,
+        awaiting_search: bool,
+    ) -> Self {
+        let pending_directories = if git || awaiting_search {
+            std::collections::BTreeSet::new()
+        } else {
+            expanded_ancestor_directories(&path, navigation)
+        };
+        Self {
+            key,
+            target: SidebarFocusTarget::Appear {
+                path,
+                excluded_fallback,
+            },
+            fallback,
+            awaiting_refresh,
+            awaiting_search,
+            pending_directories,
+        }
+    }
+
+    pub(super) fn for_delete(
+        key: ActiveWorktreeKey,
+        deleted: RepoPath,
+        candidates: Vec<RepoPath>,
+        navigation: &SidebarState,
+        git: bool,
+        awaiting_search: bool,
+    ) -> Self {
+        let pending_directories = if git || awaiting_search {
+            std::collections::BTreeSet::new()
+        } else {
+            expanded_ancestor_directories(&deleted, navigation)
+        };
+        Self {
+            key,
+            target: SidebarFocusTarget::AfterDelete {
+                deleted: deleted.clone(),
+                candidates,
+            },
+            fallback: FileDialogOpener::Row(deleted),
+            awaiting_refresh: true,
+            awaiting_search,
+            pending_directories,
+        }
+    }
+}
+
+fn expanded_ancestor_directories(
+    path: &RepoPath,
+    navigation: &SidebarState,
+) -> std::collections::BTreeSet<RepoPath> {
+    path.as_path()
+        .ancestors()
+        .skip(1)
+        .filter_map(|ancestor| RepoPath::parse(ancestor).ok())
+        .filter(|ancestor| navigation.directory_is_expanded(ancestor))
+        .collect()
+}
+
 pub(super) struct FileOperationDialog {
+    pub(super) card: CardId,
+    pub(super) key: ActiveWorktreeKey,
+    pub(super) opener: FileDialogOpener,
+    pub(super) delete_candidates: Vec<RepoPath>,
     pub(super) root: PathBuf,
     /// The entry renamed, duplicated or deleted, or the folder a new entry
     /// goes in, relative to `root`; empty for `root` itself.
@@ -154,11 +265,15 @@ impl Editor {
         id: CardId,
         source: PathBuf,
         kind: FileOperationKind,
+        opener: FileDialogOpener,
     ) -> Task<Message> {
         if self.modal_open() {
             return Task::none();
         }
         let Some(tab) = self.tab(id) else {
+            return Task::none();
+        };
+        let Some(key) = tab.navigation.active_worktree().cloned() else {
             return Task::none();
         };
         let root = tab.runtime.descriptor.worktree.clone();
@@ -169,6 +284,14 @@ impl Editor {
             self.notice = Some(reason.into());
             return Task::none();
         }
+        let delete_candidates = if matches!(kind, FileOperationKind::Delete { .. })
+            && let Ok(deleted) = RepoPath::parse(&source)
+            && let Some(source_control) = tab.sidebar.source_control.as_ref()
+        {
+            sidebar::delete_focus_candidates(&tab.navigation, source_control, &deleted)
+        } else {
+            Vec::new()
+        };
         let name = match kind {
             FileOperationKind::Rename { .. } | FileOperationKind::Duplicate => source
                 .file_name()
@@ -178,7 +301,14 @@ impl Editor {
             _ => String::new(),
         };
         let unsaved = kind.changes_source() && self.holds_unsaved_edits(&absolute);
+        if let Some(tab) = self.tab_mut(id) {
+            tab.pending_sidebar_focus = None;
+        }
         self.file_dialog = Some(FileOperationDialog {
+            card: id,
+            key,
+            opener,
+            delete_candidates,
             root,
             source,
             name,
@@ -207,6 +337,9 @@ impl Editor {
         let Some(tab) = self.tab(id) else {
             return Task::none();
         };
+        let Ok(row_path) = RepoPath::parse(path) else {
+            return Task::none();
+        };
         // The row knows the path, not what is at it now.
         let directory = std::fs::symlink_metadata(tab.runtime.descriptor.worktree.join(path))
             .is_ok_and(|metadata| metadata.is_dir());
@@ -216,7 +349,12 @@ impl Editor {
             FileCommand::Delete => FileOperationKind::Delete { directory },
             _ => return Task::none(),
         };
-        self.begin_file_operation(id, path.to_path_buf(), kind)
+        self.begin_file_operation(
+            id,
+            path.to_path_buf(),
+            kind,
+            FileDialogOpener::Row(row_path),
+        )
     }
 
     /// A new file or folder in `parent`, or at the top of tab `id`'s folder.
@@ -226,13 +364,17 @@ impl Editor {
         parent: Option<&RepoPath>,
         directory: bool,
     ) -> Task<Message> {
+        let opener = match parent {
+            Some(parent) => FileDialogOpener::Row(parent.clone()),
+            None => FileDialogOpener::HeaderNewEntry { directory },
+        };
         let parent = parent.map_or_else(PathBuf::new, |parent| parent.as_path().to_path_buf());
         let kind = if directory {
             FileOperationKind::NewFolder
         } else {
             FileOperationKind::NewFile
         };
-        self.begin_file_operation(id, parent, kind)
+        self.begin_file_operation(id, parent, kind, opener)
     }
 
     pub(super) fn submit_file_operation(&mut self) -> Task<Message> {
@@ -369,6 +511,7 @@ impl Editor {
         destination: &Path,
     ) -> Vec<Task<Message>> {
         let duplicate = dialog.kind == FileOperationKind::Duplicate;
+        let focus_target = RepoPath::parse(destination).ok();
         let source = dialog.root.join(&dialog.source);
         let destination = dialog.root.join(destination);
         let moved = |path: &Path| {
@@ -480,14 +623,40 @@ impl Editor {
                 line: None,
                 change: None,
                 awaits_save: false,
+                focus_editor: tab.id != dialog.card,
             });
             tab.next_open = tab.next_open.wrapping_add(1);
             tab.files_loaded = false;
         }
+        if !self.exiting
+            && let Some(target) = focus_target
+            && let Some(tab) = self.tab_mut(dialog.card)
+            && tab.runtime.descriptor.worktree == dialog.root
+        {
+            let awaiting_search = !tab.git && !tab.navigation.files_query().trim().is_empty();
+            // After a rename, the original path no longer exists, so exclude it
+            // from Row fallback (falling back to the filter or header control).
+            let excluded_fallback = (!duplicate)
+                .then(|| RepoPath::parse(&dialog.source).ok())
+                .flatten();
+            tab.pending_sidebar_focus = Some(PendingSidebarFocus::for_appear(
+                dialog.key.clone(),
+                target,
+                excluded_fallback,
+                dialog.opener.clone(),
+                &tab.navigation,
+                tab.git,
+                true,
+                awaiting_search,
+            ));
+        }
         for (id, reopened) in refresh {
             tasks.push(self.drain(id));
             tasks.push(if reopened {
-                self.refresh_snapshot(id, true)
+                Task::batch([
+                    self.refresh_snapshot(id, true),
+                    self.refresh_folder_search(id),
+                ])
             } else {
                 self.refresh(id)
             });
@@ -529,14 +698,45 @@ impl Editor {
         for id in refresh {
             tasks.push(self.refresh(id));
         }
+        let target = RepoPath::parse(destination).ok();
         let opener = self.active.filter(|&id| {
-            self.tab(id)
-                .is_some_and(|tab| tab.runtime.descriptor.worktree == dialog.root)
+            id == dialog.card
+                && self
+                    .tab(id)
+                    .is_some_and(|tab| tab.runtime.descriptor.worktree == dialog.root)
         });
         if dialog.kind == FileOperationKind::NewFile
             && let Some(id) = opener
         {
-            tasks.push(self.request_file(id, destination.to_path_buf()));
+            if !self.exiting
+                && let Some(target) = target
+            {
+                tasks.push(self.request_file_for_new_entry(
+                    id,
+                    destination.to_path_buf(),
+                    dialog.key.clone(),
+                    target,
+                    dialog.opener.clone(),
+                ));
+            } else {
+                tasks.push(self.request_file(id, destination.to_path_buf()));
+            }
+        } else if !self.exiting
+            && let Some(target) = target
+            && let Some(tab) = self.tab_mut(dialog.card)
+            && tab.runtime.descriptor.worktree == dialog.root
+        {
+            let awaiting_search = !tab.git && !tab.navigation.files_query().trim().is_empty();
+            tab.pending_sidebar_focus = Some(PendingSidebarFocus::for_appear(
+                dialog.key.clone(),
+                target,
+                None,
+                dialog.opener.clone(),
+                &tab.navigation,
+                tab.git,
+                true,
+                awaiting_search,
+            ));
         }
         tasks
     }
@@ -557,7 +757,6 @@ impl Editor {
                 continue;
             };
             tab.runtime.invalidate_file_history(relative);
-            refresh.push(tab.id);
             if tab.pending_file.as_ref().is_some_and(|pending| {
                 pending
                     .canonical
@@ -573,6 +772,7 @@ impl Editor {
                 .filter(|file| file.starts_with(&deleted))
                 .map(Path::to_path_buf)
             else {
+                refresh.push((tab.id, false));
                 continue;
             };
             if let Ok(relative) = file.strip_prefix(&root) {
@@ -581,30 +781,244 @@ impl Editor {
             if tab.runtime.blocks_navigation() {
                 tab.deleted = true;
                 unsaved.push(tab.id);
+                refresh.push((tab.id, false));
             } else if self.active == Some(tab.id) {
                 tasks.push(repository_task(
                     tab.runtime
                         .update(RepositoryAction::BackToFiles { card: tab.id }),
                 ));
                 tab.show_folder();
+                // BackToFiles already triggered initial_load; avoid a duplicate
+                // file-list generation bump on plain folders.
+                refresh.push((tab.id, true));
             } else {
                 close.push(tab.id);
             }
         }
         for id in close {
             self.close_and_remember(id);
-            refresh.retain(|&tab| tab != id);
+            refresh.retain(|&(tab, _)| tab != id);
         }
-        for id in refresh {
+        for (id, backed_to_files) in refresh {
             tasks.push(self.drain(id));
-            tasks.push(self.refresh(id));
+            tasks.push(if backed_to_files {
+                Task::batch([
+                    self.refresh_snapshot(id, true),
+                    self.refresh_folder_search(id),
+                ])
+            } else {
+                self.refresh(id)
+            });
         }
         if !self.exiting
             && let Some(&id) = unsaved.first()
         {
             tasks.push(self.close_or_prompt(id));
+        } else if !self.exiting
+            && let Ok(deleted) = RepoPath::parse(&dialog.source)
+            && let Some(tab) = self.tab_mut(dialog.card)
+            && tab.runtime.descriptor.worktree == dialog.root
+        {
+            let awaiting_search = !tab.git && !tab.navigation.files_query().trim().is_empty();
+            tab.pending_sidebar_focus = Some(PendingSidebarFocus::for_delete(
+                dialog.key.clone(),
+                deleted,
+                dialog.delete_candidates.clone(),
+                &tab.navigation,
+                tab.git,
+                awaiting_search,
+            ));
         }
         tasks
+    }
+
+    /// Whether tab `id`'s Files panel is currently visible and able to take
+    /// keyboard focus without stealing it from a modal or another surface.
+    fn can_focus_files_sidebar(&self, id: CardId) -> bool {
+        if self.exiting || self.modal_open() || !self.sidebar_open || self.active != Some(id) {
+            return false;
+        }
+        let Some(tab) = self.tab(id) else {
+            return false;
+        };
+        !tab.git || self.sidebar_panel == WorktreePanel::Files
+    }
+
+    /// The header or filter fallback control for tab `id`'s Files panel.
+    fn sidebar_fallback_control(
+        tab: &Tab,
+        key: &ActiveWorktreeKey,
+        opener: &FileDialogOpener,
+    ) -> widget::Id {
+        if tab.navigation.files_filter_open() && !tab.navigation.files_query().trim().is_empty() {
+            return sidebar::files_filter_focus_id(key);
+        }
+        let directory = match opener {
+            FileDialogOpener::HeaderNewEntry { directory } => *directory,
+            FileDialogOpener::Row(_) => false,
+        };
+        sidebar::new_entry_control_id(key, directory)
+    }
+
+    /// Returns keyboard focus to `opener` after a file dialog is cancelled.
+    /// A pointer dismissal (backdrop or Cancel click) avoids painting a bright
+    /// keyboard focus ring on sidebar rows or header buttons.
+    pub(super) fn focus_sidebar_after_cancel(
+        &mut self,
+        dialog: &FileOperationDialog,
+    ) -> Task<Message> {
+        if !self.can_focus_files_sidebar(dialog.card) {
+            return Task::none();
+        }
+        self.focus_sidebar_opener(dialog.card, &dialog.key, &dialog.opener, true, None)
+    }
+
+    /// Focuses `opener` (its file row if currently visible and not `excluded`,
+    /// otherwise the filter input or header new-entry control).
+    fn focus_sidebar_opener(
+        &mut self,
+        id: CardId,
+        key: &ActiveWorktreeKey,
+        opener: &FileDialogOpener,
+        from_cancel: bool,
+        excluded: Option<&RepoPath>,
+    ) -> Task<Message> {
+        let Some(tab) = self.tab_mut(id) else {
+            return Task::none();
+        };
+        let fallback = Self::sidebar_fallback_control(tab, key, opener);
+        let focus_control = |control: widget::Id| {
+            if from_cancel {
+                cagents_ui_kit::ui_controls::return_focus(control).map(cosmic::Action::App)
+            } else {
+                iced::widget::operation::focus(control).map(cosmic::Action::App)
+            }
+        };
+        match opener {
+            FileDialogOpener::Row(path) => {
+                if from_cancel && cagents_ui_kit::interaction::pointer_pressed_last() {
+                    return Task::none();
+                }
+                if excluded != Some(path)
+                    && let Some(source) = tab.sidebar.source_control.as_ref()
+                    && let Some(page) = sidebar::file_row_page_for(&tab.navigation, source, path)
+                {
+                    tab.navigation.apply(&SidebarAction::FilesPage {
+                        key: key.clone(),
+                        page,
+                    });
+                    return sidebar::focus_and_reveal_file_row(key, path.clone(), Some(fallback))
+                        .map(cosmic::Action::App);
+                }
+                focus_control(fallback)
+            }
+            FileDialogOpener::HeaderNewEntry { directory } => {
+                focus_control(sidebar::new_entry_control_id(key, *directory))
+            }
+        }
+    }
+
+    /// Settles any deferred sidebar focus for tab `id` after a root listing,
+    /// directory listing, plain-folder search, or Git snapshot arrives (or fails).
+    pub(super) fn settle_pending_sidebar_focus(
+        &mut self,
+        id: CardId,
+        finished_root: bool,
+        listed_directory: Option<&Path>,
+        finished_search: bool,
+        failed: bool,
+    ) -> Task<Message> {
+        if self
+            .tab(id)
+            .and_then(|tab| tab.pending_sidebar_focus.as_ref())
+            .is_none()
+        {
+            return Task::none();
+        }
+        if !self.can_focus_files_sidebar(id) {
+            if let Some(tab) = self.tab_mut(id) {
+                tab.pending_sidebar_focus = None;
+            }
+            return Task::none();
+        }
+        let Some(tab) = self.tab_mut(id) else {
+            return Task::none();
+        };
+        let Some(pending) = tab.pending_sidebar_focus.as_mut() else {
+            return Task::none();
+        };
+        if finished_root || failed {
+            pending.awaiting_refresh = false;
+        }
+        if finished_search || failed {
+            pending.awaiting_search = false;
+        }
+        if failed {
+            pending.pending_directories.clear();
+        } else if let Some(directory) = listed_directory
+            && let Ok(directory) = RepoPath::parse(directory)
+        {
+            pending.pending_directories.remove(&directory);
+        }
+        let key = pending.key.clone();
+        let fallback = pending.fallback.clone();
+        let settled = !pending.awaiting_refresh
+            && !pending.awaiting_search
+            && pending.pending_directories.is_empty();
+        if !settled {
+            return Task::none();
+        }
+        let target = pending.target.clone();
+        let fallback_control = Self::sidebar_fallback_control(tab, &key, &fallback);
+        let (chosen, excluded) = match &target {
+            SidebarFocusTarget::Appear {
+                path,
+                excluded_fallback,
+            } => {
+                let found = tab
+                    .sidebar
+                    .source_control
+                    .as_ref()
+                    .and_then(|source| sidebar::file_row_page_for(&tab.navigation, source, path))
+                    .map(|page| (path.clone(), page));
+                (found, excluded_fallback.as_ref())
+            }
+            SidebarFocusTarget::AfterDelete {
+                deleted,
+                candidates,
+            } => {
+                let next = tab.sidebar.source_control.as_ref().and_then(|source| {
+                    candidates.iter().find_map(|candidate| {
+                        (candidate != deleted)
+                            .then(|| {
+                                sidebar::file_row_page_for(&tab.navigation, source, candidate)
+                                    .map(|page| (candidate.clone(), page))
+                            })
+                            .flatten()
+                    })
+                });
+                (next, Some(deleted))
+            }
+        };
+        tab.pending_sidebar_focus = None;
+        if let Some((path, page)) = chosen {
+            tab.navigation.apply(&SidebarAction::FilesPage {
+                key: key.clone(),
+                page,
+            });
+            sidebar::focus_and_reveal_file_row(&key, path, Some(fallback_control))
+                .map(cosmic::Action::App)
+        } else {
+            self.focus_sidebar_opener(id, &key, &fallback, false, excluded)
+        }
+    }
+
+    /// Clears deferred sidebar focus on all tabs when the user moves focus
+    /// somewhere else (tab switch, panel switch, sidebar close, or modal).
+    pub(super) fn clear_pending_sidebar_focus(&mut self) {
+        for tab in &mut self.tabs {
+            tab.pending_sidebar_focus = None;
+        }
     }
 
     /// Puts the edits carried from a renamed file over it, once it has

@@ -221,3 +221,74 @@ pub fn panel_state(model: &SidebarModel) -> SidebarState {
     }
     state
 }
+
+/// Runs the widget operations inside `task` against a simulated Files panel
+/// containing `rows` (each 24px tall) and named `controls`, returning which
+/// file row or named control ended up focused.
+pub fn focused_file_row_or_control<T>(
+    task: cosmic::iced::Task<T>,
+    key: &ActiveWorktreeKey,
+    rows: &[RepoPath],
+    controls: &[Id],
+) -> (Option<RepoPath>, Option<Id>) {
+    use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    struct Control(bool);
+    impl Focusable for Control {
+        fn is_focused(&self) -> bool {
+            self.0
+        }
+        fn focus(&mut self) {
+            self.0 = true;
+        }
+        fn unfocus(&mut self) {
+            self.0 = false;
+        }
+    }
+    let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
+        return (None, None);
+    };
+    let mut row_states: Vec<Control> = rows.iter().map(|_| Control(false)).collect();
+    let mut control_states: Vec<Control> = controls.iter().map(|_| Control(false)).collect();
+    while let Some(Some(action)) = stream.next().now_or_never() {
+        let cosmic::iced::runtime::Action::Widget(mut operation) = action else {
+            continue;
+        };
+        loop {
+            for (index, path) in rows.iter().enumerate() {
+                let bounds = cosmic::iced::Rectangle::new(
+                    cosmic::iced::Point::new(0.0, index as f32 * 24.0),
+                    cosmic::iced::Size::new(240.0, 24.0),
+                );
+                let mut enter = worktree_panel::FileRowMarker::Enter {
+                    worktree_id: key.worktree_id,
+                    path: path.clone(),
+                };
+                operation.custom(None, bounds, &mut enter);
+                operation.focusable(None, bounds, &mut row_states[index]);
+                let mut exit = worktree_panel::FileRowMarker::Exit;
+                operation.custom(None, bounds, &mut exit);
+            }
+            for (index, id) in controls.iter().enumerate() {
+                operation.focusable(
+                    Some(id),
+                    cosmic::iced::Rectangle::default(),
+                    &mut control_states[index],
+                );
+            }
+            match operation.finish() {
+                Outcome::Chain(next) => operation = next,
+                _ => break,
+            }
+        }
+    }
+    let focused_row = row_states
+        .iter()
+        .position(|state| state.0)
+        .map(|index| rows[index].clone());
+    let focused_control = control_states
+        .iter()
+        .position(|state| state.0)
+        .map(|index| controls[index].clone());
+    (focused_row, focused_control)
+}

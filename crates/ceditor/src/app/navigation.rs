@@ -157,11 +157,13 @@ impl History {
 
 impl Editor {
     pub(super) fn activate(&mut self, id: CardId) {
-        if self.active != Some(id)
-            && !self.restoring_session
-            && let Some(tab) = self.current()
-        {
-            self.history.depart(tab.location(), None);
+        if self.active != Some(id) {
+            self.clear_pending_sidebar_focus();
+            if !self.restoring_session
+                && let Some(tab) = self.current()
+            {
+                self.history.depart(tab.location(), None);
+            }
         }
         self.active = Some(id);
     }

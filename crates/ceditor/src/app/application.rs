@@ -489,8 +489,11 @@ impl Application for Editor {
                 Message::SubmitFileOperation => self.submit_file_operation(),
                 Message::CancelFileOperation => {
                     if self.file_dialog.as_ref().is_some_and(|dialog| !dialog.busy) {
-                        self.file_dialog = None;
-                        return self.resume_pending_files();
+                        let dialog = self.file_dialog.take().unwrap();
+                        return Task::batch([
+                            self.resume_pending_files(),
+                            self.focus_sidebar_after_cancel(&dialog),
+                        ]);
                     }
                     Task::none()
                 }
@@ -654,8 +657,12 @@ impl Application for Editor {
                     }
                     self.resume_pending_files()
                 }
-                Message::Navigate(direction) => self.navigate(direction),
+                Message::Navigate(direction) => {
+                    self.clear_pending_sidebar_focus();
+                    self.navigate(direction)
+                }
                 Message::Select(id) => {
+                    self.clear_pending_sidebar_focus();
                     Task::batch([self.select_tab(id), self.focus_active_editor()])
                 }
                 Message::ReorderTab { card, before } => {
@@ -937,7 +944,7 @@ impl Application for Editor {
                                 Err(message) => FileSearch::Failed { query, message },
                             });
                         }
-                        return Task::none();
+                        return self.settle_pending_sidebar_focus(id, false, None, true, false);
                     }
                     if let RepositoryAction::OpenFile { path, .. } = action {
                         return self.request_file(id, path);
@@ -1013,11 +1020,37 @@ impl Application for Editor {
                     );
                     let basis_resolved =
                         matches!(action, RepositoryAction::DiffBasisResolved { .. });
-                    let loaded = matches!(action, RepositoryAction::FilesLoaded { .. });
-                    let file_loaded = matches!(
-                        action,
-                        RepositoryAction::FileLoaded { .. } | RepositoryAction::FileLoadedAt { .. }
+                    let editor_interaction = matches!(
+                        &action,
+                        RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::OpenFind { .. }
+                            | RepositoryAction::OpenReplace { .. }
                     );
+                    let loaded = matches!(action, RepositoryAction::FilesLoaded { .. });
+                    let loaded_root_failed =
+                        matches!(action, RepositoryAction::FilesLoaded { result: Err(_), .. });
+                    let file_list_unchanged =
+                        matches!(action, RepositoryAction::FileListUnchanged { .. });
+                    let file_list_identity = match &action {
+                        RepositoryAction::FilesLoaded { identity, .. }
+                        | RepositoryAction::FileListUnchanged { identity }
+                        | RepositoryAction::DirectoryListed { identity, .. } => {
+                            Some(identity.clone())
+                        }
+                        _ => None,
+                    };
+                    let listed_directory = match &action {
+                        RepositoryAction::DirectoryListed { identity, .. } => {
+                            Some(identity.path.clone())
+                        }
+                        _ => None,
+                    };
+                    let loaded_file_identity = match &action {
+                        RepositoryAction::FileLoaded { identity, .. }
+                        | RepositoryAction::FileLoadedAt { identity, .. } => Some(identity.clone()),
+                        _ => None,
+                    };
+                    let file_loaded = loaded_file_identity.is_some();
                     let background_loaded =
                         matches!(action, RepositoryAction::DocumentReloaded { .. });
                     let focus_loaded = matches!(
@@ -1043,15 +1076,39 @@ impl Application for Editor {
                     let Some(tab) = self.tab_mut(id) else {
                         return Task::none();
                     };
+                    if editor_interaction {
+                        tab.pending_sidebar_focus = None;
+                    }
+                    let accepted_file_list = file_list_identity
+                        .as_ref()
+                        .is_some_and(|identity| tab.runtime.accepts_file_list(identity));
+                    let accepted_selected = loaded_file_identity
+                        .as_ref()
+                        .is_none_or(|identity| tab.runtime.accepts_selected(identity));
                     let restoring_reload = tab.runtime.retains_reload_buffer();
+                    let suppress_focus = accepted_selected
+                        && loaded_file_identity.as_ref().is_some_and(|identity| {
+                            if tab.suppress_editor_focus.as_deref() == Some(identity.path.as_path())
+                            {
+                                tab.suppress_editor_focus = None;
+                                true
+                            } else {
+                                false
+                            }
+                        });
                     // A watched retry can finish a provisional explicit Reload.
-                    // Ordinary automatic reloads never request foreground focus.
-                    let focus_loaded = focus_loaded && (!background_loaded || restoring_reload);
-                    let listing_changed = matches!(
-                        &action,
-                        RepositoryAction::FilesLoaded { result: Ok(_), .. }
-                            | RepositoryAction::DirectoryListed { result: Ok(_), .. }
-                    );
+                    // Ordinary automatic reloads, stale loads, and sidebar-driven
+                    // file opens never request foreground focus.
+                    let focus_loaded = focus_loaded
+                        && accepted_selected
+                        && !suppress_focus
+                        && (!background_loaded || restoring_reload);
+                    let listing_changed = accepted_file_list
+                        && matches!(
+                            &action,
+                            RepositoryAction::FilesLoaded { result: Ok(_), .. }
+                                | RepositoryAction::DirectoryListed { result: Ok(_), .. }
+                        );
                     let task = tab
                         .runtime
                         .update(action)
@@ -1062,12 +1119,16 @@ impl Application for Editor {
                             action => Message::Repository(action),
                         })
                         .map(cosmic::Action::App);
+                    let root_settled = accepted_file_list
+                        && (loaded || file_list_unchanged)
+                        && !tab.runtime.file_list_loading();
                     let mut tasks = vec![task];
                     if focus_loaded {
                         tasks.push(tab.apply_pending_view(id));
                     }
                     if listing_changed
                         && !tab.git
+                        && (!loaded || root_settled)
                         && let Some(key) = tab.navigation.active_worktree().cloned()
                     {
                         let search = tab
@@ -1091,8 +1152,9 @@ impl Application for Editor {
                     }
                     if back_to_files && tab.runtime.selected_path().is_none() {
                         tab.show_folder();
+                        tab.suppress_editor_focus = None;
                     }
-                    if loaded {
+                    if loaded && root_settled {
                         tab.files_loaded = true;
                         if !tab.git {
                             let expanded: Vec<_> = tab
@@ -1136,6 +1198,18 @@ impl Application for Editor {
                     }
                     if file_loaded {
                         tasks.push(self.apply_carried_text(id));
+                    }
+                    if accepted_file_list
+                        && (root_settled || listed_directory.is_some())
+                        && self.tab(id).is_some_and(|tab| !tab.git)
+                    {
+                        tasks.push(self.settle_pending_sidebar_focus(
+                            id,
+                            root_settled,
+                            listed_directory.as_deref(),
+                            false,
+                            loaded_root_failed,
+                        ));
                     }
                     tasks.push(self.drain(id));
                     if let Some(character) = typed {
@@ -1220,6 +1294,9 @@ impl Application for Editor {
                     }
                     if let SidebarAction::SetWorktreePanel { panel } = action {
                         self.sidebar_panel = panel;
+                        if panel != WorktreePanel::Files {
+                            self.clear_pending_sidebar_focus();
+                        }
                         return Task::none();
                     }
                     let Some(id) = self.active else {
@@ -1451,14 +1528,18 @@ impl Application for Editor {
                         SidebarAction::RefreshWorktree { .. } | SidebarAction::Refresh => {
                             self.refresh(id)
                         }
-                        SidebarAction::ToggleDirectory { path, .. }
-                            if tab.navigation.directory_is_expanded(&path) =>
-                        {
-                            repository_task(
-                                tab.runtime.list_directory(id, path.as_path().to_path_buf()),
-                            )
+                        SidebarAction::ToggleDirectory { path, .. } => {
+                            tab.pending_sidebar_focus = None;
+                            if tab.navigation.directory_is_expanded(&path) {
+                                repository_task(
+                                    tab.runtime.list_directory(id, path.as_path().to_path_buf()),
+                                )
+                            } else {
+                                Task::none()
+                            }
                         }
                         SidebarAction::FilesQueryChanged { query, .. } => {
+                            tab.pending_sidebar_focus = None;
                             if tab.git {
                                 return Task::none();
                             }
@@ -1480,6 +1561,9 @@ impl Application for Editor {
                         }
                         SidebarAction::ToggleFilesFilter { key } => {
                             let open = tab.navigation.files_filter_open();
+                            if open {
+                                tab.pending_sidebar_focus = None;
+                            }
                             let query = tab.navigation.files_query().to_owned();
                             if tab.git {
                                 return if open {
@@ -1584,9 +1668,19 @@ impl Application for Editor {
                                     .set_source(review_source(&root, Some(&snapshot)))
                                     .map(move |action| Message::PullRequestReview(id, action))
                                     .map(cosmic::Action::App);
-                                return Task::batch([sourced, self.apply_review_effects(id)]);
+                                let sidebar_focus =
+                                    self.settle_pending_sidebar_focus(id, true, None, true, false);
+                                return Task::batch([
+                                    sourced,
+                                    self.apply_review_effects(id),
+                                    sidebar_focus,
+                                ]);
                             }
-                            Err(error) => self.notice = Some(error),
+                            Err(error) => {
+                                self.notice = Some(error);
+                                return self
+                                    .settle_pending_sidebar_focus(id, true, None, true, true);
+                            }
                         }
                     }
                     Task::none()
@@ -1790,6 +1884,9 @@ impl Application for Editor {
                 Message::ToggleSidebar => {
                     let from = self.sidebar_progress();
                     self.sidebar_open = !self.sidebar_open;
+                    if !self.sidebar_open {
+                        self.clear_pending_sidebar_focus();
+                    }
                     self.sidebar_transition = Some(SidebarTransition {
                         started_at: Instant::now(),
                         from,
@@ -2123,6 +2220,9 @@ impl Application for Editor {
             }
             _ => Task::none(),
         };
+        if self.modal_open() {
+            self.clear_pending_sidebar_focus();
+        }
         Task::batch([
             task,
             restored_view,

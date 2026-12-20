@@ -486,6 +486,7 @@ impl Editor {
             line: None,
             change: None,
             awaits_save: false,
+            focus_editor: true,
         });
         navigation.sync_active_worktree(
             &sidebar,
@@ -543,6 +544,8 @@ impl Editor {
             close_when_saved: false,
             deleted: false,
             carried_text: None,
+            pending_sidebar_focus: None,
+            suppress_editor_focus: None,
             review,
         });
         self.renew_tab_hold();
@@ -1012,24 +1015,71 @@ impl Editor {
         path: PathBuf,
         line: Option<LineTarget>,
     ) -> Task<Message> {
+        self.request_file_inner(id, path, line, None)
+    }
+
+    /// Opens a newly created file from the sidebar while keeping keyboard focus
+    /// on the new file's sidebar row rather than moving focus into the editor.
+    pub(super) fn request_file_for_new_entry(
+        &mut self,
+        id: CardId,
+        path: PathBuf,
+        key: ActiveWorktreeKey,
+        target: RepoPath,
+        opener: file_operations::FileDialogOpener,
+    ) -> Task<Message> {
+        self.request_file_inner(id, path, None, Some((key, target, opener)))
+    }
+
+    fn request_file_inner(
+        &mut self,
+        id: CardId,
+        path: PathBuf,
+        line: Option<LineTarget>,
+        focus_sidebar: Option<(
+            ActiveWorktreeKey,
+            RepoPath,
+            file_operations::FileDialogOpener,
+        )>,
+    ) -> Task<Message> {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
         tab.pending_file = None;
         tab.clear_pending_view();
+        if focus_sidebar.is_none() {
+            tab.pending_sidebar_focus = None;
+            tab.suppress_editor_focus = None;
+        }
         if RepoPath::parse(&path).is_err() {
             return Task::none();
         }
         // Leaving waits for a save already owed; edits that need the reader
         // stay where they are, and the file opens beside them.
         let Some(save) = self.leave_file(id) else {
-            return self.open_beside(id, path, None, line);
+            let beside_focus = focus_sidebar.map(|(_, target, opener)| (target, opener));
+            return self.open_beside_with_focus(id, path, None, line, beside_focus);
         };
         let awaits_save = self
             .tab(id)
             .is_some_and(|tab| tab.runtime.blocks_navigation());
         let tab = self.tab_mut(id).unwrap();
+        let focus_editor = focus_sidebar.is_none();
+        if let Some((key, target, opener)) = focus_sidebar {
+            let git = tab.git;
+            let awaiting_search = !git && !tab.navigation.files_query().trim().is_empty();
+            tab.pending_sidebar_focus = Some(file_operations::PendingSidebarFocus::for_appear(
+                key,
+                target,
+                None,
+                opener,
+                &tab.navigation,
+                git,
+                true,
+                awaiting_search,
+            ));
+        }
         let request = tab.next_open;
         tab.next_open = tab.next_open.wrapping_add(1);
         let absolute = tab.runtime.descriptor.worktree.join(&path);
@@ -1041,6 +1091,7 @@ impl Editor {
             line,
             change: None,
             awaits_save,
+            focus_editor,
         });
         let resolve = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -1071,6 +1122,10 @@ impl Editor {
         // in the background selects nothing.
         if !matches!(origin, OpenOrigin::Initial(_)) {
             self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            if let Some(tab) = self.tab_mut(id) {
+                tab.pending_sidebar_focus = None;
+                tab.suppress_editor_focus = None;
+            }
         }
         let travel = match origin {
             OpenOrigin::History(direction, _) => Some(direction),
@@ -1104,6 +1159,7 @@ impl Editor {
                 line: None,
                 change: Some(area),
                 awaits_save: true,
+                focus_editor: true,
             });
             tab.next_open = tab.next_open.wrapping_add(1);
             tab.clear_pending_view();
@@ -1240,6 +1296,9 @@ impl Editor {
                 if let Some(line) = line {
                     tasks.push(self.go_to_line_when_open(id, &canonical, line));
                 }
+                if pending.focus_editor && self.active == Some(id) {
+                    tasks.push(self.focus_active_editor());
+                }
                 continue;
             }
             let file_name = pending
@@ -1251,6 +1310,7 @@ impl Editor {
             tab.title = file_name;
             tab.owned_file = Some(canonical);
             tab.deleted = false;
+            tab.suppress_editor_focus = (!pending.focus_editor).then(|| pending.path.clone());
             tasks.push(repository_task(tab.runtime.update(
                 RepositoryAction::OpenFile {
                     card: id,
@@ -1896,7 +1956,29 @@ impl Editor {
             return Task::none();
         };
         let files = repository_task(tab.runtime.refresh_after_mutation(id));
-        Task::batch([files, self.refresh_snapshot(id, true)])
+        Task::batch([
+            files,
+            self.refresh_snapshot(id, true),
+            self.refresh_folder_search(id),
+        ])
+    }
+
+    /// Re-runs the active plain-folder file search after a disk mutation so
+    /// filtered rows reflect created, renamed, or deleted entries.
+    pub(super) fn refresh_folder_search(&mut self, id: CardId) -> Task<Message> {
+        let Some(tab) = self.tab_mut(id).filter(|tab| !tab.git) else {
+            return Task::none();
+        };
+        let query = tab.navigation.files_query().to_owned();
+        if query.trim().is_empty() {
+            return Task::none();
+        }
+        if let Some(source) = tab.sidebar.source_control.as_mut() {
+            source.set_file_search(FileSearch::Pending {
+                query: query.clone(),
+            });
+        }
+        repository_task(tab.runtime.search_directory(id, query))
     }
 
     pub(super) fn refresh_snapshot(&mut self, id: CardId, force: bool) -> Task<Message> {

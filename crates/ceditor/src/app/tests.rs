@@ -6035,6 +6035,7 @@ fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
         line: None,
         change: None,
         awaits_save: false,
+        focus_editor: true,
     });
 
     drop(app.update(Message::CloseTab(id)));
@@ -6411,6 +6412,7 @@ fn renamed_file_reopens_under_its_new_path_and_releases_the_old_owner() {
         folder,
         "old.txt".into(),
         FileOperationKind::Rename { directory: false },
+        file_operations::FileDialogOpener::Row(RepoPath::parse("old.txt").unwrap()),
     ));
     app.file_dialog.as_mut().unwrap().busy = true;
     drop(app.finish_file_operation(Ok("new.txt".into())));
@@ -8668,4 +8670,699 @@ fn the_window_reopens_at_the_size_it_was_left_unless_that_size_is_unusable() {
         })),
         (DEFAULT_WINDOW_SIZE, false)
     );
+}
+
+/// Runs `task` and every follow-up message it produces while applying all widget
+/// focus operations in order against the active tab's rendered file rows and
+/// `controls`, returning the final focused file row and/or named control.
+fn run_tasks_tracking_focus(
+    app: &mut Editor,
+    task: Task<Message>,
+    controls: &[widget::Id],
+) -> (Option<RepoPath>, Option<widget::Id>) {
+    use cosmic::iced::futures::StreamExt;
+    let mut focused_row: Option<RepoPath> = None;
+    let mut focused_control: Option<widget::Id> = None;
+    let mut pending = vec![task];
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            while let Some(task) = pending.pop() {
+                if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                    while let Some(action) = stream.next().await {
+                        match action {
+                            iced::runtime::Action::Output(cosmic::Action::App(message)) => {
+                                pending.push(app.update(message));
+                            }
+                            iced::runtime::Action::Widget(operation) => {
+                                let Some(tab) = app.current() else {
+                                    continue;
+                                };
+                                let Some(key) = tab.navigation.active_worktree() else {
+                                    continue;
+                                };
+                                let rows: Vec<RepoPath> = tab
+                                    .sidebar
+                                    .source_control
+                                    .as_ref()
+                                    .map(|source| {
+                                        let flat_query = tab.navigation.files_query().trim();
+                                        let candidates = match &source.file_search {
+                                            sidebar::FileSearch::Ready { query, files, .. }
+                                                if !flat_query.is_empty()
+                                                    && query
+                                                        .trim()
+                                                        .eq_ignore_ascii_case(flat_query) =>
+                                            {
+                                                files.as_slice()
+                                            }
+                                            _ => source.files.as_slice(),
+                                        };
+                                        candidates
+                                            .iter()
+                                            .filter(|row| {
+                                                sidebar::file_row_page_for(
+                                                    &tab.navigation,
+                                                    source,
+                                                    &row.path,
+                                                )
+                                                .is_some()
+                                            })
+                                            .map(|row| row.path.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let single =
+                                    iced::Task::batch([iced::runtime::task::widget(operation)]);
+                                let (row, control) =
+                                    sidebar::test_support::focused_file_row_or_control(
+                                        single, key, &rows, controls,
+                                    );
+                                if row.is_some() || control.is_some() {
+                                    focused_row = row;
+                                    focused_control = control;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+    (focused_row, focused_control)
+}
+
+fn submit_file_dialog_tracking_focus(
+    app: &mut Editor,
+    name: Option<&str>,
+    controls: &[widget::Id],
+) -> (Option<RepoPath>, Option<widget::Id>) {
+    if let Some(name) = name {
+        drop(app.update(Message::FileNameChanged(name.into())));
+    }
+    let task = app.update(Message::SubmitFileOperation);
+    run_tasks_tracking_focus(app, task, controls)
+}
+
+#[test]
+fn cancelling_file_dialogs_returns_focus_to_the_originating_sidebar_row_or_header_control() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let controls = [
+        cagents_ui_kit::repository_widget::editor_focus_id(id),
+        sidebar::new_entry_control_id(&key, false),
+        sidebar::new_entry_control_id(&key, true),
+        sidebar::files_filter_focus_id(&key),
+    ];
+
+    // Cancel Rename (F2 on a.txt) -> returns focus to a.txt row.
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    let cancel = app.update(Message::CancelFileOperation);
+    let (row, control) = run_tasks_tracking_focus(&mut app, cancel, &controls);
+    assert_eq!(row, Some(RepoPath::parse("a.txt").unwrap()));
+    assert_eq!(control, None);
+
+    // Cancel Delete on sub folder -> returns focus to sub row.
+    file_command(&mut app, id, "sub", FileCommand::Delete);
+    let cancel = app.update(Message::CancelFileOperation);
+    let (row, control) = run_tasks_tracking_focus(&mut app, cancel, &controls);
+    assert_eq!(row, Some(RepoPath::parse("sub").unwrap()));
+    assert_eq!(control, None);
+
+    // Cancel folder-menu New File in sub -> returns focus to sub row.
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: key.clone(),
+        parent: Some(RepoPath::parse("sub").unwrap()),
+        directory: false,
+    })));
+    let cancel = app.update(Message::CancelFileOperation);
+    let (row, control) = run_tasks_tracking_focus(&mut app, cancel, &controls);
+    assert_eq!(row, Some(RepoPath::parse("sub").unwrap()));
+    assert_eq!(control, None);
+
+    // Cancel header New Folder -> returns focus to header New Folder button.
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: key.clone(),
+        parent: None,
+        directory: true,
+    })));
+    let cancel = app.update(Message::CancelFileOperation);
+    let (row, control) = run_tasks_tracking_focus(&mut app, cancel, &controls);
+    assert_eq!(row, None);
+    assert_eq!(control, Some(sidebar::new_entry_control_id(&key, true)));
+}
+
+#[test]
+fn renaming_open_file_and_duplicating_focus_the_new_sidebar_row_without_stealing_into_editor() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let controls = [
+        cagents_ui_kit::repository_widget::editor_focus_id(id),
+        sidebar::new_entry_control_id(&key, false),
+        sidebar::new_entry_control_id(&key, true),
+    ];
+
+    // Renaming the currently open file must focus renamed.txt in the sidebar
+    // and must not let FileLoaded steal focus into the editor buffer.
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    let (row, control) =
+        submit_file_dialog_tracking_focus(&mut app, Some("renamed.txt"), &controls);
+    assert_eq!(row, Some(RepoPath::parse("renamed.txt").unwrap()));
+    assert_eq!(
+        control, None,
+        "FileLoaded after rename must not steal focus back into the editor"
+    );
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+    assert!(app.tab(id).unwrap().suppress_editor_focus.is_none());
+    assert_eq!(
+        app.tab(id).unwrap().runtime.selected_path(),
+        Some(Path::new("renamed.txt"))
+    );
+
+    // Duplicating focuses the newly created copy row.
+    file_command(&mut app, id, "renamed.txt", FileCommand::CopyFile);
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, Some("copy.txt"), &controls);
+    assert_eq!(row, Some(RepoPath::parse("copy.txt").unwrap()));
+    assert_eq!(control, None);
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+}
+
+#[test]
+fn deleting_entries_focuses_surviving_neighbor_parent_or_header_and_respects_close_prompt() {
+    let (_directory, root) = plain_folder();
+    std::fs::write(root.join("sub/c.txt"), "c\n").unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let task = app.update(Message::Sidebar(SidebarAction::ToggleDirectory {
+        key: key.clone(),
+        path: RepoPath::parse("sub").unwrap(),
+    }));
+    run_tasks(&mut app, task);
+    let controls = [
+        cagents_ui_kit::repository_widget::editor_focus_id(id),
+        sidebar::new_entry_control_id(&key, false),
+        sidebar::new_entry_control_id(&key, true),
+        widget::Id::new("ceditor.close.save"),
+        widget::Id::new("ceditor.close.cancel"),
+    ];
+
+    // Delete first sibling in sub (sub/b.txt) -> focuses next sibling sub/c.txt.
+    file_command(&mut app, id, "sub/b.txt", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(row, Some(RepoPath::parse("sub/c.txt").unwrap()));
+    assert_eq!(control, None);
+
+    // Delete sole remaining child in sub (sub/c.txt) -> focuses parent folder sub.
+    file_command(&mut app, id, "sub/c.txt", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(row, Some(RepoPath::parse("sub").unwrap()));
+    assert_eq!(control, None);
+
+    // Delete folder sub -> focuses remaining sibling a.txt.
+    file_command(&mut app, id, "sub", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(row, Some(RepoPath::parse("a.txt").unwrap()));
+    assert_eq!(control, None);
+
+    // Delete sole root file a.txt -> falls back to header New file button.
+    file_command(&mut app, id, "a.txt", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(row, None);
+    assert_eq!(control, Some(sidebar::new_entry_control_id(&key, false)));
+
+    // Deleting a dirty open file opens the close prompt and must NOT steal
+    // focus away from ceditor.close.save to the sidebar.
+    std::fs::write(root.join("dirty.txt"), "saved\n").unwrap();
+    let refresh = app.refresh(id);
+    run_tasks(&mut app, refresh);
+    let open = app.request_file(id, PathBuf::from("dirty.txt"));
+    run_tasks(&mut app, open);
+    paste(&mut app, id, "unsaved ");
+    file_command(&mut app, id, "dirty.txt", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(app.closing, Some(id));
+    assert_eq!(row, None);
+    assert_eq!(control, Some(widget::Id::new("ceditor.close.save")));
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+}
+
+#[test]
+fn new_folder_and_new_file_focus_created_entry_across_nested_plain_and_git_folders() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let controls = [
+        cagents_ui_kit::repository_widget::editor_focus_id(id),
+        sidebar::new_entry_control_id(&key, false),
+        sidebar::new_entry_control_id(&key, true),
+    ];
+
+    // Nested New Folder in a plain folder waits for DirectoryListed and focuses it.
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: key.clone(),
+        parent: None,
+        directory: true,
+    })));
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, Some("alpha/beta"), &controls);
+    assert_eq!(row, Some(RepoPath::parse("alpha/beta").unwrap()));
+    assert_eq!(control, None);
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    // Nested New File focuses the new file row without letting FileLoaded steal
+    // focus into the editor buffer.
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: key.clone(),
+        parent: Some(RepoPath::parse("alpha/beta").unwrap()),
+        directory: false,
+    })));
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, Some("note.md"), &controls);
+    assert_eq!(row, Some(RepoPath::parse("alpha/beta/note.md").unwrap()));
+    assert_eq!(control, None);
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+    assert!(app.tab(id).unwrap().suppress_editor_focus.is_none());
+
+    // Empty New Folder in a Git repo isn't listed by `git ls-files`; once the
+    // refreshed Snapshot lands, pending focus settles cleanly to the opener.
+    let git_dir = git_fixture();
+    let git_id = open_real_git(&mut app, git_dir.path(), Some("tracked.txt"));
+    let git_key = app
+        .tab(git_id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let git_controls = [
+        cagents_ui_kit::repository_widget::editor_focus_id(git_id),
+        sidebar::new_entry_control_id(&git_key, false),
+        sidebar::new_entry_control_id(&git_key, true),
+    ];
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: git_key.clone(),
+        parent: None,
+        directory: true,
+    })));
+    let (row, control) =
+        submit_file_dialog_tracking_focus(&mut app, Some("empty-dir"), &git_controls);
+    assert_eq!(row, None);
+    assert_eq!(
+        control,
+        Some(sidebar::new_entry_control_id(&git_key, true)),
+        "an unlisted empty folder in Git falls back to the opener control"
+    );
+    assert!(app.tab(git_id).unwrap().pending_sidebar_focus.is_none());
+}
+
+#[test]
+fn pending_sidebar_focus_is_dropped_when_sidebar_hides_or_context_moves() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+
+    // Collapsed sidebar before cancel/settle emits no focus operation.
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    app.sidebar_open = false;
+    let cancel = app.update(Message::CancelFileOperation);
+    let (row, control) = run_tasks_tracking_focus(
+        &mut app,
+        cancel,
+        &[sidebar::new_entry_control_id(&key, false)],
+    );
+    assert_eq!((row, control), (None, None));
+
+    // ToggleSidebar off clears pending focus.
+    app.sidebar_open = true;
+    let pending = file_operations::PendingSidebarFocus::for_appear(
+        key.clone(),
+        RepoPath::parse("a.txt").unwrap(),
+        None,
+        file_operations::FileDialogOpener::Row(RepoPath::parse("a.txt").unwrap()),
+        &app.tab(id).unwrap().navigation,
+        false,
+        true,
+        false,
+    );
+    app.tab_mut(id).unwrap().pending_sidebar_focus = Some(pending);
+    drop(app.update(Message::ToggleSidebar));
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    // Switching sidebar panel away from Files clears pending focus.
+    app.sidebar_open = true;
+    let pending = file_operations::PendingSidebarFocus::for_appear(
+        key.clone(),
+        RepoPath::parse("a.txt").unwrap(),
+        None,
+        file_operations::FileDialogOpener::Row(RepoPath::parse("a.txt").unwrap()),
+        &app.tab(id).unwrap().navigation,
+        true,
+        true,
+        false,
+    );
+    app.tab_mut(id).unwrap().pending_sidebar_focus = Some(pending);
+    drop(
+        app.update(Message::Sidebar(SidebarAction::SetWorktreePanel {
+            panel: WorktreePanel::Changes,
+        })),
+    );
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    // Typing in the Files filter, opening Find, or opening a modal clears pending focus.
+    let arm = |app: &mut Editor| {
+        let pending = file_operations::PendingSidebarFocus::for_appear(
+            key.clone(),
+            RepoPath::parse("a.txt").unwrap(),
+            None,
+            file_operations::FileDialogOpener::Row(RepoPath::parse("a.txt").unwrap()),
+            &app.tab(id).unwrap().navigation,
+            true,
+            true,
+            false,
+        );
+        app.tab_mut(id).unwrap().pending_sidebar_focus = Some(pending);
+    };
+    arm(&mut app);
+    drop(
+        app.update(Message::Sidebar(SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: "a".into(),
+        })),
+    );
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    arm(&mut app);
+    drop(app.update(Message::FindInFile));
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    arm(&mut app);
+    drop(app.update(Message::Settings));
+    assert!(app.settings_open);
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+}
+
+#[test]
+fn enter_on_renamed_or_new_open_file_moves_focus_to_editor_and_active_clean_delete_focuses_neighbor()
+ {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let controls = [
+        cagents_ui_kit::repository_widget::editor_focus_id(id),
+        sidebar::new_entry_control_id(&key, false),
+        sidebar::files_filter_focus_id(&key),
+    ];
+
+    // Rename open file -> focus lands on sidebar row b.txt (not editor).
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, Some("b.txt"), &controls);
+    assert_eq!(row, Some(RepoPath::parse("b.txt").unwrap()));
+    assert_eq!(control, None);
+
+    // Pressing Enter (SidebarAction::OpenFile) on that already-open row moves
+    // keyboard focus into the editor buffer rather than being a dead key.
+    let open = app.update(Message::Sidebar(SidebarAction::OpenFile {
+        key: key.clone(),
+        path: RepoPath::parse("b.txt").unwrap(),
+    }));
+    let (row, control) = run_tasks_tracking_focus(&mut app, open, &controls);
+    assert_eq!(row, None);
+    assert_eq!(
+        control,
+        Some(cagents_ui_kit::repository_widget::editor_focus_id(id))
+    );
+
+    // Deleting the active clean open file (b.txt) returns focus to the
+    // surviving sibling (sub) cleanly without stale double-load misfire.
+    file_command(&mut app, id, "b.txt", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(row, Some(RepoPath::parse("sub").unwrap()));
+    assert_eq!(control, None);
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+}
+
+#[test]
+fn filtered_delete_returns_focus_to_filter_and_dirty_new_file_opens_beside_with_sidebar_focus() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+
+    // Open filter for "a.txt" and cancel header New Folder -> returns focus to
+    // the originating header button rather than the filter input.
+    drop(
+        app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+            key: key.clone(),
+        })),
+    );
+    let search = app.update(Message::Sidebar(SidebarAction::FilesQueryChanged {
+        key: key.clone(),
+        query: "a.txt".into(),
+    }));
+    run_tasks(&mut app, search);
+    let controls = [
+        cagents_ui_kit::repository_widget::editor_focus_id(id),
+        sidebar::new_entry_control_id(&key, false),
+        sidebar::new_entry_control_id(&key, true),
+        sidebar::files_filter_focus_id(&key),
+    ];
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: key.clone(),
+        parent: None,
+        directory: true,
+    })));
+    let cancel = app.update(Message::CancelFileOperation);
+    let (row, control) = run_tasks_tracking_focus(&mut app, cancel, &controls);
+    assert_eq!(row, None);
+    assert_eq!(control, Some(sidebar::new_entry_control_id(&key, true)));
+
+    // Delete the sole matching file under filter "a.txt" -> returns focus to
+    // the active filter input rather than the header button.
+    file_command(&mut app, id, "a.txt", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(row, None);
+    assert_eq!(control, Some(sidebar::files_filter_focus_id(&key)));
+
+    // Filtered plain folder with a COLLAPSED ancestor (`sub` is not expanded):
+    // search finds `sub/b.txt`. Renaming inside `sub` must settle on `sub/b2.txt`
+    // without waiting for an unlisted collapsed `sub` directory; renaming out of
+    // the filter falls back to the filter input (not deleted `sub/b2.txt`);
+    // deleting under the filter also settles cleanly on the filter input.
+    assert!(
+        !app.tab(id)
+            .unwrap()
+            .navigation
+            .directory_is_expanded(&RepoPath::parse("sub").unwrap())
+    );
+    let search = app.update(Message::Sidebar(SidebarAction::FilesQueryChanged {
+        key: key.clone(),
+        query: "b".into(),
+    }));
+    run_tasks(&mut app, search);
+    file_command(&mut app, id, "sub/b.txt", FileCommand::Rename);
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, Some("b2.txt"), &controls);
+    assert_eq!(row, Some(RepoPath::parse("sub/b2.txt").unwrap()));
+    assert_eq!(control, None);
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    let search = app.update(Message::Sidebar(SidebarAction::FilesQueryChanged {
+        key: key.clone(),
+        query: "b2".into(),
+    }));
+    run_tasks(&mut app, search);
+    file_command(&mut app, id, "sub/b2.txt", FileCommand::Rename);
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, Some("zzz.txt"), &controls);
+    assert_eq!(row, None);
+    assert_eq!(control, Some(sidebar::files_filter_focus_id(&key)));
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    let search = app.update(Message::Sidebar(SidebarAction::FilesQueryChanged {
+        key: key.clone(),
+        query: "zzz".into(),
+    }));
+    run_tasks(&mut app, search);
+    file_command(&mut app, id, "sub/zzz.txt", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    let (row, control) = submit_file_dialog_tracking_focus(&mut app, None, &controls);
+    assert_eq!(row, None);
+    assert_eq!(control, Some(sidebar::files_filter_focus_id(&key)));
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
+
+    // Recreate sub/b.txt for the dirty-tab check below.
+    std::fs::write(root.join("sub/b.txt"), "restored").unwrap();
+
+    // Clear filter, make the active tab dirty with autosave off, then create a
+    // New File -> opens beside in a new tab and focuses its sidebar row.
+    drop(
+        app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+            key: key.clone(),
+        })),
+    );
+    let open = app.request_file(id, PathBuf::from("sub/b.txt"));
+    run_tasks(&mut app, open);
+    app.tab_mut(id).unwrap().runtime.set_auto_save(false);
+    paste(&mut app, id, "dirty ");
+    assert!(app.tab(id).unwrap().runtime.blocks_navigation());
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: key.clone(),
+        parent: None,
+        directory: false,
+    })));
+    let (row, _control) = submit_file_dialog_tracking_focus(&mut app, Some("beside.txt"), &[]);
+    assert_ne!(
+        app.active,
+        Some(id),
+        "new file opens in a new tab beside dirty tab"
+    );
+    let new_id = app.active.unwrap();
+    assert_eq!(row, Some(RepoPath::parse("beside.txt").unwrap()));
+    assert!(app.tab(new_id).unwrap().pending_sidebar_focus.is_none());
+    assert!(app.tab(new_id).unwrap().suppress_editor_focus.is_none());
+}
+
+#[test]
+fn out_of_order_nested_directory_listed_preserves_deep_entry_and_waits_for_all_parents() {
+    use cagents_ui_kit::repository_widget::{AsyncIdentity, RepositoryFile};
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+
+    // Expand alpha and alpha/beta, arm Appear("alpha/beta/note.md").
+    for dir in ["alpha", "alpha/beta"] {
+        app.tab_mut(id)
+            .unwrap()
+            .navigation
+            .apply(&SidebarAction::ToggleDirectory {
+                key: key.clone(),
+                path: RepoPath::parse(dir).unwrap(),
+            });
+    }
+    let pending = file_operations::PendingSidebarFocus::for_appear(
+        key.clone(),
+        RepoPath::parse("alpha/beta/note.md").unwrap(),
+        None,
+        file_operations::FileDialogOpener::HeaderNewEntry { directory: false },
+        &app.tab(id).unwrap().navigation,
+        false,
+        false,
+        false,
+    );
+    app.tab_mut(id).unwrap().pending_sidebar_focus = Some(pending);
+    let worktree = app.tab(id).unwrap().runtime.descriptor.worktree.clone();
+    let mut generation = 0u64;
+    for candidate in 0..=16 {
+        let probe = AsyncIdentity {
+            card: id,
+            worktree: worktree.clone(),
+            path: PathBuf::from("."),
+            generation: candidate,
+        };
+        if app.tab(id).unwrap().runtime.accepts_file_list(&probe) {
+            generation = candidate;
+            break;
+        }
+    }
+    let dir_identity = |dir: &str| AsyncIdentity {
+        card: id,
+        worktree: worktree.clone(),
+        path: PathBuf::from(dir),
+        generation,
+    };
+
+    // Deep child listing arrives BEFORE parent listing -> must NOT settle early.
+    let deep = app.update(Message::Repository(RepositoryAction::DirectoryListed {
+        identity: dir_identity("alpha/beta"),
+        result: Ok(vec![RepositoryFile {
+            path: PathBuf::from("alpha/beta/note.md"),
+            ..RepositoryFile::default()
+        }]),
+    }));
+    let (row, control) = run_tasks_tracking_focus(&mut app, deep, &[]);
+    assert_eq!((row, control), (None, None));
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_some());
+
+    // Parent listing arrives SECOND -> must preserve alpha/beta/note.md and
+    // settle focus directly onto alpha/beta/note.md.
+    let parent = app.update(Message::Repository(RepositoryAction::DirectoryListed {
+        identity: dir_identity("alpha"),
+        result: Ok(vec![
+            RepositoryFile {
+                path: PathBuf::from("alpha/aaa.txt"),
+                ..RepositoryFile::default()
+            },
+            RepositoryFile {
+                path: PathBuf::from("alpha/beta"),
+                directory: true,
+                ..RepositoryFile::default()
+            },
+        ]),
+    }));
+    let (row, control) = run_tasks_tracking_focus(&mut app, parent, &[]);
+    assert_eq!(row, Some(RepoPath::parse("alpha/beta/note.md").unwrap()));
+    assert_eq!(control, None);
+    assert!(app.tab(id).unwrap().pending_sidebar_focus.is_none());
 }
