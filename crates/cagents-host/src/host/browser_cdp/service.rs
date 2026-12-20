@@ -409,7 +409,9 @@ fn handshake(
     );
     let socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config()));
     drop(finished);
-    let socket = socket.ok()?;
+    let socket = socket
+        .inspect_err(|error| tracing::debug!(%error, "refused a browser connection's handshake"))
+        .ok()?;
     let grant = admitted?;
     let in_flight = in_flight?;
     socket.get_ref().set_read_timeout(None).ok()?;
