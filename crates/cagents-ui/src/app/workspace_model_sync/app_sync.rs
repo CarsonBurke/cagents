@@ -180,6 +180,34 @@ impl Cagents {
             self.shared_views.scope_absences.clear();
             self.shared_views.closed.clear();
             self.shared_views.terminal_retirements.clear();
+            self.shared_views.pending_reveals.clear();
+            self.shared_views.seen_reveals.clear();
+            // Reveals already saved locally or in the registry before this
+            // window first connected are historical: record them as seen so a
+            // newly opened window never replays an old agent line jump.
+            // Reconnects to the same registry keep the existing `seen_reveals`
+            // set so reveals asked while disconnected are still applied once.
+            self.shared_views.seen_reveals.extend(
+                self.durable
+                    .cards
+                    .iter()
+                    .filter_map(|card| match &card.kind {
+                        CardKind::Repository(view) => view.reveal.map(|reveal| reveal.request),
+                        _ => None,
+                    })
+                    .chain(
+                        model
+                            .views
+                            .iter()
+                            .flat_map(|view| &view.panes)
+                            .filter_map(|pane| match &pane.kind {
+                                CardKind::Repository(view) => {
+                                    view.reveal.map(|reveal| reveal.request)
+                                }
+                                _ => None,
+                            }),
+                    ),
+            );
             // A different registry has not heard this window's order, and
             // its order is the one to show.
             self.shared_views.project_order_offered = false;

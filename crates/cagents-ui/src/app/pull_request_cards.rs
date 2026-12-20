@@ -399,7 +399,8 @@ impl Cagents {
         self.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
         self.hold_repository_pane(card);
-        load
+        let reveal = self.apply_pending_reveal(card);
+        Task::batch([load, reveal])
     }
 
     /// Hands an attached repository pane to the lifecycle, which decides when

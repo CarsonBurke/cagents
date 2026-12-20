@@ -1058,7 +1058,13 @@ impl Cagents {
                 #[cfg(not(target_os = "linux"))]
                 let _ = source;
             }
-            CardKind::Repository(_) | CardKind::PullRequests(_) => {
+            CardKind::Repository(view) => {
+                // A cloned editor pane starts at its file without replaying a
+                // previous one-shot agent line reveal.
+                view.reveal = None;
+                residency = Residency::Hot;
+            }
+            CardKind::PullRequests(_) => {
                 residency = Residency::Hot;
             }
             CardKind::Settings | CardKind::Accounts | CardKind::Automations | CardKind::Work => {

@@ -225,7 +225,12 @@ impl Cagents {
             && let Some(state) = self.card_state_mut(card)
             && state.kind != CardKind::Repository(view.clone())
         {
-            state.kind = CardKind::Repository(view);
+            let next = CardKind::Repository(view);
+            let file_changed = !crate::workspace_model::views::same_editor_file(&state.kind, &next);
+            state.kind = next;
+            if file_changed {
+                self.shared_views.pending_reveals.remove(&card);
+            }
             // Saved now, though it is browsing: unlike where the editor is,
             // the file is part of the pane a shared view holds, and an
             // update to that view arriving before a deferred save would put
