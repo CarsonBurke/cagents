@@ -138,12 +138,12 @@ impl CapacityScore {
             .map(|(window, outlook)| super::forecasts::WindowForecast {
                 key: window.key.clone(),
                 window: window.kind,
-                remaining_ppm: super::forecasts::WindowForecast::ppm(outlook.remaining),
+                span_ms: window.span_ms,
+                remaining_ppm: super::forecasts::ppm(outlook.remaining),
                 observed_at: window.observed_at,
                 reset_ms: window.reset_ms,
                 committed: super::forecasts::Moments::new(outlook.committed),
                 with_proposed: super::forecasts::Moments::new(outlook.with_proposed),
-                rate_ppm_per_hour: super::forecasts::WindowForecast::ppm(outlook.rate_per_hour),
             })
             .collect();
         forecasts.sort_by(|left, right| left.key.cmp(&right.key));

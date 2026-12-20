@@ -1218,10 +1218,5 @@ fn a_capacity_score_forecasts_every_window_that_binds_the_account() {
         "{session:?}"
     );
     assert!(session.with_proposed.sd_ppm >= session.committed.sd_ppm);
-    assert_eq!(
-        session.rate_ppm_per_hour,
-        crate::account::forecasts::WindowForecast::ppm(
-            capacity::Rate::prior(5 * HOUR * 1_000).per_hour
-        )
-    );
+    assert_eq!(session.span_ms, 5 * HOUR * 1_000);
 }

@@ -10,12 +10,12 @@
 //! can extend the count; and while nothing works, every
 //! [`workload::IDLE_HEARTBEAT_MS`] to record that the daemon was measuring.
 //!
-//! The same thread writes the forecasts of routing decisions whose launches
-//! went ahead (see [`crate::account::forecasts`]), which routing only
-//! queues, so that choosing an account never waits on the disk.
+//! The same thread writes the forecasts of routing decisions whose
+//! conversations started (see [`crate::account::forecasts`]), which the
+//! reservations only queue, so that routing never waits on the disk.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     sync::{Arc, Mutex},
     time::Duration,
@@ -57,9 +57,9 @@ const DECISIONS_BATCH: usize = 32;
 const MAX_QUEUED_DECISIONS: usize = 256;
 
 /// Decisions whose launches went ahead, until the sampler writes them.
-static DECIDED: Mutex<Decisions> = Mutex::new(Decisions(Vec::new()));
+static DECIDED: Mutex<Decisions> = Mutex::new(Decisions(VecDeque::new()));
 
-/// Queues `decision`, made for a launch that went ahead, to be recorded.
+/// Queues `decision`, made for a conversation that started, to be recorded.
 pub(super) fn decided(decision: Decision) {
     DECIDED
         .lock()
@@ -78,27 +78,27 @@ pub(super) fn take_decided() -> Vec<Decision> {
 
 /// Routing decisions waiting to be written, oldest first.
 #[derive(Debug, Default)]
-struct Decisions(Vec<Decision>);
+struct Decisions(VecDeque<Decision>);
 
 impl Decisions {
     fn push(&mut self, decision: Decision) {
         if self.0.len() >= MAX_QUEUED_DECISIONS {
-            self.0.remove(0);
+            self.0.pop_front();
         }
-        self.0.push(decision);
+        self.0.push_back(decision);
     }
 
     /// The queued decisions, where they are due to be written at `now`:
     /// enough of them, the oldest waited long enough, or the daemon is
     /// stopping.
     fn take_due(&mut self, now: u64, stopping: bool) -> Vec<Decision> {
-        let due = self.0.first().is_some_and(|oldest| {
+        let due = self.0.front().is_some_and(|oldest| {
             stopping
                 || self.0.len() >= DECISIONS_BATCH
                 || now.saturating_sub(oldest.at) >= DECISIONS_FLUSH_MS
         });
         if due {
-            std::mem::take(&mut self.0)
+            std::mem::take(&mut self.0).into()
         } else {
             Vec::new()
         }
@@ -132,6 +132,8 @@ pub(in crate::host) fn start(host: &SharedHost) -> io::Result<()> {
             return service::Next::Stop;
         };
         let chats = host.chat_presentation().running_provider_handles();
+        let running = chats.iter().map(|(id, ..)| *id).collect();
+        super::account_selection::settle_chats(&host, &running);
         drop(host);
         // The registry is read only when a conversation not seen before
         // needs its account resolved.

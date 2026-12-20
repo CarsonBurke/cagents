@@ -56,6 +56,18 @@ struct Reservation {
     autonomous: bool,
     at: u64,
     claim: Option<Claim>,
+    /// What routing expected of the accounts it compared, recorded once the
+    /// conversation starts.
+    decision: Option<forecasts::Decision>,
+}
+
+impl Reservation {
+    /// Ends the reservation; `started` says whether its conversation did.
+    fn end(self, started: bool) {
+        if started && let Some(decision) = self.decision {
+            super::account_workload::decided(decision);
+        }
+    }
 }
 
 /// The launch a reservation was handed to, which ends it.
@@ -77,6 +89,44 @@ impl Reservations {
             };
             now.saturating_sub(entry.at) < ttl
         });
+    }
+
+    /// Ends the reservations of routed chats the daemon now hosts, which
+    /// count for themselves from then on, and of chats whose start failed,
+    /// which will not start under that identity again. `running` lists the
+    /// chats whose providers run.
+    fn settle_chats(&mut self, host: &SharedHost, running: &BTreeSet<TerminalId>) {
+        if !self
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.claim, Some(Claim::Chat(_))))
+        {
+            return;
+        }
+        let presentation = host.chat_presentation();
+        let ended = self.take(|entry| match entry.claim {
+            Some(Claim::Chat(chat)) => {
+                running.contains(&chat)
+                    || presentation.availability_and_handle(chat).is_some_and(
+                        |(availability, _)| availability == crate::host::chat::Availability::Exited,
+                    )
+            }
+            _ => false,
+        });
+        for reservation in ended {
+            let started =
+                matches!(reservation.claim, Some(Claim::Chat(chat)) if running.contains(&chat));
+            reservation.end(started);
+        }
+    }
+
+    /// Removes and returns the reservations `ends` selects.
+    fn take(&mut self, ends: impl Fn(&Reservation) -> bool) -> Vec<Reservation> {
+        let (ended, kept) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|entry| ends(entry));
+        self.entries = kept;
+        ended
     }
 }
 
@@ -104,7 +154,7 @@ impl<'a> Routing<'a> {
 
     /// Reserves `account` for a launch until it starts or is abandoned.
     /// `decision`, what routing expected of the accounts it compared, is
-    /// recorded once the launch is handed its reservation.
+    /// recorded if the launch's conversation starts.
     pub(in crate::host) fn reserve(
         mut self,
         account: &Account,
@@ -120,11 +170,11 @@ impl<'a> Routing<'a> {
             autonomous,
             at: now,
             claim: None,
+            decision,
         });
         ReservationGuard {
             shared: Arc::clone(self.shared),
             token: Some(token),
-            decision,
         }
     }
 }
@@ -134,8 +184,6 @@ impl<'a> Routing<'a> {
 pub(in crate::host) struct ReservationGuard {
     shared: SharedReservations,
     token: Option<u64>,
-    /// What routing expected, until the launch goes ahead.
-    decision: Option<forecasts::Decision>,
 }
 
 impl ReservationGuard {
@@ -151,9 +199,6 @@ impl ReservationGuard {
     }
 
     fn claim(mut self, claim: Claim) {
-        if let Some(decision) = self.decision.take() {
-            super::account_workload::decided(decision);
-        }
         let Some(token) = self.token.take() else {
             return;
         };
@@ -177,13 +222,27 @@ impl Drop for ReservationGuard {
 }
 
 /// Ends `run`'s reservation: its conversation now counts for itself, or
-/// it never started.
-pub(in crate::host) fn release_run(host: &SharedHost, run: RunId) {
+/// it never `started`.
+pub(in crate::host) fn release_run(host: &SharedHost, run: RunId, started: bool) {
+    let ended = host
+        .account_reservations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take(|entry| entry.claim == Some(Claim::Run(run)));
+    for reservation in ended {
+        reservation.end(started);
+    }
+}
+
+/// Ends the reservations of routed chats that have started or failed to;
+/// see [`Reservations::settle_chats`]. The workload sampler calls this as
+/// it lists the running chats, so a chat's start is noticed within one of
+/// its ticks rather than only when another launch is routed.
+pub(in crate::host) fn settle_chats(host: &SharedHost, running: &BTreeSet<TerminalId>) {
     host.account_reservations()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .entries
-        .retain(|entry| entry.claim != Some(Claim::Run(run)));
+        .settle_chats(host, running);
 }
 
 /// Chooses the account a native chat a window is about to start runs on and
@@ -365,21 +424,9 @@ impl Load {
                         .unwrap_or(u32::MAX),
                 });
         }
+        // A routed chat the daemon now hosts counts above for itself.
+        reservations.settle_chats(host, &running);
         reservations.retain_current(now);
-        // A routed chat the daemon now hosts counts above for itself; one
-        // whose start failed will not start under that identity again.
-        let presentation = host.chat_presentation();
-        reservations.entries.retain(|entry| match entry.claim {
-            Some(Claim::Chat(chat)) => {
-                !running.contains(&chat)
-                    && presentation
-                        .availability_and_handle(chat)
-                        .is_none_or(|(availability, _)| {
-                            availability != crate::host::chat::Availability::Exited
-                        })
-            }
-            _ => true,
-        });
         for entry in &reservations.entries {
             load.0
                 .entry(entry.account.clone())
@@ -912,28 +959,8 @@ mod tests {
         assert_eq!(spread.account, other.id(), "{spread:?}");
         assert_eq!(reserved().len(), 2);
 
-        // Each route queued what it expected of both accounts, to be scored
-        // once their windows reset.
-        let decisions = super::super::account_workload::take_decided();
-        let chosen: Vec<_> = decisions
-            .iter()
-            .map(|decision| {
-                assert_eq!(decision.accounts.len(), 2, "{decision:?}");
-                let [chosen] = decision
-                    .accounts
-                    .iter()
-                    .filter(|prediction| prediction.chosen)
-                    .collect::<Vec<_>>()[..]
-                else {
-                    panic!("{decision:?}");
-                };
-                assert_eq!(chosen.windows[0].key, "Weekly");
-                assert!(
-                    chosen.windows[0].with_proposed.mean_ppm > chosen.windows[0].committed.mean_ppm
-                );
-                chosen.key.clone()
-            })
-            .collect();
+        // Each reservation holds what its route expected of both accounts;
+        // routing a chat again replaced its first.
         let key = |id: &crate::account::AccountId| {
             [&first, &second]
                 .into_iter()
@@ -941,14 +968,38 @@ mod tests {
                 .and_then(|account| account.cache_key())
                 .unwrap()
         };
+        let check = |decision: &forecasts::Decision, account: &crate::account::AccountId| {
+            let chosen: Vec<_> = decision
+                .accounts
+                .iter()
+                .filter(|prediction| prediction.chosen)
+                .map(|prediction| prediction.key.clone())
+                .collect();
+            assert_eq!(chosen, [key(account)], "{decision:?}");
+            assert_eq!(decision.accounts.len(), 2);
+            assert_eq!(decision.accounts[0].windows[0].key, "Weekly");
+        };
+        // Once the daemon runs the first chat, the workload sampler's
+        // settling ends its reservation and queues its forecast; the
+        // second, not started yet, keeps its reservation.
+        super::settle_chats(&host, &BTreeSet::from([one]));
         assert_eq!(
-            chosen,
-            [
-                key(&routed.account),
-                key(&again.account),
-                key(&spread.account)
-            ]
+            reserved(),
+            [(Some(Claim::Chat(two)), spread.account.clone(), false)]
         );
+        let queued = super::super::account_workload::take_decided();
+        let [decision] = queued.as_slice() else {
+            panic!("{queued:?}");
+        };
+        check(decision, &routed.account);
+        // A conversation that never started has no forecast recorded.
+        let [unstarted] = <[Reservation; 1]>::try_from(
+            host.account_reservations().lock().unwrap().take(|_| true),
+        )
+        .unwrap();
+        check(unstarted.decision.as_ref().unwrap(), &spread.account);
+        unstarted.end(false);
+        assert!(super::super::account_workload::take_decided().is_empty());
     }
 
     #[test]

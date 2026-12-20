@@ -1330,14 +1330,14 @@ fn dispatch_accepted_with_options(
     directory: Option<Arc<std::fs::File>>,
     inherit_sandbox: bool,
 ) -> Result<(), String> {
-    let registry =
-        registry(host).inspect_err(|_| account_selection::release_run(host, accepted.run.id))?;
+    let registry = registry(host)
+        .inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))?;
     let claimed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .claim_agent_dispatch(&accepted, now());
-    if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id))? {
-        account_selection::release_run(host, accepted.run.id);
+    if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))? {
+        account_selection::release_run(host, accepted.run.id, false);
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
@@ -1353,13 +1353,13 @@ fn dispatch_accepted_with_options(
             let dispatched = dispatch(&worker, &accepted, directory, inherit_sandbox);
             // The conversation is hosted and counts for itself now, or it
             // never started.
-            account_selection::release_run(&worker, run);
+            account_selection::release_run(&worker, run, dispatched.is_ok());
             if let Err((state, diagnostic)) = dispatched {
                 finish_failure(&worker, run, state, diagnostic);
             }
         })
         .map_err(|error| {
-            account_selection::release_run(host, run);
+            account_selection::release_run(host, run, false);
             // No worker exists, so no provider could have received this run.
             let message = format!("Cannot create the agent dispatch worker: {error}");
             if finish_failure_registry(&registry, run, State::Failed, message.clone()) {
