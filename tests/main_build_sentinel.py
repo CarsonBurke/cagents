@@ -432,7 +432,9 @@ if Path('warning-' + lane).exists():
         with patch.object(sentinel, "github", github):
             with self.assertRaises(sentinel.GitHubNotificationError):
                 sentinel.report("o/r", self.state, state)
-            # The retry closes it without a second comment.
+            # The sentinel exits on the failed call; the next run starts from
+            # what it saved, and closes it without a second comment.
+            state = json.loads((self.state / "state.json").read_text())
             sentinel.report("o/r", self.state, state)
         self.assertEqual(calls, [("issue", "edit", "42"), ("issue", "comment", "42"),
                                  ("issue", "close", "42"), ("issue", "close", "42")])
@@ -832,7 +834,9 @@ if Path('warning-' + lane).exists():
         with patch.object(sentinel, "github", github):
             with self.assertRaises(sentinel.GitHubNotificationError):
                 sentinel.report_tests(self.state, state, passed)
-            # The retry closes it without a second comment.
+            # The sentinel exits on the failed call; the next run starts from
+            # what it saved, and closes it without a second comment.
+            state = json.loads((self.state / "state.json").read_text())
             sentinel.report_tests(self.state, state, passed)
         self.assertEqual(calls, [("issue", "edit", "7"), ("issue", "comment", "7"),
                                  ("issue", "close", "7"), ("issue", "close", "7")])
