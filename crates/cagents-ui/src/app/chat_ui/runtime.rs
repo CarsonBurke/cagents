@@ -3106,8 +3106,9 @@ impl Runtime {
         {
             return;
         }
-        // The rows the preview keeps in its window, less those find opened:
-        // find closes its own when it moves on.
+        // Any row the reader opened in the group: the window starts at the
+        // earliest of them, so each was in view. Rows find opened don't
+        // count, as find closes them itself when it moves on.
         let read = was
             .steps
             .iter()
