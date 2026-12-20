@@ -72,7 +72,7 @@ directories = { workspace = true, optional = true }
 # Asks the session bus which keyring the person's profile can keep its
 # cookie key in, on a runtime that ends before CEF starts.
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
-zbus = { version = "5.19", default-features = false, features = ["tokio"], optional = true }
+zbus = { workspace = true, features = ["tokio"], optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -70,6 +70,7 @@ url = "2.5"
 uuid = "1.18"
 wayland-client = "=0.31.15"
 yaml-rust = "0.4.5"
+zbus = { version = "5.19", default-features = false }
 zeroize = "1.8"
 zstd = { version = "0.13", default-features = false }
 

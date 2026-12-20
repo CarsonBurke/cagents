@@ -313,6 +313,7 @@ mod tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
         process::{Child, Command, Stdio},
         sync::{Arc, atomic::Ordering},
         time::Instant,
@@ -391,9 +392,29 @@ mod tests {
             exercise_private_bus();
             return;
         }
+        let (_bus, address) = private_session_bus();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "keyring::tests::stalled_secret_service_allows_wallet_fallback_and_cancellation",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .env("XDG_CURRENT_DESKTOP", "KDE");
+        run_fixture(child, Duration::from_secs(15));
+    }
+
+    /// A session bus of its own, which stops when the returned process drops.
+    /// Services it starts, such as an unlock prompt, inherit its environment,
+    /// so none of them can reach the desktop.
+    fn private_session_bus() -> (Process, String) {
         let mut bus = Process(
             Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -402,21 +423,14 @@ mod tests {
         BufReader::new(bus.0.stdout.take().unwrap())
             .read_line(&mut address)
             .unwrap();
-        assert!(!address.is_empty());
-        let mut child = Process(
-            Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "keyring::tests::stalled_secret_service_allows_wallet_fallback_and_cancellation",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("DBUS_SESSION_BUS_ADDRESS", address.trim())
-                .env("XDG_CURRENT_DESKTOP", "KDE")
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(15);
+        assert!(!address.trim().is_empty());
+        (bus, address.trim().to_owned())
+    }
+
+    /// Runs this test executable as a fixture and requires it to pass in time.
+    fn run_fixture(mut fixture: Command, timeout: Duration) {
+        let mut child = Process(fixture.spawn().unwrap());
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.0.try_wait().unwrap() {
                 assert!(status.success(), "private keyring fixture failed: {status}");
@@ -428,6 +442,110 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Reads an item another client stored in a real GNOME Keyring, over the
+    /// DH-encrypted session the browser import uses, in a private session bus
+    /// and home so no desktop keyring is touched.
+    #[test]
+    fn a_real_secret_service_returns_the_browsers_password_over_an_encrypted_session() {
+        const CHILD: &str = "CAGENTS_TEST_PRIVATE_GNOME_KEYRING";
+        if std::env::var_os(CHILD).is_some() {
+            read_from_private_gnome_keyring();
+            return;
+        }
+        if let Some(missing) = ["gnome-keyring-daemon", "secret-tool"].iter().find(|tool| {
+            Command::new(tool)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_err()
+        }) {
+            eprintln!("skipped: {missing} is not installed");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The keyring daemon leaves with the bus, whichever way the test ends.
+        let (_bus, address) = private_session_bus();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "keyring::tests::a_real_secret_service_returns_the_browsers_password_over_an_encrypted_session",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .env("HOME", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env_remove("XDG_CURRENT_DESKTOP");
+        run_fixture(child, Duration::from_secs(30));
+    }
+
+    fn read_from_private_gnome_keyring() {
+        use std::io::Write;
+        let mut daemon = Process(
+            Command::new("gnome-keyring-daemon")
+                .args(["--unlock", "--components=secrets", "--foreground"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // Creates and unlocks the login keyring with this password.
+        daemon
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"fixture")
+            .unwrap();
+        let bus = zbus::blocking::Connection::session().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !bus
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &"org.freedesktop.secrets",
+            )
+            .and_then(|reply| reply.body().deserialize::<bool>())
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline, "GNOME Keyring did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (keyring, secret) in [
+            (Keyring::Chromium, "fixture password"),
+            (Keyring::Chrome, "another browser's password"),
+        ] {
+            let mut store = Command::new("secret-tool")
+                .arg("store")
+                .arg(format!("--label={}", keyring.entry()))
+                .args(["application", keyring.application()])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            store
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(secret.as_bytes())
+                .unwrap();
+            assert!(store.wait().unwrap().success());
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut keys = DesktopKeys::new(&cancel);
+        let passwords = keys.passwords(Keyring::Chromium).unwrap();
+        assert_eq!(passwords.len(), 1);
+        assert_eq!(passwords[0].as_slice(), b"fixture password");
     }
 
     #[tokio::test]
