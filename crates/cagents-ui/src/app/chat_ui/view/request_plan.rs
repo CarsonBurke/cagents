@@ -184,14 +184,11 @@ pub(super) fn prompt_answering_view<'a>(
     .align_y(Alignment::Center)
     .wrap();
     match note.error {
-        Some(error) => widget::column::with_children(vec![
-            row.into(),
-            design::caption(error)
-                .class(cosmic::theme::Text::Custom(design::destructive_text))
-                .into(),
-        ])
-        .spacing(step::GAP_XS)
-        .into(),
+        Some(error) => {
+            widget::column::with_children(vec![row.into(), design::failure_caption(&error)])
+                .spacing(step::GAP_XS)
+                .into()
+        }
         None => row.into(),
     }
 }

@@ -1216,7 +1216,10 @@ impl State {
             let empty: Element<'_, Action> = match &self.catalog {
                 Catalog::Reading => crate::design::caption("Loading commands…").into(),
                 Catalog::Failed(error) => widget::column::with_children(vec![
-                    error_text(format!("Commands couldn't be loaded. {error}")),
+                    error_text(format!(
+                        "Commands couldn't be loaded. {}",
+                        crate::design::failure_cause(error)
+                    )),
                     crate::ui_controls::button::secondary("Try again")
                         .on_press(Action::Reload)
                         .into(),
@@ -1271,7 +1274,7 @@ impl State {
             );
         }
         if let Some(error) = &self.error {
-            column = column.push(error_text(error));
+            column = column.push(crate::design::failure(error));
         }
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
             self.draft_view(draft, width)
@@ -1474,7 +1477,10 @@ impl State {
         let calendar = Calendar::now();
         let rows: Element<'_, Action> = match &self.history {
             History::Unread => crate::design::caption("Loading runs…").into(),
-            History::Failed(error) => error_text(format!("Runs couldn't be loaded. {error}")),
+            History::Failed(error) => error_text(format!(
+                "Runs couldn't be loaded. {}",
+                crate::design::failure_cause(error)
+            )),
             History::Read(runs) if runs.is_empty() => crate::design::caption("Not run yet.").into(),
             History::Read(runs) => widget::column::with_children(
                 runs.iter()

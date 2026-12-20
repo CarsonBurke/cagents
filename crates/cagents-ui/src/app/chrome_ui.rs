@@ -1144,7 +1144,7 @@ impl Cagents {
                 if let Err(failure) = result {
                     self.status = Some(
                         TransientNotice::error("Couldn't remove the agent's name.")
-                            .with_details(failure.explanation()),
+                            .with_details(failure.cause()),
                     );
                 }
                 Task::none()
@@ -2684,7 +2684,12 @@ impl Cagents {
                 }
             })
             .await
-            .unwrap_or_else(|error| Err(error.to_string().into()));
+            .unwrap_or_else(|error| {
+                Err(super::request_failure::Failure::of(
+                    Activity::RemoveAgentNames,
+                    error,
+                ))
+            });
             Message::ChromeUi(Action::AgentNameRemoved(result))
         });
         Task::batch([restore, removal])

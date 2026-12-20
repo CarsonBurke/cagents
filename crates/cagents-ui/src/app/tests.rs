@@ -17752,7 +17752,12 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
         .confirmed
         .insert(candidate, (project, worktree, "/repo/feature".into()));
 
-    let _ = app.delete_dismissed_worktrees(vec![candidate], "Dismissed 1 candidate".into(), false);
+    let _ = app.delete_dismissed_worktrees(
+        vec![candidate],
+        "Dismissed 1 candidate".into(),
+        None,
+        false,
+    );
 
     assert!(
         app.project_ui
@@ -17897,7 +17902,8 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
     let unnamed = crate::candidates::CandidateId::new_v4();
 
     // A candidate whose worktree the dialog never showed keeps it.
-    let _ = app.delete_dismissed_worktrees(vec![unnamed], "Dismissed 1 candidate".into(), false);
+    let _ =
+        app.delete_dismissed_worktrees(vec![unnamed], "Dismissed 1 candidate".into(), None, false);
     assert!(
         !app.project_ui
             .deleting_directory(Path::new("/repo/feature"))
@@ -17908,7 +17914,8 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
     app.candidates_selection_ui
         .confirmed
         .insert(named, (project, WorktreeId::new(), "/repo/feature".into()));
-    let _ = app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), false);
+    let _ =
+        app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(
         !app.project_ui
             .deleting_directory(Path::new("/repo/feature"))
@@ -17930,6 +17937,7 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
     let _ = app.delete_dismissed_worktrees(
         vec![named, unnamed],
         "Dismissed 2 candidates".into(),
+        None,
         false,
     );
     assert!(
@@ -17943,7 +17951,8 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
     app.candidates_selection_ui
         .confirmed
         .insert(pending, (project, worktree, "/repo/feature".into()));
-    let _ = app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), false);
+    let _ =
+        app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));
 }
 

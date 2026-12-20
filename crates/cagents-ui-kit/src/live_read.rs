@@ -433,7 +433,7 @@ pub fn failed<'a, Message: Clone + 'a>(
         .icon(crate::ui_controls::Icon::Warning.handle())
         .detail(format!(
             "{} Cagents tries again on its own.",
-            sentence(error)
+            sentence(crate::design::failure_cause(error))
         ))
         .action(crate::ui_controls::button::secondary(retry.label()).on_press_maybe(retry.action()))
 }

@@ -303,6 +303,7 @@ impl Cagents {
         &mut self,
         dismissed: Vec<CandidateId>,
         text: String,
+        details: Option<String>,
         warning: bool,
     ) -> Task<Message> {
         let confirmed = &mut self.candidates_selection_ui.confirmed;
@@ -337,12 +338,16 @@ impl Cagents {
             }
         }
         // The dismissal's summary leads, with any worktree kept after it.
-        self.status = Some(match kept.first() {
+        let notice = match kept.first() {
             None if warning => TransientNotice::warning(text),
             None => TransientNotice::success(text),
             Some(first) => {
                 TransientNotice::warning(format!("{text}. Kept {}. {first}", worktrees(kept.len())))
             }
+        };
+        self.status = Some(match details {
+            Some(details) => notice.with_details(details),
+            None => notice,
         });
         if leaving && self.active_workspace != before {
             tasks.push(self.open_candidates(None));

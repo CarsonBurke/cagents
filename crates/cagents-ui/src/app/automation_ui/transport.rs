@@ -140,7 +140,10 @@ impl Context {
         let scoped = self.is_scoped();
         self.connect_with(
             activity,
-            || crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string()),
+            || {
+                crate::terminal::existing_daemon_socket_path()
+                    .map_err(|error| Failure::of(activity, error).into_text())
+            },
             || super::super::request_failure::connect_ready(activity),
             |socket| {
                 ControlClient::connect(socket).map_err(|error| {

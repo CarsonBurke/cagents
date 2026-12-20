@@ -86,7 +86,7 @@ impl Activity {
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
             Self::ControlBrowser => "control agents' browser pages",
-            Self::RemoveAgentNames => "remove names agents gave",
+            Self::RemoveAgentNames => "remove the agent's name",
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
             Self::RunCommands => "run saved commands",
@@ -177,22 +177,22 @@ impl Failure {
         }
     }
 
-    /// What this failure adds beneath a caller's own headline: its sentence,
-    /// then the raw report.
-    pub(super) fn explanation(&self) -> String {
-        match &self.details {
-            Some(details) => format!("{}\n{details}", self.message),
-            None => self.message.clone(),
-        }
+    /// What this failure adds beneath a caller's own headline, which
+    /// already says what didn't happen: the raw report, or guidance the
+    /// daemon wrote, when it keeps one, or else its sentence, which then says
+    /// all there is.
+    pub(super) fn cause(&self) -> &str {
+        self.details.as_deref().unwrap_or(&self.message)
     }
 
-    /// The failure's sentence alone, for a surface with no room for the raw
-    /// report, which goes to the log instead.
-    pub(super) fn into_message(self) -> String {
-        if let Some(details) = &self.details {
-            tracing::warn!(message = %self.message, details, "daemon request failed");
+    /// The failure as one block of text, for a surface that holds a single
+    /// message: its sentence on the first line and any report on the lines
+    /// beneath, which `design::failure` draws as a caption under it.
+    pub(super) fn into_text(self) -> String {
+        match self.details {
+            Some(details) => format!("{}\n{details}", self.message),
+            None => self.message,
         }
-        self.message
     }
 
     pub(super) fn remote(activity: Activity) -> String {
@@ -208,18 +208,24 @@ impl Failure {
     }
 }
 
-/// [`Failure::control`] for a surface that shows one block of text: the
-/// failure's own sentence first, its raw report on the line beneath. A
-/// permission refusal says all the person needs, so it stands alone.
+/// [`Failure::control`] for a surface that holds a single message, as
+/// [`Failure::into_text`] tells it: the failure's sentence first, and beneath
+/// it the raw report, or guidance the daemon wrote for the person in a reply
+/// that can't be told from a store error. A permission refusal says all the
+/// person needs, so it stands alone.
 pub(super) fn message(error: ControlError, activity: Activity, scoped: bool) -> String {
-    Failure::control(error, activity, scoped).into_message()
+    match Failure::permission_denied(&error, activity, scoped) {
+        Some(refusal) => refusal.message,
+        None => Failure::control(error, activity, scoped).into_text(),
+    }
 }
 
 /// The sentence `error` carries that was written for the person, if it
 /// carries one: a refusal before the daemon did anything, the concurrency
-/// limit, a busy store, an update under way, or this computer's or the
-/// device's reason for refusing access. The daemon also passes store, I/O and
-/// parse errors on as invalid requests, so other remote messages don't count.
+/// limit, a busy store, an update under way, an agent browser pane's refusal
+/// (by which a blocked popup says why), or this computer's or the device's
+/// reason for refusing access. The daemon also passes store, I/O and parse
+/// errors on as invalid requests, so other remote messages don't count.
 fn curated(error: &ControlError) -> Option<&str> {
     match error {
         ControlError::Remote {
@@ -230,7 +236,8 @@ fn curated(error: &ControlError) -> Option<&str> {
             let refused = crate::control::remote_display(*code, message, *retryable) == *message;
             (refused
                 || *code == ProtocolErrorCode::StoreBusy
-                || message.starts_with(UPDATE_IN_PROGRESS))
+                || message.starts_with(UPDATE_IN_PROGRESS)
+                || crate::browser_agent::refusals::kind(message).is_some())
             .then_some(message.as_str())
         }
         ControlError::DeviceAccess(reason) => Some(reason),
@@ -255,11 +262,18 @@ impl From<&str> for Failure {
 }
 
 impl From<String> for Failure {
-    /// A failure already told in a sentence, such as a connection's refusal.
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            details: None,
+    /// A failure already told, such as a connection's refusal: a sentence,
+    /// with any report beneath it as [`Failure::into_text`] keeps one.
+    fn from(text: String) -> Self {
+        match crate::design::failure_parts(&text) {
+            (_, None) => Self {
+                message: text,
+                details: None,
+            },
+            (message, Some(details)) => Self {
+                message: message.to_owned(),
+                details: Some(details.to_owned()),
+            },
         }
     }
 }
@@ -275,7 +289,11 @@ pub(super) fn connect_ready(activity: Activity) -> Result<crate::control::Contro
             crate::terminal::HostedTerminalStartError::Connect(error) => {
                 message(error, activity, false)
             }
-            error => error.to_string(),
+            // Written for the person: the update ends, and the retry works.
+            error @ crate::terminal::HostedTerminalStartError::UpdateInProgress(_) => {
+                error.to_string()
+            }
+            error => Failure::of(activity, error).into_text(),
         })
 }
 
@@ -337,6 +355,7 @@ mod tests {
                 "Couldn't pin this card: this window's agent session isn't allowed to change Work.",
             ),
         ] {
+            assert_eq!(message(refused(), activity, true), expected);
             let failure = Failure::control(refused(), activity, true);
             assert_eq!(failure.message, expected);
             assert!(!failure.message.contains("PermissionDenied"));
@@ -385,9 +404,13 @@ mod tests {
             let failure = Failure::control(internal(), activity, false);
             assert_eq!(failure.message, expected);
             assert_eq!(failure.details.as_deref(), Some(raw.as_str()));
-            // A surface with room for one line shows the sentence alone.
-            assert_eq!(message(internal(), activity, false), expected);
-            assert_eq!(failure.explanation(), format!("{expected}\n{raw}"));
+            // Beneath a caller's headline only the report adds anything; a
+            // surface holding one message keeps it beneath the sentence.
+            assert_eq!(failure.cause(), raw);
+            assert_eq!(
+                message(internal(), activity, false),
+                format!("{expected}\n{raw}")
+            );
 
             let closed = Failure::control(ControlError::ConnectionClosed, activity, false);
             assert_eq!(closed.message, expected);
@@ -431,6 +454,7 @@ mod tests {
                 let failure = Failure::control(error, activity, false);
                 assert_eq!(failure.message, expected);
                 assert!(failure.details.is_none());
+                assert_eq!(failure.cause(), expected);
             }
         }
     }
@@ -449,9 +473,31 @@ mod tests {
         assert_eq!(failure.message, "Couldn't change automations.");
         assert!(failure.details.as_deref().unwrap().contains(store));
         assert_eq!(failure.to_string(), "Couldn't change automations.");
+        let text = message(error(), Activity::ViewAgents, false);
         assert_eq!(
-            message(error(), Activity::ViewAgents, false),
-            "Couldn't view agents."
+            crate::design::failure_parts(&text),
+            ("Couldn't view agents.", Some(error().to_string().as_str()))
         );
+    }
+
+    /// The daemon also refuses automation changes as invalid requests in
+    /// sentences written for the person. They can't lead, since a store error
+    /// arrives the same way, but a one-message surface still shows them.
+    #[test]
+    fn guidance_the_daemon_wrote_stays_visible_beneath_the_sentence() {
+        let guidance = "Confirm unattended execution before enabling this automation";
+        let text = message(
+            ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: guidance.into(),
+                retryable: false,
+            },
+            Activity::ChangeAutomations,
+            false,
+        );
+        let (sentence, report) = crate::design::failure_parts(&text);
+        assert_eq!(sentence, "Couldn't change automations.");
+        assert!(report.unwrap().contains(guidance));
+        assert!(crate::design::failure_cause(&text).contains(guidance));
     }
 }

@@ -258,6 +258,7 @@ impl Cagents {
                 let result = tokio::task::spawn_blocking(move || {
                     let activity = Activity::ViewAutomations;
                     let scoped = context.is_scoped();
+                    // Its refusal comes already told, and parts as it was.
                     let mut client = context.connect_existing_for(activity)?;
                     let failure =
                         |error| super::request_failure::Failure::control(error, activity, scoped);
@@ -284,7 +285,12 @@ impl Cagents {
                     Ok(model)
                 })
                 .await
-                .unwrap_or_else(|error| Err(error.to_string().into()));
+                .unwrap_or_else(|error| {
+                    Err(super::request_failure::Failure::of(
+                        Activity::ViewAutomations,
+                        error,
+                    ))
+                });
                 Opened {
                     card,
                     registry,

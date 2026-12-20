@@ -1226,7 +1226,7 @@ impl Cagents {
                             BrowserControl::Person => "Couldn't take over this page",
                             _ => "Couldn't return this page",
                         })
-                        .with_details(failure.explanation())
+                        .with_details(failure.cause())
                         .answering_request(),
                     );
                 }

@@ -307,14 +307,7 @@ impl Draft {
             "New automations start paused. Changes to schedule or execution settings pause existing automations. Runs never overlap; missed runs older than 15 minutes are skipped."
         }));
         if let Some(error) = error {
-            fields = fields.push(
-                crate::design::body(error).class(cosmic::theme::Text::Custom(|theme| {
-                    cosmic::iced::widget::text::Style {
-                        color: Some(crate::design::destructive_color(theme)),
-                        ..Default::default()
-                    }
-                })),
-            );
+            fields = fields.push(crate::design::failure(error));
         }
         let fields = fields.push(
             widget::row::with_children(vec![

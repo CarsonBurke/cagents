@@ -65,7 +65,10 @@ impl Context {
             may_start,
             purpose,
             activity,
-            || crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string()),
+            || {
+                crate::terminal::existing_daemon_socket_path()
+                    .map_err(|error| Failure::of(activity, error).into_text())
+            },
             || super::super::request_failure::connect_ready(activity),
             |socket| {
                 ControlClient::connect(socket).map_err(|error| {
@@ -359,12 +362,16 @@ mod tests {
                 "no Work request or default reconnect after failed auth"
             );
         });
-        // The daemon's invalid-request text is a report, kept for the log.
-        assert_eq!(
-            captured_client(&context(true, false, false), Purpose::Mutation, stream)
-                .err()
-                .unwrap(),
-            "Couldn't pin this card."
+        // The headline says what didn't happen; the daemon's own text stays
+        // beneath it as the report, never as the headline.
+        let failure = captured_client(&context(true, false, false), Purpose::Mutation, stream)
+            .err()
+            .unwrap();
+        let (headline, report) = crate::design::failure_parts(&failure);
+        assert_eq!(headline, "Couldn't pin this card.");
+        assert!(
+            report.is_some_and(|report| report.contains("original capability unavailable")),
+            "{failure}"
         );
         server.join().unwrap();
     }

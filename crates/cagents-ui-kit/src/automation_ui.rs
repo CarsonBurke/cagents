@@ -3605,14 +3605,7 @@ impl State {
             && list_failure != Some(error.as_str())
             && history_failure != Some(error.as_str())
         {
-            content = content.push(
-                crate::design::body(error).class(cosmic::theme::Text::Custom(|theme| {
-                    cosmic::iced::widget::text::Style {
-                        color: Some(crate::design::destructive_color(theme)),
-                        ..Default::default()
-                    }
-                })),
-            );
+            content = content.push(crate::design::failure(error));
         }
         if let Some(notice) = &self.notice {
             content = content.push(crate::design::body(notice));
@@ -3925,7 +3918,7 @@ impl State {
                         Some(
                             crate::ui_controls::placeholder("Couldn't load automations")
                                 .icon(crate::ui_controls::Icon::Warning.handle())
-                                .detail(error)
+                                .detail(crate::design::failure_cause(error))
                                 .action(
                                     crate::ui_controls::button::secondary("Retry")
                                         .on_press(Action::Refresh),
@@ -4128,7 +4121,7 @@ impl State {
                         HistoryStatus::Failed(error) if self.history.is_empty() => Some(
                             crate::ui_controls::placeholder("Couldn't load run history")
                                 .icon(crate::ui_controls::Icon::Warning.handle())
-                                .detail(error)
+                                .detail(crate::design::failure_cause(error))
                                 .action(
                                     crate::ui_controls::button::secondary("Retry")
                                         .on_press_maybe((!busy).then_some(Action::History)),
@@ -4483,10 +4476,7 @@ impl State {
             widget::column::with_children(vec![crate::design::title("Decisions").into()])
                 .spacing(space::XS);
         if let Some(error) = &decisions.error {
-            section = section.push(
-                crate::design::caption(error.as_str())
-                    .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
-            );
+            section = section.push(crate::design::failure_caption(error));
         }
         let Some(list) = &decisions.list else {
             return section.into();

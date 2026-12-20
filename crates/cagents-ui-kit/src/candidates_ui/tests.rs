@@ -553,6 +553,52 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     );
 }
 
+/// A failed request arrives as its sentence with its report beneath. Under a
+/// notice's own headline only the report adds anything, and in a bulk
+/// summary only the sentence joins the line, with the report beneath it.
+#[test]
+fn a_failure_report_goes_beneath_the_notice_not_into_its_line() {
+    let mut state = inbox();
+    state.update(Action::Open(id(1)));
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(
+            false,
+            Err("Couldn't change candidates.\ndatabase is locked".into()),
+        ),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), .. }] if text == "The candidate couldn’t be dismissed." && details == "database is locked"),
+        "{effects:?}"
+    );
+
+    state.update(Action::SelectAll);
+    let [Effect::Queue { ids, .. }] = &state.update(Action::Steward(StewardMode::Soft))[..] else {
+        panic!("stewarding queues the selection");
+    };
+    let results = ids
+        .iter()
+        .map(|&candidate_id| {
+            (
+                candidate_id,
+                Err("Couldn't change candidates.\ndatabase is locked".to_owned()),
+            )
+        })
+        .collect();
+    let effects = state.update(Action::Changed(Bulk::Steward(StewardMode::Soft), results));
+    let [Effect::Notice { text, details, .. }, Effect::List(..)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(
+        text.ends_with(": Couldn't change candidates, and 5 more"),
+        "{text}"
+    );
+    assert!(!text.contains("database is locked"), "{text}");
+    assert_eq!(details.as_deref(), Some("database is locked"));
+}
+
 #[test]
 fn a_review_sent_keeps_drafts_written_meanwhile_and_the_one_being_edited() {
     let mut state = page_on(candidate(1, "Fix", 100), Vec::new());

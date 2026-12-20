@@ -45,6 +45,10 @@ impl StripAttempt {
         // Most refusals are a race the window lost or a broken invariant:
         // only these say something the person can act on or understand.
         let why = match error {
+            // A restore has no gesture of the person's to repeat.
+            WorkspaceError::CloseAlreadyPending if self == Self::Restore => {
+                Some("Another pane is still closing.")
+            }
             WorkspaceError::CloseAlreadyPending => {
                 Some("Another pane is still closing. Try again shortly.")
             }
@@ -1451,6 +1455,14 @@ mod strip_attempt_tests {
                 None,
                 WorkspaceError::FocusInvariant,
                 "Couldn't show the pane.",
+            ),
+            // Nothing the person did started a restore, so there is nothing
+            // for them to try again.
+            (
+                StripAttempt::Restore,
+                Some("“Build”"),
+                WorkspaceError::CloseAlreadyPending,
+                "Couldn't show “Build”. Another pane is still closing.",
             ),
         ] {
             let notice = attempt.notice(pane, &error);

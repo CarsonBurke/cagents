@@ -836,7 +836,7 @@ impl Cagents {
                 }
                 Ok(_) => TransientNotice::warning("The command's start couldn't be confirmed."),
                 Err(failure) => TransientNotice::error("The command didn't start.")
-                    .with_details(failure.explanation()),
+                    .with_details(failure.cause()),
             });
             return Task::none();
         };
@@ -1128,7 +1128,7 @@ impl Cagents {
                 column.push(error(
                     "cagents couldn't confirm the command started.".into(),
                 ));
-                column.push(design::caption(reason.explanation()).into());
+                column.push(design::caption(reason.cause()).into());
                 column.push(
                     widget::row::with_children(vec![
                         secondary("Back".into(), Action::Back),

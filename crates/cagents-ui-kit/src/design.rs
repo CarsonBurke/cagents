@@ -7,12 +7,14 @@
 //! in [`list`], and the responsive mounting of the shell's regions in `layout`. Composed controls live in `ui_controls` in the `cagents-ui` crate.
 
 mod color;
+mod failure;
 mod layout;
 pub mod list;
 pub mod space;
 mod typography;
 
 pub use color::*;
+pub use failure::*;
 pub use layout::*;
 pub use typography::*;
 
