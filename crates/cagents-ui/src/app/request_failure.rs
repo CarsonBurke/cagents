@@ -1,4 +1,5 @@
-//! Present permission refusals without exposing transport vocabulary.
+//! Present daemon request failures in the person's terms, keeping transport
+//! and store vocabulary beneath them.
 use super::TransientNotice;
 use crate::{automations::Request, control::ControlError, terminal_ipc::ProtocolErrorCode};
 
@@ -9,6 +10,10 @@ pub(super) enum Activity {
     ViewApprovals,
     DecideApproval,
     ViewLifecycle,
+    /// Running an automation now, or cancelling its run.
+    RunAutomations,
+    /// Reading the agents and their sessions for the Agents pane.
+    ViewAgents,
     ViewWork,
     PinWork,
     ViewCandidates,
@@ -61,10 +66,9 @@ impl Activity {
             | Request::Edit { .. }
             | Request::SetEnabled { .. }
             | Request::Remove { .. }
-            | Request::RunNow { .. }
-            | Request::Cancel { .. }
             | Request::Propose { .. }
             | Request::SetSessionPrompts { .. } => Self::ChangeAutomations,
+            Request::RunNow { .. } | Request::Cancel { .. } => Self::RunAutomations,
         }
     }
 
@@ -75,11 +79,13 @@ impl Activity {
             Self::ViewApprovals => "view automation requests",
             Self::DecideApproval => "approve or decline automation requests",
             Self::ViewLifecycle => "view this automation's history",
+            Self::RunAutomations => "run or cancel automations",
+            Self::ViewAgents => "view agents",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
-            Self::ControlBrowser => "hand over browser pages",
+            Self::ControlBrowser => "control agents' browser pages",
             Self::RemoveAgentNames => "remove names agents gave",
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
@@ -144,27 +150,49 @@ impl Failure {
     }
 
     /// A failure of `activity`. A permission refusal says what this window
-    /// may not do; any other answer the daemon gave in its own words leads
-    /// as it is, since the daemon writes those for the person. Everything
-    /// else, from a lost connection to an internal error, says what didn't
-    /// happen and keeps the raw report beneath it.
+    /// may not do, and a sentence the daemon or this computer wrote for the
+    /// person (see [`curated`]) leads as it is. Everything else, from a lost
+    /// connection to a store error the daemon passed on as an invalid
+    /// request, says what didn't happen and keeps the raw report beneath it.
     pub(super) fn control(error: ControlError, activity: Activity, scoped: bool) -> Self {
         if let Some(refusal) = Self::permission_denied(&error, activity, scoped) {
             return refusal;
         }
-        match error {
-            ControlError::Remote { code, .. } if code != ProtocolErrorCode::Internal => Self {
-                message: error.reason(),
+        if let Some(sentence) = curated(&error) {
+            return Self {
+                message: sentence.to_owned(),
                 details: None,
-            },
-            error => {
-                let notice = TransientNotice::failure(activity.failure(), error);
-                Self {
-                    message: notice.message,
-                    details: notice.details,
-                }
-            }
+            };
         }
+        Self::of(activity, error)
+    }
+
+    /// `activity` didn't happen, for the reason `cause` gives in its
+    /// component's own words, which stay beneath.
+    pub(super) fn of(activity: Activity, cause: impl std::fmt::Display) -> Self {
+        let notice = TransientNotice::failure(activity.failure(), cause);
+        Self {
+            message: notice.message,
+            details: notice.details,
+        }
+    }
+
+    /// What this failure adds beneath a caller's own headline: its sentence,
+    /// then the raw report.
+    pub(super) fn explanation(&self) -> String {
+        match &self.details {
+            Some(details) => format!("{}\n{details}", self.message),
+            None => self.message.clone(),
+        }
+    }
+
+    /// The failure's sentence alone, for a surface with no room for the raw
+    /// report, which goes to the log instead.
+    pub(super) fn into_message(self) -> String {
+        if let Some(details) = &self.details {
+            tracing::warn!(message = %self.message, details, "daemon request failed");
+        }
+        self.message
     }
 
     pub(super) fn remote(activity: Activity) -> String {
@@ -184,13 +212,55 @@ impl Failure {
 /// failure's own sentence first, its raw report on the line beneath. A
 /// permission refusal says all the person needs, so it stands alone.
 pub(super) fn message(error: ControlError, activity: Activity, scoped: bool) -> String {
-    if let Some(refusal) = Failure::permission_denied(&error, activity, scoped) {
-        return refusal.message;
+    Failure::control(error, activity, scoped).into_message()
+}
+
+/// The sentence `error` carries that was written for the person, if it
+/// carries one: a refusal before the daemon did anything, the concurrency
+/// limit, a busy store, an update under way, or this computer's or the
+/// device's reason for refusing access. The daemon also passes store, I/O and
+/// parse errors on as invalid requests, so other remote messages don't count.
+fn curated(error: &ControlError) -> Option<&str> {
+    match error {
+        ControlError::Remote {
+            code,
+            message,
+            retryable,
+        } => {
+            let refused = crate::control::remote_display(*code, message, *retryable) == *message;
+            (refused
+                || *code == ProtocolErrorCode::StoreBusy
+                || message.starts_with(UPDATE_IN_PROGRESS))
+            .then_some(message.as_str())
+        }
+        ControlError::DeviceAccess(reason) => Some(reason),
+        _ => None,
     }
-    let failure = Failure::control(error, activity, scoped);
-    match failure.details {
-        Some(details) => format!("{}\n{details}", failure.message),
-        None => failure.message,
+}
+
+/// How the daemon begins its refusal of a request an update holds back.
+const UPDATE_IN_PROGRESS: &str = "An update is in progress.";
+
+impl std::fmt::Display for Failure {
+    /// The failure's sentence: the raw report is never part of its text.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<String> for Failure {
+    /// A failure already told in a sentence, such as a connection's refusal.
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            details: None,
+        }
     }
 }
 
@@ -283,37 +353,12 @@ mod tests {
     }
 
     #[test]
-    fn other_failures_keep_their_format_and_user_windows_do_not_claim_an_agent_session() {
+    fn user_windows_do_not_claim_an_agent_session() {
         let ordinary = Failure::control(refused(), Activity::PinWork, false);
         assert_eq!(
             ordinary.message,
             "Couldn't pin this card: this window isn't allowed to change Work."
         );
-        let failure = Failure::control(
-            ControlError::Remote {
-                code: ProtocolErrorCode::InvalidRequest,
-                message: "The definition changed; refresh before saving".into(),
-                retryable: false,
-            },
-            Activity::ChangeAutomations,
-            true,
-        );
-        assert_eq!(
-            failure.message,
-            "The definition changed; refresh before saving"
-        );
-        assert!(failure.details.is_none());
-        let history = Failure::control(
-            ControlError::Remote {
-                code: ProtocolErrorCode::InvalidRequest,
-                message: "This automation is no longer available".into(),
-                retryable: false,
-            },
-            Activity::ViewLifecycle,
-            true,
-        );
-        assert_eq!(history.message, "This automation is no longer available");
-        assert!(history.details.is_none());
     }
 
     #[test]
@@ -340,10 +385,9 @@ mod tests {
             let failure = Failure::control(internal(), activity, false);
             assert_eq!(failure.message, expected);
             assert_eq!(failure.details.as_deref(), Some(raw.as_str()));
-            assert_eq!(
-                message(internal(), activity, false),
-                format!("{expected}\n{raw}")
-            );
+            // A surface with room for one line shows the sentence alone.
+            assert_eq!(message(internal(), activity, false), expected);
+            assert_eq!(failure.explanation(), format!("{expected}\n{raw}"));
 
             let closed = Failure::control(ControlError::ConnectionClosed, activity, false);
             assert_eq!(closed.message, expected);
@@ -354,23 +398,60 @@ mod tests {
     }
 
     #[test]
-    fn the_daemons_own_sentence_leads_for_every_activity() {
+    fn sentences_written_for_the_person_lead_for_every_activity() {
+        let store_busy = "This candidate is opening a channel or delivering feedback. Try again.";
         for activity in [
             Activity::ViewWork,
             Activity::PinWork,
             Activity::ViewApprovals,
+            Activity::ChangeCandidates,
         ] {
-            let failure = Failure::control(
-                ControlError::Remote {
-                    code: ProtocolErrorCode::InvalidRequest,
-                    message: "No card on the board is named Parser".into(),
-                    retryable: false,
-                },
-                activity,
-                false,
-            );
-            assert_eq!(failure.message, "No card on the board is named Parser");
-            assert!(failure.details.is_none());
+            for (error, expected) in [
+                (
+                    ControlError::Remote {
+                        code: ProtocolErrorCode::DaemonBusy,
+                        message: crate::terminal_ipc::DAEMON_BUSY.into(),
+                        retryable: true,
+                    },
+                    crate::terminal_ipc::DAEMON_BUSY,
+                ),
+                (
+                    ControlError::Remote {
+                        code: ProtocolErrorCode::StoreBusy,
+                        message: store_busy.into(),
+                        retryable: true,
+                    },
+                    store_busy,
+                ),
+                (
+                    ControlError::DeviceAccess("The device has not approved this computer.".into()),
+                    "The device has not approved this computer.",
+                ),
+            ] {
+                let failure = Failure::control(error, activity, false);
+                assert_eq!(failure.message, expected);
+                assert!(failure.details.is_none());
+            }
         }
+    }
+
+    /// The daemon passes store, I/O and parse errors on as invalid requests,
+    /// so an invalid request's text is a report, not a headline.
+    #[test]
+    fn a_store_error_passed_on_as_an_invalid_request_stays_beneath() {
+        let store = "database is locked: SQLITE_BUSY (code 5)";
+        let error = || ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: store.into(),
+            retryable: false,
+        };
+        let failure = Failure::control(error(), Activity::ChangeAutomations, true);
+        assert_eq!(failure.message, "Couldn't change automations.");
+        assert!(failure.details.as_deref().unwrap().contains(store));
+        assert_eq!(failure.to_string(), "Couldn't change automations.");
+        assert_eq!(
+            message(error(), Activity::ViewAgents, false),
+            "Couldn't view agents."
+        );
     }
 }

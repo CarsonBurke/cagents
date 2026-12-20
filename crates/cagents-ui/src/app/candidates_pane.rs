@@ -312,11 +312,19 @@ impl Cagents {
                 text,
                 warning,
             } => self.delete_dismissed_worktrees(dismissed, text, warning),
-            Effect::Notice { text, warning } => {
-                self.status = Some(if warning {
+            Effect::Notice {
+                text,
+                details,
+                warning,
+            } => {
+                let notice = if warning {
                     TransientNotice::warning(text)
                 } else {
                     TransientNotice::success(text)
+                };
+                self.status = Some(match details {
+                    Some(details) => notice.with_details(details),
+                    None => notice,
                 });
                 Task::none()
             }

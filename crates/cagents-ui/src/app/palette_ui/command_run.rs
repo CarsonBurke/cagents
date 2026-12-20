@@ -2,7 +2,7 @@
 //! open worktree's pull request when the command takes one, asking inline for
 //! anything else it needs, and saying where the run went or why it could not
 //! start, with the way forward.
-use super::super::command_ui::send;
+use super::super::{command_ui::send, request_failure::Failure};
 use super::*;
 use crate::{
     account::AccountId,
@@ -33,7 +33,7 @@ pub enum Action {
     Back,
     Finished {
         key: Uuid,
-        result: Arc<Result<Response, String>>,
+        result: Arc<Result<Response, Failure>>,
     },
     /// Runs again on an account the routing turned down, as the user chose.
     RunAnyway(AccountId),
@@ -51,7 +51,7 @@ pub enum Action {
     /// from, is ignored.
     Reread {
         key: Uuid,
-        result: Arc<Result<Response, String>>,
+        result: Arc<Result<Response, Failure>>,
     },
     /// Closes the palette on a run that started.
     Done,
@@ -79,7 +79,7 @@ pub(super) enum Stage {
     /// Started, with where it went and why, named when it arrived.
     Done(Box<RunOutcome>, Option<String>),
     Refused(RunError),
-    Failed(String),
+    Failed(Failure),
 }
 
 /// What the palette needs of a command to run it, from the list or from a
@@ -804,7 +804,7 @@ impl Cagents {
     fn finish_command_run(
         &mut self,
         key: Uuid,
-        result: &Result<Response, String>,
+        result: &Result<Response, Failure>,
     ) -> Task<Message> {
         let accounts = self.automation_account_choices();
         let history = match result {
@@ -817,7 +817,7 @@ impl Cagents {
     fn settle_command_run(
         &mut self,
         key: Uuid,
-        result: &Result<Response, String>,
+        result: &Result<Response, Failure>,
         accounts: &[crate::automation_ui::AccountChoice],
     ) -> Task<Message> {
         let current = self.palette.command_run.as_mut().filter(|flow| {
@@ -835,7 +835,8 @@ impl Cagents {
                     TransientNotice::warning(format!("The command didn't start. {error}"))
                 }
                 Ok(_) => TransientNotice::warning("The command's start couldn't be confirmed."),
-                Err(error) => TransientNotice::error(format!("The command didn't start. {error}")),
+                Err(failure) => TransientNotice::error("The command didn't start.")
+                    .with_details(failure.explanation()),
             });
             return Task::none();
         };
@@ -1127,7 +1128,7 @@ impl Cagents {
                 column.push(error(
                     "cagents couldn't confirm the command started.".into(),
                 ));
-                column.push(design::caption(reason.as_str()).into());
+                column.push(design::caption(reason.explanation()).into());
                 column.push(
                     widget::row::with_children(vec![
                         secondary("Back".into(), Action::Back),

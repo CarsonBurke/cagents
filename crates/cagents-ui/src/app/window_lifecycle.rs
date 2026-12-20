@@ -22,13 +22,40 @@ pub(super) enum StripAttempt {
 }
 
 impl StripAttempt {
-    pub(super) fn notice(self, error: &crate::workspace::WorkspaceError) -> TransientNotice {
-        let message = match self {
-            Self::Open => "Couldn't open the pane. Try opening it again.",
-            Self::Restore => "Couldn't show a pane that is already running.",
-            Self::Focus => "Couldn't move to that pane. Click it to focus it.",
-            Self::Resize => "Couldn't resize the pane. Try again.",
-            Self::Close => "Couldn't close the pane. Try closing it again.",
+    /// What the person reads when the strip refused this for `pane`, named
+    /// as they know it when it can be: what didn't happen, why in their
+    /// terms where the refusal says, and the strip's own wording beneath.
+    pub(super) fn notice(
+        self,
+        pane: Option<&str>,
+        error: &crate::workspace::WorkspaceError,
+    ) -> TransientNotice {
+        use crate::workspace::WorkspaceError;
+        let verb = match self {
+            Self::Open => "open",
+            Self::Restore => "show",
+            Self::Focus => "move to",
+            Self::Resize => "resize",
+            Self::Close => "close",
+        };
+        let pane = pane.unwrap_or(match self {
+            Self::Focus => "that pane",
+            _ => "the pane",
+        });
+        // Most refusals are a race the window lost or a broken invariant:
+        // only these say something the person can act on or understand.
+        let why = match error {
+            WorkspaceError::CloseAlreadyPending => {
+                Some("Another pane is still closing. Try again shortly.")
+            }
+            WorkspaceError::CardClosing(_) => Some("It's already closing."),
+            WorkspaceError::UnknownCard(_) => Some("It's no longer in this window."),
+            WorkspaceError::DuplicateCard(_) => Some("It's already open in this window."),
+            _ => None,
+        };
+        let message = match why {
+            Some(why) => format!("Couldn't {verb} {pane}. {why}"),
+            None => format!("Couldn't {verb} {pane}."),
         };
         TransientNotice::failure(message, error)
     }
@@ -1105,9 +1132,11 @@ impl Cagents {
     pub(super) fn report_strip_error(
         &mut self,
         attempt: StripAttempt,
+        card: Option<CardId>,
         error: &crate::workspace::WorkspaceError,
     ) {
-        self.status = Some(attempt.notice(error));
+        let pane = card.and_then(|card| self.notice_pane_name(card));
+        self.status = Some(attempt.notice(pane.as_deref(), error));
     }
 
     pub(super) fn report_notice(&mut self, notice: TransientNotice) {
@@ -1385,28 +1414,48 @@ mod exit_state_tests {
 mod strip_attempt_tests {
     use super::*;
 
-    /// A refusal from the pane strip says what didn't happen to the pane;
+    /// A refusal from the pane strip says what didn't happen to the pane,
+    /// by name, and why only where the refusal tells the person something;
     /// the strip's own wording, with its card identifiers, stays beneath.
     #[test]
     fn strip_refusals_lead_with_the_pane_not_the_strip() {
+        use crate::workspace::WorkspaceError;
         let card = CardId::new();
-        let error = crate::workspace::WorkspaceError::UnknownCard(card);
-        for attempt in [
-            StripAttempt::Open,
-            StripAttempt::Restore,
-            StripAttempt::Focus,
-            StripAttempt::Resize,
-            StripAttempt::Close,
+        for (attempt, pane, error, expected) in [
+            (
+                StripAttempt::Close,
+                Some("“Fix parser”"),
+                WorkspaceError::CloseAlreadyPending,
+                "Couldn't close “Fix parser”. Another pane is still closing. Try again shortly.",
+            ),
+            (
+                StripAttempt::Focus,
+                None,
+                WorkspaceError::CardClosing(card),
+                "Couldn't move to that pane. It's already closing.",
+            ),
+            (
+                StripAttempt::Resize,
+                Some("“Notes”"),
+                WorkspaceError::UnknownCard(card),
+                "Couldn't resize “Notes”. It's no longer in this window.",
+            ),
+            (
+                StripAttempt::Open,
+                None,
+                WorkspaceError::DuplicateCard(card),
+                "Couldn't open the pane. It's already open in this window.",
+            ),
+            (
+                StripAttempt::Restore,
+                None,
+                WorkspaceError::FocusInvariant,
+                "Couldn't show the pane.",
+            ),
         ] {
-            let notice = attempt.notice(&error);
+            let notice = attempt.notice(pane, &error);
             assert_eq!(notice.severity, NoticeSeverity::Error);
-            assert!(
-                notice.message.starts_with("Couldn't "),
-                "{}",
-                notice.message
-            );
-            assert!(!notice.message.contains("workspace"), "{}", notice.message);
-            assert!(!notice.message.contains("card"), "{}", notice.message);
+            assert_eq!(notice.message, expected);
             assert_eq!(notice.details, Some(error.to_string()));
         }
     }

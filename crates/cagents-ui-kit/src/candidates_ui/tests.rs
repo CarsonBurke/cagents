@@ -539,7 +539,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Discarded(true, Err("the daemon refused".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, warning: true }] if text.ends_with("the daemon refused")),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text == "The candidate couldn’t be dismissed." && details == "the daemon refused"),
         "{effects:?}"
     );
     // So does feedback that failed to send.
@@ -548,7 +548,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Sent(uuid::Uuid::from_u128(9), Err("the author stopped".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, warning: true }] if text.ends_with("the author stopped")),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text == "Your feedback couldn’t be sent." && details == "the author stopped"),
         "{effects:?}"
     );
 }
@@ -846,6 +846,7 @@ fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
         Effect::Notice {
             text,
             warning: true,
+            ..
         },
         // The list is read again, superseding any read the batch overtook.
         Effect::List(..),

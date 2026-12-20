@@ -405,9 +405,11 @@ pub enum Effect {
         text: String,
         warning: bool,
     },
-    /// Say how a bulk action went.
+    /// Say how an action went: `text`, with the failing request's own
+    /// report, if any, as `details` beneath it.
     Notice {
         text: String,
+        details: Option<String>,
         warning: bool,
     },
 }
@@ -826,11 +828,13 @@ impl State {
                         ))]
                     }
                     page::Action::Discarded(_, Err(error)) => vec![Effect::Notice {
-                        text: format!("The candidate couldn’t be dismissed: {error}"),
+                        text: "The candidate couldn’t be dismissed.".to_owned(),
+                        details: Some(error),
                         warning: true,
                     }],
                     page::Action::Sent(_, Err(error)) => vec![Effect::Notice {
-                        text: format!("Your feedback couldn’t be sent: {error}"),
+                        text: "Your feedback couldn’t be sent.".to_owned(),
+                        details: Some(error),
                         warning: true,
                     }],
                     _ => Vec::new(),
@@ -1075,7 +1079,11 @@ impl State {
             text
         };
         let mut effects = vec![if dismissed.is_empty() {
-            Effect::Notice { text, warning }
+            Effect::Notice {
+                text,
+                details: None,
+                warning,
+            }
         } else {
             Effect::DeleteWorktrees {
                 dismissed,

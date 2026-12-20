@@ -893,7 +893,7 @@ impl Cagents {
                 true,
             )
             .unwrap_or_else(|error| {
-                self.report_strip_error(StripAttempt::Open, &error);
+                self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
                 ViewportUpdate::unchanged()
             });
         self.cards.insert(card_id, CardRuntime::Loading);
@@ -1084,7 +1084,7 @@ impl Cagents {
         ) {
             Ok(update) => update,
             Err(error) => {
-                self.report_strip_error(StripAttempt::Open, &error);
+                self.report_strip_error(StripAttempt::Open, Some(id), &error);
                 return Task::none();
             }
         };
@@ -1503,7 +1503,7 @@ impl Cagents {
                 true,
             )
             .unwrap_or_else(|error| {
-                self.report_strip_error(StripAttempt::Open, &error);
+                self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
                 ViewportUpdate::unchanged()
             });
         self.persist();

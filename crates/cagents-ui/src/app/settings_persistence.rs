@@ -137,7 +137,7 @@ impl Cagents {
             // already the focused card.
             Ok(update) => self.apply_viewport(update, true, DurableChange::None),
             Err(error) => {
-                self.report_strip_error(StripAttempt::Focus, &error);
+                self.report_strip_error(StripAttempt::Focus, Some(id), &error);
                 Task::none()
             }
         };
@@ -166,7 +166,7 @@ impl Cagents {
         ) {
             Ok(update) => update,
             Err(error) => {
-                self.report_strip_error(StripAttempt::Open, &error);
+                self.report_strip_error(StripAttempt::Open, Some(id), &error);
                 return Task::none();
             }
         };
@@ -221,7 +221,7 @@ impl Cagents {
         ) {
             Ok(update) => update,
             Err(error) => {
-                self.report_strip_error(StripAttempt::Open, &error);
+                self.report_strip_error(StripAttempt::Open, Some(id), &error);
                 return Task::none();
             }
         };

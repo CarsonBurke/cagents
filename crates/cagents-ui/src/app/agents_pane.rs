@@ -125,7 +125,7 @@ fn fetch_agents(ticket: crate::live_read::Ticket) -> Task<Message> {
             let sessions = read_sessions(&mut client, context.authority()).map_err(|error| {
                 super::request_failure::message(
                     error,
-                    super::request_failure::Activity::ViewWork,
+                    super::request_failure::Activity::ViewAgents,
                     scoped,
                 )
             })?;

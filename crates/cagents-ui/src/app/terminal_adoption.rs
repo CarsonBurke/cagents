@@ -601,7 +601,7 @@ impl Cagents {
                 Task::batch([viewport, self.attach_next_restored_agent()])
             }
             Err(error) => {
-                self.report_strip_error(StripAttempt::Restore, &error);
+                self.report_strip_error(StripAttempt::Restore, Some(card_id), &error);
                 self.attach_next_restored_agent()
             }
         }

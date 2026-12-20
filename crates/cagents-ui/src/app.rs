@@ -711,7 +711,7 @@ impl Cagents {
                 ])
             }
             Err(error) => {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Focus, Some(id), &error);
                 Task::none()
             }
         }

@@ -1041,7 +1041,7 @@ impl Cagents {
                 if self.workspace.focused() != Some(card)
                     && let Err(error) = self.workspace.focus(card)
                 {
-                    self.report_strip_error(StripAttempt::Resize, &error);
+                    self.report_strip_error(StripAttempt::Resize, Some(card), &error);
                     return Task::none();
                 }
                 match self
@@ -1064,7 +1064,7 @@ impl Cagents {
                         self.apply_viewport(update, true, DurableChange::None)
                     }
                     Err(error) => {
-                        self.report_strip_error(StripAttempt::Resize, &error);
+                        self.report_strip_error(StripAttempt::Resize, Some(card), &error);
                         Task::none()
                     }
                 }
@@ -1099,7 +1099,7 @@ impl Cagents {
                         self.apply_viewport(update, true, DurableChange::Content)
                     }
                     Err(error) => {
-                        self.report_strip_error(StripAttempt::Resize, &error);
+                        self.report_strip_error(StripAttempt::Resize, Some(card), &error);
                         Task::none()
                     }
                 }
@@ -2548,7 +2548,7 @@ impl Cagents {
                         }
                     }
                     Err(error) => {
-                        self.report_strip_error(StripAttempt::Focus, &error);
+                        self.report_strip_error(StripAttempt::Focus, None, &error);
                         Task::none()
                     }
                 }

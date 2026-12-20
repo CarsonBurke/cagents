@@ -355,9 +355,9 @@ impl Cagents {
                         // An explicit Open must have its accepted title before
                         // adoption, even if it overtook the workspace watcher.
                         let labels = if opens_run {
-                            client
-                                .read_agent_labels()
-                                .map_err(crate::control::ControlError::reason)?
+                            client.read_agent_labels().map_err(|error| {
+                                super::request_failure::message(error, activity, scoped)
+                            })?
                         } else {
                             Vec::new()
                         };

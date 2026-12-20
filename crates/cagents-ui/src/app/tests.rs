@@ -17861,11 +17861,11 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
         .notices
         .recent()
         .next()
-        .map(|entry| entry.notice.message.clone());
+        .map(|entry| entry.notice.clone());
     assert!(
-        notice
-            .as_deref()
-            .is_some_and(|text| text.ends_with("refused on its page")),
+        notice.as_ref().is_some_and(|notice| notice.message
+            == "The candidate couldn’t be dismissed."
+            && notice.details.as_deref() == Some("refused on its page")),
         "{notice:?}"
     );
 

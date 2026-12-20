@@ -359,11 +359,12 @@ mod tests {
                 "no Work request or default reconnect after failed auth"
             );
         });
-        assert!(
+        // The daemon's invalid-request text is a report, kept for the log.
+        assert_eq!(
             captured_client(&context(true, false, false), Purpose::Mutation, stream)
                 .err()
-                .unwrap()
-                .contains("original capability unavailable")
+                .unwrap(),
+            "Couldn't pin this card."
         );
         server.join().unwrap();
     }

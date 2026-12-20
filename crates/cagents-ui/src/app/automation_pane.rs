@@ -46,7 +46,9 @@ pub struct Opened {
     pub(super) card: CardId,
     pub(super) registry: uuid::Uuid,
     pub(super) request: uuid::Uuid,
-    pub(super) result: Arc<Result<Option<crate::workspace_model::WorkspaceModel>, String>>,
+    pub(super) result: Arc<
+        Result<Option<crate::workspace_model::WorkspaceModel>, super::request_failure::Failure>,
+    >,
 }
 
 impl State {
@@ -257,7 +259,13 @@ impl Cagents {
                     let activity = Activity::ViewAutomations;
                     let scoped = context.is_scoped();
                     let mut client = context.connect_existing_for(activity)?;
-                    if client.workspace_registry_identity()? != registry {
+                    let failure =
+                        |error| super::request_failure::Failure::control(error, activity, scoped);
+                    if client
+                        .workspace_registry_identity()
+                        .map_err(|error| super::request_failure::Failure::of(activity, error))?
+                        != registry
+                    {
                         return Err(
                             "The automation's workspace changed. Open the agent again.".into()
                         );
@@ -265,9 +273,7 @@ impl Cagents {
                     let agent = crate::model::AgentId::from_uuid(card.as_uuid());
                     let opened = client
                         .open_automation_pane(agent, source)
-                        .map_err(|error| {
-                            super::request_failure::message(error, activity, scoped)
-                        })?;
+                        .map_err(failure)?;
                     // The pane can have been hidden before Open won the
                     // transaction. Install its republication ahead of input.
                     let model = if opened {
@@ -278,7 +284,7 @@ impl Cagents {
                     Ok(model)
                 })
                 .await
-                .unwrap_or_else(|error| Err(error.to_string()));
+                .unwrap_or_else(|error| Err(error.to_string().into()));
                 Opened {
                     card,
                     registry,
@@ -322,7 +328,11 @@ impl Cagents {
                         _ => {}
                     }
                 }
-                self.status = Some(TransientNotice::warning(error));
+                let notice = TransientNotice::warning(error.message);
+                self.status = Some(match error.details {
+                    Some(details) => notice.with_details(details),
+                    None => notice,
+                });
                 tasks.push(self.reconcile_shared_views());
                 return Task::batch(tasks);
             }

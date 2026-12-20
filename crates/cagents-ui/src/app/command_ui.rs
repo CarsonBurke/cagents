@@ -85,7 +85,7 @@ fn read_catalog() -> Result<Vec<Summary>, String> {
 
 /// Runs a saved-command request off the UI thread, on a connection that may
 /// start the daemon, as a request the reader made.
-pub(super) fn send(request: Request) -> iced::Task<Result<Response, String>> {
+pub(super) fn send(request: Request) -> iced::Task<Result<Response, request_failure::Failure>> {
     iced::Task::future(async move {
         tokio::task::spawn_blocking(move || {
             let activity = Activity::command(&request);
@@ -94,10 +94,10 @@ pub(super) fn send(request: Request) -> iced::Task<Result<Response, String>> {
             context
                 .connect(activity)?
                 .command(request)
-                .map_err(|error| request_failure::message(error, activity, scoped))
+                .map_err(|error| request_failure::Failure::control(error, activity, scoped))
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()))
+        .unwrap_or_else(|error| Err(error.to_string().into()))
     })
 }
 
@@ -193,7 +193,8 @@ impl Cagents {
                 cosmic::Action::App(Message::Commands(Action::Pane(
                     crate::command_ui::Action::Received {
                         sequence,
-                        result: Arc::new(result),
+                        // The pane shows one line; the raw report goes to the log.
+                        result: Arc::new(result.map_err(request_failure::Failure::into_message)),
                     },
                 )))
             }),
