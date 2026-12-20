@@ -615,7 +615,31 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
     }));
     let restored = device.app.dialogs.pull_request.as_ref().expect("restored");
     assert_eq!(restored.retry_confirmation, Some(false));
-    assert!(device.said(&["outcome is unknown", "lab didn't answer"]));
+    // What may have happened leads; the device's own account stays beneath.
+    let unknown = device
+        .app
+        .status
+        .as_ref()
+        .or_else(|| {
+            device
+                .app
+                .notices
+                .recent()
+                .map(|entry| &entry.notice)
+                .next()
+        })
+        .expect("reported");
+    assert!(
+        unknown
+            .message
+            .starts_with("GitHub may or may not have created")
+    );
+    assert!(
+        unknown
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains("lab didn't answer"))
+    );
 
     drop(device.app.submit_pull_request(true));
     assert!(device.app.device_github.created.is_none(), "not confirmed");
