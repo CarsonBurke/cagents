@@ -19,6 +19,7 @@ mod census;
 mod conversations;
 mod forge;
 mod items;
+mod merges;
 mod removal;
 mod scan;
 mod store;
@@ -1174,6 +1175,29 @@ impl Handle {
         associations
     }
 
+    /// The merged pull requests of branches checked out in a project's
+    /// worktrees, other than its main checkout, from the last successful
+    /// local and forge reads. Only a worktree still at the very commit that
+    /// merged counts: the merge has everything it committed.
+    pub(super) fn merged_worktrees(&self) -> Vec<crate::automations::merges::Merge> {
+        let projects: Vec<_> = self
+            .shared()
+            .projects
+            .iter()
+            .filter_map(|(repository, tracked)| {
+                Some((
+                    repository.clone(),
+                    tracked.local.clone()?,
+                    tracked.snapshot.clone()?,
+                ))
+            })
+            .collect();
+        projects
+            .iter()
+            .flat_map(|(project, local, snapshot)| merges::of(project, local, snapshot))
+            .collect()
+    }
+
     fn project_generation(&self) -> u64 {
         self.0.project_generation.load(Ordering::Acquire)
     }
@@ -1612,6 +1636,9 @@ impl Handle {
     fn changed(&self) {
         self.0.updated.notify_all();
         self.0.publisher.notify();
+        if let Some(host) = self.0.host.upgrade() {
+            super::automations::merges::wake(&host);
+        }
     }
 
     fn publish_loop(&self) {

@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub mod builtin;
+pub mod merges;
 pub mod prompts;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod schedule;
@@ -468,21 +469,41 @@ pub enum When {
     PermissionPrompt {
         scope: PromptScope,
     },
+    /// The pull request of a branch checked out in one of the project's
+    /// worktrees merging. Each run is told which pull request and worktree,
+    /// after the automation's own prompt; see [`merges`]. A merge starts each
+    /// such automation once, and only one turned on before it merged.
+    PullRequestMerged {
+        scope: PromptScope,
+    },
 }
 
 impl When {
     pub fn schedule(&self) -> Option<&Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } => None,
+            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
         }
     }
 
     pub fn schedule_mut(&mut self) -> Option<&mut Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } => None,
+            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
         }
+    }
+
+    /// Where the event that starts it may happen, when an event does.
+    pub fn scope(&self) -> Option<PromptScope> {
+        match self {
+            Self::Schedule(_) => None,
+            Self::PermissionPrompt { scope } | Self::PullRequestMerged { scope } => Some(*scope),
+        }
+    }
+
+    /// Whether it answers agents' permission prompts.
+    pub fn answers_prompts(&self) -> bool {
+        matches!(self, Self::PermissionPrompt { .. })
     }
 
     /// Whether an event starts it, rather than a schedule. One an event
@@ -502,19 +523,26 @@ impl When {
             Self::PermissionPrompt {
                 scope: PromptScope::Project,
             } => Some("When an agent in this project asks for permission"),
+            Self::PullRequestMerged {
+                scope: PromptScope::Everywhere,
+            } => Some("When a pull request merges"),
+            Self::PullRequestMerged {
+                scope: PromptScope::Project,
+            } => Some("When a pull request of a worktree in this project merges"),
         }
     }
 }
 
-/// Whose prompts a [`When::PermissionPrompt`] automation answers. A prompt
-/// goes to one automation: one for its own project before one for every
-/// project, then the oldest.
+/// Where the event that starts an automation may happen. A prompt goes to
+/// one [`When::PermissionPrompt`] automation: one for its own project before
+/// one for every project, then the oldest. A merge starts every
+/// [`When::PullRequestMerged`] automation that covers its project.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptScope {
-    /// The agents working in the automation's project.
+    /// The automation's own project.
     Project,
-    /// Every agent, in any open project.
+    /// Any open project.
     #[default]
     Everywhere,
 }
@@ -662,6 +690,7 @@ impl Definition {
                 }
                 prompts::check_answerer(&self.agent)?;
             }
+            When::PullRequestMerged { .. } => {}
         }
         if let Some(precheck) = &self.precheck {
             if precheck.command.trim().is_empty()
@@ -806,12 +835,22 @@ pub enum Trigger {
         request: Uuid,
         prompts: u32,
     },
+    /// Pull request `number` of the GitHub repository `repository`
+    /// (`owner/name`, or `host/owner/name` off github.com) merged. The
+    /// firing's input describes it and the worktree it was checked out in.
+    PullRequestMerged {
+        request: Uuid,
+        repository: String,
+        number: u64,
+    },
 }
 
 /// A client from before [`AUTOMATION_TRIGGERS`] is sent a firing permission
-/// prompts started as one started by hand, the trigger it knows.
+/// prompts started as one started by hand, the trigger it knows, and one
+/// from before [`AUTOMATION_MERGES`] a firing a merge started the same way.
 ///
 /// [`AUTOMATION_TRIGGERS`]: crate::terminal_ipc::AUTOMATION_TRIGGERS
+/// [`AUTOMATION_MERGES`]: crate::terminal_ipc::AUTOMATION_MERGES
 impl Serialize for Trigger {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -819,6 +858,11 @@ impl Serialize for Trigger {
                 if crate::terminal_ipc::encoding_before(
                     crate::terminal_ipc::AUTOMATION_TRIGGERS,
                 ) =>
+            {
+                Trigger::serialize(&Self::Manual { request: *request }, serializer)
+            }
+            Self::PullRequestMerged { request, .. }
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::AUTOMATION_MERGES) =>
             {
                 Trigger::serialize(&Self::Manual { request: *request }, serializer)
             }
@@ -845,6 +889,7 @@ impl Trigger {
             Self::Scheduled { .. } => "Scheduled",
             Self::Manual { .. } => "Run manually",
             Self::PermissionPrompts { .. } => "Permission prompt",
+            Self::PullRequestMerged { .. } => "Pull request merged",
         }
     }
 }

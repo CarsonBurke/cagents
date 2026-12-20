@@ -112,7 +112,18 @@ impl Draft {
         ])
         .spacing(space::S)
         .width(Length::Fill);
-        if self.answers_prompts() {
+        if self.runs_on_merges() {
+            schedule = schedule
+                .push(crate::design::caption("Which merges"))
+                .push(crate::ui_controls::field::select(
+                    SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
+                    SCOPES.iter().position(|scope| *scope == self.scope),
+                    Action::Scope,
+                ))
+                .push(crate::design::caption(
+                    "Runs once for each pull request that merges while it's on, if its branch is checked out in a worktree other than the project's main checkout, still at the commit that merged. Each run is told the pull request and worktree after its instructions.",
+                ));
+        } else if self.answers_prompts() {
             schedule = schedule
                 .push(crate::design::caption("Answers prompts from"))
                 .push(crate::ui_controls::field::select(
@@ -290,6 +301,8 @@ impl Draft {
         }
         fields = fields.push(crate::design::caption(if self.answers_prompts() {
             "New automations start paused. Changes to what starts it or how it runs pause existing automations. Runs never overlap; prompts that arrive during a run wait for the next."
+        } else if self.runs_on_merges() {
+            "New automations start paused. Changes to what starts it or how it runs pause existing automations. Runs never overlap; a merge during a run waits for it to finish."
         } else {
             "New automations start paused. Changes to schedule or execution settings pause existing automations. Runs never overlap; missed runs older than 15 minutes are skipped."
         }));

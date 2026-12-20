@@ -213,8 +213,12 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
         Request::Create { definition }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {
-            if definition.when.schedule().is_none() || definition.builtin.is_some() {
+            if definition.when.answers_prompts() {
                 Some(ANSWERING)
+            } else if definition.when.schedule().is_none() {
+                Some("automations that run when a pull request merges")
+            } else if definition.builtin.is_some() {
+                Some("built-in automations")
             } else if definition.reuse_minutes.is_some() {
                 Some("a reuse time")
             } else {

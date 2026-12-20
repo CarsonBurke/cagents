@@ -1892,6 +1892,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             )
             .ok()
     };
+    let mut merge_automations = if recovery_only || workspace_reopening(&host) {
+        None
+    } else {
+        automations::merges::start(&host)
+            .inspect_err(
+                |error| tracing::warn!(%error, "automations started by merges are unavailable"),
+            )
+            .ok()
+    };
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2080,6 +2089,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "answering permission prompts is unavailable"),
                     )
                     .ok();
+                merge_automations = automations::merges::start(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "automations started by merges are unavailable"),
+                    )
+                    .ok();
                 schedule_service = schedules::start(&host)
                     .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
                     .ok();
@@ -2171,6 +2185,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(stall_watch.take());
                     // Before the broker, which starts its runs.
                     drop(prompt_answering.take());
+                    drop(merge_automations.take());
                     drop(automation_broker.take());
                     drop(schedule_service.take());
                     drop(courier.take());
@@ -2297,6 +2312,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         // behavior and never seals absence or closes reaper admission.
         drop(stall_watch);
         drop(prompt_answering);
+        drop(merge_automations);
         drop(automation_broker);
         drop(schedule_service);
         drop(courier);

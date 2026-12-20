@@ -282,16 +282,20 @@ fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
         .unwrap();
     let moves = service::move_stranded(&host).unwrap();
     assert!(moves.failed.is_empty());
+    // The Merged worktree check, watching every project too, moves with it.
     let moved = moves.moved;
-    assert_eq!(moved.len(), 1);
-    assert_eq!(moved[0].id, PERMISSION_REVIEWER_ID);
+    assert_eq!(moved.len(), 2);
+    let moved = moved
+        .iter()
+        .find(|moved| moved.id == PERMISSION_REVIEWER_ID)
+        .unwrap();
     let reviewer = registry
         .lock()
         .unwrap()
         .automation(PERMISSION_REVIEWER_ID)
         .unwrap();
     assert!(reviewer.enabled, "it keeps answering");
-    assert_eq!(reviewer.revision, moved[0].to);
+    assert_eq!(reviewer.revision, moved.to);
     assert_eq!(
         reviewer.definition.agent.target.directory,
         std::fs::canonicalize(&other).unwrap()

@@ -2495,7 +2495,7 @@ fn periodic_merge_notice_survives_a_late_initial_archive_result() {
     )
     .unwrap();
     app.session = Some(session);
-    app.settings.auto_delete_merged_worktrees = true;
+    app.settings.notify_merged_worktrees = true;
     app.repository_load
         .review_repositories
         .insert(project.id, key.clone());
@@ -2618,7 +2618,7 @@ fn a_late_archive_preserves_other_merge_notices_and_respects_ambiguity() {
         )
         .unwrap();
         app.session = Some(session);
-        app.settings.auto_delete_merged_worktrees = true;
+        app.settings.notify_merged_worktrees = true;
         app.repository_load
             .review_repositories
             .insert(project.id, key.clone());

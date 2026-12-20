@@ -34,6 +34,7 @@ mod archived_history;
 mod automation_attention;
 mod automation_audit;
 mod automation_changes;
+pub(super) mod automation_merges;
 pub(super) use archived_history::ArchivedHistory;
 pub(super) use automation_attention::AutomationAttentionReceipt;
 pub(crate) use automation_changes::AutomationsChanged;
@@ -96,7 +97,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 62;
+const SCHEMA_VERSION: u32 = 63;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -121,6 +122,8 @@ const AUTOMATION_TRIGGERS_SCHEMA: u32 = 60;
 /// folder.
 const UNNAMED_MAIN_CHANNELS_SCHEMA: u32 = 61;
 const DEVICE_PEER_LINEAGE_SEEN_SCHEMA: u32 = 62;
+/// Automations can start when a worktree's pull request merges.
+const AUTOMATION_MERGES_SCHEMA: u32 = 63;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2160,6 +2163,10 @@ fn migrate_through(
     if version < DEVICE_PEER_LINEAGE_SEEN_SCHEMA && target >= DEVICE_PEER_LINEAGE_SEEN_SCHEMA {
         device_relay::migrate_seen(tx)?;
         schema::migration_checkpoint(DEVICE_PEER_LINEAGE_SEEN_SCHEMA)?;
+    }
+    if version < AUTOMATION_MERGES_SCHEMA && target >= AUTOMATION_MERGES_SCHEMA {
+        automation_merges::migrate(tx)?;
+        schema::migration_checkpoint(AUTOMATION_MERGES_SCHEMA)?;
     }
     Ok(())
 }

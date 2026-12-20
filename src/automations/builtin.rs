@@ -30,8 +30,13 @@ pub const PERMISSION_REVIEWER: &str = "permission-reviewer";
 /// decisions stay its own.
 pub const PERMISSION_REVIEWER_ID: Uuid = Uuid::from_u128(0x7065_726d_6973_7369_6f6e_7265_7669_6577);
 
+/// The Merged worktree check: when the pull request of one of the person's
+/// worktrees merges, says whether the worktree can be deleted without
+/// losing anything.
+pub const MERGED_WORKTREES: &str = "merged-worktree-check";
+
 /// Every built-in, in the order a list offers them.
-pub const KEYS: &[&str] = &[PERMISSION_REVIEWER];
+pub const KEYS: &[&str] = &[PERMISSION_REVIEWER, MERGED_WORKTREES];
 
 const REVIEWER_MODEL: &str = "gpt-6-luna";
 const REVIEWER_REASONING_EFFORT: &str = "low";
@@ -52,10 +57,19 @@ const REVIEWER_PROMPT_V1: &str = "You are the Permission reviewer. The person wh
 
 You don't need to run any tools; decide from what is here. You may read files in the session's worktree if that settles a question.";
 
+/// How the Merged worktree check looks at a merged worktree, at version 1.
+/// The merge and its worktree follow it; see [`super::merges`].
+const MERGED_WORKTREES_PROMPT_V1: &str = "You are the Merged worktree check. A pull request for one of the person's worktrees just merged; its details follow. Tell the person, in one or two short sentences, whether they can delete the worktree without losing anything.
+
+- Check the worktree for uncommitted changes (`git status --short`), commits the pull request doesn't have, and ignored files worth keeping, such as `.env` files, local notes or data the person made (`git status --short --ignored`). Build output, caches and installed dependencies don't count.
+- Name what would be lost, briefly. If nothing would be, say the worktree can be deleted from its menu in Projects.
+- Don't delete, change, commit or push anything.";
+
 /// The latest version of `key`'s default, if it is a built-in.
 pub fn latest(key: &str) -> Option<u32> {
     match key {
         PERMISSION_REVIEWER => Some(2),
+        MERGED_WORKTREES => Some(1),
         _ => None,
     }
 }
@@ -64,6 +78,7 @@ pub fn latest(key: &str) -> Option<u32> {
 pub fn name(key: &str) -> Option<&'static str> {
     match key {
         PERMISSION_REVIEWER => Some("Permission reviewer"),
+        MERGED_WORKTREES => Some("Merged worktree check"),
         _ => None,
     }
 }
@@ -74,6 +89,9 @@ pub fn description(key: &str) -> Option<&'static str> {
     match key {
         PERMISSION_REVIEWER => Some(
             "Answers the permission prompts and questions your sessions stop on, as you would: it approves what a session's task clearly needs, denies destructive or irreversible actions the task doesn't call for, and leaves a prompt for you when it can't tell. A prompt it hasn't decided within a minute stays for you.",
+        ),
+        MERGED_WORKTREES => Some(
+            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; edit it to do more, such as tidying up after a merge. It works with no window open.",
         ),
         _ => None,
     }
@@ -110,6 +128,31 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             builtin: Some(Reference {
                 key: PERMISSION_REVIEWER.into(),
                 version,
+            }),
+        }),
+        (MERGED_WORKTREES, 1) => Some(Definition {
+            name: "Merged worktree check".into(),
+            prompt: MERGED_WORKTREES_PROMPT_V1.into(),
+            agent: agent_execution::Spec {
+                provider: Provider::Codex,
+                account: None,
+                target,
+                surface: agent_execution::Surface::Chat,
+                model: Some(REVIEWER_MODEL.into()),
+                permission_mode: prompts::read_only_mode(Provider::Codex).map(Into::into),
+                reasoning_effort: Some(REVIEWER_REASONING_EFFORT.into()),
+            },
+            when: When::PullRequestMerged {
+                scope: PromptScope::Everywhere,
+            },
+            // Each merge is its own question; nothing carries over.
+            session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
+            precheck: None,
+            visibility: Some(Visibility::Headless),
+            builtin: Some(Reference {
+                key: MERGED_WORKTREES.into(),
+                version: 1,
             }),
         }),
         _ => None,

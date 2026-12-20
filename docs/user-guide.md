@@ -1030,6 +1030,28 @@ Their sessions quote the prompts they answer, so `cagents ls` and
 `cagents ls --channel` leave them out and say how many; add `--all` to list
 them.
 
+### Automations that run when a pull request merges
+
+An automation can also start when the pull request of one of your worktrees
+merges: choose **When a pull request merges** under **Starts**, then
+whether merges in every open project count or only those in its own. The daemon
+watches for them through the Work board, so they run with no window open. A
+merge counts when the pull request's branch is checked out in a worktree other
+than the project's main checkout, and that worktree is still at the commit that
+merged, so the merge has everything it committed. Each run is told the pull
+request, its worktree and branch, and whether it had uncommitted changes, after
+the automation's prompt.
+
+Each merge starts an automation once, and only a merge from after you turned it
+on counts, so turning one on doesn't start it on worktrees that merged before.
+A merge that arrives while its last run is still going waits for that run to
+finish. With no window open, cagents reads pull requests less often, so a run
+may start up to about ten minutes after the merge. A run that fails to launch,
+for example because its account was removed, still counts as the merge's run:
+its history shows the failure. Like one that answers prompts, it can't be run by hand, and only you can
+set one up. One that covers every project runs in an open project and reaches
+other projects' worktrees by their paths.
+
 ### Built-in automations
 
 cagents ships ready-made automations you can add and adjust. Each starts off;
@@ -1039,14 +1061,20 @@ turn it on, edit it, run it or remove it like any automation you wrote.
   would: it approves what a session's task clearly needs, denies destructive or
   irreversible actions the task doesn't call for, and leaves a prompt for you
   when it can't tell. It runs on Codex.
+- **Merged worktree check** runs when the pull request of one of your worktrees
+  merges, in any open project, and tells you whether you can delete the
+  worktree without losing uncommitted changes, commits the pull request doesn't
+  have, or ignored files worth keeping, such as `.env`. It runs read-only on
+  Codex and changes nothing; edit its prompt to do more after a merge. Unlike
+  the **Notify about merged worktrees** setting, it works with no window open.
 
 A built-in you haven't edited follows improvements to its default in later
 versions of cagents, keeping your account, visibility and reuse time. Once you
 edit anything else, it stays as you left it; its page notes when a newer
 default exists, and **Restore default…** opens the editor with the default
 filled in, keeping those three, to review and save. A removed built-in isn't
-added back on its own: the Automations list offers **Add Permission reviewer**
-to add it again. If you had turned on the earlier Permission reviewer, it is
+added back on its own: the Automations list offers **Add Permission reviewer**,
+or **Add Merged worktree check**, to add it again. If you had turned on the earlier Permission reviewer, it is
 this automation now, still on, with its decisions, its reuse time and the
 sessions you had turned it off for. By default it answers in one conversation
 until that has been idle for 30 minutes, then starts a new one; change that

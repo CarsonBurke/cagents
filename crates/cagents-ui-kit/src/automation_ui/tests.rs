@@ -20,6 +20,34 @@ fn a_row_answering_in_every_project_names_no_single_project() {
     });
     assert_eq!(own, label(automation().definition.when));
     assert_ne!(own, "Every project");
+    assert_eq!(
+        label(When::PullRequestMerged {
+            scope: PromptScope::Everywhere,
+        }),
+        "Every project"
+    );
+}
+
+#[test]
+fn an_automation_a_merge_starts_edits_and_saves_as_one() {
+    for (index, scope) in SCOPES.into_iter().enumerate() {
+        let (mut state, _) = editing(None, None);
+        state.update(Action::Trigger(PULL_REQUEST_MERGED));
+        state.update(Action::Scope(index));
+        let draft = state.draft.as_ref().unwrap();
+        assert!(draft.runs_on_merges());
+        assert!(!draft.answers_prompts());
+        let saved = draft.definition(&state.models).unwrap();
+        assert_eq!(saved.when, When::PullRequestMerged { scope });
+
+        // Saved and edited again, it still starts on merges.
+        state.update(Action::CancelEdit);
+        state.selected.as_mut().unwrap().definition = saved.clone();
+        state.update(Action::Edit);
+        let draft = state.draft.as_ref().unwrap();
+        assert!(draft.runs_on_merges());
+        assert_eq!(draft.definition(&state.models).unwrap(), saved);
+    }
 }
 
 #[test]

@@ -81,7 +81,7 @@ pub(super) fn launch_description<'a>(
                     .unwrap_or_else(|_| "Invalid schedule".into()),
                 schedule.timezone
             ),
-            When::PermissionPrompt { scope } => format!(
+            When::PermissionPrompt { scope } | When::PullRequestMerged { scope } => format!(
                 "Starts: {} ({})",
                 definition.when.event_summary().unwrap_or_default(),
                 scope.label().to_lowercase()
@@ -331,13 +331,11 @@ pub(super) fn input<'a>(label: &'static str, value: &'a str, field: Field) -> El
         .spacing(space::XS)
         .into()
 }
-/// Which project a list row's automation belongs to. One answering prompts
-/// in every project belongs to none: its agent runs in whichever is open.
+/// Which project a list row's automation belongs to. One an event in every
+/// project starts belongs to none: its agent runs in whichever is open.
 pub(super) fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
-    match row.event {
-        Some(When::PermissionPrompt {
-            scope: PromptScope::Everywhere,
-        }) => "Every project".into(),
+    match row.event.as_ref().and_then(When::scope) {
+        Some(PromptScope::Everywhere) => "Every project".into(),
         _ => crate::ui_controls::display_path(&row.directory),
     }
 }
@@ -406,7 +404,9 @@ pub fn when_description(when: &When, calendar: &Calendar) -> String {
             jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
             calendar,
         ),
-        When::PermissionPrompt { .. } => when.event_summary().unwrap_or_default().to_owned(),
+        When::PermissionPrompt { .. } | When::PullRequestMerged { .. } => {
+            when.event_summary().unwrap_or_default().to_owned()
+        }
     }
 }
 

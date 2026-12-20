@@ -3,6 +3,7 @@
 
 mod builtins;
 mod changes;
+pub(super) mod merges;
 mod notification_event;
 mod notifications;
 pub(super) mod precheck;
@@ -30,6 +31,7 @@ pub(super) fn wake(host: &super::state::SharedHost) {
         handle.wake();
     }
     prompts::automations_changed(host);
+    merges::automations_changed(host);
 }
 mod broker;
 pub(super) use broker::{Broker, Handle};

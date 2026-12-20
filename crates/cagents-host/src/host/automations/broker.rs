@@ -312,9 +312,12 @@ impl Handle {
             return Err("The automation changed before this run was confirmed".into());
         }
         if automation.definition.when.is_event() {
-            return Err(
-                "This automation runs when an agent asks for permission, not by hand".into(),
-            );
+            return Err(if automation.definition.when.answers_prompts() {
+                "This automation runs when an agent asks for permission, not by hand"
+            } else {
+                "This automation runs when a worktree's pull request merges, not by hand"
+            }
+            .into());
         }
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
@@ -384,6 +387,40 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_firing(firing)
+    }
+
+    /// Starts a run of `id`, an automation a merge starts, told about
+    /// `merge` after its own prompt. The caller, the merge-watching thread,
+    /// holds shared control admission.
+    pub(super) fn fire_on_merge(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        merge: &crate::automations::merges::Merge,
+    ) -> Result<(), String> {
+        let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
+        if agent_execution::mailbox::defers_for_update(&host) {
+            return Err(agent_execution::NEW_WORK_HELD.into());
+        }
+        self.retire_expired_reuse(&host, Some(id));
+        let claim = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim_automation(
+                id,
+                execution_revision,
+                None,
+                merge.trigger(Uuid::new_v4()),
+                None,
+                false,
+                Some(&merge.input()),
+                service::now()?,
+            )?;
+        let result = self.launch(&host, claim);
+        self.wake();
+        result
     }
 
     /// Stops the idle agents that outlived their automation's reuse time,

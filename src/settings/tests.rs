@@ -258,21 +258,39 @@ fn loading_renames_retired_claude_preview_rows() {
 }
 
 #[test]
-fn automatic_worktree_cleanup_is_opt_in_for_old_and_new_settings() {
+fn merged_worktree_notices_are_opt_in_for_old_and_new_settings() {
     let defaults = super::AppSettings::default();
-    assert!(!defaults.auto_delete_merged_worktrees);
+    assert!(!defaults.notify_merged_worktrees);
     let mut table = toml::Value::try_from(defaults).unwrap();
     table
         .as_table_mut()
         .unwrap()
-        .remove("auto_delete_merged_worktrees");
+        .remove("notify_merged_worktrees");
     let legacy: super::AppSettings = table.try_into().unwrap();
-    assert!(!legacy.auto_delete_merged_worktrees);
+    assert!(!legacy.notify_merged_worktrees);
     let mut enabled = legacy;
-    enabled.auto_delete_merged_worktrees = true;
+    enabled.notify_merged_worktrees = true;
     let saved = toml::to_string(&enabled).unwrap();
     let restored: super::AppSettings = toml::from_str(&saved).unwrap();
-    assert!(restored.auto_delete_merged_worktrees);
+    assert!(restored.notify_merged_worktrees);
+}
+
+/// The notice's option was saved under a name that said it deleted
+/// worktrees, which it never did; the choice carries over to the new name.
+#[test]
+fn the_merged_worktree_option_saved_under_its_old_name_carries_over() {
+    let mut table = toml::Table::new();
+    table.insert("auto_delete_merged_worktrees".into(), true.into());
+    super::normalize_current(&mut table);
+    assert_eq!(table.get("notify_merged_worktrees"), Some(&true.into()));
+    assert!(!table.contains_key("auto_delete_merged_worktrees"));
+    // One saved under the new name wins over a stale old one.
+    let mut both = toml::Table::new();
+    both.insert("auto_delete_merged_worktrees".into(), true.into());
+    both.insert("notify_merged_worktrees".into(), false.into());
+    super::normalize_current(&mut both);
+    assert_eq!(both.get("notify_merged_worktrees"), Some(&false.into()));
+    assert!(!both.contains_key("auto_delete_merged_worktrees"));
 }
 
 #[test]

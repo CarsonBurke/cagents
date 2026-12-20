@@ -81,20 +81,23 @@ pub(super) fn migrate_when(tx: &Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+/// The schedule a converted automation an event started keeps, which it
+/// never runs on: it is removed.
+pub(super) const NEVER: &str = r#"{"pattern":{"daily":{"hour":0,"minute":0}},"timezone":"UTC"}"#;
+/// Each saved definition: its table, column and path in that column.
+pub(super) const DEFINITIONS: [(&str, &str, &str); 4] = [
+    ("automations", "record", "$.definition"),
+    ("automation_revisions", "definition", "$"),
+    ("automation_proposals", "record", "$.requested"),
+    ("automation_proposals", "record", "$.definition"),
+];
+
 /// Undoes [`migrate_when`] for an older daemon, which knows only schedules
 /// and manual runs. An automation an event started has no schedule it could
 /// keep, so it becomes a removed one, its history kept, with a schedule it
 /// never runs on; its event runs read as runs started by hand. Every
 /// definition forgets the built-in it was.
 pub(super) fn downgrade_when(tx: &Transaction<'_>) -> Result<(), String> {
-    const NEVER: &str = r#"{"pattern":{"daily":{"hour":0,"minute":0}},"timezone":"UTC"}"#;
-    // Each saved definition: its table, column and path in that column.
-    const DEFINITIONS: [(&str, &str, &str); 4] = [
-        ("automations", "record", "$.definition"),
-        ("automation_revisions", "definition", "$"),
-        ("automation_proposals", "record", "$.requested"),
-        ("automation_proposals", "record", "$.definition"),
-    ];
     let evented = |column: &str, path: &str| {
         format!(
             "json_valid({column}) AND json_type({column}, '{path}') = 'object'
@@ -157,7 +160,7 @@ pub(super) fn close_project(
         .prepare(
             "SELECT record FROM automations WHERE deleted_ms IS NULL AND (repository=?1
                  OR (NOT ?2 AND enabled=1 AND repository NOT IN (SELECT repository FROM projects)
-                     AND json_extract(record, '$.definition.permission_prompt.scope') = 'everywhere'))",
+                     AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope')) = 'everywhere'))",
         )
         .map_err(|e| e.to_string())?
         .query_map(params![repository, another_open], |row| row.get::<_, String>(0))
@@ -194,15 +197,11 @@ pub(super) fn close_project(
     Ok(())
 }
 
-/// Whether `automation` answers the prompts of every project's agents, so
-/// it belongs to no single project.
+/// Whether an event in any project starts `automation`, such as one that
+/// answers the prompts of every project's agents, so it belongs to no single
+/// project.
 fn answers_everywhere(automation: &Automation) -> bool {
-    matches!(
-        automation.definition.when,
-        crate::automations::When::PermissionPrompt {
-            scope: crate::automations::PromptScope::Everywhere
-        }
-    )
+    automation.definition.when.scope() == Some(crate::automations::PromptScope::Everywhere)
 }
 
 pub(super) fn migrate_detachment(tx: &Transaction<'_>) -> Result<(), String> {
@@ -1674,7 +1673,7 @@ impl Registry {
             .prepare_cached(
                 "SELECT record FROM automations
                  WHERE deleted_ms IS NULL
-                   AND json_extract(record, '$.definition.permission_prompt.scope') = 'everywhere'
+                   AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope')) = 'everywhere'
                    AND repository NOT IN (SELECT repository FROM projects)",
             )
             .and_then(|mut statement| {
@@ -1713,7 +1712,7 @@ impl Registry {
         let mut moved = automation.definition.clone();
         moved.agent.target = definition.agent.target.clone();
         if !answers_everywhere(&automation) || moved != definition {
-            return Err("Only an automation answering prompts in every project moves, and only its project changes".into());
+            return Err("Only an automation an event in every project starts moves, and only its project changes".into());
         }
         let home = super::repository_key(&automation.definition.agent.target.repository)?;
         let home_open: bool = tx
@@ -2368,6 +2367,12 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut automation = read_automation(&tx, id)?;
         let key = occurrence_key(expected_execution_revision, &trigger);
+        let merge = matches!(trigger, Trigger::PullRequestMerged { .. });
+        // A merge starts an automation once, whatever its edits since, and
+        // even once its run has left the history.
+        if merge && super::automation_merges::started(&tx, id, &key)? {
+            return Err("This merge already started the automation".into());
+        }
         if let Some(firing) = read_firing_key(&tx, id, &key, expected_execution_revision)? {
             if firing.revision != expected_execution_revision {
                 return Err(
@@ -2415,6 +2420,16 @@ impl Registry {
                     return Err("The automation no longer answers permission prompts".into());
                 }
             }
+            Trigger::PullRequestMerged { .. } => {
+                if !automation.enabled
+                    || !matches!(
+                        automation.definition.when,
+                        crate::automations::When::PullRequestMerged { .. }
+                    )
+                {
+                    return Err("The automation no longer runs when a pull request merges".into());
+                }
+            }
         }
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
@@ -2446,11 +2461,20 @@ impl Registry {
         if automation.active_firing.is_none() && automation.definition.precheck.is_some() {
             let count: usize = tx.query_row(&format!("SELECT count(*) FROM automations a JOIN automation_firings f ON f.id=a.active_firing WHERE {HOLDS_PRECHECK}"), [], |row| row.get(0)).map_err(|error| error.to_string())?;
             if count >= crate::automations::MAX_CONCURRENT_PRECHECKS {
-                if matches!(trigger, Trigger::Manual { .. }) {
+                // A merge waits for a slot rather than being used up.
+                if matches!(
+                    trigger,
+                    Trigger::Manual { .. } | Trigger::PullRequestMerged { .. }
+                ) {
                     return Err("All precheck slots are occupied; wait for running checks or resolve interrupted owners".into());
                 }
                 capacity_full = true;
             }
+        }
+        // As with prompts, the caller waits for an earlier run to finish
+        // rather than skipping a merge, which never comes again.
+        if merge && automation.active_firing.is_some() {
+            return Err("An earlier run is still active".into());
         }
         let mut firing = Firing {
             id: Uuid::new_v4(),
@@ -2526,6 +2550,9 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
+        if merge {
+            super::automation_merges::start(&tx, id, &key)?;
+        }
         if !project_open {
             automation_audit::record(
                 &tx,
@@ -3014,6 +3041,9 @@ fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> Strin
         crate::automations::Trigger::PermissionPrompts { request, .. } => {
             format!("prompts:{request}")
         }
+        crate::automations::Trigger::PullRequestMerged {
+            repository, number, ..
+        } => crate::automations::merges::occurrence(repository, *number),
     }
 }
 
