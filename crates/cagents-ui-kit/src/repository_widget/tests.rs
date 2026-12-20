@@ -16195,3 +16195,199 @@ fn the_editor_says_how_the_keyboard_leaves_it() {
     );
     assert!(!chip(&runtime, indents));
 }
+
+#[test]
+fn preview_at_and_restore_find_preserve_scroll_and_caret_without_clobbering() {
+    // 1. Markdown preview_at restores a non-zero preview scroll offset and
+    // re-applies it when async Mermaid diagrams settle.
+    let card = CardId::new();
+    let md = "# Top\n\nneedle one\n\n```mermaid\ngraph TD\nA-->B\n```\n\n## Bottom\n\nneedle two\n";
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "notes.md");
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity: identity.clone(),
+        result: Ok(LoadedFile {
+            source: identity.path.clone(),
+            content: FileContent::Editable {
+                text: md.into(),
+                content_hash: blake3::hash(md.as_bytes()),
+                markdown: true,
+            },
+        }),
+    }));
+    let task = runtime.preview_at(card, 420.0);
+    assert!(task.units() > 0);
+    assert!(runtime.preview_surface_visible());
+    assert_eq!(runtime.preview_scroll(), Some(420.0));
+    assert_eq!(runtime.pending_preview_scroll, Some(420.0));
+
+    // Restoring Find in Preview mode populates matches without requesting a
+    // scroll back to occurrence 0 or clobbering viewports.preview.
+    let find_task = runtime.restore_find(card, "needle".into());
+    assert_eq!(find_task.units(), 0);
+    assert!(runtime.find_open);
+    assert_eq!(runtime.find_query(), Some("needle"));
+    assert_eq!(runtime.preview_find.total(), 2);
+    assert_eq!(runtime.preview_find_reveal, preview_find::Reveal::Nothing);
+    assert_eq!(runtime.preview_scroll(), Some(420.0));
+
+    // When diagrams finish rendering, pending_preview_scroll re-issues scroll_to.
+    let (revision, tone_generation, diagram_key) = match &runtime.document {
+        DocumentState::Editable(doc) => {
+            let key = preview::sources(&doc.path, &doc.preview_text, &doc.markdown_items)
+                .into_iter()
+                .next()
+                .map(|src| blake3::hash(src.as_bytes()))
+                .expect("expected mermaid diagram source");
+            (doc.revision, doc.diagram_tone_generation, key)
+        }
+        _ => panic!("expected editable markdown document"),
+    };
+    let rendered = runtime.update(RepositoryAction::DiagramsRendered {
+        identity,
+        revision,
+        tone_generation,
+        result: vec![(diagram_key, preview::Diagram::Error("rendered".into()))],
+    });
+    assert!(
+        rendered.units() > 0,
+        "settling diagrams must re-apply scroll_to"
+    );
+    assert_eq!(runtime.pending_preview_scroll, None);
+    assert_eq!(runtime.preview_scroll(), Some(420.0));
+
+    // Live scroll tracker overrides viewports.preview when reading preview_scroll(),
+    // including returning None when scrolled back to 0.0.
+    runtime.preview_scroll_seen.set(Some(615.5));
+    assert_eq!(runtime.preview_scroll(), Some(615.5));
+    runtime.preview_scroll_seen.set(Some(0.0));
+    assert_eq!(runtime.preview_scroll(), None);
+
+    // Subsequent FindNext and query editing work cleanly in restored Preview.
+    drop(runtime.update(RepositoryAction::FindNext { card }));
+    assert_eq!(runtime.preview_find.current(), 1);
+    drop(runtime.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "two".into(),
+    }));
+    assert_eq!(runtime.preview_find.total(), 1);
+
+    // User scrolling UP while Mermaid diagrams are still rendering prevents
+    // DiagramsRendered from yanking the viewport back down to `target`.
+    let card_up = CardId::new();
+    let (mut rt_up, id_up) = RepositoryRuntime::selection_fixture(card_up, "up.md");
+    drop(rt_up.update(RepositoryAction::FileLoaded {
+        identity: id_up.clone(),
+        result: Ok(LoadedFile {
+            source: id_up.path.clone(),
+            content: FileContent::Editable {
+                text: md.into(),
+                content_hash: blake3::hash(md.as_bytes()),
+                markdown: true,
+            },
+        }),
+    }));
+    drop(rt_up.preview_at(card_up, 420.0));
+    rt_up.preview_scroll_seen.set(Some(40.0));
+    rt_up.preview_user_scrolled.set(true);
+    let (rev_up, tone_up, key_up) = match &rt_up.document {
+        DocumentState::Editable(doc) => {
+            let key = preview::sources(&doc.path, &doc.preview_text, &doc.markdown_items)
+                .into_iter()
+                .next()
+                .map(|src| blake3::hash(src.as_bytes()))
+                .expect("expected mermaid diagram source");
+            (doc.revision, doc.diagram_tone_generation, key)
+        }
+        _ => panic!("expected editable"),
+    };
+    let settled_after_user = rt_up.update(RepositoryAction::DiagramsRendered {
+        identity: id_up,
+        revision: rev_up,
+        tone_generation: tone_up,
+        result: vec![(key_up, preview::Diagram::Error("rendered".into()))],
+    });
+    assert_eq!(
+        settled_after_user.units(),
+        0,
+        "must not yank back down after user scrolled"
+    );
+    assert_eq!(rt_up.preview_scroll(), Some(40.0));
+
+    // Switching Preview (scrolled down) -> Edit at line 0 -> Preview aligned to
+    // top clears stale `viewports.preview` so preview_scroll() does not report 520.0.
+    let card_align = CardId::new();
+    let (mut rt_align, id_align) = RepositoryRuntime::selection_fixture(card_align, "align.md");
+    drop(rt_align.update(RepositoryAction::FileLoaded {
+        identity: id_align.clone(),
+        result: Ok(LoadedFile {
+            source: id_align.path.clone(),
+            content: FileContent::Editable {
+                text: "# Heading\n\nbody\n".into(),
+                content_hash: blake3::hash(b"# Heading\n\nbody\n"),
+                markdown: true,
+            },
+        }),
+    }));
+    drop(rt_align.preview_at(card_align, 520.0));
+    assert_eq!(rt_align.preview_scroll(), Some(520.0));
+    drop(rt_align.update(RepositoryAction::ApplyMarkdownMode {
+        card: card_align,
+        preview: false,
+    }));
+    rt_align.move_cursor_to(LspPosition::new(0, 0));
+    drop(rt_align.update(RepositoryAction::ApplyMarkdownMode {
+        card: card_align,
+        preview: true,
+    }));
+    assert_eq!(
+        rt_align.preview_scroll(),
+        None,
+        "aligning Edit->Preview to top must not retain stale 520.0 offset"
+    );
+
+    // 2. Edit mode restore_find populates matches & index at caret (wrapping
+    // past the last match) without moving caret, selection, or scroll, on both
+    // synchronous and asynchronous (regex / FindLoaded) paths.
+    let code_card = CardId::new();
+    let code: String = (1..=80)
+        .map(|line| format!("let needle_{line} = {line};\n"))
+        .collect();
+    let (mut code_runtime, _) = RepositoryRuntime::open_fixture(code_card, "lib.rs", &code);
+    code_runtime.move_cursor_to(LspPosition::new(50, 4));
+    let before_nav = code_runtime.navigation().and_then(|n| n.editor).unwrap();
+    drop(code_runtime.restore_find(code_card, "needle".into()));
+    let after_nav = code_runtime.navigation().and_then(|n| n.editor).unwrap();
+    assert_eq!(after_nav.caret, before_nav.caret);
+    assert_eq!(after_nav.selection, before_nav.selection);
+    assert_eq!(code_runtime.find_query(), Some("needle"));
+    assert_eq!(code_runtime.find_total, 80);
+    assert_eq!(code_runtime.find_index, 50);
+
+    // Async path (regex): FindLoaded populates index at caret without moving caret.
+    code_runtime.find_options.regex = true;
+    let async_task = code_runtime.restore_find(code_card, "needle_\\d+".into());
+    assert!(async_task.units() > 0);
+    let ticket = code_runtime.find_active.as_ref().unwrap().ticket;
+    let matches = (0..80usize)
+        .map(|line| {
+            let start = text_editor::Position { line, column: 4 };
+            let end = text_editor::Position { line, column: 12 };
+            (start, end)
+        })
+        .collect();
+    drop(code_runtime.update(RepositoryAction::FindLoaded {
+        card: code_card,
+        ticket,
+        result: Ok(Some(matches)),
+    }));
+    assert_eq!(
+        code_runtime
+            .navigation()
+            .and_then(|n| n.editor)
+            .unwrap()
+            .caret,
+        before_nav.caret
+    );
+    assert_eq!(code_runtime.find_total, 80);
+    assert_eq!(code_runtime.find_index, 50);
+}

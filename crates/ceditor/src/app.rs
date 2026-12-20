@@ -234,9 +234,8 @@ pub struct SavedNote {
     path: PathBuf,
     /// What was written to `path`.
     text: String,
-    /// Where the caret and scroll stood, and whether the note was previewed.
-    editor: Option<EditorNavigation>,
-    preview: bool,
+    /// Where the caret, scroll, preview, and Find bar stood when saved.
+    view: crate::preferences::TabView,
     /// How many times opening waited for a write of the note to finish.
     waits: u8,
 }
@@ -272,6 +271,12 @@ struct Tab {
     navigation: SidebarState,
     pending_file: Option<PendingFile>,
     pending_fragment: Option<String>,
+    /// Restored Markdown preview scroll waiting until the file loads and the
+    /// tab is shown (`Some(0.0)` restores Preview at the top).
+    pending_preview_scroll: Option<f32>,
+    /// Restored open Find bar query waiting until the file loads and the tab
+    /// is shown.
+    pending_find: Option<String>,
     owned_file: Option<PathBuf>,
     next_open: u64,
     files_loaded: bool,
@@ -312,6 +317,35 @@ impl Tab {
     /// edits: that path names nothing now, or a new file of the same name.
     fn shown_file(&self) -> Option<&Path> {
         self.owned_file.as_deref().filter(|_| !self.deleted)
+    }
+
+    /// Clears deferred preview/fragment/Find restoration when the tab navigates
+    /// to another file, working change, or folder.
+    fn clear_pending_view(&mut self) {
+        self.pending_fragment = None;
+        self.pending_preview_scroll = None;
+        self.pending_find = None;
+    }
+
+    /// Applies any pending fragment, restored Markdown preview scroll, and
+    /// restored Find bar once the tab's document is loaded and visible.
+    fn apply_pending_view(&mut self, id: CardId) -> Task<Message> {
+        if !self.runtime.has_editable_document() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        if let Some(fragment) = self.pending_fragment.take() {
+            self.pending_preview_scroll = None;
+            tasks.push(repository_task(
+                self.runtime.preview_fragment(id, &fragment),
+            ));
+        } else if let Some(scroll) = self.pending_preview_scroll.take() {
+            tasks.push(repository_task(self.runtime.preview_at(id, scroll)));
+        }
+        if let Some(query) = self.pending_find.take() {
+            tasks.push(repository_task(self.runtime.restore_find(id, query)));
+        }
+        Task::batch(tasks)
     }
 
     #[cfg(test)]
@@ -683,17 +717,8 @@ impl Editor {
     fn select_tab(&mut self, id: CardId) -> Task<Message> {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         self.activate(id);
-        self.tab_mut(id).map_or_else(Task::none, |tab| {
-            if tab.pending_fragment.is_some() && tab.runtime.editor_text().is_some() {
-                tab.pending_fragment
-                    .take()
-                    .map_or_else(Task::none, |fragment| {
-                        repository_task(tab.runtime.preview_fragment(id, &fragment))
-                    })
-            } else {
-                Task::none()
-            }
-        })
+        self.tab_mut(id)
+            .map_or_else(Task::none, |tab| tab.apply_pending_view(id))
     }
     fn pressed_shortcut(&self, event: &keyboard::Event) -> Option<EditorShortcut> {
         // Preserve the editor's existing action order for unmodified/physical

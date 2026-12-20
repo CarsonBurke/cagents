@@ -7039,8 +7039,7 @@ fn a_note_saved_as_keeps_what_was_typed_while_its_file_opened() {
         scratch,
         path: destination.clone(),
         text: "first\n".into(),
-        editor: None,
-        preview: false,
+        view: crate::preferences::TabView::default(),
         waits: 0,
     };
     drop(app.open_saved_note(note, Editor::resolve_open(destination.clone())));
@@ -8413,7 +8412,10 @@ fn a_restored_session_reopens_each_file_where_and_how_it_was_left() {
     let notes = root.join("notes.md");
     let lines: String = (1..=200).map(|line| format!("line {line}\n")).collect();
     std::fs::write(&code, &lines).unwrap();
-    std::fs::write(&notes, "# Notes\n\nbody\n").unwrap();
+    let md_body: String = (1..=80)
+        .map(|i| format!("## Section {i}\n\nparagraph needle {i}\n\n"))
+        .collect();
+    std::fs::write(&notes, format!("# Notes\n\n{md_body}")).unwrap();
     let mut app = configured(&directory);
     let mut ids = Vec::new();
     for path in [&code, &notes] {
@@ -8434,16 +8436,30 @@ fn a_restored_session_reopens_each_file_where_and_how_it_was_left() {
         },
     ));
     drop(
+        app.tab_mut(ids[0])
+            .unwrap()
+            .runtime
+            .restore_find(ids[0], "line 12".into()),
+    );
+    drop(
         app.tab_mut(ids[1])
             .unwrap()
             .runtime
-            .update(RepositoryAction::ApplyMarkdownMode {
-                card: ids[1],
-                preview: true,
-            }),
+            .preview_at(ids[1], 520.0),
+    );
+    drop(
+        app.tab_mut(ids[1])
+            .unwrap()
+            .runtime
+            .restore_find(ids[1], "needle".into()),
     );
     let session = app.session();
-    let views: Vec<_> = session.views.iter().map(|view| view.unwrap()).collect();
+    let views: Vec<_> = session
+        .views
+        .iter()
+        .cloned()
+        .map(|view| view.unwrap())
+        .collect();
     assert_eq!(views.len(), 2);
     assert_eq!(
         views[0].editor.unwrap().caret,
@@ -8453,10 +8469,14 @@ fn a_restored_session_reopens_each_file_where_and_how_it_was_left() {
         }
     );
     assert!(!views[0].preview);
+    assert_eq!(views[0].preview_scroll, None);
+    assert_eq!(views[0].find.as_deref(), Some("line 12"));
     assert!(views[1].preview);
+    assert_eq!(views[1].preview_scroll, Some(520.0));
+    assert_eq!(views[1].find.as_deref(), Some("needle"));
 
     // Before either file has loaded, the session still records where they
-    // were left: a tab never visited keeps its place.
+    // were left: a tab never visited keeps its preview scroll and Find query.
     let opened = Editor::resolve_startup(session.startup_paths(true));
     let mut restored = configured(&directory);
     restored.restoring_session = true;
@@ -8464,10 +8484,24 @@ fn a_restored_session_reopens_each_file_where_and_how_it_was_left() {
     assert_eq!(restored.session().views, session.views);
 
     let restored_ids: Vec<_> = restored.tabs.iter().map(|tab| tab.id).collect();
-    for &id in &restored_ids {
-        drop(restored.select_tab(id));
-        load_selected(&mut restored, id);
-    }
+    // Load BOTH tabs while notes.md stays active and code.rs remains an
+    // unvisited background tab: the session must still retain both tabs'
+    // views verbatim even after background FileLoaded.
+    load_selected(&mut restored, restored_ids[1]);
+    load_selected(&mut restored, restored_ids[0]);
+    assert_eq!(restored.session().views, session.views);
+    let notes_tab = &restored.tab(restored_ids[1]).unwrap().runtime;
+    assert!(
+        notes_tab.preview_surface_visible(),
+        "the active Markdown file is previewed as it was left"
+    );
+    assert_eq!(notes_tab.preview_scroll(), Some(520.0));
+    assert_eq!(notes_tab.find_query(), Some("needle"));
+
+    // Switching via Message::Select onto the already-loaded background tab
+    // applies its pending Find without moving its caret, while closing Find on
+    // the outgoing tab (preserving notes.md's Preview scroll).
+    drop(restored.update(Message::Select(restored_ids[0])));
     let code_tab = &restored.tab(restored_ids[0]).unwrap().runtime;
     assert_eq!(
         code_tab
@@ -8480,12 +8514,87 @@ fn a_restored_session_reopens_each_file_where_and_how_it_was_left() {
         })
     );
     assert!(code_tab.editable_surface_visible());
+    assert_eq!(code_tab.find_query(), Some("line 12"));
     let notes_tab = &restored.tab(restored_ids[1]).unwrap().runtime;
-    assert!(
-        notes_tab.editor_text().is_some() && !notes_tab.editable_surface_visible(),
-        "the Markdown file is previewed as it was left"
+    assert_eq!(notes_tab.preview_scroll(), Some(520.0));
+    assert_eq!(
+        notes_tab.find_query(),
+        None,
+        "switching tabs dismisses Find on the outgoing tab"
     );
-    assert_eq!(restored.session().views, session.views);
+
+    // Closing the active tab to reveal an already-loaded background restored
+    // tab applies its deferred Preview scroll and Find via post-update hook.
+    let mut closing_active = configured(&directory);
+    closing_active.restoring_session = true;
+    let mut active_first = session.clone();
+    active_first.active = Some(0);
+    drop(closing_active.update(Message::SessionOpened(
+        0,
+        Editor::resolve_startup(active_first.startup_paths(true)),
+        Vec::new(),
+    )));
+    let close_ids: Vec<_> = closing_active.tabs.iter().map(|tab| tab.id).collect();
+    load_selected(&mut closing_active, close_ids[0]);
+    load_selected(&mut closing_active, close_ids[1]);
+    assert_eq!(closing_active.active, Some(close_ids[0]));
+    drop(closing_active.update(Message::CloseTab(close_ids[0])));
+    assert_eq!(closing_active.active, Some(close_ids[1]));
+    let revealed = &closing_active.tab(close_ids[1]).unwrap().runtime;
+    assert!(revealed.preview_surface_visible());
+    assert_eq!(revealed.preview_scroll(), Some(520.0));
+    assert_eq!(revealed.find_query(), Some("needle"));
+
+    // Wheel-only preview scroll persists when focus leaves the window.
+    closing_active.settings_writable = true;
+    closing_active.owns_session = true;
+    closing_active.saved_session = closing_active.session();
+    drop(
+        closing_active
+            .tab_mut(close_ids[1])
+            .unwrap()
+            .runtime
+            .preview_at(close_ids[1], 740.0),
+    );
+    let main_window = window::Id::unique();
+    closing_active.core.set_main_window_id(Some(main_window));
+    let save_task = closing_active.update(Message::WindowFocused(main_window, false));
+    assert!(
+        save_task.units() > 0,
+        "focus loss must queue session save when preview scroll changed"
+    );
+    assert_eq!(
+        closing_active.saved_session.views[0]
+            .as_ref()
+            .and_then(|v| v.preview_scroll),
+        Some(740.0)
+    );
+
+    // Navigating away from a never-visited restored tab clears pending preview
+    // scroll and pending Find so they do not leak onto another file.
+    let mut fresh = configured(&directory);
+    fresh.restoring_session = true;
+    drop(fresh.update(Message::SessionOpened(
+        0,
+        Editor::resolve_startup(active_first.startup_paths(true)),
+        Vec::new(),
+    )));
+    let background_id = fresh.tabs[1].id;
+    assert_ne!(fresh.active, Some(background_id));
+    assert_eq!(
+        fresh.tab(background_id).unwrap().pending_preview_scroll,
+        Some(520.0)
+    );
+    assert_eq!(
+        fresh.tab(background_id).unwrap().pending_find.as_deref(),
+        Some("needle")
+    );
+    drop(fresh.request_file(background_id, PathBuf::from("code.rs")));
+    assert_eq!(
+        fresh.tab(background_id).unwrap().pending_preview_scroll,
+        None
+    );
+    assert_eq!(fresh.tab(background_id).unwrap().pending_find, None);
 }
 
 #[test]

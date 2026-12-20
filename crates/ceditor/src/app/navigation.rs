@@ -29,7 +29,7 @@ impl Tab {
         self.owned_file = None;
         self.deleted = false;
         self.pending_file = None;
-        self.pending_fragment = None;
+        self.clear_pending_view();
         self.sync_file_selection();
     }
 

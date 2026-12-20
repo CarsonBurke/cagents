@@ -143,6 +143,8 @@ impl RepositoryRuntime {
             diff_viewport_height: Cell::new(0.0),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
+            preview_user_scrolled: Cell::new(false),
+            pending_preview_scroll: None,
             preview_block_bounds: std::cell::RefCell::new(Vec::new()),
             preview_find: preview_find::PreviewFind::default(),
             preview_find_reveal: preview_find::Reveal::Nothing,
@@ -1075,6 +1077,8 @@ impl RepositoryRuntime {
             }
             self.kept_read_attested = false;
             self.selected = None;
+            self.pending_preview_scroll = None;
+            self.preview_user_scrolled.set(false);
         }
         self.descriptor = view;
         self.retained_viewports.clear();
@@ -1954,10 +1958,16 @@ impl RepositoryRuntime {
         self.source_surface == SourceSurface::Editor && self.markdown_mode != MarkdownMode::Preview
     }
 
+    /// Whether an editable text document is currently loaded, without copying
+    /// the buffer text.
+    pub fn has_editable_document(&self) -> bool {
+        matches!(self.document, DocumentState::Editable(_))
+    }
+
     /// Whether an editable document's rendered preview is on screen, which
     /// Find then searches in place of the buffer. A diagram file's preview
     /// is a picture, with no text to search.
-    pub(super) fn preview_surface_visible(&self) -> bool {
+    pub fn preview_surface_visible(&self) -> bool {
         let DocumentState::Editable(document) = &self.document else {
             return false;
         };
@@ -2314,7 +2324,11 @@ impl RepositoryRuntime {
             self.select_find_match(occurrence);
         } else {
             self.find_total = self.find_matches.len();
-            self.find_index = self.find_index.min(self.find_total.saturating_sub(1));
+            self.find_index = if self.find_total == 0 {
+                0
+            } else {
+                occurrence % self.find_total
+            };
         }
     }
 
@@ -3119,6 +3133,116 @@ impl RepositoryRuntime {
         self.pending_fragment.as_deref()
     }
 
+    /// The current rendered preview vertical scroll offset in logical pixels
+    /// when a Markdown document is showing its Preview surface.
+    pub fn preview_scroll(&self) -> Option<f32> {
+        if !self.preview_surface_visible() {
+            return None;
+        }
+        let offset = self
+            .preview_scroll_seen
+            .get()
+            .unwrap_or(self.viewports.preview);
+        (offset.is_finite() && offset > 0.0).then_some(offset)
+    }
+
+    /// The current Find query when the Find bar is open, or `None` when closed.
+    pub fn find_query(&self) -> Option<&str> {
+        self.find_open.then_some(self.find_query.as_str())
+    }
+
+    /// Restores an open Find bar with `query` without moving the caret,
+    /// selection, editor scroll, or preview scroll, and without stealing
+    /// keyboard focus from the document.
+    pub fn restore_find(&mut self, card: CardId, query: String) -> Task<RepositoryAction> {
+        if !self.find_available() {
+            return Task::none();
+        }
+        self.find_open = true;
+        self.replace_open = false;
+        self.find_query = query;
+        self.find_error = None;
+        self.find_index = 0;
+        self.find_selection = None;
+        self.find_selection_revision = None;
+        self.set_search_mode(true);
+        self.find_origin = None;
+        self.find_origin_past_empty = false;
+        self.find_select_on_finish = false;
+        self.find_selection_candidate = self.current_selection_scope();
+        if self.preview_surface_visible() {
+            if let DocumentState::Editable(document) = &self.document {
+                let style = crate::design::markdown_settings(
+                    &cosmic::theme::active(),
+                    self.editor_font_size,
+                )
+                .style;
+                let _ = self.preview_find.sync(
+                    document.preview_generation,
+                    &document.markdown_items,
+                    &document.preview_text,
+                    document.markdown,
+                    style,
+                    &self.find_query,
+                    self.find_options,
+                );
+            }
+            self.preview_find_reveal = preview_find::Reveal::Nothing;
+            return Task::none();
+        }
+        if let Some((start, _)) = self.caret_range() {
+            self.find_origin = Some((start.line, start.column));
+        }
+        self.refresh_find_matches();
+        if self.find_cache.as_ref() == self.wanted_find().as_ref() {
+            if !self.find_matches.is_empty() {
+                self.find_index = self.occurrence_from_caret() % self.find_matches.len();
+            }
+            self.find_origin = None;
+        }
+        self.find_task(card)
+    }
+
+    /// Opens Markdown Preview for the current document scrolled to `scroll`
+    /// logical pixels (clamped to finite non-negative values). If async
+    /// Mermaid diagrams are still rendering, remembers `scroll` so layout
+    /// growth does not leave the viewport clamped short.
+    pub fn preview_at(&mut self, card: CardId, scroll: f32) -> Task<RepositoryAction> {
+        let DocumentState::Editable(document) = &mut self.document else {
+            return Task::none();
+        };
+        document.sync_language();
+        if !document.markdown {
+            return Task::none();
+        }
+        document.sync_markdown(self.syntax_theme);
+        let target = if scroll.is_finite() && scroll > 0.0 {
+            scroll
+        } else {
+            0.0
+        };
+        self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Preview);
+        self.viewports.preview = target;
+        self.preview_scroll_seen.set(None);
+        self.preview_user_scrolled.set(false);
+        let diagrams = self.diagram_task(card);
+        let has_pending_diagrams = matches!(
+            &self.document,
+            DocumentState::Editable(document) if document.diagram_pending.is_some()
+        );
+        self.pending_preview_scroll = (target > 0.0 && has_pending_diagrams).then_some(target);
+        Task::batch([
+            diagrams,
+            iced::widget::scrollable::scroll_to(
+                self.preview_scroll_id.clone(),
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(target),
+                },
+            ),
+        ])
+    }
+
     pub fn preview_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
         if matches!(self.document, DocumentState::Loading { .. }) {
             self.pending_fragment = Some(fragment.to_owned());
@@ -3147,6 +3271,9 @@ impl RepositoryRuntime {
                 return Task::none();
             }
         }
+        if fragment.is_empty() {
+            return self.preview_at(card, 0.0);
+        }
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
@@ -3155,24 +3282,13 @@ impl RepositoryRuntime {
             return Task::none();
         }
         document.sync_markdown(self.syntax_theme);
-        let target_heading = (!fragment.is_empty())
-            .then(|| crate::markdown_links::heading_index(&document.markdown_items, fragment))
-            .flatten();
+        let target_heading =
+            crate::markdown_links::heading_index(&document.markdown_items, fragment);
         self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Preview);
-        if fragment.is_empty() {
-            self.viewports.preview = 0.0;
-            self.preview_scroll_seen.set(None);
-            return Task::batch([
-                self.diagram_task(card),
-                iced::widget::scrollable::scroll_to(
-                    self.preview_scroll_id.clone(),
-                    iced::widget::scrollable::AbsoluteOffset {
-                        x: None,
-                        y: Some(0.0),
-                    },
-                ),
-            ]);
-        }
+        self.viewports.preview = 0.0;
+        self.preview_scroll_seen.set(None);
+        self.preview_user_scrolled.set(false);
+        self.pending_preview_scroll = None;
         let scroll = target_heading.map_or_else(Task::none, |index| {
             crate::markdown_links::scroll_to_heading(
                 self.preview_scroll_id.clone(),

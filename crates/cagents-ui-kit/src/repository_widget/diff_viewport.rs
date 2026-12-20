@@ -300,6 +300,8 @@ impl RepositoryRuntime {
         self.push_lsp_close();
         self.viewports = retained.unwrap_or_default();
         self.preview_scroll_seen.set(None);
+        self.preview_user_scrolled.set(false);
+        self.pending_preview_scroll = None;
         self.selected = Some(RepositoryFile {
             path: path.clone(),
             ..RepositoryFile::default()
@@ -429,6 +431,8 @@ impl RepositoryRuntime {
             self.retain_current_file_history();
         }
         self.preview_scroll_seen.set(None);
+        self.preview_user_scrolled.set(false);
+        self.pending_preview_scroll = None;
         // Every Reload of an open buffer keeps it on screen while the file
         // is read, and takes the read as an edit of it, so the caret,
         // selection, view and history stay with their text. Only one that
@@ -577,6 +581,8 @@ impl RepositoryRuntime {
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Edit;
         self.preview_scroll_seen.set(None);
+        self.preview_user_scrolled.set(false);
+        self.pending_preview_scroll = None;
         self.diff_scroll_seen.set(None);
         self.next_identity(card, path);
         self.file_list_generation = self.file_list_generation.wrapping_add(1).max(1);
@@ -956,6 +962,8 @@ impl RepositoryRuntime {
         }
         if was_preview != will_be_preview {
             self.preview_scroll_seen.set(None);
+            self.preview_user_scrolled.set(false);
+            self.pending_preview_scroll = None;
             if !will_be_preview {
                 self.preview_block_bounds.borrow_mut().clear();
             }

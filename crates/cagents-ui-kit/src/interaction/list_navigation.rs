@@ -351,6 +351,7 @@ pub fn track_scroll_y<'a, Message: 'a>(
     Element::new(TrackScroll {
         content: scrollable.into(),
         seen,
+        user_scrolled: None,
         track_initial: true,
     })
 }
@@ -366,6 +367,23 @@ pub fn track_scroll_y_changes<'a, Message: 'a>(
     Element::new(TrackScroll {
         content: scrollable.into(),
         seen,
+        user_scrolled: None,
+        track_initial: false,
+    })
+}
+
+/// Like [`track_scroll_y_changes`], and also sets `user_scrolled` to `true`
+/// when a mouse, keyboard, or touch event changes the scroll offset (as
+/// opposed to a programmatic `scroll_to` operation).
+pub fn track_scroll_y_changes_with_user_scroll<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+    seen: &'a (impl ScrollYCell + 'a),
+    user_scrolled: &'a Cell<bool>,
+) -> Element<'a, Message> {
+    Element::new(TrackScroll {
+        content: scrollable.into(),
+        seen,
+        user_scrolled: Some(user_scrolled),
         track_initial: false,
     })
 }
@@ -1314,6 +1332,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
 struct TrackScroll<'a, Message> {
     content: Element<'a, Message>,
     seen: &'a dyn ScrollYCell,
+    user_scrolled: Option<&'a Cell<bool>>,
     track_initial: bool,
 }
 
@@ -1376,7 +1395,9 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         viewport: &iced::Rectangle,
     ) {
         let state = tree.state.downcast_mut::<TrackScrollState>();
-        if !self.track_initial && state.last_offset.is_none() {
+        let before_offset = if (!self.track_initial && state.last_offset.is_none())
+            || self.user_scrolled.is_some()
+        {
             let mut before = FirstScrollable::default();
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -1384,8 +1405,14 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
                 renderer,
                 &mut before,
             );
-            state.last_offset = before.0.map(|(offset, _)| offset);
-        }
+            let offset = before.0.map(|(offset, _)| offset);
+            if !self.track_initial && state.last_offset.is_none() {
+                state.last_offset = offset;
+            }
+            offset
+        } else {
+            None
+        };
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -1415,6 +1442,15 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         };
         if should_write {
             self.seen.set_scroll_y(offset);
+        }
+        if let Some(user_scrolled) = self.user_scrolled
+            && before_offset.is_some_and(|before| before != offset)
+            && matches!(
+                event,
+                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_)
+            )
+        {
+            user_scrolled.set(true);
         }
     }
     fn mouse_interaction(

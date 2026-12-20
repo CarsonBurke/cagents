@@ -2943,6 +2943,12 @@ pub struct RepositoryRuntime {
     /// Where the rendered preview was last seen scrolled, written directly by
     /// the scroll tracker without emitting a message on every scroll step.
     preview_scroll_seen: Cell<Option<f32>>,
+    /// Whether the user has scrolled the rendered preview via pointer, touch,
+    /// or keyboard since the current preview scroll was restored.
+    preview_user_scrolled: Cell<bool>,
+    /// Restored preview scroll offset waiting for async Mermaid diagrams to
+    /// finish laying out before re-applying `scroll_to`.
+    pending_preview_scroll: Option<f32>,
     /// Laid-out `(top, height)` in scrollable-content coordinates for each
     /// top-level block in the rendered Markdown preview, updated during layout
     /// so Preview -> Edit switches can align synchronously to the top visible

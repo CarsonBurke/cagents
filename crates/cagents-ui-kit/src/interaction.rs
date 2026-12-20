@@ -38,6 +38,7 @@ mod list_navigation;
 pub use list_navigation::{
     ListScroll, ScrollYCell, UniformRows, report_scroll_when, reveal_list_selection,
     selection_offset, track_child_y_bounds, track_scroll_y, track_scroll_y_changes,
+    track_scroll_y_changes_with_user_scroll,
 };
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
