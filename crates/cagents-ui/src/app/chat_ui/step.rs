@@ -26,11 +26,75 @@ pub(super) const GAP_S: f32 = space::S;
 pub(super) const GAP_M: f32 = space::M;
 pub(super) const GAP_L: f32 = design::GRID_UNIT * 7.0;
 
+/// How many of a live group's newest rows show beneath its closed line.
+///
+/// Enough to see the step running now and the couple that led to it, which
+/// is what a reader following the agent looks for; few enough that a long
+/// stretch of work still reads as one line and a short tail rather than a
+/// wall.
+pub(super) const LIVE_PREVIEW_ROWS: usize = 3;
+
+/// One row of an open strip, in the order the strip draws them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StripRow {
+    /// Thinking with nothing to read, by its index in the group's pauses.
+    Pause(usize),
+    /// A step or a thought, by its index in the group's steps.
+    Step(usize),
+}
+
+/// What a group's strip draws beneath its line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StripBody {
+    /// The line alone.
+    Closed,
+    /// Every row.
+    Open,
+    /// The newest rows of the work going on now, after a line that counts
+    /// the `earlier` rows left out and opens the strip on them.
+    Preview { earlier: usize },
+}
+
 /// Where a transcript's words start: at the leading glyph of the timeline's
 /// rows, which sit inside their own hover fill, so an agent's narration, its
 /// lists and code and the glyphs of the work between them share one left
 /// edge rather than two a few pixels apart.
 pub(super) const TIMELINE_EDGE: f32 = GAP_S;
+
+/// The line above a live group's newest rows that says what it leaves out,
+/// and opens the group on it: how many steps, which is what the group's own
+/// line counts, or the thinking alone where that is all it leaves out.
+fn earlier_rows<'a>(group: &str, steps: usize, open: Action) -> virtualized::Row<'a, Message> {
+    use std::hash::{Hash, Hasher};
+    let mut key = crate::fingerprint::hasher();
+    ("earlier rows", group).hash(&mut key);
+    let label = match steps {
+        0 => "Earlier thinking".to_owned(),
+        1 => "1 earlier step".to_owned(),
+        steps => format!("{steps} earlier steps"),
+    };
+    let name = format!("Show {}", label.to_lowercase());
+    virtualized::Row::once(
+        key.finish(),
+        steps as u64,
+        GAP_XS + view::TIMELINE_ROW,
+        None,
+        move || {
+            widget::container(disclosure::row(
+                label,
+                name,
+                Icon::More,
+                None,
+                None,
+                None,
+                Some(open),
+            ))
+            .width(Length::Fill)
+            .padding(iced::Padding::ZERO.top(GAP_XS))
+            .into()
+        },
+    )
+}
 
 /// `content` set on the timeline's left edge; see [`TIMELINE_EDGE`].
 pub(super) fn on_timeline_edge(content: Element<'static, Message>) -> Element<'static, Message> {
@@ -573,6 +637,68 @@ impl Runtime {
             .unwrap_or(self.tool_groups_expanded)
     }
 
+    /// The rows an open strip of `turn` draws, in order: its steps, less
+    /// those drawn elsewhere, with its pauses where they fell among them.
+    pub(super) fn strip_rows(&self, turn: &turn::Turn) -> Vec<StripRow> {
+        let items = self.step_items();
+        let mut rows = Vec::with_capacity(turn.steps.len() + turn.pauses.len());
+        let mut pauses = turn.pauses.iter().enumerate().peekable();
+        for (at, placed) in turn.steps.iter().enumerate() {
+            while let Some((pause, _)) = pauses.next_if(|(_, pause)| pause.after <= at) {
+                rows.push(StripRow::Pause(pause));
+            }
+            if items
+                .get(placed.index)
+                .is_some_and(|item| !self.omitted_from_strip(item))
+            {
+                rows.push(StripRow::Step(at));
+            }
+        }
+        rows.extend(pauses.map(|(pause, _)| StripRow::Pause(pause)));
+        rows
+    }
+
+    /// What `turn`'s strip draws beneath its line.
+    ///
+    /// The reader's choice, or else the setting, opens or closes it. The
+    /// group the agent is at work on now, while the reader has made no
+    /// choice about it, shows its newest rows beneath its line: a reader
+    /// following the agent sees the step running now and what led to it
+    /// without opening anything, as they did before thoughts joined the
+    /// steps, and any of them they opened. Once the agent moves on, by
+    /// speaking or finishing, the group is its line again, unless the reader
+    /// opened one of those rows.
+    pub(super) fn strip_body(&self, turn: &turn::Turn) -> StripBody {
+        if self.strip_stands_for_step(turn) {
+            return StripBody::Closed;
+        }
+        if self.group_open(turn) {
+            return StripBody::Open;
+        }
+        if !turn.live || turn.messages || self.opened.contains_key(&turn.key) {
+            return StripBody::Closed;
+        }
+        let rows = self.strip_rows(turn);
+        let newest = rows.len().saturating_sub(LIVE_PREVIEW_ROWS);
+        // A row the reader opened stays as newer rows arrive beneath it,
+        // rather than slipping out of the preview while they read it.
+        let read = rows[..newest].iter().position(|row| match *row {
+            StripRow::Step(at) => turn
+                .steps
+                .get(at)
+                .and_then(|placed| self.step_items().get(placed.index))
+                .is_some_and(|item| self.row_expanded(item)),
+            StripRow::Pause(_) => false,
+        });
+        // One row left out is drawn rather than counted: the line saying so
+        // would take its room and tell less.
+        let earlier = match read.unwrap_or(newest) {
+            0 | 1 => 0,
+            earlier => earlier,
+        };
+        StripBody::Preview { earlier }
+    }
+
     /// Carries the reader opening or closing a row of a flat turn (at most one
     /// work step, drawn directly on the timeline without a group strip) to the
     /// group: when a second work step joins it, the strip the steps share opens
@@ -676,31 +802,33 @@ impl Runtime {
 
     /// Whether a group's steps are on screen: flat single-work-step and
     /// thought-only turns always are, and multi-step or message-run groups are
-    /// when their strip is open.
+    /// when their strip is open, or, for the live group, the newest of them
+    /// while it previews them.
     pub(super) fn steps_shown(&self, turn: &turn::Turn) -> bool {
-        self.flat_steps(turn) || !self.strip_stands_for_step(turn) && self.group_open(turn)
+        self.flat_steps(turn) || self.strip_body(turn) != StripBody::Closed
     }
 
     /// One group's activity: a summary line and how long the work took,
     /// disclosing the individual steps.
     ///
-    /// A group opens while it is running, because watching the work is the
-    /// point, and keeps whatever state it had reached when it stopped. The
-    /// automatic state is recorded once, when the group is first seen, so
-    /// this only reads it: resolving it here on every frame is what made a
-    /// strip the reader was reading spring shut the instant its last step
-    /// finished.
+    /// It is open or closed as [`Self::strip_body`] says: the reader's
+    /// choice or the setting, and for the work going on now, its newest
+    /// rows. A row the reader opened there keeps the group open once that
+    /// work ends, rather than springing shut on what they were reading.
     ///
-    /// `steps` draws the rows of an open strip, and is only asked for them
-    /// when the strip is open.
+    /// `steps` draws the given rows of the strip, and is only asked for the
+    /// rows the strip shows: all of them when it is open, and the newest of
+    /// them while it previews the work going on now.
     pub(super) fn step_strip<'a>(
         &self,
         turn: &turn::Turn,
-        steps: impl FnOnce() -> Vec<virtualized::Row<'a, Message>>,
+        steps: impl FnOnce(&[StripRow]) -> Vec<virtualized::Row<'a, Message>>,
     ) -> Element<'a, Message> {
         let target = self.target;
         let key = turn.key.as_str();
-        let open = !self.strip_stands_for_step(turn) && self.group_open(turn);
+        let body = self.strip_body(turn);
+        // The line reads as open while rows show beneath it, and closes them.
+        let open = body != StripBody::Closed;
         let elapsed = if turn.running {
             turn.started_at()
                 .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
@@ -751,8 +879,32 @@ impl Runtime {
         // Keep the header at the same tree path through repeated keyboard
         // toggles. Only the body is appended when the group opens.
         let mut content = vec![header];
-        if open {
-            let rows = steps();
+        let rows = match body {
+            StripBody::Closed => None,
+            StripBody::Open => Some(steps(&self.strip_rows(turn))),
+            StripBody::Preview { earlier } => {
+                let all = self.strip_rows(turn);
+                let shown = all.get(earlier..).unwrap_or_default();
+                let mut rows = Vec::with_capacity(shown.len() + 1);
+                if let Some(left) = all.get(..earlier).filter(|left| !left.is_empty()) {
+                    let steps = left
+                        .iter()
+                        .filter(|row| match **row {
+                            StripRow::Step(at) => turn
+                                .steps
+                                .get(at)
+                                .is_some_and(|placed| placed.slot != turn::Slot::Thinking),
+                            StripRow::Pause(_) => false,
+                        })
+                        .count();
+                    let open = Action::OpenTurn(target, key.to_owned());
+                    rows.push(earlier_rows(key, steps, open));
+                }
+                rows.extend(steps(shown));
+                Some(rows)
+            }
+        };
+        if let Some(rows) = rows {
             content.push(
                 // One hairline beside the rows rather than a border on each of
                 // them, so the sequence reads as continuous. `Border` carries a
@@ -1617,7 +1769,7 @@ mod tests {
             let key = runtime.turns[0].key.clone();
             let build = |runtime: &Runtime| {
                 if group {
-                    runtime.step_strip(&runtime.turns[0], Vec::new)
+                    runtime.step_strip(&runtime.turns[0], |_| Vec::new())
                 } else {
                     runtime.step_view(&item, &runtime.cache[&item.id], settings)
                 }

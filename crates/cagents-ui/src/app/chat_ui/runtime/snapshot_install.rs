@@ -591,6 +591,7 @@ impl Runtime {
                 turns,
                 &snapshot.items,
             );
+            self.keep_previewed_rows_open(turns);
         }
         let current_anchor = self.notice_anchor(&self.snapshot, &self.turns);
         let next_anchor = self.notice_anchor(&snapshot, turns.as_deref().unwrap_or(&self.turns));

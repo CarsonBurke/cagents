@@ -4258,6 +4258,9 @@ mod page_preview_tests;
 mod hidden_thinking_tests;
 
 #[cfg(test)]
+mod live_preview_tests;
+
+#[cfg(test)]
 mod user_bubble_tests;
 
 #[cfg(test)]

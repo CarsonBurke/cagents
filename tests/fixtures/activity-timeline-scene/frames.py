@@ -54,9 +54,9 @@ STEPS = [
     ("say", "The trimmed font (about 33 KB per weight) and its license are in place. Next I'm scaffolding the chart crate."),
     ("think", "**Checking the Dockerfiles**\nI'm noting that the worker image's Dockerfiles also copy crates, so adding a new crate means the image picks it up too."),
     ("bash", "cd {p}/.claude/worktrees/report-charts && cat crates/report-charts/src/lib.rs | head -40", "//! Renders report charts to PNG.", False),
-    ("hold",),
     ("bash", "cd ~/.cargo/registry/src/*/resvg-0.50.0 && sed -n 1,80p Cargo.toml | grep -A30 '\\[features\\]'", "[features]\ndefault = [\"text\", \"system-fonts\"]", False),
     ("think", "**Planning the work**\nI'm laying out the plan in four parts: first the report-charts crate as the core, then chart block support, then posting, then tests."),
+    ("hold",),
     ("bash", "cd {p}/.claude/worktrees/report-charts && cargo test -p report-charts", "running 6 tests\ntest result: ok. 6 passed", False),
 ]
 

@@ -1962,6 +1962,7 @@ impl Runtime {
             &turns,
             &self.snapshot.items,
         );
+        self.keep_previewed_rows_open(&turns);
         let reports = reports_by_launch(&turns, &self.snapshot.items);
         // An open row a report newly folds into shows it, so it is prepared.
         let shown = reports.iter().any(|(id, &(launch, report))| {
@@ -3077,6 +3078,54 @@ impl Runtime {
                     .is_some_and(coordination::is_step_open_part)
             })
         })
+    }
+
+    /// A row the reader opened among the live group's newest rows stays in
+    /// view when the agent moves on from that work: the group opens on it
+    /// rather than folding back to its line and taking the row with it. A
+    /// group the reader made a choice about keeps that choice, and where every
+    /// group opens by the setting, there was no preview to keep.
+    ///
+    /// Reads the installed grouping and snapshot as `next`'s predecessors, so
+    /// it runs before either is replaced.
+    fn keep_previewed_rows_open(&mut self, next: &[turn::Turn]) {
+        // Only the newest group is ever live.
+        let Some(was) = self.turns.last().filter(|turn| turn.live && !turn.messages) else {
+            return;
+        };
+        if self.tool_groups_expanded
+            || next
+                .iter()
+                .rev()
+                .find(|turn| turn.key == was.key)
+                .is_none_or(|turn| turn.live)
+            || self
+                .find_disclosure
+                .reader_turn(&was.key, &self.opened)
+                .is_some()
+        {
+            return;
+        }
+        // Any row the reader opened in the group: the window starts at the
+        // earliest of them, so each was in view. Rows find opened don't
+        // count, as find closes them itself when it moves on.
+        let read = was
+            .steps
+            .iter()
+            .filter_map(|placed| self.snapshot.items.get(placed.index))
+            .any(|item| {
+                self.row_expanded(item)
+                    && !self.find_disclosure.opened_item(&item.id)
+                    && !self
+                        .find_expanded_rows
+                        .iter()
+                        .any(|row| self.owns_row(row, item))
+            });
+        if read {
+            let key = was.key.clone();
+            self.find_disclosure
+                .inherit_turn(&key, true, &mut self.opened);
+        }
     }
 
     pub(in crate::app) fn row_expanded(&self, item: &chat::Item) -> bool {

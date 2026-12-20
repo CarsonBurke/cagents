@@ -86,6 +86,13 @@ pub(super) struct Turn {
     /// transcript. Older running groups, such as one waiting on a background
     /// command, leave the activity indicator to newer work.
     pub(super) newest_running: bool,
+    /// Whether this is the work the agent is doing now: the newest group,
+    /// with nothing said after its steps, while the agent works. Unlike
+    /// [`Self::running`] it holds through the moments between one step
+    /// finishing and the next starting, so what shows the live work does
+    /// not flicker shut between steps, and it does not hold for an older
+    /// group still waiting on a background command.
+    pub(super) live: bool,
     /// A failure anywhere in the group, or its last resolved state otherwise.
     /// Collapsing the group must not hide a failed step behind later success.
     pub(super) outcome: Option<ToolStatus>,
@@ -157,6 +164,7 @@ impl Turn {
             running: false,
             thinking: false,
             newest_running: false,
+            live: false,
             outcome: None,
             failed: 0,
             denied: 0,
@@ -530,6 +538,18 @@ pub(super) fn is_carded_edit(item: &Item) -> bool {
             status: ToolStatus::Succeeded,
         } if !changes.is_empty()
     )
+}
+
+/// Whether the agent has said something after `turn`'s steps: anything
+/// among its prose but thoughts and pictures, which work after them joins.
+fn said<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
+    turn.prose.iter().any(|placed| {
+        placed.slot != Slot::Thinking
+            && !matches!(
+                items[placed.index].borrow().content,
+                ItemContent::Image { .. }
+            )
+    })
 }
 
 /// Whether the agent is addressing the reader with this item.
@@ -957,16 +977,8 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // group's steps rather than drawn as prose that splits it, which is
         // what turned a long stretch of work into a column of one-step rows,
         // one per thought.
-        let resumes_tools = slot == Slot::Step
-            && turns.last().is_some_and(|turn| {
-                turn.prose.iter().any(|placed| {
-                    placed.slot != Slot::Thinking
-                        && !matches!(
-                            items[placed.index].borrow().content,
-                            ItemContent::Image { .. }
-                        )
-                })
-            });
+        let resumes_tools =
+            slot == Slot::Step && turns.last().is_some_and(|turn| said(turn, items));
         if state == Open::Closed
             || (state == Open::Spoke && !speech)
             || resumes_tools
@@ -1155,6 +1167,17 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     }
     if let Some(turn) = newest_running.and_then(|at| turns.get_mut(at)) {
         turn.newest_running = true;
+    }
+    // The agent is at the newest group's work while it still takes steps:
+    // it has said nothing since them but pictures, nor asked the reader
+    // anything.
+    if presented.working()
+        && state == Open::Taking
+        && let Some(turn) = turns.last_mut()
+        && !said(turn, items)
+        && !turn.steps.is_empty()
+    {
+        turn.live = true;
     }
     turns
 }

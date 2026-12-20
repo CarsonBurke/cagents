@@ -171,8 +171,9 @@ evidence cli --json agent spawn --provider claude --model haiku --surface chat \
     --prompt 'Make charts available across all reports posted to Discord.' >/dev/null
 open_channel
 
-# The turn holds on `cargo check` (step 30) until released.
-wait_recorded 'activity-30-' 120
+# The turn holds on `cargo check` (step 32), the newest of five rows in its
+# group, until released.
+wait_recorded 'activity-32-' 120
 sleep 3
 shot live
 touch "$config/fixture-release.activity-hold"
