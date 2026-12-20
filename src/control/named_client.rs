@@ -42,6 +42,16 @@ impl ControlClient {
         self.request_named(target)
     }
 
+    /// Arranges a pane, channel or project in every window; see
+    /// [`crate::workspace_model::arrange`]. `Ok(None)` from a daemon that
+    /// predates it.
+    pub fn arrange(
+        &mut self,
+        arrangement: crate::workspace_model::arrange::Arrangement,
+    ) -> Result<Option<crate::workspace_model::arrange::Arranged>, ControlError> {
+        self.request_named(arrangement)
+    }
+
     /// Asks the daemon to choose and reserve the account a native chat about
     /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
     /// `Ok(None)` from a daemon that predates the route, whose caller starts

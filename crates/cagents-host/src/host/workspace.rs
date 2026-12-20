@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 
+mod arrange;
 mod browser_panes;
 mod file_open;
 mod foreign_proof;
@@ -44,6 +45,7 @@ pub(super) fn pending_start_test_hook() {
     }
 }
 
+pub(super) use arrange::arrange;
 #[cfg(test)]
 pub(super) use browser_panes::before_browser_edit;
 pub(super) use browser_panes::{

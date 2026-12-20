@@ -824,6 +824,27 @@ pub enum ProjectCommand {
     },
     /// List shared projects in the order the sidebar shows them.
     List,
+    /// Move a project in every window's sidebar: before or after another
+    /// open project, or to the top or bottom. A person's later drag replaces
+    /// it.
+    #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
+    Order {
+        /// A folder or path inside the project, or a key `project list`
+        /// prints.
+        path: PathBuf,
+        /// Put it just above this project, named the same ways.
+        #[arg(long, value_name = "PROJECT")]
+        before: Option<PathBuf>,
+        /// Put it just below this project, named the same ways.
+        #[arg(long, value_name = "PROJECT")]
+        after: Option<PathBuf>,
+        /// Put it at the top of the sidebar.
+        #[arg(long)]
+        first: bool,
+        /// Put it at the bottom of the sidebar.
+        #[arg(long)]
+        last: bool,
+    },
     /// Close a project and every channel in it.
     Close {
         /// A folder or path inside a Git repository, or a key `project list`
@@ -893,6 +914,30 @@ pub enum ChannelCommand {
         /// The shared channel ID.
         channel_id: ChannelId,
     },
+    /// Move a channel within its project's list in every window's sidebar:
+    /// before or after another channel of the project, or to the top or
+    /// bottom. From a cagents terminal with no channel named, this moves the
+    /// channel that shows that terminal's own pane. A person's later drag
+    /// replaces it.
+    #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
+    Order {
+        /// The shared channel ID (`channel list` shows them). A cagents
+        /// terminal leaves it out to move the channel showing its own pane.
+        #[arg(long)]
+        channel: Option<ChannelId>,
+        /// Put it just above this channel.
+        #[arg(long, value_name = "CHANNEL")]
+        before: Option<ChannelId>,
+        /// Put it just below this channel.
+        #[arg(long, value_name = "CHANNEL")]
+        after: Option<ChannelId>,
+        /// Put it at the top of the project's list.
+        #[arg(long)]
+        first: bool,
+        /// Put it at the bottom of the project's list.
+        #[arg(long)]
+        last: bool,
+    },
     /// Name a channel in every window. From an agent session the name is
     /// the agent's: it shows unless the person names the channel, and never
     /// replaces the person's name. From a cagents terminal with no channel
@@ -944,6 +989,42 @@ pub enum PaneCommand {
         /// yours. Only the person can; name the pane with `--pane`.
         #[arg(long, requires_all = ["clear", "pane"])]
         agent_name: bool,
+    },
+    /// Move a pane within its channel's strip in every window: before or
+    /// after another pane there, or to the start or end. From a cagents
+    /// terminal with no pane named, this moves that terminal's own pane. A
+    /// person's later drag replaces it.
+    #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
+    Order {
+        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// name. A cagents terminal leaves it out to move its own pane.
+        #[arg(long)]
+        pane: Option<String>,
+        /// Put it just before this pane, named the same ways.
+        #[arg(long, value_name = "PANE")]
+        before: Option<String>,
+        /// Put it just after this pane, named the same ways.
+        #[arg(long, value_name = "PANE")]
+        after: Option<String>,
+        /// Put it at the start of the strip.
+        #[arg(long)]
+        first: bool,
+        /// Put it at the end of the strip.
+        #[arg(long)]
+        last: bool,
+    },
+    /// Set a pane's width in every window, as a share of the strip: `0.5`,
+    /// `50%` or `1/2`, from a third to the whole strip. From a cagents
+    /// terminal with no pane named, this sizes that terminal's own pane. A
+    /// person's later resize replaces it.
+    Width {
+        /// The share of the strip: `0.5`, `50%` or `1/2`.
+        #[arg(value_parser = crate::workspace_model::arrange::parse_width)]
+        width: f32,
+        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// name. A cagents terminal leaves it out to size its own pane.
+        #[arg(long)]
+        pane: Option<String>,
     },
     /// Open a file in an editor pane right of this session's pane, without
     /// focusing it, scrolled to LINE. A file already open in an editor pane

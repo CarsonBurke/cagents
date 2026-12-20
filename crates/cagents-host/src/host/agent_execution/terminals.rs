@@ -925,7 +925,7 @@ fn beyond_lineage(
 
 /// Records, in the daemon's log, that `lineage` acted beyond its own
 /// sessions: no other record of these changes names who made them.
-fn attribute(lineage: Lineage, request: &str, terminal: Option<TerminalId>) {
+pub(in crate::host) fn attribute(lineage: Lineage, request: &str, terminal: Option<TerminalId>) {
     match terminal {
         Some(terminal) => tracing::info!(
             agent_lineage = %lineage.0,
@@ -1535,6 +1535,8 @@ pub(in crate::host) fn controlled_lineages(
 pub(in crate::host) enum PaneAct {
     Move,
     Rename,
+    /// Reorder or resize within its strip.
+    Arrange,
 }
 
 impl PaneAct {
@@ -1542,6 +1544,7 @@ impl PaneAct {
         match self {
             Self::Move => "move",
             Self::Rename => "rename",
+            Self::Arrange => "arrange",
         }
     }
 
@@ -1549,6 +1552,7 @@ impl PaneAct {
         match self {
             Self::Move => "MovePane",
             Self::Rename => "Rename",
+            Self::Arrange => "Arrange",
         }
     }
 }
@@ -1585,7 +1589,7 @@ pub(in crate::host) fn authorize_pane(
     }
     if *reach == Reach::Full && matches!(pane.kind, crate::model::CardKind::Browser(_)) {
         return Err(match act {
-            PaneAct::Move => foreign_browser(pane.id),
+            PaneAct::Move | PaneAct::Arrange => foreign_browser(pane.id),
             PaneAct::Rename => foreign_browser_rename(pane.id),
         });
     }
@@ -1754,7 +1758,7 @@ fn keeps_browser_panes(
             && !controls_browser(host, lineage, pane.id, browser.id)?
         {
             return Err(match act {
-                PaneAct::Move => foreign_browser(pane.id),
+                PaneAct::Move | PaneAct::Arrange => foreign_browser(pane.id),
                 PaneAct::Rename => foreign_browser_rename(pane.id),
             });
         }

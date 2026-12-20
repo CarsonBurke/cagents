@@ -256,6 +256,29 @@ fn dispatch(
                 serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
         }
+        Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
+            let arrangement = payload::<crate::workspace_model::arrange::Arrangement>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as placing a pane is, which any session may ask: the
+            // handler decides what the caller may arrange.
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Rename {
+                    target: crate::workspace_model::RenameTarget::Pane(None),
+                    name: String::new(),
+                },
+            )?;
+            let arranged = super::super::workspace::arrange(host, client_id, arrangement)?;
+            crate::daemon::wake();
+            reply::<crate::workspace_model::arrange::Arrangement>(
+                frame,
+                proof,
+                arranged,
+                Vec::new(),
+            )
+        }
         Some(RemoveAgentName::CAPABILITY) => {
             let target = payload::<RemoveAgentName>(frame)?;
             let gate = control_gate(host);
