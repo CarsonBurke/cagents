@@ -924,9 +924,12 @@ fn neither_the_review_nor_the_browser_offers_a_refresh() {
     }));
     assert!(state.listed_target(1).is_some());
     assert!(
+        browser_texts(&state).iter().any(|text| {
+            text.contains("Showing pull requests last read")
+                && text.contains("GitHub is unreachable.")
+        }),
+        "{:?}",
         browser_texts(&state)
-            .iter()
-            .any(|text| text == "GitHub is unreachable.")
     );
     let browser = names(state.browser(false));
     assert!(
@@ -3018,6 +3021,11 @@ fn rate_limited_review_and_list_resume_on_cooldown_expiry_and_catch_up_respects_
                 crate::github::polling::RateLimit::secondary(crate::github::polling::now() + 600)
             })
         }
+        fn polling_ready_at(&self, _host: &str) -> Option<u64> {
+            self.limited
+                .load(Ordering::SeqCst)
+                .then(|| crate::github::polling::now() + 600)
+        }
     }
 
     let host = "pr-cooldown-resume-test.invalid";
@@ -3145,4 +3153,233 @@ fn rate_limited_review_and_list_resume_on_cooldown_expiry_and_catch_up_respects_
         "CatchUp refreshes a LoadState::Ready review immediately past monotonic sleep"
     );
     assert!(ready_state.refreshing);
+}
+
+#[test]
+fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
+    let host = "pr-exact-deadline-test.invalid";
+    let repo = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let (mut state, _) = self::state();
+    state.source = Some(ReviewSource {
+        repository: repo.clone(),
+        worktree: "/repo".into(),
+    });
+    state.list = ListState::Ready(vec![listed(1)]);
+    let now = Instant::now();
+    let wall_now = crate::github::polling::now();
+    state.list_request.last_refresh = Some(now);
+
+    // 1. Steady state: exact 30s cadence (not 10s), stable across repeated calls.
+    let first_due = state.next_refresh_at(now, wall_now).expect("cadence due");
+    assert_eq!(first_due, now + REVIEW_REFRESH_INTERVAL);
+    assert_eq!(
+        state.next_refresh_at(now + Duration::from_millis(50), wall_now),
+        Some(first_due),
+        "deadline identity stays stable across unrelated updates"
+    );
+
+    // 2. Rate-limited host: sleeps straight to reset instead of waking every 10s
+    // or 30s, and keeps the translated Instant stable across unrelated updates.
+    let reset = wall_now + 300;
+    crate::github::polling::pause(host, crate::github::polling::RateLimit::secondary(reset));
+    let paused_due = state
+        .next_refresh_at(now, wall_now)
+        .expect("cooldown wake scheduled");
+    assert!(
+        paused_due >= now + Duration::from_secs(299),
+        "rate-limited pane waits until reset: {paused_due:?} vs {now:?}"
+    );
+    assert_eq!(
+        state.next_refresh_at(now + Duration::from_secs(5), wall_now + 5),
+        Some(paused_due),
+        "cached host-ready translation preserves subscription identity during cooldown"
+    );
+
+    // 3. Stuck browser read is abandoned after ABANDON_AFTER (30s) and shows
+    // stale-age caption + "Trying again…" while retrying vs "Try again" once abandoned.
+    let stuck_host = "pr-stuck-abandon-test.invalid";
+    let stuck_repo = GitHubRepoKey::new(stuck_host, None, "o", "r").unwrap();
+    let (mut stuck, _) = self::state();
+    drop(stuck.set_source(Some(ReviewSource {
+        repository: stuck_repo.clone(),
+        worktree: "/repo".into(),
+    })));
+    assert!(stuck.list_request.loading);
+    let started = stuck
+        .list_request
+        .started_instant
+        .expect("started_instant recorded");
+    assert_eq!(
+        stuck.next_refresh_at(started, wall_now),
+        Some(started + crate::live_read::ABANDON_AFTER)
+    );
+    let abandoned_at = started + crate::live_read::ABANDON_AFTER;
+    let old_gen = stuck.list_request.generation;
+    drop(stuck.update(Action::RefreshIfDue(abandoned_at)));
+    assert!(!stuck.list_request.loading);
+    assert!(matches!(stuck.list, ListState::Failed(ref msg) if msg == TIMED_OUT));
+    // A late answer from the abandoned worker is ignored.
+    drop(stuck.update(Action::ListLoaded {
+        generation: old_gen,
+        result: Ok(PullRequestPage {
+            pull_requests: vec![pull_request(99)],
+            next_cursor: None,
+        }),
+    }));
+    assert!(matches!(stuck.list, ListState::Failed(_)));
+
+    // Browser stale-read retry keeps stale caption and switches button to "Trying again…".
+    stuck.list = ListState::Ready(vec![listed(1)]);
+    stuck.list_request.read_ms = Some(crate::live_read::now_ms().saturating_sub(120_000));
+    stuck.list_request.error = Some(TIMED_OUT.into());
+    stuck.list_request.paused = false;
+    assert!(
+        browser_texts(&stuck).iter().any(|text| text == "Try again"),
+        "{:?}",
+        browser_texts(&stuck)
+    );
+    drop(stuck.update(Action::RetryBrowser));
+    assert!(stuck.list_request.loading);
+    let retrying_texts = browser_texts(&stuck);
+    assert!(
+        retrying_texts.iter().any(|text| {
+            text.contains("Showing pull requests last read") && text.contains(TIMED_OUT)
+        }),
+        "stale caption remains visible during retry: {retrying_texts:?}"
+    );
+    assert!(
+        retrying_texts.iter().any(|text| text == "Trying again…"),
+        "retry button shows Trying again… while in flight: {retrying_texts:?}"
+    );
+
+    // 4. Typing a new BrowserQuery after an older search does NOT preempt the
+    // 350ms search debounce via next_refresh_at or RefreshIfDue.
+    stuck.list_request.loading = false;
+    stuck.list_request.last_refresh = Some(now);
+    stuck.search_request.last_refresh = Some(now - REVIEW_REFRESH_INTERVAL);
+    drop(stuck.update(Action::BrowserQuery("new-query".into())));
+    assert!(
+        stuck.search_request.last_refresh.is_none(),
+        "BrowserQuery clears stale search cadence"
+    );
+    let due_during_debounce = stuck.next_refresh_at(now, wall_now);
+    assert_eq!(
+        due_during_debounce,
+        Some(now + REVIEW_REFRESH_INTERVAL),
+        "next_refresh_at must not fire a past search deadline during 350ms debounce"
+    );
+    let gen_before_debounce_tick = stuck.browser_generation;
+    drop(stuck.update(Action::RefreshIfDue(now)));
+    assert_eq!(
+        stuck.browser_generation, gen_before_debounce_tick,
+        "RefreshIfDue must not start search before 350ms debounce finishes"
+    );
+
+    // 5. Action::CatchUp abandons a stuck pre-sleep browser read and replaces
+    // it immediately instead of dropping catch_up_owed and showing TIMED_OUT.
+    stuck.list_request.loading = true;
+    stuck.list_request.started_instant = Some(now - crate::live_read::ABANDON_AFTER);
+    stuck.list_request.error = None;
+    let list_gen_before_wake = stuck.list_request.generation;
+    drop(stuck.update(Action::CatchUp));
+    assert!(
+        stuck.list_request.generation > list_gen_before_wake,
+        "CatchUp replaces a stuck pre-sleep browser read immediately"
+    );
+    assert!(stuck.list_request.loading);
+    assert!(
+        stuck.list_request.error.is_none(),
+        "CatchUp does not leave a spurious TIMED_OUT banner while replacing a pre-sleep read"
+    );
+
+    // 6. Stuck review refresh is abandoned after ABANDON_AFTER, preserves last
+    // loaded data with stale-age wording, and shows "Trying again…" while
+    // refreshing vs "Try again" once abandoned.
+    let (mut review, _) = self::state();
+    let mut selected = target(42);
+    selected.repository = stuck_repo;
+    review.target = Some(selected);
+    review.load = LoadState::Ready;
+    review.review_read_ms = Some(crate::live_read::now_ms().saturating_sub(120_000));
+    review.last_refresh = Some(now - REVIEW_REFRESH_INTERVAL);
+    drop(review.update(Action::RefreshIfDue(now)));
+    assert!(review.refreshing);
+    let load_started = review.load_started.expect("load_started recorded");
+    let old_load_gen = review.load_generation;
+    assert_eq!(
+        review.next_refresh_at(load_started, wall_now),
+        Some(load_started + crate::live_read::ABANDON_AFTER)
+    );
+    drop(review.update(Action::RefreshIfDue(
+        load_started + crate::live_read::ABANDON_AFTER,
+    )));
+    assert!(!review.refreshing);
+    assert_eq!(review.load, LoadState::Ready);
+    assert_ne!(review.load_generation, old_load_gen);
+    assert_eq!(review.read_error.as_deref(), Some(TIMED_OUT));
+    let notice_texts = element_texts(review.notice(false));
+    assert!(
+        notice_texts
+            .iter()
+            .any(|text| text.contains("Showing this pull request last read")
+                && text.contains(TIMED_OUT)),
+        "{notice_texts:?}"
+    );
+    assert!(
+        notice_texts.iter().any(|text| text == "Try again"),
+        "{notice_texts:?}"
+    );
+    // Retrying the review keeps the stale caption and changes button to "Trying again…".
+    drop(review.update(Action::Refresh));
+    assert!(review.refreshing);
+    let retrying_notice = element_texts(review.notice(false));
+    assert!(
+        retrying_notice.iter().any(|text| text == "Trying again…"),
+        "{retrying_notice:?}"
+    );
+
+    // 7. Hidden file-page revalidation deferred by host budget still wakes
+    // with a stable deadline instead of returning None forever or churning.
+    review.refreshing = false;
+    review.load_started = None;
+    review.pages.loading = false;
+    review.pages.error = None;
+    review.pages.hidden_reread = true;
+    let hidden_path = RepoPath::parse("src/a.rs").unwrap();
+    review.files = vec![ReviewFile {
+        entry: entry("src/a.rs", ChangeKind::Modified),
+        viewed: true,
+        sync: ViewedSync::Settled,
+    }];
+    review
+        .pages
+        .revalidate
+        .insert(hidden_path, "cursor-1".into());
+    review.hide_viewed = true;
+    assert!(review.hidden_revalidation_origin().is_some());
+    let deferred_wake = review
+        .next_refresh_at(now, wall_now)
+        .expect("deferred hidden file-page revalidation must schedule a wake");
+    assert_eq!(
+        review.next_refresh_at(now + Duration::from_millis(50), wall_now),
+        Some(deferred_wake),
+        "deferred hidden file-page wake must keep stable subscription identity"
+    );
+    // When the host is rate-limited, deferred hidden revalidation sleeps to host_ready.
+    crate::github::polling::pause(
+        stuck_host,
+        crate::github::polling::RateLimit::secondary(wall_now + 180),
+    );
+    let paused_reval = review
+        .next_refresh_at(now, wall_now)
+        .expect("rate-limited hidden revalidation wakes at host_ready");
+    assert!(
+        paused_reval >= now + Duration::from_secs(179),
+        "paused hidden revalidation sleeps until host_ready: {paused_reval:?}"
+    );
+    review.pages.loading = true;
+    assert!(
+        review.next_refresh_at(now, wall_now).is_none(),
+        "in-flight file-page read does not schedule a redundant wake"
+    );
 }

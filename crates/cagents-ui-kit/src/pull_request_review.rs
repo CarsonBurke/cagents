@@ -461,6 +461,8 @@ struct RepositorySearch {
 
 /// One stream of browser requests: the open list, or the repository search.
 /// Each has its own cancellation and error, so neither interrupts the other.
+const TIMED_OUT: &str = "Timed out waiting for GitHub to answer.";
+
 #[derive(Debug, Default)]
 struct BrowserRequest {
     /// The browser generation the in-flight answer carries.
@@ -473,10 +475,18 @@ struct BrowserRequest {
     /// pressed here can hurry; the cadence reads it once that lifts.
     paused: bool,
     last_refresh: Option<Instant>,
+    /// Monotonic start instant of the in-flight request, used to abandon hung
+    /// reads after [`crate::live_read::ABANDON_AFTER`].
+    started_instant: Option<Instant>,
+    /// Local wall-clock timestamp (Unix ms) of the last successful read.
+    read_ms: Option<u64>,
     /// True after wake, reconnect, or a rate-limited read so the pane refreshes
     /// as soon as the host's GitHub budget permits without waiting a full
     /// monotonic cadence.
     catch_up_owed: bool,
+    /// Stable monotonic instant captured when `catch_up_owed` was armed so
+    /// unrelated updates keep the same one-shot subscription identity.
+    catch_up_due: Option<Instant>,
     /// The start time of the request that may confirm its returned rows.
     started_at: u64,
     /// What the in-flight request searches for; empty for the open list.
@@ -486,15 +496,20 @@ struct BrowserRequest {
 impl BrowserRequest {
     /// Starts a request as `generation`, abandoning any still in flight.
     fn start(&mut self, generation: u64, append: bool, query: String) -> CancellationToken {
+        let now = Instant::now();
         self.cancellation.cancel();
         self.cancellation = CancellationToken::new();
         self.generation = generation;
         self.loading = true;
         self.appending = append;
-        self.error = None;
+        if self.paused {
+            self.error = None;
+        }
         self.paused = false;
-        self.last_refresh = Some(Instant::now());
+        self.last_refresh = Some(now);
+        self.started_instant = Some(now);
         self.catch_up_owed = false;
+        self.catch_up_due = None;
         self.started_at = browser_unix_ms();
         self.query = query;
         self.cancellation.clone()
@@ -504,7 +519,31 @@ impl BrowserRequest {
     fn cancel(&mut self) {
         self.cancellation.cancel();
         self.loading = false;
+        self.started_instant = None;
         self.catch_up_owed = false;
+        self.catch_up_due = None;
+    }
+
+    fn arm_catch_up(&mut self, now: Instant) {
+        self.catch_up_owed = true;
+        self.catch_up_due.get_or_insert(now);
+    }
+
+    /// Abandons a hung in-flight request after [`crate::live_read::ABANDON_AFTER`].
+    fn abandon_if_stuck(&mut self, now: Instant) -> bool {
+        if self.loading
+            && self.started_instant.is_some_and(|at| {
+                now.saturating_duration_since(at) >= crate::live_read::ABANDON_AFTER
+            })
+        {
+            self.cancel();
+            self.last_refresh = Some(now);
+            self.error = Some(TIMED_OUT.into());
+            self.paused = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether `generation` answers the request in flight.
@@ -518,6 +557,22 @@ impl BrowserRequest {
                 || self.last_refresh.is_none_or(|last| {
                     now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL
                 }))
+    }
+
+    /// Exact next wake instant: abandonment deadline while loading, stable
+    /// catch-up instant when owed, or cadence deadline when idle.
+    fn next_due(&self, host_ready: Option<Instant>) -> Option<Instant> {
+        if self.loading {
+            return self
+                .started_instant
+                .map(|at| at + crate::live_read::ABANDON_AFTER);
+        }
+        let base = if self.catch_up_owed {
+            self.catch_up_due
+        } else {
+            self.last_refresh.map(|last| last + REVIEW_REFRESH_INTERVAL)
+        }?;
+        Some(host_ready.map_or(base, |ready| base.max(ready)))
     }
 }
 
@@ -672,9 +727,19 @@ pub struct State {
     /// before it without invalidating viewed mutations in flight.
     load_generation: u64,
     last_refresh: Option<Instant>,
+    /// Monotonic start instant of the in-flight review load, used to abandon
+    /// hung loads after [`crate::live_read::ABANDON_AFTER`].
+    load_started: Option<Instant>,
+    /// Local wall-clock timestamp (Unix ms) of the last successful review load.
+    review_read_ms: Option<u64>,
     /// True after wake, reconnect, or a rate-limited load so an open review
     /// resumes as soon as the host's GitHub budget permits.
     review_catch_up_owed: bool,
+    /// Stable monotonic instant captured when `review_catch_up_owed` was armed.
+    review_catch_up_due: Option<Instant>,
+    /// Cached translation of `api.polling_ready_at(host)` (`(host, wall_sec, instant)`)
+    /// so repeated update ticks preserve one-shot subscription identity.
+    host_ready_cache: Option<(String, u64, Instant)>,
     cancellation: CancellationToken,
     viewed_cancellation: CancellationToken,
     // A mutation can settle before an older refresh returns. Keep those
@@ -922,7 +987,11 @@ impl State {
             generation: 0,
             load_generation: 0,
             last_refresh: None,
+            load_started: None,
+            review_read_ms: None,
             review_catch_up_owed: false,
+            review_catch_up_due: None,
+            host_ready_cache: None,
             cancellation: CancellationToken::new(),
             viewed_cancellation: CancellationToken::new(),
             viewed_after_load: BTreeSet::new(),
@@ -975,6 +1044,7 @@ impl State {
         self.browser_filter = BrowserFilter::default();
         self.browser_lapse = None;
         self.open_error = None;
+        self.host_ready_cache = None;
         let closed = self.close();
         match self.source {
             Some(_) => ActionTask::batch([closed, self.load_list()]),
@@ -990,15 +1060,109 @@ impl State {
     /// sleep or disconnect recovery without starting a read while hidden or
     /// bypassing GitHub rate-limit pacing.
     pub fn mark_catch_up(&mut self) {
+        let now = Instant::now();
         if self.source.is_some() {
-            self.list_request.catch_up_owed = true;
+            self.list_request.arm_catch_up(now);
             if !self.browser_query.trim().is_empty() {
-                self.search_request.catch_up_owed = true;
+                self.search_request.arm_catch_up(now);
             }
         }
         if self.target.is_some() {
-            self.review_catch_up_owed = true;
+            self.arm_review_catch_up(now);
         }
+    }
+
+    fn arm_review_catch_up(&mut self, now: Instant) {
+        self.review_catch_up_owed = true;
+        self.review_catch_up_due.get_or_insert(now);
+    }
+
+    /// Translates `api.polling_ready_at(host)` from the wall clock only when
+    /// it changes (or passes while the wall clock still has the host paused),
+    /// keeping the one-shot subscription identity stable across unrelated
+    /// updates.
+    fn cached_host_ready(&mut self, host: &str, wall_now: u64, now: Instant) -> Option<Instant> {
+        let ready_at = self
+            .api
+            .polling_ready_at(host)
+            .filter(|&ready_at| ready_at > wall_now);
+        let Some(ready_at) = ready_at else {
+            self.host_ready_cache = None;
+            return None;
+        };
+        let reuse =
+            self.host_ready_cache
+                .as_ref()
+                .is_some_and(|(cached_host, cached_at, deadline)| {
+                    cached_host == host && *cached_at == ready_at && *deadline > now
+                });
+        if !reuse {
+            let deadline = now + Duration::from_secs(ready_at - wall_now);
+            self.host_ready_cache = Some((host.to_owned(), ready_at, deadline));
+        }
+        self.host_ready_cache.as_ref().map(|(_, _, at)| *at)
+    }
+
+    /// The exact next monotonic instant this pane needs a wake — either to
+    /// abandon a stuck in-flight read after [`crate::live_read::ABANDON_AFTER`],
+    /// or to run its next cadence/catch-up read once the host's GitHub budget
+    /// allows it. Returns `None` when nothing is scheduled (e.g. unbound
+    /// pane or active discussion mutation).
+    pub fn next_refresh_at(&mut self, now: Instant, wall_now: u64) -> Option<Instant> {
+        if let Some(target) = &self.target {
+            if self.refreshing || self.load == LoadState::Loading {
+                return self
+                    .load_started
+                    .map(|at| at + crate::live_read::ABANDON_AFTER);
+            }
+            let rereading_hidden =
+                self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
+            if self.discussion_is_busy()
+                || !matches!(self.load, LoadState::Ready | LoadState::Failed(_))
+            {
+                return None;
+            }
+            let host = target.repository.authority();
+            let host_ready = self.cached_host_ready(&host, wall_now, now);
+            if rereading_hidden {
+                return if self.pages.loading {
+                    None
+                } else {
+                    host_ready
+                        .or(self.last_refresh)
+                        .or(self.review_catch_up_due)
+                };
+            }
+            let base = if self.review_catch_up_owed {
+                self.review_catch_up_due
+            } else {
+                self.last_refresh.map(|last| last + REVIEW_REFRESH_INTERVAL)
+            }?;
+            return Some(host_ready.map_or(base, |ready| base.max(ready)));
+        }
+        let source = self.source.as_ref()?;
+        let host = source.repository.authority();
+        let host_ready = self.cached_host_ready(&host, wall_now, now);
+        let open = self.list_request.next_due(host_ready);
+        let search = if self.search_request.loading || self.search_refresh_eligible() {
+            self.search_request.next_due(host_ready)
+        } else {
+            None
+        };
+        match (open, search) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether the active browser search query has already started or settled
+    /// (so cadence/catch-up refreshes apply to it instead of preempting the
+    /// 350ms `BrowserQuery` typing debounce).
+    fn search_refresh_eligible(&self) -> bool {
+        !self.browser_query.trim().is_empty()
+            && (self.current_search().is_some()
+                || self.search_request.error.is_some()
+                || self.search_request.catch_up_owed)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1346,6 +1510,7 @@ impl State {
                 // A search for older text is obsolete, and so is its error.
                 // The open list it filters locally is unaffected.
                 self.search_request.cancel();
+                self.search_request.last_refresh = None;
                 self.search_request.error = None;
                 ActionTask::batch([
                     iced::widget::operation::scroll_to(
@@ -1402,9 +1567,11 @@ impl State {
                 let succeeded = result.is_ok();
                 let loaded = if self.list_request.answers(generation) {
                     self.list_request.loading = false;
+                    self.list_request.started_instant = None;
                     self.open_list_loaded(result)
                 } else if self.search_request.answers(generation) {
                     self.search_request.loading = false;
+                    self.search_request.started_instant = None;
                     self.search_loaded(result);
                     ActionTask::none()
                 } else {
@@ -1422,14 +1589,16 @@ impl State {
             },
             Action::OpenNumber(number) => self.open_number(number),
             Action::RetryBrowser => {
-                let list = if self.list_request.error.is_some()
-                    || matches!(self.list, ListState::Failed(_))
+                let list = if !self.list_request.loading
+                    && (self.list_request.error.is_some()
+                        || matches!(self.list, ListState::Failed(_)))
                 {
                     self.load_open_list(false)
                 } else {
                     ActionTask::none()
                 };
-                let search = if self.search_request.error.is_some() {
+                let search = if !self.search_request.loading && self.search_request.error.is_some()
+                {
                     self.load_search(false)
                 } else {
                     ActionTask::none()
@@ -1462,8 +1631,10 @@ impl State {
                     return ActionTask::none();
                 }
                 self.refreshing = false;
+                self.load_started = None;
                 match result {
                     Ok(loaded) => {
+                        self.review_read_ms = Some(crate::live_read::now_ms());
                         let unchanged_conversation = !self.force_conversation
                             && loaded.context.pending.is_none()
                             && self.discussion.has_conversation()
@@ -1487,7 +1658,7 @@ impl State {
                                 .polling_rate_limit(&target.repository.authority())
                                 .is_some()
                         }) {
-                            self.review_catch_up_owed = true;
+                            self.arm_review_catch_up(Instant::now());
                         }
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
@@ -1501,8 +1672,23 @@ impl State {
             Action::Refresh => self.refresh(),
             Action::RefreshIfDue(now) => self.refresh_if_due(now),
             Action::CatchUp => {
+                let now = Instant::now();
+                let (abandoned_review, abandoned_list, abandoned_search) =
+                    self.abandon_stuck_reads(now);
+                // Abandoning pre-sleep reads before marking catch-up lets wake
+                // or reconnect replace a hung pre-sleep read right away without
+                // leaving a spurious timeout banner visible while catching up.
+                if abandoned_review && self.read_error.as_deref() == Some(TIMED_OUT) {
+                    self.read_error = None;
+                }
+                if abandoned_list && self.list_request.error.as_deref() == Some(TIMED_OUT) {
+                    self.list_request.error = None;
+                }
+                if abandoned_search && self.search_request.error.as_deref() == Some(TIMED_OUT) {
+                    self.search_request.error = None;
+                }
                 self.mark_catch_up();
-                self.refresh_if_due(Instant::now())
+                self.refresh_if_due(now)
             }
             Action::Close => self.close(),
             Action::SelectFile(path) => {
@@ -1756,7 +1942,7 @@ impl State {
         };
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
             self.list_request.paused = true;
-            self.list_request.catch_up_owed = true;
+            self.list_request.arm_catch_up(Instant::now());
             if matches!(self.list, ListState::Ready(_)) {
                 self.list_request.error = Some(message);
             } else {
@@ -1805,7 +1991,7 @@ impl State {
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
             self.search_request.error = Some(message);
             self.search_request.paused = true;
-            self.search_request.catch_up_owed = true;
+            self.search_request.arm_catch_up(Instant::now());
             return ActionTask::none();
         }
         let cursor = if append { next } else { None };
@@ -1831,18 +2017,20 @@ impl State {
         let page = match result {
             Ok(page) => page,
             Err(message) => {
-                self.list_request.paused = false;
-                if self.source.as_ref().is_some_and(|source| {
+                let limited = self.source.as_ref().is_some_and(|source| {
                     self.api
                         .polling_rate_limit(&source.repository.authority())
                         .is_some()
-                }) {
-                    self.list_request.catch_up_owed = true;
+                });
+                self.list_request.paused = limited;
+                if limited {
+                    self.list_request.arm_catch_up(Instant::now());
                 }
                 if matches!(self.list, ListState::Ready(_)) {
                     self.list_request.error = Some(message);
                 } else {
                     self.list = ListState::Failed(message);
+                    self.list_request.error = None;
                 }
                 return ActionTask::none();
             }
@@ -1873,6 +2061,7 @@ impl State {
             })
             .collect();
         self.list = ListState::Ready(rows);
+        self.list_request.read_ms = Some(crate::live_read::now_ms());
         self.list_request.error = None;
         // A partial page cannot establish which PR refs are obsolete.
         if self.list_cursor.is_none() {
@@ -1887,14 +2076,15 @@ impl State {
         let page = match result {
             Ok(page) => page,
             Err(message) => {
-                self.search_request.error = Some(message);
-                self.search_request.paused = false;
-                if self.source.as_ref().is_some_and(|source| {
+                let limited = self.source.as_ref().is_some_and(|source| {
                     self.api
                         .polling_rate_limit(&source.repository.authority())
                         .is_some()
-                }) {
-                    self.search_request.catch_up_owed = true;
+                });
+                self.search_request.error = Some(message);
+                self.search_request.paused = limited;
+                if limited {
+                    self.search_request.arm_catch_up(Instant::now());
                 }
                 return;
             }
@@ -1913,6 +2103,7 @@ impl State {
             rows,
             cursor: page.next_cursor,
         });
+        self.search_request.read_ms = Some(crate::live_read::now_ms());
         self.search_request.error = None;
     }
 
@@ -2055,7 +2246,10 @@ impl State {
         self.notice_survives_load = None;
         self.viewed_after_load.clear();
         self.last_refresh = None;
+        self.load_started = None;
+        self.review_read_ms = None;
         self.review_catch_up_owed = false;
+        self.review_catch_up_due = None;
         self.target = None;
         self.load = LoadState::Idle;
         self.refreshing = false;
@@ -2083,7 +2277,46 @@ impl State {
         self.refresh_mode(true)
     }
 
+    /// Abandons any in-flight browser or review read that has hung past
+    /// [`crate::live_read::ABANDON_AFTER`] so Try again re-enables and later
+    /// cadence ticks can recover. Returns `(review, list, search)` flags for
+    /// which reads were abandoned.
+    fn abandon_stuck_reads(&mut self, now: Instant) -> (bool, bool, bool) {
+        if self.target.is_some() {
+            if (self.refreshing || self.load == LoadState::Loading)
+                && self.load_started.is_some_and(|at| {
+                    now.saturating_duration_since(at) >= crate::live_read::ABANDON_AFTER
+                })
+            {
+                self.cancellation.cancel();
+                self.cancellation = CancellationToken::new();
+                self.load_generation = self.load_generation.wrapping_add(1);
+                self.refreshing = false;
+                self.load_started = None;
+                self.review_catch_up_owed = false;
+                self.review_catch_up_due = None;
+                self.last_refresh = Some(now);
+                self.pages.hidden_reread = false;
+                if self.load == LoadState::Loading {
+                    self.load = LoadState::Failed(TIMED_OUT.into());
+                } else {
+                    self.read_error = Some(TIMED_OUT.into());
+                }
+                return (true, false, false);
+            }
+            return (false, false, false);
+        }
+        let abandoned_list = self.list_request.abandon_if_stuck(now);
+        if abandoned_list && !matches!(self.list, ListState::Ready(_)) {
+            self.list = ListState::Failed(TIMED_OUT.into());
+            self.list_request.error = None;
+        }
+        let abandoned_search = self.search_request.abandon_if_stuck(now);
+        (false, abandoned_list, abandoned_search)
+    }
+
     fn refresh_if_due(&mut self, now: Instant) -> ActionTask {
+        let _ = self.abandon_stuck_reads(now);
         if self.target.is_none()
             && self.source.as_ref().is_some_and(|source| {
                 self.api
@@ -2097,7 +2330,7 @@ impl State {
             } else {
                 ActionTask::none()
             };
-            let search = if self.search_request.due(now) {
+            let search = if self.search_refresh_eligible() && self.search_request.due(now) {
                 self.load_search(false)
             } else {
                 ActionTask::none()
@@ -2169,7 +2402,7 @@ impl State {
                 .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
                 .map(|limit| limit.to_string());
             if notice.is_some() {
-                self.review_catch_up_owed = true;
+                self.arm_review_catch_up(Instant::now());
             }
             match (&mut self.load, notice) {
                 (LoadState::Failed(message), Some(notice)) => *message = notice,
@@ -2191,8 +2424,11 @@ impl State {
         let Some(target) = self.target.clone() else {
             return ActionTask::none();
         };
-        self.last_refresh = Some(Instant::now());
+        let now = Instant::now();
+        self.last_refresh = Some(now);
+        self.load_started = Some(now);
         self.review_catch_up_owed = false;
+        self.review_catch_up_due = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pages.hidden_reread = true;
         self.viewed_after_load.clear();
@@ -2835,13 +3071,22 @@ impl State {
     }
 
     fn pane_notice(&self, modal_open: bool) -> Element<'_, Action> {
-        let retry = (!modal_open && !self.refreshing).then_some(Action::Refresh);
+        let retry = if self.refreshing || self.load == LoadState::Loading {
+            crate::live_read::Retry::Trying
+        } else if modal_open {
+            crate::live_read::Retry::Blocked
+        } else {
+            crate::live_read::Retry::Ready(Action::Refresh)
+        };
         let failure = match (&self.load, &self.read_error) {
             (LoadState::Failed(message), _) => {
                 Some(format!("Couldn’t load this pull request. {message}"))
             }
-            (LoadState::Ready, Some(message)) => Some(format!(
-                "Couldn’t read this pull request again; showing what was read before. {message}"
+            (LoadState::Ready, Some(message)) => Some(crate::live_read::stale_text(
+                "this pull request",
+                self.review_read_ms,
+                crate::live_read::now_ms(),
+                message,
             )),
             _ => None,
         };
@@ -2860,7 +3105,8 @@ impl State {
                 } else {
                     Self::notice_row(
                         caption,
-                        icon_button(Icon::Refresh, "Try again").on_press_maybe(retry),
+                        crate::ui_controls::button::quiet(retry.label())
+                            .on_press_maybe(retry.action()),
                     )
                 }
             })
@@ -3401,6 +3647,11 @@ impl State {
                 .padding(space::M)
                 .into();
         }
+        let host_limited = self.source.as_ref().is_some_and(|source| {
+            self.api
+                .polling_rate_limit(&source.repository.authority())
+                .is_some()
+        });
         let query = self.browser_query.trim().to_lowercase();
         let search = self.current_search();
         let mut browser_count = 0;
@@ -3419,9 +3670,16 @@ impl State {
                             .into(),
                     ])
                     // Paused, it lists them as soon as GitHub allows.
-                    .push_maybe((!self.list_request.paused).then(|| {
-                        crate::ui_controls::button::secondary("Try again")
-                            .on_press_maybe((!modal_open).then_some(Action::RetryBrowser))
+                    .push_maybe((!(self.list_request.paused || host_limited)).then(|| {
+                        let retry = if self.list_request.loading {
+                            crate::live_read::Retry::Trying
+                        } else if modal_open {
+                            crate::live_read::Retry::Blocked
+                        } else {
+                            crate::live_read::Retry::Ready(Action::RetryBrowser)
+                        };
+                        crate::ui_controls::button::secondary(retry.label())
+                            .on_press_maybe(retry.action())
                     }))
                     .spacing(space::S),
                 )
@@ -3598,30 +3856,63 @@ impl State {
         // The rows stay while a later read fails. The lists read again on
         // their own once GitHub allows it; Try again doesn't wait for the
         // cadence, and isn't offered while GitHub's pacing holds the read.
-        let list_error = self
-            .list_request
-            .error
-            .as_ref()
-            .map(|error| (error, self.list_request.paused));
-        let search_error = search_error.map(|error| (error, self.search_request.paused));
+        let list_paused = self.list_request.paused || host_limited;
+        let search_paused = self.search_request.paused || host_limited;
+        let now_ms = crate::live_read::now_ms();
+        let list_error = self.list_request.error.as_ref().map(|error| {
+            let text = if !list_paused && matches!(self.list, ListState::Ready(_)) {
+                Cow::Owned(crate::live_read::stale_text(
+                    "pull requests",
+                    self.list_request.read_ms,
+                    now_ms,
+                    error,
+                ))
+            } else {
+                Cow::Borrowed(error.as_str())
+            };
+            (text, list_paused)
+        });
+        let search_error = search_error.map(|error| {
+            let text = if !search_paused && search.is_some() {
+                Cow::Owned(crate::live_read::stale_text(
+                    "search results",
+                    self.search_request.read_ms,
+                    now_ms,
+                    error,
+                ))
+            } else {
+                Cow::Borrowed(error.as_str())
+            };
+            (text, search_paused)
+        });
         let read_errors: Vec<_> = list_error.into_iter().chain(search_error).collect();
         if !read_errors.is_empty() {
             let retrying = self.list_request.loading || self.search_request.loading;
             let retryable = read_errors.iter().any(|(_, paused)| !paused);
+            let retry = retryable.then_some(if retrying {
+                crate::live_read::Retry::Trying
+            } else if modal_open {
+                crate::live_read::Retry::Blocked
+            } else {
+                crate::live_read::Retry::Ready(Action::RetryBrowser)
+            });
             column = column.push(Self::browser_error(
-                read_errors
-                    .into_iter()
-                    .map(|(error, _)| Cow::Borrowed(error.as_str())),
-                retryable.then(|| (!modal_open && !retrying).then_some(Action::RetryBrowser)),
+                read_errors.into_iter().map(|(error, _)| error),
+                retry,
             ));
         }
         if let Some((number, error)) = &self.open_error {
-            column = column.push(Self::browser_error(
-                [Cow::Owned(format!("Couldn’t open #{number}. {error}"))],
-                Some((!modal_open).then_some(Action::BrowserFenced {
+            let retry = if modal_open {
+                crate::live_read::Retry::Blocked
+            } else {
+                crate::live_read::Retry::Ready(Action::BrowserFenced {
                     generation: self.browser_generation,
                     action: Box::new(Action::OpenNumber(*number)),
-                })),
+                })
+            };
+            column = column.push(Self::browser_error(
+                [Cow::Owned(format!("Couldn’t open #{number}. {error}"))],
+                Some(retry),
             ));
         }
         let (more, loading) = if query.is_empty() {
@@ -3643,11 +3934,11 @@ impl State {
 }
 
 impl State {
-    /// Why a browser read failed, with Try again when `retry` offers one,
-    /// enabled when it holds an action.
+    /// Why a browser read failed, with Try again / Trying again… when `retry`
+    /// offers one.
     fn browser_error<'a>(
         reasons: impl IntoIterator<Item = Cow<'a, str>>,
-        retry: Option<Option<Action>>,
+        retry: Option<crate::live_read::Retry<Action>>,
     ) -> Element<'a, Action> {
         let reasons = reasons.into_iter().map(|reason| {
             design::caption(reason)
@@ -3656,8 +3947,8 @@ impl State {
         });
         widget::container(
             widget::column::with_children(reasons.collect::<Vec<Element<'a, Action>>>())
-                .push_maybe(retry.map(|action| {
-                    crate::ui_controls::button::quiet("Try again").on_press_maybe(action)
+                .push_maybe(retry.map(|retry| {
+                    crate::ui_controls::button::quiet(retry.label()).on_press_maybe(retry.action())
                 }))
                 .spacing(space::XS),
         )
@@ -4660,6 +4951,7 @@ pub mod test_support {
         state.target = Some(target);
         state.load = LoadState::Ready;
         state.refreshing = false;
+        state.load_started = None;
         state.force_conversation = false;
         state.last_refresh = Some(Instant::now() - REVIEW_REFRESH_INTERVAL);
     }

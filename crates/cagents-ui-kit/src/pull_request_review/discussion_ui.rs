@@ -439,6 +439,7 @@ impl State {
         // A load started before this write must not install an older pending count.
         self.load_generation = self.load_generation.wrapping_add(1);
         self.refreshing = false;
+        self.load_started = None;
         self.discussion.loading = false;
         self.pages.loading = false;
         let generation = self.generation;
@@ -616,6 +617,7 @@ impl State {
                     return load;
                 }
                 self.refreshing = false;
+                self.load_started = None;
             }
             Action::AcknowledgeUnknown if !self.discussion.busy => {
                 self.discussion.unknown = None;

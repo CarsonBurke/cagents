@@ -635,6 +635,10 @@ impl GitHubReviewApi for DeviceReview {
     fn polling_rate_limit(&self, host: &str) -> Option<RateLimit> {
         self.paced(|| polling::rate_limit(host))
     }
+
+    fn polling_ready_at(&self, host: &str) -> Option<u64> {
+        self.paced(|| polling::ready_at(host))
+    }
 }
 
 impl PullRequestGit for DeviceReview {

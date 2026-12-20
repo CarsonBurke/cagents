@@ -147,6 +147,15 @@ pub(super) struct State {
     /// This is state, rather than a fresh `now + interval` in
     /// `subscription()`, so unrelated messages preserve the timer identity.
     reconciliation_due: Option<Instant>,
+    /// The earliest next refresh or stuck-read abandonment deadline across all
+    /// visible pull-request panes, translated once per update so unrelated
+    /// messages preserve the one-shot timer identity and rate-limited panes
+    /// wake once at reset instead of polling every 10s.
+    pull_requests_due: Option<Instant>,
+    /// The `pull_requests_due` instant last delivered by `Action::Tick`, used
+    /// to avoid reusing an already-finished one-shot subscription identity when
+    /// a wall-clock boundary race leaves a past deadline unchanged.
+    fired_pull_requests_due: Option<Instant>,
     schedule: ProjectSchedule,
     /// When, by Unix milliseconds, a pull request link next shows a state
     /// nothing has confirmed for too long.
@@ -406,6 +415,7 @@ impl State {
 
     fn reconciliation_tick_fired(&mut self) {
         self.reconciliation_due = None;
+        self.fired_pull_requests_due = self.pull_requests_due;
     }
 
     pub(super) fn schedule_remote_started(&mut self, project_id: ProjectId) {
@@ -746,6 +756,7 @@ impl Cagents {
         };
 
         include(self.refresh_ui.reconciliation_due);
+        include(self.refresh_ui.pull_requests_due);
 
         if crate::device::is_remote() {
             include(self.project_refresh_deadline(now, true));
@@ -777,10 +788,7 @@ impl Cagents {
             })
             || self.cards.iter().any(|(&card, runtime)| {
                 self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                    && matches!(
-                        runtime,
-                        CardRuntime::Repository(_) | CardRuntime::PullRequests(_)
-                    )
+                    && matches!(runtime, CardRuntime::Repository(_))
             })
             || (self.workspace_view_shown().is_some()
                 && self.refresh_ui.source_cancel.is_none()
@@ -817,6 +825,36 @@ impl Cagents {
         );
         let needed = self.reconciliation_refresh_needed();
         self.refresh_ui.reconcile_deadline(needed);
+        self.refresh_ui.pull_requests_due = if self.refresh_ui.watching()
+            && !self.modal_is_open()
+            && !self.window_exit.update_prepared
+        {
+            let mut earliest: Option<Instant> = None;
+            for (&card, runtime) in &mut self.cards {
+                if self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && let CardRuntime::PullRequests(pane) = runtime
+                    && let Some(due) = pane.review.next_refresh_at(now, wall_now)
+                {
+                    earliest = Some(earliest.map_or(due, |current| current.min(due)));
+                }
+            }
+            if earliest.is_some()
+                && earliest == self.refresh_ui.fired_pull_requests_due
+                && earliest.is_some_and(|due| due <= now)
+            {
+                // A finished RefreshDeadline(d) keeps its subscription identity;
+                // advance past an unchanged already-fired deadline so a wall-clock
+                // boundary race can never lose the wake.
+                earliest = Some(now + Duration::from_secs(1));
+            }
+            if earliest != self.refresh_ui.fired_pull_requests_due {
+                self.refresh_ui.fired_pull_requests_due = None;
+            }
+            earliest
+        } else {
+            self.refresh_ui.fired_pull_requests_due = None;
+            None
+        };
     }
 
     /// When a device project that lost the connection is next read: never
@@ -1475,6 +1513,8 @@ mod tests {
 
     #[test]
     fn visible_pull_request_pane_gets_its_own_refresh_deadline() {
+        let host = "pr-exact-deadline-app.invalid";
+        let repo = GitHubRepoKey::new(host, None, "o", "r").unwrap();
         let (mut app, project) = super::super::tests::pull_request_test_app(&[]);
         app.active_workspace = Some("/repo".into());
         let (browser, _) = app.add_pull_requests_card("/repo".into());
@@ -1488,11 +1528,97 @@ mod tests {
         app.refresh_ui.focused = true;
         let now = Instant::now();
         app.refresh_ui.schedule.started(project, now);
-        app.sync_refresh_reconciliation_deadline();
 
+        // Before a GitHub source is bound, the visible PR pane does not arm
+        // either a 10s reconciliation busy-poll or a PR timer.
+        drop(app.apply_pull_request_review(browser, pull_request_review::Action::SetSource(None)));
+        app.sync_refresh_reconciliation_deadline();
+        assert!(app.refresh_ui.reconciliation_due.is_none());
+        assert!(app.refresh_ui.pull_requests_due.is_none());
+
+        // Bind a source and settle its initial list load: the pane schedules
+        // its exact 30s cadence (not 10s) with stable subscription identity.
+        drop(app.apply_pull_request_review(
+            browser,
+            pull_request_review::Action::SetSource(Some(pull_request_review::ReviewSource {
+                repository: repo,
+                worktree: "/repo".into(),
+            })),
+        ));
+        let reply = if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser) {
+            pull_request_review::test_support::browser_reply(
+                &mut pane.review,
+                0,
+                Ok(crate::github::PullRequestPage {
+                    pull_requests: Vec::new(),
+                    next_cursor: None,
+                }),
+            )
+        } else {
+            panic!("expected pull request pane");
+        };
+        drop(app.apply_pull_request_review(browser, reply));
+        app.sync_refresh_reconciliation_deadline();
+        assert!(app.refresh_ui.reconciliation_due.is_none());
+        let due = app
+            .refresh_ui
+            .pull_requests_due
+            .expect("exact PR cadence deadline");
         assert!(
-            app.refresh_deadline(Instant::now())
-                .is_some_and(|deadline| deadline <= Instant::now() + RECONCILIATION_RETRY)
+            due > Instant::now() + RECONCILIATION_RETRY
+                && due <= Instant::now() + Duration::from_secs(31),
+            "PR pane wakes at 30s cadence instead of 10s reconciliation: {due:?}"
+        );
+        let before_ids = recipe_identities(app.refresh_subscription());
+        app.sync_refresh_reconciliation_deadline();
+        assert_eq!(
+            recipe_identities(app.refresh_subscription()),
+            before_ids,
+            "unrelated updates preserve the PR refresh timer identity"
+        );
+
+        // If a Tick fires for an already-past PR deadline and a wall-clock
+        // boundary race leaves the pane reporting the exact same past Instant,
+        // sync_refresh_reconciliation_deadline advances it so the one-shot
+        // subscription identity never stalls forever.
+        if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser) {
+            pane.review.mark_catch_up();
+        }
+        app.sync_refresh_reconciliation_deadline();
+        let fired = app
+            .refresh_ui
+            .pull_requests_due
+            .expect("catch-up deadline armed");
+        let fired_ids = recipe_identities(app.refresh_subscription());
+        // Simulate Tick firing while refresh_if_due deferred at a 1ms boundary.
+        app.refresh_ui.reconciliation_tick_fired();
+        app.sync_refresh_reconciliation_deadline();
+        let next_due = app
+            .refresh_ui
+            .pull_requests_due
+            .expect("advanced deadline after fired past wake");
+        assert!(
+            next_due > fired,
+            "finished past PR deadline must advance: {next_due:?} vs {fired:?}"
+        );
+        assert_ne!(
+            recipe_identities(app.refresh_subscription()),
+            fired_ids,
+            "finished past PR deadline must never keep the same one-shot identity"
+        );
+
+        // During a 5-minute GitHub rate limit, the PR pane sleeps straight to
+        // reset (1 wake instead of 30 wakes).
+        let reset = crate::github::polling::now() + 300;
+        crate::github::polling::pause(host, crate::github::polling::RateLimit::secondary(reset));
+        app.sync_refresh_reconciliation_deadline();
+        let paused_due = app
+            .refresh_ui
+            .pull_requests_due
+            .expect("cooldown wake scheduled");
+        assert!(
+            paused_due >= Instant::now() + Duration::from_secs(295),
+            "rate-limited PR pane sleeps until reset: {paused_due:?}"
         );
     }
 

@@ -363,7 +363,7 @@ impl<Message> Retry<Message> {
 
 /// The words of [`stale_notice`]: how old the data shown is, then why it
 /// could not be updated.
-fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> String {
+pub fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> String {
     let shown = match read_ms {
         // Within the first minute, "just now" would read as current beside
         // a failure; say how recent it is instead.

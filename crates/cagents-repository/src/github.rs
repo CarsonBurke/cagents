@@ -1363,6 +1363,13 @@ pub trait GitHubReviewApi: Send + Sync {
     fn polling_rate_limit(&self, host: &str) -> Option<polling::RateLimit> {
         polling::rate_limit(host)
     }
+
+    /// The next wall-clock instant (epoch seconds) when an automatic read of
+    /// `host` may run, including transient-failure backoff and rate-limit
+    /// pauses, as [`polling::ready_at`] answers for this computer's gh.
+    fn polling_ready_at(&self, host: &str) -> Option<u64> {
+        polling::ready_at(host)
+    }
 }
 
 #[derive(Debug, Clone, Error)]
