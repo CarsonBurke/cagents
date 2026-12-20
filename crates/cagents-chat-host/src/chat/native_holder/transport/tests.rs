@@ -2376,3 +2376,127 @@ fn subreaper_close_reaps_tools_that_left_the_original_group() {
         Some(libc::ECHILD)
     );
 }
+
+#[test]
+fn send_and_receive_handle_would_block_and_report_clean_timeout() {
+    fn shrink_socket_buffers(reader: &UnixStream, writer: &UnixStream) {
+        let size: libc::c_int = 4096;
+        // SAFETY: valid owned fds and initialized c_int buffer.
+        unsafe {
+            libc::setsockopt(
+                writer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                reader.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    fn saturate_nonblocking_writer(writer: &UnixStream) {
+        writer.set_nonblocking(true).unwrap();
+        for chunk_len in [4096_usize, 256, 1] {
+            let chunk = vec![0_u8; chunk_len];
+            loop {
+                match (&*writer).write(&chunk) {
+                    Ok(0) => panic!("socket unexpectedly closed while saturating buffer"),
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("unexpected write error while saturating buffer: {error}"),
+                }
+            }
+        }
+    }
+
+    // 1. Expired SO_RCVTIMEO (EAGAIN / WouldBlock) and Duration::ZERO both map
+    //    cleanly to a timeout error instead of os error 11 or InvalidInput.
+    let (reader, _writer) = UnixStream::pair().unwrap();
+    let err = match receive::<Report>(&reader, Duration::from_millis(30)) {
+        Err(err) => err,
+        Ok(_) => panic!("expected read timeout error"),
+    };
+    assert_eq!(err, "Native holder read timed out");
+    let zero_read = match receive::<Report>(&reader, Duration::ZERO) {
+        Err(err) => err,
+        Ok(_) => panic!("expected zero-duration read timeout"),
+    };
+    assert_eq!(zero_read, "Native holder read timed out");
+    let zero_write = send(&_writer, &Report::Confirmed, Duration::ZERO).unwrap_err();
+    assert_eq!(zero_write, "Native holder write timed out");
+
+    // 2. Peer close (POLLHUP) during receive returns Ok(None) cleanly without spinning.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(writer);
+    });
+    assert!(
+        receive::<Report>(&reader, crate::test_timing::EVENTUALLY)
+            .unwrap()
+            .is_none()
+    );
+    closer.join().unwrap();
+
+    // 3. On a nonblocking stream, WouldBlock before deadline waits for socket
+    //    readability and completes once the reply arrives.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        send(&writer, &Report::Confirmed, crate::test_timing::EVENTUALLY).unwrap();
+    });
+    let reply: Option<Report> = receive(&reader, crate::test_timing::EVENTUALLY).unwrap();
+    assert!(matches!(reply, Some(Report::Confirmed)));
+    sender.join().unwrap();
+
+    // 4. Saturated nonblocking write retries through WouldBlock when the peer
+    //    drains (using shrunk socket buffers to guarantee WouldBlock).
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    shrink_socket_buffers(&reader, &writer);
+    writer.set_nonblocking(true).unwrap();
+    let payload = Report::Failed("x".repeat(256 * 1024));
+    let drain_reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        let mut sink = [0_u8; 8 * 1024];
+        while let Ok(n) = reader.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    send(&writer, &payload, crate::test_timing::EVENTUALLY).unwrap();
+    drop(writer);
+    drain_reader.join().unwrap();
+
+    // 5. Saturated write reports a clean write timeout on both nonblocking and
+    //    blocking (SO_SNDTIMEO) sockets, and returns an error cleanly on peer close.
+    let (stalled_reader, stalled_writer) = UnixStream::pair().unwrap();
+    shrink_socket_buffers(&stalled_reader, &stalled_writer);
+    saturate_nonblocking_writer(&stalled_writer);
+    let nonblocking_write_err =
+        send(&stalled_writer, &payload, Duration::from_millis(30)).unwrap_err();
+    assert_eq!(nonblocking_write_err, "Native holder write timed out");
+
+    stalled_writer.set_nonblocking(false).unwrap();
+    let blocking_write_err =
+        send(&stalled_writer, &payload, Duration::from_millis(30)).unwrap_err();
+    assert_eq!(blocking_write_err, "Native holder write timed out");
+
+    drop(stalled_reader);
+    let closed_write_err = send(
+        &stalled_writer,
+        &Report::Confirmed,
+        crate::test_timing::EVENTUALLY,
+    )
+    .unwrap_err();
+    assert_ne!(closed_write_err, "Native holder write timed out");
+}
