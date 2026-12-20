@@ -2498,18 +2498,21 @@ impl Cagents {
                     Task::batch([promoted, self.open_link(url), reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
-                    self.status = Some(TransientNotice::error(failure.to_string()));
+                    self.status = Some(super::pull_request_cards::not_created_notice(&failure));
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "pull request outcome is unknown; reconcile before retrying: {failure}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::warning(
+                            super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN,
+                        )
+                        .with_cause(failure),
+                    );
                     dialog.retry_confirmation = Some(false);
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
-                Err(error) => {
-                    self.status = Some(TransientNotice::error(error));
+                Err(not_sent) => {
+                    self.status = Some(not_sent.notice());
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
             },

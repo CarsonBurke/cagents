@@ -784,13 +784,7 @@ impl Cagents {
             .into_iter()
             .map(|card| {
                 self.acknowledge_card_notices(card);
-                if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
-                    && let Err(error) = handle.acknowledge_updates()
-                {
-                    self.status = Some(TransientNotice::error(format!(
-                        "Could not acknowledge terminal output: {error}"
-                    )));
-                }
+                self.acknowledge_terminal_output(card);
                 self.acknowledge_chat_updates(card)
             })
             .collect();
@@ -817,16 +811,32 @@ impl Cagents {
             return Task::none();
         }
         self.read_card_update(card);
-        if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
-            && let Err(error) = handle.acknowledge_updates()
-        {
-            self.status = Some(TransientNotice::error(format!(
-                "Could not acknowledge terminal output: {error}"
-            )));
-        }
+        self.acknowledge_terminal_output(card);
         if acknowledge_notices {
             self.acknowledge_card_notices(card);
         }
         self.acknowledge_chat_updates(card)
+    }
+
+    /// Tells `card`'s terminal that its new output has been seen. Failing
+    /// that only means the pane may show as unread again.
+    fn acknowledge_terminal_output(&mut self, card: CardId) {
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
+            return;
+        };
+        let key = NoticeKey::Terminal(card, TerminalTopic::Unread);
+        match handle.acknowledge_updates() {
+            Ok(()) => self.resolve_notice(key),
+            Err(error) => {
+                self.status = Some(
+                    TransientNotice::warning(format!(
+                        "Couldn't mark {}'s new output as read, so it may show as unread again.",
+                        self.terminal_notice_pane(card)
+                    ))
+                    .with_cause(error)
+                    .with_key(key),
+                );
+            }
+        }
     }
 }

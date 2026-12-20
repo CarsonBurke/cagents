@@ -233,6 +233,7 @@ impl Cagents {
                     | NoticeKey::ChatClose(card)
                     | NoticeKey::CloseKept(card)
                     | NoticeKey::Terminal(card, _)
+                    | NoticeKey::PaneUnload(card)
                     | NoticeKey::TerminalStart(card)
                     | NoticeKey::TerminalSave(card, _)),
                 ) if self

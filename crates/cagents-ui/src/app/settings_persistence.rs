@@ -478,14 +478,32 @@ impl Cagents {
 
     pub(super) fn apply_terminal_theme(&mut self, theme: crate::terminal::TerminalTheme) {
         let minimum_contrast = self.settings.terminal_minimum_contrast;
-        for runtime in self.cards.values() {
-            if let CardRuntime::Terminal(surface) = runtime
-                && let Err(error) = surface.set_theme(theme, minimum_contrast)
-            {
-                self.status = Some(TransientNotice::error(format!(
-                    "Could not apply terminal theme: {error}"
-                )));
+        // One report however many terminals refused it, naming the pane
+        // when only one did. This pass's outcome replaces every earlier
+        // report: a pane it reached is fine, and the panes it didn't are
+        // named again, or summed up, below.
+        let mut refused = Vec::new();
+        let mut first_error = None;
+        for (card, runtime) in &self.cards {
+            if let CardRuntime::Terminal(surface) = runtime {
+                self.notices
+                    .resolve(NoticeKey::Terminal(*card, TerminalTopic::Theme));
+                if let Err(error) = surface.set_theme(theme, minimum_contrast) {
+                    refused.push(*card);
+                    first_error.get_or_insert(error);
+                }
             }
+        }
+        self.resolve_notice(NoticeKey::TerminalThemes);
+        if let Some(error) = first_error {
+            let pane = match refused.as_slice() {
+                [card] => Some((*card, self.terminal_notice_pane(*card))),
+                _ => None,
+            };
+            self.status = Some(terminal_theme_failure(
+                pane.as_ref().map(|(card, pane)| (*card, pane.as_str())),
+                error,
+            ));
         }
     }
 
@@ -992,9 +1010,60 @@ impl Cagents {
     }
 }
 
+/// A terminal theme that didn't reach one pane, named with its card, or some
+/// terminals when it is `None`. The terminal keeps the colors it had. A
+/// single pane's report is filed under it, so the theme reaching it later, or
+/// the pane closing, withdraws it; the summary of several is filed under
+/// [`NoticeKey::TerminalThemes`], which the next theme applied replaces.
+pub(super) fn terminal_theme_failure(
+    pane: Option<(CardId, &str)>,
+    cause: impl std::fmt::Display,
+) -> TransientNotice {
+    let (subject, outcome) = match pane {
+        Some((_, pane)) => (pane, "it keeps its previous colors"),
+        None => ("some terminals", "they keep their previous colors"),
+    };
+    let notice = TransientNotice::failure(
+        format!("Couldn't apply the terminal theme to {subject}, so {outcome}."),
+        cause,
+    );
+    notice.with_key(match pane {
+        Some((card, _)) => NoticeKey::Terminal(card, TerminalTopic::Theme),
+        None => NoticeKey::TerminalThemes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A theme that didn't reach a terminal names it when it is one, keeps
+    /// the client's error beneath, and is filed under that pane.
+    #[test]
+    fn a_refused_terminal_theme_names_the_pane_and_how_to_retry() {
+        let card = CardId::new();
+        let notice =
+            terminal_theme_failure(Some((card, "“Terminal 2”")), "terminal worker has closed");
+        assert_eq!(
+            notice.message,
+            "Couldn't apply the terminal theme to “Terminal 2”, so it keeps its previous colors."
+        );
+        assert_eq!(
+            notice.key,
+            Some(NoticeKey::Terminal(card, TerminalTopic::Theme))
+        );
+        assert_eq!(
+            notice.details.as_deref(),
+            Some("terminal worker has closed")
+        );
+        let several = terminal_theme_failure(None, "x");
+        assert!(
+            several
+                .message
+                .contains("some terminals, so they keep their previous colors")
+        );
+        assert_eq!(several.key, Some(NoticeKey::TerminalThemes));
+    }
 
     #[test]
     fn settings_persistence_state_tracks_monotonic_generations_and_reset_cleanup() {

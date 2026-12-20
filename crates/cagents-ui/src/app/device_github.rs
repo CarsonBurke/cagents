@@ -348,7 +348,7 @@ impl Cagents {
 /// [`Cagents::device_pull_request`] asks.
 pub(super) fn create_on_device(
     request: RepositoryRequest,
-) -> Result<crate::github::PullRequestCreationOutcome, String> {
+) -> Result<crate::github::PullRequestCreationOutcome, PullRequestNotSent> {
     device_creation(
         cagents_source_control::answer_repository(request, &CancellationToken::default()),
         crate::device::selected().map(|device| device.name.as_str()),
@@ -357,29 +357,37 @@ pub(super) fn create_on_device(
 
 /// What the device said of a pull request it was asked to create. A device
 /// too old to be asked says it should be updated. Any other failure to get
-/// its answer, such as the connection dropping or the wait running out, may
-/// have come after its gh created the pull request, so the outcome is
-/// unknown and the dialog asks before trying again, rather than inviting a
-/// duplicate.
+/// its answer, such as the connection dropping or the wait running out, or
+/// an answer to some other question, may have come after its gh created the
+/// pull request, so the outcome is unknown and the dialog asks before trying
+/// again, rather than inviting a duplicate.
 fn device_creation(
     answer: Result<crate::repository::RepositoryReply, String>,
     device: Option<&str>,
-) -> Result<crate::github::PullRequestCreationOutcome, String> {
-    match answer {
-        Ok(reply) => reply.into_pull_request_created(),
-        Err(error) if cagents_source_control::predates_request(&error) => Err(outdated(device)),
-        Err(error) => Ok(crate::github::PullRequestCreationOutcome::OutcomeUnknown {
-            failure: crate::process::process_failure(
-                &crate::process::CommandSpec::new("gh"),
-                crate::process::ProcessFailureKind::Io,
-                &format!(
-                    "{} didn't answer whether it created the pull request ({error}). Check GitHub before trying again",
-                    device.unwrap_or("The device")
-                ),
-                true,
+) -> Result<crate::github::PullRequestCreationOutcome, PullRequestNotSent> {
+    let error = match answer {
+        Ok(crate::repository::RepositoryReply::PullRequestCreated(outcome)) => {
+            return outcome.map_err(PullRequestNotSent::Refused);
+        }
+        Ok(_) => "it answered a different request".to_owned(),
+        Err(error) if cagents_source_control::predates_request(&error) => {
+            return Err(PullRequestNotSent::DeviceOutdated(
+                device.map(str::to_owned),
+            ));
+        }
+        Err(error) => error,
+    };
+    Ok(crate::github::PullRequestCreationOutcome::OutcomeUnknown {
+        failure: crate::process::process_failure(
+            &crate::process::CommandSpec::new("gh"),
+            crate::process::ProcessFailureKind::Io,
+            &format!(
+                "{} didn't answer whether it created the pull request ({error}). Check GitHub before trying again",
+                device.unwrap_or("The device")
             ),
-        }),
-    }
+            true,
+        ),
+    })
 }
 
 #[cfg(test)]

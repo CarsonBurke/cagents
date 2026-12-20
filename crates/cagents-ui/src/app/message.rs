@@ -611,7 +611,7 @@ pub enum Message {
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
         generation: u64,
-        result: Result<PullRequestCreationOutcome, String>,
+        result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
     RestorePullRequestDialog {
         dialog: PullRequestDialog,

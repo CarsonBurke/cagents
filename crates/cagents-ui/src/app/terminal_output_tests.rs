@@ -1217,6 +1217,14 @@ fn terminal_copy_failure_clears_only_its_own_request() {
             }
             reset();
             deliver_control_failure(&mut app, card, &peer, "fixture copy refused");
+            // The terminal's own refusal stays beneath a plain headline.
+            assert!(
+                !worker_failure
+                    || app.notices.entries.iter().any(|entry| {
+                        entry.notice.message.starts_with("Couldn't copy from")
+                            && entry.notice.details.as_deref() == Some("fixture copy refused")
+                    })
+            );
             assert_eq!(
                 app.terminal_ui.find[&card]
                     .pending_copy

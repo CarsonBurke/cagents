@@ -102,6 +102,12 @@ pub(super) enum NoticeKey {
     /// The pane closing, or its terminal starting or reconnecting, withdraws
     /// it.
     Terminal(CardId, TerminalTopic),
+    /// Several terminals the last terminal theme didn't reach. The next
+    /// theme applied replaces it.
+    TerminalThemes,
+    /// Unloading this pane while it was out of view, which failed. Showing
+    /// the pane again, a later unload, or the pane closing withdraws it.
+    PaneUnload(CardId),
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]
     BrowserUnavailable,
@@ -170,10 +176,22 @@ pub(super) enum TerminalTopic {
     Output,
     /// Input, pastes, drops, copies and searches it refused or held back.
     Input,
+    /// The terminal theme, which didn't reach it. Applying a theme to it
+    /// again withdraws it.
+    Theme,
+    /// Marking its new output as read, which failed. A later success
+    /// withdraws it.
+    Unread,
 }
 
 impl TerminalTopic {
-    pub(super) const ALL: [Self; 3] = [Self::Runtime, Self::Output, Self::Input];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Runtime,
+        Self::Output,
+        Self::Input,
+        Self::Theme,
+        Self::Unread,
+    ];
 }
 
 /// Why a [`NoticeKey::CloseKept`] notice is currently standing. When the
@@ -524,10 +542,13 @@ impl SaveHealthState {
     }
 }
 
+/// The daemon hasn't yet heard that this window saved terminals it started.
+/// Nothing is lost: the window tells it again once saving works.
 pub(super) fn terminal_handoff_pending_notice(error: String) -> TransientNotice {
-    TransientNotice::error(format!(
-        "Terminal handoff acknowledgement is pending; it will retry after saving recovers or the window refreshes: {error}"
-    ))
+    TransientNotice::warning(
+        "This window couldn't yet confirm that it saved its new terminals. It will try again once saving works.",
+    )
+    .with_cause(error)
 }
 
 /// A card the window's saved state could not restore. The notice stands until

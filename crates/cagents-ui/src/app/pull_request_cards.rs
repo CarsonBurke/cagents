@@ -542,7 +542,7 @@ impl Cagents {
             // Kept, not discarded: the description is the longest thing
             // the user types anywhere in the application, and a rejected
             // title is no reason to take it away from them.
-            self.status = Some(TransientNotice::error(error.to_string()));
+            self.status = Some(pull_request_refused(&error));
             self.dialogs.pull_request = Some(dialog);
             return iced::widget::operation::focus(pull_request_dialog_focus_id())
                 .map(cosmic::Action::App);
@@ -570,25 +570,184 @@ impl Cagents {
             None
         };
         cosmic::task::future(async move {
-            let mut dialog = dialog;
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
+                // gh never ran: every failure after it starts is an outcome.
                 None => GitHubService::system("gh")
                     .create(&request, &CancellationToken::default())
-                    .map_err(|error| error.to_string()),
+                    .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
             })
-            .await
-            .map_err(|error| {
-                // A worker panic does not prove that gh made no mutation.
-                dialog.retry_confirmation = Some(false);
-                format!("pull request creator join failed: {error}")
-            })
-            .and_then(|result| result);
+            .await;
+            let result = joined_creation(result);
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
                 generation,
                 result,
             }
         })
+    }
+}
+
+/// Why a pull request was never sent to GitHub, so creating it again can't
+/// make a second one. Anything that may have reached GitHub is a
+/// [`PullRequestCreationOutcome::OutcomeUnknown`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRequestNotSent {
+    /// What refused it before it reached GitHub, such as a rate limit.
+    Refused(String),
+    /// The device whose checkout it is runs a cagents too old to be asked;
+    /// its name, when the window knows it.
+    DeviceOutdated(Option<String>),
+}
+
+impl PullRequestNotSent {
+    /// What happened and what to do, with what refused it beneath. The
+    /// dialog comes back with everything typed into it.
+    pub(super) fn notice(self) -> TransientNotice {
+        match self {
+            Self::Refused(cause) => TransientNotice::failure(
+                "Couldn't create the pull request. Your title and description are kept, so you can try again.",
+                cause,
+            ),
+            Self::DeviceOutdated(device) => {
+                let device = device.as_deref().unwrap_or("The device this project is on");
+                TransientNotice::error(format!(
+                    "{device} has an older cagents that can't create pull requests from here. Update it, then try again."
+                ))
+            }
+        }
+    }
+}
+
+/// What `gh` said when it created no pull request. Exit status 4 is how it
+/// says it isn't signed in, which only signing in fixes.
+pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> TransientNotice {
+    if failure.exit_code == Some(4) {
+        TransientNotice::failure(
+            "Couldn't create the pull request because the GitHub CLI isn't signed in. Run gh auth login, then try again. Your title and description are kept.",
+            failure,
+        )
+    } else {
+        PullRequestNotSent::Refused(failure.to_string()).notice()
+    }
+}
+
+/// The creator's result once its worker is joined. A worker that panicked
+/// doesn't prove that gh made no mutation, so its outcome is unknown.
+fn joined_creation(
+    joined: Result<Result<PullRequestCreationOutcome, PullRequestNotSent>, impl std::fmt::Display>,
+) -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
+    joined.unwrap_or_else(|error| {
+        Ok(PullRequestCreationOutcome::OutcomeUnknown {
+            failure: crate::process::process_failure(
+                &crate::process::CommandSpec::new("gh"),
+                crate::process::ProcessFailureKind::Io,
+                &format!("pull request creator join failed: {error}"),
+                true,
+            ),
+        })
+    })
+}
+
+/// What a pull request whose creation may have reached GitHub says: check
+/// before creating it again, so it isn't created twice.
+pub(super) const PULL_REQUEST_OUTCOME_UNKNOWN: &str = "GitHub may or may not have created the pull request. Check GitHub before creating it again, so it isn't created twice.";
+
+/// A pull request the dialog can't send as written: what to change, with the
+/// check that refused it beneath.
+fn pull_request_refused(error: &crate::github_identity::GitHubValidationError) -> TransientNotice {
+    use crate::github_identity::GitHubValidationError;
+    let message = match error {
+        GitHubValidationError::InvalidField { field: "title", .. } => {
+            "The pull request needs a title on a single line, without special characters."
+        }
+        GitHubValidationError::InvalidField { field: "body", .. } => {
+            "The description contains a character GitHub can't take. Remove it and try again."
+        }
+        GitHubValidationError::InvalidField {
+            field: "base" | "head",
+            ..
+        } => "The pull request's branches can't be used. Choose its branches again.",
+        _ => {
+            "This project's GitHub details can't be used. Refresh, then reopen Create pull request."
+        }
+    };
+    TransientNotice::failure(message, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pull request the dialog can't send says what to change; the check's
+    /// field name stays in the details.
+    #[test]
+    fn a_refused_pull_request_says_what_to_change() {
+        let error = crate::github_identity::GitHubValidationError::InvalidField {
+            field: "title",
+            reason: "must be non-empty and contain no control characters".into(),
+        };
+        let notice = pull_request_refused(&error);
+        assert_eq!(
+            notice.message,
+            "The pull request needs a title on a single line, without special characters."
+        );
+        assert_eq!(notice.details, Some(error.to_string()));
+    }
+
+    /// A creator that died may already have run gh, so creating the pull
+    /// request again is something to check first, not to invite.
+    #[test]
+    fn a_failed_creator_leaves_the_outcome_unknown() {
+        match joined_creation(Err("task 7 panicked")) {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
+                assert!(failure.started);
+                assert!(failure.to_string().contains("task 7 panicked"), "{failure}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Only what never reached GitHub invites trying again; an outdated
+    /// device leads with updating it.
+    #[test]
+    fn a_pull_request_that_was_never_sent_says_what_to_do() {
+        let refused = PullRequestNotSent::Refused("rate limited until 12:00".into()).notice();
+        assert!(
+            refused.message.ends_with("so you can try again."),
+            "{}",
+            refused.message
+        );
+        assert_eq!(refused.details.as_deref(), Some("rate limited until 12:00"));
+
+        let mut signed_out = crate::process::process_failure(
+            &crate::process::CommandSpec::new("gh"),
+            crate::process::ProcessFailureKind::Exit,
+            "authentication required",
+            true,
+        );
+        signed_out.exit_code = Some(4);
+        let signed_out = not_created_notice(&signed_out);
+        assert!(
+            signed_out.message.contains("Run gh auth login"),
+            "{}",
+            signed_out.message
+        );
+        assert!(
+            !not_created_notice(&crate::process::process_failure(
+                &crate::process::CommandSpec::new("gh"),
+                crate::process::ProcessFailureKind::Spawn,
+                "gh not found",
+                false,
+            ))
+            .message
+            .contains("gh auth login")
+        );
+
+        let outdated = PullRequestNotSent::DeviceOutdated(None).notice();
+        assert_eq!(
+            outdated.message,
+            "The device this project is on has an older cagents that can't create pull requests from here. Update it, then try again."
+        );
     }
 }

@@ -697,11 +697,12 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .contains_key(&accepted.id)
     );
     assert_eq!(app.terminal_recovery.pending_handoffs.len(), 3);
+    // The receipt's own error stays beneath the notice's headline.
     let notices = app
         .notices
         .entries
         .iter()
-        .map(|entry| entry.notice.message.as_str())
+        .filter_map(|entry| entry.notice.details.as_deref())
         .collect::<Vec<_>>();
     assert!(
         notices
@@ -754,12 +755,13 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         .insert(terminal.id, terminal.clone());
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 0);
-    assert!(
-        app.notices
-            .entries
-            .iter()
-            .any(|entry| entry.notice.message.contains("session flush: refused"))
-    );
+    assert!(app.notices.entries.iter().any(|entry| {
+        entry
+            .notice
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains("session flush: refused"))
+    }));
 
     // The report names no pane or storage detail, and is withdrawn as soon
     // as a flush saves the return, even if the daemon refuses the receipt.
@@ -5084,12 +5086,17 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
 
 /// Both ways a pull request creation fails: `gh` reports it, or the
 /// creator itself errors.
-fn pull_request_failures() -> [Result<PullRequestCreationOutcome, String>; 2] {
-    [not_created(), Err("pull request creator failed".into())]
+fn pull_request_failures() -> [Result<PullRequestCreationOutcome, PullRequestNotSent>; 2] {
+    [
+        not_created(),
+        Err(PullRequestNotSent::Refused(
+            "pull request creator failed".into(),
+        )),
+    ]
 }
 
 /// `gh` exited 4 without creating the pull request.
-fn not_created() -> Result<PullRequestCreationOutcome, String> {
+fn not_created() -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
     Ok(PullRequestCreationOutcome::NotCreated {
         failure: pull_request_test_failure(4),
     })
@@ -5109,7 +5116,7 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
-    result: Result<PullRequestCreationOutcome, String>,
+    result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),

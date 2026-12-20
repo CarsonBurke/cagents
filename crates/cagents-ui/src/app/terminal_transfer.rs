@@ -17,7 +17,34 @@ pub(super) struct Transfer {
     card: CardId,
     input: Option<PendingInput>,
     cancellation: Arc<Cancellation>,
-    label: &'static str,
+    source: TransferSource,
+}
+
+/// What the reader did that a transfer delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferSource {
+    PastedImage,
+    CopiedFiles,
+    DroppedFiles,
+}
+
+impl TransferSource {
+    /// How the transfer's notices name what it sends.
+    fn label(self) -> &'static str {
+        match self {
+            Self::PastedImage => "the pasted image",
+            Self::CopiedFiles => "the copied files",
+            Self::DroppedFiles => "the dropped files",
+        }
+    }
+
+    /// The request a terminal refusing its delivery refused.
+    fn request(self) -> TerminalRequest {
+        match self {
+            Self::PastedImage | Self::CopiedFiles => TerminalRequest::Paste,
+            Self::DroppedFiles => TerminalRequest::Drop,
+        }
+    }
 }
 
 impl Transfer {
@@ -51,9 +78,18 @@ pub enum Action {
     },
     Kept {
         id: uuid::Uuid,
-        result: Result<String, String>,
+        result: Result<String, TransferFailure>,
         note: Option<String>,
     },
+}
+
+/// Why a transfer sent nothing.
+#[derive(Clone, Debug)]
+pub enum TransferFailure {
+    /// A sentence written for the reader: this pane can't take it.
+    Refused(String),
+    /// What the copy or upload itself reported.
+    Failed(String),
 }
 
 impl Action {
@@ -156,7 +192,7 @@ impl Cagents {
                 ClipboardPaste::Requested { input, key: None },
             )),
             Err(error) => {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_terminal_request_failure(card, TerminalRequest::Paste, error);
                 Task::none()
             }
         }
@@ -180,7 +216,7 @@ impl Cagents {
     fn refuse_transfer(&mut self, id: uuid::Uuid, reason: String) -> Task<Message> {
         self.handle_terminal_transfer(Action::Kept {
             id,
-            result: Err(reason),
+            result: Err(TransferFailure::Refused(reason)),
             note: None,
         })
     }
@@ -189,7 +225,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         input: PendingInput,
-        label: &'static str,
+        source: TransferSource,
     ) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         self.terminal_ui.transfers.insert(
@@ -198,7 +234,7 @@ impl Cagents {
                 card,
                 input: Some(input),
                 cancellation: Arc::default(),
-                label,
+                source,
             },
         );
         id
@@ -245,7 +281,7 @@ impl Cagents {
                 let remote = self
                     .card_endpoint(card)
                     .map_or(true, |endpoint| endpoint.is_remote());
-                let id = self.begin_transfer(card, input, "the pasted image");
+                let id = self.begin_transfer(card, input, TransferSource::PastedImage);
                 read_clipboard(remote, key.is_none()).map(move |contents| {
                     cosmic::Action::App(Message::TerminalTransfer(Action::Read {
                         id,
@@ -280,7 +316,7 @@ impl Cagents {
                         })
                     }
                     Ok(Some(Clipboard::Files(dropped))) => {
-                        self.transfer_files(id, dropped, "the copied files")
+                        self.transfer_files(id, dropped, TransferSource::CopiedFiles)
                     }
                     Ok(Some(Clipboard::Text(text))) => {
                         let transfer = self
@@ -302,7 +338,11 @@ impl Cagents {
                             }
                             ControlFlow::Break(task) => {
                                 input.discard_following();
-                                self.report_terminal_input(input.release());
+                                self.report_terminal_input(
+                                    card,
+                                    TerminalRequest::Paste,
+                                    input.release(),
+                                );
                                 task
                             }
                             ControlFlow::Continue(_) => {
@@ -316,7 +356,10 @@ impl Cagents {
                             .transfers
                             .remove(&id)
                             .expect("active paste");
+                        let card = transfer.card;
                         self.report_terminal_input(
+                            card,
+                            TerminalRequest::Input,
                             transfer.finish().key(key.expect("held keystroke")),
                         );
                         Task::none()
@@ -327,15 +370,16 @@ impl Cagents {
                             .transfers
                             .remove(&id)
                             .expect("active paste");
+                        let card = transfer.card;
                         let input = transfer.finish();
                         if let Err(error) = result {
                             let discarded = input.discard_following();
                             self.status = Some(TransientNotice::error(with_discard_notice(
-                                error.to_string(),
+                                format!("{error}. Copy it again, then paste."),
                                 discarded,
                             )));
                         }
-                        self.report_terminal_input(input.release());
+                        self.report_terminal_input(card, TerminalRequest::Paste, input.release());
                         Task::none()
                     }
                 }
@@ -355,6 +399,7 @@ impl Cagents {
                     return Task::none();
                 };
                 self.resolve_notice(NoticeKey::TerminalTransfer(id));
+                let (card, source) = (transfer.card, transfer.source);
                 let input = transfer.finish();
                 match result {
                     Ok(text) => {
@@ -371,14 +416,27 @@ impl Cagents {
                                 note, discarded,
                             )));
                         }
-                        self.report_terminal_input(delivered);
+                        self.report_terminal_input(card, source.request(), delivered);
                     }
                     Err(error) => {
                         let discarded = input.discard_following();
                         let _ = input.release();
-                        self.status = Some(TransientNotice::error(with_discard_notice(
-                            error, discarded,
-                        )));
+                        self.status = Some(match error {
+                            TransferFailure::Refused(reason) => {
+                                TransientNotice::error(with_discard_notice(reason, discarded))
+                            }
+                            TransferFailure::Failed(cause) => TransientNotice::failure(
+                                with_discard_notice(
+                                    format!(
+                                        "Couldn't send {} to {}.",
+                                        source.label(),
+                                        self.terminal_notice_pane(card)
+                                    ),
+                                    discarded,
+                                ),
+                                cause,
+                            ),
+                        });
                     }
                 }
                 Task::none()
@@ -408,8 +466,11 @@ impl Cagents {
             && let Dropped::Items(items) = &dropped
             && items.iter().any(|item| matches!(item, Item::File(_)))
         {
-            let id = self.begin_transfer(card, input, "the dropped files");
-            return Task::batch([self.transfer_files(id, dropped, "the dropped files"), focus]);
+            let id = self.begin_transfer(card, input, TransferSource::DroppedFiles);
+            return Task::batch([
+                self.transfer_files(id, dropped, TransferSource::DroppedFiles),
+                focus,
+            ]);
         }
 
         let insertion = dropped.insertion(Spelling::Shell);
@@ -420,7 +481,7 @@ impl Cagents {
             input.paste(insertion.text, PasteOrigin::Drop)
         };
         if let Err(error) = result {
-            self.report_terminal_input(Err(error));
+            self.report_terminal_request_failure(card, TerminalRequest::Drop, error);
         } else if let Some(refusal) = refusal {
             self.status = Some(TransientNotice::warning(refusal));
         }
@@ -433,14 +494,14 @@ impl Cagents {
         &mut self,
         id: uuid::Uuid,
         dropped: Dropped,
-        label: &'static str,
+        source: TransferSource,
     ) -> Task<Message> {
         let transfer = self
             .terminal_ui
             .transfers
             .get_mut(&id)
             .expect("active file transfer");
-        transfer.label = label;
+        transfer.source = source;
         let cancellation = transfer.cancellation.clone();
         let card = transfer.card;
         if let Err(reason) = self.transfer_destination(card) {
@@ -485,7 +546,7 @@ impl Cagents {
         ) else {
             return;
         };
-        let label = transfer.label;
+        let label = transfer.source.label();
         let detail = progress.map_or_else(String::new, |(received, total, file)| {
             const MIB: f64 = 1024.0 * 1024.0;
             let amount = format!(
@@ -516,12 +577,15 @@ impl Cagents {
         }
     }
 
+    /// Reports `request`'s input to `card`, if its terminal refused it.
     pub(super) fn report_terminal_input(
         &mut self,
+        card: CardId,
+        request: TerminalRequest,
         result: Result<(), crate::terminal::TerminalSendError>,
     ) {
         if let Err(error) = result {
-            self.status = Some(TransientNotice::error(error.to_string()));
+            self.report_terminal_request_failure(card, request, error);
         }
     }
 }
@@ -597,7 +661,7 @@ fn transfer_task(
                     };
                     (Ok(insertion.text), note)
                 }
-                Err(error) => (Err(error), None),
+                Err(error) => (Err(TransferFailure::Failed(error)), None),
             };
             let _ = output
                 .send(Message::TerminalTransfer(Action::Kept { id, result, note }))
@@ -705,11 +769,15 @@ mod tests {
             .insert(card, CardRuntime::Terminal(terminal.clone()));
         super::super::device_keys::place_card_on(&mut app, card, super::super::device_keys::away());
 
-        let id = app.begin_transfer(card, terminal.reserve_input().unwrap(), "the dropped files");
+        let id = app.begin_transfer(
+            card,
+            terminal.reserve_input().unwrap(),
+            TransferSource::DroppedFiles,
+        );
         drop(app.transfer_files(
             id,
             Dropped::Items(vec![Item::File("/tmp/report.txt".into())]),
-            "the dropped files",
+            TransferSource::DroppedFiles,
         ));
         assert!(app.terminal_ui.transfers.is_empty());
         assert!(!app.notice_stands(NoticeKey::TerminalTransfer(id)));
@@ -755,7 +823,7 @@ mod tests {
         app.cards
             .insert(card, CardRuntime::Terminal(terminal.clone()));
         let input = terminal.reserve_input().unwrap();
-        let id = app.begin_transfer(card, input.clone(), "the pasted image");
+        let id = app.begin_transfer(card, input.clone(), TransferSource::PastedImage);
         app.settings.confirm_multiline_paste = true;
         app.settings_ui.reset_confirm = true;
 
@@ -785,7 +853,11 @@ mod tests {
         let (original, _original_receiver) = surface();
         app.cards
             .insert(card, CardRuntime::Terminal(original.clone()));
-        let id = app.begin_transfer(card, original.reserve_input().unwrap(), "the pasted image");
+        let id = app.begin_transfer(
+            card,
+            original.reserve_input().unwrap(),
+            TransferSource::PastedImage,
+        );
         let cancellation = app.terminal_ui.transfers[&id].cancellation.clone();
         let (replacement, _replacement_receiver) = surface();
         app.cards.insert(card, CardRuntime::Terminal(replacement));

@@ -1160,7 +1160,7 @@ impl Cagents {
         };
         if text.is_empty() {
             if let Some(input) = input {
-                self.report_terminal_input(input.release());
+                self.report_terminal_input(card, TerminalRequest::Paste, input.release());
             }
             return Task::none();
         }

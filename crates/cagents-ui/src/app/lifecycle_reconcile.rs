@@ -79,10 +79,9 @@ impl Cagents {
             Ok(join) => self.browser_teardowns.push(join),
             Err(error) => {
                 // The failed spawn drops the closure and therefore the handle;
-                // BrowserHandle::drop synchronously joins the worker.
-                self.status = Some(TransientNotice::error(format!(
-                    "could not start browser teardown worker: {error}"
-                )));
+                // BrowserHandle::drop synchronously joins the worker. The
+                // browser still stops, so there is nothing to tell the reader.
+                tracing::warn!(%error, "could not start browser teardown worker");
             }
         }
     }
@@ -235,6 +234,11 @@ impl Cagents {
         for transition in update.transitions {
             tracing::debug!(target: "cagents::pane_open", stage = "visibility", card = ?transition.id, to = ?transition.to);
             self.set_exposure(transition.id, transition.to.into());
+            // A pane back in view is meant to stay loaded, so failing to
+            // unload it while it was away no longer matters.
+            if transition.to == VisibilityClass::Visible {
+                self.resolve_notice(NoticeKey::PaneUnload(transition.id));
+            }
             // Whether an unreachable agent still runs can change while its
             // card is out of sight, so it is asked again whenever it is shown.
             if transition.to == VisibilityClass::Visible
@@ -655,8 +659,11 @@ impl Cagents {
                                 deferred_browser_started = true;
                             }
                             Err(message) => {
-                                self.fail_runtime(card, message.clone());
-                                self.status = Some(TransientNotice::error(message));
+                                self.status = Some(self.fail_runtime_notice(
+                                    card,
+                                    message,
+                                    PaneFailure::Open,
+                                ));
                                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
                                 continue;
                             }
@@ -677,12 +684,13 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hydration_finished(card, epoch, Ok(()));
                             self.set_residency(card, Residency::Hot);
+                            self.resolve_notice(NoticeKey::PaneUnload(card));
                             tasks.push(self.resume_lsp_document(card));
                             schedule_sweep |= offscreen_hot(&self.lifecycle, card);
                         }
                         Err(message) => {
-                            self.fail_runtime(card, message.clone());
-                            self.status = Some(TransientNotice::error(message));
+                            self.status =
+                                Some(self.fail_runtime_notice(card, message, PaneFailure::Reload));
                             tasks.push(cosmic::task::message(Message::LifecycleSweep));
                         }
                     }
@@ -695,6 +703,7 @@ impl Cagents {
                     };
                     match result {
                         Ok(()) => {
+                            self.resolve_notice(NoticeKey::PaneUnload(card));
                             self.lifecycle.hibernation_finished(card, epoch);
                             self.set_residency(card, Residency::Hibernated);
                             released_lsp_paths.extend(self.suspend_lsp_document(card));
@@ -706,7 +715,9 @@ impl Cagents {
                                 self.set_residency(card, residency);
                                 schedule_sweep = true;
                             }
-                            self.status = Some(TransientNotice::error(message));
+                            // Nothing was lost: the pane stays loaded, and
+                            // the next sweep tries again.
+                            self.status = Some(self.unload_failed_notice(card, message));
                         }
                     }
                 }
@@ -836,7 +847,10 @@ impl Cagents {
                         }
                         Err(message) => {
                             metadata_changed = true;
-                            self.status = Some(TransientNotice::error(message));
+                            let pane = self.terminal_notice_pane(card);
+                            self.status = Some(terminal_notices::copy_failed_notice(
+                                card, &pane, message,
+                            ));
                         }
                     }
                 }
