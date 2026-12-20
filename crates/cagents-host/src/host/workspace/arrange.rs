@@ -244,7 +244,7 @@ fn order_channel(
         .ok_or_else(|| no_channel(id))?;
     authorize_channel(host, mover, &model, id, "Arrange", |id| {
         format!(
-            "Channel {id} shows no pane of this session or the terminals and agents it started, so this agent can't move it in the sidebar. Ask the person to move it"
+            "Channel {id} wasn't created by and shows no pane of this session or the terminals and agents it started, so this agent can't move it in the sidebar. Ask the person to move it"
         )
     })?;
     if let Some(anchor) = place.anchor() {

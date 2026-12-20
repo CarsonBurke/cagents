@@ -232,7 +232,7 @@ fn rename_channel(
     })?;
     authorize_channel(host, mover, &model, id, "Rename", |id| {
         format!(
-            "Channel {id} shows no pane of this session or the terminals and agents it started, so this agent can't rename it. Message a session there with `cagents send`, or ask the person to rename it"
+            "Channel {id} wasn't created by and shows no pane of this session or the terminals and agents it started, so this agent can't rename it. Message a session there with `cagents send`, or ask the person to rename it"
         )
     })?;
     let edit = match layer {
@@ -263,9 +263,10 @@ fn rename_channel(
     Ok((None, Some(channel), applied.receipt.sequence, true))
 }
 
-/// An agent acts on a channel that shows a pane it controls, as it would
-/// rename that pane; one with Full approvals acts on any channel. `request`
-/// names the act in the log, and `refusal` says why an agent can't.
+/// An agent acts on a channel it created (or whose creator it controls) or
+/// that shows a pane it controls, as it would rename that pane; one with Full
+/// approvals acts on any channel. `request` names the act in the log, and
+/// `refusal` says why an agent can't.
 pub(super) fn authorize_channel(
     host: &SharedHost,
     mover: &Mover,
@@ -286,6 +287,9 @@ pub(super) fn authorize_channel(
                 return Ok(());
             }
         }
+    }
+    if terminals::controls_channel_creator(host, *lineage, id)? {
+        return Ok(());
     }
     match reach {
         terminals::Reach::Full => {

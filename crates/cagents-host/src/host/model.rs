@@ -97,7 +97,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 63;
+const SCHEMA_VERSION: u32 = 64;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -124,6 +124,9 @@ const UNNAMED_MAIN_CHANNELS_SCHEMA: u32 = 61;
 const DEVICE_PEER_LINEAGE_SEEN_SCHEMA: u32 = 62;
 /// Automations can start when a worktree's pull request merges.
 const AUTOMATION_MERGES_SCHEMA: u32 = 63;
+/// Channels record which agent session lineage created them, so a limited
+/// agent can still arrange and rename its own channels after its panes leave.
+const CHANNEL_CREATOR_SCHEMA: u32 = 64;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -704,6 +707,29 @@ impl Registry {
         channel_row(&self.db, id)
     }
 
+    /// The agent session lineage that created channel `id`, if an agent did.
+    pub(crate) fn channel_creator(
+        &self,
+        id: ChannelId,
+    ) -> Result<Option<crate::agent_execution::Lineage>, String> {
+        self.db
+            .query_row(
+                "SELECT creator_lineage FROM channels WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .flatten()
+            .map(|lineage| {
+                lineage
+                    .parse()
+                    .map(crate::agent_execution::Lineage)
+                    .map_err(|_| format!("stored channel creator `{lineage}` is invalid"))
+            })
+            .transpose()
+    }
+
     /// The channels that show no name yet: none given by a person, an agent
     /// or their conversation.
     pub(crate) fn unnamed_channels(&self) -> Result<Vec<ChannelId>, String> {
@@ -978,7 +1004,7 @@ impl Registry {
         chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     ) -> Result<DeltaApplied, EditError> {
-        self.apply_chat_source_delta(edit, serving, |seen, sql| {
+        self.apply_chat_source_delta(edit, serving, None, |seen, sql| {
             guard(seen, sql).map(|guard| (guard, chat_source))
         })
     }
@@ -987,6 +1013,7 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
+        creator: Option<crate::agent_execution::Lineage>,
         guard: impl FnOnce(
             bool,
             &rusqlite::Connection,
@@ -996,6 +1023,7 @@ impl Registry {
             edit,
             serving,
             None,
+            creator,
             |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
             true,
         )
@@ -1014,6 +1042,7 @@ impl Registry {
             edit,
             None,
             Some(observed),
+            None,
             |_, _| unless_withdrawn(withdrawn),
             true,
         )
@@ -1032,6 +1061,7 @@ impl Registry {
     {
         self.commit_delta(
             edit,
+            None,
             None,
             None,
             |_, sql| guard(sql).map(|(guard, cleared)| (guard, cleared, None)),
@@ -1056,6 +1086,7 @@ impl Registry {
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
         observed_close: Option<crate::workspace_model::ProjectCloseObservation>,
+        creator: Option<crate::agent_execution::Lineage>,
         guard: impl FnOnce(
             bool,
             &rusqlite::Connection,
@@ -1223,7 +1254,12 @@ impl Registry {
                     }
                     let ordinal = take_ordinal(&transaction, "next_channel_ordinal")?;
                     // An agent's name is kept apart, over a channel that
-                    // still awaits its conversation's name.
+                    // still awaits its conversation's name. `ModelChannel::created`
+                    // mirrors `agent_title` into `created.title` for display, so
+                    // keep SQLite's person/conversation `title` column empty when
+                    // the channel was created with an agent title; otherwise the
+                    // stored row looks manually named by the person and shadows
+                    // later agent renames.
                     let created = ModelChannel::created(
                         *id,
                         repository.clone(),
@@ -1231,18 +1267,24 @@ impl Registry {
                         *title_source,
                         None,
                     );
+                    let stored_title = if created.title_source == ChannelTitleSource::Agent {
+                        ""
+                    } else {
+                        created.title.as_str()
+                    };
                     transaction
                         .execute(
-                            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout, agent_title) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout, agent_title, creator_lineage) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![
                                 id.to_string(),
                                 key,
-                                created.title,
+                                stored_title,
                                 ordinal,
                                 stored_title_source(created.title_source),
                                 checkout.as_deref().map(checkout_key).transpose()?,
                                 created.agent_title,
+                                creator.map(|lineage| lineage.to_string()),
                             ],
                         )
                         .map_err(|error| error.to_string())?;
@@ -2167,6 +2209,11 @@ fn migrate_through(
     if version < AUTOMATION_MERGES_SCHEMA && target >= AUTOMATION_MERGES_SCHEMA {
         automation_merges::migrate(tx)?;
         schema::migration_checkpoint(AUTOMATION_MERGES_SCHEMA)?;
+    }
+    if version < CHANNEL_CREATOR_SCHEMA && target >= CHANNEL_CREATOR_SCHEMA {
+        tx.execute_batch("ALTER TABLE channels ADD COLUMN creator_lineage TEXT;")
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(CHANNEL_CREATOR_SCHEMA)?;
     }
     Ok(())
 }

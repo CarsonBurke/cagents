@@ -237,16 +237,26 @@ impl Registry {
                         .iter()
                         .any(|pane| pane.id == crate::model::CardId::from_uuid(agent.id.as_uuid()))
                 {
-                    let channel =
-                        match worktree_channel(tx, owner, path, &agent.spec.target.repository)? {
-                            Some(channel) => channel,
-                            None => prompt_channel(
-                                tx,
-                                &agent.spec.target.repository,
-                                &request.prompt,
-                                &agent.spec,
-                            )?,
-                        };
+                    let creator = match &agent.origin {
+                        Origin::Child { parent } => Some(*parent),
+                        _ => None,
+                    };
+                    let channel = match worktree_channel(
+                        tx,
+                        owner,
+                        path,
+                        &agent.spec.target.repository,
+                        creator,
+                    )? {
+                        Some(channel) => channel,
+                        None => prompt_channel(
+                            tx,
+                            &agent.spec.target.repository,
+                            &request.prompt,
+                            &agent.spec,
+                            creator,
+                        )?,
+                    };
                     agent.placement = Placement::Channel(channel);
                     agent.spec.target.placement = Some(agent.placement.clone());
                     tx.execute(
@@ -303,7 +313,11 @@ impl Registry {
                 }
                 // Work placed in a worktree goes to its checkout's channel, made
                 // in this transaction so a refused submission leaves none.
-                let placement = place_new_agent(tx, spec, &request.prompt)?;
+                let creator = match origin {
+                    Origin::Child { parent } => Some(*parent),
+                    _ => None,
+                };
+                let placement = place_new_agent(tx, spec, &request.prompt, creator)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());
@@ -809,7 +823,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
     if let Some(channel) = preferred {
         destination.target.placement = Some(Placement::Channel(channel));
     }
-    agent.placement = place_new_agent(tx, &destination, prompt)?;
+    agent.placement = place_new_agent(tx, &destination, prompt, None)?;
     tx.execute(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
@@ -820,20 +834,25 @@ pub(in crate::host::model) fn rehome_automation_agent(
     Ok(true)
 }
 
-fn place_new_agent(tx: &Transaction<'_>, spec: &Spec, prompt: &str) -> Result<Placement, String> {
+fn place_new_agent(
+    tx: &Transaction<'_>,
+    spec: &Spec,
+    prompt: &str,
+    creator: Option<crate::agent_execution::Lineage>,
+) -> Result<Placement, String> {
     let repository = &spec.target.repository;
     let placed = match &spec.target.placement {
         Some(Placement::Worktree {
             repository: owner,
             path,
-        }) => worktree_channel(tx, owner, path, repository)?.map(Placement::Channel),
+        }) => worktree_channel(tx, owner, path, repository, creator)?.map(Placement::Channel),
         placement => placement.clone(),
     };
     if let Some(placement) = placed {
         require_placement(tx, &placement, repository)?;
         Ok(placement)
     } else {
-        prompt_channel(tx, repository, prompt, spec).map(Placement::Channel)
+        prompt_channel(tx, repository, prompt, spec, creator).map(Placement::Channel)
     }
 }
 
@@ -843,17 +862,20 @@ fn prompt_channel(
     repository: &std::path::Path,
     prompt: &str,
     spec: &crate::agent_execution::Spec,
+    creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<ChannelId, String> {
     let channel = ChannelId::new();
     let ordinal = take_ordinal(tx, "next_channel_ordinal")?;
     tx.execute(
-        "INSERT INTO channels(id, repository, title, ordinal, title_source) VALUES (?1, ?2, ?3, ?4, 0)",
+        "INSERT INTO channels(id, repository, title, ordinal, title_source, creator_lineage) \
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
         params![
             channel.to_string(),
             repository_key(repository)?,
             crate::workspace_model::channel_title_from_prompt(prompt)
                 .unwrap_or_else(|| format!("{} agent", spec.provider.label())),
-            ordinal
+            ordinal,
+            creator.map(|lineage| lineage.to_string()),
         ],
     )
     .map_err(|error| error.to_string())?;
@@ -869,6 +891,7 @@ fn worktree_channel(
     owner: &std::path::Path,
     path: &std::path::Path,
     repository: &std::path::Path,
+    creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<Option<ChannelId>, String> {
     let Some(checkout) = require_checkout(owner, path, repository)? else {
         return Ok(None);
@@ -880,6 +903,6 @@ fn worktree_channel(
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| checkout.display().to_string());
-    worktree_repair::checkout_channel(tx, repository, Some((&checkout, &title)))
+    worktree_repair::checkout_channel(tx, repository, Some((&checkout, &title)), creator)
         .map(|(channel, _)| Some(channel))
 }

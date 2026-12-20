@@ -371,6 +371,9 @@ fn commit_then_guarded<T, G>(
     let _movement = move_gate
         .as_ref()
         .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+    let creator = matches!(&edit, ModelEdit::CreateChannel { .. })
+        .then(|| super::agent_execution::terminals::acting_for(host, origin))
+        .flatten();
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
@@ -431,7 +434,7 @@ fn commit_then_guarded<T, G>(
             ..
         }
     ) {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
             if seen {
                 return Ok((None, None));
             }
@@ -463,7 +466,7 @@ fn commit_then_guarded<T, G>(
             Ok((Some((state, recovery)), None))
         })?
     } else if let Some((source, successor)) = retained_resume {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
             let extra = guard(seen, sql)?;
             if seen {
                 return Ok(((extra, None), None));
@@ -482,14 +485,20 @@ fn commit_then_guarded<T, G>(
             Ok(((extra, source.is_some().then_some(state)), source))
         })?
     } else {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
-            guard(seen, sql).map(|guard| {
-                (
-                    guard,
-                    resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
-                )
-            })
-        })?
+        apply_delta_guarded(
+            &mut registry,
+            &edit,
+            Some(&serving),
+            creator,
+            |seen, sql| {
+                guard(seen, sql).map(|guard| {
+                    (
+                        guard,
+                        resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
+                    )
+                })
+            },
+        )?
     };
     announce_applied_edit(host, origin, &edit, &applied);
     let then = then(&mut registry, &applied)?;
@@ -603,14 +612,14 @@ pub(super) fn apply_delta(
     registry: &mut Registry,
     edit: &ModelEdit,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_guarded(registry, edit, None, |_, _| Ok(((), None)))
+    apply_delta_guarded(registry, edit, None, None, |_, _| Ok(((), None)))
 }
 
 pub(super) fn apply_first_send_delta(
     registry: &mut Registry,
     edit: &ModelEdit,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_guarded(registry, edit, None, |_, _| {
+    apply_delta_guarded(registry, edit, None, None, |_, _| {
         Ok(((), Some(ChatSourceEdit::FirstSend)))
     })
 }
@@ -619,6 +628,7 @@ fn apply_delta_guarded<'edit, G>(
     registry: &mut Registry,
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
+    creator: Option<crate::agent_execution::Lineage>,
     guard: impl FnOnce(
         bool,
         &rusqlite::Connection,
@@ -664,7 +674,7 @@ fn apply_delta_guarded<'edit, G>(
         }
     }
     registry
-        .apply_chat_source_delta(edit, serving, guard)
+        .apply_chat_source_delta(edit, serving, creator, guard)
         .map_err(|error| {
             match error {
                 EditError::ProjectCloseChanged

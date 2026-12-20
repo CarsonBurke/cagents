@@ -525,3 +525,425 @@ fn agents_arrange_what_they_could_rename() {
         ProtocolErrorCode::InvalidRequest,
     );
 }
+
+#[test]
+fn limited_agent_arranges_and_renames_channels_it_created_even_after_its_panes_leave() {
+    if isolated(
+        "host::agent_execution::tests::arrange::limited_agent_arranges_and_renames_channels_it_created_even_after_its_panes_leave",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let terminal = |program, arguments| {
+        let recipe = LaunchRecipe {
+            unset_environment: Default::default(),
+            program,
+            arguments,
+            working_directory: project.clone(),
+            environment: Default::default(),
+        };
+        TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        }
+    };
+    const USER: u64 = 1;
+    const CREATOR: u64 = 2;
+    const OTHER_LIMITED: u64 = 3;
+    const FULL_AGENT: u64 = 4;
+    const STARTED_CHILD: u64 = 5;
+    for client in [USER, CREATOR, OTHER_LIMITED, FULL_AGENT, STARTED_CHILD] {
+        host.lock().unwrap().register_client(client);
+    }
+    let request_as = |client: u64, request: ClientRequest| {
+        process_request(&host, client, request).map(|(response, _, _)| response)
+    };
+    let spawn_as = |client: u64, session: TerminalSession| match request_as(
+        client,
+        ClientRequest::Spawn {
+            session,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap()
+    {
+        ServerResponse::Spawned { terminal } => terminal.session,
+        response => panic!("unexpected spawn reply {response:?}"),
+    };
+    let authenticate = |client: u64, session: TerminalId| {
+        let authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(session)
+            .unwrap();
+        request_as(client, ClientRequest::Authenticate { authority }).unwrap();
+    };
+    let edit_as = |client: u64, edit: ModelEdit| {
+        request_as(client, ClientRequest::EditWorkspaceModel { edit }).unwrap()
+    };
+    let model = || -> WorkspaceModel {
+        match request_as(USER, ClientRequest::ReadWorkspaceModel).unwrap() {
+            ServerResponse::WorkspaceModel { model } => model,
+            response => panic!("unexpected read reply {response:?}"),
+        }
+    };
+    let arrange_as = |client: u64, arrangement: Arrangement| {
+        crate::host::workspace::arrange(&host, client, arrangement)
+    };
+    let rename_as = |client: u64, channel: ChannelId, name: &str| {
+        request_as(
+            client,
+            ClientRequest::Rename {
+                target: crate::workspace_model::RenameTarget::Channel(Some(channel)),
+                name: name.into(),
+            },
+        )
+    };
+
+    let creator_shell = spawn_as(
+        USER,
+        terminal("/bin/sh".into(), vec!["-c".into(), "cat".into()]),
+    );
+    let other_shell = spawn_as(
+        USER,
+        terminal("/bin/sh".into(), vec!["-c".into(), "cat".into()]),
+    );
+    let full_agent = spawn_as(
+        USER,
+        terminal(
+            root.join("bin/claude").to_string_lossy().into_owned(),
+            vec!["--dangerously-skip-permissions".into()],
+        ),
+    );
+    let started_child = spawn_as(
+        USER,
+        terminal("/bin/sh".into(), vec!["-c".into(), "cat".into()]),
+    );
+    authenticate(CREATOR, creator_shell.id);
+    authenticate(OTHER_LIMITED, other_shell.id);
+    authenticate(FULL_AGENT, full_agent.id);
+    authenticate(STARTED_CHILD, started_child.id);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .own_terminal(
+            crate::agent_execution::Lineage(started_child.id),
+            crate::agent_execution::Lineage(creator_shell.id),
+        )
+        .unwrap();
+
+    edit_as(
+        USER,
+        ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "project".into(),
+            kind: Default::default(),
+        },
+    );
+    let project_key = model()
+        .projects
+        .iter()
+        .find(|p| p.name == "project")
+        .unwrap()
+        .repository
+        .clone();
+    let home = ChannelId::new();
+    let person_channel = ChannelId::new();
+    for (id, title) in [(home, "Home"), (person_channel, "Person")] {
+        edit_as(
+            USER,
+            ModelEdit::CreateChannel {
+                id,
+                repository: project.clone(),
+                title: title.into(),
+                title_source: ChannelTitleSource::Manual,
+                checkout: None,
+            },
+        );
+    }
+    let creator_pane = pane(CardKind::Terminal(creator_shell.clone()));
+    let other_pane = pane(CardKind::Terminal(other_shell.clone()));
+    let child_pane = pane(CardKind::Terminal(started_child.clone()));
+    edit_as(
+        USER,
+        ModelEdit::SeedView {
+            scope: Scope::Channel(home),
+            panes: vec![creator_pane.clone(), child_pane.clone()],
+            closed: vec![],
+        },
+    );
+    edit_as(
+        USER,
+        ModelEdit::SeedView {
+            scope: Scope::Channel(person_channel),
+            panes: vec![other_pane.clone()],
+            closed: vec![],
+        },
+    );
+
+    // 1. Limited agent creates a channel via `channel move --new`, then moves
+    // its pane back out so the created channel has zero panes.
+    let made = match request_as(
+        CREATOR,
+        ClientRequest::MovePane {
+            pane: None,
+            destination: crate::workspace_model::PaneDestination::NewChannel {
+                id: ChannelId::new(),
+                title: "Scratch".into(),
+            },
+            operation: uuid::Uuid::new_v4(),
+        },
+    )
+    .unwrap()
+    {
+        ServerResponse::PaneMoved(moved) => moved.channel.id,
+        response => panic!("unexpected move reply {response:?}"),
+    };
+    assert_eq!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .channel_creator(made)
+            .unwrap(),
+        Some(crate::agent_execution::Lineage(creator_shell.id))
+    );
+    request_as(
+        CREATOR,
+        ClientRequest::MovePane {
+            pane: None,
+            destination: crate::workspace_model::PaneDestination::Channel(home),
+            operation: uuid::Uuid::new_v4(),
+        },
+    )
+    .unwrap();
+    // Confirm the created channel now holds no pane at all.
+    assert!(
+        model()
+            .views
+            .iter()
+            .find(|v| v.scope == Scope::Channel(made))
+            .is_none_or(|v| v.panes.is_empty())
+    );
+
+    // Creator can STILL reorder, rename, and open files in the channel it
+    // created even while it holds no panes.
+    let listed = || -> Vec<ChannelId> {
+        model()
+            .sidebar_channels(&project_key)
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    };
+    assert_eq!(listed()[0], made);
+    let moved = arrange_as(
+        CREATOR,
+        Arrangement::ChannelOrder {
+            channel: Some(made),
+            place: Place::Last,
+        },
+    )
+    .unwrap();
+    assert!(moved.changed);
+    assert_eq!(*listed().last().unwrap(), made);
+    rename_as(CREATOR, made, "Scratch v2").unwrap();
+    let renamed = model().channel(made).unwrap().clone();
+    assert_eq!(renamed.title, "Scratch v2");
+    assert_eq!(renamed.agent_title.as_deref(), Some("Scratch v2"));
+    let notes = project.join("notes.txt");
+    std::fs::write(&notes, "hello\n").unwrap();
+    request_as(
+        CREATOR,
+        ClientRequest::OpenFile(crate::workspace_model::FileOpen {
+            path: notes.clone(),
+            line: None,
+            channel: Some(made),
+        }),
+    )
+    .unwrap();
+    // Another unrelated Limited agent STILL cannot open files in it.
+    let err = request_as(
+        OTHER_LIMITED,
+        ClientRequest::OpenFile(crate::workspace_model::FileOpen {
+            path: notes,
+            line: None,
+            channel: Some(made),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        err.message.contains("can't open files in it"),
+        "{}",
+        err.message
+    );
+
+    // Another unrelated Limited agent STILL cannot reorder or rename it.
+    let err = arrange_as(
+        OTHER_LIMITED,
+        Arrangement::ChannelOrder {
+            channel: Some(made),
+            place: Place::First,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        err.message.contains("move it in the sidebar"),
+        "{}",
+        err.message
+    );
+    let err = rename_as(OTHER_LIMITED, made, "Hijacked").unwrap_err();
+    assert_eq!(err.code, ProtocolErrorCode::PermissionDenied);
+    assert!(err.message.contains("can't rename it"), "{}", err.message);
+
+    // A channel created by the person has no creator lineage, so CREATOR
+    // still cannot reorder or rename it without a controlled pane inside.
+    assert_eq!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .channel_creator(person_channel)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        arrange_as(
+            CREATOR,
+            Arrangement::ChannelOrder {
+                channel: Some(person_channel),
+                place: Place::First,
+            },
+        )
+        .unwrap_err()
+        .code,
+        ProtocolErrorCode::PermissionDenied
+    );
+
+    // 2. A channel created via `CreateChannel` (as `cagents channel spawn`
+    // sends) records the caller's lineage, and idempotent replay by another
+    // client does not overwrite it.
+    let spawned = ChannelId::new();
+    edit_as(
+        FULL_AGENT,
+        ModelEdit::CreateChannel {
+            id: spawned,
+            repository: project.clone(),
+            title: "Spawned".into(),
+            title_source: ChannelTitleSource::Manual,
+            checkout: None,
+        },
+    );
+    assert_eq!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .channel_creator(spawned)
+            .unwrap(),
+        Some(crate::agent_execution::Lineage(full_agent.id))
+    );
+    edit_as(
+        USER,
+        ModelEdit::CreateChannel {
+            id: spawned,
+            repository: project.clone(),
+            title: "Replay".into(),
+            title_source: ChannelTitleSource::Manual,
+            checkout: None,
+        },
+    );
+    assert_eq!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .channel_creator(spawned)
+            .unwrap(),
+        Some(crate::agent_execution::Lineage(full_agent.id))
+    );
+
+    // 3. Parent lineage controls channels created by a terminal it started,
+    // while the child does NOT control channels created by the parent.
+    let child_made = match request_as(
+        STARTED_CHILD,
+        ClientRequest::MovePane {
+            pane: None,
+            destination: crate::workspace_model::PaneDestination::NewChannel {
+                id: ChannelId::new(),
+                title: "Child channel".into(),
+            },
+            operation: uuid::Uuid::new_v4(),
+        },
+    )
+    .unwrap()
+    {
+        ServerResponse::PaneMoved(moved) => moved.channel.id,
+        response => panic!("unexpected move reply {response:?}"),
+    };
+    request_as(
+        STARTED_CHILD,
+        ClientRequest::MovePane {
+            pane: None,
+            destination: crate::workspace_model::PaneDestination::Channel(home),
+            operation: uuid::Uuid::new_v4(),
+        },
+    )
+    .unwrap();
+    // Parent (CREATOR) can reorder and rename the child's empty channel.
+    arrange_as(
+        CREATOR,
+        Arrangement::ChannelOrder {
+            channel: Some(child_made),
+            place: Place::Last,
+        },
+    )
+    .unwrap();
+    rename_as(CREATOR, child_made, "Child renamed").unwrap();
+    assert_eq!(
+        model().channel(child_made).unwrap().agent_title.as_deref(),
+        Some("Child renamed")
+    );
+    // Child cannot reorder the parent's empty channel `made`.
+    assert_eq!(
+        arrange_as(
+            STARTED_CHILD,
+            Arrangement::ChannelOrder {
+                channel: Some(made),
+                place: Place::First,
+            },
+        )
+        .unwrap_err()
+        .code,
+        ProtocolErrorCode::PermissionDenied
+    );
+
+    // 4. Deleting a channel clears its creator_lineage record.
+    edit_as(USER, ModelEdit::DeleteChannel { id: spawned });
+    assert_eq!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .channel_creator(spawned)
+            .unwrap(),
+        None
+    );
+}

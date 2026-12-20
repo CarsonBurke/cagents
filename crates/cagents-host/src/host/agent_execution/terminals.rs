@@ -1635,6 +1635,21 @@ pub(in crate::host) fn controls_pane(
         .is_some())
 }
 
+/// Whether `lineage` created channel `channel` (or controls the lineage that
+/// did).
+pub(in crate::host) fn controls_channel_creator(
+    host: &SharedHost,
+    lineage: Lineage,
+    channel: crate::model::ChannelId,
+) -> Result<bool, ProtocolError> {
+    let registry = registry(host).map_err(internal)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(creator) = registry.channel_creator(channel).map_err(internal)? else {
+        return Ok(false);
+    };
+    controls_lineage(&registry, lineage, creator).map_err(internal)
+}
+
 /// Whether `lineage` controls the browser `pane` shows. One the person took
 /// over, or that became theirs when the session that opened it closed, is
 /// refused even to that lineage, whatever its approvals: those rules are the
