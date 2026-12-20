@@ -19,7 +19,10 @@
 #   activity-dark-finished         the answered turn, at its end
 #   activity-dark-finished-top     the same turn from its prompt
 #   activity-dark-failed-open      the first group that counts a failure, open
-#   activity-light-finished, activity-light-finished-top
+#   activity-dark-followed         after a follow-up message is answered, at
+#                                  the end: the first exchange's work folded
+#   activity-dark-followed-open    the same, with that fold opened in place
+#   activity-light-followed, activity-light-followed-top
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -166,9 +169,10 @@ mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
 evidence cli project open "$fixture/home/project" >/dev/null
 channel=$(evidence cli --json channel spawn --repository "$fixture/home/project" --title "$title" |
     /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
-evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+agent=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
     --repository "$fixture/home/project" --channel "$channel" \
-    --prompt 'Make charts available across all reports posted to Discord.' >/dev/null
+    --prompt 'Make charts available across all reports posted to Discord.' |
+    /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["agent"]["id"])')
 open_channel
 
 # The turn holds on `cargo check` (step 32), the newest of five rows in its
@@ -196,13 +200,36 @@ if [ -n "$at" ]; then
 else
     printf '%s\n' 'activity-timeline-scene: no group says it failed' >&2
 fi
+
+# The reader asks for a little more; once that is answered, the first
+# exchange's work is behind a later message.
+/usr/bin/python3 "$here/activity-timeline-scene/frames.py" --follow-up "$config/fixture-frames.jsonl.next" "$fixture/home/project"
+mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+evidence cli agent send "$agent" 'Open a pull request for it.' >/dev/null
+wait_recorded 'activity-reply-answer-' 120
+sleep 3
+evidence drive scroll --at 400,400 v -- 60 >/dev/null
+sleep 1
+shot followed
+at=$(find_text 'Worked for')
+if [ -n "$at" ]; then
+    evidence drive click "$at" >/dev/null
+    sleep 1
+    shot followed-open
+    # Close it again, so the light theme shows the conversation as it reads.
+    at=$(find_text 'Worked for')
+    [ -z "$at" ] || evidence drive click "$at" >/dev/null
+    sleep 1
+else
+    printf '%s\n' 'activity-timeline-scene: no exchange is folded' >&2
+fi
 rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
 
 label=light
 relaunch light
 # The app reopens the conversation it showed, at its end.
 sleep 3
-shot finished
+shot followed
 evidence drive scroll --at 400,400 v -- -60 >/dev/null
 sleep 1
-shot finished-top
+shot followed-top

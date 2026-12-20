@@ -983,6 +983,8 @@ enum TurnPart {
     /// What was asked: the reader's prompt or a message delivered to the
     /// agent, at this index of the transcript's items.
     Prompt(usize),
+    /// The line of a finished exchange's fold, beneath its prompt.
+    Worked,
     /// The strip that folds the exchange's steps.
     Steps,
     /// A card for each file the exchange's steps edited, after its strip.
@@ -4259,6 +4261,9 @@ mod hidden_thinking_tests;
 
 #[cfg(test)]
 mod live_preview_tests;
+
+#[cfg(test)]
+mod worked_fold_tests;
 
 #[cfg(test)]
 mod user_bubble_tests;

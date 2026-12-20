@@ -8,6 +8,10 @@ partway through, on a running `cargo check`, until the scene creates
 pass), so the running turn can be captured.
 
     frames.py FRAMES PROJECT
+    frames.py --follow-up FRAMES PROJECT
+
+With --follow-up it writes the short turn that answers the reader's next
+message instead, so the first exchange has a later one beneath it.
 
 PROJECT is the conversation's directory, written into the commands the way
 an agent writes them. Nothing is run; every result is canned text.
@@ -68,6 +72,13 @@ ANSWER = """Charts now render through a shared `report-charts` crate:
 
 The branch is `report-charts`; I haven't opened a pull request yet."""
 
+FOLLOW_UP = [
+    ("bash", "cd {p}/.claude/worktrees/report-charts && git push -u origin report-charts", "branch 'report-charts' set up to track 'origin/report-charts'.", False),
+    ("bash", "cd {p}/.claude/worktrees/report-charts && gh pr create --fill", "https://example.test/fixture/project/pull/42", False),
+]
+
+FOLLOW_UP_ANSWER = "Opened pull request #42 from `report-charts`."
+
 
 def frame(**fields):
     return json.dumps(fields, separators=(",", ":"))
@@ -75,6 +86,7 @@ def frame(**fields):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--follow-up", action="store_true")
     parser.add_argument("frames")
     parser.add_argument("project")
     arguments = parser.parse_args()
@@ -92,9 +104,14 @@ def main():
                                "type": "tool_result", "tool_use_id": call,
                                "is_error": failed, "content": text}]}))
 
-    for index, step in enumerate(STEPS):
+    steps, answer, outcome = ((FOLLOW_UP, FOLLOW_UP_ANSWER, "Opened pull request #42.")
+                              if arguments.follow_up else
+                              (STEPS, ANSWER, "Charts render in every report."))
+    # The follow-up's records start activity-reply-, so a scene can wait for them.
+    turn = "reply-" if arguments.follow_up else ""
+    for index, step in enumerate(steps):
         kind = step[0]
-        uid = f"{index:02d}"
+        uid = f"{turn}{index:02d}"
         call = f"activity-call-{uid}-@TURN@"
         fill = lambda text: text.replace("{p}", project)
         if kind == "think":
@@ -131,10 +148,10 @@ def main():
             result(uid, call, "Finished `dev` profile in 41.2s")
         # A moment between steps, so each one has a time of its own.
         lines.append(frame(_sleep=0.2))
-    assistant("answer", [{"type": "text", "text": ANSWER}])
+    assistant(f"{turn}answer", [{"type": "text", "text": answer}])
     # The answer ends the turn: the fixture adds no reply of its own.
-    lines.append(frame(type="result", uuid="activity-result-@TURN@", subtype="success",
-                       is_error=False, result="Charts render in every report."))
+    lines.append(frame(type="result", uuid=f"activity-{turn}result-@TURN@", subtype="success",
+                       is_error=False, result=outcome))
     lines.append(frame(_end=True))
     with open(arguments.frames, "w") as output:
         output.write("\n".join(lines) + "\n")

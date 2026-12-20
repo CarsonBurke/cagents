@@ -614,6 +614,7 @@ impl Runtime {
                     };
                     (Some(item), footer)
                 }
+                TurnPart::Worked => (None, 0.0),
                 TurnPart::Gallery { .. } => {
                     for index in Self::turn_gallery_indices(turn, part) {
                         if let Some(item) = items.get(index) {
@@ -649,7 +650,7 @@ impl Runtime {
                 }
                 _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
-                TurnPart::Steps | TurnPart::Card(_) => Rhythm::Line,
+                TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
                     Rhythm::Block
                 }
@@ -671,6 +672,7 @@ impl Runtime {
                     self.attached_files_estimate(turn, part, content_width)
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
+                (TurnPart::Worked, _) => TIMELINE_ROW,
                 (TurnPart::Card(_), Some(_)) => {
                     let rows = cached
                         .and_then(|cached| cached.coordination.as_deref())

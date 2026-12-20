@@ -140,6 +140,66 @@ pub(super) struct Turn {
     /// The listed agents this group's launches started, each drawn as that
     /// agent's one row.
     pub(super) helpers: Vec<String>,
+    /// The finished exchange this group belongs to, where the work between
+    /// its prompt and its answer folds under one line.
+    pub(super) fold: Option<Fold>,
+}
+
+/// A group's part in a finished exchange that folds: the narration and
+/// groups between a prompt and the agent's answer go under one "Worked for"
+/// line once a later message follows, so a long conversation reads as what
+/// was asked and what came of it. The exchange just answered never folds,
+/// so what the reader is reading does not spring shut.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Fold {
+    /// What the reader's choice to open the fold is stored under, beside
+    /// the groups' own: the exchange's first group's key, marked as its fold.
+    pub(super) key: String,
+    /// The fold's line, on the exchange's first group, beneath its prompt.
+    /// The other groups' prompts, which other agents sent, fold with them.
+    pub(super) line: Option<FoldLine>,
+    /// Where among this group's prose the answer starts, which stays in
+    /// view while the fold is closed. Only the exchange's last group holds
+    /// the answer; `None` folds all of a group's prose.
+    pub(super) answer: Option<usize>,
+}
+
+/// What a fold's line says of the work under it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FoldLine {
+    /// From the prompt to the answer, or to the end of the work where there
+    /// is no answer; `None` without stamps for both.
+    pub(super) worked: Option<u64>,
+    /// The work counted by kind, as a group's line counts its steps, and
+    /// what failed or was refused: "Edited 2 files, ran 9 commands · 1
+    /// failed". Empty where the work was all narration.
+    pub(super) summary: String,
+    steps: usize,
+    failed: usize,
+    denied: usize,
+}
+
+impl FoldLine {
+    /// The fold's mark, by the rule a group's follows: a failure is never
+    /// hidden, and the full error mark is kept for work that all failed.
+    pub(super) fn glyph(&self) -> Option<Status> {
+        if self.failed > 0 {
+            return Some(if self.failed + self.denied >= self.steps {
+                ToolStatus::Failed.into()
+            } else {
+                Status::PartlyFailed
+            });
+        }
+        if self.denied > 0 {
+            return Some(ToolStatus::Denied.into());
+        }
+        (self.steps > 0).then(|| ToolStatus::Succeeded.into())
+    }
+}
+
+/// The key a fold's choice is stored under among the groups' own.
+fn fold_key(head: &str) -> String {
+    format!("worked:{head}")
 }
 
 impl Turn {
@@ -177,6 +237,7 @@ impl Turn {
             messages: false,
             reports: Vec::new(),
             helpers: Vec::new(),
+            fold: None,
         }
     }
 
@@ -1179,7 +1240,124 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     {
         turn.live = true;
     }
+    fold_exchanges(&mut turns, items, &presented);
     turns
+}
+
+/// Folds each finished exchange that a later message follows: the work
+/// between its prompt and the agent's answer goes under one line counting it.
+///
+/// An exchange is a group the reader's own message opened and the groups
+/// after it, up to the next such group. It folds only once that next message
+/// exists, which is when the reader has moved on from it, and only when there
+/// is more than a single row to fold: a group's line alone already says as
+/// much as the fold's would. Work still under way never folds. What other
+/// agents send, such as a helper's report, opens a group but not an
+/// exchange: the agent goes on with the work it is part of, and folds with it.
+fn fold_exchanges<'c, T: Borrow<Item>>(
+    turns: &mut [Turn],
+    items: &[T],
+    presented: &impl Presented<'c>,
+) {
+    let heads: Vec<usize> = turns
+        .iter()
+        .enumerate()
+        .filter(|(_, turn)| {
+            turn.prompt.iter().any(|&index| {
+                let item = items[index].borrow();
+                item.role == Role::User && !matches!(item.content, ItemContent::Delivery { .. })
+            })
+        })
+        .map(|(at, _)| at)
+        .collect();
+    for pair in heads.windows(2) {
+        let exchange = &turns[pair[0]..pair[1]];
+        if exchange.iter().any(|turn| turn.running || turn.live) {
+            continue;
+        }
+        let last = exchange.len() - 1;
+        // The answer is the last group's prose from its first words to the
+        // reader; the narration, thoughts and cards before them are work.
+        let answer = exchange[last]
+            .prose
+            .iter()
+            .position(|placed| placed.slot == Slot::Prose);
+        let folded_rows: usize = exchange
+            .iter()
+            .enumerate()
+            .map(|(at, turn)| {
+                let prose = match (at == last, answer) {
+                    (true, Some(answer)) => answer,
+                    _ => turn.prose.len(),
+                };
+                // What another agent sent folds with the work it is part of.
+                let delivered = if at == 0 { 0 } else { turn.prompt.len() };
+                delivered + usize::from(!turn.steps.is_empty()) + prose
+            })
+            .sum();
+        if folded_rows < 2 {
+            continue;
+        }
+        // The steps counted by kind, with the cards among the prose that
+        // started or messaged other agents, which are work too.
+        let work: Vec<Placed> = exchange
+            .iter()
+            .enumerate()
+            .flat_map(|(at, turn)| {
+                let cards = turn.prose[..match (at == last, answer) {
+                    (true, Some(answer)) => answer,
+                    _ => turn.prose.len(),
+                }]
+                    .iter()
+                    .filter(|placed| placed.slot == Slot::Card);
+                turn.work().chain(cards).copied()
+            })
+            .collect();
+        let failed = exchange.iter().map(|turn| turn.failed).sum::<usize>();
+        let denied = exchange.iter().map(|turn| turn.denied).sum::<usize>();
+        let mut summary = match work.as_slice() {
+            [] => String::new(),
+            steps => summarize_steps(steps, items, presented, failed + denied > 0, false)
+                .unwrap_or_else(|| match steps.len() {
+                    1 => "1 step".to_owned(),
+                    count => format!("{count} steps"),
+                }),
+        };
+        let counted = |count: usize, word: &str| match count {
+            0 => None,
+            count if count >= work.len() && work.len() > 1 => Some(format!("all {word}")),
+            count => Some(format!("{count} {word}")),
+        };
+        let counts: Vec<String> = [counted(failed, "failed"), counted(denied, "denied")]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !counts.is_empty() {
+            summary.push_str(" · ");
+            summary.push_str(&counts.join(", "));
+        }
+        let start = exchange[0].span.start;
+        let end = match answer.and_then(|answer| exchange[last].prose.get(answer)) {
+            Some(placed) => Span::of(items[placed.index].borrow()).start,
+            None => exchange.iter().filter_map(|turn| turn.span.end).max(),
+        };
+        let line = FoldLine {
+            worked: start.zip(end).map(|(start, end)| end.saturating_sub(start)),
+            summary,
+            steps: work.len(),
+            failed,
+            denied,
+        };
+        let key = fold_key(&exchange[0].key);
+        let mut line = Some(line);
+        for (at, turn) in turns[pair[0]..pair[1]].iter_mut().enumerate() {
+            turn.fold = Some(Fold {
+                key: key.clone(),
+                line: line.take(),
+                answer: if at == last { answer } else { None },
+            });
+        }
+    }
 }
 
 /// Streaming prose changes its body without changing placement or a group's

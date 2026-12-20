@@ -220,6 +220,7 @@ mod update_held;
 mod update_recovery;
 mod view;
 mod warm;
+mod worked;
 
 pub(super) use view::{schedule_changes_at, schedule_row_headline};
 
@@ -1954,7 +1955,14 @@ pub(super) fn format_duration(millis: u64) -> String {
 /// Remember reader choices across bounded history pages without retaining transcript bodies.
 fn reconcile_disclosure(opened: &mut Revised<HashMap<String, bool>>, turns: &[turn::Turn]) {
     if opened.len() > 4096 {
-        let keys: HashSet<&str> = turns.iter().map(|turn| turn.key.as_str()).collect();
+        // A fold's choice is kept beside its groups'.
+        let keys: HashSet<&str> = turns
+            .iter()
+            .flat_map(|turn| {
+                std::iter::once(turn.key.as_str())
+                    .chain(turn.fold.as_ref().map(|fold| fold.key.as_str()))
+            })
+            .collect();
         if opened.keys().any(|key| !keys.contains(key.as_str())) {
             opened.edit().retain(|key, _| keys.contains(key.as_str()));
         }

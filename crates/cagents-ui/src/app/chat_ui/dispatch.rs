@@ -3027,6 +3027,12 @@ impl Cagents {
             }
             Action::ToggleTurn(target, key) => return self.disclose_turn(target, key, false),
             Action::OpenTurn(target, key) => return self.disclose_turn(target, key, true),
+            Action::ToggleFold(target, key) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.find_navigation.cancel();
+                    runtime.toggle_fold(&key);
+                }
+            }
             Action::ToggleFailure(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime

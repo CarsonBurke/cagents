@@ -102,7 +102,7 @@ impl Runtime {
                 })
                 .map(|placed| (placed.index, placed.slot))
                 .collect(),
-            TurnPart::Steps => Vec::new(),
+            TurnPart::Steps | TurnPart::Worked => Vec::new(),
         }
     }
 
@@ -131,6 +131,14 @@ impl Runtime {
                 .min()
                 .unwrap_or(usize::MAX),
             TurnPart::Edits => self.turn_edits_first(turn),
+            // The line stands for the work beneath it, which follows the prompt.
+            TurnPart::Worked => turn
+                .steps
+                .iter()
+                .chain(&turn.prose)
+                .map(|placed| placed.index)
+                .min()
+                .unwrap_or(usize::MAX),
         }
     }
 
@@ -321,6 +329,7 @@ impl Runtime {
                     };
                     (Some(item), footer)
                 }
+                TurnPart::Worked => (None, 0.0),
                 TurnPart::Gallery { .. } => {
                     aliases.extend(
                         self.turn_gallery(turn, part)
@@ -357,7 +366,7 @@ impl Runtime {
                 }
                 _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
-                TurnPart::Steps | TurnPart::Card(_) => Rhythm::Line,
+                TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 // Pictures are read as a whole, as one image is, and the
                 // cards of what changed as one block of them.
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
@@ -382,6 +391,7 @@ impl Runtime {
                     self.attached_files_estimate(turn, part, content_width)
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
+                (TurnPart::Worked, _) => TIMELINE_ROW,
                 // A card draws a row for each step its command took.
                 (TurnPart::Card(_), Some(_)) => {
                     let rows = cached
@@ -565,7 +575,18 @@ impl Runtime {
                 indices.map(|index| items.get(index).is_some_and(|item| self.tiled(item))),
             )
         };
-        let mut position = 0;
+        let closed = self.closed_fold(turn);
+        // What another agent sent within a closed fold folds with its work.
+        let mut position = match closed {
+            Some(fold) if fold.line.is_none() => {
+                turn.prompt
+                    .iter()
+                    .filter_map(|&index| items.get(index))
+                    .for_each(|item| visit(Placement::Unplaced(item)));
+                turn.prompt.len()
+            }
+            _ => 0,
+        };
         while let Some(&index) = turn.prompt.get(position) {
             let len = gallery(&mut turn.prompt[position..].iter().copied());
             if len > 1 {
@@ -611,29 +632,27 @@ impl Runtime {
                 visit(Placement::Row(TurnPart::Prompt(index), cached));
             }
         }
-        let steps = || {
-            turn.steps
-                .iter()
-                .filter_map(|placed| items.get(placed.index))
+        if turn.fold.as_ref().is_some_and(|fold| fold.line.is_some()) {
+            visit(Placement::Row(TurnPart::Worked, None));
+        }
+        // A closed fold draws the exchange's answer alone, and its line
+        // stands for the rest, which is reached through it.
+        let answer = match closed {
+            Some(fold) => {
+                let answer = fold.answer.unwrap_or(turn.prose.len());
+                turn.steps
+                    .iter()
+                    .chain(&turn.prose[..answer])
+                    .filter_map(|placed| items.get(placed.index))
+                    .for_each(|item| visit(Placement::Unplaced(item)));
+                answer
+            }
+            None => {
+                self.visit_turn_work(turn, &mut visit);
+                0
+            }
         };
-        // A step shown as a failure is drawn as one rather than in
-        // `TurnPart::Steps`, and succeeded file edits are always drawn once via
-        // `TurnPart::Edits` directly beneath it (never duplicated). Emit
-        // `TurnPart::Steps` whenever at least one non-omitted step or thought
-        // remains.
-        let has_visible_steps = steps()
-            .any(|item| !turn::is_carded_edit(item) && self.failure_ui.item(&item.id).is_none());
-        if has_visible_steps {
-            visit(Placement::Row(TurnPart::Steps, None));
-        } else {
-            steps()
-                .filter(|item| !turn::is_carded_edit(item))
-                .for_each(|item| visit(Placement::Unplaced(item)));
-        }
-        if self.turn_has_edits(turn) {
-            visit(Placement::Row(TurnPart::Edits, None));
-        }
-        let mut position = 0;
+        let mut position = answer;
         while let Some(placed) = turn.prose.get(position) {
             let len = gallery(&mut turn.prose[position..].iter().map(|placed| placed.index));
             if len > 1 {
@@ -668,6 +687,34 @@ impl Runtime {
         }
     }
 
+    /// Visits the rows of `turn`'s work: its strip of steps and the cards of
+    /// the files they edited.
+    fn visit_turn_work<'a>(&'a self, turn: &turn::Turn, visit: &mut impl FnMut(Placement<'a>)) {
+        let items = &self.snapshot.items;
+        let steps = || {
+            turn.steps
+                .iter()
+                .filter_map(|placed| items.get(placed.index))
+        };
+        // A step shown as a failure is drawn as one rather than in
+        // `TurnPart::Steps`, and succeeded file edits are always drawn once via
+        // `TurnPart::Edits` directly beneath it (never duplicated). Emit
+        // `TurnPart::Steps` whenever at least one non-omitted step or thought
+        // remains.
+        let has_visible_steps = steps()
+            .any(|item| !turn::is_carded_edit(item) && self.failure_ui.item(&item.id).is_none());
+        if has_visible_steps {
+            visit(Placement::Row(TurnPart::Steps, None));
+        } else {
+            steps()
+                .filter(|item| !turn::is_carded_edit(item))
+                .for_each(|item| visit(Placement::Unplaced(item)));
+        }
+        if self.turn_has_edits(turn) {
+            visit(Placement::Row(TurnPart::Edits, None));
+        }
+    }
+
     /// What names a row of an exchange from one frame to the next: the item
     /// it draws, or the exchange whose steps its strip folds.
     pub(super) fn turn_row_key(&self, turn: &turn::Turn, part: TurnPart) -> u64 {
@@ -675,6 +722,7 @@ impl Runtime {
         let mut key = crate::fingerprint::hasher();
         match part {
             TurnPart::Steps => (1u8, &turn.key).hash(&mut key),
+            TurnPart::Worked => (7u8, turn.fold.as_ref().map(|fold| &fold.key)).hash(&mut key),
             TurnPart::Edits => (5u8, &turn.key).hash(&mut key),
             TurnPart::Prompt(index) | TurnPart::Card(index) | TurnPart::Prose(index) => {
                 let (kind, index) = match part {
@@ -803,6 +851,15 @@ impl Runtime {
             TurnPart::Edits => {
                 4u8.hash(&mut hasher);
                 self.hash_turn_edits(turn, &mut hasher);
+                false
+            }
+            TurnPart::Worked => {
+                6u8.hash(&mut hasher);
+                turn.fold.hash(&mut hasher);
+                turn.fold
+                    .as_ref()
+                    .map(|fold| self.fold_open(fold))
+                    .hash(&mut hasher);
                 false
             }
             TurnPart::Gallery { .. } => {
@@ -1079,6 +1136,7 @@ impl Runtime {
                 };
                 scroll::item(&item.id, body)
             }
+            TurnPart::Worked => self.worked_row(turn),
             TurnPart::Steps => {
                 // Turns with at most one visible work step (outside message
                 // runs and the live hidden-thinking `strip_stands_for_step`
