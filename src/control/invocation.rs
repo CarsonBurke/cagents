@@ -166,7 +166,9 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
             AgentCommand::Close { agent: None, .. } => {
                 Kind::Act(Act::Cli("agent close --interrupted".to_owned()))
             }
-            AgentCommand::Limits { .. } => Kind::Act(Act::Cli(subcommand_path(argv))),
+            AgentCommand::Limits { .. } | AgentCommand::Set { .. } => {
+                Kind::Act(Act::Cli(subcommand_path(argv)))
+            }
             AgentCommand::Console { .. } => return None,
         },
         // The rest manage the application rather than other agents, and are

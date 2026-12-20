@@ -332,6 +332,21 @@ impl Operation for AgentSchedule {
     type Reply = crate::agent_execution::schedule::Outcome;
 }
 
+/// Changes the model, reasoning effort or fast mode of an agent `authority`
+/// owns, from its next turn on, through the chat commands its model picker
+/// sends. Owner-only, as `Control` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSettings {
+    pub authority: crate::agent_execution::Authority,
+    pub agent: crate::model::AgentId,
+    pub settings: crate::agent_execution::Settings,
+}
+
+impl Operation for AgentSettings {
+    const CAPABILITY: Capability = Capability::AgentSettings;
+    type Reply = crate::agent_execution::AppliedSettings;
+}
+
 /// A session listing, as `ls` or `ls --channel` reads it, that says how many
 /// sessions of automations that answer permission prompts it left out, and
 /// lists them too when `answerers` asks. Only `answerers` decides: a read of
@@ -1073,6 +1088,62 @@ mod tests {
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            frames.insert(name.into(), hex.into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn agent_settings_frames_match_the_recording() {
+        use crate::agent_execution::{AppliedSettings, Authority, Settings};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/agent.settings.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentSettings::CAPABILITY;
+        let request = AgentSettings {
+            authority: Authority::session("00000000-0000-0000-0000-000000000000".into()),
+            agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
+            settings: Settings {
+                model: Some("opus".into()),
+                reasoning_effort: Some("high".into()),
+                fast: Some(false),
+            },
+        };
+        let framed = NamedEnvelope::new(311, 41, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<AgentSettings>().unwrap(), request);
+        let reply = AppliedSettings {
+            model: Some("opus".into()),
+            reasoning_effort: Some("high".into()),
+            fast: Some(false),
+            confirmed: true,
+            reopened: false,
+            busy: true,
+        };
+        let response = NamedEnvelope::new(311, 41, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<AppliedSettings>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             let mut hex = String::new();

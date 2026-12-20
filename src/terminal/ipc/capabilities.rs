@@ -50,6 +50,7 @@ pub enum Capability {
     PersonStanding,
     ChatAccountRoute,
     RemoveAgentName,
+    AgentSettings,
 }
 
 impl Capability {
@@ -91,6 +92,7 @@ impl Capability {
         Self::PersonStanding,
         Self::ChatAccountRoute,
         Self::RemoveAgentName,
+        Self::AgentSettings,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -132,6 +134,7 @@ impl Capability {
             Self::PersonStanding => "connection.person_standing.v1",
             Self::ChatAccountRoute => "chat.account_route.v1",
             Self::RemoveAgentName => "workspace.agent_name.remove.v1",
+            Self::AgentSettings => "agent.settings.v1",
         }
     }
 

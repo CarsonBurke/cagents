@@ -2706,6 +2706,28 @@ fn fast_mode_acknowledgements_preserve_model_and_effort_and_reject_false_state()
 }
 
 #[test]
+fn a_model_without_fast_mode_follows_a_pending_request_to_turn_it_off() {
+    let mut adapter = adapter();
+    adapter.models.push(Model {
+        id: "slow".into(),
+        label: "Slow".into(),
+        reasoning: Vec::new(),
+    });
+    adapter.fast_models.insert("model".into());
+    adapter.service_tier = Some("fast".into());
+    let slow = || Command::SetModel {
+        model: "slow".into(),
+        reasoning: None,
+    };
+    assert!(adapter.command(slow()).is_err());
+    adapter
+        .command(Command::SetFastMode { enabled: false })
+        .unwrap();
+    adapter.command(slow()).unwrap();
+    assert_eq!(adapter.selected.as_deref(), Some("slow"));
+}
+
+#[test]
 fn fast_mode_applies_staged_model_and_effort_with_the_tier() {
     let mut adapter = adapter();
     adapter.effective_model = Some("previous-model".into());

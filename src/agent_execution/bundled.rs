@@ -63,6 +63,8 @@ const BUNDLED: &[&str] = &[
     "41f0efa882b4be3ea7a40e6854029758a9ab82c083cb55fe91b263ce91bf7afb",
     // #7837: the user can remove a name an agent gave.
     "453d433f4374a91a8f4fb08cb5fb7ade6927b9e7c7c9a2484891695f54fa1a80",
+    // #7830: an owner changes its agent's model, effort and fast mode.
+    "e837ae450bf90c88198f8cf83cbe05439da8096162706f73df5240b7e04cdc64",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

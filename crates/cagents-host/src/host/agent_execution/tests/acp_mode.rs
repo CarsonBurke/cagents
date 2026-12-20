@@ -1107,3 +1107,145 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     assert_eq!(prompts[0]["params"]["prompt"][0]["text"], request.prompt);
     assert!(close(&host, &person, agent.id).unwrap().closed);
 }
+
+/// `agent set`: only the owner changes the model and effort, only to what
+/// the provider lists, through the commands the pane's model picker sends,
+/// so the conversation's snapshot, which the picker shows, carries it. A
+/// conversation whose provider stopped while idle is reopened to take it.
+#[test]
+fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
+    if isolated("host::agent_execution::tests::acp_mode::an_owner_changes_its_agent_s_model_and_effort_between_runs").is_some() {
+        return;
+    }
+    use crate::agent_execution::Settings;
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let agent = accepted.agent.id;
+    let Some(HostedSession::Chat(source)) = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap()
+        .session
+    else {
+        panic!("Antigravity did not bind the conversation");
+    };
+    let change = |authority: &Authority, model: Option<&str>, effort: Option<&str>| {
+        super::super::settings::change(
+            &host,
+            authority,
+            agent,
+            Settings {
+                model: model.map(Into::into),
+                reasoning_effort: effort.map(Into::into),
+                fast: None,
+            },
+        )
+    };
+
+    // The agent is its owner's to change, not its own.
+    let itself = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(source.id)
+        .unwrap();
+    let error = change(&itself, Some("gemini-4-neon"), None).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
+
+    let error = change(&person, Some("gpt-5"), None).unwrap_err();
+    assert!(
+        error.starts_with("Antigravity doesn't offer the model \"gpt-5\". Choose one of: ")
+            && error.contains("gemini-3.8-flash (Fixture Flash)")
+            && error.contains("gemini-4-neon (Fixture Neon)"),
+        "{error}"
+    );
+    let error = change(&person, Some("gemini-3.8-flash"), Some("xhigh")).unwrap_err();
+    assert!(
+        error.ends_with("Choose one of: low, medium, high"),
+        "{error}"
+    );
+
+    let applied = change(&person, Some("gemini-4-neon"), Some("xhigh")).unwrap();
+    assert_eq!(
+        (
+            applied.model.as_deref(),
+            applied.reasoning_effort.as_deref()
+        ),
+        (Some("gemini-4-neon"), Some("xhigh"))
+    );
+    assert!(
+        applied.confirmed && !applied.reopened && !applied.busy,
+        "{applied:?}"
+    );
+    let handle = host.lock().unwrap().chats[&source.id].handle();
+    let snapshot = handle.snapshot(None).unwrap();
+    assert_eq!(
+        (snapshot.selected_model, snapshot.reasoning),
+        (Some("gemini-4-neon".into()), Some("xhigh".into()))
+    );
+    // Changing it on its owner's behalf takes nothing over.
+    assert!(
+        !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    );
+
+    // An effort alone is the current model's, and a provider stopped while
+    // idle is reopened to take it.
+    assert!(
+        handle
+            .try_retire_idle_provider(
+                handle.resident_generation(),
+                crate::daemon::owned_children::DetachedWork::Spare
+            )
+            .unwrap()
+    );
+    assert!(handle.provider_parked());
+    let applied = change(&person, None, Some("low")).unwrap();
+    assert!(applied.confirmed && applied.reopened, "{applied:?}");
+    let reopened = host.lock().unwrap().chats[&source.id].handle();
+    assert_eq!(
+        reopened.local_model_settings(),
+        Some((Some("gemini-4-neon".into()), Some("low".into())))
+    );
+    let (next, _) = prompt(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: "Carry on under the new effort".into(),
+            idempotency_key: "after-settings".into(),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+
+    // Once a person takes the agent over, its controls are theirs.
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    assert_eq!(
+        change(&person, None, Some("high")).unwrap_err(),
+        super::super::settings::TAKEN_OVER
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}

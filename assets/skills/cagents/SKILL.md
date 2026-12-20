@@ -17,6 +17,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - Judge a run by its state, not by how idle it looks. `Waiting` means it asked something; see `cagents agent requests`.
 - Don't approve for an agent what the user would have had to approve for you, or loosen its permissions so it can run unattended.
 - After `Interrupted`, some of the work may already have happened. Inspect before sending more.
+- `cagents agent set AGENT --model M --effort E` (or `--fast`/`--no-fast`) changes an agent you started from its next turn, as the user's model picker would; `agent send AGENT --model M "…"` changes it for that prompt on. A model or effort its provider doesn't offer is refused with the ones it does, so escalate a stuck agent or drop a routine one to a cheaper model rather than closing it.
 - Spawning cagents agents is situational; generally prefer native subagents.
 - Close agents you are done with; there are limits on how many you can have.
 - Every message costs its recipient a turn, so don't reply only to acknowledge. Do answer questions promptly, since the sender is waiting.

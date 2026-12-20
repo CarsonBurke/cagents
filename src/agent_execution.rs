@@ -960,6 +960,62 @@ pub enum Operation {
     Hook(mailbox::Hook),
 }
 
+/// The model, reasoning effort and fast mode an owner asks of its agent's
+/// conversation. Each that is absent stays as it is. A model named without an
+/// effort keeps the current effort when the new model offers it, as the
+/// chat's model picker does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub fast: Option<bool>,
+}
+
+impl Settings {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.reasoning_effort.is_none() && self.fast.is_none()
+    }
+
+    /// Refuses what no provider could take, before asking the agent's: the
+    /// same limits [`Submit::validate_client`] puts on a new agent's model
+    /// and effort.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.is_empty() {
+            return Err("Choose a model, a reasoning effort or fast mode to change".into());
+        }
+        if self.model.as_deref().is_some_and(|model| {
+            model.is_empty() || model.len() > 256 || model.chars().any(char::is_control)
+        }) {
+            return Err("Invalid model".into());
+        }
+        if let Some(effort) = &self.reasoning_effort
+            && !valid_reasoning_effort(effort)
+        {
+            return Err(format!("Invalid reasoning effort {effort:?}"));
+        }
+        Ok(())
+    }
+}
+
+/// What an agent's conversation is set to after
+/// [`crate::terminal_ipc::named::AgentSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedSettings {
+    /// The model the conversation reports chosen; `None` is its provider's
+    /// default.
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    /// Whether fast mode is on, when the provider has one.
+    pub fast: Option<bool>,
+    /// Whether the conversation reported every change asked for before the
+    /// reply. A provider confirms some only as its next turn starts.
+    pub confirmed: bool,
+    /// Whether the agent's stopped conversation was reopened to take them.
+    pub reopened: bool,
+    /// Whether a turn was under way, which finishes as it began.
+    pub busy: bool,
+}
+
 /// What became of a prompt accepted for an existing agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Start {

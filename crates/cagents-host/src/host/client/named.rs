@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountsHistory, AgentSchedule, ArtifactShow, AttachCheckedTerminal,
+    AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow, AttachCheckedTerminal,
     AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateList, CandidateRevision, ChatAccountRoute,
@@ -369,6 +369,37 @@ fn dispatch(
                     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
                 })?;
             reply::<AgentSchedule>(frame, proof, outcome, Vec::new())
+        }
+        Some(AgentSettings::CAPABILITY) => {
+            let AgentSettings {
+                authority,
+                agent,
+                settings,
+            } = payload::<AgentSettings>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as the baseline control of an owned agent is: like an
+            // interrupt it reaches the agent's conversation, which may be a
+            // retained one.
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Agent {
+                    authority: authority.clone(),
+                    operation: crate::agent_execution::Operation::Control {
+                        agent,
+                        command: crate::agent_execution::Control::Interrupt {
+                            including_subagents: false,
+                        },
+                    },
+                },
+            )?;
+            let applied =
+                super::super::agent_execution::settings::change(host, &authority, agent, settings)
+                    .map_err(|message| {
+                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                    })?;
+            reply::<AgentSettings>(frame, proof, applied, Vec::new())
         }
         Some(ChatAutomations::CAPABILITY) => {
             let request = payload::<ChatAutomations>(frame)?;
