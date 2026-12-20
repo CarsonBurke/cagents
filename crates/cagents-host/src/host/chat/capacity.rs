@@ -857,8 +857,12 @@ fn inspected_record(
             release_blocked: Some("The actor retains native provider ownership; use its authenticated close operation".into()),
         }, record.handle(), record.session()));
     }
-    let ServerResponse::ChatAttached { session, snapshot } =
-        session_snapshot(&record.session(), &record.handle()).map_err(unavailable)?
+    let ServerResponse::ChatAttached { session, snapshot } = installed_session_snapshot(
+        &state.services.sandbox_approvals(),
+        &record.session(),
+        &record.handle(),
+    )
+    .map_err(unavailable)?
     else {
         unreachable!()
     };

@@ -38,6 +38,7 @@ struct Inner {
     mailbox: Option<super::super::agent_execution::mailbox::Handle>,
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     notifications: Option<super::super::notifications::Handle>,
+    sandbox_approvals: Arc<super::super::sandbox_approvals::SandboxApprovals>,
 }
 
 impl Default for Inner {
@@ -63,6 +64,9 @@ impl Default for Inner {
             mailbox: None,
             mailbox_seal: None,
             notifications: None,
+            sandbox_approvals: Arc::new(
+                super::super::sandbox_approvals::SandboxApprovals::default(),
+            ),
         }
     }
 }
@@ -108,6 +112,18 @@ impl ServiceHandles {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .schedules = handle;
+    }
+
+    pub(in crate::host) fn sandbox_approvals(
+        &self,
+    ) -> Arc<super::super::sandbox_approvals::SandboxApprovals> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sandbox_approvals,
+        )
     }
 
     pub(in crate::host) fn clear_schedules_if(

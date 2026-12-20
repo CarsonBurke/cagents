@@ -50,6 +50,7 @@ mod provider_update;
 ))]
 mod provider_update_contract;
 mod recovery_admission;
+mod sandbox_approvals;
 mod schedules;
 mod service;
 #[cfg(all(test, target_os = "linux"))]

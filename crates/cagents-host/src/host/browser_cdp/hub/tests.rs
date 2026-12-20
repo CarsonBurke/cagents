@@ -170,6 +170,7 @@ impl World {
             Grant::Lineage {
                 lineage,
                 session: Some(TerminalId::new()),
+                approval: None,
             },
             [lineage].into(),
         )
@@ -397,6 +398,7 @@ fn a_lineage_reaches_the_panes_of_lineages_it_controls() {
         Grant::Lineage {
             lineage: own,
             session: None,
+            approval: None,
         },
         [own, other].into(),
     );
@@ -644,6 +646,7 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
             Grant::Lineage {
                 lineage,
                 session: None,
+                approval: None,
             },
             None,
             [lineage].into(),
@@ -698,6 +701,7 @@ fn creating_a_target_opens_a_pane_beside_the_agents_session() {
         Grant::Lineage {
             lineage: own,
             session: Some(session),
+            approval: None,
         },
         [own].into(),
     );
@@ -757,6 +761,7 @@ fn a_lineage_holds_a_bounded_number_of_connections() {
         Grant::Lineage {
             lineage: own,
             session: None,
+            approval: None,
         },
         None,
         [own].into(),
@@ -919,6 +924,7 @@ fn agents_filling_the_relay_are_refused_and_the_relay_keeps_room_for_the_hub() {
                 Grant::Lineage {
                     lineage: Lineage(TerminalId::new()),
                     session: Some(TerminalId::new()),
+                    approval: None,
                 },
                 [own].into(),
             )

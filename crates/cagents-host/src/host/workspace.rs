@@ -45,7 +45,8 @@ pub(super) fn pending_start_test_hook() {
 #[cfg(test)]
 pub(super) use browser_panes::before_browser_edit;
 pub(super) use browser_panes::{
-    browser, browser_agents, close_browser_for, lineage_live, open_browser_for,
+    browser, browser_agents, browser_with_approval, close_browser_for, lineage_live,
+    open_browser_for, preflight_agent_close,
 };
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;

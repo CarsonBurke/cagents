@@ -17,7 +17,7 @@ pub(super) fn execute(
         BrowserCommand::Open { url } => {
             let url = url.as_deref().map(address).transpose()?;
             let pane = match client
-                .browser(Request::Open {
+                .browser_awaiting_approval(Request::Open {
                     url,
                     operation: uuid::Uuid::new_v4(),
                 })
@@ -48,7 +48,7 @@ pub(super) fn execute(
         BrowserCommand::Close { id } => {
             let browser = resolve(&mut client, &id)?;
             let pane = match client
-                .browser(Request::Close { browser })
+                .browser_awaiting_approval(Request::Close { browser })
                 .map_err(refusal)?
             {
                 Reply::Closed(pane) => pane,
@@ -66,7 +66,10 @@ pub(super) fn execute(
             })
         }
         BrowserCommand::Endpoint => {
-            let url = match client.browser(Request::Endpoint).map_err(refusal)? {
+            let url = match client
+                .browser_awaiting_approval(Request::Endpoint)
+                .map_err(refusal)?
+            {
                 Reply::Endpoint(url) => url,
                 reply => return Err(unexpected(reply)),
             };

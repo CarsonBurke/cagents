@@ -157,7 +157,8 @@ impl Drop for CustodyReply {
     }
 }
 
-enum WireFailure {
+#[derive(Debug)]
+pub(in crate::host) enum WireFailure {
     Refused(ProtocolError),
     Abandoned,
 }
@@ -1636,10 +1637,10 @@ pub(super) fn lifecycle_refusal(error: crate::account::remote::LifecycleError) -
 /// client keeps the conversation on its account; the switch's own checks are
 /// marked the same way in `chat::recover_account`. Every other request keeps
 /// the refusal as it is.
-fn admission(
+fn admission<T>(
     request: &ClientRequest,
-    checks: impl FnOnce() -> Result<(), ProtocolError>,
-) -> Result<(), ProtocolError> {
+    checks: impl FnOnce() -> Result<T, ProtocolError>,
+) -> Result<T, ProtocolError> {
     checks().map_err(|failure| {
         if matches!(
             request,
@@ -1665,6 +1666,121 @@ fn admit_shared_request(
     super::agent_execution::terminals::admit(host, client, request)?;
     super::account_lifecycle::admit(host, request)?;
     super::worktree_removal::admit(host, request)
+}
+
+fn admit_shared_request_or_challenge(
+    host: &SharedHost,
+    client: ClientId,
+    request: &ClientRequest,
+) -> Result<super::agent_execution::terminals::AdmissionOutcome, ProtocolError> {
+    ensure_request_open(host, request)?;
+    ensure_startup_recovery_request(host, request)?;
+    let outcome = super::agent_execution::terminals::admit_or_challenge(host, client, request)?;
+    super::account_lifecycle::admit(host, request)?;
+    super::worktree_removal::admit(host, request)?;
+    Ok(outcome)
+}
+
+fn admit_shared_request_after_sandbox_approval(
+    host: &SharedHost,
+    client: ClientId,
+    request: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    ensure_request_open(host, request)?;
+    ensure_startup_recovery_request(host, request)?;
+    super::agent_execution::terminals::admit_after_sandbox_approval(host, client, request)?;
+    super::account_lifecycle::admit(host, request)?;
+    super::worktree_removal::admit(host, request)
+}
+
+const SANDBOX_APPROVAL_POLL: Duration = Duration::from_millis(100);
+
+/// Presents `challenge` on the session's native chat pane and waits without
+/// holding [`ControlGate`] until the person allows or denies it, the caller
+/// disconnects, the session ends, or the daemon shuts down.
+fn await_sandbox_approval(
+    host: &SharedHost,
+    client: ClientId,
+    stream: Option<&UnixStream>,
+    challenge: super::agent_execution::terminals::SandboxChallenge,
+) -> Result<(), WireFailure> {
+    use super::sandbox_approvals::{Decision, notify_chat_changed};
+
+    struct PendingApprovalGuard<'a> {
+        host: &'a SharedHost,
+        chat_id: crate::model::TerminalId,
+        request_id: String,
+        finished: bool,
+    }
+
+    impl PendingApprovalGuard<'_> {
+        fn collect(&mut self) -> Decision {
+            self.finished = true;
+            let (decision, bumped) = self
+                .host
+                .services()
+                .sandbox_approvals()
+                .finish_wait(self.chat_id, &self.request_id);
+            if bumped.is_some() {
+                notify_chat_changed(self.host, self.chat_id, None);
+            }
+            decision
+        }
+    }
+
+    impl Drop for PendingApprovalGuard<'_> {
+        fn drop(&mut self) {
+            if !self.finished {
+                let _ = self.collect();
+            }
+        }
+    }
+
+    let approvals = host.services().sandbox_approvals();
+    let (request_id, _, _) =
+        approvals.begin(challenge.chat_id, challenge.lineage, challenge.prepared);
+    let mut guard = PendingApprovalGuard {
+        host,
+        chat_id: challenge.chat_id,
+        request_id,
+        finished: false,
+    };
+    notify_chat_changed(host, challenge.chat_id, Some(&guard.request_id));
+
+    let refusal = || {
+        ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            challenge.refusal.clone(),
+            false,
+        )
+    };
+
+    loop {
+        if host.shutting_down() {
+            guard.collect();
+            return Err(ProtocolError::daemon_shutdown_committed().into());
+        }
+        if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+            guard.collect();
+            return Err(WireFailure::Abandoned);
+        }
+        if !super::agent_execution::terminals::caller_still_live(host, client)
+            || !host.chat_presentation().is_live_chat(challenge.chat_id)
+        {
+            guard.collect();
+            return Err(refusal().into());
+        }
+        if approvals
+            .wait_step(&guard.request_id, SANDBOX_APPROVAL_POLL)
+            .is_some()
+        {
+            let final_decision = guard.collect();
+            return match final_decision {
+                Decision::Allow => Ok(()),
+                Decision::Deny | Decision::Withdrawn => Err(refusal().into()),
+            };
+        }
+    }
 }
 
 /// Inspect the connection without consuming a pipelined frame. A full
@@ -1773,7 +1889,7 @@ fn hosted_native_provider(
             .hosts_other_live_native_provider(terminal, &provider)
 }
 
-fn process_wire_request(
+pub(in crate::host) fn process_wire_request(
     host: &SharedHost,
     client_id: ClientId,
     request: ClientRequest,
@@ -1982,7 +2098,29 @@ fn process_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    admission(&request, || admit_shared_request(host, client_id, &request))?;
+    let mut sandbox_approval = None;
+    if let super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) =
+        admission(&request, || {
+            admit_shared_request_or_challenge(host, client_id, &request)
+        })?
+    {
+        // Release control admission while waiting on the person so shutdown,
+        // updates, and unrelated requests proceed unimpeded.
+        drop(shared.take());
+        await_sandbox_approval(host, client_id, stream, challenge)?;
+        shared = Some(if terminal_io_request(&request) {
+            gate.terminal_io()
+        } else {
+            gate.shared()
+        });
+        if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+            return Err(WireFailure::Abandoned);
+        }
+        admission(&request, || {
+            admit_shared_request_after_sandbox_approval(host, client_id, &request)
+        })?;
+        sandbox_approval = Some(uuid::Uuid::new_v4());
+    }
     if let ClientRequest::Agent {
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),
@@ -2139,6 +2277,14 @@ fn process_wire_request(
         return super::chat::read_presentation(host, client_id, chat_id, after_generation, shared)
             .map(|response| (response, Vec::new(), false))
             .map_err(WireFailure::from);
+    }
+    if let Some(approval) = sandbox_approval
+        && let ClientRequest::Browser(browser_req) = request
+    {
+        let reply =
+            super::workspace::browser_with_approval(host, client_id, browser_req, Some(approval))?;
+        crate::daemon::wake();
+        return Ok((ServerResponse::Browser(reply).into(), Vec::new(), false));
     }
     let (response, extras, shutdown) =
         process_admitted_request(host, client_id, request, shared, false, stream, transcript)?;

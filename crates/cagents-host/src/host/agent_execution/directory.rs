@@ -502,11 +502,21 @@ pub(super) fn list(
             placement.remove(&live.id);
             continue;
         }
-        let request = live
-            .chat
-            .as_ref()
-            .filter(|_| !live.exited)
-            .and_then(|chat| chat.request_summary(Some(&live.directory)));
+        let (sandbox_pending, sandbox_request) = host
+            .services()
+            .sandbox_approvals()
+            .directory_overlay(live.id, Some(&live.directory));
+        let request = sandbox_request.or_else(|| {
+            live.chat
+                .as_ref()
+                .filter(|_| !live.exited)
+                .and_then(|chat| chat.request_summary(Some(&live.directory)))
+        });
+        let state = if sandbox_pending {
+            crate::agent::ActivityState::Approval
+        } else {
+            live.state
+        };
         let entry = Entry {
             id: live.id,
             surface: live.surface,
@@ -531,7 +541,7 @@ pub(super) fn list(
                         .map(|channel| channel.title.clone())
                 })
                 .or(live.terminal_title),
-            state: live.state,
+            state,
             directory: Some(live.directory),
             worktree,
             project_name: project

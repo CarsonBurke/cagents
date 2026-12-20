@@ -12,6 +12,7 @@ mod resume;
 pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
 mod retained_automation;
 pub(in crate::host) use retained_automation::{HandedOver, isolated_retained};
+mod sandbox_approval;
 mod transcript;
 mod working_directory;
 

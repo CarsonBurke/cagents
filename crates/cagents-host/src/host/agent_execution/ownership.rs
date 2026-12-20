@@ -51,17 +51,22 @@ pub(in crate::host) fn interactive(
         return apply(request);
     };
     // Answering a request that can grant the agent something, such as a tool
-    // approval its limited owner was refused, answers for that owner, who
-    // keeps the agent's controls.
+    // approval its limited owner was refused, or a daemon-originated sandbox
+    // escape prompt, answers for that owner, who keeps the agent's controls.
     let claims = claims
         && match &request {
             ClientRequest::ChatCommand { command, .. }
             | ClientRequest::ChatDeliver { command, .. } => {
-                let handle = host
-                    .chat_presentation()
-                    .stream(id)
-                    .map(|stream| stream.lock().handle.clone());
-                !handle.is_some_and(|handle| answers_grant(&handle, agent.spec.provider, command))
+                if answers_sandbox_request(command) {
+                    false
+                } else {
+                    let handle = host
+                        .chat_presentation()
+                        .stream(id)
+                        .map(|stream| stream.lock().handle.clone());
+                    !handle
+                        .is_some_and(|handle| answers_grant(&handle, agent.spec.provider, command))
+                }
             }
             _ => true,
         };
@@ -153,6 +158,13 @@ fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
     ) && !stops_for_update(host, command)
 }
 
+fn answers_sandbox_request(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Answer { request_id, .. } if crate::chat::is_sandbox_request_id(request_id)
+    )
+}
+
 #[cfg(target_os = "linux")]
 pub(in crate::host) fn claims_deferred_interaction(
     host: &SharedHost,
@@ -160,7 +172,9 @@ pub(in crate::host) fn claims_deferred_interaction(
     provider: crate::agent::Provider,
     command: &Command,
 ) -> bool {
-    chat_command_takes_control(host, command) && !answers_grant(handle, provider, command)
+    chat_command_takes_control(host, command)
+        && !answers_sandbox_request(command)
+        && !answers_grant(handle, provider, command)
 }
 
 #[cfg(target_os = "linux")]

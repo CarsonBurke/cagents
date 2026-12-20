@@ -29,6 +29,16 @@ const QUEUE: usize = 4096;
 
 /// Serves an admitted connection until it closes.
 pub(super) fn serve(bridge: &Arc<Bridge>, grant: Grant, mut socket: WebSocket<TcpStream>) {
+    struct ForgetApproval<'a> {
+        bridge: &'a Bridge,
+        grant: Grant,
+    }
+    impl Drop for ForgetApproval<'_> {
+        fn drop(&mut self) {
+            self.bridge.forget_approved_grant(self.grant);
+        }
+    }
+    let _forget = ForgetApproval { bridge, grant };
     let controls = match grant {
         Grant::Lineage { lineage, .. } => match bridge.controls(lineage) {
             Ok(controls) => controls,

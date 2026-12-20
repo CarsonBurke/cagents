@@ -93,6 +93,16 @@ pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 pub const ACP_ALLOW_ONCE_DESCRIPTION: &str = "Allow this time";
 pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
 
+/// Reserved prefix for daemon-originated sandbox-escape approval request IDs.
+/// Prompt-answering automations and `cagents agent answer` never see these
+/// requests; only a person's desktop or mobile answer can admit them.
+pub const SANDBOX_REQUEST_ID_PREFIX: &str = "cagents:sandbox:";
+
+/// Whether `request_id` names a daemon-originated sandbox-escape approval.
+pub fn is_sandbox_request_id(request_id: &str) -> bool {
+    request_id.starts_with(SANDBOX_REQUEST_ID_PREFIX)
+}
+
 /// Whether answering a request with `action` turns its work down rather than
 /// authorizing it.
 pub fn declines(action: &str) -> bool {

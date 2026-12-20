@@ -2104,7 +2104,9 @@ impl Hub {
                 );
                 return None;
             }
-            Grant::Lineage { lineage, session } => (lineage, session),
+            Grant::Lineage {
+                lineage, session, ..
+            } => (lineage, session),
         };
         let Some(session) = session else {
             refuse(self, crate::browser_agent::refusals::SESSION_CLOSED);
