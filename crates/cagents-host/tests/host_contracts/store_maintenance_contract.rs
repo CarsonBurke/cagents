@@ -644,11 +644,11 @@ fn listed_chat(client: &mut ControlClient) -> chat::Session {
     chat
 }
 
-/// The daemon's entry for a new conversation, once it names the session its
-/// provider confirmed. The daemon learns that identity from the retained
-/// actor's state, which its proxy thread samples apart from the transcript
-/// reads a window makes. A window can therefore show the confirming turn
-/// before the daemon's inventory names the session.
+/// The daemon's entry for a new conversation, once it names the provider's
+/// session. The daemon learns that identity from the retained actor's state,
+/// which its proxy thread samples apart from the transcript reads a window
+/// makes. A window can therefore show the turn that reported the session
+/// before the daemon's inventory names it.
 fn newly_confirmed_chat(client: &mut ControlClient) -> chat::Session {
     let deadline = Instant::now() + WAIT;
     loop {
@@ -681,9 +681,15 @@ fn assert_retained(client: &ControlClient, chat: chat::Session) -> chat::Session
             &chat.native_continuity,
             NativeContinuity::RetainedClaudeActor { .. }
         ),
-        "{chat:?}"
+        "{chat:?}\n{}",
+        daemon_log()
     );
-    assert_eq!(chat.proof.as_ref(), Some(client.proof()));
+    assert_eq!(
+        chat.proof.as_ref(),
+        Some(client.proof()),
+        "{chat:?}\n{}",
+        daemon_log()
+    );
     chat
 }
 
