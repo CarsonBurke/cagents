@@ -536,11 +536,7 @@ impl Cagents {
                 .into()
         });
 
-        let retry_label = if cfg!(not(target_os = "linux")) && browser_session.is_some() {
-            "Open in system browser"
-        } else {
-            "Retry"
-        };
+        let retry_label = super::card_chrome::retry_label(browser_session.is_some());
         let waiting_for_chat_start = self.failed_card_retry_waits_for_workspace(id);
         let fresh_waits_for_registry = matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)))
             && self.fresh_conversation_waits_for_registry(id)
@@ -794,14 +790,13 @@ impl Cagents {
                                 .into())
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         widget::row::with_children({
-                            let mut controls = if waiting_for_chat_start || self.chat_retry_blocked(id)
-                                || self.antigravity_recovery_home(id).is_some()
-                            {
+                            let lead = self.failed_pane_lead(id);
+                            let mut controls = if lead == FailedPaneLead::Nothing {
                                 // The recovery guidance above says why the
                                 // pane cannot retry now.
                                 Vec::new()
-                            } else if let Some(reason) = browser_session
-                                .and(self.browser_unavailable_reason())
+                            } else if lead == FailedPaneLead::SystemBrowser
+                                && let Some(reason) = self.browser_unavailable_reason()
                             {
                                 // The page can still be read: the system
                                 // browser is the way to it, and a check that
@@ -826,7 +821,7 @@ impl Cagents {
                                     );
                                 }
                                 controls
-                            } else if self.terminal_retry_unavailable(id) { vec![
+                            } else if lead == FailedPaneLead::NewTerminal { vec![
                                 // What the pane says to do instead.
                                 crate::ui_controls::button::primary("Open new terminal")
                                     .id(card_control_id(id, "failure.new_terminal"))

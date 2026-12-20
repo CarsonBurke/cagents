@@ -443,7 +443,28 @@ fn a_lost_device_answer_leaves_a_pull_requests_creation_unknown() {
         Some("lab"),
     )
     .unwrap_err();
-    assert!(older.contains("Update lab"), "{older}");
+    assert_eq!(
+        older,
+        PullRequestNotSent::DeviceOutdated(Some("lab".into()))
+    );
+    let advice = older.notice();
+    assert!(
+        advice.message.starts_with("lab has an older cagents"),
+        "{}",
+        advice.message
+    );
+    assert!(advice.message.contains("Update it"), "{}", advice.message);
+
+    // An answer to some other request may still follow a pull request the
+    // device created, so it is no reason to try again.
+    let confused = device_creation(
+        Ok(crate::repository::RepositoryReply::History(Vec::new())),
+        Some("lab"),
+    );
+    assert!(matches!(
+        confused,
+        Ok(PullRequestCreationOutcome::OutcomeUnknown { .. })
+    ));
 
     let refused = device_creation(
         Ok(crate::repository::RepositoryReply::PullRequestCreated(Err(
@@ -451,7 +472,10 @@ fn a_lost_device_answer_leaves_a_pull_requests_creation_unknown() {
         ))),
         Some("lab"),
     );
-    assert_eq!(refused.unwrap_err(), "the title is empty");
+    assert_eq!(
+        refused.unwrap_err(),
+        PullRequestNotSent::Refused("the title is empty".into())
+    );
 }
 
 impl Device {

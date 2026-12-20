@@ -570,20 +570,15 @@ impl Cagents {
             None
         };
         cosmic::task::future(async move {
-            let mut dialog = dialog;
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
+                // gh never ran: every failure after it starts is an outcome.
                 None => GitHubService::system("gh")
                     .create(&request, &CancellationToken::default())
-                    .map_err(|error| error.to_string()),
+                    .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
             })
-            .await
-            .map_err(|error| {
-                // A worker panic does not prove that gh made no mutation.
-                dialog.retry_confirmation = Some(false);
-                format!("pull request creator join failed: {error}")
-            })
-            .and_then(|result| result);
+            .await;
+            let result = joined_creation(result);
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
                 generation,
@@ -593,10 +588,57 @@ impl Cagents {
     }
 }
 
-/// A pull request GitHub refused or that couldn't be sent. The dialog comes
-/// back with everything typed into it.
-pub(super) const PULL_REQUEST_NOT_CREATED: &str =
-    "Couldn't create the pull request. Your title and description are kept, so you can try again.";
+/// Why a pull request was never sent to GitHub, so creating it again can't
+/// make a second one. Anything that may have reached GitHub is a
+/// [`PullRequestCreationOutcome::OutcomeUnknown`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRequestNotSent {
+    /// What refused it before it reached GitHub, such as a rate limit.
+    Refused(String),
+    /// The device whose checkout it is runs a cagents too old to be asked;
+    /// its name, when the window knows it.
+    DeviceOutdated(Option<String>),
+}
+
+impl PullRequestNotSent {
+    /// What happened and what to do, with what refused it beneath. The
+    /// dialog comes back with everything typed into it.
+    pub(super) fn notice(self) -> TransientNotice {
+        match self {
+            Self::Refused(cause) => TransientNotice::failure(
+                "Couldn't create the pull request. Your title and description are kept, so you can try again.",
+                cause,
+            ),
+            Self::DeviceOutdated(device) => {
+                let device = device.as_deref().unwrap_or("This device");
+                TransientNotice::error(format!(
+                    "{device} has an older cagents that can't create pull requests from here. Update it, then try again."
+                ))
+            }
+        }
+    }
+}
+
+/// The creator's result once its worker is joined. A worker that panicked
+/// doesn't prove that gh made no mutation, so its outcome is unknown.
+fn joined_creation(
+    joined: Result<Result<PullRequestCreationOutcome, PullRequestNotSent>, impl std::fmt::Display>,
+) -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
+    joined.unwrap_or_else(|error| {
+        Ok(PullRequestCreationOutcome::OutcomeUnknown {
+            failure: crate::process::process_failure(
+                &crate::process::CommandSpec::new("gh"),
+                crate::process::ProcessFailureKind::Io,
+                &format!("pull request creator join failed: {error}"),
+                true,
+            ),
+        })
+    })
+}
+
+/// What a pull request whose creation may have reached GitHub says: check
+/// before creating it again, so it isn't created twice.
+pub(super) const PULL_REQUEST_OUTCOME_UNKNOWN: &str = "GitHub may or may not have created the pull request. Check GitHub before creating it again, so it isn't created twice.";
 
 /// A pull request the dialog can't send as written: what to change, with the
 /// check that refused it beneath.
@@ -638,5 +680,37 @@ mod tests {
             "The pull request needs a title on a single line, without special characters."
         );
         assert_eq!(notice.details, Some(error.to_string()));
+    }
+
+    /// A creator that died may already have run gh, so creating the pull
+    /// request again is something to check first, not to invite.
+    #[test]
+    fn a_failed_creator_leaves_the_outcome_unknown() {
+        match joined_creation(Err("task 7 panicked")) {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
+                assert!(failure.started);
+                assert!(failure.to_string().contains("task 7 panicked"), "{failure}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Only what never reached GitHub invites trying again; an outdated
+    /// device leads with updating it.
+    #[test]
+    fn a_pull_request_that_was_never_sent_says_what_to_do() {
+        let refused = PullRequestNotSent::Refused("rate limited until 12:00".into()).notice();
+        assert!(
+            refused.message.ends_with("so you can try again."),
+            "{}",
+            refused.message
+        );
+        assert_eq!(refused.details.as_deref(), Some("rate limited until 12:00"));
+
+        let outdated = PullRequestNotSent::DeviceOutdated(None).notice();
+        assert_eq!(
+            outdated.message,
+            "This device has an older cagents that can't create pull requests from here. Update it, then try again."
+        );
     }
 }

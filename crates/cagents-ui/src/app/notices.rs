@@ -102,6 +102,9 @@ pub(super) enum NoticeKey {
     /// The pane closing, or its terminal starting or reconnecting, withdraws
     /// it.
     Terminal(CardId, TerminalTopic),
+    /// Unloading this pane while it was out of view, which failed. A later
+    /// unload, or the pane closing, withdraws it.
+    PaneUnload(CardId),
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]
     BrowserUnavailable,
@@ -170,10 +173,22 @@ pub(super) enum TerminalTopic {
     Output,
     /// Input, pastes, drops, copies and searches it refused or held back.
     Input,
+    /// The terminal theme, which didn't reach it. Applying a theme to it
+    /// again withdraws it.
+    Theme,
+    /// Marking its new output as read, which failed. A later success
+    /// withdraws it.
+    Unread,
 }
 
 impl TerminalTopic {
-    pub(super) const ALL: [Self; 3] = [Self::Runtime, Self::Output, Self::Input];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Runtime,
+        Self::Output,
+        Self::Input,
+        Self::Theme,
+        Self::Unread,
+    ];
 }
 
 /// Why a [`NoticeKey::CloseKept`] notice is currently standing. When the

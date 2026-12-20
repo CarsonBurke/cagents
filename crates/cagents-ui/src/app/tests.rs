@@ -5086,12 +5086,17 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
 
 /// Both ways a pull request creation fails: `gh` reports it, or the
 /// creator itself errors.
-fn pull_request_failures() -> [Result<PullRequestCreationOutcome, String>; 2] {
-    [not_created(), Err("pull request creator failed".into())]
+fn pull_request_failures() -> [Result<PullRequestCreationOutcome, PullRequestNotSent>; 2] {
+    [
+        not_created(),
+        Err(PullRequestNotSent::Refused(
+            "pull request creator failed".into(),
+        )),
+    ]
 }
 
 /// `gh` exited 4 without creating the pull request.
-fn not_created() -> Result<PullRequestCreationOutcome, String> {
+fn not_created() -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
     Ok(PullRequestCreationOutcome::NotCreated {
         failure: pull_request_test_failure(4),
     })
@@ -5111,7 +5116,7 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
-    result: Result<PullRequestCreationOutcome, String>,
+    result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),

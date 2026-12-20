@@ -1205,21 +1205,60 @@ impl Cagents {
         headline: PaneFailure,
     ) -> TransientNotice {
         self.fail_runtime(card, cause.clone());
-        let message = self
-            .missing_terminal_notice(card)
-            .unwrap_or_else(|| headline.message(&self.pane_notice_name(card)));
+        let message = self.missing_terminal_notice(card).unwrap_or_else(|| {
+            headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card))
+        });
         self.keyed_for_terminal(card, TransientNotice::failure(message, cause))
     }
 
-    /// A pane that stays loaded because unloading it out of view failed. Nothing
-    /// is lost, and the next sweep tries again.
+    /// What a failed pane's controls lead with. The pane draws them from
+    /// this, and a notice about the failure points at the same control.
+    pub(super) fn failed_pane_lead(&self, card: CardId) -> FailedPaneLead {
+        let browser = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Browser(_))
+        );
+        if self.failed_card_retry_waits_for_workspace(card)
+            || self.chat_retry_blocked(card)
+            || self.antigravity_recovery_home(card).is_some()
+        {
+            FailedPaneLead::Nothing
+        } else if browser && self.browser_unavailable_reason().is_some() {
+            FailedPaneLead::SystemBrowser
+        } else if self.terminal_retry_unavailable(card) {
+            FailedPaneLead::NewTerminal
+        } else {
+            FailedPaneLead::Retry(retry_label(browser))
+        }
+    }
+
+    /// What a notice about `card`'s failure tells the reader to do in its
+    /// pane, or nothing when the pane explains why it can't be retried yet.
+    fn failed_pane_advice(&self, card: CardId) -> Option<&'static str> {
+        match self.failed_pane_lead(card) {
+            FailedPaneLead::Nothing => None,
+            FailedPaneLead::SystemBrowser | FailedPaneLead::Retry(SYSTEM_BROWSER_RETRY) => {
+                Some("Open it in your system browser from its pane.")
+            }
+            FailedPaneLead::NewTerminal => Some("Open a new terminal from its pane instead."),
+            FailedPaneLead::Retry(_) if self.terminal_retry_opens_conversation(card) => {
+                Some("Retry from its pane opens its conversation.")
+            }
+            FailedPaneLead::Retry(_) => Some("Retry it from its pane."),
+        }
+    }
+
+    /// A pane that stays loaded because unloading it out of view failed.
+    /// Nothing is lost, and the next sweep tries again; its own key keeps it
+    /// apart from what the pane's terminal reports, and a later unload or
+    /// the pane closing withdraws it.
     pub(super) fn unload_failed_notice(&self, card: CardId, cause: String) -> TransientNotice {
-        let notice = TransientNotice::warning(format!(
+        TransientNotice::warning(format!(
             "Couldn't unload {} while it's out of view, so it keeps using memory.",
             self.pane_notice_name(card)
         ))
-        .with_cause(cause);
-        self.keyed_for_terminal(card, notice)
+        .with_cause(cause)
+        .with_key(NoticeKey::PaneUnload(card))
     }
 
     /// How a pane failure names `card`: as its terminal's notices do for a
@@ -1629,6 +1668,7 @@ impl Cagents {
         }
 
         if terminate {
+            let terminal = handle.terminal_id();
             let fallback = handle.clone();
             match std::thread::Builder::new()
                 .name("cagents-terminal-reaper".into())
@@ -1638,8 +1678,19 @@ impl Cagents {
                 Ok(join) => self.terminal_teardowns.push(join),
                 Err(error) => {
                     if let Err(shutdown_error) = fallback.shutdown() {
+                        let pane = self
+                            .durable
+                            .cards
+                            .iter()
+                            .find(|state| {
+                                matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal)
+                            })
+                            .and_then(|state| self.notice_pane_name(state.id))
+                            .unwrap_or_else(|| "a closed terminal".to_owned());
                         self.status = Some(TransientNotice::failure(
-                            "Couldn't stop a closed terminal, so its program may still be running. Check for it and end it from a terminal if you need to.",
+                            format!(
+                                "Couldn't stop the program in {pane}, so it may still be running. Check for it and end it from a terminal if you need to."
+                            ),
                             format!(
                                 "{shutdown_error} (after the background stop couldn't start: {error})"
                             ),
@@ -1681,11 +1732,44 @@ pub(super) enum PaneFailure {
 }
 
 impl PaneFailure {
-    /// The headline naming `pane`, which reads after a verb.
-    pub(super) fn message(self, pane: &str) -> String {
-        match self {
-            Self::Open => format!("Couldn't open {pane}. Retry it from its pane."),
-            Self::Reload => format!("Couldn't reload {pane}. Retry it from its pane."),
+    /// The headline naming `pane`, which reads after a verb, followed by
+    /// `advice` on what to do in the pane, when it offers something.
+    pub(super) fn message(self, pane: &str, advice: Option<&str>) -> String {
+        let mut message = match self {
+            Self::Open => format!("Couldn't open {pane}."),
+            Self::Reload => format!("Couldn't reload {pane}."),
+        };
+        if let Some(advice) = advice {
+            message.push(' ');
+            message.push_str(advice);
         }
+        message
+    }
+}
+
+/// What a failed pane's controls lead with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailedPaneLead {
+    /// Nothing to press yet: the pane's guidance says why.
+    Nothing,
+    /// The embedded browser is unavailable, so the system browser opens the
+    /// page.
+    SystemBrowser,
+    /// Retry can't start anything, so the pane offers a new terminal.
+    NewTerminal,
+    /// Retry, under this label.
+    Retry(&'static str),
+}
+
+/// Where a browser pane's Retry goes when there is no embedded browser.
+const SYSTEM_BROWSER_RETRY: &str = "Open in system browser";
+
+/// The label of a failed pane's Retry: a browser pane without the embedded
+/// browser opens the page in the system browser instead.
+pub(super) fn retry_label(browser: bool) -> &'static str {
+    if cfg!(not(target_os = "linux")) && browser {
+        SYSTEM_BROWSER_RETRY
+    } else {
+        "Retry"
     }
 }

@@ -2498,21 +2498,22 @@ impl Cagents {
                     Task::batch([promoted, self.open_link(url), reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
-                    self.status = Some(TransientNotice::failure(super::pull_request_cards::PULL_REQUEST_NOT_CREATED, failure));
+                    self.status =
+                        Some(PullRequestNotSent::Refused(failure.to_string()).notice());
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
                     self.status = Some(
                         TransientNotice::warning(
-                            "GitHub may or may not have created the pull request. Check GitHub before creating it again, so it isn't created twice.",
+                            super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN,
                         )
                         .with_cause(failure),
                     );
                     dialog.retry_confirmation = Some(false);
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
-                Err(error) => {
-                    self.status = Some(TransientNotice::failure(super::pull_request_cards::PULL_REQUEST_NOT_CREATED, error));
+                Err(not_sent) => {
+                    self.status = Some(not_sent.notice());
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
             },

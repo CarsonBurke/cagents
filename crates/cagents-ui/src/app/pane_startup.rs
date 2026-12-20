@@ -510,8 +510,9 @@ impl Cagents {
                     self.effective_terminal_theme(),
                     self.settings.terminal_minimum_contrast,
                 ) {
+                    let pane = self.terminal_notice_pane(card);
                     self.status = Some(super::settings_persistence::terminal_theme_failure(
-                        Some(&self.terminal_notice_pane(card)),
+                        Some((card, &pane)),
                         error,
                     ));
                 }
@@ -777,10 +778,7 @@ impl Cagents {
         let mut launch = match LaunchRecipe::shell(working_directory.clone()) {
             Ok(launch) => launch,
             Err(error) => {
-                self.status = Some(TransientNotice::failure(
-                    "Couldn't open a terminal: no shell was found to run in it. Set SHELL to an installed shell, then try again.",
-                    error,
-                ));
+                self.status = Some(no_shell_notice(error));
                 return Task::none();
             }
         };
@@ -1527,5 +1525,36 @@ impl Cagents {
     pub(super) fn open_external_url(&self, url: Url) -> Task<Message> {
         let opened = self.system_url_opener.open(url);
         cosmic::task::future(async move { Message::ExternalUrlOpened(opened.await) })
+    }
+}
+
+/// A terminal with no shell to run: neither the account's login shell, nor
+/// the SHELL cagents started with, nor /bin/sh can run. The login shell is
+/// read again on every attempt, so changing it is enough.
+fn no_shell_notice(error: crate::model::LoginShellError) -> TransientNotice {
+    TransientNotice::failure(
+        "Couldn't open a terminal: your login shell can't run, and neither can /bin/sh. Install your login shell, or change it with chsh, then try again.",
+        error,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no shell to run, the notice names what to fix, which takes
+    /// effect on the next try, and keeps the launcher's account beneath.
+    #[test]
+    fn a_terminal_without_a_shell_says_how_to_get_one() {
+        let error = crate::model::LoginShellError::Unavailable;
+        let notice = no_shell_notice(error);
+        assert!(notice.message.contains("login shell"), "{}", notice.message);
+        assert!(
+            notice.message.ends_with("then try again."),
+            "{}",
+            notice.message
+        );
+        assert!(!notice.message.contains("SHELL"), "{}", notice.message);
+        assert_eq!(notice.details, Some(error.to_string()));
     }
 }

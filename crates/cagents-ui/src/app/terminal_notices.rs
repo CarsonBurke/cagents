@@ -411,6 +411,70 @@ mod tests {
         assert_eq!(log.recent().next().unwrap().repeats, 1);
     }
 
+    /// A terminal pane that failed to come back names itself, points at the
+    /// control its pane offers, keeps the cause beneath, and is filed as its
+    /// terminal's report, so recovering withdraws it.
+    #[test]
+    fn a_failed_reload_is_the_panes_terminal_report() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let state = super::super::tests::terminal_card_state();
+        let card = state.id;
+        std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
+        let pane = app.terminal_notice_pane(card);
+
+        let notice = app.fail_runtime_notice(card, "worker exited".into(), PaneFailure::Reload);
+        assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+        assert_eq!(
+            notice.message,
+            format!("Couldn't reload {pane}. Retry it from its pane.")
+        );
+        assert_eq!(notice.details.as_deref(), Some("worker exited"));
+        assert_eq!(notice.key, Some(key(card, TerminalTopic::Runtime)));
+        assert_eq!(app.failed_pane_lead(card), FailedPaneLead::Retry("Retry"));
+
+        // A pane with nothing to press yet gets no advice to press it.
+        assert_eq!(
+            PaneFailure::Open.message(&pane, None),
+            format!("Couldn't open {pane}.")
+        );
+    }
+
+    /// A pane that couldn't unload keeps its own report, which neither
+    /// replaces nor is replaced by its terminal's, and closing the pane
+    /// withdraws it.
+    #[test]
+    fn a_failed_unload_has_its_own_report() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let state = super::super::tests::terminal_card_state();
+        let card = state.id;
+        std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
+        let pane = app.terminal_notice_pane(card);
+
+        app.notices.record(exit_notice(card, &pane, 7, None));
+        let unload = app.unload_failed_notice(card, "busy".into());
+        assert_eq!(unload.severity, NoticeSeverity::Warning);
+        assert_eq!(
+            unload.message,
+            format!("Couldn't unload {pane} while it's out of view, so it keeps using memory.")
+        );
+        assert_eq!(unload.key, Some(NoticeKey::PaneUnload(card)));
+        app.notices.record(unload);
+        assert!(app.notices.has(key(card, TerminalTopic::Runtime)));
+        assert!(app.notices.has(NoticeKey::PaneUnload(card)));
+
+        app.resolve_notice(NoticeKey::PaneUnload(card));
+        assert!(!app.notices.has(NoticeKey::PaneUnload(card)));
+        assert!(app.notices.has(key(card, TerminalTopic::Runtime)));
+
+        let again = app.unload_failed_notice(card, "busy".into());
+        app.notices.record(again);
+        std::sync::Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|state| state.id != card);
+        app.resolve_card_notices();
+        assert!(!app.notices.has(NoticeKey::PaneUnload(card)));
+    }
+
     #[test]
     fn a_terminal_report_goes_when_its_pane_closes_or_its_terminal_recovers() {
         let mut app = super::super::tests::context_inspector_test_app(false);

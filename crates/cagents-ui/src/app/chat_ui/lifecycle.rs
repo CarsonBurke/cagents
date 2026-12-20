@@ -1028,7 +1028,7 @@ impl Cagents {
                 // Only binding the folder's account to the launch can fail.
                 self.status = Some(TransientNotice::failure(
                     format!(
-                        "Couldn't start a {} chat with the account chosen for this folder. Choose another account in Accounts, then try again.",
+                        "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
                         provider.label()
                     ),
                     error,

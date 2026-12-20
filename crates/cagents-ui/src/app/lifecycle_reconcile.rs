@@ -697,6 +697,7 @@ impl Cagents {
                     };
                     match result {
                         Ok(()) => {
+                            self.resolve_notice(NoticeKey::PaneUnload(card));
                             self.lifecycle.hibernation_finished(card, epoch);
                             self.set_residency(card, Residency::Hibernated);
                             released_lsp_paths.extend(self.suspend_lsp_document(card));

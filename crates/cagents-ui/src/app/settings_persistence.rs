@@ -482,17 +482,27 @@ impl Cagents {
         // when only one did.
         let mut refused = None;
         let mut count = 0_usize;
+        let mut applied = Vec::new();
         for (card, runtime) in &self.cards {
-            if let CardRuntime::Terminal(surface) = runtime
-                && let Err(error) = surface.set_theme(theme, minimum_contrast)
-            {
-                count += 1;
-                refused.get_or_insert((*card, error));
+            if let CardRuntime::Terminal(surface) = runtime {
+                match surface.set_theme(theme, minimum_contrast) {
+                    Ok(()) => applied.push(*card),
+                    Err(error) => {
+                        count += 1;
+                        refused.get_or_insert((*card, error));
+                    }
+                }
             }
         }
+        for card in applied {
+            self.resolve_notice(NoticeKey::Terminal(card, TerminalTopic::Theme));
+        }
         if let Some((card, error)) = refused {
-            let pane = (count == 1).then(|| self.terminal_notice_pane(card));
-            self.status = Some(terminal_theme_failure(pane.as_deref(), error));
+            let pane = (count == 1).then(|| (card, self.terminal_notice_pane(card)));
+            self.status = Some(terminal_theme_failure(
+                pane.as_ref().map(|(card, pane)| (*card, pane.as_str())),
+                error,
+            ));
         }
     }
 
@@ -999,23 +1009,26 @@ impl Cagents {
     }
 }
 
-/// A terminal theme that didn't reach `pane`, or some terminals when it is
-/// `None`. The terminal keeps the colors it had, and choosing a theme in
-/// Settings applies it again.
+/// A terminal theme that didn't reach one pane, named with its card, or some
+/// terminals when it is `None`. The terminal keeps the colors it had. A
+/// single pane's report is filed under it, so the theme reaching it later, or
+/// the pane closing, withdraws it.
 pub(super) fn terminal_theme_failure(
-    pane: Option<&str>,
+    pane: Option<(CardId, &str)>,
     cause: impl std::fmt::Display,
 ) -> TransientNotice {
     let (subject, outcome) = match pane {
-        Some(pane) => (pane, "it keeps its previous colors"),
+        Some((_, pane)) => (pane, "it keeps its previous colors"),
         None => ("some terminals", "they keep their previous colors"),
     };
-    TransientNotice::failure(
-        format!(
-            "Couldn't apply the terminal theme to {subject}, so {outcome}. Choose the theme again in Settings to retry."
-        ),
+    let notice = TransientNotice::failure(
+        format!("Couldn't apply the terminal theme to {subject}, so {outcome}."),
         cause,
-    )
+    );
+    match pane {
+        Some((card, _)) => notice.with_key(NoticeKey::Terminal(card, TerminalTopic::Theme)),
+        None => notice,
+    }
 }
 
 #[cfg(test)]
@@ -1023,13 +1036,19 @@ mod tests {
     use super::*;
 
     /// A theme that didn't reach a terminal names it when it is one, keeps
-    /// the client's error beneath, and says how to try again.
+    /// the client's error beneath, and is filed under that pane.
     #[test]
     fn a_refused_terminal_theme_names_the_pane_and_how_to_retry() {
-        let notice = terminal_theme_failure(Some("“Terminal 2”"), "terminal worker has closed");
+        let card = CardId::new();
+        let notice =
+            terminal_theme_failure(Some((card, "“Terminal 2”")), "terminal worker has closed");
         assert_eq!(
             notice.message,
-            "Couldn't apply the terminal theme to “Terminal 2”, so it keeps its previous colors. Choose the theme again in Settings to retry."
+            "Couldn't apply the terminal theme to “Terminal 2”, so it keeps its previous colors."
+        );
+        assert_eq!(
+            notice.key,
+            Some(NoticeKey::Terminal(card, TerminalTopic::Theme))
         );
         assert_eq!(
             notice.details.as_deref(),

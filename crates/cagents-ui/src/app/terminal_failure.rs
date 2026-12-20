@@ -1297,6 +1297,15 @@ impl Cagents {
                 if details.consequence == RETRY_UNAVAILABLE
         )
     }
+    /// Retry opens the conversation that already finished in this terminal,
+    /// rather than starting it again.
+    pub(super) fn terminal_retry_opens_conversation(&self, card: CardId) -> bool {
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Failed(Failure::Terminal(details)))
+                if details.consequence == NATIVE_OWNER
+        )
+    }
     pub(super) fn terminal_retry_pending(&self, card: CardId) -> bool {
         self.terminal_failure.attempts.contains_key(&card)
     }
