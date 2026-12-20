@@ -39,14 +39,25 @@ pub const RECONNECT_ADVICE: &str = "Try again once cagents reconnects.";
 /// is dropped: the surface does so itself.
 pub fn failure_retrying(failure: &str, retrying: &str) -> String {
     match failure_parts(failure) {
-        (_, Some(_)) => format!(
-            "{retrying}\n{}",
-            retried_report(failure).unwrap_or_default()
-        ),
-        (sentence, None) if sentence.trim_end().ends_with(['.', '!', '?']) => {
-            format!("{} {retrying}", sentence.trim_end())
+        (_, Some(_)) => match retried_report(failure) {
+            Some(report) => format!("{retrying}\n{report}"),
+            None => retrying.to_owned(),
+        },
+        (sentence, None) => {
+            let sentence = sentence.trim();
+            if sentence.is_empty() {
+                retrying.to_owned()
+            } else if sentence.chars().next().is_some_and(char::is_lowercase) {
+                // A bare lowercase report (e.g. "database is locked") was not
+                // written as prose for the reader; keep it verbatim beneath
+                // `retrying` rather than punctuating it into a sentence.
+                format!("{retrying}\n{sentence}")
+            } else if sentence.ends_with(['.', '!', '?']) {
+                format!("{sentence} {retrying}")
+            } else {
+                format!("{sentence}. {retrying}")
+            }
         }
-        (sentence, None) => format!("{}. {retrying}", sentence.trim_end()),
     }
 }
 
@@ -55,11 +66,10 @@ pub fn failure_retrying(failure: &str, retrying: &str) -> String {
 /// cagents reconnects.
 pub fn retried_report(failure: &str) -> Option<&str> {
     let report = failure_parts(failure).1?;
-    Some(
-        report
-            .strip_prefix(RECONNECT_ADVICE)
-            .map_or(report, |rest| rest.trim_start_matches('\n')),
-    )
+    let report = report
+        .strip_prefix(RECONNECT_ADVICE)
+        .map_or(report, |rest| rest.trim_start_matches('\n'));
+    (!report.trim().is_empty()).then_some(report)
 }
 
 /// `failure`'s sentence in destructive body text, with its report as a muted
@@ -139,6 +149,18 @@ mod tests {
             failure_retrying("An update is in progress.", "Retrying…"),
             "An update is in progress. Retrying…"
         );
+        assert_eq!(
+            failure_retrying("database is locked", "Cagents tries again on its own."),
+            "Cagents tries again on its own.\ndatabase is locked"
+        );
+        assert_eq!(
+            failure_retrying(
+                &format!("Couldn't view Work.\n{RECONNECT_ADVICE}"),
+                "Retrying…"
+            ),
+            "Retrying…"
+        );
+        assert_eq!(failure_retrying("   ", "Retrying…"), "Retrying…");
     }
 
     #[test]

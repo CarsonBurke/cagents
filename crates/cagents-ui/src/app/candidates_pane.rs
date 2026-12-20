@@ -755,9 +755,10 @@ fn candidates_bulk(
         })
         .await
         .unwrap_or_else(|error| {
+            let failure = super::request_failure::Failure::of(activity, error).into_text();
             fallback
                 .into_iter()
-                .map(|id| (id, Err(error.to_string())))
+                .map(|id| (id, Err(failure.clone())))
                 .collect()
         });
         Message::CandidatesUi(Action::Changed(bulk, results))
@@ -819,7 +820,9 @@ fn candidates_request<T: Send + 'static>(
                 .map_err(|error| super::request_failure::message(error, activity, scoped))
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()));
+        .unwrap_or_else(|error| {
+            Err(super::request_failure::Failure::of(activity, error).into_text())
+        });
         Message::CandidatesUi(answer(result))
     })
 }

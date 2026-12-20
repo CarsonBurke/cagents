@@ -1245,7 +1245,7 @@ impl Cagents {
                 // The popup would run in the person's profile, under the
                 // person's logins, on a page's say alone; it is blocked.
                 tracing::info!(%opener, message = %failure.message, details = failure.details, "blocked an agent page's popup the daemon refused");
-                let notice = self.blocked_popup_notice(opener, &failure.message);
+                let notice = self.blocked_popup_notice(opener, failure.cause());
                 self.show_notice(opener, notice)
             }
             #[cfg(target_os = "linux")]
