@@ -16,6 +16,7 @@ impl Watch {
         released: std::io::PipeReader,
         exits: Sender<ChildExit>,
         acknowledge: Sender<Result<Acknowledgement, String>>,
+        pinned_family: Arc<std::sync::Mutex<Vec<super::super::close_processes::PinnedMember>>>,
         reported: bool,
     ) -> Result<Self, String> {
         let runtime = crate::terminal::reactor::runtime()?;
@@ -42,6 +43,7 @@ impl Watch {
                 released,
                 exits,
                 acknowledge,
+                pinned_family,
                 reported,
             )
             .await;
@@ -69,6 +71,7 @@ async fn observe(
     released: AsyncFd<std::io::PipeReader>,
     exits: Sender<ChildExit>,
     acknowledge: Sender<Result<Acknowledgement, String>>,
+    pinned_family: Arc<std::sync::Mutex<Vec<super::super::close_processes::PinnedMember>>>,
     mut reported: bool,
 ) {
     loop {
@@ -78,8 +81,14 @@ async fn observe(
             response = receive_report(&control) => response,
         };
         match response {
-            Ok(Some(Report::Exited { wait_status })) if !reported => {
+            Ok(Some(Report::Exited {
+                wait_status,
+                survivors,
+            })) if !reported => {
                 reported = true;
+                if !survivors.is_empty() {
+                    record_pinned_into(&pinned_family, pin_exited_survivors(&survivors));
+                }
                 let _ = exits.try_send(Ok(Some(exit_status(wait_status))));
             }
             Ok(Some(Report::Detached)) => {

@@ -168,6 +168,14 @@ enum Request {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ExitedSurvivor {
+    pid: libc::pid_t,
+    #[serde(default)]
+    group: libc::pid_t,
+    start: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Report {
     Prepared {
@@ -196,6 +204,10 @@ enum Report {
     /// The root's raw wait status, reported once, after the holder reaps it.
     Exited {
         wait_status: libc::c_int,
+        /// Live family members observed while the root was still unreaped
+        /// (macOS, where no subreaper holds orphans). Older holders omit this.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        survivors: Vec<ExitedSurvivor>,
     },
     /// The holder listens for a successor; this connection ends here.
     Detached,
@@ -233,6 +245,10 @@ enum Report {
         adopts_orphans: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report_token: Option<Token>,
+        /// Live family members observed while the exited root was still
+        /// unreaped (macOS). Older holders omit this.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exited_survivors: Vec<ExitedSurvivor>,
     },
 }
 
@@ -656,6 +672,7 @@ pub(super) fn spawn_reserved(
         root_started,
         descriptors,
         None,
+        Vec::new(),
         exits,
         launch_directory,
         adopts_orphans,
@@ -866,6 +883,7 @@ fn attach_with_replay_protection(
         root_started,
         adopts_orphans,
         report_token,
+        exited_survivors,
     } = report
     else {
         return Err(format!(
@@ -931,6 +949,7 @@ fn attach_with_replay_protection(
         root_started,
         descriptors,
         exited,
+        exited_survivors,
         exits,
         launch_directory,
         adopts_orphans,
@@ -954,12 +973,14 @@ fn attach_with_replay_protection(
 }
 
 /// Starts watching a holder that just handed over its terminal.
+#[allow(clippy::too_many_arguments)]
 fn watched(
     mut holder: Holder,
     pid: libc::pid_t,
     root_started: Option<u64>,
     descriptors: Vec<OwnedFd>,
     exited: Option<libc::c_int>,
+    exited_survivors: Vec<ExitedSurvivor>,
     exits: Sender<ChildExit>,
     launch_directory: Option<crate::agent_execution::DirectoryIdentity>,
     adopts_orphans: bool,
@@ -973,6 +994,10 @@ fn watched(
         launch_directory,
         descriptors,
     )?;
+    let pinned_family = Arc::new(std::sync::Mutex::new(Vec::new()));
+    if !exited_survivors.is_empty() {
+        record_pinned_into(&pinned_family, pin_exited_survivors(&exited_survivors));
+    }
     if let Some(wait_status) = exited {
         let _ = exits.try_send(Ok(Some(exit_status(wait_status))));
     }
@@ -995,6 +1020,7 @@ fn watched(
         released,
         exits,
         acknowledge,
+        Arc::clone(&pinned_family),
         exited.is_some(),
     )?;
     holder.release = Some(release);
@@ -1024,6 +1050,7 @@ fn watched(
             pid,
             pin: root,
             reaper,
+            pinned_family,
         },
         holder,
         launch_directory,
@@ -1661,6 +1688,9 @@ pub(super) struct HeldChild {
     pin: PinnedProcess,
     /// The holder, when the terminal's family is confined to its tree.
     reaper: Option<super::close_processes::FamilyReaper>,
+    /// Family members pinned while the root was still unreaped (live
+    /// observation on Linux/macOS plus pre-reap holder capture on macOS).
+    pinned_family: Arc<std::sync::Mutex<Vec<super::close_processes::PinnedMember>>>,
 }
 
 impl HeldChild {
@@ -1670,6 +1700,64 @@ impl HeldChild {
 
     pub(super) fn reaper(&self) -> Option<&super::close_processes::FamilyReaper> {
         self.reaper.as_ref()
+    }
+
+    pub(super) fn record_pinned_family(&self, members: Vec<super::close_processes::PinnedMember>) {
+        record_pinned_into(&self.pinned_family, members);
+    }
+
+    pub(super) fn prune_exited_pins(&self) {
+        let mut pinned = self
+            .pinned_family
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pinned.retain(super::close_processes::PinnedMember::is_live);
+    }
+
+    pub(super) fn has_live_pin_in_group(&self, group: libc::pid_t) -> bool {
+        let pinned = self
+            .pinned_family
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pinned
+            .iter()
+            .any(|member| member.group == group && member.is_live())
+    }
+
+    pub(super) fn pinned_family_full(&self) -> bool {
+        let pinned = self
+            .pinned_family
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pinned.len() >= super::close_processes::MAX_PINNED_FAMILY
+    }
+
+    /// Reconstructs an exited `RootIdentity` for a root that was already reaped
+    /// before adoption, using the holder's pin and reaper/start time.
+    pub(super) fn exited_root_identity(&self) -> Option<super::close_processes::RootIdentity> {
+        let pidfd = self.duplicate_pin().ok()?;
+        #[cfg(target_os = "macos")]
+        let start = self.pin.started_ticks();
+        #[cfg(target_os = "linux")]
+        let start = self.reaper.as_ref().map_or(0, |reaper| reaper.start());
+        Some(super::close_processes::RootIdentity::from_exited_child(
+            self.pid,
+            start,
+            pidfd,
+            self.reaper.as_ref(),
+        ))
+    }
+
+    pub(super) fn pinned_family_snapshot(&self) -> Vec<super::close_processes::PinnedMember> {
+        let mut pinned = self
+            .pinned_family
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pinned.retain(super::close_processes::PinnedMember::is_live);
+        pinned
+            .iter()
+            .filter_map(|member| member.try_clone().ok())
+            .collect()
     }
 
     #[cfg(target_os = "macos")]
@@ -1726,6 +1814,112 @@ impl HeldChild {
     pub(super) fn force_kill(&self) -> io::Result<()> {
         self.pin.signal(libc::SIGKILL).map(drop)
     }
+}
+
+fn record_pinned_into(
+    target: &std::sync::Mutex<Vec<super::close_processes::PinnedMember>>,
+    incoming: Vec<super::close_processes::PinnedMember>,
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    let mut pinned = target.lock().unwrap_or_else(|error| error.into_inner());
+    pinned.retain(super::close_processes::PinnedMember::is_live);
+    for member in incoming {
+        if !member.is_live() {
+            continue;
+        }
+        if pinned
+            .iter()
+            .any(|existing| existing.pid == member.pid && existing.start == member.start)
+        {
+            continue;
+        }
+        if pinned.len() >= super::close_processes::MAX_PINNED_FAMILY {
+            break;
+        }
+        pinned.push(member);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pin_exited_survivors(survivors: &[ExitedSurvivor]) -> Vec<super::close_processes::PinnedMember> {
+    let mut pinned = Vec::new();
+    for survivor in survivors {
+        let Ok(pid) = u32::try_from(survivor.pid) else {
+            continue;
+        };
+        if let Ok(pidfd) = PinnedProcess::open_live_started(pid, survivor.start) {
+            pinned.push(super::close_processes::PinnedMember {
+                pid: survivor.pid,
+                group: survivor.group,
+                start: survivor.start,
+                pidfd,
+            });
+            if pinned.len() >= super::close_processes::MAX_PINNED_FAMILY {
+                break;
+            }
+        }
+    }
+    pinned
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pin_exited_survivors(
+    _survivors: &[ExitedSurvivor],
+) -> Vec<super::close_processes::PinnedMember> {
+    Vec::new()
+}
+
+/// Captures live survivors in the unreaped root's session (or directly
+/// parented by it) on macOS right before `waitpid(root_pid)`, when neither
+/// `root_pid` nor its session ID can have been reused.
+#[cfg(target_os = "macos")]
+fn capture_pre_reap_survivors(root_pid: libc::pid_t, root: &PinnedProcess) -> Vec<ExitedSurvivor> {
+    let Ok(pids) = crate::process::table::list_all() else {
+        return Vec::new();
+    };
+    let root_started = root.started_ticks();
+    let self_pid = std::process::id() as libc::pid_t;
+    let mut survivors = Vec::new();
+    for pid in pids {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            continue;
+        };
+        if pid == root_pid || pid == self_pid {
+            continue;
+        }
+        let Ok(record) = crate::process::table::record(pid) else {
+            continue;
+        };
+        if record.bsd.pbsi_status == libc::SZOMB {
+            continue;
+        }
+        let Some(start) = record.start else {
+            continue;
+        };
+        let in_session = record.session == Some(root_pid);
+        let direct_child = record.bsd.pbsi_ppid as libc::pid_t == root_pid && start >= root_started;
+        if in_session || direct_child {
+            survivors.push(ExitedSurvivor {
+                pid,
+                group: record.bsd.pbsi_pgid as libc::pid_t,
+                start,
+            });
+            if survivors.len() >= super::close_processes::MAX_PINNED_FAMILY {
+                break;
+            }
+        }
+    }
+    survivors
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_pre_reap_survivors(
+    _root_pid: libc::pid_t,
+    _root: &PinnedProcess,
+) -> Vec<ExitedSurvivor> {
+    Vec::new()
 }
 
 /// Serves as a holder when this image was executed as one.
@@ -1905,6 +2099,7 @@ struct PtyRoot {
     pid: libc::pid_t,
     pin: PinnedChild,
     exit: Option<libc::c_int>,
+    exited_survivors: Vec<ExitedSurvivor>,
     private_tmp: Option<crate::daemon::codex_temp::PrivateDir>,
     activity: Option<crate::account::login_activity::Activity>,
     /// The terminal's orphans, which this holder reaps.
@@ -1923,8 +2118,12 @@ impl PtyRoot {
     }
 
     fn reap(&mut self) -> Option<libc::c_int> {
+        // Capture surviving family members while the root is still an unreaped
+        // child of this holder, before waitpid allows PID or session reuse.
+        let survivors = capture_pre_reap_survivors(self.pid, self.pin.process());
         let status = reap(self.pid)?;
         self.exit = Some(status);
+        self.exited_survivors = survivors;
         if let Some(activity) = self.activity.take() {
             activity.reaped();
         }
@@ -2234,6 +2433,7 @@ fn serve(control: UnixStream) -> i32 {
         pid,
         pin,
         exit: None,
+        exited_survivors: Vec::new(),
         private_tmp,
         activity,
         orphans,
@@ -2513,7 +2713,14 @@ fn attend(
             let Some(wait_status) = root.reap() else {
                 return Attendance::Release;
             };
-            let _ = send(control, &Report::Exited { wait_status }, &[]);
+            let _ = send(
+                control,
+                &Report::Exited {
+                    wait_status,
+                    survivors: root.exited_survivors.clone(),
+                },
+                &[],
+            );
         }
         if targets[0].revents != 0 {
             let request = receive::<Request>(control);
@@ -2672,6 +2879,7 @@ fn await_successor(
                 root.pid,
                 root.pin.process(),
                 root.exit,
+                &root.exited_survivors,
                 &replay,
                 record,
                 recovery,
@@ -2693,12 +2901,14 @@ fn orphan_deadline(registered: bool, now: Instant) -> Option<Instant> {
 
 /// Gives a connecting successor the terminal, if it is this user's and asks
 /// for it properly.
+#[allow(clippy::too_many_arguments)]
 fn hand_over(
     successor: &UnixStream,
     master: RawFd,
     pid: libc::pid_t,
     root: &PinnedProcess,
     exit: Option<libc::c_int>,
+    exited_survivors: &[ExitedSurvivor],
     replay: &Replay,
     record: Option<&Record>,
     recovery: &mut Option<Recovery>,
@@ -2857,6 +3067,7 @@ fn hand_over(
         root_started: RootPin::started(root),
         adopts_orphans,
         report_token: report_offer.map(|(token, _)| token),
+        exited_survivors: exited_survivors.to_vec(),
     };
     // SAFETY: the caller owns this live master for the whole bounded send.
     let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };

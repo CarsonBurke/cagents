@@ -1396,7 +1396,7 @@ impl TerminalHandle {
     pub fn close_checked(&self, allow_active: bool) -> super::super::ipc::TerminalCloseResult {
         use super::super::ipc::TerminalCloseResult;
         if self.is_completed() {
-            return self.close_retained();
+            return self.close_retained(allow_active);
         }
         let (reply, result) = crossbeam_channel::bounded(1);
         let deadline = std::time::Instant::now() + CHECKED_CLOSE_BUDGET;
@@ -1406,7 +1406,7 @@ impl TerminalHandle {
             reply,
         }) {
             if error == TerminalSendError::Closed && self.inner.published.frozen() {
-                return self.close_retained();
+                return self.close_retained(allow_active);
             }
             return TerminalCloseResult::Unknown(error.to_string());
         }
@@ -1435,7 +1435,7 @@ impl TerminalHandle {
             let frozen = matches!(*archive, ArchivePhase::Frozen { .. });
             drop(archive);
             if frozen {
-                return self.close_retained();
+                return self.close_retained(allow_active);
             }
         }
         if outcome == TerminalCloseResult::Closed {
@@ -1460,18 +1460,113 @@ impl TerminalHandle {
         outcome
     }
 
-    pub(super) fn close_retained(&self) -> super::super::ipc::TerminalCloseResult {
+    pub(super) fn close_retained(
+        &self,
+        allow_active: bool,
+    ) -> super::super::ipc::TerminalCloseResult {
         use super::super::ipc::TerminalCloseResult;
         // The archive can become readable before the worker finishes
         // publishing ownership and joins. Give that teardown its own budget
         // after the close decision has finished.
         let deadline = Instant::now() + self.shutdown_join_budget();
-        if let Err(error) = self.confirm_retained_cleanup(deadline) {
-            return TerminalCloseResult::Unknown(error);
+        match self.close_retained_cleanup(allow_active, deadline) {
+            TerminalCloseResult::Closed => {
+                match self.shutdown_until(Instant::now() + self.shutdown_join_budget()) {
+                    Ok(()) => TerminalCloseResult::Closed,
+                    Err(error) => TerminalCloseResult::Unknown(error.to_string()),
+                }
+            }
+            other => other,
         }
-        match self.shutdown_until(deadline) {
+    }
+
+    /// Confirm or actively clean up a retained natural exit whose root exited
+    /// before its jobs finished (e.g., redirected-I/O background jobs that let
+    /// the PTY reach EOF). When `allow_active` is false, proved lingering jobs
+    /// return `Active` without signalling them; when true, proved lingering
+    /// jobs are stopped and reaped before marking cleanup complete.
+    pub fn close_retained_cleanup(
+        &self,
+        allow_active: bool,
+        deadline: Instant,
+    ) -> super::super::ipc::TerminalCloseResult {
+        use super::super::ipc::TerminalCloseResult;
+
+        if self.is_completed() {
+            return TerminalCloseResult::Closed;
+        }
+        if !joins::wait_until(&self.inner.worker, Some(deadline), false) {
+            return TerminalCloseResult::Unknown(
+                "Terminal worker teardown remains unconfirmed".into(),
+            );
+        }
+        let published = &self.inner.published;
+        let unconfirmed = || "Terminal process cleanup remains unconfirmed".to_owned();
+        let retained = published
+            .retained_holder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|retained| retained.natural_cleanup.as_ref())
+            .map(|cleanup| (Arc::clone(&cleanup.child), cleanup.child_identity.clone()));
+        let Some((child, child_identity)) = retained else {
+            return if self.is_completed() {
+                TerminalCloseResult::Closed
+            } else {
+                TerminalCloseResult::Unknown(unconfirmed())
+            };
+        };
+        if published.shutdown_requested.load(Ordering::Acquire) {
+            return TerminalCloseResult::Unknown(unconfirmed());
+        }
+        if wait_for_exited_family(&child, deadline, CleanupWait::StableCensus).is_err() {
+            let fallback;
+            let root = match child_identity.as_deref() {
+                Some(root) => root,
+                None => match child.exited_root_identity() {
+                    Some(root) => {
+                        fallback = root;
+                        &fallback
+                    }
+                    None => return TerminalCloseResult::Unknown(unconfirmed()),
+                },
+            };
+            let pinned = child.pinned_family_snapshot();
+            match FrozenFamily::capture_after_root_exit(root, &pinned, deadline) {
+                Ok(Some(mut family)) if family.has_jobs() => {
+                    if !allow_active {
+                        drop(family);
+                        return TerminalCloseResult::Active;
+                    }
+                    if let Err(detail) = family.kill(deadline) {
+                        return TerminalCloseResult::Unknown(detail);
+                    }
+                    match family.wait_until(deadline) {
+                        Ok(true) => {}
+                        Ok(false) => return TerminalCloseResult::Unknown(unconfirmed()),
+                        Err(detail) => return TerminalCloseResult::Unknown(detail),
+                    }
+                    drop(family);
+                    if let Err(detail) =
+                        wait_for_exited_family(&child, deadline, CleanupWait::LiveJobs)
+                    {
+                        return TerminalCloseResult::Unknown(detail);
+                    }
+                }
+                Ok(Some(_)) => {
+                    if let Err(detail) =
+                        wait_for_exited_family(&child, deadline, CleanupWait::LiveJobs)
+                    {
+                        return TerminalCloseResult::Unknown(detail);
+                    }
+                }
+                Ok(None) => return TerminalCloseResult::Unknown(unconfirmed()),
+                Err(detail) => return TerminalCloseResult::Unknown(detail),
+            }
+        }
+        match self.finalize_retained_cleanup() {
             Ok(()) => TerminalCloseResult::Closed,
-            Err(error) => TerminalCloseResult::Unknown(error.to_string()),
+            Err(detail) => TerminalCloseResult::Unknown(detail),
         }
     }
 
@@ -1500,6 +1595,12 @@ impl TerminalHandle {
             return Err(unconfirmed());
         }
         wait_for_exited_family(&child, deadline, CleanupWait::StableCensus)?;
+        self.finalize_retained_cleanup()
+    }
+
+    fn finalize_retained_cleanup(&self) -> Result<(), String> {
+        let published = &self.inner.published;
+        let unconfirmed = || "Terminal process cleanup remains unconfirmed".to_owned();
         let (cleanup, observer) = {
             let mut retained = published
                 .retained_holder
@@ -1509,7 +1610,7 @@ impl TerminalHandle {
                 return self.is_completed().then_some(()).ok_or_else(unconfirmed);
             }
             let Some(retained) = retained.as_mut() else {
-                return Err(unconfirmed());
+                return self.is_completed().then_some(()).ok_or_else(unconfirmed);
             };
             let Some(cleanup) = retained.natural_cleanup.take() else {
                 return self.is_completed().then_some(()).ok_or_else(unconfirmed);

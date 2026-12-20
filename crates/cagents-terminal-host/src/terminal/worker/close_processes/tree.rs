@@ -106,6 +106,10 @@ impl FamilyReaper {
         Ok(Self { pid, start, pin })
     }
 
+    pub(in crate::terminal::worker) fn start(&self) -> u64 {
+        self.start
+    }
+
     pub(in crate::terminal::worker) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             pid: self.pid,
@@ -1066,15 +1070,27 @@ pub(super) fn observe(
     deadline: Instant,
 ) -> Result<Option<Vec<CloseProcess>>, String> {
     let procfs = LinuxProcfs { holder };
-    if !procfs.supported() || procfs.holder_exited().map_err(|error| error.to_string())? {
+    if !procfs.supported() {
         return Ok(None);
     }
-    let daemon = this_daemon();
+    observe_with(&procfs, root, holder.pid, this_daemon(), deadline)
+}
+
+fn observe_with(
+    procfs: &impl Procfs,
+    root: &CloseProcess,
+    holder_pid: libc::pid_t,
+    daemon: libc::pid_t,
+    deadline: Instant,
+) -> Result<Option<Vec<CloseProcess>>, String> {
+    if procfs.holder_exited().map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
     let mut family = vec![root.clone()];
     let mut found_root = false;
     // Each node, and whether it is a member of the family.
-    let mut queue = VecDeque::from([(holder.pid, false)]);
-    let mut reached = HashSet::from([holder.pid]);
+    let mut queue = VecDeque::from([(holder_pid, false)]);
+    let mut reached = HashSet::from([holder_pid]);
     let mut walked = 0;
     while let Some((node, member)) = queue.pop_front() {
         check_deadline(deadline)?;
@@ -1108,8 +1124,9 @@ pub(super) fn observe(
                     family[0] = process;
                     queue.push_back((child, true));
                 } else if admitted {
-                    // An exited member has nothing left to stop.
-                    if !matches!(process.state, b'Z' | b'X') {
+                    // An exited member has nothing left to stop, unless a
+                    // zombie leader still has running sibling threads.
+                    if super::process_is_live(&process) {
                         family.push(process);
                     }
                     queue.push_back((child, true));
@@ -1293,6 +1310,7 @@ mod tests {
                         group: pid,
                         session,
                         state,
+                        threads: 1,
                         start,
                     },
                     threads: vec![Thread {
@@ -1375,7 +1393,10 @@ mod tests {
 
     impl Procfs for Fake {
         fn stat(&self, pid: libc::pid_t) -> io::Result<CloseProcess> {
-            let stat = self.process(pid, |process| process.stat.clone());
+            let stat = self.process(pid, |process| CloseProcess {
+                threads: process.threads.len() as u32,
+                ..process.stat.clone()
+            });
             self.read(format!("stat {pid}"));
             stat
         }
@@ -2285,5 +2306,40 @@ mod tests {
             Ok(Some(SessionStatus::Empty))
         ));
         assert!(read_process(escaped).is_ok_and(|process| process.state != b'Z'));
+    }
+
+    #[test]
+    fn observe_keeps_zombie_leader_with_live_sibling_thread() {
+        let fake = Fake::terminal();
+        fake.add(300, ROOT, ROOT, ROOT_START + 1, b'Z');
+        fake.add(301, ROOT, ROOT, ROOT_START + 2, b'Z');
+        // Give PID 301 a live sibling thread while its leader is a zombie.
+        fake.processes
+            .borrow_mut()
+            .get_mut(&301)
+            .unwrap()
+            .threads
+            .push(Thread {
+                tid: 302,
+                children: Vec::new(),
+                activity: ThreadActivity {
+                    state: b'S',
+                    switches: 1,
+                    arrivals: 1,
+                },
+                exiting: false,
+            });
+        let root = fake.stat(ROOT).unwrap();
+        let observed = observe_with(
+            &fake,
+            &root,
+            HOLDER,
+            DAEMON,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap()
+        .expect("holder tree observed");
+        let pids: Vec<libc::pid_t> = observed.iter().map(|process| process.pid).collect();
+        assert_eq!(pids, vec![ROOT, 301]);
     }
 }

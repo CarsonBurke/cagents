@@ -63,6 +63,7 @@ fn failed_adoption_commit_acknowledgement_keeps_unconsumed_replay() {
         pid: 0,
         pin: reaped_child_pin(),
         exit: Some(0),
+        exited_survivors: Vec::new(),
         private_tmp: None,
         activity: None,
         orphans: None,
@@ -116,6 +117,7 @@ fn an_older_adopter_receives_only_the_original_terminal_descriptors() {
             std::process::id() as i32,
             &root,
             None,
+            &[],
             &Replay::default(),
             None,
             &mut None,
@@ -180,6 +182,7 @@ fn an_adopter_that_stops_reading_cannot_hold_the_output_loop_forever() {
             1,
             &root,
             None,
+            &[],
             &Replay {
                 output: vec![b'x'; DETACHED_OUTPUT],
                 ..Replay::default()
@@ -319,7 +322,15 @@ fn a_message_carries_its_descriptors() {
         &[write.as_raw_fd()],
     )
     .unwrap();
-    send(&left, &Report::Exited { wait_status: 3 }, &[]).unwrap();
+    send(
+        &left,
+        &Report::Exited {
+            wait_status: 3,
+            survivors: Vec::new(),
+        },
+        &[],
+    )
+    .unwrap();
     drop(write);
 
     let (report, descriptors) = receive::<Report>(&right).unwrap().unwrap();
@@ -333,7 +344,7 @@ fn a_message_carries_its_descriptors() {
     assert_eq!(text, "through");
 
     let (report, descriptors) = receive::<Report>(&right).unwrap().unwrap();
-    assert!(matches!(report, Report::Exited { wait_status: 3 }));
+    assert!(matches!(report, Report::Exited { wait_status: 3, .. }));
     assert!(descriptors.is_empty());
     drop(left);
     assert!(receive::<Report>(&right).unwrap().is_none());
@@ -636,6 +647,7 @@ fn anonymous_malformed_pin_refusal_never_releases_the_original() {
                 root_started: RootPin::started(&root),
                 adopts_orphans: false,
                 report_token: None,
+                exited_survivors: Vec::new(),
             },
             &[master.as_fd()]
                 .into_iter()

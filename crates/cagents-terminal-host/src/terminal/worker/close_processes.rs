@@ -62,7 +62,40 @@ pub(super) struct CloseProcess {
     pub group: libc::pid_t,
     pub session: libc::pid_t,
     pub state: u8,
+    /// Number of threads in the thread group (`num_threads` on Linux, `1`
+    /// elsewhere). A Linux zombie thread-group leader with `threads > 1` still
+    /// has running sibling threads and counts as live work.
+    pub threads: u32,
     pub start: u64,
+}
+
+pub(super) const MAX_PINNED_FAMILY: usize = 32;
+
+/// A family member pinned while the terminal's root was still unreaped.
+///
+/// After the root is reaped, a live pin keeps exact signal authority over its
+/// own process and, while stopped inside the root's session, proves the
+/// session number has not been reused.
+pub(super) struct PinnedMember {
+    pub(super) pid: libc::pid_t,
+    pub(super) group: libc::pid_t,
+    pub(super) start: u64,
+    pub(super) pidfd: PinnedProcess,
+}
+
+impl PinnedMember {
+    pub(super) fn is_live(&self) -> bool {
+        !self.pidfd.exited().unwrap_or(true)
+    }
+
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            pid: self.pid,
+            group: self.group,
+            start: self.start,
+            pidfd: self.pidfd.try_clone()?,
+        })
+    }
 }
 
 pub(super) struct RootIdentity {
@@ -100,6 +133,33 @@ impl RootIdentity {
                     .ok()
             }),
         })
+    }
+
+    /// Reconstructs an exited root's identity from a holder child whose root
+    /// was already reaped before adoption, so `capture_after_root_exit` can
+    /// still use the holder's subreaper tree (Linux) or pre-reap pinned
+    /// survivors (macOS).
+    pub(super) fn from_exited_child(
+        pid: libc::pid_t,
+        start: u64,
+        pidfd: PinnedProcess,
+        reaper: Option<&FamilyReaper>,
+    ) -> Self {
+        Self {
+            process: CloseProcess {
+                pid,
+                parent: 0,
+                group: pid,
+                session: pid,
+                state: b'X',
+                threads: 1,
+                start,
+            },
+            pidfd,
+            executable: None,
+            kill_receipt: Arc::new(Mutex::new(false)),
+            reaper: reaper.and_then(|reaper| reaper.try_clone().ok()),
+        }
     }
 
     pub(super) fn original_executable(&self) -> bool {
@@ -177,12 +237,35 @@ struct FrozenProcess {
     identity: CloseProcess,
     pidfd: PinnedProcess,
     resume: bool,
+    /// True only when the whole thread group had already exited at stop time
+    /// (an unreaped zombie). A live member — including a Linux zombie leader
+    /// with live sibling threads — keeps this `false` so external death and
+    /// reaping during capture fails closed instead of being silently dropped.
+    exited_on_stop: bool,
 }
 
 impl FrozenProcess {
-    /// Whether this member was an exited zombie and its parent has reaped it.
+    /// Whether this member was an already-exited zombie and its parent has
+    /// since reaped it.
     fn reaped_exit(&self) -> bool {
-        matches!(self.identity.state, b'Z' | b'X') && self.pidfd.reaped().is_ok_and(|reaped| reaped)
+        self.exited_on_stop && self.pidfd.reaped().is_ok_and(|reaped| reaped)
+    }
+
+    /// Whether this stopped member still represents live work. A Linux zombie
+    /// thread-group leader whose sibling threads are still running is not
+    /// exited until the whole group exits (`pidfd.exited() == Ok(true)`).
+    fn is_job(&self) -> bool {
+        if !matches!(self.identity.state, b'Z' | b'X') {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            !self.pidfd.exited().unwrap_or(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 }
 
@@ -231,36 +314,224 @@ impl FrozenFamily {
     }
 
     /// What is left of the family once its root has exited, stopped, or
-    /// `None` when that cannot be established. Only the holder's tree can
-    /// tell: it holds every process the root started, as long as the holder
-    /// lives, while a numeric session outlives the root's pin and grants no
-    /// authority over what a census finds in it. Without a holder that
-    /// adopts orphans (macOS, or a terminal started without one) this is
-    /// always `None`.
+    /// `None` when that cannot be established.
+    ///
+    /// On Linux with a subreaper holder, the holder's process tree captures
+    /// every surviving orphan. Otherwise (macOS, an older holder without
+    /// subreaper, or a holder-tree fallback), `pinned` supplies members pinned
+    /// while the root was still unreaped: stopping any live pin restores
+    /// authority over that member, its verified descendants, and (while a
+    /// stopped pin stays in the root's session) the continuously held session.
+    /// If no pinned member remains live, this returns `None` rather than
+    /// trusting an unproved numeric session.
     pub(super) fn capture_after_root_exit(
         root: &RootIdentity,
+        pinned: &[PinnedMember],
         deadline: Instant,
     ) -> Result<Option<Self>, String> {
         #[cfg(target_os = "linux")]
-        if let Some(reaper) = &root.reaper {
-            return tree::capture_after_root_exit(root, reaper, deadline);
+        if let Some(reaper) = &root.reaper
+            && let Some(family) = tree::capture_after_root_exit(root, reaper, deadline)?
+        {
+            return Ok(Some(family));
         }
-        let _ = (root, deadline);
-        Ok(None)
+        Self::capture_after_root_exit_from_pins(root, pinned, deadline)
+    }
+
+    fn capture_after_root_exit_from_pins(
+        root: &RootIdentity,
+        pinned: &[PinnedMember],
+        deadline: Instant,
+    ) -> Result<Option<Self>, String> {
+        if pinned.is_empty() {
+            return Ok(None);
+        }
+        let daemon = this_daemon();
+        let daemon_session = read_process(daemon).ok().map(|process| process.session);
+        let mut family = Self::exited_root(root)?;
+        for member in pinned {
+            check_deadline(deadline)?;
+            if member.pid == daemon || member.pidfd.exited().unwrap_or(true) {
+                continue;
+            }
+            if family.targets.iter().skip(1).any(|known| {
+                known.identity.pid == member.pid && known.identity.start == member.start
+            }) {
+                continue;
+            }
+            let current = match read_process(member.pid) {
+                Ok(process) => process,
+                Err(_)
+                    if member.pidfd.exited().is_ok_and(|exited| exited)
+                        || member.pidfd.reaped().is_ok_and(|reaped| reaped) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            if current.pid != member.pid || current.start != member.start {
+                continue;
+            }
+            if is_in_daemon_subtree(&current, daemon, daemon_session) {
+                continue;
+            }
+            let pidfd = member
+                .pidfd
+                .try_clone()
+                .map_err(|error| error.to_string())?;
+            if let Some(target) = Self::stop(current, pidfd, deadline)? {
+                family.targets.push(target);
+            }
+        }
+        if !family.has_jobs() {
+            return Ok(None);
+        }
+
+        #[cfg(target_os = "linux")]
+        let mut previous: Option<ProcessCensus> = None;
+        #[cfg(target_os = "linux")]
+        let mut census_backoff = Duration::from_millis(2);
+        let mut changing_family_passes = 0;
+        loop {
+            check_deadline(deadline)?;
+            family.release_reaped();
+            if !family.has_jobs() {
+                return Ok(None);
+            }
+            let session_held_before = session_is_held(&family.targets, root.process.session);
+            #[cfg(target_os = "linux")]
+            let census = {
+                prepare_census(deadline)?;
+                census_with(deadline, |entry, started_before| {
+                    previous
+                        .as_ref()
+                        .and_then(|past| past.reusable_family_row(&root.process, daemon, entry))
+                        .map_or_else(|| entry.read_at(started_before), |row| Ok(row.clone()))
+                })?
+            };
+            #[cfg(target_os = "macos")]
+            let census = census(deadline)?;
+            let session_held_after = session_is_held(&family.targets, root.process.session);
+            if session_held_before && !session_held_after {
+                // A stopped session anchor died during the census; the session
+                // number may have been freed and reused before the read ended.
+                return Err("Terminal process changed while its family was stopped".into());
+            }
+            let session_held = session_held_before && session_held_after;
+            let owned = process_family_after_root_exit(
+                &root.process,
+                &census.processes,
+                &family.targets[1..],
+                session_held,
+                daemon,
+            );
+            let mut settled = true;
+            for process in owned {
+                if family
+                    .targets
+                    .iter()
+                    .skip(1)
+                    .any(|known| same_identity(&known.identity, &process))
+                {
+                    continue;
+                }
+                let pidfd = match open_target(&process) {
+                    Ok(pidfd) => pidfd,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            || matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) =>
+                    {
+                        if cfg!(target_os = "linux") {
+                            settled = false;
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                if let Some(target) = Self::stop(process, pidfd, deadline)? {
+                    family.targets.push(target);
+                }
+                settled = false;
+            }
+            if !settled {
+                changing_family_passes += 1;
+                if changing_family_passes == MAX_FAMILY_PASSES {
+                    return Err(CENSUS_UNSTABLE.into());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    previous = Some(census);
+                }
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if !census.confirms(
+                LinuxCensusScope::Family(&root.process),
+                deadline,
+                |current| {
+                    let held =
+                        session_held && session_is_held(&family.targets, root.process.session);
+                    if session_held && !held {
+                        return false;
+                    }
+                    process_family_after_root_exit(
+                        &root.process,
+                        current,
+                        &family.targets[1..],
+                        held,
+                        daemon,
+                    )
+                    .len()
+                        == family.targets.len() - 1
+                },
+            )? {
+                std::thread::sleep(
+                    census_backoff.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                if Instant::now() >= deadline {
+                    return Err(CENSUS_UNSTABLE.into());
+                }
+                previous = Some(census);
+                census_backoff = (census_backoff * 2).min(Duration::from_millis(24));
+                continue;
+            }
+            family.confirm_stopped(deadline)?;
+            return Ok(Some(family));
+        }
+    }
+
+    /// Live non-root members of this captured family, cloned as pins for
+    /// recovery if the root later exits without a subreaper tree.
+    pub(super) fn pinned_jobs(&self) -> Vec<PinnedMember> {
+        self.targets
+            .iter()
+            .skip(1)
+            .filter(|target| target.is_job())
+            .filter_map(|target| {
+                Some(PinnedMember {
+                    pid: target.identity.pid,
+                    group: target.identity.group,
+                    start: target.identity.start,
+                    pidfd: target.pidfd.try_clone().ok()?,
+                })
+            })
+            .take(MAX_PINNED_FAMILY)
+            .collect()
     }
 
     /// A family whose root has exited, holding only the root's pin, as the
     /// first target every family keeps.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn exited_root(root: &RootIdentity) -> Result<Self, String> {
         Ok(Self {
             targets: vec![FrozenProcess {
                 identity: CloseProcess {
                     state: b'X',
+                    threads: 1,
                     ..root.process.clone()
                 },
                 pidfd: root.pidfd.try_clone().map_err(|error| error.to_string())?,
                 resume: false,
+                exited_on_stop: true,
             }],
             root_kill_receipt: Arc::clone(&root.kill_receipt),
             root_exited: true,
@@ -442,10 +713,27 @@ impl FrozenFamily {
             resume: false,
             identity: process,
             pidfd,
+            exited_on_stop: false,
         };
         // A pin that cannot be signaled has exited; the reads below tell a
-        // zombie from one already reaped.
-        if !quiescent(target.identity.state) {
+        // zombie from one already reaped. On Linux, a zombie thread-group
+        // leader still has live sibling threads while its pidfd has not exited,
+        // so it must be stopped unless its threads are already quiescent.
+        #[cfg(target_os = "linux")]
+        let already_quiescent = if matches!(target.identity.state, b'Z' | b'X')
+            && !target.pidfd.exited().map_err(|error| error.to_string())?
+        {
+            match threads_quiescent(&target.identity, deadline) {
+                Ok(quiescent) => quiescent,
+                Err(_) if target.pidfd.reaped().is_ok_and(|reaped| reaped) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            quiescent(target.identity.state)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let already_quiescent = quiescent(target.identity.state);
+        if !already_quiescent {
             target.resume = target
                 .pidfd
                 .signal(libc::SIGSTOP)
@@ -470,6 +758,7 @@ impl FrozenFamily {
             match settled {
                 Ok(Some(state)) => {
                     target.identity.state = state;
+                    target.exited_on_stop = !target.is_job();
                     return Ok(Some(target));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(1)),
@@ -495,7 +784,7 @@ impl FrozenFamily {
     }
 
     pub(super) fn has_jobs(&self) -> bool {
-        has_jobs(self.targets.iter().map(|target| &target.identity))
+        self.targets.iter().skip(1).any(FrozenProcess::is_job)
     }
 
     pub(super) fn only_agent_tree(&self, agent: libc::pid_t) -> bool {
@@ -572,8 +861,7 @@ impl FrozenFamily {
             });
             let live_root = receipt.is_some()
                 && read_process(target.identity.pid).is_ok_and(|process| {
-                    same_identity(&process, &target.identity)
-                        && !matches!(process.state, b'Z' | b'X')
+                    same_identity(&process, &target.identity) && process_is_live(&process)
                 });
             match signal(&target.pidfd, libc::SIGKILL) {
                 Ok(()) => {
@@ -634,13 +922,76 @@ impl ObservedFamily {
     }
 }
 
+/// Whether a census row represents live work. A Linux zombie thread-group
+/// leader with `threads > 1` still has running sibling threads.
+pub(super) fn process_is_live(process: &CloseProcess) -> bool {
+    !matches!(process.state, b'Z' | b'X') || process.threads > 1
+}
+
 /// Whether anything of a family, its root first, runs besides the root.
 fn has_jobs<'a>(mut family: impl Iterator<Item = &'a CloseProcess>) -> bool {
     family.next();
     // Stopping the shell can delay reaping an already-finished prompt or
     // startup helper. Such zombies are ancestry, not active work. Keep
     // them in the census so live descendants still require confirmation.
-    family.any(|process| !matches!(process.state, b'Z' | b'X'))
+    family.any(process_is_live)
+}
+
+/// Pins live members of `group` inside the unreaped root's session, confirming
+/// the root stayed unreaped across the capture.
+pub(super) fn pin_foreground_group(
+    root: &RootIdentity,
+    group: libc::pid_t,
+    deadline: Instant,
+) -> Vec<PinnedMember> {
+    if !matches!(root.pidfd.reaped(), Ok(false)) {
+        return Vec::new();
+    }
+    let candidates: Vec<CloseProcess> = {
+        #[cfg(target_os = "linux")]
+        let from_tree = root.reaper.as_ref().and_then(|reaper| {
+            tree::observe(&root.process, reaper, deadline)
+                .ok()
+                .flatten()
+        });
+        #[cfg(not(target_os = "linux"))]
+        let from_tree: Option<Vec<CloseProcess>> = None;
+        if let Some(members) = from_tree {
+            members
+        } else {
+            let Ok(census) = census(deadline) else {
+                return Vec::new();
+            };
+            process_family(&root.process, &census.processes, &[], this_daemon())
+        }
+    };
+    let mut pinned = Vec::new();
+    for process in candidates {
+        if process.pid == root.process.pid
+            || process.group != group
+            || process.session != root.process.session
+            || !process_is_live(&process)
+        {
+            continue;
+        }
+        if let Ok(pidfd) = open_target(&process)
+            && !pidfd.exited().unwrap_or(true)
+        {
+            pinned.push(PinnedMember {
+                pid: process.pid,
+                group: process.group,
+                start: process.start,
+                pidfd,
+            });
+            if pinned.len() >= MAX_PINNED_FAMILY {
+                break;
+            }
+        }
+    }
+    if !matches!(root.pidfd.reaped(), Ok(false)) {
+        return Vec::new();
+    }
+    pinned
 }
 
 /// A foreground agent cannot authorize discarding unrelated background jobs.
@@ -788,12 +1139,14 @@ fn parse_process(pid: libc::pid_t, stat: &[u8]) -> Option<CloseProcess> {
     let parent = fields.next()?.parse().ok()?;
     let group = fields.next()?.parse().ok()?;
     let session = fields.next()?.parse().ok()?;
-    let start = fields.nth(15)?.parse().ok()?;
+    let threads = fields.nth(13)?.parse().ok()?;
+    let start = fields.nth(1)?.parse().ok()?;
     Some(CloseProcess {
         pid,
         parent,
         group,
         session,
+        threads,
         start,
         state,
     })
@@ -809,6 +1162,7 @@ fn read_process(pid: libc::pid_t) -> io::Result<CloseProcess> {
         // A zombie cannot run. Its session is unavailable, but its parent
         // and group remain available until it is reaped.
         session: record.session.unwrap_or_default(),
+        threads: 1,
         start: record.start.unwrap_or_default(),
         state: match record.bsd.pbsi_status {
             libc::SSTOP => b'T',
@@ -1517,6 +1871,97 @@ fn process_family(
     }
     family
 }
+
+fn session_is_held(targets: &[FrozenProcess], session: libc::pid_t) -> bool {
+    targets.iter().skip(1).any(|target| {
+        target.identity.session == session
+            && !target.exited_on_stop
+            && !target.pidfd.exited().unwrap_or(true)
+            && matches!(target.pidfd.reaped(), Ok(false))
+    })
+}
+
+/// Whether `process` is the daemon or a helper descending from it within the
+/// daemon's own session (matching [`daemon_subtree`] without requiring a full
+/// host census before stopping pinned members).
+fn is_in_daemon_subtree(
+    process: &CloseProcess,
+    daemon: libc::pid_t,
+    daemon_session: Option<libc::pid_t>,
+) -> bool {
+    if process.pid == daemon {
+        return true;
+    }
+    let Some(daemon_session) = daemon_session else {
+        return false;
+    };
+    if process.session != daemon_session {
+        return false;
+    }
+    let mut parent = process.parent;
+    for _ in 0..64 {
+        if parent == daemon {
+            return true;
+        }
+        if parent <= 1 {
+            return false;
+        }
+        let Ok(ancestor) = read_process(parent) else {
+            return false;
+        };
+        if ancestor.session != daemon_session || ancestor.parent == parent {
+            return false;
+        }
+        parent = ancestor.parent;
+    }
+    false
+}
+
+/// Members of an exited root's family that are proved by `frozen` (already
+/// stopped pinned members):
+/// - Every already-stopped member in `frozen`.
+/// - When `session_held`, any non-daemon process still in `root.session`
+///   (the stopped member continuously kept `root.session` occupied since
+///   before `root` was reaped).
+/// - Any non-daemon direct child of an unreaped stopped member in `frozen`
+///   with `parent.start <= child.start` (expanding hop-by-hop across passes so
+///   every non-session descendant is proved against an unreaped stopped parent).
+fn process_family_after_root_exit(
+    root: &CloseProcess,
+    processes: &[CloseProcess],
+    frozen: &[FrozenProcess],
+    session_held: bool,
+    daemon: libc::pid_t,
+) -> Vec<CloseProcess> {
+    use std::collections::HashSet;
+    let excluded = daemon_subtree(daemon, processes);
+    let mut family: Vec<_> = frozen
+        .iter()
+        .map(|target| target.identity.clone())
+        .collect();
+    let mut seen: HashSet<_> = family.iter().map(|process| process.pid).collect();
+    seen.extend(excluded);
+    let unreaped_parents: Vec<&CloseProcess> = frozen
+        .iter()
+        .filter(|target| matches!(target.pidfd.reaped(), Ok(false)))
+        .map(|target| &target.identity)
+        .collect();
+    for process in processes {
+        if seen.contains(&process.pid) {
+            continue;
+        }
+        let in_held_session = session_held && process.session == root.session;
+        let child_of_stopped = unreaped_parents.iter().any(|parent| {
+            parent.pid == process.parent
+                && (parent.start <= process.start
+                    || (cfg!(target_os = "macos") && process.start == 0))
+        });
+        if (in_held_session || child_of_stopped) && seen.insert(process.pid) {
+            family.push(process.clone());
+        }
+    }
+    family
+}
 fn open_target(process: &CloseProcess) -> io::Result<PinnedProcess> {
     // A zombie member still needs its pin: the census already counts it, and
     // the identity re-read below confirms the pin is of that very process.
@@ -1560,6 +2005,7 @@ mod tests {
             group: pid,
             session,
             state: b'S',
+            threads: 1,
             start,
         }
     }
@@ -1997,10 +2443,12 @@ mod tests {
                 group: pid,
                 session: 10,
                 state: b'T',
+                threads: 1,
                 start: 1,
             },
             pidfd: reaped_pin(),
             resume: false,
+            exited_on_stop: false,
         };
         let mut family = FrozenFamily {
             targets: vec![
@@ -2026,6 +2474,7 @@ mod tests {
             group: 10,
             session: 10,
             state: b'T',
+            threads: 1,
             start: 1,
         };
         let helper = CloseProcess {
@@ -2048,6 +2497,7 @@ mod tests {
             targets: process_family(&root, processes, &[], 0)
                 .into_iter()
                 .map(|identity| FrozenProcess {
+                    exited_on_stop: matches!(identity.state, b'Z' | b'X'),
                     identity,
                     pidfd: reaped_pin(),
                     resume: false,
@@ -2073,6 +2523,7 @@ mod tests {
             session: 10,
             start: 100,
             state: b'S',
+            threads: 1,
         };
         let background = CloseProcess {
             pid: 11,
@@ -2181,6 +2632,7 @@ mod tests {
             session: 10,
             start: 100,
             state: b'S',
+            threads: 1,
         };
         assert!(!same_identity(
             &root,
@@ -2209,13 +2661,20 @@ mod tests {
         fields[1] = "1";
         fields[2] = "10";
         fields[3] = "10";
+        fields[17] = "3";
         fields[19] = "998877";
         let mut stat = b"10 (shell ) nested \xff) ".to_vec();
         stat.extend_from_slice(fields.join(" ").as_bytes());
         let parsed = parse_process(10, &stat).unwrap();
         assert_eq!(
-            (parsed.parent, parsed.group, parsed.session, parsed.start),
-            (1, 10, 10, 998877)
+            (
+                parsed.parent,
+                parsed.group,
+                parsed.session,
+                parsed.threads,
+                parsed.start
+            ),
+            (1, 10, 10, 3, 998877)
         );
         assert!(parse_process(10, b"10 (truncated) S 1").is_none());
     }
@@ -2432,5 +2891,311 @@ mod tests {
             .kill(Instant::now() + Duration::from_secs(2))
             .unwrap();
         assert!(!root.intentionally_killed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zombie_thread_group_leader_with_live_thread_is_stopped_and_counted_as_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = format!(
+            "exec python3 -c 'import ctypes, pathlib, sys, threading, time; \
+             t = threading.Thread(target=time.sleep, args=(60,)); t.start(); \
+             pathlib.Path(sys.argv[1]).write_text(\"ok\"); \
+             ctypes.CDLL(None).pthread_exit(0)' {:?}",
+            ready
+        );
+        let child = isolated_child(&script);
+        let pid = child.0.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let job = loop {
+            assert!(
+                Instant::now() < deadline,
+                "zombie leader with live sibling thread did not settle"
+            );
+            if ready.exists()
+                && let Ok(process) = read_process(pid)
+                && process.state == b'Z'
+                && process.threads >= 2
+            {
+                break process;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let pin = open_target(&job).unwrap();
+        assert!(!pin.exited().unwrap());
+
+        let stopped = FrozenFamily::stop(job.clone(), pin, Instant::now() + Duration::from_secs(5))
+            .unwrap()
+            .expect("live zombie leader must be stopped, not dropped");
+        assert!(
+            stopped.resume,
+            "running sibling thread must have received SIGSTOP"
+        );
+
+        let root_process = CloseProcess {
+            pid: 1,
+            parent: 0,
+            group: 1,
+            session: 1,
+            state: b'X',
+            threads: 1,
+            start: 1,
+        };
+        assert!(has_jobs([&root_process, &job].into_iter()));
+        let mut family = FrozenFamily {
+            targets: vec![
+                FrozenProcess {
+                    identity: root_process,
+                    pidfd: reaped_pin(),
+                    resume: false,
+                    exited_on_stop: true,
+                },
+                stopped,
+            ],
+            root_kill_receipt: Arc::new(Mutex::new(false)),
+            root_exited: true,
+        };
+        assert!(
+            family.has_jobs(),
+            "zombie leader with running sibling threads counts as active work"
+        );
+        family.kill_survivors().unwrap();
+        assert!(
+            family
+                .wait_until(Instant::now() + Duration::from_secs(5))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn capture_after_root_exit_from_pins_handles_held_session_and_rejects_unproved_session() {
+        struct KillPid(libc::pid_t);
+        impl Drop for KillPid {
+            fn drop(&mut self) {
+                // SAFETY: only kills processes spawned by this test on panic.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let job_file = dir.path().join("job.pid");
+        let grand_file = dir.path().join("grand.pid");
+        let zombie_file = dir.path().join("zombie.pid");
+        let job_tmp = dir.path().join("job.pid.tmp");
+        let grand_tmp = dir.path().join("grand.pid.tmp");
+        let zombie_tmp = dir.path().join("zombie.pid.tmp");
+        // The pinned job keeps a live grandchild (`sleep 60`) AND an unreaped
+        // zombie child so capture must settle cleanly with an unreaped zombie
+        // present in the held session.
+        let script = format!(
+            "trap '' HUP; \
+             python3 -c 'import os, pathlib, subprocess, sys, time; \
+             g = subprocess.Popen([\"sleep\", \"60\"]); \
+             z = subprocess.Popen([\"true\"]); \
+             z_pid = z.pid; \
+             pathlib.Path(sys.argv[1]).write_text(str(g.pid)); os.replace(sys.argv[1], sys.argv[2]); \
+             pathlib.Path(sys.argv[3]).write_text(str(z_pid)); os.replace(sys.argv[3], sys.argv[4]); \
+             time.sleep(60)' {grand_tmp:?} {grand:?} {zombie_tmp:?} {zombie:?} </dev/null >/dev/null 2>&1 & \
+             printf '%s\n' \"$!\" > {job_tmp:?} && mv {job_tmp:?} {job:?}; \
+             sleep 0.2; \
+             exit 0",
+            job = job_file,
+            job_tmp = job_tmp,
+            grand = grand_file,
+            grand_tmp = grand_tmp,
+            zombie = zombie_file,
+            zombie_tmp = zombie_tmp,
+        );
+        let mut root_child = isolated_child(&script);
+        let root_pid = root_child.0.id() as libc::pid_t;
+        let root = RootIdentity::capture(root_pid, None, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (job_pid, grand_pid, zombie_pid) = loop {
+            assert!(
+                Instant::now() < deadline,
+                "background job, grandchild, and unreaped zombie never started"
+            );
+            if let (Ok(job_text), Ok(grand_text), Ok(zombie_text)) = (
+                fs::read_to_string(&job_file),
+                fs::read_to_string(&grand_file),
+                fs::read_to_string(&zombie_file),
+            ) && let (Ok(job_pid), Ok(grand_pid), Ok(zombie_pid)) = (
+                job_text.trim().parse::<libc::pid_t>(),
+                grand_text.trim().parse::<libc::pid_t>(),
+                zombie_text.trim().parse::<libc::pid_t>(),
+            ) && read_process(zombie_pid).is_ok_and(|proc| proc.state == b'Z')
+            {
+                break (job_pid, grand_pid, zombie_pid);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _guard_job = KillPid(job_pid);
+        let _guard_grand = KillPid(grand_pid);
+        let job_proc = read_process(job_pid).unwrap();
+        let job_pin = open_target(&job_proc).unwrap();
+        let pinned_job = PinnedMember {
+            pid: job_proc.pid,
+            group: job_proc.group,
+            start: job_proc.start,
+            pidfd: job_pin,
+        };
+        // Wait for and reap the root so no holder tree and no unreaped root remain.
+        assert!(root_child.0.wait().unwrap().success());
+
+        // 1. With no live pins, capture_after_root_exit must never trust the numeric session.
+        let exited_pin = PinnedMember {
+            pid: job_proc.pid,
+            group: job_proc.group,
+            start: job_proc.start,
+            pidfd: reaped_pin(),
+        };
+        assert!(
+            FrozenFamily::capture_after_root_exit(
+                &root,
+                &[exited_pin],
+                Instant::now() + Duration::from_secs(5)
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // 2. With a live pin captured before root reap, the pinned job, its
+        // live grandchild, AND its unreaped zombie child settle cleanly without
+        // looping, and killing stops the live jobs.
+        let mut family = FrozenFamily::capture_after_root_exit(
+            &root,
+            &[pinned_job],
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap()
+        .expect("pinned survivor must prove the exited root's held session");
+        assert!(family.has_jobs());
+        let captured_pids: Vec<libc::pid_t> = family
+            .targets
+            .iter()
+            .skip(1)
+            .map(|target| target.identity.pid)
+            .collect();
+        assert!(captured_pids.contains(&job_pid));
+        assert!(captured_pids.contains(&grand_pid));
+        assert!(captured_pids.contains(&zombie_pid));
+        family.kill_survivors().unwrap();
+        assert!(
+            family
+                .wait_until(Instant::now() + Duration::from_secs(5))
+                .unwrap()
+        );
+
+        // 3. When session_held is false (pinned job left via setsid), a
+        // multi-hop setsid descendant is still discovered hop-by-hop while an
+        // unrelated process reusing root.session is never admitted.
+        let setsid_dir = tempfile::tempdir().unwrap();
+        let child_file = setsid_dir.path().join("child.pid");
+        let child_tmp = setsid_dir.path().join("child.pid.tmp");
+        let setsid_parent = isolated_child(&format!(
+            "sleep 60 & printf '%s\n' \"$!\" > {tmp:?} && mv {tmp:?} {out:?}; wait",
+            tmp = child_tmp,
+            out = child_file,
+        ));
+        let setsid_parent_pid = setsid_parent.0.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let setsid_child_pid = loop {
+            assert!(Instant::now() < deadline, "setsid child never started");
+            if let Ok(text) = fs::read_to_string(&child_file)
+                && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _guard_setsid_child = KillPid(setsid_child_pid);
+        let setsid_parent_proc = read_process(setsid_parent_pid).unwrap();
+        let setsid_pin = PinnedMember {
+            pid: setsid_parent_proc.pid,
+            group: setsid_parent_proc.group,
+            start: setsid_parent_proc.start,
+            pidfd: open_target(&setsid_parent_proc).unwrap(),
+        };
+        // Unrelated session number that does not match setsid_parent's session.
+        let fake_root = RootIdentity {
+            process: CloseProcess {
+                pid: 999_999,
+                parent: 1,
+                group: 999_999,
+                session: 999_999,
+                state: b'X',
+                threads: 1,
+                start: 1,
+            },
+            pidfd: reaped_pin(),
+            executable: None,
+            kill_receipt: Arc::new(Mutex::new(false)),
+            reaper: None,
+        };
+        let mut setsid_family = FrozenFamily::capture_after_root_exit(
+            &fake_root,
+            &[setsid_pin],
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap()
+        .expect("setsid pinned job must capture itself and its child");
+        let setsid_pids: Vec<libc::pid_t> = setsid_family
+            .targets
+            .iter()
+            .skip(1)
+            .map(|target| target.identity.pid)
+            .collect();
+        assert!(setsid_pids.contains(&setsid_parent_pid));
+        assert!(setsid_pids.contains(&setsid_child_pid));
+        setsid_family.kill_survivors().unwrap();
+        assert!(
+            setsid_family
+                .wait_until(Instant::now() + Duration::from_secs(5))
+                .unwrap()
+        );
+
+        let setsid_job = FrozenProcess {
+            identity: CloseProcess {
+                pid: 501,
+                parent: 1,
+                group: 501,
+                session: 501,
+                state: b'T',
+                threads: 1,
+                start: 11,
+            },
+            pidfd: reaped_pin(),
+            resume: false,
+            exited_on_stop: false,
+        };
+        let reused_session_outsider = CloseProcess {
+            pid: 502,
+            parent: 1,
+            group: 500,
+            session: 500,
+            state: b'S',
+            threads: 1,
+            start: 20,
+        };
+        let admitted = process_family_after_root_exit(
+            &CloseProcess {
+                pid: 500,
+                parent: 1,
+                group: 500,
+                session: 500,
+                state: b'X',
+                threads: 1,
+                start: 10,
+            },
+            &[setsid_job.identity.clone(), reused_session_outsider],
+            &[setsid_job],
+            false,
+            0,
+        );
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].pid, 501);
     }
 }

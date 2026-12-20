@@ -1227,6 +1227,7 @@ impl Worker {
                 holder: self.holder,
                 natural_cleanup: pending_completion.map(|completion| NaturalCleanup {
                     child: Arc::new(self.child),
+                    child_identity: self.child_identity.take().map(Arc::new),
                     completion,
                     events: self.events.clone(),
                 }),
@@ -3068,10 +3069,18 @@ impl Worker {
     }
 
     /// What is left of the family of a root that has exited, stopped, when
-    /// its holder's tree can tell.
+    /// its holder's tree or pre-exit pinned members can tell.
     fn capture_after_root_exit(&self, deadline: Instant) -> Option<FrozenFamily> {
-        let root = self.child_identity.as_ref()?;
-        FrozenFamily::capture_after_root_exit(root, deadline)
+        let pinned = self.child.pinned_family_snapshot();
+        let fallback;
+        let root = match self.child_identity.as_ref() {
+            Some(root) => root,
+            None => {
+                fallback = self.child.exited_root_identity()?;
+                &fallback
+            }
+        };
+        FrozenFamily::capture_after_root_exit(root, &pinned, deadline)
             .inspect_err(|error| tracing::debug!(%error, "exited root's family not captured"))
             .ok()
             .flatten()
@@ -3092,6 +3101,7 @@ impl Worker {
             .as_ref()
             .ok_or("Child identity unavailable")?;
         let family = FrozenFamily::capture(root, deadline)?;
+        self.child.record_pinned_family(family.pinned_jobs());
         let active = self.active(root, family.has_jobs(), holds_settle)?;
         Ok((active, family))
     }
@@ -3285,6 +3295,7 @@ impl Worker {
             self.foreground_poll = (self.foreground_poll * 2).min(FOREGROUND_POLL_MAX);
         }
         self.refresh_resume_hint(true);
+        self.record_foreground_pins();
         self.publish_fallback_title();
         if self.visibility != Visibility::Visible {
             self.foreground_poll = FOREGROUND_POLL_MAX;
@@ -3335,6 +3346,29 @@ impl Worker {
             self.resume_hint = hint.clone();
             self.emit(TerminalEvent::ResumeHintChanged(hint));
         }
+    }
+
+    /// Keeps live pins of the current foreground job group while the root is
+    /// still unreaped, so a close after root exit without a subreaper tree
+    /// retains exact signal authority over jobs observed while the root ran.
+    fn record_foreground_pins(&self) {
+        self.child.prune_exited_pins();
+        let Some(root) = self.child_identity.as_ref() else {
+            return;
+        };
+        let Some(group) = self.resume_foreground else {
+            return;
+        };
+        if group == root.process.pid
+            || self.child.pinned_family_full()
+            || self.child.has_live_pin_in_group(group)
+            || !self.child.unreaped()
+        {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        let pinned = close_processes::pin_foreground_group(root, group, deadline);
+        self.child.record_pinned_family(pinned);
     }
 
     pub(super) fn set_agent_activity(&self, activity: Option<crate::agent::Activity>) {
