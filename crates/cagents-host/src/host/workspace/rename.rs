@@ -230,7 +230,11 @@ fn rename_channel(
             "No open channel {id}. List the channels with `cagents channel list`"
         ))
     })?;
-    authorize_channel(host, mover, &model, id)?;
+    authorize_channel(host, mover, &model, id, "Rename", |id| {
+        format!(
+            "Channel {id} shows no pane of this session or the terminals and agents it started, so this agent can't rename it. Message a session there with `cagents send`, or ask the person to rename it"
+        )
+    })?;
     let edit = match layer {
         Layer::Person => {
             let named = current.title_source == crate::model::ChannelTitleSource::Manual
@@ -259,13 +263,16 @@ fn rename_channel(
     Ok((None, Some(channel), applied.receipt.sequence, true))
 }
 
-/// An agent names a channel that shows a pane it controls, as it would
-/// rename that pane; one with Full approvals names any channel.
-fn authorize_channel(
+/// An agent acts on a channel that shows a pane it controls, as it would
+/// rename that pane; one with Full approvals acts on any channel. `request`
+/// names the act in the log, and `refusal` says why an agent can't.
+pub(super) fn authorize_channel(
     host: &SharedHost,
     mover: &Mover,
     model: &WorkspaceModel,
     id: ChannelId,
+    request: &'static str,
+    refusal: impl FnOnce(ChannelId) -> String,
 ) -> Result<(), ProtocolError> {
     let Mover::Agent { lineage, reach, .. } = mover else {
         return Ok(());
@@ -284,14 +291,12 @@ fn authorize_channel(
         terminals::Reach::Full => {
             tracing::info!(
                 agent_lineage = %lineage.0,
-                request = "Rename",
+                request,
                 "an agent with Full approvals acted beyond its own sessions"
             );
             Ok(())
         }
-        _ => Err(denied(format!(
-            "Channel {id} shows no pane of this session or the terminals and agents it started, so this agent can't rename it. Message a session there with `cagents send`, or ask the person to rename it"
-        ))),
+        _ => Err(denied(refusal(id))),
     }
 }
 
@@ -334,10 +339,10 @@ fn locate_pane<'a>(
     Ok(found)
 }
 
-fn refused(message: impl Into<String>) -> ProtocolError {
+pub(super) fn refused(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
 
-fn denied(message: impl Into<String>) -> ProtocolError {
+pub(super) fn denied(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false)
 }

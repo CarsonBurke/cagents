@@ -20,6 +20,30 @@ impl Cagents {
         }
     }
 
+    /// Shows `reveal`'s line in the editor pane `card`, now or once its file
+    /// loads, as a link to the line does: without taking the keyboard from
+    /// whatever has it. The descriptor the pane publishes keeps the request,
+    /// so this window never asks the others for it again.
+    ///
+    /// A pane the person is typing in, with the keyboard and edits not yet
+    /// saved, keeps its cursor: moving it would put their next keystrokes on
+    /// the agent's line.
+    pub(super) fn reveal_line(
+        &mut self,
+        card: CardId,
+        reveal: crate::model::LineReveal,
+    ) -> Task<Message> {
+        let typing = self.workspace.focused() == Some(card);
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        runtime.descriptor.reveal = Some(reveal);
+        if typing && runtime.is_dirty() {
+            return Task::none();
+        }
+        repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)))
+    }
+
     pub(super) fn prepare_terminal_restoration(&mut self, pane: &Pane) {
         let CardKind::Terminal(terminal) = &pane.kind else {
             return;
@@ -580,7 +604,8 @@ impl Cagents {
                     .and_then(|card| match &card.kind {
                         CardKind::Repository(local)
                             if views::shared_kind(&card.kind)
-                                == views::shared_kind(&shared.kind) =>
+                                == views::shared_kind(&shared.kind)
+                                || views::new_reveal(&card.kind, &shared.kind).is_some() =>
                         {
                             Some(local.project)
                         }
@@ -742,6 +767,27 @@ impl Cagents {
                 let exposure = self.exposure(pane.id);
                 self.readmit_held_terminal(pane.id, exposure);
             }
+            // A line asked of a file this window already shows moves its
+            // editor there, which keeps what it holds, unsaved edits too.
+            let existing =
+                existing.map(
+                    |(open, saved)| match views::new_reveal(&saved, &pane.kind) {
+                        Some(reveal) if open => {
+                            tasks.push(self.reveal_line(pane.id, reveal));
+                            let mut kind = saved.into_owned();
+                            if let CardKind::Repository(view) = &mut kind {
+                                view.reveal = Some(reveal);
+                            }
+                            let kind = if kind == pane.kind {
+                                Cow::Borrowed(&pane.kind)
+                            } else {
+                                Cow::Owned(kind)
+                            };
+                            (open, kind)
+                        }
+                        _ => (open, saved),
+                    },
+                );
             if let Some((true, saved)) = &existing
                 && **saved != pane.kind
                 && self.editor_holds_unsaved_work(pane.id)
@@ -913,6 +959,15 @@ impl Cagents {
                     // and unstarted, whatever this window last held for it.
                     self.set_presence(pane.id, Exposure::Offscreen, Residency::Cold);
                     tasks.push(self.attach_shared_pane(pane));
+                    // An editor opened for a line, as `cagents pane open`
+                    // opens one, shows it once its file loads.
+                    if let CardKind::Repository(crate::model::RepositoryView {
+                        reveal: Some(reveal),
+                        ..
+                    }) = &pane.kind
+                    {
+                        tasks.push(self.reveal_line(pane.id, *reveal));
+                    }
                 }
             }
             if self.durable.card_scopes.get(&pane.id) != pane.scope.as_ref() {

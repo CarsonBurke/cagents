@@ -3936,6 +3936,7 @@ fn editor_navigation_is_window_local_and_legacy_metadata_defaults_empty() {
         repository: "/repo/.git".into(),
         worktree: "/repo".into(),
         selected_file: None,
+        reveal: None,
     };
     first.cards[0].kind = CardKind::Repository(view.clone());
     first.workspace_history = vec![WorkspaceDestination::Folder(view.project)];
@@ -8674,6 +8675,7 @@ fn cards_added_after_the_first_commit_are_accepted() {
             project: ProjectId::new(),
             repository: PathBuf::from("/repo"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         }),
     };
     let latecomer_id = latecomer.id;

@@ -582,6 +582,7 @@ impl Editor {
             project,
             repository: opened.root.clone(),
             worktree: opened.root.clone(),
+            reveal: None,
         };
         let git = opened.snapshot.is_some();
         let mut runtime = if git {

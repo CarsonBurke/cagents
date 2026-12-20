@@ -1417,6 +1417,7 @@ fn pane_rename_placeholder_uses_terminal_process_title_ordinal_and_editor_file_n
         repository: directory.path().to_path_buf(),
         worktree: directory.path().to_path_buf(),
         selected_file: Some(PathBuf::from("src/main.rs")),
+        reveal: None,
     };
     Arc::make_mut(&mut app.durable)
         .cards

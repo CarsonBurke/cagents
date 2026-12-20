@@ -166,6 +166,7 @@ impl RestoreFixture {
                         project: project_id,
                         repository: repository_path,
                         worktree: worktree_path,
+                        reveal: None,
                     }),
                 },
             ]

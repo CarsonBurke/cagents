@@ -1379,6 +1379,7 @@ mod tests {
                     repository: project.repository.clone(),
                     worktree: path,
                     selected_file: None,
+                    reveal: None,
                 };
                 let state = card(
                     "project".into(),

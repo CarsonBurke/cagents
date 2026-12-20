@@ -2736,6 +2736,7 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
             repository: dir.path().to_path_buf(),
             worktree: dir.path().to_path_buf(),
             selected_file: None,
+            reveal: None,
         });
     let (mut state, _) = state();
     let url = Url::parse("https://github.com/org/repo/pull/42").unwrap();
@@ -2773,6 +2774,7 @@ fn resolve_action_and_apply_action_drain_review_effects_together() {
             repository: dir.path().to_path_buf(),
             worktree: dir.path().to_path_buf(),
             selected_file: None,
+            reveal: None,
         });
     let (mut state, _) = state();
     assert!(

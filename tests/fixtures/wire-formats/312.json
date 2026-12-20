@@ -3984,35 +3984,8 @@
         [
           "state",
           {
-            "Container": "cagents::automations::ProposalState"
+            "Container": "cagents::automations::proposal_state_wire::Wire"
           }
-        ]
-      ]
-    },
-    "cagents::automations::ProposalState": {
-      "Enum": [
-        [
-          "Pending",
-          "Unit"
-        ],
-        [
-          "Approved",
-          {
-            "Struct": [
-              [
-                "automation",
-                "Bytes"
-              ],
-              [
-                "execution_revision",
-                "U64"
-              ]
-            ]
-          }
-        ],
-        [
-          "Declined",
-          "Unit"
         ]
       ]
     },
@@ -4879,6 +4852,33 @@
               "Container": "cagents::automations::prompts::Left"
             }
           }
+        ]
+      ]
+    },
+    "cagents::automations::proposal_state_wire::Wire": {
+      "Enum": [
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Approved",
+          {
+            "Struct": [
+              [
+                "automation",
+                "Bytes"
+              ],
+              [
+                "execution_revision",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Declined",
+          "Unit"
         ]
       ]
     },
@@ -9047,35 +9047,8 @@
         [
           "state",
           {
-            "Container": "cagents::commands::ProposalState"
+            "Container": "cagents::commands::proposal_state_wire::Wire"
           }
-        ]
-      ]
-    },
-    "cagents::commands::ProposalState": {
-      "Enum": [
-        [
-          "Pending",
-          "Unit"
-        ],
-        [
-          "Approved",
-          {
-            "Struct": [
-              [
-                "command",
-                "Bytes"
-              ],
-              [
-                "revision",
-                "U64"
-              ]
-            ]
-          }
-        ],
-        [
-          "Rejected",
-          "Unit"
         ]
       ]
     },
@@ -9106,7 +9079,7 @@
         [
           "state",
           {
-            "Container": "cagents::commands::ProposalState"
+            "Container": "cagents::commands::proposal_state_wire::Wire"
           }
         ]
       ]
@@ -10100,6 +10073,33 @@
           {
             "Option": "Str"
           }
+        ]
+      ]
+    },
+    "cagents::commands::proposal_state_wire::Wire": {
+      "Enum": [
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Approved",
+          {
+            "Struct": [
+              [
+                "command",
+                "Bytes"
+              ],
+              [
+                "revision",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Rejected",
+          "Unit"
         ]
       ]
     },
@@ -11852,6 +11852,18 @@
           {
             "Seq": "Str"
           }
+        ]
+      ]
+    },
+    "cagents::model::LineReveal": {
+      "Struct": [
+        [
+          "line",
+          "U32"
+        ],
+        [
+          "request",
+          "Bytes"
         ]
       ]
     },
@@ -14452,6 +14464,14 @@
               ]
             ]
           }
+        ],
+        [
+          "OpenFile",
+          {
+            "Newtype": {
+              "Container": "cagents::workspace_model::FileOpen"
+            }
+          }
         ]
       ]
     },
@@ -16096,6 +16116,14 @@
           {
             "Newtype": {
               "Container": "cagents::workspace_model::Renamed"
+            }
+          }
+        ],
+        [
+          "file_opened",
+          {
+            "Newtype": {
+              "Container": "cagents::workspace_model::FileOpened"
             }
           }
         ]
@@ -19406,6 +19434,54 @@
         ]
       ]
     },
+    "cagents::workspace_model::FileOpen": {
+      "Struct": [
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "line",
+          {
+            "Option": "U32"
+          }
+        ],
+        [
+          "channel",
+          {
+            "Option": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::workspace_model::FileOpened": {
+      "Struct": [
+        [
+          "pane",
+          {
+            "Container": "cagents::workspace_model::views::Pane"
+          }
+        ],
+        [
+          "channel",
+          {
+            "Container": "cagents::workspace_model::ModelChannel"
+          }
+        ],
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "opened",
+          "Bool"
+        ],
+        [
+          "sequence",
+          "U64"
+        ]
+      ]
+    },
     "cagents::workspace_model::ModelChannel": {
       "Struct": [
         [
@@ -20800,6 +20876,14 @@
                 "selected_file",
                 {
                   "Option": "Bytes"
+                }
+              ],
+              [
+                "reveal",
+                {
+                  "Option": {
+                    "Container": "cagents::model::LineReveal"
+                  }
                 }
               ]
             ]

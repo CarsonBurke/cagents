@@ -1415,6 +1415,22 @@ pub struct RepositoryView {
         skip_serializing_if = "Option::is_none"
     )]
     pub selected_file: Option<PathBuf>,
+    /// The line of `selected_file` someone last asked the pane to show, as
+    /// `cagents pane open PATH:LINE` asks. A window shows it when it first
+    /// sees the request; the person's own scrolling and navigation are not
+    /// recorded here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<LineReveal>,
+}
+
+/// A request that an editor pane show a line. Each request has its own
+/// `request`, so asking again for the line the pane was last asked for shows
+/// it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LineReveal {
+    /// Counted from 1.
+    pub line: u32,
+    pub request: uuid::Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

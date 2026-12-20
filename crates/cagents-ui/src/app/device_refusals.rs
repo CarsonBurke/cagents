@@ -934,6 +934,7 @@ mod tests {
                 project,
                 repository: "/repo".into(),
                 worktree: "/repo".into(),
+                reveal: None,
             },
         ));
         assert!(matches!(

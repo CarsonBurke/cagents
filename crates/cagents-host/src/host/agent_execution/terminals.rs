@@ -236,7 +236,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
             Access::Control(session.id)
         }
         R::Spawn { session, .. } => Access::Spawn(session),
-        R::MovePane { .. } | R::Rename { .. } => Access::Place,
+        R::MovePane { .. } | R::Rename { .. } | R::OpenFile(_) => Access::Place,
         R::Browser(request) => Access::Browser(request),
         R::DeviceOperation { operation } => device_operation(operation),
         R::Agent { authority, .. }

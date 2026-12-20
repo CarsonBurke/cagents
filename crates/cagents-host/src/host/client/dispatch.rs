@@ -1057,6 +1057,15 @@ pub(super) fn process_admitted_request(
             crate::daemon::wake();
             Ok((ServerResponse::Renamed(renamed), Vec::new(), false))
         }
+        ClientRequest::OpenFile(request) => {
+            let opened = super::super::workspace::open_file(host, client_id, request)?;
+            crate::daemon::wake();
+            Ok((
+                ServerResponse::FileOpened(Box::new(opened)),
+                Vec::new(),
+                false,
+            ))
+        }
         ClientRequest::Browser(crate::browser_agent::Request::Relay) => {
             let socket = take_relay_socket(stream)?;
             super::super::browser_cdp::relay(host, socket)

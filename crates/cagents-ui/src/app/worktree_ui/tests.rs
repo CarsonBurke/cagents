@@ -463,6 +463,7 @@ fn repository(path: &str) -> CardState {
             project: ProjectId::new(),
             repository: path.into(),
             worktree: path.into(),
+            reveal: None,
         }),
     }
 }

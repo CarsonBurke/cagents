@@ -198,26 +198,40 @@ pub(super) fn move_pane(
     })
 }
 
-/// Runs `cagents pane`: names a pane through the daemon, which gives an
-/// agent session's name as the agent's and finds that session's own pane.
+/// Runs `cagents pane`: names a pane, or opens a file in one, through the
+/// daemon, which finds the calling session's own pane.
 pub(super) fn execute_pane(
     command: PaneCommand,
     context: &ProjectChannelContext,
 ) -> Result<CommandOutput, AppError> {
-    let PaneCommand::Rename {
-        name,
-        pane,
-        agent_name,
-        ..
-    } = command;
-    let mut client = context.connect(true)?;
-    match (agent_name, pane) {
-        (true, Some(pane)) => {
-            let model = client.read_workspace_model().map_err(protocol_error)?;
-            let pane = find_pane(&model, &pane)?.1.id;
-            remove_agent_name(&mut client, RemoveAgentName::Pane(pane))
+    match command {
+        PaneCommand::Rename {
+            name,
+            pane,
+            agent_name,
+            ..
+        } => {
+            let mut client = context.connect(true)?;
+            match (agent_name, pane) {
+                (true, Some(pane)) => {
+                    let model = client.read_workspace_model().map_err(protocol_error)?;
+                    let pane = find_pane(&model, &pane)?.1.id;
+                    remove_agent_name(&mut client, RemoveAgentName::Pane(pane))
+                }
+                (_, pane) => rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default()),
+            }
         }
-        (_, pane) => rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default()),
+        PaneCommand::Open { target, channel } => {
+            // The daemon reads the path as this directory reads it.
+            let here = std::env::current_dir().map_err(|error| {
+                AppError::new(
+                    "current_dir",
+                    format!("Can't read the current directory to find the file: {error}"),
+                )
+            })?;
+            let mut client = context.connect(true)?;
+            open_file(&mut client, &here, target, channel)
+        }
     }
 }
 
@@ -260,6 +274,61 @@ pub(super) fn remove_agent_name(
     })
 }
 
+/// Opens `target`, read from `here`, in an editor pane beside the calling
+/// session's own, or in `channel`.
+fn open_file(
+    client: &mut ControlClient,
+    here: &std::path::Path,
+    target: cagents::control::grammar::FileTarget,
+    channel: Option<ChannelId>,
+) -> Result<CommandOutput, AppError> {
+    let line = target.line.map(std::num::NonZeroU32::get);
+    let opened = client
+        .open_file(cagents::workspace_model::FileOpen {
+            path: here.join(&target.path),
+            line,
+            channel,
+        })
+        .map_err(versioned_refusal)?;
+    let file = opened.path.display();
+    let at = line.map_or_else(String::new, |line| format!(" at line {line}"));
+    let human = if opened.opened {
+        let place = match channel {
+            None => "right of your pane".to_owned(),
+            Some(_) => format!("in channel {}", channel_name(&opened.channel)),
+        };
+        format!("Opened {file}{at} in a pane {place}.")
+    } else if let Some(line) = line {
+        format!(
+            "{file} was already open there; it goes to line {line} unless the user is typing in it."
+        )
+    } else {
+        format!("{file} was already open there.")
+    };
+    Ok(CommandOutput {
+        command: "pane.open",
+        data: json!({
+            "pane": opened.pane.id,
+            "channel": opened.channel.id,
+            "path": opened.path,
+            "line": line,
+            "opened": opened.opened,
+            "sequence": opened.sequence,
+        }),
+        human,
+    })
+}
+
+/// A channel as a person reads its name, with its ID.
+fn channel_name(channel: &cagents::workspace_model::ModelChannel) -> String {
+    let title = if channel.title.is_empty() {
+        "New channel"
+    } else {
+        channel.title.as_str()
+    };
+    format!("\"{title}\" ({})", channel.id)
+}
+
 /// Names the pane `target` names, or the calling agent session's own, or
 /// with an empty `name` removes the name this caller gave it.
 fn rename_pane(
@@ -279,7 +348,7 @@ fn rename_pane(
             cagents::workspace_model::RenameTarget::Pane(pane),
             name.to_owned(),
         )
-        .map_err(rename_refusal)?;
+        .map_err(versioned_refusal)?;
     let shown = renamed.pane.as_ref().ok_or_else(|| {
         AppError::new(
             "protocol",
@@ -315,7 +384,7 @@ pub(super) fn rename_channel(
             cagents::workspace_model::RenameTarget::Channel(channel),
             name.to_owned(),
         )
-        .map_err(rename_refusal)?;
+        .map_err(versioned_refusal)?;
     let shown = renamed.channel.as_ref().ok_or_else(|| {
         AppError::new(
             "protocol",
@@ -390,7 +459,7 @@ fn channel_renamed_line(
     }
 }
 
-fn rename_refusal(error: ControlError) -> AppError {
+fn versioned_refusal(error: ControlError) -> AppError {
     match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
@@ -509,6 +578,7 @@ mod tests {
     use cagents::{
         agent::Provider,
         agent_execution::{Agent, HostedSession, Origin, Spec, Surface, Target},
+        control::grammar::FileTarget,
         model::{AgentId, BootId, HostIncarnation, HostSessionId},
         terminal::ipc::ProtocolError,
     };
@@ -1412,5 +1482,187 @@ mod tests {
                 assert!(!output.human.contains("had no pane"));
             }
         }
+    }
+
+    fn file_opened(model: &WorkspaceModel, channel: ChannelId, opened: bool) -> ServerMessage {
+        let pane = Pane {
+            id: CardId::new(),
+            title: "lib.rs".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Repository(cagents::model::RepositoryView {
+                project: cagents::model::ProjectId::from_uuid(uuid::Uuid::nil()),
+                repository: "/repo/.git".into(),
+                worktree: "/repo".into(),
+                selected_file: Some("src/lib.rs".into()),
+                reveal: None,
+            }),
+            scope: None,
+        };
+        ServerMessage::Response {
+            response: ServerResponse::FileOpened(Box::new(cagents::workspace_model::FileOpened {
+                pane,
+                channel: model.channel(channel).unwrap().clone(),
+                path: "src/lib.rs".into(),
+                opened,
+                sequence: 9,
+            })),
+        }
+    }
+
+    #[test]
+    fn pane_open_parses_a_file_and_an_optional_line() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
+        };
+        let target = |arguments: &[&str]| match parse(arguments).unwrap().command {
+            TopCommand::Pane {
+                command: PaneCommand::Open { target, channel },
+            } => (
+                target.path,
+                target.line.map(std::num::NonZeroU32::get),
+                channel,
+            ),
+            other => panic!("not a pane open: {other:?}"),
+        };
+        assert_eq!(
+            target(&["pane", "open", "src/lib.rs"]),
+            ("src/lib.rs".into(), None, None)
+        );
+        assert_eq!(
+            target(&["pane", "open", "src/lib.rs:120"]),
+            ("src/lib.rs".into(), Some(120), None)
+        );
+        // A compiler's `PATH:LINE:COLUMN` opens at the line.
+        assert_eq!(
+            target(&["pane", "open", "src/lib.rs:120:5"]),
+            ("src/lib.rs".into(), Some(120), None)
+        );
+        // Only digits after the last colon are a line.
+        assert_eq!(
+            target(&["pane", "open", "notes:draft.md"]),
+            ("notes:draft.md".into(), None, None)
+        );
+        assert_eq!(
+            target(&["pane", "open", "build.log:"]),
+            ("build.log:".into(), None, None)
+        );
+        // A file whose own name ends that way is the file.
+        let directory = tempfile::tempdir().unwrap();
+        let odd = directory.path().join("report:12");
+        std::fs::write(&odd, "").unwrap();
+        let odd = odd.to_str().unwrap();
+        assert_eq!(target(&["pane", "open", odd]), (odd.into(), None, None));
+        let channel = ChannelId::new();
+        assert_eq!(
+            target(&["pane", "open", "a.rs:3", "--channel", &channel.to_string()]),
+            ("a.rs".into(), Some(3), Some(channel))
+        );
+        assert!(parse(&["pane", "open"]).is_err());
+        assert!(parse(&["pane", "open", ""]).is_err());
+        let error = parse(&["pane", "open", "a.rs:0"]).unwrap_err().to_string();
+        assert!(error.contains("lines count from 1"), "{error}");
+        let error = parse(&["pane", "open", "a.rs:4294967296"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn pane_open_sends_the_file_from_here_and_says_where_it_opened() {
+        let (model, _, to) = fixture();
+        let served = model.clone();
+        let (mut client, server) = serve(
+            move |request| match request {
+                ClientRequest::OpenFile(request) => {
+                    assert_eq!(request.path, std::path::Path::new("/repo/src/lib.rs"));
+                    assert_eq!(request.line, Some(120));
+                    assert_eq!(request.channel, None);
+                    file_opened(&served, to, true)
+                }
+                other => panic!("an open sends only the open, not {other:?}"),
+            },
+            1,
+        );
+        let target = FileTarget {
+            path: "src/lib.rs".into(),
+            line: std::num::NonZeroU32::new(120),
+        };
+        let output = open_file(&mut client, "/repo".as_ref(), target.clone(), None).unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(output.command, "pane.open");
+        assert_eq!(
+            output.human,
+            "Opened src/lib.rs at line 120 in a pane right of your pane."
+        );
+        assert_eq!(output.data["opened"], json!(true));
+        assert_eq!(output.data["line"], json!(120));
+        assert_eq!(output.data["channel"], json!(to));
+
+        // Another channel is named, and a file already open says where.
+        let served = model.clone();
+        let (mut client, server) = serve(
+            move |request| match request {
+                ClientRequest::OpenFile(request) => {
+                    assert_eq!(request.channel, Some(to));
+                    file_opened(&served, to, false)
+                }
+                other => panic!("an open sends only the open, not {other:?}"),
+            },
+            1,
+        );
+        let output = open_file(&mut client, "/elsewhere".as_ref(), target, Some(to)).unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(
+            output.human,
+            "src/lib.rs was already open there; it goes to line 120 unless the user is typing in it."
+        );
+
+        let served = model.clone();
+        let (mut client, server) = serve(move |_| file_opened(&served, to, true), 1);
+        let target = FileTarget {
+            path: "/repo/src/lib.rs".into(),
+            line: None,
+        };
+        let output = open_file(&mut client, "/elsewhere".as_ref(), target, Some(to)).unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(
+            output.human,
+            format!("Opened src/lib.rs in a pane in channel \"channel\" ({to}).")
+        );
+    }
+
+    #[test]
+    fn pane_open_keeps_the_daemons_refusal_as_its_sentence() {
+        let (mut client, server) = serve(
+            |_| {
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "/etc/passwd isn't a file of this channel's project, so it can't open in a pane there. Open a file in the project or one of its worktrees",
+                    false,
+                ))
+            },
+            1,
+        );
+        let target = FileTarget {
+            path: "/etc/passwd".into(),
+            line: None,
+        };
+        let error = open_file(&mut client, "/repo".as_ref(), target, None)
+            .err()
+            .unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(error.kind, "invalid_target");
+        assert!(
+            error
+                .message
+                .contains("isn't a file of this channel's project")
+        );
     }
 }

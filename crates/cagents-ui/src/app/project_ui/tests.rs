@@ -664,6 +664,7 @@ fn peer_project_close_preserves_work_whose_publication_is_held() {
             repository: checkout.to_path_buf(),
             worktree: checkout.to_path_buf(),
             selected_file: None,
+            reveal: None,
         });
         let _ = app
             .workspace
@@ -1123,6 +1124,7 @@ fn removal_pane(app: &mut Cagents, target: &Target, dirty: bool, file: &str) -> 
         repository: target.repository.clone(),
         worktree: target.path.clone(),
         selected_file: Some(selected.clone()),
+        reveal: None,
     };
     runtime.descriptor = view.clone();
     app.cards
@@ -1287,6 +1289,7 @@ fn worktree_removal_callback_retires_only_original_documents_and_preserves_same_
             repository: target.repository.clone(),
             worktree: target.path.clone(),
             selected_file: None,
+            reveal: None,
         };
         let mut empty_state = app.card_state(original).unwrap().clone();
         empty_state.id = empty;

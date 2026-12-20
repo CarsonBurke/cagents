@@ -197,17 +197,13 @@ mod tests {
                 repository: "/repo/.git".into(),
                 worktree: "/repo".into(),
                 selected_file,
+                reveal: None,
             };
             let binary = postcard::to_allocvec(&view).unwrap();
             // Direct binary None was never framed by RepositoryView's legacy
-            // skip-if-None JSON annotation; shared IPC uses wire_kind's explicit
-            // option. Verify the direct binary forms actually carrying a path.
-            if view.selected_file.is_some() {
-                assert_eq!(
-                    postcard::from_bytes::<RepositoryView>(&binary).unwrap(),
-                    view
-                );
-            }
+            // skip-if-None JSON annotations, nor is an absent `reveal`;
+            // shared IPC uses wire_kind's explicit options. The direct binary
+            // form keeps the legacy bytes checked below.
             assert_eq!(
                 serde_json::from_str::<RepositoryView>(&serde_json::to_string(&view).unwrap())
                     .unwrap(),

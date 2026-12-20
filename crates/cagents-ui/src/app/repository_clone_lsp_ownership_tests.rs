@@ -59,6 +59,7 @@ impl CloneLspFixture {
             repository: self.root.join(".git"),
             worktree: self.root.clone(),
             selected_file: None,
+            reveal: None,
         };
         app.set_residency(card, Residency::Hot);
         let state = app.card_state_mut(card).unwrap();

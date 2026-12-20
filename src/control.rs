@@ -1681,6 +1681,23 @@ impl ControlClient {
         }
     }
 
+    /// Opens a file in an editor pane beside the caller's own pane, or shows
+    /// the line in an editor pane of the channel that already shows the file.
+    pub fn open_file(
+        &mut self,
+        request: crate::workspace_model::FileOpen,
+    ) -> Result<crate::workspace_model::FileOpened, ControlError> {
+        if self.protocol() < terminal::ipc::FILE_OPENS {
+            return Err(ControlError::UnsupportedVersion {
+                actual: self.protocol(),
+            });
+        }
+        match self.request_strict(ClientRequest::OpenFile(request))? {
+            ServerResponse::FileOpened(opened) => Ok(*opened),
+            response => Err(unexpected_response("an opened file", &response)),
+        }
+    }
+
     /// Opens, lists, closes or hands over an agent's browser pane: see
     /// [`crate::browser_agent`].
     pub fn browser(
@@ -4380,6 +4397,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::Candidates(_) => "candidates",
         ServerResponse::ChatLocalDraftReplaced(_) => "chat_local_draft_replaced",
         ServerResponse::Renamed(_) => "renamed",
+        ServerResponse::FileOpened(_) => "file_opened",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

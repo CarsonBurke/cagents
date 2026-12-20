@@ -1175,6 +1175,7 @@ fn a_non_chat_reopen_waits_for_either_retirement_answer() {
             repository: fixture.directory.path().into(),
             worktree: fixture.directory.path().into(),
             selected_file: None,
+            reveal: None,
         });
         fixture.app.card_state_mut(fixture.card).unwrap().kind = kind.clone();
         fixture.app.workspace_model.views[0].panes[0].kind = kind;

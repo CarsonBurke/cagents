@@ -1806,6 +1806,7 @@ fn only_panes_whose_work_belongs_to_a_worktree_offer_an_inspector() {
                 repository: directory.clone(),
                 worktree: directory.clone(),
                 selected_file: None,
+                reveal: None,
             }),
         ),
         (
@@ -1815,6 +1816,7 @@ fn only_panes_whose_work_belongs_to_a_worktree_offer_an_inspector() {
                 repository: directory.clone(),
                 worktree: directory,
                 selected_file: Some("src/main.rs".into()),
+                reveal: None,
             }),
         ),
     ];
@@ -2277,6 +2279,7 @@ fn terminal_and_fileless_repository_reserve_clearance_while_toggle_floats() {
         repository: PathBuf::from("/srv/demo/.git"),
         worktree: PathBuf::from("/srv/demo"),
         selected_file: None,
+        reveal: None,
     };
     let runtime = crate::repository_widget::RepositoryRuntime::new(descriptor.clone());
     let repo = terminal;

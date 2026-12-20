@@ -334,6 +334,38 @@ pub struct PaneMove {
     pub opened: bool,
 }
 
+/// What an `OpenFile` request opens: a file in an editor pane of a channel,
+/// shown at a line. Appended in
+/// [`FILE_OPENS`](crate::terminal_ipc::FILE_OPENS).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOpen {
+    /// The file, absolute. The daemon opens it only where its real path,
+    /// past any symbolic link, lies in a checkout of the channel's project:
+    /// its main checkout or one of its worktrees.
+    pub path: PathBuf,
+    /// The line to show, counted from 1.
+    pub line: Option<u32>,
+    /// The channel to open it in; `None` is the one showing the caller's
+    /// own pane.
+    pub channel: Option<ChannelId>,
+}
+
+/// What an `OpenFile` request did.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileOpened {
+    /// The editor pane showing the file, as it now is.
+    pub pane: views::Pane,
+    /// The channel the pane is in.
+    pub channel: ModelChannel,
+    /// The file, relative to the checkout holding it, which the pane shows.
+    pub path: PathBuf,
+    /// The request opened a new pane, rather than showing the line in an
+    /// editor pane that already showed the file.
+    pub opened: bool,
+    /// The model sequence that includes the change.
+    pub sequence: u64,
+}
+
 /// What a `Rename` request names. `None` names the calling agent session's
 /// own pane, or the channel that shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

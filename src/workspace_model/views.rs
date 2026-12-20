@@ -1065,6 +1065,25 @@ pub fn shared_kind(kind: &CardKind) -> CardKind {
     kind
 }
 
+/// The line an editor pane showing `current` is newly asked to show by
+/// `incoming`, when the line is all that differs between them, as when
+/// `cagents pane open` shows a line of a file already open. The pane then
+/// keeps its editor, unsaved edits included, and only moves to the line.
+pub fn new_reveal(current: &CardKind, incoming: &CardKind) -> Option<crate::model::LineReveal> {
+    let (CardKind::Repository(current), CardKind::Repository(incoming)) = (current, incoming)
+    else {
+        return None;
+    };
+    let reveal = incoming
+        .reveal
+        .filter(|reveal| current.reveal != Some(*reveal))?;
+    (current.repository == incoming.repository
+        && current.worktree == incoming.worktree
+        && current.selected_file == incoming.selected_file
+        && current.selected_file.is_some())
+    .then_some(reveal)
+}
+
 /// Whether `shared_kind(local) == *shared`, without copying `local`.
 pub fn is_shared_kind(local: &CardKind, shared: &CardKind) -> bool {
     use crate::model::{BrowserSession, RepositoryView};
@@ -1095,11 +1114,13 @@ pub fn is_shared_kind(local: &CardKind, shared: &CardKind) -> bool {
                 repository,
                 worktree,
                 selected_file,
+                reveal,
             } = local;
             shared.project == crate::model::ProjectId::from_uuid(uuid::Uuid::nil())
                 && *repository == shared.repository
                 && *worktree == shared.worktree
                 && *selected_file == shared.selected_file
+                && *reveal == shared.reveal
         }
         (CardKind::Browser(_) | CardKind::Repository(_), _) => false,
         _ => local == shared,
@@ -1152,8 +1173,18 @@ pub fn transfer(
 mod wire_kind {
     use super::*;
     use crate::model::{
-        BrowserSession, ProjectId, PullRequestView, RepositoryView, TerminalSession,
+        BrowserSession, LineReveal, ProjectId, PullRequestView, RepositoryView, TerminalSession,
     };
+    /// Reads the line a source from before
+    /// [`FILE_OPENS`](crate::terminal_ipc::FILE_OPENS) never encoded.
+    fn reveal<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<LineReveal>, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::FILE_OPENS) {
+            return Ok(None);
+        }
+        Option::deserialize(deserializer)
+    }
     #[derive(Serialize, Deserialize)]
     enum Kind {
         Terminal(TerminalSession),
@@ -1171,6 +1202,13 @@ mod wire_kind {
             worktree: PathBuf,
             #[serde(with = "crate::selected_file_path")]
             selected_file: Option<PathBuf>,
+            /// Appended in [`FILE_OPENS`](crate::terminal_ipc::FILE_OPENS).
+            #[serde(
+                default,
+                skip_serializing_if = "crate::terminal_ipc::before_file_opens",
+                deserialize_with = "reveal"
+            )]
+            reveal: Option<LineReveal>,
         },
         Settings,
         Accounts,
@@ -1199,6 +1237,7 @@ mod wire_kind {
                 repository: view.repository.clone(),
                 worktree: view.worktree.clone(),
                 selected_file: view.selected_file.clone(),
+                reveal: view.reveal,
             },
             CardKind::Settings => Kind::Settings,
             CardKind::Accounts => Kind::Accounts,
@@ -1233,11 +1272,13 @@ mod wire_kind {
                 repository,
                 worktree,
                 selected_file,
+                reveal,
             } => CardKind::Repository(RepositoryView {
                 project,
                 repository,
                 worktree,
                 selected_file,
+                reveal,
             }),
             Kind::Settings => CardKind::Settings,
             Kind::Accounts => CardKind::Accounts,
@@ -1284,6 +1325,7 @@ mod wire_tests {
             repository: "/repo".into(),
             worktree: "/repo/wt".into(),
             selected_file: None,
+            reveal: None,
         };
         // Each kind as it is, as it is shared, and with one field changed.
         let mut kinds = vec![CardKind::Work];
@@ -1434,6 +1476,7 @@ mod wire_tests {
                 repository: "/repo/.git".into(),
                 worktree: "/repo".into(),
                 selected_file: None,
+                reveal: None,
             }),
             CardKind::Repository(RepositoryView {
                 project: ProjectId::new(),
@@ -1442,6 +1485,7 @@ mod wire_tests {
                 selected_file: Some(PathBuf::from(std::ffi::OsString::from_vec(
                     b"raw-\xff.txt".to_vec(),
                 ))),
+                reveal: None,
             }),
             CardKind::PullRequests(PullRequestView {
                 repository: "/repo/.git".into(),

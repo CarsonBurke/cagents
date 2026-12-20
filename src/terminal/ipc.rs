@@ -581,7 +581,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// minimum text contrast floor (Off, 3:1, or 4.5:1).
 /// Version 311 appends `plan_turn` to `chat::Snapshot` so a reopened pane or
 /// restarted UI knows which turn generation last changed the plan.
-pub const PROTOCOL_VERSION: u16 = 311;
+/// Version 312 appends the `OpenFile` request and its `FileOpened` reply,
+/// which open a file in an editor pane beside the caller's, and the line an
+/// editor pane is asked to show; see `FILE_OPENS`.
+pub const PROTOCOL_VERSION: u16 = 312;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -635,16 +638,16 @@ mod peer_encoding;
 pub use peer_encoding::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_TRIGGERS,
     BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
-    CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, IMAGE_REFUSAL,
-    INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
-    PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER,
-    PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION,
-    RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS,
-    TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS,
+    IMAGE_REFUSAL, INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES,
+    PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN,
+    PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
+    READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
+    TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT,
+    WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
     before_acp_reasoning_observations, before_agent_names, before_browser_agents,
     before_choices_only, before_compaction_status, before_conversation_issues,
-    before_conversation_taking, before_history_extents, before_image_refusal,
+    before_conversation_taking, before_file_opens, before_history_extents, before_image_refusal,
     before_kept_schedules, before_owned_schedules, before_plan_turn, before_project_order,
     before_provider_parking, before_pull_request_reads, before_queue_holds,
     before_reader_stop_attribution, before_resumed_pane_moves, before_schedules,
@@ -1336,6 +1339,12 @@ pub enum ClientRequest {
         target: crate::workspace_model::RenameTarget,
         name: String,
     },
+    /// Opens a file in an editor pane right of the caller's own pane, or
+    /// shows the line in an editor pane of the channel that already shows
+    /// it, without focusing either. An agent opens files in a channel it
+    /// could rename. Appended in [`FILE_OPENS`]; an older daemon cannot read
+    /// it.
+    OpenFile(crate::workspace_model::FileOpen),
 }
 
 impl ClientRequest {
@@ -1761,6 +1770,8 @@ pub enum ServerResponse {
     ChatLocalDraftReplaced(TerminalId),
     /// The reply to `Rename`.
     Renamed(crate::workspace_model::Renamed),
+    /// The reply to `OpenFile`.
+    FileOpened(Box<crate::workspace_model::FileOpened>),
 }
 
 #[cfg(test)]

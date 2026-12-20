@@ -644,6 +644,7 @@ impl RepositoryRuntime {
             project: crate::model::ProjectId::new(),
             repository: PathBuf::from("/repo/.git"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         };
         let mut runtime = Self::new(descriptor);
         runtime.generation = 1;
@@ -786,6 +787,7 @@ impl RepositoryRuntime {
             project: crate::model::ProjectId::new(),
             repository: PathBuf::from("/repo/.git"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         };
         let mut runtime = Self::new(descriptor);
         runtime.files = FileListState::Ready(
@@ -3109,6 +3111,12 @@ impl RepositoryRuntime {
     /// row, so that a save changes a row the list has to be asked about.
     pub(super) fn saves_elsewhere(&self) -> bool {
         matches!(&self.document, DocumentState::Editable(document) if document.source != document.path)
+    }
+
+    /// The fragment, such as `L12`, the document still loading will show.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_fragment(&self) -> Option<&str> {
+        self.pending_fragment.as_deref()
     }
 
     pub fn preview_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
