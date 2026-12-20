@@ -332,12 +332,15 @@ impl Editor {
                     error
                 });
                 self.file_dialog = Some(dialog);
-                self.exiting = false;
+                let deferred = self.cancel_exit();
                 return if untrashed {
-                    iced::widget::operation::focus(widget::Id::new(CANCEL_ID))
-                        .map(cosmic::Action::App)
+                    Task::batch([
+                        deferred,
+                        iced::widget::operation::focus(widget::Id::new(CANCEL_ID))
+                            .map(cosmic::Action::App),
+                    ])
                 } else {
-                    Task::none()
+                    deferred
                 };
             }
         };

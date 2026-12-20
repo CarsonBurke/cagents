@@ -22,7 +22,10 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -103,16 +106,26 @@ pub struct Request {
     /// The desktop's token for raising the window, which a compositor such
     /// as niri requires before it moves focus to another application.
     pub activation_token: Option<String>,
+    /// Whether the launcher understands a `"working"` line while the open
+    /// window resolves files before committing or declining the handoff.
+    #[serde(default)]
+    progress: bool,
 }
 
 /// Fields an older editor doesn't know are ignored and missing ones take
 /// their defaults, so adding one needs no new version.
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_REPLY_BYTES: u64 = 4096;
+const MAX_CONCURRENT_HANDOFFS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the socket waits for the window to take or turn down a request
-/// before taking it as accepted: a busy window still has it queued.
+/// How long the socket waits for the window to dequeue a request before
+/// treating it as unanswered and closing the connection.
 const ANSWER_PATIENCE: Duration = Duration::from_secs(2);
+/// How long a launcher waits once the window reports it is working on
+/// placing the files (for example, while restoring saved tabs or resolving
+/// paths off the event loop).
+const OPEN_PATIENCE: Duration = Duration::from_secs(30);
 /// How long a launch waits for an editor that holds the lease to answer: it
 /// binds its socket right after taking the lease, before it opens a window,
 /// so only one that is starting or closing takes any time at all.
@@ -124,12 +137,36 @@ const FORWARD_RETRY: Duration = Duration::from_millis(50);
 const CLOSING_PATIENCE: Duration = Duration::from_secs(30);
 const CLOSING_RETRY: Duration = Duration::from_millis(250);
 
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    io: Duration,
+    answer: Duration,
+    open: Duration,
+    forward: Duration,
+    forward_retry: Duration,
+    closing: Duration,
+    closing_retry: Duration,
+}
+
+impl Patience {
+    const PRODUCTION: Self = Self {
+        io: IO_TIMEOUT,
+        answer: ANSWER_PATIENCE,
+        open: OPEN_PATIENCE,
+        forward: FORWARD_PATIENCE,
+        forward_retry: FORWARD_RETRY,
+        closing: CLOSING_PATIENCE,
+        closing_retry: CLOSING_RETRY,
+    };
+}
+
 impl Request {
     pub fn new(targets: Vec<Target>, activation_token: Option<String>) -> Self {
         Self {
             version: PROTOCOL_VERSION,
             targets,
             activation_token,
+            progress: true,
         }
     }
 
@@ -143,28 +180,193 @@ impl Request {
     }
 }
 
-/// A later launch's request, which the window takes, or turns down while it
-/// closes so the launch can wait to take its place.
+/// Lifecycle of a single-instance handoff shared between the socket handler
+/// and the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffState {
+    /// Enqueued in the UI channel, not yet dequeued by the window.
+    Queued,
+    /// Dequeued by the window, which is restoring saved tabs or resolving
+    /// targets before placing them.
+    Working,
+    /// Placed synchronously into the window's tabs (or raised immediately
+    /// when empty); the launcher may exit.
+    Committed,
+    /// Turned down while closing, or dropped before placement; the launcher
+    /// waits to take over or retry.
+    Declined,
+    /// Timed out waiting on the window, or the launcher disconnected; the
+    /// window must drop this handoff without placing tabs.
+    TimedOut,
+}
+
+#[derive(Debug)]
+struct HandoffInner {
+    state: Mutex<HandoffState>,
+    changed: Condvar,
+}
+
+impl HandoffInner {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HandoffState::Queued),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> HandoffState {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn begin(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match *state {
+            HandoffState::Queued => {
+                *state = HandoffState::Working;
+                self.changed.notify_all();
+                true
+            }
+            HandoffState::Working => true,
+            HandoffState::Committed | HandoffState::Declined | HandoffState::TimedOut => false,
+        }
+    }
+
+    fn commit(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match *state {
+            HandoffState::Queued | HandoffState::Working => {
+                *state = HandoffState::Committed;
+                self.changed.notify_all();
+                true
+            }
+            HandoffState::Committed | HandoffState::Declined | HandoffState::TimedOut => false,
+        }
+    }
+
+    fn decline(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*state, HandoffState::Queued | HandoffState::Working) {
+            *state = HandoffState::Declined;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits while the state equals `waiting_on`, up to `deadline`. If the
+    /// deadline expires while still in `waiting_on`, atomically transitions to
+    /// `TimedOut` unless another state already won the race.
+    fn wait_past_or_timeout(&self, waiting_on: HandoffState, deadline: Instant) -> HandoffState {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while *state == waiting_on {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                *state = HandoffState::TimedOut;
+                self.changed.notify_all();
+                return HandoffState::TimedOut;
+            };
+            let (next, result) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            state = next;
+            if *state == waiting_on && result.timed_out() {
+                *state = HandoffState::TimedOut;
+                self.changed.notify_all();
+                return HandoffState::TimedOut;
+            }
+        }
+        *state
+    }
+
+    /// Marks the handoff timed out if it has not yet reached a terminal state,
+    /// for example when the launcher disconnects before placement.
+    fn abandon_if_pending(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*state, HandoffState::Queued | HandoffState::Working) {
+            *state = HandoffState::TimedOut;
+            self.changed.notify_all();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HandoffGuard {
+    inner: Arc<HandoffInner>,
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        self.inner.decline();
+    }
+}
+
+/// Observes a [`Handoff`]'s state transitions from the socket handler (or
+/// unit tests).
+#[derive(Debug, Clone)]
+pub struct HandoffObserver {
+    inner: Arc<HandoffInner>,
+}
+
+impl HandoffObserver {
+    #[cfg(test)]
+    pub fn state(&self) -> HandoffState {
+        self.inner.state()
+    }
+
+    #[cfg(test)]
+    pub fn timeout_now(&self) {
+        self.inner.abandon_if_pending();
+    }
+}
+
+/// A later launch's request, which the window accepts once its targets are
+/// placed, or turns down while it closes so the launch can wait to take its
+/// place.
 #[derive(Debug, Clone)]
 pub struct Handoff {
     pub request: Request,
-    answer: mpsc::SyncSender<bool>,
+    guard: Arc<HandoffGuard>,
 }
 
 impl Handoff {
-    /// `request`, and where its answer arrives.
-    pub fn new(request: Request) -> (Self, mpsc::Receiver<bool>) {
-        let (answer, answered) = mpsc::sync_channel(1);
-        (Self { request, answer }, answered)
+    /// `request`, and an observer for its lifecycle transitions.
+    pub fn new(request: Request) -> (Self, HandoffObserver) {
+        let inner = Arc::new(HandoffInner::new());
+        let observer = HandoffObserver {
+            inner: Arc::clone(&inner),
+        };
+        let handoff = Self {
+            request,
+            guard: Arc::new(HandoffGuard { inner }),
+        };
+        (handoff, observer)
     }
 
-    pub fn accept(self) -> Request {
-        let _ = self.answer.try_send(true);
-        self.request
+    /// Marks this handoff as actively being worked on by the open window
+    /// (restoring tabs or resolving paths off the event loop). Returns `false`
+    /// if the launcher already timed out or disconnected.
+    pub fn begin(&self) -> bool {
+        self.guard.inner.begin()
     }
 
-    pub fn decline(self) {
-        let _ = self.answer.try_send(false);
+    /// Whether this handoff is still waiting on the window (`Queued` or
+    /// `Working`), as opposed to already committed, declined, or timed out.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.guard.inner.state(),
+            HandoffState::Queued | HandoffState::Working
+        )
+    }
+
+    /// Commits the handoff so the waiting launcher receives `"ok"` and exits.
+    /// Returns `false` if the handoff already timed out or was declined, in
+    /// which case the window must not place its targets.
+    pub fn commit(&self) -> bool {
+        self.guard.inner.commit()
+    }
+
+    /// Turns down the handoff so the waiting launcher receives `"closing"` and
+    /// waits to take over or retry.
+    pub fn decline(&self) {
+        self.guard.inner.decline();
     }
 }
 
@@ -295,16 +497,37 @@ fn start_in(
     request: &Request,
     mode: Mode,
 ) -> Launch {
+    start_in_with_patience(
+        runtime,
+        product,
+        settings,
+        request,
+        mode,
+        Patience::PRODUCTION,
+    )
+}
+
+fn start_in_with_patience(
+    runtime: &Path,
+    product: &str,
+    settings: &Path,
+    request: &Request,
+    mode: Mode,
+    patience: Patience,
+) -> Launch {
     if mode == Mode::Apart {
         return Launch::Run(Instance::apart());
     }
     let endpoint = Endpoint::new(runtime, product, settings);
     let mut waiting_noted = false;
+    let mut working_recovery_used = false;
     let started = Instant::now();
-    let mut deadline = started + FORWARD_PATIENCE;
+    let mut deadline = started + patience.forward;
     loop {
         match try_lease(&endpoint.lock) {
-            Ok(Some(lock)) => return Launch::Run(serve(lock, &endpoint.socket)),
+            Ok(Some(lock)) => {
+                return Launch::Run(serve_with_patience(lock, &endpoint.socket, patience));
+            }
             Ok(None) => {}
             // A lease nobody can take can't be held by anyone either.
             Err(error) => {
@@ -315,36 +538,58 @@ fn start_in(
         if mode == Mode::Alongside {
             return Launch::Run(Instance::apart());
         }
-        let retry = match forward(&endpoint.socket, request) {
+        let attempt_started = Instant::now();
+        let (retry, closing) = match forward_with_patience(&endpoint.socket, request, patience) {
             Ok(()) => return Launch::Forwarded,
-            Err(Refusal::Closing) => {
+            Err(ForwardFailure {
+                refusal: Refusal::Closing,
+                ..
+            }) => {
                 if !waiting_noted {
                     waiting_noted = true;
                     eprintln!("Waiting for the open ceditor window to finish closing…");
+                    deadline = deadline.max(Instant::now() + patience.closing);
                 }
-                deadline = deadline.max(started + CLOSING_PATIENCE);
-                CLOSING_RETRY
+                (patience.closing_retry, true)
             }
-            Err(Refusal::Declined(reason)) => {
+            Err(ForwardFailure {
+                refusal: Refusal::Declined(reason),
+                ..
+            }) => {
                 tracing::warn!(%reason, "the open editor refused this launch");
                 return Launch::Run(Instance::guest(format!(
                     "The open ceditor window turned this launch down ({reason}), so this one opened separately and its tabs won't be reopened next time."
                 )));
             }
-            // Starting: its socket is coming. Or closing: the lease is
+            // Starting: its socket is coming. Or closing/crashed: the lease is
             // about to come free.
-            Err(Refusal::Unreachable(error)) => {
+            Err(ForwardFailure {
+                refusal: Refusal::Unreachable(error),
+                saw_working,
+            }) => {
+                if saw_working
+                    && !working_recovery_used
+                    && attempt_started.elapsed() < patience.open
+                {
+                    working_recovery_used = true;
+                    deadline = deadline.max(Instant::now() + patience.forward);
+                }
                 if Instant::now() >= deadline {
                     tracing::warn!(socket = %endpoint.socket.display(), %error, "the open editor didn't answer");
                 }
-                FORWARD_RETRY
+                (patience.forward_retry, false)
             }
         };
         if Instant::now() >= deadline {
-            return Launch::Run(Instance::guest(
+            if let Ok(Some(lock)) = try_lease(&endpoint.lock) {
+                return Launch::Run(serve_with_patience(lock, &endpoint.socket, patience));
+            }
+            let notice = if closing {
+                "The open ceditor window is still closing, so this one opened separately and its tabs won't be reopened next time."
+            } else {
                 "The open ceditor window didn't answer, so this one opened separately and its tabs won't be reopened next time."
-                    .into(),
-            ));
+            };
+            return Launch::Run(Instance::guest(notice.into()));
         }
         std::thread::sleep(retry);
     }
@@ -361,12 +606,12 @@ fn try_lease(path: &Path) -> io::Result<Option<OwnedLock>> {
 
 /// Listens for later launches. Without a socket the editor still keeps the
 /// saved tabs: later launches then wait, give up, and open separately.
-fn serve(lock: OwnedLock, socket: &Path) -> Instance {
+fn serve_with_patience(lock: OwnedLock, socket: &Path, patience: Patience) -> Instance {
     let (sender, receiver) = async_channel::bounded(16);
     let listener = bind(socket).and_then(|listener| {
         std::thread::Builder::new()
             .name("ceditor-launch".into())
-            .spawn(move || accept_requests(listener, sender))
+            .spawn(move || accept_requests(listener, sender, patience))
     });
     if let Err(error) = &listener {
         tracing::warn!(socket = %socket.display(), %error, "later launches can't reach this editor");
@@ -405,27 +650,123 @@ fn bind(socket: &Path) -> io::Result<UnixListener> {
     })
 }
 
+const WORKING: &str = "working";
 const CLOSING: &str = "closing";
 
-fn accept_requests(listener: UnixListener, requests: async_channel::Sender<Handoff>) {
-    while let Ok((stream, _)) = cagents::descriptor::accept(&listener) {
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        let reply = match read_request(&stream) {
-            Ok(request) => {
-                let (handoff, answered) = Handoff::new(request);
-                match requests.send_blocking(handoff) {
-                    Ok(()) => match answered.recv_timeout(ANSWER_PATIENCE) {
-                        Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => "ok".to_owned(),
-                        // Turned down, or dropped by a window that has gone.
-                        Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => CLOSING.to_owned(),
-                    },
-                    Err(_) => CLOSING.to_owned(),
-                }
+struct HandlerSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl HandlerSlot {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = active.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_CONCURRENT_HANDOFFS {
+                return None;
             }
-            Err(error) => format!("error: {error}"),
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for HandlerSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn accept_requests(
+    listener: UnixListener,
+    requests: async_channel::Sender<Handoff>,
+    patience: Patience,
+) {
+    let active = Arc::new(AtomicUsize::new(0));
+    while let Ok((stream, _)) = cagents::descriptor::accept(&listener) {
+        let Some(slot) = HandlerSlot::try_acquire(&active) else {
+            // Over capacity: closing the stream lets the launcher retry.
+            continue;
         };
-        let _ = writeln!(&stream, "{reply}");
+        let requests = requests.clone();
+        let _ = std::thread::Builder::new()
+            .name("ceditor-handoff".into())
+            .spawn(move || {
+                let _slot = slot;
+                handle_connection(stream, &requests, patience);
+            });
+    }
+}
+
+fn handle_connection(
+    stream: UnixStream,
+    requests: &async_channel::Sender<Handoff>,
+    patience: Patience,
+) {
+    let _ = stream.set_read_timeout(Some(patience.io));
+    let _ = stream.set_write_timeout(Some(patience.io));
+    let request = match read_request(&stream) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = writeln!(&stream, "error: {error}");
+            return;
+        }
+    };
+    let supports_progress = request.progress;
+    let (handoff, observer) = Handoff::new(request);
+    match requests.try_send(handoff) {
+        Ok(()) => {}
+        Err(async_channel::TrySendError::Closed(_)) => {
+            let _ = writeln!(&stream, "{CLOSING}");
+            return;
+        }
+        Err(async_channel::TrySendError::Full(_)) => {
+            // Queue is full (likely a stalled UI): drop the connection so the
+            // launcher retries or opens separately rather than blocking here.
+            return;
+        }
+    }
+
+    let answer_deadline = Instant::now() + patience.answer;
+    let mut state = observer
+        .inner
+        .wait_past_or_timeout(HandoffState::Queued, answer_deadline);
+    if state == HandoffState::Working {
+        if supports_progress {
+            if writeln!(&stream, "{WORKING}").is_err() {
+                observer.inner.abandon_if_pending();
+                return;
+            }
+            state = observer
+                .inner
+                .wait_past_or_timeout(HandoffState::Working, Instant::now() + patience.open);
+        } else {
+            // Older launcher only reads one line within ANSWER_PATIENCE + IO_TIMEOUT.
+            state = observer
+                .inner
+                .wait_past_or_timeout(HandoffState::Working, answer_deadline);
+        }
+    }
+    match state {
+        HandoffState::Committed => {
+            let _ = writeln!(&stream, "ok");
+        }
+        HandoffState::Declined => {
+            let _ = writeln!(&stream, "{CLOSING}");
+        }
+        // Timed out: close without writing "ok" so the launcher never assumes
+        // placement succeeded.
+        HandoffState::TimedOut | HandoffState::Queued | HandoffState::Working => {}
     }
 }
 
@@ -462,32 +803,59 @@ enum Refusal {
     Unreachable(io::Error),
 }
 
-fn forward(socket: &Path, request: &Request) -> Result<(), Refusal> {
-    let exchange = || -> io::Result<String> {
+#[derive(Debug)]
+struct ForwardFailure {
+    refusal: Refusal,
+    saw_working: bool,
+}
+
+fn forward_with_patience(
+    socket: &Path,
+    request: &Request,
+    patience: Patience,
+) -> Result<(), ForwardFailure> {
+    let mut saw_working = false;
+    let mut exchange = || -> io::Result<String> {
         let stream = cagents::descriptor::with_socket_address(socket, |address| {
             cagents::descriptor::connect_settled(address)
         })?;
-        stream.set_read_timeout(Some(ANSWER_PATIENCE + IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(patience.answer + patience.io))?;
+        stream.set_write_timeout(Some(patience.io))?;
         let mut message = serde_json::to_vec(request)?;
         message.push(b'\n');
         (&stream).write_all(&message)?;
+        let mut reader = BufReader::new((&stream).take(MAX_REPLY_BYTES));
         let mut reply = String::new();
-        BufReader::new((&stream).take(4096)).read_line(&mut reply)?;
+        reader.read_line(&mut reply)?;
+        if reply.trim_end() == WORKING {
+            saw_working = true;
+            stream.set_read_timeout(Some(patience.open + patience.io))?;
+            reply.clear();
+            reader.read_line(&mut reply)?;
+        }
         Ok(reply)
     };
-    let reply = exchange().map_err(Refusal::Unreachable)?;
-    match reply.trim_end() {
-        "ok" => Ok(()),
-        CLOSING => Err(Refusal::Closing),
-        "" => Err(Refusal::Unreachable(io::Error::new(
+    let reply = exchange().map_err(|error| ForwardFailure {
+        refusal: Refusal::Unreachable(error),
+        saw_working,
+    })?;
+    let refusal = match reply.trim_end() {
+        "ok" => return Ok(()),
+        CLOSING => Refusal::Closing,
+        "" => Refusal::Unreachable(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the editor closed the connection",
-        ))),
-        reply => Err(Refusal::Declined(
-            reply.strip_prefix("error: ").unwrap_or(reply).to_owned(),
         )),
-    }
+        WORKING => Refusal::Unreachable(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the editor sent an unexpected progress line",
+        )),
+        reply => Refusal::Declined(reply.strip_prefix("error: ").unwrap_or(reply).to_owned()),
+    };
+    Err(ForwardFailure {
+        refusal,
+        saw_working,
+    })
 }
 
 #[cfg(test)]
@@ -676,15 +1044,29 @@ mod tests {
         let endpoint = Endpoint::new(runtime.path(), "ceditor", settings);
         let mut newer = Request::new(Vec::new(), None);
         newer.version = PROTOCOL_VERSION + 1;
-        let Err(Refusal::Declined(reason)) = forward(&endpoint.socket, &newer) else {
+        let Err(ForwardFailure {
+            refusal: Refusal::Declined(reason),
+            ..
+        }) = forward_with_patience(&endpoint.socket, &newer, Patience::PRODUCTION)
+        else {
             panic!("a newer request was not declined");
         };
         assert!(reason.contains("version"), "{reason}");
         assert!(first.requests.unwrap().try_recv().is_err());
     }
 
-    /// Answers the first request on `requests`, taking it or turning it
-    /// down, and returns what it was asked.
+    const FAST_PATIENCE: Patience = Patience {
+        io: Duration::from_millis(500),
+        answer: Duration::from_millis(120),
+        open: Duration::from_millis(400),
+        forward: Duration::from_millis(260),
+        forward_retry: Duration::from_millis(15),
+        closing: Duration::from_millis(600),
+        closing_retry: Duration::from_millis(20),
+    };
+
+    /// Answers the first request on `requests`, committing or declining it,
+    /// and returns what it was asked.
     fn answer(
         requests: async_channel::Receiver<Handoff>,
         take: bool,
@@ -693,7 +1075,7 @@ mod tests {
             let handoff = requests.recv_blocking().unwrap();
             let request = handoff.request.clone();
             if take {
-                handoff.accept();
+                assert!(handoff.commit());
             } else {
                 handoff.decline();
             }
@@ -734,12 +1116,383 @@ mod tests {
         let requests = next.requests.clone().unwrap();
         let cancelled = std::thread::spawn(move || {
             requests.recv_blocking().unwrap().decline();
-            requests.recv_blocking().unwrap().accept()
+            let handoff = requests.recv_blocking().unwrap();
+            assert!(handoff.commit());
+            handoff.request
         });
         assert!(matches!(
             start_in(runtime.path(), "ceditor", settings, &request, Mode::Join),
             Launch::Forwarded
         ));
         assert_eq!(cancelled.join().unwrap(), request);
+    }
+
+    #[test]
+    fn an_unanswered_handoff_never_replies_ok_and_rejects_late_placement() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let request = Request::new(Vec::new(), None);
+        let first = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request,
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        let requests = first.requests.clone().unwrap();
+
+        // Nobody dequeues from `requests`: the launcher must NOT get "ok",
+        // and must instead open a guest window after FORWARD_PATIENCE.
+        let guest = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request,
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        assert!(!guest.owns_session);
+        assert!(
+            guest
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("didn't answer")),
+            "{:?}",
+            guest.notice
+        );
+
+        // When the stalled window finally dequeues the timed-out handoffs,
+        // `begin()` and `commit()` both return `false` so no duplicate tabs open.
+        let mut drained = 0;
+        while let Ok(stale) = requests.try_recv() {
+            drained += 1;
+            assert!(!stale.is_live());
+            assert!(!stale.begin());
+            assert!(!stale.commit());
+        }
+        assert!(drained >= 1);
+    }
+
+    #[test]
+    fn working_handoff_waits_for_commit_or_declines_on_close_and_hands_over_lease() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let request = Request::new(
+            vec![Target {
+                path: PathBuf::from("/project/late.rs"),
+                line: None,
+            }],
+            None,
+        );
+        let first = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request,
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        let requests = first.requests.clone().unwrap();
+
+        // 1. Working past ANSWER_PATIENCE, then committing, succeeds.
+        let committed_at = Arc::new(Mutex::new(None::<Instant>));
+        let committed_at_worker = Arc::clone(&committed_at);
+        let worker = std::thread::spawn(move || {
+            let handoff = requests.recv_blocking().unwrap();
+            assert!(handoff.begin());
+            std::thread::sleep(FAST_PATIENCE.answer + Duration::from_millis(60));
+            *committed_at_worker.lock().unwrap() = Some(Instant::now());
+            assert!(handoff.commit());
+            requests
+        });
+        assert!(matches!(
+            start_in_with_patience(
+                runtime.path(),
+                "ceditor",
+                settings,
+                &request,
+                Mode::Join,
+                FAST_PATIENCE,
+            ),
+            Launch::Forwarded
+        ));
+        let finished = Instant::now();
+        let committed = committed_at.lock().unwrap().unwrap();
+        assert!(finished >= committed, "launcher returned before commit");
+        let requests = worker.join().unwrap();
+
+        // 2. Working, then declined because the user confirmed closing ->
+        // launcher takes over the session lease with no warning notice.
+        let closing = std::thread::spawn(move || {
+            let handoff = requests.recv_blocking().unwrap();
+            assert!(handoff.begin());
+            std::thread::sleep(Duration::from_millis(40));
+            handoff.decline();
+            drop(first);
+            requests
+        });
+        let next = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request,
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        assert!(next.owns_session && next.notice.is_none());
+        drop(closing.join().unwrap());
+
+        // 3. Working, then Handoff dropped without explicit decline (e.g.
+        // Editor unwind/drop) -> HandoffGuard declines with "closing" and the
+        // launcher acquires the lease once the owner exits.
+        let requests = next.requests.clone().unwrap();
+        let dropping = std::thread::spawn(move || {
+            let handoff = requests.recv_blocking().unwrap();
+            assert!(handoff.begin());
+            std::thread::sleep(Duration::from_millis(40));
+            drop(handoff);
+            drop(next);
+            requests
+        });
+        let recovered = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &request,
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        assert!(recovered.owns_session && recovered.notice.is_none());
+        drop(dropping.join().unwrap());
+    }
+
+    #[test]
+    fn working_crash_eof_past_forward_patience_recovers_and_takes_lease() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let endpoint = Endpoint::new(runtime.path(), "ceditor", settings);
+        let lock = try_lease(&endpoint.lock).unwrap().unwrap();
+        let listener = bind(&endpoint.socket).unwrap();
+
+        // Simulate a peer killed mid-open (SIGKILL): writes "working\n", stays
+        // alive past FORWARD_PATIENCE (but under OPEN_PATIENCE), then closes
+        // the socket with pure EOF (no "closing") and releases the flock.
+        let crashed_peer = std::thread::spawn(move || {
+            let (stream, _) = cagents::descriptor::accept(&listener).unwrap();
+            let _ = read_request(&stream).unwrap();
+            writeln!(&stream, "{WORKING}").unwrap();
+            std::thread::sleep(FAST_PATIENCE.forward + Duration::from_millis(40));
+            drop(stream);
+            drop(listener);
+            let _ = std::fs::remove_file(&endpoint.socket);
+            drop(lock);
+        });
+
+        let recovered = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &Request::new(Vec::new(), None),
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        assert!(
+            recovered.owns_session && recovered.notice.is_none(),
+            "crashed peer after working must let launcher recover the lease"
+        );
+        crashed_peer.join().unwrap();
+        drop(recovered);
+    }
+
+    #[test]
+    fn stuck_working_past_open_patience_opens_guest_without_double_waiting() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let first = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &Request::new(Vec::new(), None),
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        let requests = first.requests.clone().unwrap();
+
+        // A live UI dequeues and calls begin(), then never commits or declines.
+        let stuck = std::thread::spawn(move || {
+            let handoff = requests.recv_blocking().unwrap();
+            assert!(handoff.begin());
+            handoff
+        });
+
+        let started = Instant::now();
+        let guest = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &Request::new(Vec::new(), None),
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        let elapsed = started.elapsed();
+        assert!(!guest.owns_session);
+        assert!(
+            guest
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("didn't answer")),
+            "{:?}",
+            guest.notice
+        );
+        assert!(
+            elapsed < FAST_PATIENCE.open + FAST_PATIENCE.forward,
+            "should not wait a second OPEN_PATIENCE (elapsed={elapsed:?})"
+        );
+        let handoff = stuck.join().unwrap();
+        assert!(!handoff.commit());
+        drop(first);
+    }
+
+    #[test]
+    fn concurrent_launches_do_not_head_of_line_block_each_other() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let first = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &Request::new(Vec::new(), None),
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        let requests = first.requests.clone().unwrap();
+
+        let slow_request = Request::new(
+            vec![Target {
+                path: PathBuf::from("/project/slow.rs"),
+                line: None,
+            }],
+            None,
+        );
+        let fast_request = Request::new(
+            vec![Target {
+                path: PathBuf::from("/project/fast.rs"),
+                line: None,
+            }],
+            None,
+        );
+
+        let rt = runtime.path().to_path_buf();
+        let slow_req_clone = slow_request.clone();
+        let slow_client = std::thread::spawn(move || {
+            start_in_with_patience(
+                &rt,
+                "ceditor",
+                settings,
+                &slow_req_clone,
+                Mode::Join,
+                FAST_PATIENCE,
+            )
+        });
+
+        let slow_handoff = requests.recv_blocking().unwrap();
+        assert_eq!(slow_handoff.request, slow_request);
+        assert!(slow_handoff.begin());
+
+        // While the first handoff is still Working, a second launch arrives
+        // and commits immediately without waiting on the first.
+        let rt2 = runtime.path().to_path_buf();
+        let fast_req_clone = fast_request.clone();
+        let fast_client = std::thread::spawn(move || {
+            start_in_with_patience(
+                &rt2,
+                "ceditor",
+                settings,
+                &fast_req_clone,
+                Mode::Join,
+                FAST_PATIENCE,
+            )
+        });
+        let fast_handoff = requests.recv_blocking().unwrap();
+        assert_eq!(fast_handoff.request, fast_request);
+        assert!(fast_handoff.commit());
+        assert!(matches!(fast_client.join().unwrap(), Launch::Forwarded));
+
+        // Now finish the first handoff.
+        assert!(slow_handoff.commit());
+        assert!(matches!(slow_client.join().unwrap(), Launch::Forwarded));
+        drop(first);
+    }
+
+    #[test]
+    fn older_client_without_progress_flag_never_receives_working_line() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let first = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &Request::new(Vec::new(), None),
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        let requests = first.requests.clone().unwrap();
+        let endpoint = Endpoint::new(runtime.path(), "ceditor", settings);
+
+        let worker = std::thread::spawn(move || {
+            let handoff = requests.recv_blocking().unwrap();
+            assert!(!handoff.request.progress);
+            assert!(handoff.begin());
+            std::thread::sleep(Duration::from_millis(25));
+            assert!(handoff.commit());
+        });
+
+        let stream = cagents::descriptor::with_socket_address(&endpoint.socket, |address| {
+            cagents::descriptor::connect_settled(address)
+        })
+        .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (&stream)
+            .write_all(b"{\"version\":1,\"targets\":[],\"activation_token\":null}\n")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(&stream).read_line(&mut reply).unwrap();
+        assert_eq!(reply.trim_end(), "ok");
+        worker.join().unwrap();
+        drop(first);
+    }
+
+    #[test]
+    fn closing_the_channel_declines_new_connections_even_with_cloned_receivers() {
+        let runtime = runtime();
+        let settings = Path::new("/config/ceditor/settings.toml");
+        let first = run(start_in_with_patience(
+            runtime.path(),
+            "ceditor",
+            settings,
+            &Request::new(Vec::new(), None),
+            Mode::Join,
+            FAST_PATIENCE,
+        ));
+        let requests = first.requests.clone().unwrap();
+        let _extra_clone = requests.clone();
+        let endpoint = Endpoint::new(runtime.path(), "ceditor", settings);
+
+        requests.close();
+        let Err(ForwardFailure {
+            refusal: Refusal::Closing,
+            ..
+        }) = forward_with_patience(
+            &endpoint.socket,
+            &Request::new(Vec::new(), None),
+            FAST_PATIENCE,
+        )
+        else {
+            panic!("a closed channel must immediately reply closing");
+        };
+        drop(first);
     }
 }

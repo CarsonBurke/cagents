@@ -15,8 +15,16 @@ impl Editor {
         .and_then(|message| iced::Task::done(cosmic::Action::App(message)))
     }
 
+    fn allocate_launch_id(&mut self) -> u64 {
+        let id = self.next_launch_id;
+        self.next_launch_id = self.next_launch_id.wrapping_add(1).max(1);
+        id
+    }
+
     /// Raises the window, and opens what the launch named or brings forward
-    /// the tabs that already show it.
+    /// the tabs that already show it. The waiting launcher receives `"ok"`
+    /// only once its targets are synchronously placed in the tab strip, or
+    /// `"closing"` if this window starts closing before placement.
     pub(super) fn launch_requested(&mut self, handoff: Handoff) -> Task<Message> {
         let next = self.next_launch_request();
         // A window on its way out turns the launch down, and the launch
@@ -26,22 +34,68 @@ impl Editor {
             handoff.decline();
             return next;
         }
-        let request = handoff.accept();
-        let raise = self.raise_window(request.activation_token);
-        if request.targets.is_empty() {
+        if handoff.request.targets.is_empty() && !self.restoring_session {
+            if !handoff.commit() {
+                return next;
+            }
+            let raise = self.raise_window(handoff.request.activation_token);
             return Task::batch([next, raise]);
         }
+        if !handoff.begin() {
+            // The launcher already timed out or disconnected before we
+            // dequeued the request; drop it so no duplicate tabs open.
+            return next;
+        }
+        let raise = self.raise_window(handoff.request.activation_token.clone());
         if self.restoring_session {
             // Opened after the saved tabs, as they would have been.
-            self.deferred_launches.extend(request.targets);
+            self.deferred_handoffs.push(handoff);
             return Task::batch([next, raise]);
         }
+        let launch_id = self.allocate_launch_id();
+        let targets = handoff.request.targets.clone();
+        self.in_flight_launches.insert(launch_id, handoff);
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         Task::batch([
             next,
             raise,
-            Self::open_targets(request.targets, self.selection_epoch),
+            Self::open_launch_groups(vec![(Some(launch_id), targets)], self.selection_epoch),
         ])
+    }
+
+    /// Turns down every external launch that has not yet been placed into
+    /// tabs so waiting launchers receive `"closing"` instead of hanging or
+    /// being lost when the window exits.
+    pub(super) fn decline_pending_launches(&mut self) {
+        for handoff in std::mem::take(&mut self.deferred_handoffs) {
+            handoff.decline();
+        }
+        for (_, handoff) in self.in_flight_launches.drain() {
+            handoff.decline();
+        }
+    }
+
+    /// Closes the launch request channel at the point of no return on exit,
+    /// declining both pending handoffs and any requests still buffered in the
+    /// channel (even while `main` still holds its `Instance` receiver clone).
+    pub(super) fn close_launch_requests(&mut self) {
+        self.decline_pending_launches();
+        if let Some(requests) = self.launch_requests.take() {
+            requests.close();
+            while let Ok(handoff) = requests.try_recv() {
+                handoff.decline();
+            }
+        }
+    }
+
+    /// Leaves the closing state and resumes any deferred targets belonging to
+    /// this window.
+    pub(super) fn cancel_exit(&mut self) -> Task<Message> {
+        if std::mem::replace(&mut self.exiting, false) {
+            self.open_deferred_launches()
+        } else {
+            Task::none()
+        }
     }
 
     /// Brings the window forward: with the desktop's token on Wayland,
@@ -75,35 +129,80 @@ impl Editor {
             .collect()
     }
 
-    /// Resolves `targets` off the event loop, in order, sharing one snapshot
+    /// Resolves `groups` off the event loop, in order, sharing one snapshot
     /// per repository as a restored session does.
-    pub(super) fn open_targets(targets: Vec<Target>, selection_epoch: u64) -> Task<Message> {
+    pub(super) fn open_launch_groups(
+        groups: Vec<(Option<u64>, Vec<Target>)>,
+        selection_epoch: u64,
+    ) -> Task<Message> {
         cosmic::task::future(async move {
+            let ids: Vec<Option<u64>> = groups.iter().map(|(id, _)| *id).collect();
             let opened = tokio::task::spawn_blocking(move || {
                 let mut batch = OpenBatch::new(RepositoryService::system("git"));
-                Self::resolve_targets(&mut batch, targets)
+                groups
+                    .into_iter()
+                    .map(|(id, targets)| (id, Self::resolve_targets(&mut batch, targets)))
+                    .collect()
             })
             .await
-            .unwrap_or_else(|error| vec![(None, Err(error.to_string()))]);
+            .unwrap_or_else(|error| {
+                let message = error.to_string();
+                ids.into_iter()
+                    .map(|id| (id, vec![(None, Err(message.clone()))]))
+                    .collect()
+            });
             Message::LaunchOpened(selection_epoch, opened)
         })
     }
 
-    pub(super) fn launch_opened(&mut self, epoch: u64, opened: Launched) -> Task<Message> {
+    pub(super) fn launch_opened(
+        &mut self,
+        epoch: u64,
+        groups: Vec<(Option<u64>, Launched)>,
+    ) -> Task<Message> {
+        // Capture whether this batch is still the latest selection once before
+        // iterating: selecting an already-open tab in an earlier group bumps
+        // `self.selection_epoch` and must not demote later groups in the same
+        // batch to background opens.
+        let current = epoch == self.selection_epoch;
+        let mut tasks = Vec::new();
         let mut failures = Vec::new();
-        let task = if self.exiting {
-            // The window took this launch just before it began closing.
-            self.defer_launched(opened, &mut failures);
-            Task::none()
-        } else {
-            self.place_launched(epoch, opened, &mut failures)
-        };
+        for (launch_id, opened) in groups {
+            match launch_id {
+                Some(id) => {
+                    let Some(handoff) = self.in_flight_launches.remove(&id) else {
+                        // Already declined when closing started; discard any
+                        // stale results and errors.
+                        continue;
+                    };
+                    if self.exiting {
+                        handoff.decline();
+                        continue;
+                    }
+                    if !handoff.commit() {
+                        // Timed out or launcher disconnected; do not place
+                        // duplicate tabs.
+                        continue;
+                    }
+                    tasks.push(self.place_launched(current, opened, &mut failures));
+                }
+                None => {
+                    if self.exiting {
+                        // This window's own startup targets wait for a
+                        // cancelled close.
+                        self.defer_launched(opened, &mut failures);
+                    } else {
+                        tasks.push(self.place_launched(current, opened, &mut failures));
+                    }
+                }
+            }
+        }
         self.report_unopened(failures);
-        task
+        Task::batch(tasks)
     }
 
-    /// Keeps what a launch named for a cancelled close to open; see
-    /// [`Self::open_deferred_launches`].
+    /// Keeps what this window's own launch named for a cancelled close to open;
+    /// see [`Self::open_deferred_launches`].
     pub(super) fn defer_launched(&mut self, opened: Launched, failures: &mut Vec<String>) {
         for (line, result) in opened {
             match result {
@@ -120,14 +219,34 @@ impl Editor {
     }
 
     /// Opens what launches named while the window couldn't: while the saved
-    /// tabs were reopening, or while it was closing.
+    /// tabs were reopening, or while a close was in progress.
     pub(super) fn open_deferred_launches(&mut self) -> Task<Message> {
-        if self.restoring_session || self.exiting || self.deferred_launches.is_empty() {
+        if self.restoring_session || self.exiting {
             return Task::none();
         }
-        let deferred = std::mem::take(&mut self.deferred_launches);
+        let mut groups = Vec::new();
+        if !self.deferred_launches.is_empty() {
+            let deferred = std::mem::take(&mut self.deferred_launches);
+            groups.push((None, deferred));
+        }
+        for handoff in std::mem::take(&mut self.deferred_handoffs) {
+            if handoff.request.targets.is_empty() {
+                let _ = handoff.commit();
+                continue;
+            }
+            if !handoff.is_live() {
+                continue;
+            }
+            let launch_id = self.allocate_launch_id();
+            let targets = handoff.request.targets.clone();
+            self.in_flight_launches.insert(launch_id, handoff);
+            groups.push((Some(launch_id), targets));
+        }
+        if groups.is_empty() {
+            return Task::none();
+        }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
-        Self::open_targets(deferred, self.selection_epoch)
+        Self::open_launch_groups(groups, self.selection_epoch)
     }
 
     /// Opens each resolved target in a tab at the end of the strip, or
@@ -136,12 +255,12 @@ impl Editor {
     /// moved on since the launch or a prompt is waiting on them.
     pub(super) fn place_launched(
         &mut self,
-        epoch: u64,
+        current: bool,
         opened: Launched,
         failures: &mut Vec<String>,
     ) -> Task<Message> {
         let mut tasks = Vec::new();
-        let current = epoch == self.selection_epoch && !opened.is_empty();
+        let current = current && !opened.is_empty();
         if current {
             // The launch is what the reader asked for now; a palette or the
             // notices list left open would hide it.

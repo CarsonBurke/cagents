@@ -144,6 +144,9 @@ impl Application for Editor {
             saved_session,
             owns_session,
             launch_requests: flags.launch_requests,
+            next_launch_id: 1,
+            deferred_handoffs: Vec::new(),
+            in_flight_launches: HashMap::new(),
             deferred_launches: Vec::new(),
             notes_created: HashSet::new(),
             sidebar_open,
@@ -551,9 +554,11 @@ impl Application for Editor {
                 }
                 Message::SessionOpened(epoch, opened, launched) => {
                     if self.exiting {
-                        // The saved tabs are still saved; what was named
-                        // waits for a cancelled close.
+                        // The saved tabs are still saved; external launches
+                        // waiting on restore are declined while this window's
+                        // own targets wait for a cancelled close.
                         self.restoring_session = false;
+                        self.decline_pending_launches();
                         let mut failures = Vec::new();
                         self.defer_launched(launched, &mut failures);
                         self.report_unopened(failures);
@@ -572,13 +577,14 @@ impl Application for Editor {
                         }
                     }
                     self.restoring_session = false;
-                    tasks.push(self.place_launched(epoch, launched, &mut failures));
+                    let current = epoch == self.selection_epoch;
+                    tasks.push(self.place_launched(current, launched, &mut failures));
                     self.report_unopened(failures);
                     tasks.push(self.open_deferred_launches());
                     Task::batch(tasks)
                 }
                 Message::LaunchRequested(request) => self.launch_requested(request),
-                Message::LaunchOpened(epoch, opened) => self.launch_opened(epoch, opened),
+                Message::LaunchOpened(epoch, groups) => self.launch_opened(epoch, groups),
                 Message::OpenedAt(epoch, placement, Ok(opened)) => {
                     self.add_placed(epoch, placement, opened)
                 }
@@ -687,6 +693,7 @@ impl Application for Editor {
                     self.save_session_now();
                     if self.file_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
                         self.exiting = true;
+                        self.decline_pending_launches();
                         return Task::none();
                     }
                     self.file_dialog = None;
@@ -696,7 +703,11 @@ impl Application for Editor {
                     self.settings_open = false;
                     self.notices_open = false;
                     self.exiting = true;
-                    self.continue_exit()
+                    let task = self.continue_exit();
+                    if self.exiting {
+                        self.decline_pending_launches();
+                    }
+                    task
                 }
                 Message::SaveClose => {
                     let Some(card) = self.closing.filter(|id| {
@@ -773,10 +784,13 @@ impl Application for Editor {
                 Message::CancelClose => {
                     self.closing = None;
                     self.close_confirmed = false;
-                    self.exiting = false;
-                    Task::batch([self.resume_pending_files(), self.open_deferred_launches()])
+                    let deferred = self.cancel_exit();
+                    Task::batch([self.resume_pending_files(), deferred])
                 }
-                Message::Reaped => iced::exit().map(cosmic::Action::App),
+                Message::Reaped => {
+                    self.close_launch_requests();
+                    iced::exit().map(cosmic::Action::App)
+                }
                 Message::ResolvedDiffBasis { card, basis } => {
                     let task = self.tab_mut(card).map_or_else(Task::none, |tab| {
                         repository_task(
