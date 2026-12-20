@@ -66,7 +66,7 @@ const BUNDLED: &[&str] = &[
     // #7830: an owner changes its agent's model, effort and fast mode.
     "e837ae450bf90c88198f8cf83cbe05439da8096162706f73df5240b7e04cdc64",
     // #7828: agents open files in editor panes at a line.
-    "b4819b30604b3ef2b3c9c2765066c9a47144601c6ab7f155704ef717e2504b7d",
+    "114535c898dc9e0e5f5835430b8b351df81c7a3fb65dd146e424db465a4ba8ee",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

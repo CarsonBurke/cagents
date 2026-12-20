@@ -48,6 +48,8 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(root.join("secret.txt"), "outside\n").unwrap();
     std::os::unix::fs::symlink(root.join("secret.txt"), project.join("escape.txt")).unwrap();
+    // The project, as a link elsewhere names it.
+    std::os::unix::fs::symlink(&project, root.join("alias")).unwrap();
     let terminal = |program, arguments| {
         let recipe = LaunchRecipe {
             unset_environment: Default::default(),
@@ -232,6 +234,7 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
         (project.join("src/../../secret.txt"), outside),
         (project.join("src"), "is a folder"),
         (project.join("src/missing.rs"), "There is no file at"),
+        (root.join("alias/src/missing.rs"), "There is no file at"),
         ("src/lib.rs".into(), "absolute path"),
     ] {
         let message = refused(

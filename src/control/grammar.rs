@@ -949,7 +949,7 @@ pub enum PaneCommand {
     /// focusing it, scrolled to LINE. A file already open in an editor pane
     /// of the channel shows the line there instead.
     #[command(
-        after_help = "The file must be inside the channel's worktree. From the person's own shell outside a cagents terminal, name the channel with --channel; `cagents channel list` lists them."
+        after_help = "The file must be in the channel's project: its main checkout or one of its worktrees. From the person's own shell outside a cagents terminal, name the channel with --channel; `cagents channel list` lists them."
     )]
     Open {
         /// The file, relative to the current directory, with an optional
@@ -1002,7 +1002,10 @@ fn parse_file_target(value: &str) -> Result<FileTarget, String> {
     };
     let line = line
         .parse::<std::num::NonZeroU32>()
-        .map_err(|_| format!("line {line} doesn't exist; lines count from 1"))?;
+        .map_err(|_| match line.parse::<u32>() {
+            Ok(0) => format!("line {line} doesn't exist; lines count from 1"),
+            _ => format!("line {line} is too large to be a line of a file"),
+        })?;
     Ok(FileTarget {
         path: PathBuf::from(path),
         line: Some(line),

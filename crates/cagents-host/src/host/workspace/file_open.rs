@@ -332,13 +332,15 @@ fn confine(
     };
     let file = match std::fs::canonicalize(path) {
         Ok(file) => file,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && within(&lexically_normal(path)).is_some() =>
-        {
-            return Err(refused(format!(
-                "There is no file at {shown}. Check the path; a relative path is read from your current directory"
-            )));
+        // Inside the project, say what is wrong with the path.
+        Err(error) if within(&resolved_ancestors(path)).is_some() => {
+            return Err(refused(if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "There is no file at {shown}. Check the path; a relative path is read from your current directory"
+                )
+            } else {
+                format!("Can't read {shown}: {error}")
+            }));
         }
         Err(_) => return Err(outside()),
     };
@@ -358,6 +360,25 @@ fn confine(
         return Err(refused(format!("{shown} isn't a file an editor can open")));
     }
     Ok((file, checkout, relative))
+}
+
+/// `path` with its deepest existing ancestor resolved to its real path, and
+/// the rest, which doesn't resolve, appended by name, so a missing file in a
+/// project reached through a symbolic link is still seen as the project's.
+fn resolved_ancestors(path: &Path) -> PathBuf {
+    let normal = lexically_normal(path);
+    normal
+        .ancestors()
+        .find_map(|ancestor| {
+            let real = std::fs::canonicalize(ancestor).ok()?;
+            let rest = normal.strip_prefix(ancestor).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            })
+        })
+        .unwrap_or(normal)
 }
 
 /// `path` with its `.` and `..` components resolved by name alone.

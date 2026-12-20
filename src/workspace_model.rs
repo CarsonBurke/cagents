@@ -339,8 +339,9 @@ pub struct PaneMove {
 /// [`FILE_OPENS`](crate::terminal_ipc::FILE_OPENS).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOpen {
-    /// The file, absolute. The daemon opens it only inside the channel's
-    /// worktree, as its real path, past any symbolic link, lies.
+    /// The file, absolute. The daemon opens it only where its real path,
+    /// past any symbolic link, lies in a checkout of the channel's project:
+    /// its main checkout or one of its worktrees.
     pub path: PathBuf,
     /// The line to show, counted from 1.
     pub line: Option<u32>,
@@ -356,7 +357,7 @@ pub struct FileOpened {
     pub pane: views::Pane,
     /// The channel the pane is in.
     pub channel: ModelChannel,
-    /// The file, relative to the channel's worktree.
+    /// The file, relative to the checkout holding it, which the pane shows.
     pub path: PathBuf,
     /// The request opened a new pane, rather than showing the line in an
     /// editor pane that already showed the file.

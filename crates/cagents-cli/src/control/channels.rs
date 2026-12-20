@@ -247,7 +247,7 @@ pub(super) fn remove_agent_name(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running daemon is older than this command. Ask the person to restart cagents to update it",
+                "The running daemon is older than this command. Restart cagents to update it",
             )
         })?;
     let (command, which) = match target {
@@ -299,7 +299,9 @@ fn open_file(
         };
         format!("Opened {file}{at} in a pane {place}.")
     } else if let Some(line) = line {
-        format!("{file} was already open there; it now shows line {line}.")
+        format!(
+            "{file} was already open there; it goes to line {line} unless the user is typing in it."
+        )
     } else {
         format!("{file} was already open there.")
     };
@@ -461,7 +463,7 @@ fn versioned_refusal(error: ControlError) -> AppError {
     match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running daemon is older than this command. Ask the person to restart cagents to update it",
+            "The running daemon is older than this command. Restart cagents to update it",
         ),
         error => refusal(error),
     }
@@ -1562,6 +1564,10 @@ mod tests {
         assert!(parse(&["pane", "open", ""]).is_err());
         let error = parse(&["pane", "open", "a.rs:0"]).unwrap_err().to_string();
         assert!(error.contains("lines count from 1"), "{error}");
+        let error = parse(&["pane", "open", "a.rs:4294967296"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too large"), "{error}");
     }
 
     #[test]
@@ -1613,7 +1619,7 @@ mod tests {
         server.join().unwrap();
         assert_eq!(
             output.human,
-            "src/lib.rs was already open there; it now shows line 120."
+            "src/lib.rs was already open there; it goes to line 120 unless the user is typing in it."
         );
 
         let served = model.clone();
@@ -1637,7 +1643,7 @@ mod tests {
             |_| {
                 ServerMessage::Error(ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,
-                    "/etc/passwd leads to /etc/passwd, outside this channel's worktree /repo, so it can't open in a pane there. Open a file inside the worktree",
+                    "/etc/passwd isn't a file of this channel's project, so it can't open in a pane there. Open a file in the project or one of its worktrees",
                     false,
                 ))
             },
@@ -1653,6 +1659,10 @@ mod tests {
         drop(client);
         server.join().unwrap();
         assert_eq!(error.kind, "invalid_target");
-        assert!(error.message.contains("outside this channel's worktree"));
+        assert!(
+            error
+                .message
+                .contains("isn't a file of this channel's project")
+        );
     }
 }
