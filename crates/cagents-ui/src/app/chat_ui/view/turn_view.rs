@@ -271,7 +271,7 @@ impl Runtime {
             let (part, cached) = match placement {
                 // An item that draws nothing of its own, such as one still
                 // being prepared, is addressed by the row drawn before it.
-                Placement::Unplaced(item) => {
+                Placement::Unplaced(item) | Placement::Folded(item) => {
                     let id = scroll::item_id(&item.id);
                     match rows {
                         0 => leading.push(id),
@@ -364,7 +364,7 @@ impl Runtime {
                         Rhythm::Line
                     }
                 }
-                _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
+                _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 // Pictures are read as a whole, as one image is, and the
@@ -582,7 +582,7 @@ impl Runtime {
                 turn.prompt
                     .iter()
                     .filter_map(|&index| items.get(index))
-                    .for_each(|item| visit(Placement::Unplaced(item)));
+                    .for_each(|item| visit(Placement::Folded(item)));
                 turn.prompt.len()
             }
             _ => 0,
@@ -644,7 +644,7 @@ impl Runtime {
                     .iter()
                     .chain(&turn.prose[..answer])
                     .filter_map(|placed| items.get(placed.index))
-                    .for_each(|item| visit(Placement::Unplaced(item)));
+                    .for_each(|item| visit(Placement::Folded(item)));
                 answer
             }
             None => {

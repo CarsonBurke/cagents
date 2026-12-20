@@ -1017,6 +1017,9 @@ enum Placement<'a> {
     /// An item that draws no row of its own: a delivery or message still
     /// being prepared, or a step shown as a failure rather than on the strip.
     Unplaced(&'a chat::Item),
+    /// An item under a closed fold, out of view until the fold's line opens
+    /// it: addressed as an unplaced item is, but neither drawn nor selected.
+    Folded(&'a chat::Item),
 }
 
 /// About how tall a gallery of `pictures` is in a column `content_width`

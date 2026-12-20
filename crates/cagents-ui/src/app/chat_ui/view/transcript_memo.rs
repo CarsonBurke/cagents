@@ -539,7 +539,7 @@ impl Runtime {
 
         self.for_each_turn_part(turn, |placement| {
             let (part, cached) = match placement {
-                Placement::Unplaced(item) => {
+                Placement::Unplaced(item) | Placement::Folded(item) => {
                     let id = scroll::item_id(&item.id);
                     match rows {
                         0 => leading.push(id),
@@ -648,7 +648,7 @@ impl Runtime {
                         Rhythm::Line
                     }
                 }
-                _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
+                _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {

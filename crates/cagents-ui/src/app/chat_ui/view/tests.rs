@@ -17146,7 +17146,7 @@ fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
     let mut unplaced = Vec::new();
     rt1.for_each_turn_part(&rt1.turns[0], |placement| match placement {
         Placement::Row(part, _) => parts.push(part),
-        Placement::Unplaced(item) => unplaced.push(item.id.clone()),
+        Placement::Unplaced(item) | Placement::Folded(item) => unplaced.push(item.id.clone()),
     });
     assert_eq!(parts, vec![TurnPart::Steps, TurnPart::Edits]);
     assert!(

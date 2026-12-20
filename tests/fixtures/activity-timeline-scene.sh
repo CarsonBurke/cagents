@@ -22,7 +22,7 @@
 #   activity-dark-followed         after a follow-up message is answered, at
 #                                  the end: the first exchange's work folded
 #   activity-dark-followed-open    the same, with that fold opened in place
-#   activity-light-followed, activity-light-followed-top
+#   activity-light-followed
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -235,6 +235,3 @@ relaunch light
 # The app reopens the conversation it showed, at its end.
 sleep 3
 shot followed
-evidence drive scroll --at 400,400 v -- -60 >/dev/null
-sleep 1
-shot followed-top

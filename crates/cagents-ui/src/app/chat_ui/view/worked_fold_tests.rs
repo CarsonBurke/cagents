@@ -214,7 +214,8 @@ fn the_line_keeps_a_failure_in_view() {
     );
     assert_eq!(line.glyph(), Some(disclosure::Status::PartlyFailed));
     let drawn = texts(&runtime, &mut None);
-    assert!(shows(&drawn, "· 1 failed"), "{drawn:?}");
+    // Drawn at the end of the row, where a long summary cannot run it out.
+    assert!(drawn.iter().any(|text| text == "1 failed"), "{drawn:?}");
 }
 
 #[test]
@@ -328,20 +329,8 @@ fn the_time_reads_as_a_person_would_say_it() {
 fn what_another_agent_sends_folds_with_the_work_rather_than_ending_it() {
     // A helper's report is no message from the reader: the agent goes on
     // with the work it is part of, which is still one exchange.
-    let report = stamped(
-        "report",
-        chat::Role::User,
-        ItemContent::Delivery {
-            kind: chat::DeliveryKind::Report,
-            from: String::new(),
-            sender: String::new(),
-            summary: "Agent \"Survey\" finished".into(),
-            body: "Surveyed.".into(),
-        },
-        30_000,
-    );
     let mut items = exchange();
-    items.insert(6, report);
+    items.insert(6, report("report", "Surveyed.", 30_000));
     let (runtime, _handle) = prepared_runtime_for_test(&items);
     assert!(
         runtime.turns.iter().all(|turn| turn.fold.is_none()),
@@ -353,4 +342,156 @@ fn what_another_agent_sends_folds_with_the_work_rather_than_ending_it() {
     let key = fold_key(&runtime);
     runtime.toggle_fold(&key);
     assert!(rows(&runtime).contains(&"report".to_owned()));
+}
+
+fn report(id: &str, body: &str, at: u64) -> chat::Item {
+    stamped(
+        id,
+        chat::Role::User,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Report,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Agent \"Survey\" finished".into(),
+            body: body.into(),
+        },
+        at,
+    )
+}
+
+/// A runtime showing `items` while the agent is at work on them.
+fn working(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
+    let (mut runtime, handle) = prepared_runtime_for_test(items);
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    runtime.regroup();
+    (runtime, handle)
+}
+
+#[test]
+fn a_stopped_exchange_keeps_its_notice_and_says_so() {
+    let mut items = exchange();
+    items.pop();
+    items[5] = command("c3", chat::ToolStatus::Stopped, 20_000);
+    items.push(chat::stopped_notice("stop".into()));
+    items.push(asked("p2", "Try another way", 30_000));
+    items.push(says("a2", "Trying it.", 35_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "stop", "p2", "a2"]);
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(line.glyph(), Some(chat::ToolStatus::Stopped.into()));
+    assert_eq!(worked_line(line), "Worked for 20s · Ran 3 commands");
+}
+
+#[test]
+fn a_stop_after_a_failure_is_still_said() {
+    let mut items = exchange();
+    items.pop();
+    items[3] = command("c2", chat::ToolStatus::Failed, 3_000);
+    items[5] = command("c3", chat::ToolStatus::Stopped, 20_000);
+    items.push(asked("p2", "Try another way", 30_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(line.glyph(), Some(disclosure::Status::PartlyFailed));
+    assert!(
+        worked_line(line).ends_with("· 1 failed · stopped"),
+        "{}",
+        worked_line(line)
+    );
+}
+
+#[test]
+fn work_waiting_on_the_background_does_not_fold() {
+    let mut items = followed();
+    items[5] = command("c3", chat::ToolStatus::Waiting, 20_000);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+}
+
+#[test]
+fn what_follows_an_answer_stays_in_view_with_it() {
+    // The agent answered, then a helper's report came in and it went on.
+    let mut items = exchange();
+    items.push(report("report", "Surveyed the suite.", 66_000));
+    items.push(command("c4", chat::ToolStatus::Succeeded, 67_000));
+    items.push(asked("p2", "Thanks", 70_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "report", "c4", "p2"]);
+}
+
+#[test]
+fn a_message_sent_while_the_agent_works_does_not_fold_its_work() {
+    // The reader steered the work in progress before the agent answered.
+    let mut items = exchange();
+    items.truncate(6);
+    items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(command("c4", chat::ToolStatus::Succeeded, 22_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    // Once the agent is done, it was a turn of its own like any other.
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn an_answered_exchange_folds_as_soon_as_the_reader_moves_on() {
+    // The reader, at the end of the answer, sent the next message; the
+    // agent's work on it does not hold the answered exchange open.
+    let mut items = followed();
+    items.pop();
+    items.push(command("c4", chat::ToolStatus::Running, 71_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn a_selection_takes_the_answer_but_not_the_work_folded_above_it() {
+    let selected = |runtime: &Runtime| {
+        runtime
+            .selection_source()
+            .build(None)
+            .search_blocks()
+            .into_iter()
+            .map(|(_, text)| text.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let (mut runtime, _handle) = prepared_runtime_for_test(&followed());
+    let text = selected(&runtime);
+    assert!(text.contains("the reader now waits on a barrier"), "{text}");
+    assert!(!text.contains("retrying with a barrier"), "{text}");
+    let key = fold_key(&runtime);
+    runtime.toggle_fold(&key);
+    assert!(selected(&runtime).contains("retrying with a barrier"));
+}
+
+#[test]
+fn find_opens_a_fold_on_a_match_in_another_agents_message_beneath_it() {
+    let mut items = exchange();
+    items.insert(6, report("report", "Surveyed the flaky suite.", 30_000));
+    items.push(asked("p2", "Thanks", 70_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    let target = runtime.target;
+    let key = fold_key(&runtime);
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "Surveyed".into(),
+    ));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.opened.get(&key), Some(&true), "find opened it");
 }

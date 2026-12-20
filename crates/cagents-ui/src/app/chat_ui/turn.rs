@@ -170,18 +170,21 @@ pub(super) struct FoldLine {
     /// From the prompt to the answer, or to the end of the work where there
     /// is no answer; `None` without stamps for both.
     pub(super) worked: Option<u64>,
-    /// The work counted by kind, as a group's line counts its steps, and
-    /// what failed or was refused: "Edited 2 files, ran 9 commands · 1
-    /// failed". Empty where the work was all narration.
+    /// The work counted by kind, as a group's line counts its steps: "Edited
+    /// 2 files, ran 9 commands". Empty where the work was all narration.
     pub(super) summary: String,
     steps: usize,
     failed: usize,
     denied: usize,
+    /// How the work ended where it did not simply finish: stopped, or ended
+    /// without a word on how.
+    outcome: Option<ToolStatus>,
 }
 
 impl FoldLine {
     /// The fold's mark, by the rule a group's follows: a failure is never
-    /// hidden, and the full error mark is kept for work that all failed.
+    /// hidden, and the full error mark is kept for work that all failed; a
+    /// refusal is not hidden behind success, nor a stop behind finished steps.
     pub(super) fn glyph(&self) -> Option<Status> {
         if self.failed > 0 {
             return Some(if self.failed + self.denied >= self.steps {
@@ -193,7 +196,43 @@ impl FoldLine {
         if self.denied > 0 {
             return Some(ToolStatus::Denied.into());
         }
+        if let Some(outcome) = self.outcome {
+            return Some(outcome.into());
+        }
         (self.steps > 0).then(|| ToolStatus::Succeeded.into())
+    }
+
+    /// How the work went, where the mark alone does not say it: how many of
+    /// several steps failed or were refused, then a stop or an end, as "1
+    /// failed · stopped". Drawn apart from the summary, so a long summary
+    /// never runs it out of the row.
+    pub(super) fn state(&self) -> Option<String> {
+        let counted = |count: usize, word: &str| match count {
+            0 => None,
+            count if count >= self.steps && self.steps > 1 => Some(format!("all {word}")),
+            count => Some(format!("{count} {word}")),
+        };
+        let ending = match self.outcome {
+            Some(outcome) if self.glyph() != Some(outcome.into()) => match outcome {
+                ToolStatus::Stopped => Some("stopped".to_owned()),
+                ToolStatus::Ended => Some("ended".to_owned()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let counts: Vec<String> = [
+            counted(self.failed, "failed"),
+            counted(self.denied, "denied"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let parts: Vec<String> = (!counts.is_empty())
+            .then(|| counts.join(", "))
+            .into_iter()
+            .chain(ending)
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 
@@ -1251,9 +1290,12 @@ pub(super) fn group<'c, T: Borrow<Item>>(
 /// after it, up to the next such group. It folds only once that next message
 /// exists, which is when the reader has moved on from it, and only when there
 /// is more than a single row to fold: a group's line alone already says as
-/// much as the fold's would. Work still under way never folds. What other
-/// agents send, such as a helper's report, opens a group but not an
-/// exchange: the agent goes on with the work it is part of, and folds with it.
+/// much as the fold's would. Work still under way never folds, nor work
+/// waiting on the background, nor, while the agent works, unanswered work
+/// its newest message followed: a message sent before the answer steers the
+/// work in progress rather than leaving it behind. What other agents send, such as
+/// a helper's report, opens a group but not an exchange: the agent goes on
+/// with the work it is part of, and folds with it.
 fn fold_exchanges<'c, T: Borrow<Item>>(
     turns: &mut [Turn],
     items: &[T],
@@ -1270,29 +1312,39 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         })
         .map(|(at, _)| at)
         .collect();
+    let newest = presented.working().then(|| heads.last().copied()).flatten();
     for pair in heads.windows(2) {
         let exchange = &turns[pair[0]..pair[1]];
-        if exchange.iter().any(|turn| turn.running || turn.live) {
+        if exchange
+            .iter()
+            .any(|turn| turn.running || turn.live || turn.outcome == Some(ToolStatus::Waiting))
+        {
             continue;
         }
-        let last = exchange.len() - 1;
-        // The answer is the last group's prose from its first words to the
-        // reader; the narration, thoughts and cards before them are work.
-        let answer = exchange[last]
-            .prose
-            .iter()
-            .position(|placed| placed.slot == Slot::Prose);
-        let folded_rows: usize = exchange
+        let (answering, shown) = answer_of(exchange, items);
+        // The answer, where the agent gave one, as against what the harness
+        // said at the end.
+        let answer = shown
+            .and_then(|shown| exchange[answering].prose.get(shown))
+            .filter(|placed| placed.slot == Slot::Prose);
+        // Unanswered work the newest message followed, while the agent
+        // works, is work that message steered rather than left behind.
+        if answer.is_none() && Some(pair[1]) == newest {
+            continue;
+        }
+        let folded = &exchange[..=answering];
+        // Prose of the answering group before what stays in view is work.
+        let worked_prose = |at: usize, turn: &Turn| match shown {
+            Some(shown) if at == answering => shown,
+            _ => turn.prose.len(),
+        };
+        let folded_rows: usize = folded
             .iter()
             .enumerate()
             .map(|(at, turn)| {
-                let prose = match (at == last, answer) {
-                    (true, Some(answer)) => answer,
-                    _ => turn.prose.len(),
-                };
                 // What another agent sent folds with the work it is part of.
                 let delivered = if at == 0 { 0 } else { turn.prompt.len() };
-                delivered + usize::from(!turn.steps.is_empty()) + prose
+                delivered + usize::from(!turn.steps.is_empty()) + worked_prose(at, turn)
             })
             .sum();
         if folded_rows < 2 {
@@ -1300,64 +1352,95 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         }
         // The steps counted by kind, with the cards among the prose that
         // started or messaged other agents, which are work too.
-        let work: Vec<Placed> = exchange
+        let work: Vec<Placed> = folded
             .iter()
             .enumerate()
             .flat_map(|(at, turn)| {
-                let cards = turn.prose[..match (at == last, answer) {
-                    (true, Some(answer)) => answer,
-                    _ => turn.prose.len(),
-                }]
+                let cards = turn.prose[..worked_prose(at, turn)]
                     .iter()
                     .filter(|placed| placed.slot == Slot::Card);
                 turn.work().chain(cards).copied()
             })
             .collect();
-        let failed = exchange.iter().map(|turn| turn.failed).sum::<usize>();
-        let denied = exchange.iter().map(|turn| turn.denied).sum::<usize>();
-        let mut summary = match work.as_slice() {
-            [] => String::new(),
-            steps => summarize_steps(steps, items, presented, failed + denied > 0, false)
-                .unwrap_or_else(|| match steps.len() {
-                    1 => "1 step".to_owned(),
-                    count => format!("{count} steps"),
-                }),
-        };
-        let counted = |count: usize, word: &str| match count {
-            0 => None,
-            count if count >= work.len() && work.len() > 1 => Some(format!("all {word}")),
-            count => Some(format!("{count} {word}")),
-        };
-        let counts: Vec<String> = [counted(failed, "failed"), counted(denied, "denied")]
-            .into_iter()
-            .flatten()
-            .collect();
-        if !counts.is_empty() {
-            summary.push_str(" · ");
-            summary.push_str(&counts.join(", "));
-        }
-        let start = exchange[0].span.start;
-        let end = match answer.and_then(|answer| exchange[last].prose.get(answer)) {
-            Some(placed) => Span::of(items[placed.index].borrow()).start,
-            None => exchange.iter().filter_map(|turn| turn.span.end).max(),
-        };
-        let line = FoldLine {
-            worked: start.zip(end).map(|(start, end)| end.saturating_sub(start)),
-            summary,
+        let failed = folded.iter().map(|turn| turn.failed).sum::<usize>();
+        let denied = folded.iter().map(|turn| turn.denied).sum::<usize>();
+        // How the work ended where it did not simply finish: stopped, or
+        // ended without a word on how.
+        let outcome = folded
+            .iter()
+            .rev()
+            .find_map(|turn| turn.outcome)
+            .filter(|outcome| matches!(outcome, ToolStatus::Stopped | ToolStatus::Ended));
+        let mut line = FoldLine {
+            worked: None,
+            summary: match work.as_slice() {
+                [] => String::new(),
+                steps => summarize_steps(steps, items, presented, failed + denied > 0, false)
+                    .unwrap_or_else(|| match steps.len() {
+                        1 => "1 step".to_owned(),
+                        count => format!("{count} steps"),
+                    }),
+            },
             steps: work.len(),
             failed,
             denied,
+            outcome,
         };
-        let key = fold_key(&exchange[0].key);
+        // From the prompt to the answer, or to the last of the work.
+        let end = answer
+            .and_then(|placed| Span::of(items[placed.index].borrow()).start)
+            .or_else(|| folded.iter().filter_map(|turn| turn.span.end).max());
+        line.worked = folded[0]
+            .span
+            .start
+            .zip(end)
+            .map(|(start, end)| end.saturating_sub(start));
+        let key = fold_key(&folded[0].key);
         let mut line = Some(line);
-        for (at, turn) in turns[pair[0]..pair[1]].iter_mut().enumerate() {
+        for (at, turn) in turns[pair[0]..=pair[0] + answering].iter_mut().enumerate() {
             turn.fold = Some(Fold {
                 key: key.clone(),
                 line: line.take(),
-                answer: if at == last { answer } else { None },
+                answer: if at == answering { shown } else { None },
             });
         }
     }
+}
+
+/// Which of an exchange's groups holds the agent's answer, and where among
+/// its prose what stays in view from it starts; the groups after it, if
+/// any, stay in view whole.
+///
+/// The answer is the last group's prose from its first words to the reader.
+/// Where messages from other agents came in after the agent had answered,
+/// opening groups of their own, the answer is the words before them, and
+/// what followed stays in view: it came after the answer, not before it.
+/// Without an answer, as where the reader stopped the work, what the
+/// harness said at the end, such as that the turn was stopped, stays.
+fn answer_of<T: Borrow<Item>>(exchange: &[Turn], items: &[T]) -> (usize, Option<usize>) {
+    let first_words = |turn: &Turn| {
+        turn.prose
+            .iter()
+            .position(|placed| placed.slot == Slot::Prose)
+    };
+    let last = exchange.len() - 1;
+    for at in (0..exchange.len()).rev() {
+        if let Some(answer) = first_words(&exchange[at]) {
+            // The group after it, if there is one, began with another
+            // agent's message, which is what a later group's prompt is.
+            if at == last || !exchange[at + 1].prompt.is_empty() {
+                return (at, Some(answer));
+            }
+            break;
+        }
+    }
+    let prose = &exchange[last].prose;
+    let notices = prose
+        .iter()
+        .rev()
+        .take_while(|placed| items[placed.index].borrow().role == Role::System)
+        .count();
+    (last, (notices > 0).then(|| prose.len() - notices))
 }
 
 /// Streaming prose changes its body without changing placement or a group's

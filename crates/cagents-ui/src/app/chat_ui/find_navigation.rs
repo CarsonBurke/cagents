@@ -1104,12 +1104,9 @@ impl Runtime {
         let turn = self.turns.iter().find(|turn| turn.key == key)?;
         let fold = self.closed_fold(turn)?;
         let items = &self.snapshot.items;
-        let folded = turn
-            .steps
-            .iter()
-            .chain(&turn.prose)
-            .filter(|placed| self.folded_away(turn, placed.index))
-            .filter_map(|placed| items.get(placed.index))
+        let folded = self
+            .folded_items(turn)
+            .filter_map(|index| items.get(index))
             .map(|item| item.id.as_str())
             .collect::<HashSet<_>>();
         plans
