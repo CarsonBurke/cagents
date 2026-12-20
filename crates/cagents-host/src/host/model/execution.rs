@@ -3004,6 +3004,77 @@ impl Registry {
         Ok(())
     }
 
+    /// Updates an open agent's recorded `spec.model` and `spec.reasoning_effort`
+    /// so `agent status`, `agent list`, parent child summaries, and spec-based
+    /// relaunches stay in step with `agent set` and model-picker changes.
+    /// Returns `Ok(true)` when the stored record changed.
+    pub(crate) fn update_agent_settings(
+        &mut self,
+        id: AgentId,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some((raw, closed)): Option<(String, i64)> = tx
+            .query_row(
+                "SELECT record, closed FROM agents WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        if closed != 0 {
+            return Ok(false);
+        }
+        let mut agent: Agent = decode(&raw)?;
+        if agent.closed
+            || (agent.spec.model == model && agent.spec.reasoning_effort == reasoning_effort)
+        {
+            return Ok(false);
+        }
+        agent.spec.model = model;
+        agent.spec.reasoning_effort = reasoning_effort;
+        Self::save_agent_console(&tx, &agent)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Updates the open agent bound to `session_id` (if any), normalizing the
+    /// recorded model with `normalize` using the agent's provider.
+    pub(crate) fn update_agent_settings_for_session(
+        &mut self,
+        session_id: crate::model::TerminalId,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        normalize: impl FnOnce(Provider, Option<String>) -> Option<String>,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(mut agent) = agent_for_session_in(&tx, session_id)? else {
+            return Ok(false);
+        };
+        if agent.closed {
+            return Ok(false);
+        }
+        let model = normalize(agent.spec.provider, model);
+        if agent.spec.model == model && agent.spec.reasoning_effort == reasoning_effort {
+            return Ok(false);
+        }
+        agent.spec.model = model;
+        agent.spec.reasoning_effort = reasoning_effort;
+        Self::save_agent_console(&tx, &agent)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     pub(crate) fn retained_agent_authority_source(
         &self,
         id: crate::model::TerminalId,
