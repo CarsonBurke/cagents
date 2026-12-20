@@ -162,7 +162,7 @@ impl Runtime {
 
     // Provider descriptions can contain a whole prompt. Keep status controls
     // compact while the full transcript remains available on selection.
-    pub(in crate::app::chat_ui) fn short_description(raw: &str, limit: usize) -> String {
+    pub(in crate::app) fn short_description(raw: &str, limit: usize) -> String {
         let mut chars = raw.chars();
         let text: String = chars.by_ref().take(limit).collect();
         if chars.next().is_some() {
@@ -2800,8 +2800,10 @@ impl Runtime {
                                     } else {
                                         RequestSurface::Transcript
                                     };
+                                    let answer_context = self.answer_context();
                                     request_view(
                                         self.target,
+                                        &answer_context,
                                         request,
                                         &self.answers,
                                         self.plans.get(&request.id).map(|plan| PlanView {

@@ -2719,7 +2719,7 @@ fn primary_answer(request: &chat::Request) -> Option<&chat::Choice> {
 
 /// Whether the reader has said what a plan should change, which only
 /// keeping it planning sends: approving it then would drop what they wrote.
-fn plan_revised(request: &chat::Request, answers: &Answers) -> bool {
+pub(super) fn plan_revised(request: &chat::Request, answers: &Answers) -> bool {
     request.kind == chat::RequestKind::Plan
         && request.fields.iter().any(|field| {
             answers
@@ -3042,12 +3042,22 @@ impl Cagents {
                         self.settings.ui_scale,
                     ),
                 );
+                let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+                if let Some(triage_bar) =
+                    self.decision_triage_bar(card, runtime, trailing_clearance)
+                {
+                    layers.push(triage_bar);
+                }
                 if !runtime.closed_elsewhere
                     && let Some(recovery) = self.account_recovery_controls(card)
                 {
-                    widget::column::with_children(vec![recovery, view]).into()
-                } else {
+                    layers.push(recovery);
+                }
+                if layers.is_empty() {
                     view
+                } else {
+                    layers.push(view);
+                    widget::column::with_children(layers).into()
                 }
             }
             _ => widget::row::with_children(vec![
@@ -3659,6 +3669,7 @@ pub(super) type Answers = HashMap<(String, String), Vec<String>>;
 /// Shift+Enter starts a new line.
 fn feedback_view<'a>(
     target: Target,
+    context: &AnswerContext,
     request: &'a chat::Request,
     field: &'a chat::Field,
     plan: &PlanView<'a>,
@@ -3683,11 +3694,13 @@ fn feedback_view<'a>(
     let keep = keep_planning(request)
         .filter(|_| available && plan_revised(request, answers))
         .map(|choice| {
-            action(Action::Answer(
+            action(Action::Answer(Box::new(AnswerSubmission {
                 target,
-                request.id.clone(),
-                choice.id.clone(),
-            ))
+                host: context.host.clone(),
+                session: context.session,
+                request: request.clone(),
+                action: choice.id.clone(),
+            })))
         });
     let enter_sends = plan.enter_sends;
     let lines = plan.feedback.line_count().clamp(2, 6) as f32;
@@ -3757,6 +3770,7 @@ fn feedback_sends(press: &text_editor::KeyPress, enter_sends: bool) -> bool {
 /// one of them, and dropping the box would discard an answer it supports.
 fn field_view<'a>(
     target: Target,
+    context: &AnswerContext,
     request: &'a chat::Request,
     field: &'a chat::Field,
     answers: &'a Answers,
@@ -3903,11 +3917,13 @@ fn field_view<'a>(
                             && (request.kind != chat::RequestKind::Plan || !typed.trim().is_empty())
                     })
                     .map(|choice| {
-                        let answer = action(Action::Answer(
+                        let answer = action(Action::Answer(Box::new(AnswerSubmission {
                             target,
-                            request.id.clone(),
-                            choice.id.clone(),
-                        ));
+                            host: context.host.clone(),
+                            session: context.session,
+                            request: request.clone(),
+                            action: choice.id.clone(),
+                        })));
                         move |_: String| answer.clone()
                     }),
             )
@@ -4115,6 +4131,7 @@ fn composer_status_bar_menu(
 /// choice; a broader session approval follows the one-time approval.
 fn answers_view<'a>(
     target: Target,
+    context: &AnswerContext,
     request: &'a chat::Request,
     answers: &Answers,
     available: bool,
@@ -4145,11 +4162,15 @@ fn answers_view<'a>(
             .into_iter()
             .map(|choice| {
                 let dropped = revised && chat::plan_approval_mode(&choice.id).is_some();
-                let message = (available && !dropped).then_some(action(Action::Answer(
-                    target,
-                    request.id.clone(),
-                    choice.id.clone(),
-                )));
+                let message = (available && !dropped).then_some(action(Action::Answer(Box::new(
+                    AnswerSubmission {
+                        target,
+                        host: context.host.clone(),
+                        session: context.session,
+                        request: request.clone(),
+                        action: choice.id.clone(),
+                    },
+                ))));
                 let control = if primary == Some(&choice.id) {
                     crate::ui_controls::button::primary(choice.label.as_str())
                 } else {

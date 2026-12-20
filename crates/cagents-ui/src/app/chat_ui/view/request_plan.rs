@@ -24,8 +24,10 @@ pub(in crate::app::chat_ui) enum RequestSurface {
     Permissions,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::app::chat_ui) fn request_view<'a>(
     target: Target,
+    answer_context: &AnswerContext,
     request: &'a chat::Request,
     answers: &'a Answers,
     plan: Option<PlanView<'a>>,
@@ -102,10 +104,16 @@ pub(in crate::app::chat_ui) fn request_view<'a>(
         .filter(|field| field.id != chat::DENIAL_NOTE)
     {
         rows.push(match &plan {
-            Some(plan) if request.kind == chat::RequestKind::Plan => {
-                feedback_view(target, request, field, plan, answers, available)
-            }
-            _ => field_view(target, request, field, answers, available),
+            Some(plan) if request.kind == chat::RequestKind::Plan => feedback_view(
+                target,
+                answer_context,
+                request,
+                field,
+                plan,
+                answers,
+                available,
+            ),
+            _ => field_view(target, answer_context, request, field, answers, available),
         });
     }
     for (label, uri) in artifacts::links(request) {
@@ -118,7 +126,14 @@ pub(in crate::app::chat_ui) fn request_view<'a>(
             uri,
         ));
     }
-    rows.push(answers_view(target, request, answers, available, surface));
+    rows.push(answers_view(
+        target,
+        answer_context,
+        request,
+        answers,
+        available,
+        surface,
+    ));
     if let Some(note) = prompt_answering {
         rows.push(prompt_answering_view(target, note));
     }

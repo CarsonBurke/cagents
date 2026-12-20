@@ -249,6 +249,7 @@ impl Cagents {
             return self.take_chat_account_usage(target);
         }
         let needs_name = self.channel_needs_name(target.card);
+        let card_activity = self.sidebar_state.card_activity(target.card);
         if let Some(runtime) = self.chat_ui.parked.get_mut(&target.card)
             && runtime.target == target
         {
@@ -305,7 +306,7 @@ impl Cagents {
         runtime.refresh_session();
         let lost = matches!(wake, Wake::Disconnected(_));
         match wake {
-            Wake::ExitedQueue(..) | Wake::CompletedQueue { .. } => return Task::none(),
+            Wake::ExitedQueue(..) | Wake::CompletedQueue { .. } => Task::none(),
             Wake::Changed => {
                 let before = Arc::clone(&runtime.snapshot);
                 let previous_limit = runtime.failure_ui.limit_occurrence;
@@ -388,6 +389,7 @@ impl Cagents {
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
+                let hydrated = runtime.is_hydrated_live();
                 let snapshot = handle.snapshot();
                 // Pane names use the same bounded observation cache as
                 // channel names, including secondary conversations. Only
@@ -397,7 +399,14 @@ impl Cagents {
                 if needs_name && let Some((name, source)) = observed_name {
                     self.publish_observed_channel_name(target, name, source);
                 }
+                self.decision_inbox.clear_disconnected(session.id);
+                self.decision_inbox.note_requests_observed(
+                    session.id,
+                    &snapshot.requests,
+                    hydrated,
+                );
                 self.observe_agent_activity_for_card(target.card, Some(activity));
+                self.sync_decision_inbox_summary();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
@@ -414,7 +423,7 @@ impl Cagents {
                 drop(rest_part);
                 let _tasks_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
-                return Task::batch([
+                Task::batch([
                     self.observe_update_resume_advance(target.card),
                     settled,
                     refresh_limits,
@@ -436,13 +445,13 @@ impl Cagents {
                         self.dispatch_idle_resume(target, pending)
                     }),
                     fork.map_or_else(Task::none, |session| self.place_chat_fork(target, session)),
-                ]);
+                ])
             }
             Wake::Observed => {
                 handle.take_observed();
                 let session = runtime.session.clone();
                 self.commit_chat_session(target.card, session);
-                return Task::none();
+                Task::none()
             }
             // A hidden conversation learns of its limit this way too,
             // without reading its transcript.
@@ -451,34 +460,36 @@ impl Cagents {
                 let limited = runtime.usage_limit.is_some();
                 let reported_limit = limited && previous != runtime.usage_limit;
                 self.sidebar_state.set_card_limited(target.card, limited);
-                return if reported_limit {
+                if reported_limit {
                     self.refresh_alternates_for_limit(target)
                 } else {
                     Task::none()
-                };
+                }
             }
             // A hidden conversation's row learns this way that it
             // will run again by itself, without its transcript.
             Wake::Schedule => {
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
-                return Task::none();
+                Task::none()
             }
             // A card's turn is drawn again only for what its
             // fingerprint holds, which counts the addresses.
             Wake::AgentAddresses => {
                 runtime.set_agent_addresses(handle.agent_addresses());
-                return Task::none();
+                Task::none()
             }
             Wake::Activity => {
                 let activity = runtime.observed_activity(handle.take_activity());
                 let session = runtime.session.clone();
+                self.decision_inbox.clear_disconnected(session.id);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_activity_for_card(target.card, Some(activity));
-                return Task::none();
+                self.sync_decision_inbox_summary();
+                Task::none()
             }
             // Taken above, for a parked conversation too.
-            Wake::AccountUsage => return Task::none(),
+            Wake::AccountUsage => Task::none(),
             Wake::Disconnected(error) => {
                 // The reader can accept the first message before its
                 // command callback reaches the UI. Preserve that
@@ -494,21 +505,33 @@ impl Cagents {
                 runtime
                     .idle_resume
                     .take_if(|(attempt_target, _)| *attempt_target == target);
+                let pending_before_disconnect =
+                    super::super::decision_inbox::pending_activity_before_disconnect(
+                        runtime,
+                        card_activity,
+                    );
                 runtime.set_disconnected(true);
                 runtime.error = Some(error);
                 runtime.side_question_lost();
+                let session = runtime.session.clone();
+                self.decision_inbox.note_disconnected(
+                    target.card,
+                    session.id,
+                    pending_before_disconnect,
+                );
+                self.commit_chat_session(target.card, session);
+                self.observe_agent_activity_for_card(target.card, None);
+                self.sync_decision_inbox_summary();
+                if lost {
+                    // Nobody has to find this pane's Reconnect: the window
+                    // tries the connection again by itself.
+                    self.chat_connection_lost(target.card, Instant::now())
+                } else {
+                    Task::none()
+                }
             }
-            Wake::SideAnswer(_) => return Task::none(),
+            Wake::SideAnswer(_) => Task::none(),
         }
-        let session = runtime.session.clone();
-        self.commit_chat_session(target.card, session);
-        self.observe_agent_activity_for_card(target.card, None);
-        if lost {
-            // Nobody has to find this pane's Reconnect: the window
-            // tries the connection again by itself.
-            return self.chat_connection_lost(target.card, Instant::now());
-        }
-        Task::none()
     }
 
     pub(super) fn handle_chat_submit(&mut self, target: Target, mode: PromptMode) -> Task<Message> {

@@ -162,9 +162,11 @@ impl SidebarState {
         if self.nav.filter == filter
             && self.nav.retained_attention.is_empty()
             && !self.nav.list_hold.is_held()
+            && self.held_decision_bar.is_none()
         {
             return;
         }
+        self.held_decision_bar = None;
         let nav = &mut *self.nav;
         nav.retained_attention.clear();
         nav.list_hold.release();
@@ -176,12 +178,17 @@ impl SidebarState {
     /// leaving lets the list settle.
     pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
         if !over {
+            self.held_decision_bar = None;
             if self.nav.list_hold.is_held() {
                 self.nav.list_hold.release();
             }
         } else if !self.nav.list_hold.is_held() && !model.projects.is_empty() {
             // A list still loading holds nothing worth keeping; the pointer's
             // next move over the loaded list takes the hold.
+            self.held_decision_bar = Some(HeldDecisionBar {
+                shown: self.decisions.pending > 0 || self.decisions.needs_refresh > 0,
+                has_caption: self.decisions.needs_refresh > 0,
+            });
             let hold = ListHold::capture(model, self, compact);
             self.nav.list_hold.take(hold);
         }
@@ -225,6 +232,7 @@ impl SidebarState {
     /// Lets the list settle without the pointer leaving it, as when it is
     /// hidden or replaced: a list no longer drawn hears no pointer leave.
     pub fn release_list_hold(&mut self) {
+        self.held_decision_bar = None;
         if self.nav.list_hold.is_held() {
             self.nav.list_hold.release();
         }
@@ -925,6 +933,30 @@ impl SidebarState {
 
     pub fn automation_attention(&self) -> usize {
         self.automation_attention
+    }
+
+    /// Sets how many distinct current-host conversations await a decision.
+    /// Returns whether the summary changed.
+    pub fn set_decisions(&mut self, summary: DecisionSummary) -> bool {
+        std::mem::replace(&mut self.decisions, summary) != summary
+    }
+
+    pub fn decisions(&self) -> DecisionSummary {
+        self.decisions
+    }
+
+    pub(super) fn shows_decision_bar(&self) -> bool {
+        if self.nav.filter != SidebarFilter::Attention {
+            return false;
+        }
+        match self.held_decision_bar {
+            Some(held) => held.shown,
+            None => self.decisions.pending > 0 || self.decisions.needs_refresh > 0,
+        }
+    }
+
+    pub(super) fn held_decision_bar(&self) -> Option<HeldDecisionBar> {
+        self.held_decision_bar
     }
 
     pub fn set_update_concerns(&mut self, concerns: BTreeMap<CardId, UpdateConcern>) -> bool {
@@ -2226,6 +2258,7 @@ impl SidebarState {
             | SidebarAction::OpenSettings
             | SidebarAction::OpenAutomations
             | SidebarAction::OpenWork
+            | SidebarAction::NextDecision
             | SidebarAction::Stage { .. }
             | SidebarAction::ContinueOperation { .. }
             | SidebarAction::SkipOperation { .. }

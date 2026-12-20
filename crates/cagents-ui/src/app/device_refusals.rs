@@ -192,6 +192,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenSettings
         | A::OpenAutomations
         | A::OpenWork
+        | A::NextDecision
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
         | A::CancelGitConfirmation

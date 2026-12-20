@@ -81,6 +81,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::OpenSettings
         | SidebarAction::OpenAutomations
         | SidebarAction::OpenWork
+        | SidebarAction::NextDecision
         | SidebarAction::OpenRepositoryPicker
         | SidebarAction::NewChannel { .. }
         | SidebarAction::RenameChannel(_)

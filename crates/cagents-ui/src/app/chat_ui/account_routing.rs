@@ -1960,18 +1960,26 @@ impl Cagents {
         card: CardId,
         refused: Option<&chat::StartFailure>,
     ) {
+        let card_activity = self.sidebar_state.card_activity(card);
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return;
         };
         // Wakes for the original connection go unread while a switch is
         // pending, so what happened to it during the wait is read from the
         // connection itself.
+        let mut pending_before_disconnect = None;
         if let Some(handle) = runtime.handle().cloned() {
             runtime.refresh();
             if !handle.is_connected() {
+                pending_before_disconnect =
+                    super::super::decision_inbox::pending_activity_before_disconnect(
+                        runtime,
+                        card_activity,
+                    );
                 runtime.set_disconnected(true);
             }
         }
+        let disconnected = runtime.disconnected;
         if let Some(failure) = refused
             && !runtime.disconnected
             && !runtime.snapshot.exited
@@ -1993,8 +2001,13 @@ impl Cagents {
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
+        if disconnected {
+            self.decision_inbox
+                .note_disconnected(card, session.id, pending_before_disconnect);
+        }
         self.commit_chat_session(card, session);
         self.observe_agent_activity_for_card(card, None);
+        self.sync_decision_inbox_summary();
     }
 
     /// Whether `card`'s conversation is moving to another account.
@@ -2156,7 +2169,7 @@ impl Cagents {
     }
 
     /// The chat runtime `target` names, on screen or parked.
-    pub(super) fn chat_runtime(&self, target: Target) -> Option<&Runtime> {
+    pub(in crate::app) fn chat_runtime(&self, target: Target) -> Option<&Runtime> {
         match self.cards.get(&target.card) {
             Some(CardRuntime::Chat(runtime)) if runtime.target == target => Some(runtime),
             _ => self

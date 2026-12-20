@@ -469,7 +469,7 @@ impl Cagents {
         }
     }
 
-    pub(super) fn chat_runtime_mut(&mut self, target: Target) -> Option<&mut Runtime> {
+    pub(in crate::app) fn chat_runtime_mut(&mut self, target: Target) -> Option<&mut Runtime> {
         match self.cards.get_mut(&target.card) {
             Some(CardRuntime::Chat(runtime)) if runtime.target == target => Some(runtime),
             _ => self
@@ -2286,6 +2286,8 @@ impl Cagents {
         runtime.set_disconnected(false);
         runtime.error = error;
         runtime.refresh();
+        self.decision_inbox.clear_disconnected(started.id);
+        self.decision_inbox.clear_disconnected(draft.id);
         self.observe_agent_activity_for_card(target.card, None);
         let Some(shared_source) = shared_source else {
             self.replace_chat_conversation(target.card, draft);
@@ -2950,6 +2952,9 @@ impl Cagents {
             return None;
         }
         let handle = runtime.handle().cloned()?;
+        if !handle.is_connected() {
+            return None;
+        }
         if let Command::Answer {
             request_id, action, ..
         } = &command

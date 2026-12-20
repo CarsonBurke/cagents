@@ -411,6 +411,8 @@ impl Cagents {
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
                     runtime.set_disconnected(false);
+                    let cleared_previous = previous_session.id;
+                    let cleared_current = session.id;
                     // Whatever the old handle was still sending may
                     // or may not have arrived. It comes back to the
                     // composer, which lets go of it if the
@@ -450,6 +452,17 @@ impl Cagents {
                     // until the next publication: a resumed card must
                     // not offer Resume again in between.
                     runtime.refresh();
+                    let reconnected_requests = runtime.snapshot.requests.clone();
+                    let reconnected_hydrated = runtime.is_hydrated_live();
+                    self.decision_inbox.clear_disconnected(cleared_previous);
+                    self.decision_inbox.clear_disconnected(cleared_current);
+                    self.decision_inbox.note_reconnected(
+                        target.card,
+                        cleared_current,
+                        &reconnected_requests,
+                        reconnected_hydrated,
+                    );
+                    self.sync_decision_inbox_summary();
                 } else {
                     let mut runtime = Runtime::new(
                         target,
@@ -469,12 +482,22 @@ impl Cagents {
                     }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
                     runtime.show(visible);
+                    let reconnected_requests = runtime.snapshot.requests.clone();
+                    let reconnected_hydrated = runtime.is_hydrated_live();
                     if let Some(CardRuntime::Terminal(terminal)) = self
                         .cards
                         .insert(target.card, CardRuntime::Chat(Box::new(runtime)))
                     {
                         self.retire_switched_terminal(terminal, &session);
                     }
+                    self.decision_inbox.clear_disconnected(session.id);
+                    self.decision_inbox.note_reconnected(
+                        target.card,
+                        session.id,
+                        &reconnected_requests,
+                        reconnected_hydrated,
+                    );
+                    self.sync_decision_inbox_summary();
                     // The same daemon still hosts the provider that
                     // held the saved queue, and lists what it holds.
                     if !other_daemon && resumed_source.is_none() {

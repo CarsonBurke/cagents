@@ -175,6 +175,7 @@ impl Cagents {
             projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
         projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
+        projection_stage!("decision_inbox", self.sync_decision_inbox_summary());
         projection_stage!(
             "retained_attention",
             self.sidebar_state

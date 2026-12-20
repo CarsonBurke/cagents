@@ -3247,6 +3247,20 @@ impl NavigationListState {
     }
 }
 
+/// Count of distinct current-host native chat conversations awaiting a
+/// decision, plus any whose connection dropped and need refreshing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecisionSummary {
+    pub pending: usize,
+    pub needs_refresh: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct HeldDecisionBar {
+    pub(super) shown: bool,
+    pub(super) has_caption: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarState {
     nav: SharedRevisioned<NavigationListState>,
@@ -3261,6 +3275,11 @@ pub struct SidebarState {
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
+    /// Distinct current-host native chat conversations awaiting a decision.
+    decisions: DecisionSummary,
+    /// Keeps the Attention decision bar's visibility and height frozen while
+    /// the pointer rests on the list so rows below never shift.
+    held_decision_bar: Option<HeldDecisionBar>,
     /// How many automations the system paused until the user acts on them,
     /// such as when their project closed or a precheck stopped them.
     /// Automations counts them, since no channel row can, and its list says
@@ -3445,6 +3464,8 @@ pub enum SidebarAction {
     /// Drops the rows the Attention list keeps only because they were dealt
     /// with there.
     HideReadAttention,
+    /// Jumps to the next distinct current-host conversation awaiting a decision.
+    NextDecision,
     /// The pointer came over the project list, or left it. See
     /// [`SidebarState::hover_list`].
     ListHover(bool),

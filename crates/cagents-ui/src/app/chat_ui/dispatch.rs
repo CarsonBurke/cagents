@@ -2589,6 +2589,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return remember;
                 };
+                let answered_request = pending.request.clone();
+                let answer_session = runtime.session.id;
+                let answer_ok = result.is_ok();
                 let mut followups_sent = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
@@ -2841,6 +2844,25 @@ impl Cagents {
                         None
                     }
                 };
+                let (live_requests, hydrated) = self
+                    .chat_runtime(target)
+                    .map(|runtime| {
+                        (
+                            runtime.snapshot.requests.clone(),
+                            runtime.is_hydrated_live(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if let Some(request_id) = answered_request {
+                    self.decision_inbox.note_answer_finished(
+                        answer_session,
+                        &request_id,
+                        answer_ok,
+                        &live_requests,
+                        hydrated,
+                    );
+                    self.sync_decision_inbox_summary();
+                }
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again.
                 if followups_sent {
@@ -4049,19 +4071,17 @@ impl Cagents {
                     }
                 }
             }
-            Action::Answer(target, request_id, action) => {
-                let Some(runtime) = self.chat_runtime_mut(target) else {
+            Action::Answer(submission) => {
+                if self.validate_answer_submission(&submission).is_err() {
+                    return Task::none();
+                }
+                let target = submission.target;
+                let request_id = submission.request.id.clone();
+                let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
                 };
-                let Some(request) = runtime
-                    .snapshot
-                    .requests
-                    .iter()
-                    .find(|request| request.id == request_id)
-                else {
-                    return Task::none();
-                };
-                let answers = request
+                let answers = submission
+                    .request
                     .fields
                     .iter()
                     .map(|field| chat::Answer {
@@ -4073,15 +4093,23 @@ impl Cagents {
                             .unwrap_or_default(),
                     })
                     .collect();
-                return self.chat_send(
+                let command = Command::Answer {
+                    request_id: request_id.clone(),
+                    action: submission.action,
+                    answers,
+                };
+                if let Some(task) = self.enqueue_chat_command(
                     target,
-                    Command::Answer {
-                        request_id,
-                        action,
-                        answers,
-                    },
-                    false,
-                );
+                    command,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Follow,
+                ) {
+                    self.decision_inbox
+                        .note_answer_sent(submission.session, &request_id);
+                    return task;
+                }
+                return Task::none();
             }
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {

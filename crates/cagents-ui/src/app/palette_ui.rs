@@ -252,6 +252,7 @@ enum EntryIdentity {
     Workspace(Activation),
     ResumeConversation,
     Workboard,
+    NextDecision,
     Agents,
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
@@ -277,6 +278,7 @@ impl EntryIdentity {
             }
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
+            Message::Sidebar(SidebarAction::NextDecision) => Self::NextDecision,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Self::Agents,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
@@ -305,6 +307,7 @@ impl EntryIdentity {
                 expected == actual
             }
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
+            (Self::NextDecision, Message::Sidebar(SidebarAction::NextDecision)) => true,
             (Self::Agents, Message::AgentsUi(crate::agents_ui::Action::Open)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
@@ -440,6 +443,7 @@ enum RecentKey {
     Folder(ProjectId),
     ResumeConversation,
     OpenWork,
+    NextDecision,
     OpenAgents,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
@@ -463,6 +467,7 @@ impl RecentKey {
             Self::Folder(id) => format!("folder:{id}"),
             Self::ResumeConversation => "command:resume_conversation".into(),
             Self::OpenWork => "command:open_work".into(),
+            Self::NextDecision => "command:next_decision".into(),
             Self::OpenAgents => "command:open_agents".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
@@ -486,6 +491,7 @@ impl RecentKey {
             },
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
+            Message::Sidebar(SidebarAction::NextDecision) => Some(Self::NextDecision),
             Message::AgentsUi(crate::agents_ui::Action::Open) => Some(Self::OpenAgents),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
@@ -509,6 +515,7 @@ impl RecentKey {
             return match name {
                 "resume_conversation" => Some(Self::ResumeConversation),
                 "open_work" => Some(Self::OpenWork),
+                "next_decision" => Some(Self::NextDecision),
                 "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
@@ -1143,6 +1150,15 @@ impl Cagents {
                 return Task::none();
             };
             return self.open_palette_pane_in_slot(card, placement);
+        }
+        if matches!(message, Message::Sidebar(SidebarAction::NextDecision)) {
+            let summary = self.sidebar_state.decisions();
+            if summary.pending == 0 && summary.needs_refresh == 0 {
+                self.status =
+                    Some(TransientNotice::warning("No pending decisions").answering_gesture());
+                self.refuse_in_palette();
+                return Task::none();
+            }
         }
         self.close_palette_after_command(entry_key(&message));
         let command = self.dispatch(message);
@@ -2218,6 +2234,11 @@ impl Cagents {
             }
         }
         entries.push((
+            "Next decision".into(),
+            super::decision_inbox::palette_detail(self.sidebar_state.decisions()).into(),
+            Message::Sidebar(SidebarAction::NextDecision),
+        ));
+        entries.push((
             "Resume conversation".into(),
             "Search saved native chats".into(),
             Message::ResumeConversation(resume_ui::Action::Open),
@@ -2717,6 +2738,7 @@ impl Cagents {
             Message::Palette(Action::SavedCommand(_)) => Icon::Command,
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
+            Message::Sidebar(SidebarAction::NextDecision) => Icon::Attention,
             Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),

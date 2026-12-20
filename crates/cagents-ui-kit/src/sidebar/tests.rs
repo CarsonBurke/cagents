@@ -18525,3 +18525,87 @@ fn focus_and_reveal_file_row_focuses_target_scrolls_it_and_keeps_rows_nameless()
     assert_eq!(focused_row, None);
     assert_eq!(focused_control, Some(fallback));
 }
+
+#[test]
+fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
+    let model = panel_model();
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let names = |state: &SidebarState| {
+        accessible_names(
+            &headless_renderer(),
+            view(
+                &model,
+                state,
+                SidebarMode::Expanded,
+                DEFAULT_EXPANDED_WIDTH,
+                false,
+            ),
+        )
+    };
+
+    // Empty Attention shows no redundant Next decision bar.
+    assert!(
+        !names(&state)
+            .iter()
+            .any(|name| name.contains("Next decision"))
+    );
+
+    // Holding hover on empty Attention suppresses 0->1 pop-in shift until
+    // the pointer leaves or release_list_hold runs.
+    state.hover_list(&model, false, true);
+    assert!(state.set_decisions(DecisionSummary {
+        pending: 1,
+        needs_refresh: 0,
+    }));
+    assert!(
+        !names(&state)
+            .iter()
+            .any(|name| name.contains("Next decision"))
+    );
+    state.release_list_hold();
+    assert!(names(&state).iter().any(|name| name == "Next decision (1)"));
+
+    // Pending decisions render the Next decision control with exact distinct count.
+    assert!(state.set_decisions(DecisionSummary {
+        pending: 3,
+        needs_refresh: 1,
+    }));
+    assert!(
+        names(&state).iter().any(|name| name == "Next decision (3)"),
+        "{:?}",
+        names(&state)
+    );
+
+    // Holding hover while the last decision and refresh caption settle keeps
+    // both button and caption mounted so rows beneath never jump under the pointer.
+    state.hover_list(&model, false, true);
+    assert!(state.set_decisions(DecisionSummary::default()));
+    let held = names(&state);
+    assert!(
+        held.iter().any(|name| name == "No pending decisions")
+            && held.iter().any(|name| name == "All decisions current"),
+        "{held:?}"
+    );
+    // Switching filter releases the hold cleanly without leaking.
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(
+        !names(&state)
+            .iter()
+            .any(|name| name == "No pending decisions")
+    );
+
+    // Disconnected decisions surface a refresh cue instead of vanishing.
+    assert!(state.set_decisions(DecisionSummary {
+        pending: 0,
+        needs_refresh: 1,
+    }));
+    assert!(
+        names(&state)
+            .iter()
+            .any(|name| name == "Refresh decisions (1)"),
+        "{:?}",
+        names(&state)
+    );
+}
