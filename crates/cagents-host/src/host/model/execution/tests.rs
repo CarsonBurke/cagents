@@ -6292,3 +6292,140 @@ fn exact_turn_and_revision_keep_late_results_from_overwriting_another_run() {
             .contains("own")
     );
 }
+
+#[test]
+fn update_agent_settings_updates_spec_bumps_sequence_and_preserves_run_requests() {
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let id = accepted.agent.id;
+    let seq_before = registry.model().unwrap().sequence;
+
+    assert!(
+        registry
+            .update_agent_settings(id, Some("sonnet".into()), Some("high".into()))
+            .unwrap()
+    );
+    let seq_after = registry.model().unwrap().sequence;
+    assert!(seq_after > seq_before);
+    let updated = registry.agent(id).unwrap();
+    assert_eq!(updated.spec.model.as_deref(), Some("sonnet"));
+    assert_eq!(updated.spec.reasoning_effort.as_deref(), Some("high"));
+
+    // Repeating identical settings is a no-op with no sequence bump.
+    assert!(
+        !registry
+            .update_agent_settings(id, Some("sonnet".into()), Some("high".into()))
+            .unwrap()
+    );
+    assert_eq!(registry.model().unwrap().sequence, seq_after);
+
+    // Clearing reasoning effort persists `None`.
+    assert!(
+        registry
+            .update_agent_settings(id, Some("haiku".into()), None)
+            .unwrap()
+    );
+    let cleared = registry.agent(id).unwrap();
+    assert_eq!(cleared.spec.model.as_deref(), Some("haiku"));
+    assert_eq!(cleared.spec.reasoning_effort, None);
+
+    // Original submitted run record stays intact (idempotency record).
+    let run = registry.agent_run(accepted.run.id).unwrap();
+    assert_eq!(run.id, accepted.run.id);
+
+    // Closed agents are ignored.
+    for run in registry.unfinished_agent_runs(id).unwrap() {
+        registry.cancel_agent_run_at_close(&run, 2).unwrap();
+    }
+    registry.close_agent(&Origin::User, id).unwrap();
+    assert!(
+        !registry
+            .update_agent_settings(id, Some("opus".into()), Some("xhigh".into()))
+            .unwrap()
+    );
+    assert_eq!(
+        registry.agent(id).unwrap().spec.model.as_deref(),
+        Some("haiku")
+    );
+
+    // `update_agent_settings_for_session` updates open bound agents, normalizes
+    // Claude `"default"` -> `None`, ignores unbound/closed sessions, and bumps
+    // sequence for observable execution deltas.
+    let mut claude_req = request.clone();
+    claude_req.idempotency_key = "claude-session-sync".into();
+    let second = registry
+        .submit_agent(&Origin::User, &claude_req, 10)
+        .unwrap();
+    let unbound_session = TerminalId::new();
+    assert!(
+        !registry
+            .update_agent_settings_for_session(
+                unbound_session,
+                Some("opus".into()),
+                Some("high".into()),
+                crate::host::agent_execution::settings::normalize_recorded_model,
+            )
+            .unwrap()
+    );
+    let chat_session = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: "/tmp".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    };
+    registry
+        .bind_agent(
+            second.agent.id,
+            None,
+            HostedSession::Chat(chat_session.clone()),
+        )
+        .unwrap();
+    let before_delta_seq = registry.model().unwrap().sequence;
+    assert!(
+        registry
+            .update_agent_settings_for_session(
+                chat_session.id,
+                Some("opus".into()),
+                Some("high".into()),
+                crate::host::agent_execution::settings::normalize_recorded_model,
+            )
+            .unwrap()
+    );
+    assert!(registry.model().unwrap().sequence > before_delta_seq);
+    assert_eq!(
+        registry
+            .agent(second.agent.id)
+            .unwrap()
+            .spec
+            .model
+            .as_deref(),
+        Some("opus")
+    );
+    // Claude `"default"` normalizes to `None`.
+    assert!(
+        registry
+            .update_agent_settings_for_session(
+                chat_session.id,
+                Some("default".into()),
+                Some("low".into()),
+                crate::host::agent_execution::settings::normalize_recorded_model,
+            )
+            .unwrap()
+    );
+    let normalized = registry.agent(second.agent.id).unwrap();
+    assert_eq!(normalized.spec.model, None);
+    assert_eq!(normalized.spec.reasoning_effort.as_deref(), Some("low"));
+}

@@ -395,10 +395,7 @@ fn dispatch(
                 },
             )?;
             let applied =
-                super::super::agent_execution::settings::change(host, &authority, agent, settings)
-                    .map_err(|message| {
-                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                    })?;
+                super::super::agent_execution::settings::change(host, &authority, agent, settings)?;
             reply::<AgentSettings>(frame, proof, applied, Vec::new())
         }
         Some(ChatAutomations::CAPABILITY) => {

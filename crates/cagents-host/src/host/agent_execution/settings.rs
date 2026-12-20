@@ -3,13 +3,14 @@
 //! the agent's chat pane shows the change as it would the person's.
 
 use super::{
-    HostedSession, NEW_WORK_HELD, NO_LIVE_PROVIDER, Provider, SharedHost, agent_gate, live_chat,
-    mailbox, provider, registry, resume, start_gate, status,
+    HostedSession, NEW_WORK_HELD, NO_LIVE_PROVIDER, Provider, SharedHost, agent_gate, announce,
+    live_chat, mailbox, provider, registry, resume, start_gate, status,
 };
 use crate::{
     agent_execution::{AppliedSettings, Authority, Settings},
     chat::{self, Command},
-    model::AgentId,
+    model::{AgentId, TerminalId},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,234 @@ const CONFIRM: Duration = Duration::from_secs(3);
 pub(super) const TERMINAL: &str = "This agent's provider runs inside a terminal, where cagents can't change its model, effort or fast mode. Spawn a new agent with --model and --reasoning-effort instead";
 pub(super) const TAKEN_OVER: &str = "A person took this agent over; its controls are theirs";
 
+fn invalid(message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+}
+
+fn transient(message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
+}
+
+fn store_error(message: String) -> ProtocolError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("database is locked") || lower.contains("database is busy") {
+        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+    } else if lower.contains("execution registry is unavailable") {
+        transient(message)
+    } else {
+        invalid(message)
+    }
+}
+
+fn is_transient_command_refusal(message: &str) -> bool {
+    use chat::failure::delivery;
+    let lower = message.to_ascii_lowercase();
+    message == chat::failure::PARKED_BEFORE_INPUT
+        || matches!(
+            message,
+            delivery::UNCONFIRMED_INPUT
+                | delivery::UNSETTLED_INPUT
+                | delivery::RECONNECTING_INPUT
+                | delivery::CROWDED_INPUT
+                | delivery::RETIRING_INPUT
+                | delivery::HANDOVER_INPUT
+                | delivery::CLOSING_INPUT
+                | delivery::UNAVAILABLE_INPUT
+                | delivery::DAMAGED_INPUT
+        )
+        || lower.contains("still initializing")
+        || lower.contains("already pending")
+        || lower.contains("still starting")
+        || lower.contains("still applying")
+        || lower.contains("provider process exited")
+        || lower.contains("chat is closing")
+        || lower.contains("no longer accepting commands")
+        || lower.contains("command queue is full")
+        || lower.contains("is not running")
+        || lower.contains("no longer running")
+        || lower.contains("stopping while idle")
+}
+
+fn command_rejection(rejection: chat::runtime::Rejection) -> ProtocolError {
+    match rejection {
+        chat::runtime::Rejection::Unacknowledged(message) => transient(message),
+        chat::runtime::Rejection::Refused(message) => {
+            if is_transient_command_refusal(&message) {
+                transient(message)
+            } else {
+                invalid(message)
+            }
+        }
+    }
+}
+
+fn resume_error(message: String) -> ProtocolError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("database is locked") || lower.contains("database is busy") {
+        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+    } else if message.contains(NEW_WORK_HELD)
+        || lower.contains("stopping while idle")
+        || lower.contains("still starting")
+        || lower.contains("still serving")
+        || lower.contains("daemon is shutting down")
+        || lower.contains("temporarily unavailable")
+    {
+        transient(message)
+    } else {
+        invalid(message)
+    }
+}
+
+/// Claude's stream-json picker represents its unset default model as `"default"`,
+/// whereas `Spec.model` represents that default as `None` (so fresh launches
+/// omit `--model`).
+pub(in crate::host) fn normalize_recorded_model(
+    provider: crate::agent::Provider,
+    model: Option<String>,
+) -> Option<String> {
+    match (provider, model.as_deref()) {
+        (crate::agent::Provider::Claude, Some("default")) => None,
+        _ => model,
+    }
+}
+
+fn record_agent_settings(
+    host: &SharedHost,
+    registry: &super::SharedRegistry,
+    id: AgentId,
+    provider: crate::agent::Provider,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+) {
+    let model = normalize_recorded_model(provider, model);
+    // Drop the registry mutex guard before calling `announce(host, registry)`,
+    // which acquires `registry.lock()` on the same thread.
+    let changed = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .update_agent_settings(id, model, reasoning_effort);
+    match changed {
+        Ok(true) => announce(host, registry),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%id, %error, "failed to record updated agent model settings");
+        }
+    }
+}
+
+/// Applies an open managed agent's recorded `(model, reasoning_effort)` onto a
+/// private resume `LaunchRecipe`, stripping any stale spawn-time model/effort
+/// flags first while preserving all other arguments (such as permission mode,
+/// sandbox flags, value-taking options, and anything after `--`).
+pub(in crate::host) fn apply_recorded_model_settings(
+    recipe: &mut crate::model::LaunchRecipe,
+    provider: crate::agent::Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    use crate::agent::Provider;
+    if provider == Provider::Codex {
+        return;
+    }
+    let acp = provider.acp();
+    let canonical_effort = match provider {
+        Provider::Claude => "--effort",
+        Provider::Omp => "--thinking",
+        Provider::Antigravity | Provider::Muse => {
+            acp.map_or("--reasoning-effort", |acp| acp.effort_option)
+        }
+        Provider::Codex => return,
+    };
+    let is_stripped_flag = |flag: &str| match provider {
+        Provider::Claude => matches!(flag, "--model" | "--effort"),
+        Provider::Omp => matches!(flag, "--model" | "--thinking"),
+        Provider::Antigravity | Provider::Muse => {
+            flag == "--model"
+                || flag == canonical_effort
+                || matches!(flag, "--reasoning-effort" | "--effort")
+        }
+        Provider::Codex => false,
+    };
+    let takes_separate_value = |flag: &str| {
+        provider.is_value_option(flag)
+            || provider.is_identity_option(flag)
+            || acp.is_some_and(|acp| flag == acp.mode_option)
+            || (provider == Provider::Claude
+                && crate::chat::fresh::claude_arity(flag)
+                    == Some(crate::chat::fresh::ArgumentArity::Value))
+            || (provider == Provider::Omp && flag == "--mode")
+    };
+
+    let mut stripped = Vec::with_capacity(recipe.arguments.len() + 4);
+    let mut tail = Vec::new();
+    let mut iter = std::mem::take(&mut recipe.arguments).into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            tail.push(arg);
+            tail.extend(iter);
+            break;
+        }
+        if is_stripped_flag(&arg) {
+            if iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        if let Some((flag, _)) = arg.split_once('=')
+            && is_stripped_flag(flag)
+        {
+            continue;
+        }
+        let preserve_value = takes_separate_value(&arg);
+        stripped.push(arg);
+        if preserve_value && let Some(value) = iter.next() {
+            stripped.push(value);
+        }
+    }
+    if let Some(model) = model {
+        stripped.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if let Some(effort) = effort {
+        stripped.extend([canonical_effort.to_owned(), effort.to_owned()]);
+    }
+    stripped.extend(tail);
+    recipe.arguments = stripped;
+}
+
+/// Keeps an open managed agent's recorded `spec.model` / `spec.reasoning_effort`
+/// in step when the person changes them via the native chat picker or mobile
+/// bridge (`ChatCommand::SetModel`).
+pub(in crate::host) fn sync_session_model_settings(
+    host: &SharedHost,
+    chat_id: TerminalId,
+    model: String,
+    reasoning_effort: Option<String>,
+) {
+    let Ok(registry) = registry(host) else {
+        return;
+    };
+    let changed = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .update_agent_settings_for_session(
+            chat_id,
+            Some(model),
+            reasoning_effort,
+            normalize_recorded_model,
+        );
+    match changed {
+        Ok(true) => announce(host, &registry),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                %chat_id,
+                %error,
+                "failed to sync agent settings after chat SetModel command"
+            );
+        }
+    }
+}
+
 /// Applies `settings` to the conversation of `id`, which `authority` must
 /// own, reopening it first when its provider has stopped. Each provider
 /// applies them from its next turn; a turn under way is the provider's.
@@ -32,19 +261,20 @@ pub(in crate::host) fn change(
     authority: &Authority,
     id: AgentId,
     settings: Settings,
-) -> Result<AppliedSettings, String> {
-    settings.validate()?;
+) -> Result<AppliedSettings, ProtocolError> {
+    settings.validate().map_err(invalid)?;
     // Ownership first, as `control` checks it, so a caller learns nothing
     // about an agent it does not own.
-    let (agent, _) = status(host, authority, id)?;
+    let (agent, _) = status(host, authority, id).map_err(store_error)?;
     changeable(&agent)?;
-    let registry = registry(host)?;
+    let registry = registry(host).map_err(store_error)?;
     if registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agent_is_interactive(id)?
+        .agent_is_interactive(id)
+        .map_err(store_error)?
     {
-        return Err(TAKEN_OVER.into());
+        return Err(invalid(TAKEN_OVER));
     }
     // No prompt starts, or reopens the conversation, while the settings
     // change, so a prompt sent after this reply runs under them.
@@ -52,7 +282,7 @@ pub(in crate::host) fn change(
     let starting = gate.lock().unwrap_or_else(|p| p.into_inner());
     // A prompt that finished while this waited for the gate may have closed
     // the agent or reopened its conversation under another session.
-    let (agent, _) = status(host, authority, id)?;
+    let (agent, _) = status(host, authority, id).map_err(store_error)?;
     let session = changeable(&agent)?;
     if host
         .lock()
@@ -60,71 +290,117 @@ pub(in crate::host) fn change(
         .chat_availability(session.id)
         == crate::host::chat::Availability::Retiring
     {
-        return Err(
-            "The agent's provider is stopping while idle; change its settings once it has".into(),
-        );
+        return Err(transient(
+            "The agent's provider is stopping while idle; change its settings once it has",
+        ));
     }
-    let (session, reopened) = match provider(host, &registry, &agent, false)? {
+    let (session, reopened) = match provider(host, &registry, &agent, false).map_err(store_error)? {
         // Reopening starts a provider, which an update holds back.
         Some(Provider::Gone(_)) if mailbox::defers_for_update(host) => {
-            return Err(NEW_WORK_HELD.into());
+            return Err(transient(NEW_WORK_HELD));
         }
-        Some(Provider::Gone(source)) => (resume(host, &registry, &agent, &source)?, true),
+        Some(Provider::Gone(source)) => (
+            resume(host, &registry, &agent, &source).map_err(resume_error)?,
+            true,
+        ),
         _ => (session.clone(), false),
     };
-    let handle = live_chat(host, &session).ok_or(NO_LIVE_PROVIDER)?;
+    let handle = live_chat(host, &session).ok_or_else(|| transient(NO_LIVE_PROVIDER))?;
     let snapshot = ready_snapshot(&handle)?;
-    let commands = commands(agent.spec.provider, &snapshot, &settings)?;
-    {
+    let commands = commands(agent.spec.provider, &snapshot, &settings).map_err(invalid)?;
+    let mut applied_model: Option<(String, Option<String>)> = None;
+    let command_error = {
         let gate = agent_gate(host, id);
         let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
         // A person may have taken the agent over while it reopened.
         if registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .agent_is_interactive(id)?
+            .agent_is_interactive(id)
+            .map_err(store_error)?
         {
-            return Err(TAKEN_OVER.into());
+            return Err(invalid(TAKEN_OVER));
         }
+        let mut error = None;
         for command in &commands {
-            handle.command(command.clone())?;
+            match handle.try_command(command.clone()) {
+                Ok(()) => {
+                    if let Command::SetModel { model, reasoning } = command {
+                        applied_model = Some((model.clone(), reasoning.clone()));
+                    }
+                }
+                Err(rejection) => {
+                    error = Some(command_rejection(rejection));
+                    break;
+                }
+            }
         }
+        error
+    };
+    if let Some(error) = command_error {
+        // Persist any `SetModel` that already succeeded before a subsequent
+        // command (such as `SetFastMode(true)`) failed so `spec` stays aligned
+        // with the live provider.
+        if let Some((model, reasoning)) = applied_model {
+            record_agent_settings(
+                host,
+                &registry,
+                id,
+                agent.spec.provider,
+                Some(model),
+                reasoning,
+            );
+        }
+        return Err(error);
+    }
+    let result = applied(&handle, &commands, reopened);
+    if let Some((requested_model, requested_reasoning)) = applied_model {
+        let (model, reasoning) = if result.confirmed {
+            (
+                result.model.clone().or(Some(requested_model)),
+                result.reasoning_effort.clone(),
+            )
+        } else {
+            (Some(requested_model), requested_reasoning)
+        };
+        record_agent_settings(host, &registry, id, agent.spec.provider, model, reasoning);
     }
     drop(starting);
-    Ok(applied(&handle, &commands, reopened))
+    Ok(result)
 }
 
 /// The chat session of an agent whose settings can change, or why they can't.
-fn changeable(agent: &crate::agent_execution::Agent) -> Result<&chat::Session, String> {
+fn changeable(agent: &crate::agent_execution::Agent) -> Result<&chat::Session, ProtocolError> {
     if agent.closed {
-        return Err("The agent is closed".into());
+        return Err(invalid("The agent is closed"));
     }
     match &agent.session {
         Some(HostedSession::Chat(session)) => Ok(session),
-        Some(HostedSession::Terminal(_)) => Err(TERMINAL.into()),
-        None => Err(
-            "The agent's conversation has not started yet; change its settings once it has".into(),
-        ),
+        Some(HostedSession::Terminal(_)) => Err(invalid(TERMINAL)),
+        None => Err(transient(
+            "The agent's conversation has not started yet; change its settings once it has",
+        )),
     }
 }
 
 /// The conversation's snapshot once its provider is ready to take a
 /// setting, which it can only check against the models it has listed.
-fn ready_snapshot(handle: &chat::runtime::Handle) -> Result<chat::Snapshot, String> {
+fn ready_snapshot(handle: &chat::runtime::Handle) -> Result<chat::Snapshot, ProtocolError> {
     let deadline = Instant::now() + READY;
     loop {
-        let snapshot = handle.snapshot(None).ok_or(NO_LIVE_PROVIDER)?;
+        let snapshot = handle
+            .snapshot(None)
+            .ok_or_else(|| transient(NO_LIVE_PROVIDER))?;
         if snapshot.exited || handle.is_completed() {
-            return Err(NO_LIVE_PROVIDER.into());
+            return Err(transient(NO_LIVE_PROVIDER));
         }
         if snapshot.ready {
             return Ok(snapshot);
         }
         if Instant::now() >= deadline {
-            return Err(
-                "The agent's provider is still starting; change its settings once it is ready"
-                    .into(),
-            );
+            return Err(transient(
+                "The agent's provider is still starting; change its settings once it is ready",
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -470,5 +746,202 @@ mod tests {
             .unwrap_err()
             .contains("read-only")
         );
+    }
+
+    #[test]
+    fn normalize_recorded_model_clears_claude_default_only() {
+        assert_eq!(
+            normalize_recorded_model(Provider::Claude, Some("default".into())),
+            None
+        );
+        assert_eq!(
+            normalize_recorded_model(Provider::Claude, Some("opus".into())),
+            Some("opus".into())
+        );
+        assert_eq!(
+            normalize_recorded_model(Provider::Codex, Some("default".into())),
+            Some("default".into())
+        );
+        assert_eq!(
+            normalize_recorded_model(Provider::Antigravity, Some("gemini-4-neon".into())),
+            Some("gemini-4-neon".into())
+        );
+    }
+
+    #[test]
+    fn apply_recorded_model_settings_replaces_flags_and_preserves_rest() {
+        let mut recipe = crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: vec![
+                "--permission-mode".into(),
+                "default".into(),
+                "--system-prompt".into(),
+                "--model".into(),
+                "--model".into(),
+                "opus".into(),
+                "--effort=xhigh".into(),
+                "--".into(),
+                "--model".into(),
+                "keep-after-double-dash".into(),
+            ],
+            working_directory: "/tmp".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        apply_recorded_model_settings(&mut recipe, Provider::Claude, Some("haiku"), None);
+        assert_eq!(
+            recipe.arguments,
+            vec![
+                "--permission-mode",
+                "default",
+                "--system-prompt",
+                "--model",
+                "--model",
+                "haiku",
+                "--",
+                "--model",
+                "keep-after-double-dash",
+            ]
+        );
+        // Resetting Claude to default (`None`) strips `--model` cleanly.
+        apply_recorded_model_settings(&mut recipe, Provider::Claude, None, None);
+        assert_eq!(
+            recipe.arguments,
+            vec![
+                "--permission-mode",
+                "default",
+                "--system-prompt",
+                "--model",
+                "--",
+                "--model",
+                "keep-after-double-dash",
+            ]
+        );
+
+        // Antigravity's `--sandbox` is a boolean switch (no value) and must
+        // never swallow a following `--model` or `--effort` flag.
+        let mut agy_sandbox = crate::model::LaunchRecipe {
+            program: "agy".into(),
+            arguments: vec![
+                "--sandbox".into(),
+                "--model".into(),
+                "gemini-4-neon".into(),
+                "--effort".into(),
+                "xhigh".into(),
+            ],
+            working_directory: "/tmp".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        apply_recorded_model_settings(
+            &mut agy_sandbox,
+            Provider::Antigravity,
+            Some("gemini-3.8-flash"),
+            None,
+        );
+        assert_eq!(
+            agy_sandbox.arguments,
+            vec!["--sandbox", "--model", "gemini-3.8-flash"]
+        );
+
+        let mut agy = crate::model::LaunchRecipe {
+            program: "agy".into(),
+            arguments: vec![
+                "--model=gemini-3.8-flash".into(),
+                "--effort".into(),
+                "high".into(),
+                "--model".into(),
+                "--sandbox".into(),
+            ],
+            working_directory: "/tmp".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        apply_recorded_model_settings(
+            &mut agy,
+            Provider::Antigravity,
+            Some("gemini-4-neon"),
+            Some("low"),
+        );
+        assert_eq!(
+            agy.arguments,
+            vec![
+                "--sandbox",
+                "--model",
+                "gemini-4-neon",
+                Provider::Antigravity
+                    .acp()
+                    .map_or("--reasoning-effort", |acp| acp.effort_option),
+                "low",
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_refusals_are_retryable_while_permanent_refusals_stay_invalid() {
+        let retiring = transient("stopping while idle");
+        assert_eq!(retiring.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(retiring.retryable);
+
+        let pending = command_rejection(chat::runtime::Rejection::Refused(
+            "Claude fast mode change is already pending".into(),
+        ));
+        assert_eq!(pending.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(pending.retryable);
+
+        let starting = command_rejection(chat::runtime::Rejection::Refused(
+            "Antigravity is still starting its conversation.".into(),
+        ));
+        assert_eq!(starting.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(starting.retryable);
+
+        let retained_delivery = command_rejection(chat::runtime::Rejection::Refused(
+            chat::failure::delivery::RECONNECTING_INPUT.into(),
+        ));
+        assert_eq!(
+            retained_delivery.code,
+            ProtocolErrorCode::TerminalUnavailable
+        );
+        assert!(retained_delivery.retryable);
+
+        let unack = command_rejection(chat::runtime::Rejection::Unacknowledged(
+            "lost reply".into(),
+        ));
+        assert_eq!(unack.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(unack.retryable);
+
+        let unsupported = command_rejection(chat::runtime::Rejection::Refused(
+            "Antigravity has no fast mode.".into(),
+        ));
+        assert_eq!(unsupported.code, ProtocolErrorCode::InvalidRequest);
+        assert!(!unsupported.retryable);
+
+        let busy = store_error("database is locked".into());
+        assert_eq!(busy.code, ProtocolErrorCode::StoreBusy);
+        assert!(busy.retryable);
+
+        let unavailable_registry =
+            store_error("The agent execution registry is unavailable".into());
+        assert_eq!(
+            unavailable_registry.code,
+            ProtocolErrorCode::TerminalUnavailable
+        );
+        assert!(unavailable_registry.retryable);
+
+        let update_hold = resume_error(format!("Cannot reopen: {NEW_WORK_HELD}"));
+        assert_eq!(update_hold.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(update_hold.retryable);
+
+        // Permanent errors that merely mention "update" must NOT be retryable.
+        let permanent_update = resume_error(
+            "This conversation was stopped for the update, and this start cannot continue it."
+                .into(),
+        );
+        assert_eq!(permanent_update.code, ProtocolErrorCode::InvalidRequest);
+        assert!(!permanent_update.retryable);
+
+        let update_path = resume_error("Directory /home/user/update-service is missing".into());
+        assert_eq!(update_path.code, ProtocolErrorCode::InvalidRequest);
+        assert!(!update_path.retryable);
     }
 }

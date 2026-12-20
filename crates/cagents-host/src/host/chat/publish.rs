@@ -503,15 +503,12 @@ pub(super) fn start_publishing(
         if let Some(settings) = &resume.parked_settings
             && session.launch.provider == Provider::Antigravity
         {
-            if let Some(model) = &settings.model {
-                launch.recipe.arguments.push(format!("--model={model}"));
-            }
-            if let Some(reasoning) = &settings.reasoning {
-                launch
-                    .recipe
-                    .arguments
-                    .push(format!("--effort={reasoning}"));
-            }
+            super::super::agent_execution::settings::apply_recorded_model_settings(
+                &mut launch.recipe,
+                Provider::Antigravity,
+                settings.model.as_deref(),
+                settings.reasoning.as_deref(),
+            );
         }
         // Use the stopped provider's environment on the device that ran it.
         // Do not put execution credentials or late policy in the pane descriptor.
@@ -686,6 +683,26 @@ pub(super) fn start_publishing(
     } else {
         None
     };
+    if !saved_history_only
+        && source.is_none()
+        && direct_resume
+            .as_ref()
+            .is_none_or(|(_, resume, _)| resume.parked_settings.is_none())
+        && process_launch.session_id.is_some()
+        && process_launch.provider != Provider::Codex
+        && let Some((model, effort)) = recorded_agent_model_settings_for_resume(
+            host,
+            requested_source.id,
+            process_launch.provider,
+        )
+    {
+        super::super::agent_execution::settings::apply_recorded_model_settings(
+            &mut process_launch.recipe,
+            process_launch.provider,
+            model.as_deref(),
+            effort.as_deref(),
+        );
+    }
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
@@ -1843,4 +1860,33 @@ pub(super) fn start_publishing(
     });
     drop(admission);
     result
+}
+
+/// Looks up an open managed agent's recorded `(model, reasoning_effort)` for a
+/// non-parked / cross-boot resume of `session_id` (or its immediate prepared
+/// predecessor), so private resume argv stays in step with `agent set` without
+/// mutating the immutable issued descriptor.
+fn recorded_agent_model_settings_for_resume(
+    host: &SharedHost,
+    session_id: TerminalId,
+    provider: Provider,
+) -> Option<(Option<String>, Option<String>)> {
+    let registry = super::super::agent_execution::registry(host).ok()?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = match store.agent_for_session(session_id).ok().flatten() {
+        Some(agent) if !agent.closed && agent.spec.provider == provider => Some(agent),
+        _ => store
+            .session_predecessors(session_id)
+            .ok()
+            .into_iter()
+            .flatten()
+            .find_map(|predecessor| {
+                store
+                    .agent_for_session(predecessor)
+                    .ok()
+                    .flatten()
+                    .filter(|agent| !agent.closed && agent.spec.provider == provider)
+            }),
+    }?;
+    Some((agent.spec.model, agent.spec.reasoning_effort))
 }

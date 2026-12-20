@@ -1160,20 +1160,31 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
         .unwrap()
         .retained_agent_authority(source.id)
         .unwrap();
+    use crate::terminal_ipc::ProtocolErrorCode;
     let error = change(&itself, Some("gemini-4-neon"), None).unwrap_err();
-    assert!(error.contains("does not own"), "{error}");
+    assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!error.retryable);
+    assert!(error.message.contains("does not own"), "{}", error.message);
 
     let error = change(&person, Some("gpt-5"), None).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!error.retryable);
     assert!(
-        error.starts_with("Antigravity doesn't offer the model \"gpt-5\". Choose one of: ")
-            && error.contains("gemini-3.8-flash (Fixture Flash)")
-            && error.contains("gemini-4-neon (Fixture Neon)"),
-        "{error}"
+        error
+            .message
+            .starts_with("Antigravity doesn't offer the model \"gpt-5\". Choose one of: ")
+            && error.message.contains("gemini-3.8-flash (Fixture Flash)")
+            && error.message.contains("gemini-4-neon (Fixture Neon)"),
+        "{}",
+        error.message
     );
     let error = change(&person, Some("gemini-3.8-flash"), Some("xhigh")).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!error.retryable);
     assert!(
-        error.ends_with("Choose one of: low, medium, high"),
-        "{error}"
+        error.message.ends_with("Choose one of: low, medium, high"),
+        "{}",
+        error.message
     );
 
     let applied = change(&person, Some("gemini-4-neon"), Some("xhigh")).unwrap();
@@ -1187,6 +1198,21 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
     assert!(
         applied.confirmed && !applied.reopened && !applied.busy,
         "{applied:?}"
+    );
+    // Recorded agent spec, status/list, and `launch_options(spec)` stay in step.
+    let (recorded, _) = status(&host, &person, agent).unwrap();
+    assert_eq!(recorded.spec.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(recorded.spec.reasoning_effort.as_deref(), Some("xhigh"));
+    let relaunch_args = super::super::launch_options(&recorded.spec);
+    assert!(
+        relaunch_args
+            .windows(2)
+            .any(|pair| pair == ["--model", "gemini-4-neon"]),
+        "{relaunch_args:?}"
+    );
+    assert!(
+        relaunch_args.windows(2).any(|pair| pair[1] == "xhigh"),
+        "{relaunch_args:?}"
     );
     let handle = host.lock().unwrap().chats[&source.id].handle();
     let snapshot = handle.snapshot(None).unwrap();
@@ -1204,8 +1230,38 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
             .unwrap()
     );
 
+    // Switching to a model that does not support `xhigh` drops `reasoning_effort`
+    // from `agent.spec` as well.
+    let applied = change(&person, Some("gemini-3.8-flash"), None).unwrap();
+    assert!(applied.confirmed, "{applied:?}");
+    let (recorded, _) = status(&host, &person, agent).unwrap();
+    assert_eq!(recorded.spec.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(recorded.spec.reasoning_effort, None);
+    let relaunch_args = super::super::launch_options(&recorded.spec);
+    assert!(
+        relaunch_args
+            .windows(2)
+            .any(|pair| pair == ["--model", "gemini-3.8-flash"])
+            && !relaunch_args.iter().any(|arg| arg == "xhigh"),
+        "{relaunch_args:?}"
+    );
+
+    // Switch back to `gemini-4-neon` + `xhigh` before testing idle park + reopen.
+    let applied = change(&person, Some("gemini-4-neon"), Some("xhigh")).unwrap();
+    assert!(applied.confirmed, "{applied:?}");
+
     // An effort alone is the current model's, and a provider stopped while
-    // idle is reopened to take it.
+    // idle is reopened to take it; while retiring or under update hold,
+    // `agent.settings.v1` refuses as retryable `TerminalUnavailable`.
+    host.lock().unwrap().retiring_providers.insert(
+        source.id,
+        Arc::new(crate::host::chat::capacity::provider_retirement::Completion::default()),
+    );
+    let retiring_error = change(&person, None, Some("low")).unwrap_err();
+    assert_eq!(retiring_error.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(retiring_error.retryable, "{retiring_error:?}");
+    host.lock().unwrap().retiring_providers.remove(&source.id);
+
     assert!(
         handle
             .try_retire_idle_provider(
@@ -1215,8 +1271,18 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
             .unwrap()
     );
     assert!(handle.provider_parked());
+    let runtime = crate::instance::runtime_directory().unwrap();
+    let drain = crate::instance::UpdateDrain::acquire_in(&runtime).unwrap();
+    let hold_error = change(&person, None, Some("low")).unwrap_err();
+    assert_eq!(hold_error.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(hold_error.retryable, "{hold_error:?}");
+    drop(drain);
+
     let applied = change(&person, None, Some("low")).unwrap();
     assert!(applied.confirmed && applied.reopened, "{applied:?}");
+    let (recorded, _) = status(&host, &person, agent).unwrap();
+    assert_eq!(recorded.spec.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(recorded.spec.reasoning_effort.as_deref(), Some("low"));
     let reopened = host.lock().unwrap().chats[&source.id].handle();
     assert_eq!(
         reopened.local_model_settings(),
@@ -1236,6 +1302,70 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
     .unwrap();
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
 
+    // Partial failure (`SetModel` succeeds, subsequent `SetFastMode(true)`
+    // fails because Antigravity has no fast mode): the model change that
+    // succeeded on the live provider must still be persisted to `agent.spec`.
+    let partial_err = super::super::settings::change(
+        &host,
+        &person,
+        agent,
+        Settings {
+            model: Some("gemini-3.8-flash".into()),
+            reasoning_effort: Some("high".into()),
+            fast: Some(true),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(partial_err.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!partial_err.retryable, "{partial_err:?}");
+    let (recorded, _) = status(&host, &person, agent).unwrap();
+    assert_eq!(recorded.spec.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(recorded.spec.reasoning_effort.as_deref(), Some("high"));
+
+    // Changing model via the native picker (`ChatCommand::SetModel`), including
+    // clearing `reasoning` to `None`, also keeps the recorded agent spec in step.
+    const WINDOW: u64 = 77;
+    host.lock().unwrap().register_client(WINDOW);
+    crate::host::chat::process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatAttach {
+            session: source.clone(),
+        },
+    )
+    .unwrap();
+    crate::host::chat::process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatCommand {
+            chat_id: source.id,
+            command: crate::chat::Command::SetModel {
+                model: "gemini-4-neon".into(),
+                reasoning: Some("medium".into()),
+            },
+        },
+    )
+    .unwrap();
+    let (recorded, _) = status(&host, &person, agent).unwrap();
+    assert_eq!(recorded.spec.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(recorded.spec.reasoning_effort.as_deref(), Some("medium"));
+
+    crate::host::chat::process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatCommand {
+            chat_id: source.id,
+            command: crate::chat::Command::SetModel {
+                model: "gemini-3.8-flash".into(),
+                reasoning: None,
+            },
+        },
+    )
+    .unwrap();
+    let (recorded, _) = status(&host, &person, agent).unwrap();
+    assert_eq!(recorded.spec.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(recorded.spec.reasoning_effort, None);
+
     // Once a person takes the agent over, its controls are theirs.
     registry(&host)
         .unwrap()
@@ -1243,9 +1373,9 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
         .unwrap()
         .claim_agent_interaction(agent, None)
         .unwrap();
-    assert_eq!(
-        change(&person, None, Some("high")).unwrap_err(),
-        super::super::settings::TAKEN_OVER
-    );
+    let taken_over = change(&person, None, Some("high")).unwrap_err();
+    assert_eq!(taken_over.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!taken_over.retryable);
+    assert_eq!(taken_over.message, super::super::settings::TAKEN_OVER);
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
