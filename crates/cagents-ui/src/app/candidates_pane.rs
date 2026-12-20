@@ -72,6 +72,12 @@ impl Cagents {
         // Only an answer changes what is listed, so only one is carried to
         // the Worktrees view's rows.
         let answered = action.is_reply();
+        let list_succeeded = matches!(&action, Action::Listed(_, Ok(_)));
+        let page_succeeded = matches!(
+            &action,
+            Action::Page(PageAction::Shown(_, Ok(_)))
+                | Action::Answer(_, PageAction::Shown(_, Ok(_)))
+        );
         // A page colours its diffs in the window's syntax theme, whichever
         // it was when the page opened.
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
@@ -81,12 +87,18 @@ impl Cagents {
         if answered {
             self.sync_worktree_candidates();
         }
-        Task::batch(
-            effects
-                .into_iter()
-                .map(|effect| self.candidates_effect(effect))
-                .collect::<Vec<_>>(),
-        )
+        let mut tasks = effects
+            .into_iter()
+            .map(|effect| self.candidates_effect(effect))
+            .collect::<Vec<_>>();
+        let needs_follow_up = (list_succeeded && self.candidates_ui.list_owed())
+            || (page_succeeded
+                && self.work_ui.shows_candidates()
+                && self.candidates_ui.page_owed());
+        if needs_follow_up {
+            tasks.push(self.candidates_caught_up());
+        }
+        Task::batch(tasks)
     }
 
     /// Carries out, while candidates are off, what an answer to a change
@@ -148,7 +160,10 @@ impl Cagents {
         }
         self.refresh_candidates_pane();
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
-        effects.extend(self.candidates_ui.shown_again());
+        effects.extend(
+            self.candidates_ui
+                .shown_again(self.work_ui.shows_candidates()),
+        );
         Task::batch(
             effects
                 .into_iter()
@@ -195,6 +210,16 @@ impl Cagents {
             .set_candidates(crate::candidates_ui::by_worktree(
                 self.candidates_ui.candidates(),
             ));
+    }
+
+    /// Owes the list and any open candidate page a read when the daemon pushes
+    /// `CandidatesChanged`, and catches up immediately if the view is watched.
+    pub(super) fn candidates_changed(&mut self) -> Task<Message> {
+        if !self.candidates_enabled() || !self.live_panes_active() {
+            return Task::none();
+        }
+        self.candidates_ui.owe();
+        self.candidates_caught_up()
     }
 
     /// Reads what is due, as the view comes back in front of the reader

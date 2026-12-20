@@ -15175,6 +15175,10 @@
         [
           "automations_changed",
           "Unit"
+        ],
+        [
+          "candidates_changed",
+          "Unit"
         ]
       ]
     },

@@ -1589,6 +1589,9 @@ impl ControlClient {
                 ServerMessage::AutomationsChanged => {
                     return Ok(crate::notifications::Update::AutomationsChanged);
                 }
+                ServerMessage::CandidatesChanged => {
+                    return Ok(crate::notifications::Update::CandidatesChanged);
+                }
                 ServerMessage::CommandsChanged => {
                     return Ok(crate::notifications::Update::CommandsChanged);
                 }
@@ -4076,6 +4079,12 @@ impl ControlClient {
                     self.observed_notifications.push_back(update);
                 }
             }
+            ServerMessage::CandidatesChanged => {
+                let update = crate::notifications::Update::CandidatesChanged;
+                if !self.observed_notifications.contains(&update) {
+                    self.observed_notifications.push_back(update);
+                }
+            }
             ServerMessage::CommandsChanged => {
                 let update = crate::notifications::Update::CommandsChanged;
                 if !self.observed_notifications.contains(&update) {
@@ -4363,6 +4372,7 @@ fn message_targets(message: &ServerMessage, expected: TerminalId) -> bool {
         | ServerMessage::ChatAgentAddresses { .. }
         | ServerMessage::AutomationProposalsChanged { .. }
         | ServerMessage::AutomationsChanged
+        | ServerMessage::CandidatesChanged
         | ServerMessage::CommandsChanged
         | ServerMessage::CommandProposalsChanged
         | ServerMessage::CommandRunConfirmation { .. }
@@ -4404,6 +4414,7 @@ fn message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::ConversationPullRequests { .. } => "conversation_pull_requests",
         ServerMessage::AutomationProposalsChanged { .. } => "automation_proposals_changed",
         ServerMessage::AutomationsChanged => "automations_changed",
+        ServerMessage::CandidatesChanged => "candidates_changed",
         ServerMessage::CommandsChanged => "commands_changed",
         ServerMessage::CommandProposalsChanged => "command_proposals_changed",
         ServerMessage::CommandRunConfirmation { .. } => "command_run_confirmation",

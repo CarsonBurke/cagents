@@ -24,6 +24,9 @@ pub enum Action {
     /// The daemon says automations, their runs or their receipts changed,
     /// or the window started watching for that.
     AutomationsChanged,
+    /// The daemon says candidate records or daemon-refreshed Git, roster, or
+    /// pull-request observations for them changed.
+    CandidatesChanged,
     /// Automations might have changed while the window could not watch the
     /// daemon.
     AutomationsUnwatched,
@@ -470,6 +473,7 @@ fn observe(
                 Action::AutomationRequestsChanged(Some(repository))
             }
             Update::AutomationsChanged => Action::AutomationsChanged,
+            Update::CandidatesChanged => Action::CandidatesChanged,
             Update::CommandsChanged => Action::CommandsChanged,
             Update::CommandProposalsChanged => Action::CommandRequestsChanged,
             // Browser runs that need consent are not offered in windows yet.
@@ -1213,6 +1217,7 @@ impl Cagents {
                 self.automations_changed(true);
                 Task::none()
             }
+            Action::CandidatesChanged => self.candidates_changed(),
             Action::AutomationsUnwatched => {
                 self.automations_changed(false);
                 Task::none()

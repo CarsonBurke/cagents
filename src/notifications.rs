@@ -686,6 +686,8 @@ pub enum Update {
     AutomationProposalsChanged(std::path::PathBuf),
     /// Automations, their runs or what was recorded about them changed.
     AutomationsChanged,
+    /// Candidate records or daemon-refreshed observations for them changed.
+    CandidatesChanged,
     CommandsChanged,
     CommandProposalsChanged,
     CommandRunConfirmation(Box<crate::commands::RunSummary>),

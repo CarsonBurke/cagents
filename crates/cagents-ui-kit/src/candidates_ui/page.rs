@@ -593,6 +593,11 @@ impl Page {
         self.read.owe(now);
     }
 
+    /// Whether a read of the candidate is owed regardless of age.
+    pub(super) fn owed(&self) -> bool {
+        self.read.owed()
+    }
+
     /// When the next read of the candidate falls due, while none is in
     /// flight.
     pub(super) fn due_at(&self) -> Option<std::time::Instant> {
