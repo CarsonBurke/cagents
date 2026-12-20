@@ -504,8 +504,6 @@ pub(super) fn checksum_for(manifest: &str, name: &str) -> Result<[u8; 32], Updat
     found.ok_or_else(|| invalid(format!("release lacks checksum for {name}")))
 }
 pub(super) fn verify_digest(file: &mut File, expected: &[u8; 32]) -> Result<(), UpdateError> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    use sha2_image::{Digest, Sha256};
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];

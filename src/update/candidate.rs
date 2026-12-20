@@ -92,7 +92,7 @@ pub(super) fn open_prepared_binary(
         hasher.update(&buf[..count]);
         sealed.write_all(&buf[..count])?;
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = base16ct::lower::encode_string(&hasher.finalize());
     if total == 0 {
         return Err(invalid("the prepared candidate executable is empty"));
     }
@@ -504,14 +504,14 @@ esac
             assert_eq!(candidate.identity.version, "9.8.7");
             assert_eq!(
                 candidate.identity.digest,
-                format!(
-                    "{:x}",
-                    Sha256::digest(
-                        fs::read(format!("/proc/self/fd/{}", archive.as_raw_fd())).unwrap()
-                    )
-                )
+                base16ct::lower::encode_string(&Sha256::digest(
+                    fs::read(format!("/proc/self/fd/{}", archive.as_raw_fd())).unwrap()
+                ))
             );
-            assert_eq!(daemon_digest, format!("{:x}", Sha256::digest(DAEMON_BYTES)));
+            assert_eq!(
+                daemon_digest,
+                base16ct::lower::encode_string(&Sha256::digest(DAEMON_BYTES))
+            );
         }
 
         #[test]

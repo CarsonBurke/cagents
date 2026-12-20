@@ -392,7 +392,7 @@ fn beyond_summary<'a>(text: &'a str, summary: &str) -> &'a str {
 
 fn diagnostic_key(text: &str) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
+    base16ct::lower::encode_string(&sha2::Sha256::digest(text.as_bytes()))
 }
 
 // Shared by the actual bounded preview widget and its transcript catalog.

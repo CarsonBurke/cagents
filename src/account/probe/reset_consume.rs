@@ -320,28 +320,25 @@ fn binding(
     expected: &Identity,
     actor: Option<ResetActor>,
 ) -> Binding {
-    let identity = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "{}\n{}",
-                expected
-                    .email
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_lowercase(),
-                expected
-                    .organization
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_lowercase()
-            )
-            .as_bytes()
+    let identity = base16ct::lower::encode_string(&Sha256::digest(
+        format!(
+            "{}\n{}",
+            expected
+                .email
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+            expected
+                .organization
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
         )
-    );
-    let key = format!("{:x}", Sha256::digest(key.as_bytes()));
+        .as_bytes(),
+    ));
+    let key = base16ct::lower::encode_string(&Sha256::digest(key.as_bytes()));
     let directory =
         crate::instance::project_dirs().map(|dirs| dirs.data_local_dir().join("reset-attempts"));
     Binding {

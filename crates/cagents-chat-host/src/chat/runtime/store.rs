@@ -628,11 +628,11 @@ impl Store {
             "data:image/gif" => "gif",
             _ => return Err("Unsupported inline image format".into()),
         };
-        let digest = Sha256::digest(url.as_bytes());
+        let digest = base16ct::lower::encode_string(&Sha256::digest(url.as_bytes()));
         let path = self
             .directory
             .path
-            .join(format!("image-{digest:x}.{extension}"));
+            .join(format!("image-{digest}.{extension}"));
         if !path.exists() {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)

@@ -26,6 +26,7 @@ directories.workspace = true
 libc.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
+base16ct.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

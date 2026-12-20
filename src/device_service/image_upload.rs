@@ -107,7 +107,7 @@ mod receive {
         pub(super) fn checked(self) -> Result<Self, String> {
             use sha2::Digest;
             if let Self::Image { bytes, sha256, .. } = &self
-                && format!("{:x}", sha2::Sha256::digest(bytes)) != *sha256
+                && base16ct::lower::encode_string(&sha2::Sha256::digest(bytes)) != *sha256
             {
                 return Err(
                     "The image changed on its way to the device. Attach the image again.".into(),
@@ -395,7 +395,7 @@ pub(super) fn send_with(
     use sha2::Digest;
     let name = within(name, MAX_NAME_BYTES);
     let upload = uuid::Uuid::new_v4();
-    let sha256 = format!("{:x}", sha2::Sha256::digest(bytes));
+    let sha256 = base16ct::lower::encode_string(&sha2::Sha256::digest(bytes));
     let total = bytes.len() as u64;
     let mut offset = 0usize;
     for chunk in bytes.chunks(PART_BYTES) {
@@ -467,7 +467,7 @@ mod tests {
 
     fn digest(bytes: &[u8]) -> String {
         use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(bytes))
+        base16ct::lower::encode_string(&sha2::Sha256::digest(bytes))
     }
 
     fn parts(bytes: &[u8], provider: Provider) -> Vec<ImagePart> {

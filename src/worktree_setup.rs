@@ -457,7 +457,7 @@ pub fn load(primary: &Path) -> Result<Option<SetupPlan>, SetupError> {
     Ok(Some(SetupPlan {
         copy: config.copy,
         commands,
-        fingerprint: format!("{:x}", Sha256::digest(&bytes)),
+        fingerprint: base16ct::lower::encode_string(&Sha256::digest(&bytes)),
     }))
 }
 

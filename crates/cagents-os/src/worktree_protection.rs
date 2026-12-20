@@ -114,8 +114,8 @@ fn lock_path(runtime: &Path, directory: &Path) -> io::Result<PathBuf> {
     let locks = runtime.join("cagents-worktree-protection");
     crate::secure_file::prepare_private_directory(&locks)?;
     Ok(locks.join(format!(
-        "{:x}.lock",
-        Sha256::digest(directory.as_os_str().as_bytes())
+        "{}.lock",
+        base16ct::lower::encode_string(&Sha256::digest(directory.as_os_str().as_bytes()))
     )))
 }
 

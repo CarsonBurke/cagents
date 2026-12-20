@@ -37,7 +37,7 @@ fn ed25519(seed: [u8; 32]) -> (PublicKey, impl Fn(&[u8]) -> String) {
 fn p256_phone(secret: [u8; 32]) -> (PublicKey, impl Fn(&[u8]) -> String) {
     use p256::ecdsa::signature::Signer as _;
     let signer = p256::ecdsa::SigningKey::from_slice(&secret).unwrap();
-    let point = signer.verifying_key().to_encoded_point(false);
+    let point = signer.verifying_key().to_sec1_point(false);
     let blob = ssh_blob(&[b"ecdsa-sha2-nistp256", b"nistp256", point.as_bytes()]);
     let key = PublicKey::parse(&format!(
         "ecdsa-sha2-nistp256 {}",
@@ -65,6 +65,47 @@ fn mpint(bytes: &[u8]) -> Vec<u8> {
     } else {
         trimmed
     }
+}
+
+/// A signature `openssl dgst -sha256 -sign` made with a throwaway P-256 key,
+/// outside the crate that verifies it. Its S is in the upper half of the
+/// group order, as about half of a phone keystore's signatures are: P-256
+/// accepts both S and its low-S twin, and a verifier that demanded low S
+/// would refuse half of a phone's proofs.
+#[test]
+fn a_p256_phone_signature_made_elsewhere_verifies_with_either_s() {
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+    let point = hex(concat!(
+        "04",
+        "4375bd4077357317134e71b22e929ee8c3978eeaf38edf600bbfc28696ccf6f2",
+        "1bab6045b239cdfa1dfb5c787bcc955208cd3c727e1a4878ddf61cb242854f56",
+    ));
+    let key = PublicKey::parse(&format!(
+        "ecdsa-sha2-nistp256 {}",
+        base64::engine::general_purpose::STANDARD.encode(ssh_blob(&[
+            b"ecdsa-sha2-nistp256",
+            b"nistp256",
+            &point
+        ]))
+    ))
+    .unwrap();
+    let r = hex("0ac7a03495f64f61a3ab97d7fa226597dcbcf3280b0a9ad00fb09d9945dc5d1a");
+    let high_s = hex("9baf9928a985c33a18ef9b594dd6eb3be8494ff955d34a447d0784ba2846c7ef");
+    let low_s = hex("645066d6567a3cc6e71064a6b22914c3d49daab45144544076b24608d41c5d62");
+    let signature =
+        |s: &[u8]| ssh_blob(&[b"ecdsa-sha2-nistp256", &ssh_blob(&[&mpint(&r), &mpint(s)])]);
+    let data = b"cagents phone proof";
+    assert_eq!(key.verify(data, &signature(&high_s)), Ok(()));
+    assert_eq!(key.verify(data, &signature(&low_s)), Ok(()));
+    assert_eq!(
+        key.verify(b"another proof", &signature(&high_s)),
+        Err(SignatureError::Wrong)
+    );
 }
 
 struct Home {

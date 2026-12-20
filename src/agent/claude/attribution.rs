@@ -37,7 +37,10 @@ const MAX_SETTINGS_FILE: u64 = 2 * 1024 * 1024;
 
 fn attribution_filename(settings: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!(".claude-attribution-{:x}.json", Sha256::digest(settings))
+    format!(
+        ".claude-attribution-{}.json",
+        base16ct::lower::encode_string(&Sha256::digest(settings))
+    )
 }
 
 fn write_attribution_file(directory: &Path, settings: &str) -> std::io::Result<String> {

@@ -600,7 +600,7 @@ pub fn credential_fingerprint() -> Result<String, String> {
             None => add_digest(&mut digest, b"absent"),
         }
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(base16ct::lower::encode_string(&digest.finalize()))
 }
 
 fn add_digest(digest: &mut Sha256, bytes: &[u8]) {
@@ -613,7 +613,7 @@ fn digest(parts: &[&str]) -> String {
     for part in parts {
         add_digest(&mut digest, part.as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    base16ct::lower::encode_string(&digest.finalize())
 }
 
 fn target_name(credentials: &str, key: &PullRequestKey) -> String {

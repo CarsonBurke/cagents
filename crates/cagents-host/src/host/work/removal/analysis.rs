@@ -716,7 +716,7 @@ fn lfs_matches(file: &Path, pointer: &[u8]) -> std::io::Result<bool> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()).as_bytes() == oid.as_slice())
+    Ok(base16ct::lower::encode_string(&hasher.finalize()).as_bytes() == oid.as_slice())
 }
 
 /// `$Id: <oid> $` as `$Id$`: the form `ident` stores, so a file committed
@@ -902,7 +902,7 @@ fn token(parts: &[&[u8]]) -> String {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
-    format!("{:x}", hasher.finalize())
+    base16ct::lower::encode_string(&hasher.finalize())
 }
 
 fn analyze(

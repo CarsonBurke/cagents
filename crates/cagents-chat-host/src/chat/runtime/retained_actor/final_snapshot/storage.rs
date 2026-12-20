@@ -32,7 +32,7 @@ struct Location {
 
 fn fingerprint(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    base16ct::lower::encode_string(&Sha256::digest(bytes))
 }
 
 fn boot_prefix(boot: &BootId) -> String {

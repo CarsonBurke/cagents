@@ -790,11 +790,11 @@ fn encrypt(
     salt: [u8; 16],
 ) -> Option<Vec<u8>> {
     use aes_gcm::{Aes128Gcm, KeyInit, aead::Aead};
-    use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
     use sha2::Sha256;
 
     let receiver_key = p256::PublicKey::from_sec1_bytes(receiver).ok()?;
-    let sender_public = sender.public_key().to_encoded_point(false);
+    let sender_public = sender.public_key().to_sec1_point(false);
     let shared = p256::ecdh::diffie_hellman(sender.to_nonzero_scalar(), receiver_key.as_affine());
 
     let mut key_info = Vec::with_capacity(14 + 65 + 65);
@@ -837,7 +837,7 @@ fn encrypt(
 fn vapid_authorization(key: &p256::SecretKey, endpoint: &Url, now_seconds: u64) -> String {
     use p256::{
         ecdsa::{Signature, SigningKey, signature::Signer as _},
-        elliptic_curve::sec1::ToEncodedPoint as _,
+        elliptic_curve::sec1::ToSec1Point as _,
     };
 
     let header = BASE64.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
@@ -849,7 +849,7 @@ fn vapid_authorization(key: &p256::SecretKey, endpoint: &Url, now_seconds: u64) 
     let claims = BASE64.encode(claims.to_string());
     let signed = format!("{header}.{claims}");
     let signature: Signature = SigningKey::from(key).sign(signed.as_bytes());
-    let public = BASE64.encode(key.public_key().to_encoded_point(false).as_bytes());
+    let public = BASE64.encode(key.public_key().to_sec1_point(false).as_bytes());
     format!(
         "vapid t={signed}.{}, k={public}",
         BASE64.encode(signature.to_bytes())

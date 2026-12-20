@@ -117,10 +117,12 @@ fn claude_option(runtime: &Path, cli: &str) -> io::Result<String> {
     .to_string();
     // A terminal can outlive the daemon. Stage changed plugin contents in a
     // new directory so a running process still has what it launched with.
-    let digest = Sha256::digest([manifest.as_bytes(), hooks.as_bytes()].concat());
+    let digest = base16ct::lower::encode_string(&Sha256::digest(
+        [manifest.as_bytes(), hooks.as_bytes()].concat(),
+    ));
     let plugin = runtime
         .join(PLUGIN_PARENT)
-        .join(format!("{PLUGIN_NAME}-{digest:x}"));
+        .join(format!("{PLUGIN_NAME}-{digest}"));
     let metadata = plugin.join(".claude-plugin");
     let config = plugin.join("hooks");
     for dir in [&metadata, &config] {
@@ -170,9 +172,9 @@ fn codex_option(cli: &str) -> String {
                 "type": "command",
             }],
         });
-        let hash = Sha256::digest(normalized.to_string());
+        let hash = base16ct::lower::encode_string(&Sha256::digest(normalized.to_string()));
         let source = format!("/<session-flags>/config.toml:{key}:0:0");
-        trust.push(format!(r#""{source}"={{trusted_hash="sha256:{hash:x}"}}"#));
+        trust.push(format!(r#""{source}"={{trusted_hash="sha256:{hash}"}}"#));
         let command = toml::Value::String(command);
         config.push_str(&format!(
             r#"{event}=[{{hooks=[{{type="command",command={command},timeout={TIMEOUT_SECS}}}]}}],"#

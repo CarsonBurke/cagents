@@ -761,7 +761,7 @@ impl DaemonImpact {
             .collect();
         sessions.sort_by_key(|(id, _)| *id);
         let bytes = serde_json::to_vec(&(&self.capability.proof, &sessions)).ok()?;
-        Some(format!("{:x}", Sha256::digest(bytes)))
+        Some(base16ct::lower::encode_string(&Sha256::digest(bytes)))
     }
 
     /// Action label when the only blockers are idle conversations that can be

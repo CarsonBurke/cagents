@@ -1983,7 +1983,8 @@ impl StateStore {
         use sha2::Digest;
         // A receipt verifies retries without retaining another hidden copy of
         // draft text or account configuration after an explicit discard.
-        let digest = format!("{:x}", sha2::Sha256::digest(to_json(copy)?.as_bytes()));
+        let digest =
+            base16ct::lower::encode_string(&sha2::Sha256::digest(to_json(copy)?.as_bytes()));
         let mut manifest = load_workspace_manifest_connection(&transaction, copy.workspace)?
             .ok_or_else(|| invalid_state!("Retained chat copy workspace disappeared"))?;
         let existing = existing_cards(&transaction, &workspace)?;

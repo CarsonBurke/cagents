@@ -149,7 +149,10 @@ impl ProofShard {
 
 fn proof_file(proof: &HostSessionProof) -> Result<String, String> {
     let bytes = serde_json::to_vec(proof).map_err(|error| error.to_string())?;
-    Ok(format!("{:x}.json", Sha256::digest(bytes)))
+    Ok(format!(
+        "{}.json",
+        base16ct::lower::encode_string(&Sha256::digest(bytes))
+    ))
 }
 
 fn archive_store(root: &fs_safety::Root, lineage: uuid::Uuid) -> Result<Option<Store>, String> {

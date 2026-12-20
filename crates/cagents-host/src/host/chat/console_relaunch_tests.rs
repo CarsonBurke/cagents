@@ -440,7 +440,7 @@ while True:
             use sha2::{Digest, Sha256};
 
             let checkpoint = fs::read(Store::discover().unwrap().path).unwrap();
-            let digest = format!("{:x}", Sha256::digest(checkpoint));
+            let digest = base16ct::lower::encode_string(&Sha256::digest(checkpoint));
             let restored = super::super::state::restore_upgrade_with_digest(
                 &successor,
                 Path::new("/proc"),

@@ -61,7 +61,7 @@ fn request(state: &Path, job: &str) -> Result<Vec<u8>, UpdateError> {
 }
 
 fn request_digest(request: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(request))
+    base16ct::lower::encode_string(&Sha256::digest(request))
 }
 
 impl Handoff {

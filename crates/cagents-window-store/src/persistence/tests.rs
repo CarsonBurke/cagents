@@ -360,7 +360,7 @@ fn retained_ui_format_normal_writer_reopens_and_exports_only_when_requested() {
                 .unwrap_or(0),
             0
         );
-        let digest = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
+        let digest = base16ct::lower::encode_string(&Sha256::digest(fs::read(&path).unwrap()));
         let manifest = serde_json::json!({
             "head": head, "schema_version": CURRENT_SCHEMA_VERSION,
             "producer_version": crate::version(),

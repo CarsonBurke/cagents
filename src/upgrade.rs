@@ -1957,7 +1957,9 @@ pub mod handoff {
                 return Ok(None);
             }
             let bytes = checkpoint_phase_bytes(saved, Phase::Ready)?;
-            Ok(Some(format!("{:x}", Sha256::digest(&bytes))))
+            Ok(Some(base16ct::lower::encode_string(&Sha256::digest(
+                &bytes,
+            ))))
         }
     }
 
@@ -2566,7 +2568,7 @@ pub mod handoff {
             Ok(Some(CheckpointStatus {
                 proof: envelope.proof,
                 phase: envelope.phase,
-                digest: format!("{:x}", Sha256::digest(&bytes)),
+                digest: base16ct::lower::encode_string(&Sha256::digest(&bytes)),
             }))
         }
 
@@ -2607,7 +2609,7 @@ pub mod handoff {
                 }
                 return Ok(None);
             };
-            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let digest = base16ct::lower::encode_string(&Sha256::digest(&bytes));
             if expected_digest.is_some_and(|expected| digest != expected) {
                 return Err("The acknowledged Ready checkpoint changed before restoration".into());
             }
@@ -2630,14 +2632,14 @@ pub mod handoff {
             to: Phase,
         ) -> Result<String, String> {
             let bytes = self.read_bytes()?.ok_or("Upgrade checkpoint disappeared")?;
-            if format!("{:x}", Sha256::digest(&bytes)) != expected_digest {
+            if base16ct::lower::encode_string(&Sha256::digest(&bytes)) != expected_digest {
                 return Err(
                     "Upgrade checkpoint changed before its restore phase transition".into(),
                 );
             }
             let bytes = checkpoint_phase_bytes(&bytes, to)?;
             self.write_named(FILE, &bytes)?;
-            Ok(format!("{:x}", Sha256::digest(&bytes)))
+            Ok(base16ct::lower::encode_string(&Sha256::digest(&bytes)))
         }
 
         #[cfg(all(target_os = "macos", feature = "host"))]
@@ -2650,7 +2652,7 @@ pub mod handoff {
                     let ready_digest = checkpoint.adoption_ready_digest(&bytes)?;
                     Ok((
                         checkpoint,
-                        format!("{:x}", Sha256::digest(&bytes)),
+                        base16ct::lower::encode_string(&Sha256::digest(&bytes)),
                         ready_digest,
                     ))
                 })

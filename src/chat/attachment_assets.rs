@@ -644,7 +644,7 @@ fn storage_error(error: impl std::fmt::Display) -> String {
     format!("Image storage: {error}")
 }
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    base16ct::lower::encode_string(&Sha256::digest(bytes))
 }
 
 fn now_ms() -> Result<u64, String> {

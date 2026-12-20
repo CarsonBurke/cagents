@@ -445,7 +445,7 @@ impl Fixture {
         }
         fs::write(release.join("claude"), &binary).unwrap();
         fs::write(release.join("manifest.json.sig"), "test signature\n").unwrap();
-        let artifact = json!({"binary": "claude", "checksum": format!("{:x}", Sha256::digest(binary.as_bytes())), "size": binary.len()});
+        let artifact = json!({"binary": "claude", "checksum": base16ct::lower::encode_string(&Sha256::digest(binary.as_bytes())), "size": binary.len()});
         let manifest = json!({"version": version, "platforms": {"linux-x64": artifact, "linux-arm64": artifact}});
         fs::write(release.join("manifest.json"), manifest.to_string()).unwrap();
         fs::write(source.join("latest"), version).unwrap();
@@ -952,7 +952,7 @@ esac
                 "build": {"product": "omp", "version": version, "channel": "stable"},
                 "file": {
                     "name": "omp-linux-x64", "platform": "linux", "arch": "x86_64",
-                    "size": binary.len(), "sha256": format!("{:x}", Sha256::digest(binary)),
+                    "size": binary.len(), "sha256": base16ct::lower::encode_string(&Sha256::digest(binary)),
                 },
                 "download": "https://dl.stencil.so/omp",
             });

@@ -65,7 +65,10 @@ pub(super) fn installation_directory() -> Option<PathBuf> {
 }
 
 fn record_path(directory: &Path, account: &AccountId) -> PathBuf {
-    directory.join(format!("{:x}.json", Sha256::digest(account.as_str())))
+    directory.join(format!(
+        "{}.json",
+        base16ct::lower::encode_string(&Sha256::digest(account.as_str()))
+    ))
 }
 
 fn read_record(path: &Path) -> io::Result<Record> {
@@ -169,7 +172,7 @@ pub(super) fn record(
     }
     crate::secure_file::reject_symlink_components(directory)?;
     let path = record_path(directory, account);
-    let home = format!("{:x}", Sha256::digest(key));
+    let home = base16ct::lower::encode_string(&Sha256::digest(key));
     let mut record = match read_record(&path) {
         Ok(record) if record.account == *account => record,
         Ok(_) => {

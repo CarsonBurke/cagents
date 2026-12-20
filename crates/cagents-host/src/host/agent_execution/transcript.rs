@@ -2054,9 +2054,10 @@ mod tests {
         let read_bytes = metric("/proc/self/io", "rchar:") - io_before;
         let rss_kib = metric("/proc/self/status", "VmHWM:");
         use sha2::{Digest as _, Sha256};
-        let page_hash = Sha256::digest(serde_json::to_vec(&result).unwrap());
+        let page_hash =
+            base16ct::lower::encode_string(&Sha256::digest(serde_json::to_vec(&result).unwrap()));
         println!(
-            "{scenario}: {took:?}, rchar delta {read_bytes}, peak RSS {rss_kib} KiB, page SHA-256 {page_hash:x}"
+            "{scenario}: {took:?}, rchar delta {read_bytes}, peak RSS {rss_kib} KiB, page SHA-256 {page_hash}"
         );
     }
 

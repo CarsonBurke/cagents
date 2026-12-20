@@ -1,5 +1,6 @@
 //! Read the two Linux review inputs from the same authenticated archive.
 use super::*;
+use crate::digest_writer::DigestWriter;
 use flate2::bufread::MultiGzDecoder;
 use std::{
     io::BufReader,
@@ -100,9 +101,9 @@ fn read_members(
                 cli = Some(file);
                 count
             } else {
-                let mut digest = Sha256::new();
+                let mut digest = DigestWriter(Sha256::new());
                 let count = io::copy(&mut member, &mut digest)?;
-                daemon = Some(format!("{:x}", digest.finalize()));
+                daemon = Some(base16ct::lower::encode_string(&digest.0.finalize()));
                 count
             };
             if count != expected {
@@ -196,7 +197,10 @@ mod tests {
         let mut bytes = Vec::new();
         cli.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"123");
-        assert_eq!(digest, format!("{:x}", Sha256::digest(b"456")));
+        assert_eq!(
+            digest,
+            base16ct::lower::encode_string(&Sha256::digest(b"456"))
+        );
         for archive in [fixture(b"1234", b"5"), fixture(b"1", b"2345")] {
             assert!(matches!(read(&archive), Err(UpdateError::Invalid(_))));
         }

@@ -380,8 +380,7 @@ impl Intent {
             &state.join(format!("{}.request", self.job)),
             SMALL_ASSET_LIMIT,
         )?;
-        let digest = Sha256::digest(request);
-        if format!("{digest:x}") != self.request_digest {
+        if base16ct::lower::encode_string(&Sha256::digest(request)) != self.request_digest {
             return Err(invalid("Installed cutover request changed"));
         }
         Ok(())
@@ -625,7 +624,9 @@ impl Intent {
 }
 
 fn hashed_json(value: &impl Serialize) -> Result<String, UpdateError> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+    Ok(base16ct::lower::encode_string(&Sha256::digest(
+        serde_json::to_vec(value)?,
+    )))
 }
 
 /// Written with the transferred worker lease and launch fence held, after
@@ -1551,7 +1552,7 @@ mod tests {
         let inventory = empty_inventory();
         let bytes = serde_json::to_vec(&Witness {
             version: 1,
-            intent_digest: format!("{:x}", Sha256::digest(&original)),
+            intent_digest: base16ct::lower::encode_string(&Sha256::digest(&original)),
             inventory_digest: hashed_json(&inventory).unwrap(),
             inventory,
         })

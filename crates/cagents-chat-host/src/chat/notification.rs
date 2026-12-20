@@ -202,7 +202,7 @@ pub(crate) fn waiting_fingerprint(requests: &[Request]) -> Option<String> {
             }
         }
     }
-    Some(format!("{:x}", digest.finalize()))
+    Some(base16ct::lower::encode_string(&digest.finalize()))
 }
 
 /// Compose notification content from resident metadata, without paging the transcript.

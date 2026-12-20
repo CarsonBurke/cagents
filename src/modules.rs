@@ -56,6 +56,8 @@ pub mod device_service;
 pub mod device_stats;
 pub mod device_trust;
 pub mod diagnostics;
+/// Hashes what is written to it, for `io::copy` and streaming serializers.
+pub mod digest_writer;
 #[cfg(feature = "ui")]
 pub mod document_link;
 #[cfg(any(feature = "ui", feature = "host"))]

@@ -359,8 +359,8 @@ impl VapidKey {
     /// The public key, uncompressed and base64url: what the phone registers
     /// with its distributor, and the `k` of each push's authorization.
     pub fn public(&self) -> String {
-        use p256::elliptic_curve::sec1::ToEncodedPoint as _;
-        BASE64.encode(self.0.public_key().to_encoded_point(false).as_bytes())
+        use p256::elliptic_curve::sec1::ToSec1Point as _;
+        BASE64.encode(self.0.public_key().to_sec1_point(false).as_bytes())
     }
 
     pub fn secret(&self) -> &p256::SecretKey {

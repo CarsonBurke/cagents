@@ -87,7 +87,10 @@ pub(super) fn root() -> Option<PathBuf> {
 }
 
 fn file_name(identity: &str) -> String {
-    format!("{:x}.json", Sha256::digest(identity.as_bytes()))
+    format!(
+        "{}.json",
+        base16ct::lower::encode_string(&Sha256::digest(identity.as_bytes()))
+    )
 }
 
 fn io_error(error: ResolveError) -> io::Error {

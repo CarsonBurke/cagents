@@ -82,7 +82,10 @@ impl ReviewRequest {
             digest.update(part);
         }
         digest.update(self.port.unwrap_or(443).to_le_bytes());
-        format!("review:{:x}", digest.finalize())
+        format!(
+            "review:{}",
+            base16ct::lower::encode_string(&digest.finalize())
+        )
     }
 
     pub fn repository_key(&self) -> GitHubRepoKey {

@@ -33,7 +33,7 @@ pub fn page(directory: &Path, id: Uuid) -> Result<Kept, String> {
     validate_private(&file)?;
     let bytes = fs_safety::read_bounded(&mut file, MAX_PAGE_BYTES).map_err(storage_error)?;
     if bytes.len() as u64 != record.bytes
-        || format!("{:x}", Sha256::digest(&bytes)) != record.sha256
+        || base16ct::lower::encode_string(&Sha256::digest(&bytes)) != record.sha256
     {
         return Err("The page's saved copy changed after it was shown.".into());
     }

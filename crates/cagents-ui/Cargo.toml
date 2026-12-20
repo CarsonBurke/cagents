@@ -90,6 +90,7 @@ rusqlite = { workspace = true, features = ["bundled"] }
 jiff.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
+base16ct.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true

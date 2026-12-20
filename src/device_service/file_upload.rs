@@ -607,7 +607,7 @@ mod receive {
 
     /// Keeps a whole file whose bytes match the digest it was sent with.
     fn finish(mut upload: Upload) -> Result<PathBuf, String> {
-        let digest = format!("{:x}", std::mem::take(&mut upload.hasher).finalize());
+        let digest = base16ct::lower::encode_string(&std::mem::take(&mut upload.hasher).finalize());
         if digest != upload.sha256 {
             return Err(format!(
                 "The file changed on its way to the device. {}",
@@ -916,7 +916,7 @@ impl Source {
             file,
             name,
             total,
-            sha256: format!("{:x}", hasher.finalize()),
+            sha256: base16ct::lower::encode_string(&hasher.finalize()),
         })
     }
 }
@@ -1015,7 +1015,7 @@ mod tests {
 
     fn digest(bytes: &[u8]) -> String {
         use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(bytes))
+        base16ct::lower::encode_string(&sha2::Sha256::digest(bytes))
     }
 
     fn parts(bytes: &[u8], name: &str, provider: Provider) -> Vec<FilePart> {

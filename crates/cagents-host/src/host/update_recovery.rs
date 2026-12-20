@@ -1028,7 +1028,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
             return;
         };
-        let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let hash = |bytes: &[u8]| base16ct::lower::encode_string(&Sha256::digest(bytes));
         let proof = |epoch| HostSessionProof {
             host_session_id: HostSessionId::new("settled-restart"),
             boot_id: crate::daemon::read_boot_id().unwrap(),

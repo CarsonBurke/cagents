@@ -612,7 +612,7 @@ fn digest_versioned(
     }
     check_opened_version(file)?;
     file.rewind()?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(base16ct::lower::encode_string(&hasher.finalize()))
 }
 
 fn content_identity(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
@@ -842,7 +842,10 @@ mod tests {
 
             let mut file = Reader::open(&directory.path().join(name)).unwrap();
             let digest = file.digest().unwrap();
-            assert_eq!(digest, format!("{:x}", sha2::Sha256::digest(&copy)));
+            assert_eq!(
+                digest,
+                base16ct::lower::encode_string(&sha2::Sha256::digest(&copy))
+            );
             let chunk = file.read_chunk(0, copy.len().min(64) as u32).unwrap();
             assert_eq!(chunk, copy[..chunk.len()]);
             drop(file);
@@ -863,7 +866,7 @@ mod tests {
 
         let mut reader = Reader::open_nonblocking(&path).unwrap();
         assert_eq!(reader.info.bytes, payload.len() as u64);
-        let expected_digest = format!("{:x}", sha2::Sha256::digest(&payload));
+        let expected_digest = base16ct::lower::encode_string(&sha2::Sha256::digest(&payload));
         assert_eq!(reader.digest().unwrap(), expected_digest);
 
         let mut reassembled = Vec::with_capacity(payload.len());
@@ -886,7 +889,7 @@ mod tests {
         fs::write(&path, original).unwrap();
 
         let mut reader = Reader::open_nonblocking(&path).unwrap();
-        let expected = format!("{:x}", sha2::Sha256::digest(original));
+        let expected = base16ct::lower::encode_string(&sha2::Sha256::digest(original));
         assert_eq!(reader.digest().unwrap(), expected);
 
         // Atomic replacement swaps the directory entry to a new inode and
@@ -907,7 +910,7 @@ mod tests {
         assert_eq!(live.info.bytes, 8);
         assert_eq!(
             live.digest().unwrap(),
-            format!("{:x}", sha2::Sha256::digest(b"replaced"))
+            base16ct::lower::encode_string(&sha2::Sha256::digest(b"replaced"))
         );
         fs::write(&path, b"mutated-in-place").unwrap();
         let error = live.read_chunk(0, 8).unwrap_err();

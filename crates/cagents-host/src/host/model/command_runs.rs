@@ -421,7 +421,10 @@ fn subject_key(
     // Run input is validated against the command definition before admission.
     // A label requires input, and commands without a label take none.
     match request.input.as_deref() {
-        Some(input) => Ok(format!("input:{:x}:{subject}", Sha256::digest(input))),
+        Some(input) => Ok(format!(
+            "input:{}:{subject}",
+            base16ct::lower::encode_string(&Sha256::digest(input))
+        )),
         None => Ok(subject),
     }
 }

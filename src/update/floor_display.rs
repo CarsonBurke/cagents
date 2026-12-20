@@ -66,7 +66,7 @@ impl StopList {
             identities,
         ))
         .expect("stop lists contain only serializable values");
-        format!("{:x}", Sha256::digest(encoded))
+        base16ct::lower::encode_string(&Sha256::digest(encoded))
     }
 
     pub fn render(&self) -> String {
@@ -176,7 +176,7 @@ pub(super) fn terminal_item(
 
 fn identity(value: &impl Serialize) -> String {
     let encoded = serde_json::to_vec(value).expect("source descriptors are serializable");
-    format!("{:x}", Sha256::digest(encoded))
+    base16ct::lower::encode_string(&Sha256::digest(encoded))
 }
 
 /// `--yes` accepts only the ordinary review. A person at a terminal must type

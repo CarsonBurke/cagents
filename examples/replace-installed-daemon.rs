@@ -119,7 +119,7 @@ fn hash_file(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(base16ct::lower::encode_string(&hash.finalize()))
 }
 fn verify_target(root: &Path, pins: &[(&str, &str)]) -> Result<()> {
     let bin = root.join("bin");

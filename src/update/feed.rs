@@ -775,7 +775,7 @@ mod tests {
             fs::write(release_dir.join(name), bytes).unwrap();
             value["assets"][name] = serde_json::json!({
                 "size": bytes.len(),
-                "sha256": format!("{:x}", Sha256::digest(bytes)),
+                "sha256": base16ct::lower::encode_string(&Sha256::digest(bytes)),
             });
         }
         let bytes = serde_json::to_vec(&value).unwrap();
@@ -895,7 +895,7 @@ mod tests {
             fs::write(directory.join(name), bytes).unwrap();
             value["assets"][name] = serde_json::json!({
                 "size": bytes.len(),
-                "sha256": format!("{:x}", Sha256::digest(bytes)),
+                "sha256": base16ct::lower::encode_string(&Sha256::digest(bytes)),
             });
         }
         let bytes = serde_json::to_vec(&value).unwrap();

@@ -292,8 +292,12 @@ impl TerminalLineage {
     ) -> Result<Self, postcard::Error> {
         use sha2::{Digest, Sha256};
         let digest = encoding_for(TERMINAL_LINEAGE_PROTOCOL, || {
-            postcard::to_io(&(sources, relaunches), Sha256::new())
+            postcard::to_io(
+                &(sources, relaunches),
+                crate::digest_writer::DigestWriter(Sha256::new()),
+            )
         })?
+        .0
         .finalize();
         Ok(Self {
             token,

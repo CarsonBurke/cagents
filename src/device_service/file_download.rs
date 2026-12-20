@@ -840,7 +840,7 @@ fn fetch_with(
         }
     }
     let (_, sha256) = whole.expect("a part was received");
-    if format!("{:x}", hasher.finalize()) != sha256 {
+    if base16ct::lower::encode_string(&hasher.finalize()) != sha256 {
         return Err(format!("{name} changed on its way here. Open it again."));
     }
     if let Some(file) = partial_file.take() {
@@ -911,7 +911,7 @@ mod tests {
 
     fn digest(bytes: &[u8]) -> String {
         use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(bytes))
+        base16ct::lower::encode_string(&sha2::Sha256::digest(bytes))
     }
 
     fn with_local<T>(test: impl FnOnce(&Path) -> T) -> T {

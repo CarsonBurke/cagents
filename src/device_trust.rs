@@ -154,7 +154,7 @@ fn mac(
     peer: uuid::Uuid,
     claim: &Claim,
 ) -> hmac::Hmac<sha2::Sha256> {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.bytes())
         .expect("HMAC accepts a key of any length");
     let ceiling = claim.ceiling.signed_bytes();
@@ -200,7 +200,7 @@ fn relay_mac(
     nonce: &[u8; SECRET_BYTES],
     peer: uuid::Uuid,
 ) -> hmac::Hmac<sha2::Sha256> {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.bytes())
         .expect("HMAC accepts a key of any length");
     mac.update(b"cagents device relay v1\0");

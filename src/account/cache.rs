@@ -1300,7 +1300,13 @@ impl Cache {
     ) -> io::Result<Option<crate::instance::OwnedLock>> {
         use sha2::{Digest, Sha256};
 
-        self.probe_lock_with(&format!("routing-{:x}", Sha256::digest(key)), operation)
+        self.probe_lock_with(
+            &format!(
+                "routing-{}",
+                base16ct::lower::encode_string(&Sha256::digest(key))
+            ),
+            operation,
+        )
     }
 
     fn probe_lock_with(
@@ -1332,7 +1338,10 @@ impl Cache {
             return Ok(None);
         };
         let home = if let Some(key) = home_key {
-            let name = format!("home-{:x}", Sha256::digest(key));
+            let name = format!(
+                "home-{}",
+                base16ct::lower::encode_string(&Sha256::digest(key))
+            );
             match self.try_probe_lock(&name) {
                 Ok(Some(lock)) => Some(lock),
                 Ok(None) => return Ok(None),

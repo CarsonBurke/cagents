@@ -103,7 +103,7 @@ impl Scope {
         hash.update((item.len() as u64).to_le_bytes());
         hash.update(item.as_bytes());
         hash.update(path.as_bytes());
-        format!("{:x}", hash.finalize())
+        base16ct::lower::encode_string(&hash.finalize())
     }
 }
 

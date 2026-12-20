@@ -100,7 +100,7 @@ fn keep_in(
     if bytes.len() > MAX_STORED_IMAGE_BYTES {
         return Err(Failure::TooLarge(MAX_STORED_IMAGE_BYTES));
     }
-    let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+    let digest = base16ct::lower::encode_string(&sha2::Sha256::digest(bytes));
     if digest != reference.sha256 {
         return Err(Failure::Altered);
     }
@@ -215,7 +215,7 @@ mod tests {
             number: 3,
             device: uuid::Uuid::new_v4(),
             name: "picture.png".into(),
-            sha256: format!("{:x}", sha2::Sha256::digest(bytes)),
+            sha256: base16ct::lower::encode_string(&sha2::Sha256::digest(bytes)),
             extension: "png".into(),
         }
     }

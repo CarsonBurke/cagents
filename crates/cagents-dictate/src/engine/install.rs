@@ -230,7 +230,7 @@ fn download(
             progress(have);
         }
     }
-    if have != file.size || format!("{:x}", hasher.finalize()) != file.sha256 {
+    if have != file.size || base16ct::lower::encode_string(&hasher.finalize()) != file.sha256 {
         if have < file.size {
             return Err((
                 InstallError::Network,
@@ -302,7 +302,7 @@ mod tests {
     }
 
     fn sha256(bytes: &[u8]) -> &'static str {
-        Box::leak(format!("{:x}", Sha256::digest(bytes)).into_boxed_str())
+        Box::leak(base16ct::lower::encode_string(&Sha256::digest(bytes)).into_boxed_str())
     }
 
     fn model(contents: &[(&'static str, &[u8])]) -> &'static Model {

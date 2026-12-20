@@ -16,6 +16,7 @@ default = []
 # without it, for the protocol, the model catalog and where models live, so
 # its graph never resolves onnxruntime, ALSA or an HTTP client.
 engine = [
+    "dep:base16ct",
     "dep:clap",
     "dep:cpal",
     "dep:hound",
@@ -48,6 +49,7 @@ hound = { version = "3.5", optional = true }
 # Carries samples out of the audio callback without locking or allocating.
 rtrb = { version = "0.4", optional = true }
 rustix = { workspace = true, features = ["fs"], optional = true }
+base16ct = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 # Statically links sherpa-onnx and onnxruntime: Parakeet's feature extraction,
 # TDT decoding, Silero VAD and resampling all live there.

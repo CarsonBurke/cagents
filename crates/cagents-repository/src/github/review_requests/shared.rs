@@ -415,7 +415,7 @@ fn name(credentials: &str, repository: &GitHubRepoKey) -> String {
         digest.update((part.len() as u64).to_le_bytes());
         digest.update(part.as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    base16ct::lower::encode_string(&digest.finalize())
 }
 
 fn poll_with(

@@ -938,7 +938,7 @@ impl Seal {
     /// A truncated HMAC-SHA-256: 128 bits are far beyond what forging one
     /// displayed message could be worth, and keep the frame short.
     fn tag(&self, framed: &str) -> String {
-        use hmac::Mac;
+        use hmac::{KeyInit, Mac};
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(framed.as_bytes());
@@ -1001,7 +1001,7 @@ impl Seal {
     /// Key a text digest to its recipient. Hashing the prompt first lets
     /// replay check several verified predecessors without rereading its body.
     pub fn delivery_key(&self, recipient: TerminalId, digest: &[u8; 32]) -> [u8; 32] {
-        use hmac::Mac;
+        use hmac::{KeyInit, Mac};
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(b"cagents delivered frame\0");
@@ -1064,7 +1064,7 @@ impl Seals for Recognizer {
     type Running = hmac::Hmac<sha2::Sha256>;
 
     fn start(&self) -> Self::Running {
-        use hmac::Mac;
+        use hmac::KeyInit;
         hmac::Hmac::new_from_slice(&self.key).expect("HMAC accepts a key of any length")
     }
 

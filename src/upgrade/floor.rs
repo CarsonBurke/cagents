@@ -310,8 +310,10 @@ impl Record {
     fn file_name(&self) -> Result<String, String> {
         use sha2::{Digest, Sha256};
         Ok(format!(
-            "{:x}.json",
-            Sha256::digest(serde_json::to_vec(&self.source).map_err(|e| e.to_string())?)
+            "{}.json",
+            base16ct::lower::encode_string(&Sha256::digest(
+                serde_json::to_vec(&self.source).map_err(|e| e.to_string())?
+            ))
         ))
     }
 

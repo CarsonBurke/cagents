@@ -222,7 +222,7 @@ fn stop_list(
             String::new()
         } else {
             let encoded = serde_json::to_vec(&tasks).map_err(UpdateError::from)?;
-            format!("{:x}", Sha256::digest(encoded))
+            base16ct::lower::encode_string(&Sha256::digest(encoded))
         };
         (tasks.len() as u64, identity)
     };
@@ -266,7 +266,7 @@ fn descriptor_impact<T: Serialize>(
         id,
         kind,
         title: title.into(),
-        identity: format!("{:x}", Sha256::digest(serde_json::to_vec(descriptor)?)),
+        identity: base16ct::lower::encode_string(&Sha256::digest(serde_json::to_vec(descriptor)?)),
         disposition: impact::Disposition::Blocked,
         reason: "".into(),
         paired_input_pending: false,

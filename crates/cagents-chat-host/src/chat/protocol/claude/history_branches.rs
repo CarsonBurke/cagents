@@ -339,7 +339,10 @@ fn identity(uuid: &str, block: usize) -> String {
     let mut digest = Sha256::new();
     digest.update(uuid.as_bytes());
     digest.update((block as u64).to_be_bytes());
-    format!("history:{:x}", digest.finalize())
+    format!(
+        "history:{}",
+        base16ct::lower::encode_string(&digest.finalize())
+    )
 }
 
 #[derive(Default)]

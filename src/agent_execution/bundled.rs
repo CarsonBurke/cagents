@@ -578,7 +578,7 @@ fn read_regular(path: &Path, flags: libc::c_int) -> io::Result<(Vec<u8>, fs::Met
 }
 
 fn sha256(content: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(content))
+    base16ct::lower::encode_string(&Sha256::digest(content))
 }
 
 fn directory(path: &Path) -> io::Result<()> {

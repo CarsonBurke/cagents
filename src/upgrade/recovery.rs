@@ -2586,7 +2586,7 @@ fn same_effective_recipe(known: &crate::chat::Launch, effective: &crate::chat::L
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    base16ct::lower::encode_string(&Sha256::digest(bytes))
 }
 
 fn open_checkpoint(path: &Path) -> Result<Option<File>, String> {
@@ -2705,8 +2705,6 @@ fn open_recovery_executable(path: &Path) -> Result<File, String> {
 }
 
 fn hash_open_executable(file: &File) -> Result<String, String> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    use sha2_image::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut reader = file.take(512 * 1024 * 1024 + 1);
     let mut buffer = [0u8; 64 * 1024];

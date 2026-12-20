@@ -37,6 +37,7 @@ libc.workspace = true
 png.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+base16ct.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
@@ -47,5 +48,5 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
-ed25519-dalek = { workspace = true, features = ["std"] }
+ed25519-dalek.workspace = true
 postcard = { workspace = true, features = ["use-std"] }

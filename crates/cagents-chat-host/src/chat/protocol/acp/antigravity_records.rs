@@ -84,7 +84,7 @@ impl AntigravityTranscriptHome {
         let mut scope = self.0.get()?.digest.clone();
         scope.update([0]);
         scope.update(session.as_bytes());
-        Some(format!("{:x}", scope.finalize()))
+        Some(base16ct::lower::encode_string(&scope.finalize()))
     }
 
     #[cfg(test)]
@@ -259,5 +259,5 @@ fn known_mode(mode: &str) -> bool {
 }
 
 fn call_key(call: &str) -> String {
-    format!("{:x}", Sha256::digest(call.as_bytes()))
+    base16ct::lower::encode_string(&Sha256::digest(call.as_bytes()))
 }

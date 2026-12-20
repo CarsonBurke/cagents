@@ -52,7 +52,7 @@ pub struct Record {
 /// What [`Record::submitted`] keeps of a text sent to the device.
 pub fn digest(text: &str) -> String {
     use sha2::Digest as _;
-    format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
+    base16ct::lower::encode_string(&sha2::Sha256::digest(text.as_bytes()))
 }
 
 /// The record's name in its copy's folder.

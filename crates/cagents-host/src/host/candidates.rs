@@ -667,7 +667,7 @@ impl Handle {
             actor.session(),
         ))
         .map_err(|error| invalid(error.to_string()))?;
-        let key = format!("{:x}", Sha256::digest(encoded));
+        let key = base16ct::lower::encode_string(&Sha256::digest(encoded));
         if let Some(existing) = self.store().created(id, &key).map_err(invalid)? {
             return Ok(existing);
         }

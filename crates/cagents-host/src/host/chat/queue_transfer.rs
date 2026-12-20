@@ -1,4 +1,5 @@
 use super::{ClientId, error, retryable_unavailable};
+use crate::digest_writer::DigestWriter;
 use crate::{
     chat::{ExitedQueue, Session},
     fs_safety::{self, Root},
@@ -271,14 +272,14 @@ impl ArchivedTransfer {
 
     fn verify(&mut self) -> io::Result<()> {
         self.file.rewind()?;
-        let mut checksum = Sha256::new();
+        let mut checksum = DigestWriter(Sha256::new());
         let length = (self.disk_bytes() - CHECKSUM_BYTES) as u64;
         if io::copy(&mut (&mut self.file).take(length), &mut checksum)? != length {
             return Err(invalid_receipt("truncated completed queue receipt"));
         }
         let mut expected = [0; CHECKSUM_BYTES];
         self.file.read_exact(&mut expected)?;
-        if <[u8; CHECKSUM_BYTES]>::from(checksum.finalize()) != expected {
+        if <[u8; CHECKSUM_BYTES]>::from(checksum.0.finalize()) != expected {
             return Err(invalid_receipt("completed queue receipt checksum mismatch"));
         }
         Ok(())
