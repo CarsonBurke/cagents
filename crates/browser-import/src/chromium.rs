@@ -1,10 +1,13 @@
 use crate::{Error, Keyring, Keys, cancelled};
-use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicBool;
 use zeroize::Zeroizing;
 
 type Key = Zeroizing<[u8; 16]>;
+
+/// Chromium's fixed CBC initialization vector: sixteen spaces.
+const IV: [u8; 16] = [b' '; 16];
 
 /// Decrypts one profile's Linux `v10`/`v11` cookie values (AES-128-CBC with
 /// a PBKDF2-SHA1 key). Keyring sources are visited on demand and their keys
@@ -124,9 +127,9 @@ fn try_keys(
 }
 
 fn open(key: &Key, ciphertext: &[u8], host: &str, version: i64) -> Option<Zeroizing<String>> {
-    let cipher = cbc::Decryptor::<aes::Aes128>::new_from_slices(&key[..], &[b' '; 16]).ok()?;
+    let cipher = cbc::Decryptor::<aes::Aes128>::new((&**key).into(), &IV.into());
     let mut plain = Zeroizing::new(ciphertext.to_vec());
-    let decrypted = cipher.decrypt_padded_mut::<Pkcs7>(&mut plain).ok()?;
+    let decrypted = cipher.decrypt_padded::<Pkcs7>(&mut plain).ok()?;
     let payload = if version >= 24 {
         let (hash, payload) = decrypted.split_at_checked(32)?;
         if hash != Sha256::digest(host.as_bytes()).as_slice() {
@@ -149,7 +152,7 @@ fn derive(password: &[u8]) -> Key {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use aes::cipher::BlockEncryptMut;
+    use aes::cipher::BlockModeEncrypt;
 
     /// Answers with fixed passwords and counts how often it was asked.
     struct Fixture(Vec<&'static [u8]>, usize);
@@ -168,11 +171,69 @@ pub(crate) mod tests {
         payload.extend_from_slice(b"fixture-cookie-value");
         let mut result = prefix.to_vec();
         result.extend(
-            cbc::Encryptor::<aes::Aes128>::new_from_slices(&derive(password)[..], &[b' '; 16])
-                .unwrap()
-                .encrypt_padded_vec_mut::<Pkcs7>(&payload),
+            cbc::Encryptor::<aes::Aes128>::new(&(*derive(password)).into(), &IV.into())
+                .encrypt_padded_vec::<Pkcs7>(&payload),
         );
         result
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Values OpenSSL encrypted independently of this crate: the key from
+    /// Python's PBKDF2-HMAC-SHA1 (`saltysalt`, one round, 16 bytes) and
+    /// `openssl enc -aes-128-cbc` with Chromium's IV of sixteen spaces. They
+    /// pin the cipher, padding and key derivation, which the round trips
+    /// through `encrypt` below cannot, since they share them.
+    #[test]
+    fn decrypts_values_encrypted_outside_the_crate() {
+        // The `v10` key Chromium derives from "peanuts" is well known.
+        assert_eq!(
+            &derive(b"peanuts")[..],
+            hex("fd621fe5a2b402539dfa147ca9272778")
+        );
+        let v10_with_host_hash = [
+            b"v10".to_vec(),
+            hex(concat!(
+                "59f2bdd15dd07447497282fada0e1feb",
+                "f791a1cfea589774156a60a2dc399ec0",
+                "b02919f3c7bd7badec8c5e4d85545feb",
+                "badda999e07b782c1d7eb6cbc2e38249",
+            )),
+        ]
+        .concat();
+        let v11_legacy = [
+            b"v11".to_vec(),
+            hex("7cdcb4189028645cd4152871d348ac6d1bcd2cfe73aaa32882499974e671cec2"),
+        ]
+        .concat();
+        assert_eq!(
+            encrypt(b"v10", b"peanuts", ".example.test", 24),
+            v10_with_host_hash
+        );
+        assert_eq!(
+            encrypt(b"v11", b"fixture-keyring-password", "", 23),
+            v11_legacy
+        );
+        let mut keys = Fixture(vec![b"fixture-keyring-password"], 0);
+        let cancel = AtomicBool::new(false);
+        let mut decryptor = Decryptor::new(Keyring::Chromium, &cancel);
+        for (bytes, host, version) in [
+            (&v10_with_host_hash, ".example.test", 24),
+            (&v11_legacy, "anything", 23),
+        ] {
+            assert_eq!(
+                decryptor
+                    .decrypt(bytes, host, version, &mut keys)
+                    .unwrap()
+                    .as_str(),
+                "fixture-cookie-value"
+            );
+        }
     }
 
     #[test]
