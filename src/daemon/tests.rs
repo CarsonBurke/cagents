@@ -1484,7 +1484,9 @@ while True: time.sleep(1)
         .read_line(&mut ready)
         .unwrap();
     assert_eq!(ready.trim(), "ready");
-    let target = restart_target_at(&paths).unwrap();
+    let target = restart_target_at(&paths)
+        .unwrap()
+        .expect("live daemon should yield a restart target");
     let mut replacement = original.clone();
     replacement.host_incarnation = crate::model::HostIncarnation::new("different-incarnation");
     fs::write(
@@ -1514,6 +1516,44 @@ while True: time.sleep(1)
         !child.0.wait().unwrap().success(),
         "the exact process that ignored graceful stop was terminated"
     );
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn restart_target_returns_none_when_no_daemon_is_running() {
+    let dir = tempdir().unwrap();
+    let paths = RuntimePaths {
+        directory: dir.path().to_path_buf(),
+        socket: dir.path().join(SOCKET_FILE_NAME),
+        lock: dir.path().join("cagentsd.lock"),
+    };
+    // Missing lock file: confirmed no daemon running.
+    assert!(restart_target_at(&paths).unwrap().is_none());
+
+    // Missing lock file with a stale socket: confirmed no daemon running, and
+    // the read-only probe must not unlink the socket without holding the lock.
+    let stale_listener = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
+    drop(stale_listener);
+    assert!(restart_target_at(&paths).unwrap().is_none());
+    assert!(
+        paths.socket.symlink_metadata().is_ok(),
+        "read-only restart_target probe must leave a stale socket untouched"
+    );
+    fs::remove_file(&paths.socket).unwrap();
+
+    // Missing lock file with an actively listening socket: refuses StartOnly
+    // rather than treating a live daemon as absent.
+    let live_listener = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
+    assert!(matches!(
+        restart_target_at(&paths),
+        Err(PlatformError::AlreadyRunning { .. })
+    ));
+    drop(live_listener);
+    fs::remove_file(&paths.socket).unwrap();
+
+    // Unheld lock file with stale metadata: also confirmed no daemon running.
+    fs::write(&paths.lock, b"{}").unwrap();
+    assert!(restart_target_at(&paths).unwrap().is_none());
 }
 
 #[cfg(feature = "ui")]

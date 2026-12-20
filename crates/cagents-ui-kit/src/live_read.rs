@@ -392,49 +392,91 @@ fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> Str
     }
 }
 
+/// What [`stale_notice`] says while the bottom daemon banner is already
+/// explaining an outage: keep the staleness age quiet and let the banner
+/// speak for the outage and recovery.
+fn stale_deferred_text(what: &str, read_ms: Option<u64>, now_ms: u64) -> String {
+    match read_ms {
+        Some(read) if now_ms.saturating_sub(read) < 60_000 => {
+            format!(
+                "Showing {what} last read less than a minute ago. Updates resume once cagents reconnects."
+            )
+        }
+        Some(read) => format!(
+            "Showing {what} last read {}. Updates resume once cagents reconnects.",
+            crate::work_ui::ago(now_ms, read)
+        ),
+        None => format!("Updates to {what} resume once cagents reconnects."),
+    }
+}
+
 /// What a pane says above data it keeps while reads fail: what it shows and
 /// how old it is, why the latest read failed, and Try again, which `retry`
-/// enables while no read is in flight.
+/// enables while no read is in flight. When the persistent daemon banner is
+/// already speaking for this outage, keep only the quiet staleness age and
+/// omit the competing error and Try again control.
 pub fn stale_notice<'a, Message: Clone + 'a>(
     what: &str,
     read_ms: Option<u64>,
     now_ms: u64,
     error: &str,
     retry: Retry<Message>,
+    daemon_health: &crate::daemon_health::State,
 ) -> Element<'a, Message> {
-    widget::row::with_children(vec![
+    let deferred = crate::daemon_health::replaces_notice(daemon_health, error);
+    let text = if deferred {
+        stale_deferred_text(what, read_ms, now_ms)
+    } else {
+        stale_text(what, read_ms, now_ms, error)
+    };
+    let mut children = vec![
         crate::ui_controls::passive_icon(
             crate::ui_controls::Icon::Warning.handle(),
             design::COMPACT_ICON_SIZE,
         ),
-        design::caption(stale_text(what, read_ms, now_ms, error))
+        design::caption(text)
             .class(cosmic::theme::Text::Custom(design::warning_text))
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
             .into(),
-        crate::ui_controls::button::quiet(retry.label())
-            .on_press_maybe(retry.action())
-            .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center)
-    .into()
+    ];
+    if !deferred {
+        children.push(
+            crate::ui_controls::button::quiet(retry.label())
+                .on_press_maybe(retry.action())
+                .into(),
+        );
+    }
+    widget::row::with_children(children)
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// What a pane shows when its first read failed and it has nothing to show:
-/// `title`, why, that it is read again on its own, and Try again.
+/// `title`, why, that it is read again on its own, and Try again. When the
+/// persistent daemon banner already speaks for this outage, defer to it
+/// rather than repeating the transport error and a second recovery action.
 pub fn failed<'a, Message: Clone + 'a>(
     title: &'a str,
     error: &str,
     retry: Retry<Message>,
+    daemon_health: &crate::daemon_health::State,
 ) -> crate::ui_controls::Placeholder<'a, Message> {
-    crate::ui_controls::placeholder(title)
-        .icon(crate::ui_controls::Icon::Warning.handle())
-        .detail(crate::design::failure_retrying(
-            error,
-            "Cagents tries again on its own.",
-        ))
-        .action(crate::ui_controls::button::secondary(retry.label()).on_press_maybe(retry.action()))
+    let placeholder =
+        crate::ui_controls::placeholder(title).icon(crate::ui_controls::Icon::Warning.handle());
+    if crate::daemon_health::replaces_notice(daemon_health, error) {
+        placeholder.detail("Updates resume automatically once cagents reconnects.")
+    } else {
+        placeholder
+            .detail(crate::design::failure_retrying(
+                error,
+                "Cagents tries again on its own.",
+            ))
+            .action(
+                crate::ui_controls::button::secondary(retry.label()).on_press_maybe(retry.action()),
+            )
+    }
 }
 
 #[cfg(test)]
@@ -667,5 +709,25 @@ mod tests {
         live.start().unwrap();
         let trying = Retry::of(&live, Some(1));
         assert_eq!((trying.label(), trying.action()), ("Trying again…", None));
+    }
+
+    #[test]
+    fn deferred_stale_text_omits_duplicate_outage_reason() {
+        let now = 1_800_000_000_000;
+        assert_eq!(
+            stale_deferred_text("the agents", Some(now - 20_000), now),
+            "Showing the agents last read less than a minute ago. Updates resume once cagents reconnects."
+        );
+        assert_eq!(
+            stale_deferred_text("the candidates", Some(now - 180_000), now),
+            format!(
+                "Showing the candidates last read {}. Updates resume once cagents reconnects.",
+                crate::work_ui::ago(now, now - 180_000)
+            )
+        );
+        assert_eq!(
+            stale_deferred_text("this candidate", None, now),
+            "Updates to this candidate resume once cagents reconnects."
+        );
     }
 }

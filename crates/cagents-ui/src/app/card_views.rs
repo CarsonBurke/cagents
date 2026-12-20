@@ -637,11 +637,19 @@ impl Cagents {
                 .map(Message::WorktreesUi),
             Some(CardRuntime::Work) if self.work_ui.shows_candidates() => self
                 .candidates_ui
-                .view(self.modal_is_open(), &self.settings.keyboard_shortcuts)
+                .view(
+                    self.modal_is_open(),
+                    &self.settings.keyboard_shortcuts,
+                    &self.daemon_health_ui.health,
+                )
                 .map(Message::CandidatesUi),
             Some(CardRuntime::Work) if self.work_ui.shows_agents() => self
                 .agents_ui
-                .view(self.modal_is_open(), &self.settings.keyboard_shortcuts)
+                .view(
+                    self.modal_is_open(),
+                    &self.settings.keyboard_shortcuts,
+                    &self.daemon_health_ui.health,
+                )
                 .map(Message::AgentsUi),
             Some(CardRuntime::Work) => self
                 .work_ui

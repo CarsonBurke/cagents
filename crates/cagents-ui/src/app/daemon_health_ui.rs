@@ -1,6 +1,12 @@
 use super::*;
 use crate::daemon_health;
 
+#[derive(Clone, Debug)]
+pub enum PreparedTarget {
+    Restart(Arc<crate::daemon::RestartTarget>),
+    StartOnly,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub health: daemon_health::State,
@@ -9,8 +15,9 @@ pub(super) struct State {
     pub confirmation: bool,
     preparing: bool,
     restarting: bool,
+    starting_only: bool,
     generation: u64,
-    target: Option<Arc<crate::daemon::RestartTarget>>,
+    target: Option<PreparedTarget>,
     error: Option<String>,
     focus: usize,
     restore_keyboard_nav: Option<bool>,
@@ -28,7 +35,7 @@ pub enum Action {
     },
     Prepared {
         generation: u64,
-        target: Result<Arc<crate::daemon::RestartTarget>, String>,
+        target: Result<PreparedTarget, String>,
     },
     Finished(Result<(), String>),
 }
@@ -95,6 +102,7 @@ impl Cagents {
                 if self.daemon_health_ui.confirmation && !self.daemon_health_ui.restarting =>
             {
                 self.daemon_health_ui.confirmation = false;
+                self.daemon_health_ui.starting_only = false;
                 self.daemon_health_ui.target = None;
                 if let Some(restore) = self.daemon_health_ui.restore_keyboard_nav.take() {
                     self.core.set_keyboard_nav(restore);
@@ -113,10 +121,13 @@ impl Cagents {
                 let Some(target) = self.daemon_health_ui.target.take() else {
                     return Task::none();
                 };
+                self.daemon_health_ui.starting_only = matches!(target, PreparedTarget::StartOnly);
                 self.daemon_health_ui.restarting = true;
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        target.terminate().map_err(|error| error.to_string())?;
+                        if let PreparedTarget::Restart(target) = target {
+                            target.terminate().map_err(|error| error.to_string())?;
+                        }
                         crate::terminal::ensure_daemon_ready()
                             .map(|_| ())
                             .map_err(|error| error.to_string())
@@ -132,6 +143,7 @@ impl Cagents {
                 match result {
                     Ok(()) => {
                         self.daemon_health_ui.confirmation = false;
+                        self.daemon_health_ui.starting_only = false;
                         self.daemon_health_ui.error = None;
                         if let Some(restore) = self.daemon_health_ui.restore_keyboard_nav.take() {
                             self.core.set_keyboard_nav(restore);
@@ -157,6 +169,7 @@ impl Cagents {
         let state = &mut self.daemon_health_ui;
         state.generation = state.generation.wrapping_add(1);
         state.preparing = true;
+        state.starting_only = false;
         state.target = None;
         state.error = None;
         state.focus = 0;
@@ -165,7 +178,14 @@ impl Cagents {
             let target = tokio::task::spawn_blocking(crate::daemon::restart_target)
                 .await
                 .map_err(|error| error.to_string())
-                .and_then(|result| result.map(Arc::new).map_err(|error| error.to_string()));
+                .and_then(|result| {
+                    result
+                        .map(|target| match target {
+                            Some(target) => PreparedTarget::Restart(Arc::new(target)),
+                            None => PreparedTarget::StartOnly,
+                        })
+                        .map_err(|error| error.to_string())
+                });
             Message::DaemonHealthUi(Action::Prepared { generation, target })
         });
         Task::batch([preparation, health_focus(state, 0)])
@@ -313,7 +333,14 @@ impl Cagents {
         let (detail, alike) = health_details(&self.daemon_health_ui.health)?;
         let restart = (!crate::device::is_remote()).then(|| {
             crate::ui_controls::button::secondary("Restart daemon")
-                .instead("Restarting…", self.daemon_health_ui.restarting)
+                .instead(
+                    if self.daemon_health_ui.starting_only {
+                        "Starting…"
+                    } else {
+                        "Restarting…"
+                    },
+                    self.daemon_health_ui.restarting,
+                )
                 .on_press_maybe(
                     (!self.daemon_health_ui.restarting && !self.modal_is_open())
                         .then_some(Message::DaemonHealthUi(Action::Open)),
@@ -328,39 +355,61 @@ impl Cagents {
         if !state.confirmation {
             return None;
         }
-        let mut rows: Vec<Element<'_, Message>> = vec![
-            design::title(
-                if matches!(state.health, daemon_health::State::Incompatible { .. }) {
-                    "Restart the incompatible daemon?"
-                } else {
-                    "Restart the unresponsive daemon?"
-                },
-            )
-            .into(),
-            notice_body(
-                "Active native turns and their background subagents will stop. Hosted terminals can close; conversations without durable provider state cannot be resumed. Saved files and drafts remain on disk.",
-            ),
-            notice_detail(
-                "The exact daemon shown by this confirmation will receive a stop request. If it cannot exit within five seconds, that same process will be forcibly stopped. No restart happens automatically.",
-            ),
-        ];
+        let start_only =
+            matches!(state.target, Some(PreparedTarget::StartOnly)) || state.starting_only;
+        let mut rows: Vec<Element<'_, Message>> = if start_only {
+            vec![
+                design::title("Start the cagents daemon?").into(),
+                notice_body(
+                    "No cagents daemon is currently running. Starting it lets this window reconnect and show live agents, candidates, and hosted terminals.",
+                ),
+            ]
+        } else {
+            vec![
+                design::title(
+                    if matches!(state.health, daemon_health::State::Incompatible { .. }) {
+                        "Restart the incompatible daemon?"
+                    } else {
+                        "Restart the unresponsive daemon?"
+                    },
+                )
+                .into(),
+                notice_body(
+                    "Active native turns and their background subagents will stop. Hosted terminals can close; conversations without durable provider state cannot be resumed. Saved files and drafts remain on disk.",
+                ),
+                notice_detail(
+                    "The exact daemon shown by this confirmation will receive a stop request. If it cannot exit within five seconds, that same process will be forcibly stopped. No restart happens automatically.",
+                ),
+            ]
+        };
         if state.preparing {
             rows.push(notice_detail("Verifying daemon process ownership…"));
         }
         if state.restarting {
-            rows.push(notice_detail("Restarting the confirmed daemon…"));
+            rows.push(notice_detail(if state.starting_only {
+                "Starting the cagents daemon…"
+            } else {
+                "Restarting the confirmed daemon…"
+            }));
         }
         if let Some(error) = &state.error {
             rows.push(notice_detail(error));
         }
         let available_action = state.available_action();
         let confirm = if matches!(available_action, Some(Action::CheckAgain { .. })) {
-            rows.push(notice_detail(
-                "Check again to verify the current daemon. Restarting still requires a separate confirmation.",
-            ));
-            crate::ui_controls::button::secondary("Check again").keep_room_for(["Restart daemon"])
+            rows.push(notice_detail(if start_only {
+                "Check again to verify the daemon state. Starting or restarting still requires a separate confirmation."
+            } else {
+                "Check again to verify the current daemon. Restarting still requires a separate confirmation."
+            }));
+            crate::ui_controls::button::secondary("Check again")
+                .keep_room_for(["Restart daemon", "Start daemon"])
+        } else if start_only {
+            crate::ui_controls::button::primary("Start daemon")
+                .keep_room_for(["Restart daemon", "Check again"])
         } else {
-            crate::ui_controls::button::destructive("Restart daemon").keep_room_for(["Check again"])
+            crate::ui_controls::button::destructive("Restart daemon")
+                .keep_room_for(["Start daemon", "Check again"])
         };
         let actions = dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
@@ -391,6 +440,7 @@ impl Cagents {
                 (
                     state.generation,
                     matches!(available_action, Some(Action::CheckAgain { .. })),
+                    start_only,
                 ),
                 widget::container(overlay).id(health_marker(state)).into(),
             )])
@@ -539,6 +589,8 @@ pub(super) fn local_moment(
 fn health_action_id(state: &State) -> widget::Id {
     let role = if matches!(state.available_action(), Some(Action::CheckAgain { .. })) {
         "check-again"
+    } else if matches!(state.target, Some(PreparedTarget::StartOnly)) || state.starting_only {
+        "start"
     } else {
         "confirm"
     };
@@ -548,8 +600,9 @@ fn health_action_id(state: &State) -> widget::Id {
 fn health_marker(state: &State) -> widget::Id {
     // A newer keyboard choice or review phase withdraws earlier focus effects
     // even when it belongs to the same ownership verification generation.
+    let start_only = matches!(state.target, Some(PreparedTarget::StartOnly)) || state.starting_only;
     widget::Id::new(format!(
-        "daemon-health.{}.dialog.{}.{}.{}.{}.{}.{}",
+        "daemon-health.{}.dialog.{}.{}.{}.{}.{}.{}.{}",
         state.generation,
         state.focus,
         state.preparing,
@@ -557,6 +610,7 @@ fn health_marker(state: &State) -> widget::Id {
         state.target.is_some(),
         state.error.is_some(),
         state.health.unavailable(),
+        start_only,
     ))
 }
 
@@ -1172,7 +1226,7 @@ mod tests {
             assert!(app.daemon_health_ui.preparing);
             drop(app.update_daemon_health_ui(Action::Prepared {
                 generation: current,
-                target: Ok(target.clone()),
+                target: Ok(PreparedTarget::Restart(target.clone())),
             }));
             assert!(!app.daemon_health_ui.restarting);
             drop(app.update(Message::KeyEvent {
@@ -1191,9 +1245,9 @@ mod tests {
             );
             assert!(app.daemon_health_ui.confirmation);
             assert!(!app.daemon_health_ui.restarting);
-            assert!(Arc::ptr_eq(
-                app.daemon_health_ui.target.as_ref().unwrap(),
-                &target
+            assert!(matches!(
+                app.daemon_health_ui.target.as_ref(),
+                Some(PreparedTarget::Restart(prepared)) if Arc::ptr_eq(prepared, &target)
             ));
             assert_eq!(app.daemon_health_ui.focus, 0);
             assert_eq!(
@@ -1317,12 +1371,12 @@ mod tests {
         let target = Arc::new(crate::daemon::RestartTarget::inert_for_ui_test());
         drop(app.update_daemon_health_ui(Action::Prepared {
             generation: current,
-            target: Ok(target.clone()),
+            target: Ok(PreparedTarget::Restart(target.clone())),
         }));
         assert!(!app.daemon_health_ui.restarting);
-        assert!(Arc::ptr_eq(
-            app.daemon_health_ui.target.as_ref().unwrap(),
-            &target
+        assert!(matches!(
+            app.daemon_health_ui.target.as_ref(),
+            Some(PreparedTarget::Restart(prepared)) if Arc::ptr_eq(prepared, &target)
         ));
         assert!(matches!(app.daemon_health_ui.available_action(),
             Some(Action::Confirm { generation }) if generation == current));
@@ -1337,9 +1391,9 @@ mod tests {
         ] {
             drop(app.update_daemon_health_ui(stale));
             assert!(!app.daemon_health_ui.restarting);
-            assert!(Arc::ptr_eq(
-                app.daemon_health_ui.target.as_ref().unwrap(),
-                &target
+            assert!(matches!(
+                app.daemon_health_ui.target.as_ref(),
+                Some(PreparedTarget::Restart(prepared)) if Arc::ptr_eq(prepared, &target)
             ));
         }
         let message = dialog_ui::tests::enter_control(
@@ -1432,7 +1486,9 @@ mod tests {
             drop(app.update_daemon_health_ui(Action::Prepared {
                 generation: original,
                 target: if original_confirm {
-                    Ok(Arc::new(crate::daemon::RestartTarget::inert_for_ui_test()))
+                    Ok(PreparedTarget::Restart(Arc::new(
+                        crate::daemon::RestartTarget::inert_for_ui_test(),
+                    )))
                 } else {
                     Err("verification refused".into())
                 },
@@ -1469,7 +1525,9 @@ mod tests {
             let current = app.daemon_health_ui.generation;
             drop(app.update_daemon_health_ui(Action::Prepared {
                 generation: current,
-                target: Ok(Arc::new(crate::daemon::RestartTarget::inert_for_ui_test())),
+                target: Ok(PreparedTarget::Restart(Arc::new(
+                    crate::daemon::RestartTarget::inert_for_ui_test(),
+                ))),
             }));
             let mut element = app.daemon_health_dialog().unwrap();
             // Model iced's actual named-state lift/restore around keyed diff.
@@ -1518,5 +1576,109 @@ mod tests {
             assert!(matches!(messages.as_slice(),
                 [Message::DaemonHealthUi(Action::Confirm { generation })] if *generation == current));
         }
+    }
+
+    #[test]
+    fn stopped_daemon_offers_start_daemon_instead_of_check_again() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.daemon_health_ui.health = daemon_health::State::Unreachable {
+            since: std::time::SystemTime::UNIX_EPOCH,
+        };
+        drop(app.update_daemon_health_ui(Action::Open));
+        let generation = app.daemon_health_ui.generation;
+        drop(app.update_daemon_health_ui(Action::Prepared {
+            generation,
+            target: Ok(PreparedTarget::StartOnly),
+        }));
+        assert!(!app.daemon_health_ui.preparing);
+        assert!(app.daemon_health_ui.error.is_none());
+        assert!(matches!(
+            app.daemon_health_ui.available_action(),
+            Some(Action::Confirm { generation: g }) if g == generation
+        ));
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let dialog_texts = |app: &Cagents| -> Vec<String> {
+            use cosmic::iced::advanced::{
+                Layout, layout,
+                widget::{Operation, Tree},
+            };
+            struct Texts(Vec<String>);
+            impl Operation for Texts {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+                    self.0.push(text.to_owned());
+                }
+            }
+            let mut dialog = app.daemon_health_dialog().expect("dialog is open");
+            let mut tree = Tree::new(dialog.as_widget());
+            let node = dialog.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 900.0)),
+            );
+            let mut texts = Texts(Vec::new());
+            dialog
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+            texts.0
+        };
+        assert_eq!(
+            health_action_id(&app.daemon_health_ui),
+            widget::Id::new(format!("daemon-health.{generation}.start"))
+        );
+        let controls = dialog_texts(&app);
+        assert!(
+            controls.iter().any(|text| text == "Start daemon"),
+            "stopped daemon should offer Start daemon: {controls:?}"
+        );
+        assert!(
+            controls
+                .iter()
+                .any(|text| text.contains("Start the cagents daemon?")),
+            "stopped daemon should frame the dialog as Start: {controls:?}"
+        );
+        assert!(
+            !controls.iter().any(|text| text == "Check again"),
+            "stopped daemon must not get stuck on Check again: {controls:?}"
+        );
+        drop(app.update_daemon_health_ui(Action::Confirm { generation }));
+        assert!(app.daemon_health_ui.restarting);
+        assert!(app.daemon_health_ui.starting_only);
+        // If starting fails, the dialog keeps Start context and offers Check again
+        // rather than flipping to destructive Restart copy.
+        drop(app.update_daemon_health_ui(Action::Finished(Err("spawn failed".into()))));
+        assert!(!app.daemon_health_ui.restarting);
+        assert!(app.daemon_health_ui.confirmation);
+        assert!(app.daemon_health_ui.starting_only);
+        assert_eq!(
+            health_action_id(&app.daemon_health_ui),
+            widget::Id::new(format!("daemon-health.{generation}.check-again"))
+        );
+        let controls = dialog_texts(&app);
+        assert!(
+            controls.iter().any(|text| text == "Check again"),
+            "failed start should offer Check again: {controls:?}"
+        );
+        assert!(
+            controls
+                .iter()
+                .any(|text| text.contains("Start the cagents daemon?")),
+            "failed start must keep Start framing rather than destructive Restart copy: {controls:?}"
+        );
+
+        // Re-preparing and succeeding closes the dialog cleanly.
+        drop(app.update_daemon_health_ui(Action::CheckAgain { generation }));
+        let generation = app.daemon_health_ui.generation;
+        drop(app.update_daemon_health_ui(Action::Prepared {
+            generation,
+            target: Ok(PreparedTarget::StartOnly),
+        }));
+        drop(app.update_daemon_health_ui(Action::Confirm { generation }));
+        drop(app.update_daemon_health_ui(Action::Finished(Ok(()))));
+        assert!(!app.daemon_health_ui.restarting);
+        assert!(!app.daemon_health_ui.starting_only);
+        assert!(!app.daemon_health_ui.confirmation);
     }
 }

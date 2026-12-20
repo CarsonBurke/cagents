@@ -32,6 +32,9 @@ pub enum Action {
     /// The commands agents asked to save changed.
     CommandRequestsChanged,
     HostBound(HostSessionProof),
+    /// The established notification watch disconnected before a fresh watch
+    /// bound, so live panes owe one catch-up read on the next `HostBound`.
+    HostDisconnected,
     LifecycleResolved {
         generation: u64,
         result: Result<crate::automations::LifecyclePage, LifecycleReadError>,
@@ -240,6 +243,12 @@ pub(super) struct State {
     activation_attempts: usize,
 }
 
+impl State {
+    pub(super) fn has_bound_host(&self) -> bool {
+        self.host.is_some()
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -420,15 +429,18 @@ fn same_live_terminal(current: &TerminalSession, fresh: &TerminalSession) -> boo
 fn observe(
     sender: &async_channel::Sender<Action>,
     presence: &Mutex<Presence>,
+    bound: &mut bool,
 ) -> Result<(), String> {
     let mut client = connect()?;
-    sender
-        .send_blocking(Action::HostBound(client.proof().clone()))
-        .map_err(|error| error.to_string())?;
+    let proof = client.proof().clone();
     let presence = presence.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let snapshot = client
         .watch_notifications(presence)
         .map_err(|error| error.to_string())?;
+    sender
+        .send_blocking(Action::HostBound(proof))
+        .map_err(|error| error.to_string())?;
+    *bound = true;
     sender
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
@@ -630,8 +642,12 @@ impl Cagents {
             .name("cagents-attention".into())
             .spawn(move || {
                 while !observer.is_closed() {
-                    if let Err(error) = observe(&observer, &presence) {
+                    let mut bound = false;
+                    if let Err(error) = observe(&observer, &presence, &mut bound) {
                         tracing::debug!(%error, "notification observation disconnected");
+                        if bound {
+                            let _ = observer.send_blocking(Action::HostDisconnected);
+                        }
                         // Unwatched, a change goes untold: each attempt to
                         // watch again stands in for what it would have said.
                         let _ = observer.try_send(Action::AutomationRequestsChanged(None));
@@ -1078,15 +1094,18 @@ impl Cagents {
                 if self.notification_ui.host.as_ref() != Some(&proof) {
                     self.notification_ui.lifecycle_activation = None;
                 }
-                // Watching again after the connection was lost, to this
-                // daemon or one that replaced it: what the live panes show
-                // may have changed meanwhile.
-                let rebound = self.notification_ui.host.replace(proof).is_some();
-                if rebound {
-                    self.live_panes_owed()
-                } else {
-                    Task::none()
+                self.notification_ui.host = Some(proof);
+                // Watching again after a disconnect or outage: catch live
+                // panes up once, merged with `DaemonHealth`'s return signal.
+                self.live_panes_host_bound()
+            }
+            Action::HostDisconnected => {
+                if self.notification_ui.host.take().is_some() {
+                    self.notification_ui.snapshot_host = None;
+                    self.notification_ui.lifecycle_activation = None;
+                    self.live_panes.note_host_disconnected(Instant::now());
                 }
+                Task::none()
             }
             Action::Activated(Target::Automation { id, sequence }) => {
                 // Invalidating the desired target does not cancel blocking I/O.

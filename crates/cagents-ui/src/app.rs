@@ -470,6 +470,7 @@ pub struct Cagents {
     workspace_model_tx: workspace_model_sync::ModelPublisher,
     activation_rx: async_channel::Receiver<instance::UiActivation>,
     notification_ui: notification_ui::State,
+    live_panes: live_panes::State,
     attention_focus_epoch: u64,
     daemon_health_ui: daemon_health_ui::State,
     /// Other devices' registries, in a window that shows several.
@@ -1544,6 +1545,7 @@ impl Application for Cagents {
             workspace_model_tx,
             activation_rx,
             notification_ui: notification_ui::State::default(),
+            live_panes: live_panes::State::default(),
             attention_focus_epoch: 0,
             daemon_health_ui: daemon_health_ui::State::default(),
             device_mirrors: device_mirrors::State::for_window(startup.first_frame_probe),

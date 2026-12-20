@@ -2988,6 +2988,9 @@ impl Cagents {
                 let answered_again =
                     self.daemon_health_ui.health.unavailable() && !health.unavailable();
                 self.daemon_health_ui.health = health;
+                if self.daemon_health_ui.health.unavailable() {
+                    self.live_panes.mark_disconnected();
+                }
                 // A device that answers again has its lost projects read now,
                 // rather than at the probe's next turn.
                 if answered_again {
@@ -3017,9 +3020,11 @@ impl Cagents {
                     Task::none()
                 };
                 // The panes that keep what it holds on screen read it now,
-                // rather than when their wait after failed reads ends.
+                // rather than when their wait after failed reads ends, merged
+                // with the notification rebind signal so returning from an
+                // outage reads once.
                 let panes = if answered_again {
-                    self.live_panes_owed()
+                    self.live_panes_health_returned()
                 } else {
                     Task::none()
                 };

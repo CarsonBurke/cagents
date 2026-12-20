@@ -14320,6 +14320,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         workspace_model_tx: workspace_model_sync::model_channel().0,
         activation_rx: async_channel::unbounded().1,
         notification_ui: notification_ui::State::default(),
+        live_panes: live_panes::State::default(),
         attention_focus_epoch: 0,
         daemon_health_ui: daemon_health_ui::State::default(),
         device_mirrors: Default::default(),

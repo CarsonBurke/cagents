@@ -266,6 +266,7 @@ impl State {
     pub fn reset(&mut self) {
         self.directory = None;
         self.derived = None;
+        self.session_usage.clear();
         self.read.0.forget();
     }
 
@@ -430,15 +431,39 @@ impl State {
             .map_or(0, |derived| derived.total_attention_count)
     }
 
+    /// Whether a directory read is currently in flight.
+    pub fn reading(&self) -> bool {
+        self.read.0.reading()
+    }
+
+    /// The ticket of the in-flight directory read, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reading_ticket(&self) -> Option<Ticket> {
+        self.read.0.in_flight()
+    }
+
+    /// Whether a directory read is owed regardless of age, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn owed(&self) -> bool {
+        self.read.0.owed()
+    }
+
+    /// Makes the directory read `by` older than it is, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn age(&mut self, by: std::time::Duration) {
+        self.read.0.age(by);
+    }
+
     pub fn view<'a>(
         &'a self,
         modal_open: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
+        daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
         widget::column::with_children(vec![
             self.header(modal_open, shortcuts),
             design::horizontal_rule(),
-            self.body(modal_open),
+            self.body(modal_open, daemon_health),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -540,7 +565,11 @@ impl State {
         .into()
     }
 
-    fn body<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
+    fn body<'a>(
+        &'a self,
+        modal_open: bool,
+        daemon_health: &'a crate::daemon_health::State,
+    ) -> Element<'a, Action> {
         if self.directory.is_none() && self.read.0.error().is_none() {
             return widget::container(
                 widget::row::with_children(vec![
@@ -566,6 +595,7 @@ impl State {
                 "Agents couldn’t be read",
                 error,
                 self.retry(modal_open),
+                daemon_health,
             )
             .into();
         }
@@ -620,7 +650,7 @@ impl State {
         let mut sections: Vec<Element<'a, Action>> = Vec::new();
 
         if let Some(error) = self.read.0.stale() {
-            sections.push(self.error_banner(error, modal_open));
+            sections.push(self.error_banner(error, modal_open, daemon_health));
         }
 
         sections.push(self.summary_strip(
@@ -670,13 +700,19 @@ impl State {
         crate::live_read::Retry::of(&self.read.0, (!modal_open).then_some(Action::Refresh))
     }
 
-    fn error_banner<'a>(&self, error: &'a str, modal_open: bool) -> Element<'a, Action> {
+    fn error_banner<'a>(
+        &self,
+        error: &'a str,
+        modal_open: bool,
+        daemon_health: &'a crate::daemon_health::State,
+    ) -> Element<'a, Action> {
         widget::container(crate::live_read::stale_notice(
             "the agents",
             self.read.0.read_ms(),
             crate::live_read::now_ms(),
             error,
             self.retry(modal_open),
+            daemon_health,
         ))
         .padding([space::XS, space::S])
         .width(Length::Fill)
@@ -1875,8 +1911,8 @@ mod tests {
         assert!(state.derived.as_ref().unwrap().filtered.is_none());
 
         let shortcuts = crate::settings::KeyboardShortcuts::default();
-        let _ = state.view(false, &shortcuts);
-        let _ = state.view(false, &shortcuts);
+        let _ = state.view(false, &shortcuts, &crate::daemon_health::State::Responsive);
+        let _ = state.view(false, &shortcuts, &crate::daemon_health::State::Responsive);
         assert_eq!(
             state.topology_builds, 1,
             "repeated view() calls must not rebuild topology"
@@ -1910,7 +1946,7 @@ mod tests {
         state.update(Action::Provider(Some(Provider::Claude)));
         assert_eq!(state.topology_builds, 2);
         assert_eq!(state.derived.as_ref().unwrap().topology.total_sessions, 1);
-        let _ = state.view(false, &shortcuts);
+        let _ = state.view(false, &shortcuts, &crate::daemon_health::State::Responsive);
         assert_eq!(state.topology_builds, 2);
 
         // Clearing filters drops the filtered clone and restores the full topology.

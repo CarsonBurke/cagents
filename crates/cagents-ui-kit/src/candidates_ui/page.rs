@@ -359,6 +359,41 @@ pub enum Effect {
     OpenUrl(String),
 }
 
+/// Exponential retry backoff for a failed Git tab read, reusing the live-read
+/// backoff schedule so permanent Git failures (such as a deleted branch) do
+/// not hammer Git on every 5 s page poll while explicit user actions still
+/// retry immediately.
+#[derive(Debug, Default)]
+struct TabRetry {
+    failures: u32,
+    failed_at: Option<std::time::Instant>,
+}
+
+impl TabRetry {
+    fn record_failure(&mut self, now: std::time::Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.failed_at = Some(now);
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.failed_at = None;
+    }
+
+    fn ready(&self, now: std::time::Instant) -> bool {
+        self.failed_at.is_none_or(|at| {
+            now.saturating_duration_since(at) >= crate::live_read::retry_wait(self.failures)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn age(&mut self, by: std::time::Duration) {
+        if let Some(at) = &mut self.failed_at {
+            *at = at.checked_sub(by).unwrap_or(*at);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Page {
     id: CandidateId,
@@ -382,8 +417,10 @@ pub struct Page {
     tab: PageTab,
     commits: Load<Vec<git::Commit>>,
     commits_stale: bool,
+    commits_retry: TabRetry,
     comparison: Load<Arc<git::Comparison>>,
     comparison_stale: bool,
+    comparison_retry: TabRetry,
     diffs: HashMap<usize, Arc<RenderedDiff>>,
     rendering: bool,
     /// Names the render in flight; a restart outdates it.
@@ -433,8 +470,10 @@ impl Page {
             tab: PageTab::default(),
             commits: Load::Idle,
             commits_stale: false,
+            commits_retry: TabRetry::default(),
             comparison: Load::Idle,
             comparison_stale: false,
+            comparison_retry: TabRetry::default(),
             diffs: HashMap::new(),
             rendering: false,
             render_ticket: 0,
@@ -576,10 +615,17 @@ impl Page {
         self.read.reading()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn reading_ticket(&self) -> Option<Ticket> {
+        self.read.in_flight()
+    }
+
     /// Makes the candidate's read `by` older than it is, for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn age(&mut self, by: std::time::Duration) {
         self.read.age(by);
+        self.commits_retry.age(by);
+        self.comparison_retry.age(by);
     }
 
     pub(super) fn update(&mut self, action: Action, local: bool) -> Vec<Effect> {
@@ -588,7 +634,7 @@ impl Page {
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.menu = None;
-                self.load_tab(local)
+                self.load_tab(local, true)
             }
             Action::Shown(ticket, result) => {
                 match self.read.finish(ticket, std::time::Instant::now(), result) {
@@ -597,9 +643,9 @@ impl Page {
                             .set_revision(shown.revision, std::time::Instant::now());
                         self.take(*shown, local)
                     }
-                    // Nothing changed: a tab whose Git read failed is still
-                    // read again on the page's schedule.
-                    Some(None) => self.load_tab(local),
+                    // Nothing changed: a tab whose Git read failed retries
+                    // once its backoff wait has elapsed.
+                    Some(None) => self.load_tab(local, false),
                     Some(Some(_)) | None => Vec::new(),
                 }
             }
@@ -634,12 +680,16 @@ impl Page {
             Action::Commits(_, result) => {
                 self.commits = match result {
                     Ok(commits) => {
+                        self.commits_retry.reset();
                         for commit in &commits {
                             self.subjects.insert(commit.oid.clone(), commit.clone());
                         }
                         Load::Ready(commits)
                     }
-                    Err(error) => Load::Failed(error),
+                    Err(error) => {
+                        self.commits_retry.record_failure(std::time::Instant::now());
+                        Load::Failed(error)
+                    }
                 };
                 Vec::new()
             }
@@ -649,8 +699,15 @@ impl Page {
             }
             Action::Compared(result) => {
                 self.comparison = match result {
-                    Ok(comparison) => Load::Ready(comparison),
-                    Err(error) => Load::Failed(error),
+                    Ok(comparison) => {
+                        self.comparison_retry.reset();
+                        Load::Ready(comparison)
+                    }
+                    Err(error) => {
+                        self.comparison_retry
+                            .record_failure(std::time::Instant::now());
+                        Load::Failed(error)
+                    }
                 };
                 self.restart_render();
                 self.relines();
@@ -686,7 +743,7 @@ impl Page {
             }
             Action::FocusComposer => {
                 self.tab = PageTab::Conversation;
-                let mut effects = self.load_tab(local);
+                let mut effects = self.load_tab(local, true);
                 effects.push(Effect::Focus(widget::Id::new(COMPOSER_ID)));
                 effects
             }
@@ -746,7 +803,7 @@ impl Page {
                 } else {
                     Vec::new()
                 };
-                effects.extend(self.load_tab(local));
+                effects.extend(self.load_tab(local, true));
                 effects
             }
             Action::SendElsewhere => match self.failed.take() {
@@ -1091,7 +1148,7 @@ impl Page {
                 through_ms,
             });
         }
-        effects.extend(self.load_tab(local));
+        effects.extend(self.load_tab(local, false));
         effects
     }
 
@@ -1108,9 +1165,13 @@ impl Page {
                         .newest_commit
                         .is_none_or(|newest| event.sequence > newest)
                     {
-                        if self.newest_commit.is_some() {
+                        if self.newest_commit.is_some() || !matches!(self.commits, Load::Idle) {
                             self.commits_stale = true;
+                            self.commits_retry.reset();
+                        }
+                        if self.newest_commit.is_some() || !matches!(self.comparison, Load::Idle) {
                             self.comparison_stale = true;
+                            self.comparison_retry.reset();
                         }
                         self.newest_commit = Some(event.sequence);
                     }
@@ -1149,18 +1210,29 @@ impl Page {
     }
 
     /// Reads what the shown tab needs and has not read since it changed.
-    fn load_tab(&mut self, local: bool) -> Vec<Effect> {
+    /// When `eager` is false (a scheduled page poll), failed Git tab reads
+    /// wait for their exponential backoff before retrying.
+    fn load_tab(&mut self, local: bool, eager: bool) -> Vec<Effect> {
         let Some(candidate) = &self.candidate else {
             return Vec::new();
         };
         if !local {
             return Vec::new();
         }
+        let now = std::time::Instant::now();
         match self.tab {
             PageTab::Conversation => Vec::new(),
             PageTab::Commits => {
-                if matches!(self.commits, Load::Idle | Load::Failed(_)) || self.commits_stale {
+                let due = match &self.commits {
+                    Load::Idle => true,
+                    Load::Failed(_) => eager || self.commits_retry.ready(now),
+                    Load::Loading | Load::Ready(_) => false,
+                };
+                if due || self.commits_stale {
                     self.commits_stale = false;
+                    if eager {
+                        self.commits_retry.reset();
+                    }
                     if !matches!(self.commits, Load::Ready(_)) {
                         self.commits = Load::Loading;
                     }
@@ -1170,9 +1242,16 @@ impl Page {
                 }
             }
             PageTab::Files => {
-                if matches!(self.comparison, Load::Idle | Load::Failed(_)) || self.comparison_stale
-                {
+                let due = match &self.comparison {
+                    Load::Idle => true,
+                    Load::Failed(_) => eager || self.comparison_retry.ready(now),
+                    Load::Loading | Load::Ready(_) => false,
+                };
+                if due || self.comparison_stale {
                     self.comparison_stale = false;
+                    if eager {
+                        self.comparison_retry.reset();
+                    }
                     if !matches!(self.comparison, Load::Ready(_)) {
                         self.comparison = Load::Loading;
                     }
