@@ -947,3 +947,366 @@ fn limited_agent_arranges_and_renames_channels_it_created_even_after_its_panes_l
         None
     );
 }
+
+#[test]
+fn arrange_retries_pane_order_and_pane_width_on_view_conflict() {
+    if isolated(
+        "host::agent_execution::tests::arrange::arrange_retries_pane_order_and_pane_width_on_view_conflict",
+    )
+    .is_some()
+    {
+        return;
+    }
+
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            crate::host::workspace::before_arrange_commit(None);
+        }
+    }
+    let _clear = ClearHook;
+
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    const USER: u64 = 1;
+    const AGENT: u64 = 2;
+    for client in [USER, AGENT] {
+        host.lock().unwrap().register_client(client);
+    }
+    let request_as = |client: u64, request: ClientRequest| {
+        process_request(&host, client, request).map(|(response, _, _)| response)
+    };
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: root.join("bin/claude").to_string_lossy().into_owned(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: project.clone(),
+        environment: Default::default(),
+    };
+    let session = TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    };
+    let agent = match request_as(
+        USER,
+        ClientRequest::Spawn {
+            session,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap()
+    {
+        ServerResponse::Spawned { terminal } => terminal.session,
+        response => panic!("unexpected spawn reply {response:?}"),
+    };
+    let authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(agent.id)
+        .unwrap();
+    request_as(AGENT, ClientRequest::Authenticate { authority }).unwrap();
+
+    let edit_as = |client: u64, edit: ModelEdit| {
+        request_as(client, ClientRequest::EditWorkspaceModel { edit }).unwrap()
+    };
+    let model = || -> WorkspaceModel {
+        match request_as(USER, ClientRequest::ReadWorkspaceModel).unwrap() {
+            ServerResponse::WorkspaceModel { model } => model,
+            response => panic!("unexpected read reply {response:?}"),
+        }
+    };
+    edit_as(
+        USER,
+        ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "project".into(),
+            kind: Default::default(),
+        },
+    );
+    let channel = ChannelId::new();
+    edit_as(
+        USER,
+        ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.clone(),
+            title: "Review".into(),
+            title_source: ChannelTitleSource::Manual,
+            checkout: None,
+        },
+    );
+    let scope = Scope::Channel(channel);
+    let first = pane(CardKind::Terminal(agent));
+    let mut second = pane(CardKind::Repository(crate::model::RepositoryView {
+        project: crate::model::ProjectId::from_uuid(uuid::Uuid::nil()),
+        repository: project.clone(),
+        worktree: project.clone(),
+        selected_file: Some(PathBuf::from("plan.md")),
+        reveal: None,
+    }));
+    second.title = "plan.md".into();
+    let mut third = pane(CardKind::Repository(crate::model::RepositoryView {
+        project: crate::model::ProjectId::from_uuid(uuid::Uuid::nil()),
+        repository: project.clone(),
+        worktree: project.clone(),
+        selected_file: Some(PathBuf::from("notes.md")),
+        reveal: None,
+    }));
+    third.title = "notes.md".into();
+    edit_as(
+        USER,
+        ModelEdit::SeedView {
+            scope: scope.clone(),
+            panes: vec![first.clone(), second.clone(), third.clone()],
+            closed: Vec::new(),
+        },
+    );
+
+    let bump_pane_title = {
+        let host = host.clone();
+        let scope = scope.clone();
+        let target_id = first.id;
+        move |label: &str| {
+            let current = match process_request(&host, USER, ClientRequest::ReadWorkspaceModel)
+                .unwrap()
+                .0
+            {
+                ServerResponse::WorkspaceModel { model } => model,
+                response => panic!("unexpected read reply {response:?}"),
+            };
+            let view = current
+                .views
+                .iter()
+                .find(|view| view.scope == scope)
+                .unwrap();
+            let before = view
+                .panes
+                .iter()
+                .find(|pane| pane.id == target_id)
+                .unwrap()
+                .clone();
+            let mut updated = before.clone();
+            updated.user_title = Some(label.into());
+            process_request(
+                &host,
+                USER,
+                ClientRequest::EditWorkspaceModel {
+                    edit: ModelEdit::ChangeView {
+                        scope: scope.clone(),
+                        expected_revision: view.revision,
+                        operation: uuid::Uuid::new_v4(),
+                        change: crate::workspace_model::views::Change::Update {
+                            before,
+                            pane: updated,
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        }
+    };
+
+    // 1. PaneOrder conflicts once with a concurrent pane rename -> retries once,
+    // preserves the concurrent rename, and commits the reordered strip.
+    let order_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let calls = order_calls.clone();
+        let bump = bump_pane_title.clone();
+        crate::host::workspace::before_arrange_commit(Some(Box::new(move || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                bump("Concurrent order rename");
+            }
+        })));
+    }
+    let arranged = crate::host::workspace::arrange(
+        &host,
+        AGENT,
+        Arrangement::PaneOrder {
+            pane: Some(third.id),
+            place: Place::First,
+        },
+    )
+    .unwrap();
+    crate::host::workspace::before_arrange_commit(None);
+    assert_eq!(order_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(arranged.changed);
+    assert_eq!(
+        arranged
+            .order
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            third.id.to_string(),
+            first.id.to_string(),
+            second.id.to_string()
+        ]
+    );
+    let current = model();
+    let view = current
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap();
+    assert_eq!(
+        view.panes
+            .iter()
+            .find(|pane| pane.id == first.id)
+            .unwrap()
+            .user_title
+            .as_deref(),
+        Some("Concurrent order rename"),
+        "retrying PaneOrder must preserve the concurrent edit"
+    );
+
+    // 2. PaneWidth conflicts once with a concurrent pane rename -> retries once,
+    // preserves the rename, and applies the requested width.
+    let width_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let calls = width_calls.clone();
+        let bump = bump_pane_title.clone();
+        crate::host::workspace::before_arrange_commit(Some(Box::new(move || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                bump("Concurrent width rename");
+            }
+        })));
+    }
+    let sized = crate::host::workspace::arrange(
+        &host,
+        AGENT,
+        Arrangement::PaneWidth {
+            pane: Some(first.id),
+            fraction: 0.4,
+        },
+    )
+    .unwrap();
+    crate::host::workspace::before_arrange_commit(None);
+    assert_eq!(width_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(sized.changed);
+    assert_eq!(sized.width, Some(0.4));
+    let current = model();
+    let view = current
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap();
+    let first_pane = view.panes.iter().find(|pane| pane.id == first.id).unwrap();
+    assert_eq!(first_pane.width_fraction, 0.4);
+    assert_eq!(
+        first_pane.user_title.as_deref(),
+        Some("Concurrent width rename"),
+        "retrying PaneWidth must preserve the concurrent rename"
+    );
+
+    // 3. PaneWidth conflicts once with a concurrent edit that ALREADY sets the
+    // requested width -> retry re-reads the view and returns changed == false.
+    let noop_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let calls = noop_calls.clone();
+        let host = host.clone();
+        let scope = scope.clone();
+        let target_id = first.id;
+        crate::host::workspace::before_arrange_commit(Some(Box::new(move || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let current = match process_request(&host, USER, ClientRequest::ReadWorkspaceModel)
+                    .unwrap()
+                    .0
+                {
+                    ServerResponse::WorkspaceModel { model } => model,
+                    response => panic!("unexpected read reply {response:?}"),
+                };
+                let view = current
+                    .views
+                    .iter()
+                    .find(|view| view.scope == scope)
+                    .unwrap();
+                let before = view
+                    .panes
+                    .iter()
+                    .find(|pane| pane.id == target_id)
+                    .unwrap()
+                    .clone();
+                let mut updated = before.clone();
+                updated.width_fraction = 0.6;
+                process_request(
+                    &host,
+                    USER,
+                    ClientRequest::EditWorkspaceModel {
+                        edit: ModelEdit::ChangeView {
+                            scope: scope.clone(),
+                            expected_revision: view.revision,
+                            operation: uuid::Uuid::new_v4(),
+                            change: crate::workspace_model::views::Change::Update {
+                                before,
+                                pane: updated,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+            }
+        })));
+    }
+    let already_sized = crate::host::workspace::arrange(
+        &host,
+        AGENT,
+        Arrangement::PaneWidth {
+            pane: Some(first.id),
+            fraction: 0.6,
+        },
+    )
+    .unwrap();
+    crate::host::workspace::before_arrange_commit(None);
+    assert_eq!(noop_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!already_sized.changed);
+    assert_eq!(already_sized.width, Some(0.6));
+
+    // 4. Persistent ViewConflict on every attempt -> exhausts ATTEMPTS (3) and
+    // returns retryable ViewConflict.
+    let exhausted_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let calls = exhausted_calls.clone();
+        let bump = bump_pane_title;
+        crate::host::workspace::before_arrange_commit(Some(Box::new(move || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            bump(&format!("Persistent conflict {n}"));
+        })));
+    }
+    let error = crate::host::workspace::arrange(
+        &host,
+        AGENT,
+        Arrangement::PaneWidth {
+            pane: Some(first.id),
+            fraction: 0.75,
+        },
+    )
+    .unwrap_err();
+    crate::host::workspace::before_arrange_commit(None);
+    assert_eq!(exhausted_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(error.code, ProtocolErrorCode::ViewConflict);
+    assert!(error.retryable);
+    let current = model();
+    let view = current
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap();
+    let first_pane = view.panes.iter().find(|pane| pane.id == first.id).unwrap();
+    assert_eq!(first_pane.width_fraction, 0.6);
+    assert_eq!(
+        first_pane.user_title.as_deref(),
+        Some("Persistent conflict 2")
+    );
+}

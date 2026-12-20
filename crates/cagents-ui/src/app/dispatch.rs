@@ -1017,16 +1017,32 @@ impl Cagents {
                 if self.refuse_held_pane_layout(card) {
                     return Task::none();
                 }
-                // The settings pane lays itself out against its own width, so
-                // dragging its edge is how the user picks rail or stacked.
-                if !self.card_state(card).is_some_and(|state| {
-                    matches!(&state.kind, CardKind::Terminal(_)) || state.kind.is_utility()
-                }) {
+                // Every open pane mounts a resize splitter (including editor,
+                // chat, browser, PR, terminal, and utility panes).
+                if !self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+                {
                     return Task::none();
                 }
                 let viewport = self.workspace.viewport_width();
                 if viewport <= f32::EPSILON {
                     return Task::none();
+                }
+                // If another card was still mid-resize without a finish event,
+                // settle it cleanly before starting this resize so its width is
+                // neither leaked nor silently dropped.
+                if let Some((previous, registry, kind, previous_width)) = self
+                    .workspace_resize
+                    .take_if(|(resized, ..)| *resized != card)
+                {
+                    let _ = self.workspace.finish_card_resize(previous);
+                    if self.pane_layout_write_held(previous) {
+                        self.held_workspace_resizes
+                            .insert(previous, (registry, kind, previous_width));
+                    } else if !self.slots_shown() && self.card_state(previous).is_some() {
+                        self.persist();
+                    }
                 }
                 let limits = self.workspace.begin_card_resize(card);
                 let maximum = limits.maximum;
@@ -1046,6 +1062,7 @@ impl Cagents {
                     Ok(update) => {
                         // A slot's width is the workspace's, not the pane's.
                         if self.slots_shown() {
+                            self.workspace_resize = None;
                             self.slots_ui.slots.set_width(card, fraction);
                             return self.apply_viewport(update, true, DurableChange::None);
                         }
@@ -1070,6 +1087,13 @@ impl Cagents {
                 };
                 if self.refuse_held_pane_layout(card) {
                     return Task::none();
+                }
+                if self
+                    .workspace_resize
+                    .take_if(|(resized, ..)| *resized == card)
+                    .is_some()
+                {
+                    let _ = self.workspace.finish_card_resize(card);
                 }
                 let Some(width) = self
                     .workspace

@@ -47,6 +47,8 @@ pub(super) fn pending_start_test_hook() {
 
 pub(super) use arrange::arrange;
 #[cfg(test)]
+pub(super) use arrange::before_arrange_commit;
+#[cfg(test)]
 pub(super) use browser_panes::before_browser_edit;
 pub(super) use browser_panes::{
     browser, browser_agents, browser_with_approval, close_browser_for, lineage_live,
