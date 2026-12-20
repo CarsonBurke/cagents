@@ -297,6 +297,15 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     let checkout = crate::workspace_model::CheckoutFixture::new();
     std::fs::write(checkout.main.join("main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(checkout.linked.join("feature.rs"), "fn feature() {}\n").unwrap();
+    edit_as(
+        USER,
+        ModelEdit::OpenProject {
+            repository: checkout.repository.clone(),
+            name: "Git".into(),
+            kind: crate::model::ProjectKind::Git,
+        },
+    )
+    .unwrap();
     let git = ChannelId::new();
     edit_as(
         USER,

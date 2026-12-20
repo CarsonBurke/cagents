@@ -7150,7 +7150,7 @@ fn an_editor_an_agent_opens_goes_to_its_line_without_taking_focus() {
     drop(app.reconcile_shared_views());
     let focus = app.workspace.focused();
     assert!(focus.is_some());
-    drop(app.workspace.take_widget_focus_request());
+    let _ = app.workspace.take_widget_focus_request();
 
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("lib.rs"), "fn lib() {}\n".repeat(40)).unwrap();
@@ -7217,57 +7217,69 @@ fn an_editor_an_agent_opens_goes_to_its_line_without_taking_focus() {
 /// keeps the viewer and whatever the person has not saved.
 #[test]
 fn a_new_line_for_an_open_editor_keeps_its_unsaved_document() {
-    let (mut app, channel, _, mut pane) = fixture();
+    let (mut app, channel, _, first) = fixture();
+    let mut pane = first.clone();
+    pane.id = CardId::new();
     let mut runtime = RepositoryRuntime::dirty_fixture(pane.id);
     runtime.descriptor.selected_file = Some("notes.txt".into());
     let original = runtime.descriptor.clone();
     pane.kind = CardKind::Repository(original.clone());
-    let mut view = View::empty(channel);
-    view.panes.push(pane.clone());
-    drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
+    let mut view = View::empty(Scope::Channel(channel));
+    view.panes = vec![first.clone(), pane.clone()];
+    app.workspace_model.views = vec![view.clone()];
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+    drop(app.reconcile_shared_views());
+    drop(app.reconcile_shared_views());
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [first.id, pane.id]
+    );
+    app.workspace.focus_without_scrolling(first.id).unwrap();
     let runtime = Box::new(runtime);
     let viewer = std::ptr::from_ref::<RepositoryRuntime>(&runtime);
     app.cards.insert(pane.id, CardRuntime::Repository(runtime));
-    assert_ne!(app.workspace.focused(), Some(pane.id));
 
+    // Beside the person's focus, the editor goes to the line.
     let reveal = crate::model::LineReveal {
         line: 2,
         request: uuid::Uuid::new_v4(),
     };
     let mut revealed = original.clone();
     revealed.reveal = Some(reveal);
-    view.panes[0].kind = CardKind::Repository(revealed.clone());
+    view.panes[1].kind = CardKind::Repository(revealed.clone());
     drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
     let Some(CardRuntime::Repository(runtime)) = app.cards.get(&pane.id) else {
         panic!("the editor pane must stay attached");
     };
     assert!(std::ptr::eq(viewer, &**runtime), "the viewer is kept");
     assert!(runtime.is_dirty(), "the unsaved document is kept");
+    // The caret counts lines from 0, so line 2 is 1.
     assert_eq!(runtime.cursor_position().map(|at| at.line), Some(1));
     assert_eq!(runtime.descriptor.reveal, Some(reveal));
     assert_eq!(
         app.card_state(pane.id).unwrap().kind,
         CardKind::Repository(revealed.clone())
     );
+    assert_eq!(app.workspace.focused(), Some(first.id));
     assert!(
         app.notices.recent().next().is_none(),
         "a line to show is no change for the person to review"
     );
 
     // While the person types in it, the cursor stays where they are.
-    let _ = app.workspace.focus_without_scrolling(pane.id);
-    assert_eq!(app.workspace.focused(), Some(pane.id));
+    app.workspace.focus_without_scrolling(pane.id).unwrap();
     let mut again = revealed;
     again.reveal = Some(crate::model::LineReveal {
         line: 1,
         request: uuid::Uuid::new_v4(),
     });
-    view.panes[0].kind = CardKind::Repository(again.clone());
+    view.panes[1].kind = CardKind::Repository(again.clone());
     drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
     let Some(CardRuntime::Repository(runtime)) = app.cards.get(&pane.id) else {
         panic!("the editor pane must stay attached");
     };
     assert_eq!(runtime.cursor_position().map(|at| at.line), Some(1));
+    assert!(runtime.is_dirty());
     assert_eq!(runtime.descriptor.reveal, again.reveal);
 }
 
