@@ -2077,41 +2077,6 @@ fn open_folded_messages(
     }
 }
 
-/// A row the reader opened among the live group's newest rows stays in
-/// view when the agent moves on from that work: the group opens on it rather
-/// than folding back to its line and taking the row with it. A group the
-/// reader made a choice about keeps that choice, and where every group opens
-/// by the setting, there was no preview to keep.
-fn keep_previewed_rows_open(
-    opened: &mut Revised<HashMap<String, bool>>,
-    search: &mut find::Disclosure,
-    expanded: &HashSet<String>,
-    previous: &[turn::Turn],
-    previous_items: &[Arc<chat::Item>],
-    next: &[turn::Turn],
-    groups_open: bool,
-) {
-    // Only the newest group is ever live.
-    let Some(was) = previous.last().filter(|turn| turn.live && !turn.messages) else {
-        return;
-    };
-    if groups_open {
-        return;
-    }
-    let still = next.iter().rev().find(|turn| turn.key == was.key);
-    if still.is_none_or(|turn| turn.live) || search.reader_turn(&was.key, opened).is_some() {
-        return;
-    }
-    let read = was
-        .steps
-        .iter()
-        .filter_map(|placed| previous_items.get(placed.index))
-        .any(|item| expanded.contains(&item.id) && !search.opened_item(&item.id));
-    if read {
-        search.inherit_turn(&was.key, true, opened);
-    }
-}
-
 /// How a step ended when that is worth a word: without doing what it was
 /// asked. A step that worked says nothing, as its group's mark already does,
 /// and one still running says so in its verb ("Running", "Editing").

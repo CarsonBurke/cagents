@@ -540,11 +540,6 @@ pub(super) fn is_carded_edit(item: &Item) -> bool {
     )
 }
 
-/// Whether the agent is addressing the reader with this item.
-///
-/// The answer, not its narration and not its reasoning: those are part of the
-/// work rather than a report on it. Their consecutive text chunks stay
-/// together; a later tool starts a new chronological group.
 /// Whether the agent has said something after `turn`'s steps: anything
 /// among its prose but thoughts and pictures, which work after them joins.
 fn said<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
@@ -557,6 +552,11 @@ fn said<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
     })
 }
 
+/// Whether the agent is addressing the reader with this item.
+///
+/// The answer, not its narration and not its reasoning: those are part of the
+/// work rather than a report on it. Their consecutive text chunks stay
+/// together; a later tool starts a new chronological group.
 fn speaks(item: &Item) -> bool {
     matches!(
         (item.role, &item.content),
