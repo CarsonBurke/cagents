@@ -35,23 +35,25 @@ impl Drop for PrivateDaemon {
     }
 }
 
-#[test]
-fn hosted_bell_storm_preserves_attention_input_and_completion() {
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = directory.path().join("runtime");
-    let home = directory.path().join("home");
+/// A daemon of this build on its own runtime, state and home under
+/// `directory`, its control connection, and its socket.
+fn start_private_daemon(
+    directory: &std::path::Path,
+) -> (PrivateDaemon, ControlClient, std::path::PathBuf) {
+    let runtime = directory.join("runtime");
+    let home = directory.join("home");
     fs::create_dir(&runtime).unwrap();
     fs::create_dir(&home).unwrap();
-    let log = directory.path().join("daemon.log");
+    let log = directory.join("daemon.log");
     let mut daemon = PrivateDaemon(
         Command::new(env!("CARGO_BIN_EXE_cagentsd"))
             .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
             .env("HOME", &home)
             .env("XDG_RUNTIME_DIR", &runtime)
-            .env("XDG_STATE_HOME", directory.path().join("state"))
-            .env("XDG_DATA_HOME", directory.path().join("data"))
-            .env("XDG_CONFIG_HOME", directory.path().join("config"))
-            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .env("XDG_STATE_HOME", directory.join("state"))
+            .env("XDG_DATA_HOME", directory.join("data"))
+            .env("XDG_CONFIG_HOME", directory.join("config"))
+            .env("XDG_CACHE_HOME", directory.join("cache"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap())
@@ -62,7 +64,7 @@ fn hosted_bell_storm_preserves_attention_input_and_completion() {
         .join(cagents::instance::RUNTIME_SUBDIRECTORY)
         .join(cagents::terminal_ipc::SOCKET_FILE_NAME);
     let deadline = Instant::now() + DEADLINE;
-    let mut control = loop {
+    let control = loop {
         if let Ok(control) = ControlClient::connect(&socket) {
             break control;
         }
@@ -77,6 +79,14 @@ fn hosted_bell_storm_preserves_attention_input_and_completion() {
         );
         thread::sleep(Duration::from_millis(10));
     };
+    (daemon, control, socket)
+}
+
+#[test]
+fn hosted_bell_storm_preserves_attention_input_and_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let (_daemon, mut control, socket) = start_private_daemon(directory.path());
     let recipe = LaunchRecipe {
         program: "/bin/sh".into(),
         arguments: vec![
@@ -163,6 +173,128 @@ exit 7
             .unwrap(),
         cagents::terminal_ipc::TerminalCloseResult::Closed
     );
+}
+
+/// #7761: a root can exit while a job it started, ignoring the hangup, keeps
+/// writing to the terminal. The window sees the root's exit as the end; its
+/// Close asks first while the job runs, then stops the job and the terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_terminal_whose_root_exited_asks_about_its_job_then_stops_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let (_daemon, mut control, socket) = start_private_daemon(directory.path());
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec![
+            "-c".into(),
+            r#"
+printf 'READY\n'
+IFS= read -r line
+# Ignored before the job starts, so the hangup at the root's exit can't
+# reach it first.
+trap '' HUP
+sh -c 'while :; do printf "JOB\n" 2>/dev/null; sleep 0.2; done' </dev/null &
+printf '%s' "$!" > job.pid
+exit 3
+"#
+            .into(),
+        ],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::from([("HOME".into(), home.to_string_lossy().into_owned())]),
+        unset_environment: Default::default(),
+    };
+    let session = TerminalSession {
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    };
+    let id = session.id;
+    control.spawn(session.clone(), Default::default()).unwrap();
+    let hosted = HostedTerminalHandle::attach_or_spawn_at(
+        &socket,
+        session.clone(),
+        TerminalConfig::default(),
+        Some(control.proof().clone()),
+        |_| {},
+    )
+    .unwrap();
+    hosted.wait_until_attached(DEADLINE).unwrap();
+    control.wait_for_text(id, "READY", DEADLINE).unwrap();
+    let events = hosted.events();
+    control.write(id, b"go\n".to_vec()).unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        hosted.acknowledge_redraw(hosted.generation());
+        match events.recv_timeout(Duration::from_millis(50)) {
+            Ok(TerminalEvent::Exited { exit_code, .. }) => {
+                assert_eq!(exit_code, 3);
+                break;
+            }
+            Ok(TerminalEvent::Completed { .. }) => panic!("the job's terminal completed"),
+            Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("hosted connection closed before the root exited: {error}"),
+        }
+        assert!(Instant::now() < deadline, "the root never exited");
+    }
+    let job: libc::pid_t = fs::read_to_string(directory.path().join("job.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: probing with signal 0 sends nothing.
+    let running = || unsafe { libc::kill(job, 0) } == 0;
+    assert!(running(), "the job outlives its root");
+    // What the window holds once it saw the root exit.
+    let ended = TerminalSession {
+        continuity: TerminalContinuity::Exited {
+            last_exit: cagents::model::TerminalExit {
+                code: Some(3),
+                signal: None,
+                occurred_at_unix_ms: 0,
+            },
+        },
+        ..session
+    };
+
+    assert_eq!(
+        control
+            .release_completed_terminal(ended.clone(), false)
+            .unwrap(),
+        cagents::terminal_ipc::TerminalCloseResult::Active
+    );
+    assert!(running(), "asking must leave the job running");
+    assert_eq!(
+        control.release_completed_terminal(ended, true).unwrap(),
+        cagents::terminal_ipc::TerminalCloseResult::Closed
+    );
+    let deadline = Instant::now() + DEADLINE;
+    while running() {
+        assert!(
+            Instant::now() < deadline,
+            "the closed terminal's job kept running"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    while control
+        .list()
+        .unwrap()
+        .iter()
+        .any(|terminal| terminal.session.id == id)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the closed terminal stayed hosted"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// This covers the complete production observer -> daemon descriptor -> built

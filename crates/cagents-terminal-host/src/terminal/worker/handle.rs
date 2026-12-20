@@ -768,6 +768,13 @@ impl TerminalHandle {
         pending || self.completed_without_status().is_some()
     }
 
+    /// This worker saw its own root exit, though jobs the root started may
+    /// still hold the terminal open. A relaunch is a new worker, so this
+    /// never vouches for the root running now.
+    pub fn root_exited(&self) -> bool {
+        self.inner.published.root_exited.load(Ordering::Acquire)
+    }
+
     /// The root exited and the worker drained its PTY, but the original
     /// process family still needs a read-only cleanup check.
     pub fn awaiting_natural_cleanup(&self) -> bool {

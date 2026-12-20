@@ -1897,6 +1897,41 @@ fn a_close_refused_after_removing_its_pin_can_retry() {
     assert!(!host.lock().unwrap().terminals.contains_key(&id));
 }
 
+/// #7761: a close answered with running work withdraws its reservation, and
+/// a failed cleanup it displaced comes back intact, so the pane can ask and
+/// retry without anything looking mid-close.
+#[test]
+fn a_withdrawn_close_restores_the_retirement_it_displaced() {
+    let (host, _directory, session, handle) = retention_client_host("close-withdrawn");
+    let id = session.id;
+    let source = host.lock().unwrap().terminals[&id].session.clone();
+    let reserve = || {
+        let pin = retention_pin_generation(&host, id);
+        reserve_terminal_close(&host, id, &handle, &source, None, pin, None).unwrap()
+    };
+
+    // Nothing displaced: the reservation simply goes.
+    let close = reserve();
+    assert!(host.lock().unwrap().terminal_retirements.contains_key(&id));
+    withdraw_terminal_close(&host, close);
+    assert!(!host.lock().unwrap().terminal_retirements.contains_key(&id));
+
+    let mut failed = super::super::state::Retirement::explicit_close(handle.clone());
+    failed.failure = Some("retained exact owner".into());
+    let failed_ticket = failed.ticket;
+    host.lock().unwrap().terminal_retirements.insert(id, failed);
+    let close = reserve();
+    assert_ne!(
+        host.lock().unwrap().terminal_retirements[&id].ticket,
+        failed_ticket
+    );
+    withdraw_terminal_close(&host, close);
+    let state = host.lock().unwrap();
+    let restored = &state.terminal_retirements[&id];
+    assert_eq!(restored.ticket, failed_ticket);
+    assert_eq!(restored.failure.as_deref(), Some("retained exact owner"));
+}
+
 /// #7756: a shared pane's record can miss what its terminal reported about
 /// itself while it ran. Its Close still names this terminal, on every step
 /// that checks the source, and is never refused as changed; a source that

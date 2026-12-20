@@ -856,6 +856,105 @@ while time.monotonic() < deadline and not pathlib.Path("finish").exists():
     neighbor.wait_for_text("STILL_RUNNING");
 }
 
+/// #7761: a root that exited can leave a job writing to the terminal, which
+/// keeps it open. Close asks about that job, as it would were the root still
+/// running, leaves it running until allowed, and then stops it.
+#[cfg(target_os = "linux")]
+#[test]
+fn checked_close_asks_about_and_stops_a_job_that_outlives_its_root() {
+    let fixture = registered_shell();
+    let shell = &fixture.shell;
+    let owner = shell.terminal.holder_identity().unwrap().clone();
+    fs::write(
+        shell.home.path().join("job.py"),
+        r#"import os, pathlib, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+pathlib.Path("child.pid").write_text(str(os.getpid()))
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline:
+    try:
+        os.write(1, b"JOB_TICK\n")
+    except OSError:
+        pass
+    time.sleep(0.05)
+"#,
+    )
+    .unwrap();
+    let python = Path::new("/usr/bin/python3").canonicalize().unwrap();
+    let child = shutdown_job(
+        shell,
+        b"/usr/bin/python3 job.py &\n",
+        python.file_name().unwrap().to_str().unwrap(),
+    );
+    let pid = child.0.pid() as libc::pid_t;
+    let events = shell.terminal.events();
+    shell.terminal.input(b"exit 3\n").unwrap();
+    let mut observed = Vec::new();
+    shell.wait_for("the root's exit while its job runs", || {
+        observed.extend(events.try_iter());
+        observed
+            .iter()
+            .any(|event| matches!(event, TerminalEvent::Exited { exit_code: 3, .. }))
+    });
+    assert!(!shell.terminal.is_completed());
+
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Active
+    );
+    assert!(!child.0.exited().unwrap());
+    assert!(!job_is_stopped(pid), "the job resumes after the question");
+    assert!(!shell.terminal.is_completed());
+
+    assert_eq!(
+        shell.terminal.close_checked(true),
+        TerminalCloseResult::Closed
+    );
+    assert!(
+        child
+            .0
+            .wait_for_exit(crate::test_timing::EVENTUALLY)
+            .unwrap()
+    );
+    shell.wait_for("the closed terminal to complete", || {
+        shell.terminal.is_completed()
+    });
+    // The holder's tree decided every step; none fell back.
+    let (decided, fell_back) =
+        close_processes::family_tree_outcomes_for_test(owner.holder.pid, owner.holder.start);
+    assert!(decided > 0);
+    assert_eq!(fell_back, 0);
+}
+
+/// #7761's question is only for running jobs: a root that exits alone, its
+/// last output still on the way, closes without one.
+#[cfg(target_os = "linux")]
+#[test]
+fn checked_close_of_a_root_that_exited_alone_does_not_ask() {
+    let fixture = registered_shell();
+    let shell = &fixture.shell;
+    let events = shell.terminal.events();
+    shell
+        .terminal
+        .input(b"head -c 1000000 /dev/zero | tr '\\0' x; exit 4\n")
+        .unwrap();
+    let mut observed = Vec::new();
+    shell.wait_for("the root's exit", || {
+        observed.extend(events.try_iter());
+        observed
+            .iter()
+            .any(|event| matches!(event, TerminalEvent::Exited { exit_code: 4, .. }))
+    });
+
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Closed
+    );
+    shell.wait_for("the closed terminal to complete", || {
+        shell.terminal.is_completed()
+    });
+}
+
 fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
     let fixture = registered_shell();
     let shell = &fixture.shell;

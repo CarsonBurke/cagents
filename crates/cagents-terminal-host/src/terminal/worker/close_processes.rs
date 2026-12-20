@@ -202,6 +202,9 @@ impl Drop for FrozenProcess {
 pub(super) struct FrozenFamily {
     targets: Vec<FrozenProcess>,
     root_kill_receipt: Arc<Mutex<bool>>,
+    /// The root had exited before the capture, which holds only its pin:
+    /// see [`Self::capture_after_root_exit`].
+    root_exited: bool,
 }
 
 impl FrozenFamily {
@@ -227,6 +230,43 @@ impl FrozenFamily {
         Self::capture_with(root, deadline, read)
     }
 
+    /// What is left of the family once its root has exited, stopped, or
+    /// `None` when that cannot be established. Only the holder's tree can
+    /// tell: it holds every process the root started, as long as the holder
+    /// lives, while a numeric session outlives the root's pin and grants no
+    /// authority over what a census finds in it. Without a holder that
+    /// adopts orphans (macOS, or a terminal started without one) this is
+    /// always `None`.
+    pub(super) fn capture_after_root_exit(
+        root: &RootIdentity,
+        deadline: Instant,
+    ) -> Result<Option<Self>, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(reaper) = &root.reaper {
+            return tree::capture_after_root_exit(root, reaper, deadline);
+        }
+        let _ = (root, deadline);
+        Ok(None)
+    }
+
+    /// A family whose root has exited, holding only the root's pin, as the
+    /// first target every family keeps.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn exited_root(root: &RootIdentity) -> Result<Self, String> {
+        Ok(Self {
+            targets: vec![FrozenProcess {
+                identity: CloseProcess {
+                    state: b'X',
+                    ..root.process.clone()
+                },
+                pidfd: root.pidfd.try_clone().map_err(|error| error.to_string())?,
+                resume: false,
+            }],
+            root_kill_receipt: Arc::clone(&root.kill_receipt),
+            root_exited: true,
+        })
+    }
+
     fn freeze_root(root: &RootIdentity, deadline: Instant) -> Result<Self, String> {
         let current = reread_process(&root.process).map_err(|error| error.to_string())?;
         // The root's parent is its holder, and a holder that died left the
@@ -241,6 +281,7 @@ impl FrozenFamily {
         let mut family = Self {
             targets: Vec::new(),
             root_kill_receipt: Arc::clone(&root.kill_receipt),
+            root_exited: false,
         };
         let pidfd = root.pidfd.try_clone().map_err(|error| error.to_string())?;
         let root = Self::stop(current, pidfd, deadline)?
@@ -359,6 +400,10 @@ impl FrozenFamily {
     /// the same process and still stopped or exited.
     fn confirm_stopped(&mut self, deadline: Instant) -> Result<(), String> {
         for (index, target) in self.targets.iter_mut().enumerate() {
+            // An exited root's end was established before the capture.
+            if index == 0 && self.root_exited {
+                continue;
+            }
             let confirmed = reread_process(&target.identity)
                 .map_err(|error| error.to_string())
                 .and_then(|process| {
@@ -924,7 +969,10 @@ pub(super) enum SessionStatus {
 }
 
 /// After the pinned root exits, a numeric session can only refuse cleanup;
-/// it never grants authority to signal a process discovered after that exit.
+/// on its own it never grants authority to signal a process discovered after
+/// that exit. [`FrozenFamily::capture_after_root_exit`] signals only what
+/// the holder's tree proves the root started, and a session match outside
+/// that tree only while a stopped member inside it keeps the number taken.
 pub(super) fn session_status(
     session: libc::pid_t,
     reaper: Option<&FamilyReaper>,
@@ -1962,6 +2010,7 @@ mod tests {
                 target(14, 12),
             ],
             root_kill_receipt: Arc::new(Mutex::new(false)),
+            root_exited: false,
         };
         assert!(family.only_agent_tree(11));
         family.targets.push(target(13, 10));
@@ -2005,6 +2054,7 @@ mod tests {
                 })
                 .collect(),
             root_kill_receipt: Arc::new(Mutex::new(false)),
+            root_exited: false,
         };
         assert!(!frozen(std::slice::from_ref(&helper)).has_jobs());
         assert!(frozen(&[helper.clone(), job.clone()]).has_jobs());

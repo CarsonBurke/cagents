@@ -1269,7 +1269,13 @@ impl Worker {
             .child_identity
             .as_ref()
             .is_some_and(RootIdentity::intentionally_killed);
+        // A failed wait proves nothing about the root.
+        let reaped = result.is_ok();
         if let Some(events) = child_exit_events(exited, result, intentional) {
+            // Before the exit is reported, so whoever saw the report finds it.
+            if reaped {
+                self.published.root_exited.store(true, Ordering::Release);
+            }
             self.exit_completion = events.completed;
             self.agent_exited = true;
             self.agent_provider = None;
@@ -3006,10 +3012,16 @@ impl Worker {
             // family proof; root exit alone cannot replace that obligation.
             allow_natural_exit && !order.cleanup_sealed && !self.checked_close_started
         };
-        if natural_exit && self.child.exited_within(Duration::ZERO).unwrap_or(false) {
-            return CheckedClose::AwaitNaturalExit;
-        }
-        let inspection = self.inspect_close(deadline, false);
+        // A root that exited can leave jobs running on the terminal, which
+        // keep it open (#7761). Those are its work: Close asks about them, as
+        // it would were the root still running, and stops them once allowed.
+        // Without them, the terminal ends by itself.
+        let root_exited = self.child.exited_within(Duration::ZERO).unwrap_or(false);
+        let inspection = match root_exited.then(|| self.capture_after_root_exit(deadline)) {
+            Some(Some(family)) if family.has_jobs() => Ok((true, family)),
+            _ if natural_exit && root_exited => return CheckedClose::AwaitNaturalExit,
+            _ => self.inspect_close(deadline, false),
+        };
         #[cfg(any(test, feature = "test-support"))]
         if let Some((inspected, resume)) =
             self.published.close_inspection_gate.lock().unwrap().take()
@@ -3053,6 +3065,16 @@ impl Worker {
             .unwrap_or_else(|p| p.into_inner())
             .handoff = false;
         CheckedClose::Finished(outcome)
+    }
+
+    /// What is left of the family of a root that has exited, stopped, when
+    /// its holder's tree can tell.
+    fn capture_after_root_exit(&self, deadline: Instant) -> Option<FrozenFamily> {
+        let root = self.child_identity.as_ref()?;
+        FrozenFamily::capture_after_root_exit(root, deadline)
+            .inspect_err(|error| tracing::debug!(%error, "exited root's family not captured"))
+            .ok()
+            .flatten()
     }
 
     /// Whether the terminal is doing anything, and its process family. A

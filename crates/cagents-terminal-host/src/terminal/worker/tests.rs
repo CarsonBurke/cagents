@@ -2812,6 +2812,10 @@ os._exit(0)
         ));
         let deadline = Instant::now() + Duration::from_millis(200);
         let (reply, outcome) = crossbeam_channel::bounded(1);
+        // The holder's tree would find the surviving child and stop it
+        // (#7761). Where the tree cannot tell, Close waits for the PTY to
+        // drain instead, which is the path under test.
+        close_processes::fail_next_census_for_test();
         assert!(!worker.handle_command(Command::CloseChecked {
             allow_active: true,
             deadline,
