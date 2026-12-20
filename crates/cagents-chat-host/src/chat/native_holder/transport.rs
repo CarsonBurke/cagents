@@ -39,6 +39,14 @@ mod codex_helpers;
 const ARGUMENT: &str = "--cagents-native-holder";
 const PROTOCOL: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(5);
+// RPCs that fsync durable lineage records to XDG_DATA_HOME need headroom beyond
+// the 5s memory-only control budget when the host disk is busy (#8650).
+const PERSIST_TIMEOUT: Duration = Duration::from_secs(15);
+// Release RPCs wait for SIGTERM grace + SIGKILL reap (`2 * TERMINATE_GRACE`)
+// plus close-receipt publication (up to `Store::BUSY_TIMEOUT`) and margin.
+const CLOSE_TIMEOUT: Duration = crate::chat::TERMINATE_GRACE
+    .saturating_mul(2)
+    .saturating_add(Duration::from_secs(15));
 const MAX_FRAME: usize = 16 << 20;
 // This status is emitted only after the helper's owned descendants have all
 // been reaped. Signals, panics and ordinary setup exits are not cleanup proof.
@@ -474,7 +482,7 @@ impl Holder {
             );
         }
         let control = self.control.as_ref().ok_or("Native holder is detached")?;
-        send(
+        let report = send(
             control,
             &Request::Confirm {
                 thread,
@@ -482,14 +490,22 @@ impl Holder {
                 process,
             },
             TIMEOUT,
-        )?;
-        match receive(control, TIMEOUT)? {
-            Some(Report::Confirmed) => {
+        )
+        .and_then(|()| receive(control, PERSIST_TIMEOUT));
+        match report {
+            Ok(Some(Report::Confirmed)) => {
                 self.durable = true;
                 Ok(())
             }
-            Some(Report::Failed(error)) => Err(error),
-            _ => Err("Native holder did not acknowledge provider identity".into()),
+            Ok(Some(Report::Failed(error))) => Err(error),
+            Ok(_) => {
+                self.control_poisoned = true;
+                Err("Native holder did not acknowledge provider identity".into())
+            }
+            Err(error) => {
+                self.control_poisoned = true;
+                Err(error)
+            }
         }
     }
 
@@ -522,7 +538,7 @@ impl Holder {
             );
         }
         let control = self.control.as_ref().ok_or("Native holder is detached")?;
-        send(
+        let report = send(
             control,
             &Request::UpdateSource {
                 source,
@@ -530,11 +546,19 @@ impl Holder {
                 paired_holder,
             },
             TIMEOUT,
-        )?;
-        match receive(control, TIMEOUT)? {
-            Some(Report::SourceUpdated) => Ok(()),
-            Some(Report::Failed(error)) => Err(error),
-            _ => Err("Native holder did not acknowledge paired view ownership".into()),
+        )
+        .and_then(|()| receive(control, PERSIST_TIMEOUT));
+        match report {
+            Ok(Some(Report::SourceUpdated)) => Ok(()),
+            Ok(Some(Report::Failed(error))) => Err(error),
+            Ok(_) => {
+                self.control_poisoned = true;
+                Err("Native holder did not acknowledge paired view ownership".into())
+            }
+            Err(error) => {
+                self.control_poisoned = true;
+                Err(error)
+            }
         }
     }
 
@@ -705,7 +729,8 @@ impl Holder {
                     .filter_map(|process| pin_provider_process(process).ok()),
             );
         }
-        let report = send(control, &request, TIMEOUT).and_then(|()| receive(control, TIMEOUT));
+        let report =
+            send(control, &request, TIMEOUT).and_then(|()| receive(control, CLOSE_TIMEOUT));
         let unanswered = match report {
             Ok(Some(Report::Released)) => {
                 let evidence =
@@ -786,7 +811,7 @@ impl Holder {
             }
             let report = self.control.as_ref().map(|control| {
                 send(control, &Request::ReleasePreparedUpdate, TIMEOUT)
-                    .and_then(|()| receive::<Report>(control, TIMEOUT))
+                    .and_then(|()| receive::<Report>(control, CLOSE_TIMEOUT))
             });
             if matches!(&report, Some(Err(_)) | Some(Ok(None))) {
                 self.control.take();
@@ -1122,7 +1147,7 @@ fn inspect_with_capabilities(
         },
         TIMEOUT,
     )?;
-    match receive(&control, TIMEOUT)? {
+    match receive(&control, PERSIST_TIMEOUT)? {
         Some(Report::Inspected {
             protocol,
             record: actual,
@@ -1217,7 +1242,7 @@ fn adopt_with_history(
         },
         TIMEOUT,
     )?;
-    let (report, memory) = receive_with_memory(&control, TIMEOUT)?;
+    let (report, memory) = receive_with_memory(&control, PERSIST_TIMEOUT)?;
     match report {
         Report::Adopted(recovery) => {
             let mut recovery = recovery.import_history()?;
@@ -2277,14 +2302,25 @@ fn send(control: &UnixStream, value: &impl Serialize, timeout: Duration) -> Resu
         while !bytes.is_empty() {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
                 .ok_or("Native holder write timed out")?;
-            control
-                .set_write_timeout(Some(remaining))
+            crate::descriptor::set_write_timeout_or_hangup(control, Some(remaining))
                 .map_err(|error| error.to_string())?;
             match (&*control).write(bytes) {
                 Ok(0) => return Err("Native holder control closed".into()),
                 Ok(count) => bytes = &bytes[count..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if !crate::descriptor::wait_for_activity(
+                        control.as_fd(),
+                        libc::POLLOUT,
+                        Some(deadline),
+                    )
+                    .map_err(|error| error.to_string())?
+                    {
+                        return Err("Native holder write timed out".into());
+                    }
+                }
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -2349,6 +2385,7 @@ fn read_exact(
     while !bytes.is_empty() {
         let remaining = deadline
             .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
             .ok_or("Native holder read timed out")?;
         crate::descriptor::set_read_timeout_or_hangup(control, Some(remaining))
             .map_err(|error| error.to_string())?;
@@ -2360,6 +2397,17 @@ fn read_exact(
                 bytes = &mut bytes[count..];
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if !crate::descriptor::wait_for_activity(
+                    control.as_fd(),
+                    libc::POLLIN,
+                    Some(deadline),
+                )
+                .map_err(|error| error.to_string())?
+                {
+                    return Err("Native holder read timed out".into());
+                }
+            }
             Err(error) => return Err(error.to_string()),
         }
     }

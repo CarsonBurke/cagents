@@ -9,6 +9,7 @@ use super::{Process, Receipt, ReceiptKind, Record, TerminalId};
 use crate::model::{BootId, HostSessionProof};
 
 pub(super) const FILE_NAME: &str = "close-receipts.sqlite";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SCHEMA: &str = "
 CREATE TABLE publication_format (flat INTEGER NOT NULL);
@@ -68,12 +69,15 @@ impl Store {
             access | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(message)?;
-        connection
-            .busy_timeout(Duration::from_secs(2))
-            .map_err(message)?;
+        connection.busy_timeout(BUSY_TIMEOUT).map_err(message)?;
         if write {
+            // In WAL mode, `synchronous=NORMAL` avoids fsync on ordinary
+            // transaction commits (matching process-crash durability in the
+            // kernel page cache) while still syncing before checkpointing into
+            // the main DB file so OS power loss on persistent runtime dirs
+            // (such as macOS APFS) cannot corrupt this singleton store.
             connection
-                .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+                .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
                 .map_err(message)?;
         }
         let version =
@@ -444,5 +448,134 @@ mod tests {
                 .any(|search| search.contains("sqlite_autoindex_receipts")),
             "{searches:?}"
         );
+    }
+
+    #[test]
+    fn boot_scoped_store_uses_wal_synchronous_normal_and_extended_busy_timeout() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let writer = Store::writer(directory.path()).unwrap();
+        let synchronous: i64 = writer
+            .0
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        let journal_mode: String = writer
+            .0
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let writer_busy: i64 = writer
+            .0
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            synchronous, 1,
+            "WAL close-receipts store must use synchronous=NORMAL"
+        );
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        let min_busy = i64::try_from(BUSY_TIMEOUT.as_millis()).unwrap();
+        assert!(
+            writer_busy >= min_busy,
+            "unexpected writer busy_timeout {writer_busy}"
+        );
+
+        let reader = Store::open(directory.path(), false)
+            .unwrap()
+            .expect("reader should open existing store");
+        let reader_busy: i64 = reader
+            .0
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            reader_busy >= min_busy,
+            "unexpected reader busy_timeout {reader_busy}"
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_and_readers_initialize_publish_and_query_without_busy_errors() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let boot = BootId::from("test-boot".to_owned());
+        let proof = HostSessionProof {
+            boot_id: boot.clone(),
+            host_session_id: crate::model::HostSessionId::new("test-session"),
+            host_incarnation: crate::model::HostIncarnation::new("test"),
+        };
+        let make_receipt = |pid: i32| {
+            let terminal = TerminalId::new();
+            let holder = Process {
+                pid,
+                start: pid as u64,
+            };
+            let record = Record {
+                version: 4,
+                terminal,
+                kind: crate::daemon::holder_registry::Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: boot.clone(),
+                holder: holder.clone(),
+                root: holder.clone(),
+                build: None,
+            };
+            let receipt = Receipt {
+                record,
+                proof: proof.clone(),
+                sources: vec![[pid as u8; 32]],
+                archive_head: None,
+                paired_closed: false,
+                paired_holder: None,
+                codex_parked: None,
+            };
+            (terminal, holder, receipt)
+        };
+
+        let items: Vec<_> = (1..=4).map(make_receipt).collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for (index, (terminal, holder, receipt)) in items.iter().cloned().enumerate() {
+            let writer_path = path.clone();
+            let writer_barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                writer_barrier.wait();
+                let mut writer = Store::writer(&writer_path)?;
+                if index == 0 {
+                    // Hold an immediate write transaction briefly to force real
+                    // writer-vs-writer and reader contention through busy_timeout.
+                    let tx = writer
+                        .0
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(message)?;
+                    std::thread::sleep(Duration::from_millis(40));
+                    tx.commit().map_err(message)?;
+                }
+                assert!(writer.publish(&receipt, ReceiptKind::Exact)?);
+                Ok::<(), String>(())
+            }));
+
+            let reader_path = path.clone();
+            let reader_barrier = std::sync::Arc::clone(&barrier);
+            let reader_boot = boot.clone();
+            handles.push(std::thread::spawn(move || {
+                reader_barrier.wait();
+                if let Some(reader) = Store::open(&reader_path, false)? {
+                    let _ = reader.owner(&reader_boot, terminal, &holder, ReceiptKind::Exact)?;
+                }
+                Ok::<(), String>(())
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let reader = Store::open(&path, false)
+            .unwrap()
+            .expect("store must exist after writes");
+        for (terminal, holder, _) in items {
+            assert!(
+                reader
+                    .owner(&boot, terminal, &holder, ReceiptKind::Exact)
+                    .unwrap()
+                    .is_some(),
+                "published receipt for {terminal} must be readable"
+            );
+        }
     }
 }
