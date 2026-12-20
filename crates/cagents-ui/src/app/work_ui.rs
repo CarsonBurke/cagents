@@ -187,7 +187,13 @@ fn mutation<T: Send + 'static>(
             })
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()));
+        .unwrap_or_else(|error| {
+            Err(super::request_failure::Failure::of(
+                super::request_failure::Activity::PinWork,
+                error,
+            )
+            .into_text())
+        });
         Message::WorkUi(answer(result))
     })
 }
@@ -227,7 +233,13 @@ fn watch_board(pane: &u64) -> impl cosmic::iced::futures::Stream<Item = Action> 
             let _ = output
                 .send(Action::Watched(
                     pane,
-                    Watch::Lost(format!("the board could not be watched: {error}")),
+                    Watch::Lost(
+                        super::request_failure::Failure::of(
+                            super::request_failure::Activity::ViewWork,
+                            error,
+                        )
+                        .into_text(),
+                    ),
                 ))
                 .await;
             return;
@@ -248,16 +260,19 @@ fn watch(
 ) -> Result<(), String> {
     // Never start a daemon merely to watch it; the window starts one as soon
     // as it needs one, and this reconnects then.
+    let scoped = context.is_scoped();
+    let format_error = |error| {
+        super::request_failure::message(error, super::request_failure::Activity::ViewWork, scoped)
+    };
     let mut client = context.connect(false, transport::Purpose::Read)?;
     *hangup.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(client.hangup().map_err(|error| error.to_string())?);
+        Some(client.hangup().map_err(format_error)?);
     // The pane closed while this connected.
     if sender.is_closed() {
         return Ok(());
     }
     let daemon = Arc::new(client.proof().clone());
-    let (mut revision, board) =
-        work_client::watch_work(&mut client).map_err(|error| error.to_string())?;
+    let (mut revision, board) = work_client::watch_work(&mut client).map_err(format_error)?;
     sender
         .send_blocking(Watch::Board {
             version: BoardVersion {
@@ -269,8 +284,8 @@ fn watch(
         })
         .map_err(|_| "the Work pane closed".to_owned())?;
     loop {
-        let (next, board) = work_client::next_work_board(&mut client, revision)
-            .map_err(|error| error.to_string())?;
+        let (next, board) =
+            work_client::next_work_board(&mut client, revision).map_err(format_error)?;
         revision = next;
         sender
             .send_blocking(Watch::Board {

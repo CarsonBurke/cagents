@@ -324,20 +324,6 @@ pub fn now_ms() -> u64 {
         })
 }
 
-/// `reason` as a sentence: capitalized, ending in a full stop.
-fn sentence(reason: &str) -> String {
-    let reason = reason.trim();
-    let mut chars = reason.chars();
-    let mut sentence: String = chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default();
-    if !sentence.ends_with(['.', '!', '?']) {
-        sentence.push('.');
-    }
-    sentence
-}
-
 /// What a pane's Try again does: start `Message`, wait for the read
 /// already in flight, or nothing while a dialog holds the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,12 +376,19 @@ fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> Str
         ),
         None => format!("Couldn’t update {what}"),
     };
-    // The text already says what couldn't happen: a failure's sentence
-    // reads as its reason, and a report stays beneath as written, without
-    // advice to retry, which Try again beside it offers.
-    match crate::design::retried_report(error) {
-        Some(report) => format!("{shown}.\n{report}"),
-        None => format!("{shown}: {}", sentence(error)),
+    // The text already says what couldn't happen: a two-line failure keeps its
+    // report beneath as written without advice to retry (Try again beside it
+    // offers that), and a single-line report follows as written without
+    // dressing raw text up as prose.
+    match crate::design::failure_parts(error) {
+        (_, Some(_)) => match crate::design::retried_report(error) {
+            Some(report) => format!("{shown}.\n{report}"),
+            None => format!("{shown}."),
+        },
+        (_, None) => match error.trim() {
+            "" => format!("{shown}."),
+            reason => format!("{shown}: {reason}"),
+        },
     }
 }
 
@@ -437,12 +430,10 @@ pub fn failed<'a, Message: Clone + 'a>(
 ) -> crate::ui_controls::Placeholder<'a, Message> {
     crate::ui_controls::placeholder(title)
         .icon(crate::ui_controls::Icon::Warning.handle())
-        .detail(match crate::design::failure_parts(error) {
-            (_, Some(_)) => {
-                crate::design::failure_retrying(error, "Cagents tries again on its own.")
-            }
-            (reason, None) => format!("{} Cagents tries again on its own.", sentence(reason)),
-        })
+        .detail(crate::design::failure_retrying(
+            error,
+            "Cagents tries again on its own.",
+        ))
         .action(crate::ui_controls::button::secondary(retry.label()).on_press_maybe(retry.action()))
 }
 
@@ -607,13 +598,15 @@ mod tests {
                 "the agents",
                 Some(now - 180_000),
                 now,
-                "The daemon isn't running"
+                "The daemon isn't running."
             ),
             format!(
                 "Showing the agents last read {}. Couldn’t update: The daemon isn't running.",
                 crate::work_ui::ago(now, now - 180_000)
             )
         );
+        // Raw single-line reports stay verbatim rather than being capitalized
+        // or punctuated as if they were written for the reader.
         assert_eq!(
             stale_text(
                 "the candidates",
@@ -621,11 +614,15 @@ mod tests {
                 now,
                 "the daemon did not answer"
             ),
-            "Showing the candidates last read less than a minute ago. Couldn’t update: The daemon did not answer."
+            "Showing the candidates last read less than a minute ago. Couldn’t update: the daemon did not answer"
         );
         assert_eq!(
-            stale_text("this candidate", None, now, "Gone"),
-            "Couldn’t update this candidate: Gone."
+            stale_text("this candidate", None, now, "database is locked"),
+            "Couldn’t update this candidate: database is locked"
+        );
+        assert_eq!(
+            stale_text("this candidate", None, now, "   "),
+            "Couldn’t update this candidate."
         );
         // A request's failure arrives as its sentence over its report; the
         // caption already says what couldn't happen, so only the report
@@ -651,6 +648,15 @@ mod tests {
             ),
             "Couldn’t update the agents.\nconnection closed"
         );
+        assert_eq!(
+            stale_text(
+                "the agents",
+                None,
+                now,
+                &format!("Couldn't view agents.\n{}", crate::design::RECONNECT_ADVICE)
+            ),
+            "Couldn’t update the agents."
+        );
     }
 
     #[test]
@@ -661,18 +667,5 @@ mod tests {
         live.start().unwrap();
         let trying = Retry::of(&live, Some(1));
         assert_eq!((trying.label(), trying.action()), ("Trying again…", None));
-    }
-
-    #[test]
-    fn reasons_read_as_sentences() {
-        assert_eq!(
-            sentence("The daemon isn't running"),
-            "The daemon isn't running."
-        );
-        assert_eq!(sentence("Gone."), "Gone.");
-        assert_eq!(
-            sentence("the daemon did not answer within 5 s"),
-            "The daemon did not answer within 5 s."
-        );
     }
 }

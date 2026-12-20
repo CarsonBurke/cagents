@@ -224,10 +224,10 @@ pub(super) fn message(error: ControlError, activity: Activity, scoped: bool) -> 
 
 /// The sentence `error` carries that was written for the person, if it
 /// carries one: a refusal before the daemon did anything, the concurrency
-/// limit, a busy store, an update under way, an agent browser pane's refusal
-/// (by which a blocked popup says why), or this computer's or the device's
-/// reason for refusing access. The daemon also passes store, I/O and parse
-/// errors on as invalid requests, so other remote messages don't count.
+/// limit, a busy store, an update under way, or this computer's or the
+/// device's reason for refusing access. The daemon also passes store, I/O and
+/// parse errors—and agent-voiced browser refusals—on as invalid requests, so
+/// other remote messages stay beneath the failure's sentence.
 fn curated(error: &ControlError) -> Option<&str> {
     match error {
         ControlError::Remote {
@@ -238,8 +238,7 @@ fn curated(error: &ControlError) -> Option<&str> {
             let refused = crate::control::remote_display(*code, message, *retryable) == *message;
             (refused
                 || *code == ProtocolErrorCode::StoreBusy
-                || message.starts_with(UPDATE_IN_PROGRESS)
-                || crate::browser_agent::refusals::kind(message).is_some())
+                || message.starts_with(UPDATE_IN_PROGRESS))
             .then_some(message.as_str())
         }
         ControlError::DeviceAccess(reason) => Some(reason),
@@ -504,5 +503,52 @@ mod tests {
         assert_eq!(sentence, "Couldn't change automations.");
         assert_eq!(report, Some(guidance));
         assert!(crate::design::failure_cause(&text).contains(guidance));
+    }
+
+    /// Agent-browser refusals are written for an agent (or translated by
+    /// `blocked_popup_notice` from `failure.cause()`), so they never become a
+    /// person-facing headline for any activity.
+    #[test]
+    fn agent_browser_refusals_do_not_lead_as_person_headlines() {
+        use crate::browser_agent::refusals;
+
+        let samples = [
+            format!(
+                "{}{}",
+                refusals::LIMIT,
+                "this session already has 8 browser panes open"
+            ),
+            refusals::SESSION_CLOSED.to_owned(),
+            format!(
+                "{}, so a browser pane has nowhere to open beside it",
+                refusals::NO_SESSION_PANE
+            ),
+            format!("{}123: it closed", refusals::UNKNOWN),
+            format!("{}123; it is no longer open", refusals::CLOSED_BY_PERSON),
+        ];
+        for (activity, expected) in [
+            (Activity::ViewWork, "Couldn't view Work."),
+            (Activity::ChangeAutomations, "Couldn't change automations."),
+            (Activity::ViewCandidates, "Couldn't view candidates."),
+            (
+                Activity::ControlBrowser,
+                "Couldn't control agents' browser pages.",
+            ),
+        ] {
+            for refusal in &samples {
+                let failure = Failure::control(
+                    ControlError::Remote {
+                        code: ProtocolErrorCode::InvalidRequest,
+                        message: refusal.clone(),
+                        retryable: false,
+                    },
+                    activity,
+                    false,
+                );
+                assert_eq!(failure.message, expected);
+                assert_eq!(failure.details.as_deref(), Some(refusal.as_str()));
+                assert_eq!(failure.cause(), refusal.as_str());
+            }
+        }
     }
 }

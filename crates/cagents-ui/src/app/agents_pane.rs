@@ -121,7 +121,11 @@ fn fetch_agents(ticket: crate::live_read::Ticket) -> Task<Message> {
         let result = tokio::task::spawn_blocking(move || {
             // A read never starts a daemon: with none, there are no agents
             // to show, and the view says so until one answers again.
-            let mut client = context.connect(false, transport::Purpose::Read)?;
+            let mut client = context.connect_for(
+                false,
+                transport::Purpose::Read,
+                super::request_failure::Activity::ViewAgents,
+            )?;
             let sessions = read_sessions(&mut client, context.authority()).map_err(|error| {
                 super::request_failure::message(
                     error,
@@ -132,7 +136,13 @@ fn fetch_agents(ticket: crate::live_read::Ticket) -> Task<Message> {
             Ok(Box::new((sessions, now_ms())))
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()));
+        .unwrap_or_else(|error| {
+            Err(super::request_failure::Failure::of(
+                super::request_failure::Activity::ViewAgents,
+                error,
+            )
+            .into_text())
+        });
         Message::AgentsUi(Action::Loaded { ticket, result })
     })
 }
