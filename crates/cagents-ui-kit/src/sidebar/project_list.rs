@@ -300,20 +300,39 @@ pub(super) fn view_inner<'a>(
         );
     }
 
-    // Rows hold still while the pointer rests on the list; see `ListHold`.
-    content = content.push(crate::interaction::hover_region(
-        widget::container(
-            if model.has_project_rows() && !matches!(model.data_state, SidebarDataState::Error(_)) {
-                crate::retained_subtree::view_pure(
-                    SidebarProjectsProps::capture(model, state, compact, modal_open),
-                    build_project_list,
-                )
-            } else {
-                body(model, state, compact, modal_open)
-            },
-        )
+    // Rows hold still while the pointer rests on the list (including the
+    // pinned Attention decision bar above it); see `ListHold`.
+    let project_area: Element<'a, SidebarAction> = widget::container(
+        if model.has_project_rows() && !matches!(model.data_state, SidebarDataState::Error(_)) {
+            crate::retained_subtree::view_pure(
+                SidebarProjectsProps::capture(model, state, compact, modal_open),
+                build_project_list,
+            )
+        } else {
+            body(model, state, compact, modal_open)
+        },
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into();
+    let list_region: Element<'a, SidebarAction> = if state.shows_decision_bar() {
+        widget::column::with_children(vec![
+            attention_decisions_bar(
+                state.decisions,
+                state.held_decision_bar(),
+                compact,
+                modal_open,
+            ),
+            project_area,
+        ])
         .width(Length::Fill)
-        .height(Length::Fill),
+        .height(Length::Fill)
+        .into()
+    } else {
+        project_area
+    };
+    content = content.push(crate::interaction::hover_region(
+        list_region,
         state.list_held(),
         SidebarAction::ListHover,
     ));
@@ -343,6 +362,131 @@ pub(super) fn view_inner<'a>(
     )
     .width(Length::Fixed(width))
     .height(Length::Fill)
+    .into()
+}
+
+fn attention_decisions_bar<'a>(
+    decisions: DecisionSummary,
+    held: Option<HeldDecisionBar>,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    let show_caption = match held {
+        Some(held) => held.has_caption,
+        None => decisions.needs_refresh > 0,
+    };
+    if compact {
+        let (icon, count, label) = if decisions.pending > 0 {
+            (
+                Icon::Jump,
+                decisions.pending,
+                format!(
+                    "Next decision ({} {} awaiting a decision)",
+                    decisions.pending,
+                    if decisions.pending == 1 {
+                        "conversation"
+                    } else {
+                        "conversations"
+                    }
+                ),
+            )
+        } else if decisions.needs_refresh > 0 {
+            (
+                Icon::Refresh,
+                decisions.needs_refresh,
+                format!(
+                    "Refresh decisions ({} disconnected)",
+                    decisions.needs_refresh
+                ),
+            )
+        } else {
+            (Icon::Jump, 0, "No pending decisions".to_owned())
+        };
+        let active = decisions.pending > 0 || decisions.needs_refresh > 0;
+        let button = crate::ui_controls::counted(
+            crate::ui_controls::icon_button(icon, label)
+                .on_press_maybe(
+                    active
+                        .then(|| gated(SidebarAction::NextDecision, modal_open))
+                        .flatten(),
+                )
+                .id(stable_id("next-decision")),
+            count,
+        );
+        return widget::container(button)
+            .center_x(Length::Fill)
+            .padding([space::XS, space::XS])
+            .width(Length::Fill)
+            .into();
+    }
+
+    let mut rows: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(2);
+    if decisions.pending > 0 {
+        let label = format!("Next decision ({})", decisions.pending);
+        rows.push(
+            crate::ui_controls::button::primary(label)
+                .width(Length::Fill)
+                .id(stable_id("next-decision"))
+                .on_press_maybe(gated(SidebarAction::NextDecision, modal_open))
+                .into(),
+        );
+        if show_caption {
+            let caption = if decisions.needs_refresh > 0 {
+                format!("{} disconnected — refresh needed", decisions.needs_refresh)
+            } else {
+                "All decisions current".to_owned()
+            };
+            rows.push(
+                design::caption(caption)
+                    .class(theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
+        }
+    } else if decisions.needs_refresh > 0 {
+        rows.push(
+            crate::ui_controls::button::secondary(format!(
+                "Refresh decisions ({})",
+                decisions.needs_refresh
+            ))
+            .width(Length::Fill)
+            .id(stable_id("next-decision"))
+            .on_press_maybe(gated(SidebarAction::NextDecision, modal_open))
+            .into(),
+        );
+        if show_caption {
+            rows.push(
+                design::caption("Connection lost — state needs refreshing")
+                    .class(theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
+        }
+    } else {
+        rows.push(
+            crate::ui_controls::button::secondary("No pending decisions")
+                .width(Length::Fill)
+                .id(stable_id("next-decision"))
+                .into(),
+        );
+        if show_caption {
+            rows.push(
+                design::caption("All decisions current")
+                    .class(theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
+        }
+    }
+
+    widget::container(
+        widget::column::with_children(rows)
+            .spacing(space::XXS)
+            .width(Length::Fill),
+    )
+    .class(theme::Container::Primary)
+    .padding(design::with_vertical_rail(Padding::from([
+        space::XS,
+        ROW_GUTTER,
+    ])))
+    .width(Length::Fill)
     .into()
 }
 

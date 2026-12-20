@@ -231,6 +231,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 | crate::agents_ui::Action::Due
                 | crate::agents_ui::Action::Tick(_)
         ),
+        Message::DecisionInbox(_) => true,
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
@@ -455,8 +456,10 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenSettings
                     | SidebarAction::OpenAutomations
                     | SidebarAction::OpenWork
+                    | SidebarAction::NextDecision
             )
             | Message::AgentsUi(crate::agents_ui::Action::Open)
+            | Message::DecisionInbox(decision_inbox::Action::Next | decision_inbox::Action::Return)
     )
 }
 

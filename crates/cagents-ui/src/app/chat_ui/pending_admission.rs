@@ -602,6 +602,7 @@ impl Cagents {
         // Let this window use the retained actor while its saved predecessor
         // and pending admission still match the committed workspace. Normal
         // shared admission owns the durable rebind after the writer returns.
+        let replacement_id = replacement.id;
         runtime.retarget(target);
         runtime.set_session(replacement);
         runtime.reopening = Some(ReopeningAttachment { scope, source });
@@ -612,6 +613,16 @@ impl Cagents {
         runtime.release_transcript_caches();
         runtime.show(visible);
         runtime.refresh();
+        let reconnected_requests = runtime.snapshot.requests.clone();
+        let reconnected_hydrated = runtime.is_hydrated_live();
+        self.decision_inbox.clear_disconnected(replacement_id);
+        self.decision_inbox.note_reconnected(
+            card,
+            replacement_id,
+            &reconnected_requests,
+            reconnected_hydrated,
+        );
+        self.sync_decision_inbox_summary();
         self.lifecycle.remove(card);
         self.set_residency(card, Residency::Hot);
         self.resolve_notice(NoticeKey::ChatAttach(card));

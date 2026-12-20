@@ -518,7 +518,7 @@ mod dispatch;
 mod draft_start;
 mod lifecycle;
 mod runtime;
-pub use action::{Action, CapacityRouteOutcome};
+pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
 /// [`Cagents::chat_unhosted`].
@@ -550,6 +550,7 @@ pub(super) struct ProjectionInputs {
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
+    decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves, which
     /// their channels' rows mark.
     schedules: u64,
@@ -595,6 +596,7 @@ impl ProjectionInputs {
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
+            decisions: app.sidebar_state.decisions(),
             schedules: app.sidebar_state.schedules_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
@@ -630,6 +632,7 @@ impl ProjectionInputs {
             && self.scope == after.scope
             && self.activity == after.activity
             && self.attention == after.attention
+            && self.decisions == after.decisions
             && self.schedules == after.schedules
             && self.attention_stale == after.attention_stale
             && self.update == after.update

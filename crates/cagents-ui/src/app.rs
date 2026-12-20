@@ -38,6 +38,7 @@ mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
+mod decision_inbox;
 mod device_copy;
 mod device_github;
 mod device_health;
@@ -590,6 +591,8 @@ pub struct Cagents {
     /// Active terminal-close dialog, close queue, hidden-pane staging, and
     /// close-proof tracking.
     terminal_close_state: terminal_close::State,
+    /// Current-host native chat decision inbox tracking.
+    decision_inbox: decision_inbox::State,
     /// Workspace-slots runtime state.
     slots_ui: slots::State,
     /// Terminal rejoin, release, retained-output, and handoff recovery state.
@@ -1657,6 +1660,7 @@ impl Application for Cagents {
             repository_load: review_request_ui::RepositoryLoadState::default(),
             dialogs: overlay_stack::Dialogs::default(),
             terminal_close_state: terminal_close::State::default(),
+            decision_inbox: decision_inbox::State::default(),
             slots_ui: slots::State::default(),
             terminal_recovery: terminal_rejoin::RecoveryState::default(),
             worktree_operations: HashMap::new(),

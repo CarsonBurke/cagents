@@ -11874,9 +11874,11 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
     }];
     let runtime = chat_runtime(&app, card);
     let render = || -> Element<'_, Message> {
+        let answer_context = runtime.answer_context();
         widget::column::with_children(vec![
             view::request_view(
                 runtime.target,
+                &answer_context,
                 &runtime.snapshot.requests[0],
                 &runtime.answers,
                 None,
@@ -12063,8 +12065,8 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
         match messages.into_iter().next().unwrap() {
             Message::ChatUi(Action::DismissPicker(..)) => "close".into(),
             Message::ChatUi(Action::PermissionPage(_, page)) => format!("page:{page:?}"),
-            Message::ChatUi(Action::Answer(_, request, answer)) => {
-                format!("answer:{request}:{answer}")
+            Message::ChatUi(Action::Answer(submission)) => {
+                format!("answer:{}:{}", submission.request.id, submission.action)
             }
             Message::ChatUi(Action::PermissionRetry(_, id)) => format!("retry:{id}"),
             Message::ChatUi(Action::PermissionDismiss(_, id)) => format!("dismiss:{id}"),

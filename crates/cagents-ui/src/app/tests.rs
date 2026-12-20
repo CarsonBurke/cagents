@@ -14265,6 +14265,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
 
     Cagents {
         startup_gate: startup_gate::State::default(),
+        decision_inbox: decision_inbox::State::default(),
         workspace,
         durable,
         terminal_ui: terminal_ui::State::default(),

@@ -1092,8 +1092,10 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             generation: 17,
         };
         let document = Some(PathBuf::from("/producing/worktree/.chat"));
+        let answer_context = AnswerContext::fixture(TerminalId::new());
         let mut element = request_view(
             target,
+            &answer_context,
             &request,
             &answers,
             None,
@@ -1233,8 +1235,10 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         card: CardId::new(),
         generation: 1,
     };
+    let answer_context = AnswerContext::fixture(TerminalId::new());
     let mut element = request_view(
         target,
+        &answer_context,
         &request,
         &answers,
         None,
@@ -1276,6 +1280,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     };
     let mut element = request_view(
         target,
+        &answer_context,
         &approval,
         &answers,
         None,
@@ -1307,11 +1312,21 @@ fn pending_request_title_is_live_in_the_conversation_only() {
         generation: 1,
     };
     let renderer = crate::app::tests::headless_renderer();
+    let answer_context = AnswerContext::fixture(TerminalId::new());
     for (surface, live) in [
         (RequestSurface::Transcript, Live::Polite),
         (RequestSurface::Permissions, Live::Off),
     ] {
-        let mut view = request_view(target, &request, &answers, None, false, surface, None);
+        let mut view = request_view(
+            target,
+            &answer_context,
+            &request,
+            &answers,
+            None,
+            false,
+            surface,
+            None,
+        );
         let (tree, layout) = laid_out(&mut view, &renderer, Size::new(520.0, 1000.0));
         let nodes =
             view.as_widget()

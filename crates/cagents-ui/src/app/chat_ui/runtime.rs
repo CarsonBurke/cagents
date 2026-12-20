@@ -2143,6 +2143,93 @@ impl Runtime {
             .filter(|proof| proof.is_complete())
     }
 
+    /// Provenance captured when drawing request answer controls so submission
+    /// can revalidate host, conversation, runtime, exact request, and action.
+    pub(in crate::app) fn answer_context(&self) -> AnswerContext {
+        AnswerContext {
+            host: self.startup_host_proof(),
+            session: self.session.id,
+        }
+    }
+
+    pub(in crate::app) fn is_connected_live(&self) -> bool {
+        !self.disconnected && self.handle().is_some_and(|handle| handle.is_connected())
+    }
+
+    /// True only when this runtime is currently visible and its client handle
+    /// holds a live resident snapshot body (i.e. `handle.snapshot()` is being
+    /// actively updated by `ServerMessage::ChatChanged`, not frozen while hidden).
+    pub(in crate::app) fn is_hydrated_live(&self) -> bool {
+        self.is_connected_live()
+            && self.is_visible()
+            && self
+                .handle()
+                .and_then(|handle| handle.resident_snapshot_with_clock())
+                .is_some()
+    }
+
+    pub(in crate::app) fn snapshot_requests(&self) -> &[crate::chat::Request] {
+        &self.snapshot.requests
+    }
+
+    pub(in crate::app) fn is_read_only_or_stopped(&self) -> bool {
+        self.provider_stopped() || self.snapshot.read_only_reason.is_some()
+    }
+
+    pub(in crate::app) fn plan_approval_blocked_by_revision(
+        &self,
+        request: &crate::chat::Request,
+        action: &str,
+    ) -> bool {
+        crate::chat::plan_approval_mode(action).is_some()
+            && view::plan_revised(request, &self.answers)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn replace_live_connection_for_test(&mut self, handle: Arc<ClientHandle>) {
+        self.connection = Connection::Live(handle);
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn set_disconnected_for_test(&mut self, disconnected: bool) {
+        self.set_disconnected(disconnected);
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn show_for_test(&mut self, visible: bool) {
+        self.show(visible);
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn snapshot_for_test(&self) -> &Arc<crate::chat::Snapshot> {
+        &self.snapshot
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn snapshot_mut_for_test(&mut self) -> &mut Arc<crate::chat::Snapshot> {
+        &mut self.snapshot
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn next_command_for_test(&self) -> u64 {
+        self.next_command
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn live_for_test(
+        target: Target,
+        session: chat::Session,
+        handle: Arc<ClientHandle>,
+    ) -> Self {
+        Self::new(
+            target,
+            session,
+            Connection::Live(handle),
+            true,
+            crate::settings::SyntaxTheme::default(),
+        )
+    }
+
     /// Readiness for the updater's saved-pane gate; no provider is launched here.
     pub(in crate::app) fn restored_pane_ready(&self) -> Result<bool, String> {
         if self.is_draft() {

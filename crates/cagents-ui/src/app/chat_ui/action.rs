@@ -16,6 +16,35 @@ pub enum CapacityRouteOutcome {
     Refused { refusal: SendRefusal, note: String },
 }
 
+/// Provenance captured when drawing request answer controls so submission can
+/// revalidate the host, conversation, runtime, exact request, and action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerContext {
+    pub host: Option<crate::model::HostSessionProof>,
+    pub session: TerminalId,
+}
+
+impl AnswerContext {
+    #[cfg(test)]
+    pub(in crate::app) fn fixture(session: TerminalId) -> Self {
+        Self {
+            host: None,
+            session,
+        }
+    }
+}
+
+/// Validated decision payload bound to the exact host, conversation, runtime,
+/// request, and choice rendered when the user clicked or pressed Enter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerSubmission {
+    pub target: Target,
+    pub host: Option<crate::model::HostSessionProof>,
+    pub session: TerminalId,
+    pub request: crate::chat::Request,
+    pub action: String,
+}
+
 #[derive(Clone)]
 pub enum Action {
     PreparationAvailable,
@@ -558,7 +587,7 @@ pub enum Action {
     /// field.
     PlanFeedback(Target, String, String, text_editor::Action),
     Choice(Target, String, String, String),
-    Answer(Target, String, String),
+    Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
     /// `Target` shows, for whichever automation answers them.
     PromptAnswering(Target, bool),
@@ -1213,7 +1242,6 @@ impl Action {
             | Self::Field(target, _, _, _)
             | Self::PlanFeedback(target, _, _, _)
             | Self::Choice(target, _, _, _)
-            | Self::Answer(target, _, _)
             | Self::PromptAnswering(target, _)
             | Self::Complete(target, _, _)
             | Self::Scrolled(target, _, _, _)
@@ -1221,6 +1249,7 @@ impl Action {
             | Self::ModelQuery(target, _)
             | Self::AccountQuery(target, _)
             | Self::ModelRail(target, _) => Some(*target),
+            Self::Answer(submission) => Some(submission.target),
             _ => None,
         }
     }

@@ -242,9 +242,11 @@ impl Runtime {
             .iter()
             .filter(|request| request.kind == chat::RequestKind::Approval)
             .collect();
+        let answer_context = self.answer_context();
         for request in approvals {
             content.push(view::request_view(
                 target,
+                &answer_context,
                 request,
                 &self.answers,
                 None,
