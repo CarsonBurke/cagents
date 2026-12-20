@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{CardId, ChannelId};
 
-/// The narrowest share of the strip the CLI gives a pane, a sixth of it: a
-/// window's own width presets go narrower only as far as its width fits more
-/// panes, so a command sent to every window stops at a share each can show.
-pub const MIN_WIDTH_FRACTION: f32 = 1.0 / 6.0;
+/// The narrowest share of the strip the CLI gives a pane, a third of it: the
+/// narrowest width preset every window offers, where a pane keeps its
+/// readable width on an ordinary screen. A window's own presets go narrower
+/// only as far as its width fits more readable panes, so a command sent to
+/// every window stops at a share each can show.
+pub const MIN_WIDTH_FRACTION: f32 = 1.0 / 3.0;
 
 /// Where an arranged item goes among its siblings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,10 +154,10 @@ pub fn parse_width(text: &str) -> Result<f32, String> {
 
 /// Refuses a width outside what a window lays out.
 pub fn check_width(fraction: f32) -> Result<(), String> {
-    // A sixth written as 0.1667 or 17% is a sixth.
-    if !(MIN_WIDTH_FRACTION - 0.001..=1.0).contains(&fraction) {
+    // A third written as 0.33 or 33% is a third.
+    if !(MIN_WIDTH_FRACTION - 0.005..=1.0).contains(&fraction) {
         return Err(
-            "A pane's width is a share of the strip from a sixth (about 17%) to the whole of it (1 or 100%)"
+            "A pane's width is a share of the strip from a third (1/3 or 33%) to the whole of it (1 or 100%)"
                 .to_owned(),
         );
     }
@@ -194,10 +196,11 @@ mod tests {
         assert_eq!(parse_width(" 50% "), Ok(0.5));
         assert_eq!(parse_width("1/2"), Ok(0.5));
         assert_eq!(parse_width("1"), Ok(1.0));
-        assert!(parse_width("1/6").is_ok());
-        assert!(parse_width("17%").is_ok());
+        assert!(parse_width("1/3").is_ok());
+        assert!(parse_width("33%").is_ok());
+        assert!(parse_width("0.33").is_ok());
         for refused in [
-            "0", "0.1", "15%", "1.5", "200%", "1/0", "half", "", "NaN", "inf",
+            "0", "0.1", "1/4", "25%", "0.3", "1.5", "200%", "1/0", "half", "", "NaN", "inf",
         ] {
             assert!(parse_width(refused).is_err(), "{refused}");
         }

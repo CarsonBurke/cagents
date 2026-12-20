@@ -365,7 +365,7 @@ fn agents_arrange_what_they_could_rename() {
         .unwrap()
         .changed
     );
-    for fraction in [0.05, 1.5, f32::NAN] {
+    for fraction in [0.05, 0.25, 1.5, f32::NAN] {
         refused(
             arrange_as(
                 AGENT,
@@ -382,7 +382,7 @@ fn agents_arrange_what_they_could_rename() {
             LIMITED,
             Arrangement::PaneWidth {
                 pane: Some(own.id),
-                fraction: 0.25,
+                fraction: 0.5,
             },
         ),
         ProtocolErrorCode::PermissionDenied,

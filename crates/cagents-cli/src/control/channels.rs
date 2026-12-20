@@ -239,31 +239,23 @@ pub(super) fn execute_pane(
                 .transpose()?;
             arrange(&mut client, Arrangement::PaneOrder { pane, place }, own)
         }
-        PaneCommand::Width { arguments } => {
-            let (pane, width) = match arguments.as_slice() {
-                [width] => (None, width),
-                [pane, width] => (Some(pane.as_str()), width),
-                _ => {
-                    return Err(AppError::new(
-                        "invalid_target",
-                        "Give the width, after the pane when it isn't yours: `cagents pane width [PANE] WIDTH`",
-                    ));
-                }
-            };
-            let fraction = cagents::workspace_model::arrange::parse_width(width)
-                .map_err(|message| AppError::new("invalid_target", message))?;
+        PaneCommand::Width { width, pane } => {
             let mut client = context.connect(true)?;
+            let own = pane.is_none();
             let pane = match pane {
                 Some(handle) => {
                     let model = client.read_workspace_model().map_err(protocol_error)?;
-                    Some(find_pane(&model, handle)?.1.id)
+                    Some(find_pane(&model, &handle)?.1.id)
                 }
                 None => None,
             };
             arrange(
                 &mut client,
-                Arrangement::PaneWidth { pane, fraction },
-                pane.is_none(),
+                Arrangement::PaneWidth {
+                    pane,
+                    fraction: width,
+                },
+                own,
             )
         }
         PaneCommand::Open { target, channel } => {
@@ -1809,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn arranging_commands_parse_one_place_and_a_width_after_an_optional_pane() {
+    fn arranging_commands_parse_one_place_a_width_and_an_optional_target() {
         let parse = |arguments: &[&str]| {
             Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
         };
@@ -1824,23 +1816,29 @@ mod tests {
             }
         ));
         assert!(matches!(
-            parse(&["pane", "order", "lead", "--after", "docs"]).unwrap().command,
+            parse(&["pane", "order", "--pane", "lead", "--after", "docs"]).unwrap().command,
             TopCommand::Pane { command: PaneCommand::Order { pane: Some(pane), after: Some(after), .. } }
                 if pane == "lead" && after == "docs"
         ));
         // Exactly one place.
-        assert!(parse(&["pane", "order", "lead"]).is_err());
+        assert!(parse(&["pane", "order", "--pane", "lead"]).is_err());
+        assert!(parse(&["pane", "order", "lead", "--first"]).is_err());
         assert!(parse(&["pane", "order", "--first", "--last"]).is_err());
         assert!(matches!(
             parse(&["pane", "width", "50%"]).unwrap().command,
-            TopCommand::Pane { command: PaneCommand::Width { arguments } } if arguments == ["50%"]
+            TopCommand::Pane { command: PaneCommand::Width { width, pane: None } } if width == 0.5
         ));
         assert!(matches!(
-            parse(&["pane", "width", "lead", "1/3"]).unwrap().command,
-            TopCommand::Pane { command: PaneCommand::Width { arguments } } if arguments == ["lead", "1/3"]
+            parse(&["pane", "width", "1/2", "--pane", "lead"]).unwrap().command,
+            TopCommand::Pane { command: PaneCommand::Width { width, pane: Some(pane) } }
+                if width == 0.5 && pane == "lead"
         ));
         assert!(parse(&["pane", "width"]).is_err());
-        assert!(parse(&["pane", "width", "a", "b", "c"]).is_err());
+        assert!(parse(&["pane", "width", "lead", "1/2"]).is_err());
+        // A width too narrow for every window is a usage error, before
+        // anything is sent.
+        let error = parse(&["pane", "width", "25%"]).unwrap_err();
+        assert!(error.to_string().contains("from a third"), "{error}");
         let channel = ChannelId::new();
         let cli = parse(&["channel", "order", "--before", &channel.to_string()]).unwrap();
         assert!(matches!(
@@ -1848,7 +1846,12 @@ mod tests {
             TopCommand::Channel { command: ChannelCommand::Order { channel: None, before: Some(before), .. } }
                 if before == channel
         ));
-        assert!(parse(&["channel", "order", &channel.to_string()]).is_err());
+        assert!(parse(&["channel", "order", &channel.to_string(), "--first"]).is_err());
+        assert!(matches!(
+            parse(&["channel", "order", "--channel", &channel.to_string(), "--first"]).unwrap().command,
+            TopCommand::Channel { command: ChannelCommand::Order { channel: Some(named), first: true, .. } }
+                if named == channel
+        ));
         assert!(matches!(
             parse(&["project", "order", "/work/a", "--first"])
                 .unwrap()

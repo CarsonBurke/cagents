@@ -921,7 +921,9 @@ pub enum ChannelCommand {
     /// replaces it.
     #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
     Order {
-        /// The shared channel ID (`channel list` shows them).
+        /// The shared channel ID (`channel list` shows them). A cagents
+        /// terminal leaves it out to move the channel showing its own pane.
+        #[arg(long)]
         channel: Option<ChannelId>,
         /// Put it just above this channel.
         #[arg(long, value_name = "CHANNEL")]
@@ -996,6 +998,7 @@ pub enum PaneCommand {
     Order {
         /// Full pane/session ID, agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to move its own pane.
+        #[arg(long)]
         pane: Option<String>,
         /// Put it just before this pane, named the same ways.
         #[arg(long, value_name = "PANE")]
@@ -1011,14 +1014,17 @@ pub enum PaneCommand {
         last: bool,
     },
     /// Set a pane's width in every window, as a share of the strip: `0.5`,
-    /// `50%` or `1/2`, from a sixth to the whole strip. From a cagents
+    /// `50%` or `1/2`, from a third to the whole strip. From a cagents
     /// terminal with no pane named, this sizes that terminal's own pane. A
     /// person's later resize replaces it.
     Width {
-        /// `[PANE] WIDTH`: the pane, named as for `pane order` and left out
-        /// for your own, then its width.
-        #[arg(required = true, num_args = 1..=2, value_names = ["PANE", "WIDTH"])]
-        arguments: Vec<String>,
+        /// The share of the strip: `0.5`, `50%` or `1/2`.
+        #[arg(value_parser = crate::workspace_model::arrange::parse_width)]
+        width: f32,
+        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// name. A cagents terminal leaves it out to size its own pane.
+        #[arg(long)]
+        pane: Option<String>,
     },
     /// Open a file in an editor pane right of this session's pane, without
     /// focusing it, scrolled to LINE. A file already open in an editor pane

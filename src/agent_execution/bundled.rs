@@ -68,7 +68,7 @@ const BUNDLED: &[&str] = &[
     // #7828: agents open files in editor panes at a line.
     "114535c898dc9e0e5f5835430b8b351df81c7a3fb65dd146e424db465a4ba8ee",
     // #7829, #7831: agents arrange panes, channels and projects.
-    "65cf91c0209d5169e46d15a681f21c8bf6e8f275ddc4dd4dc8f0a2e4bc3e7a79",
+    "925fea6047711bae842d9c9e625c8903ad9346060c60e59ba9caf6ce87a1ea39",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its
