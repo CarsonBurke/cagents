@@ -650,6 +650,7 @@ fn fill_unread(
             row.observed_at_unix_ms = earlier.observed_at_unix_ms;
             row.checks = earlier.checks.clone();
             row.diff = row.diff.or(earlier.diff);
+            row.changed_files = row.changed_files.or(earlier.changed_files);
             filled = true;
         }
     }
@@ -814,6 +815,7 @@ mod tests {
                     url: String::new(),
                 },
             ],
+            changed_files: None,
         }
     }
 

@@ -266,8 +266,9 @@ impl Observations {
         };
         Some(ConversationPullRequest {
             observed_at_unix_ms,
-            // Its lines are those of the head they were counted on.
+            // Its lines and changed-file count are those of the head they were counted on.
             diff: row.diff.filter(|_| shown.head_oid == own.head_oid),
+            changed_files: row.changed_files.filter(|_| shown.head_oid == own.head_oid),
             checks,
             pull_request: Some(shown),
             ..row.clone()
@@ -361,6 +362,7 @@ mod tests {
                 deletions: 1,
             }),
             checks,
+            changed_files: Some(4),
         }
     }
 
@@ -459,6 +461,7 @@ mod tests {
                 if checks { &detail[..] } else { &[] }
             );
             assert_eq!(inspector.diff.is_some(), lines);
+            assert_eq!(inspector.changed_files.is_some(), lines);
             let dated = if checks || review { 1 } else { 2 };
             assert_eq!(inspector.observed_at_unix_ms, Some(dated));
             assert_eq!(inspector.pull_request.unwrap(), board);

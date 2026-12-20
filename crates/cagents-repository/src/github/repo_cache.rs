@@ -533,6 +533,7 @@ fn keeps_richer_pull_request(existing: &PullRequest, incoming: &PullRequest) -> 
         && existing.head_ref_oid == incoming.head_ref_oid
         && existing.status_check_rollup.is_some()
         && incoming.status_check_rollup.is_none()
+        && (existing.changed_files.is_some() || incoming.changed_files.is_none())
 }
 
 /// Persists a batch of resolved branch-head PR entries into `root`, keeping

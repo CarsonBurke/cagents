@@ -566,8 +566,8 @@ impl Labels {
         card.head = first(&|details| details.head.is_some()).and_then(|d| d.head.clone());
         card.base = first(&|details| details.base.is_some()).and_then(|d| d.base.clone());
         card.updated_at = first(&|details| details.updated_at.is_some()).and_then(|d| d.updated_at);
-        // The inspector's diff does not count files; a source that reads the
-        // same lines changed does.
+        // Older daemons or cached entries may omit changed-file counts; fall
+        // back to another source that read the same lines changed.
         card.size = first(&|details| details.size.is_some())
             .and_then(|d| d.size)
             .map(|size| Size {

@@ -665,10 +665,14 @@ impl Cagents {
         self.pull_request_target(project, number).map(|_| project)
     }
 
-    /// How many files `row`'s pull request changes, as an open project's
-    /// own read of GitHub last said of the head the conversation's list
-    /// shows; `None` where no open project lists it, as for one merged.
+    /// How many files `row`'s pull request changes, preferring the count the
+    /// daemon carried from GitHub (so merged pull requests without an open
+    /// project still show it) and falling back to an open project's own read
+    /// of the same head for older daemons or pre-upgrade snapshots.
     fn pull_request_files(&self, row: &crate::work::ConversationPullRequest) -> Option<u64> {
+        if let Some(files) = row.changed_files {
+            return Some(files);
+        }
         let head = &row.pull_request.as_ref()?.head_oid;
         self.repository_load
             .github_availability
@@ -1461,6 +1465,7 @@ mod tests {
                         observed_at_unix_ms: None,
                         diff: None,
                         checks: Vec::new(),
+                        changed_files: None,
                     })
                     .collect(),
                 transcript: crate::work::TranscriptCoverage::Complete,
@@ -2743,5 +2748,60 @@ mod workload {
         // Next steady-state call is cached again.
         app.sync_pull_request_labels();
         assert_eq!(app.refresh_ui.labels_card_scans, scans_after_initial + 1);
+    }
+
+    #[test]
+    fn pull_request_files_prefers_daemon_count_and_falls_back_to_matching_open_project_head() {
+        let (mut app, _panes) = super::tests::conversation_app();
+        let repo_key =
+            crate::github::GitHubRepoKey::new("github.com", None, "owner", "demo").unwrap();
+        let make_row =
+            |changed_files: Option<u64>, head_oid: &str| crate::work::ConversationPullRequest {
+                repository: repo_key.clone(),
+                number: 7,
+                relation: crate::work::Relation::Created,
+                by_subagent: false,
+                current_branch: false,
+                pull_request: Some(crate::work::PullRequest {
+                    number: 7,
+                    title: "Fix".into(),
+                    url: "https://github.com/owner/demo/pull/7".into(),
+                    state: crate::work::PullRequestState::Merged,
+                    draft: false,
+                    head_oid: head_oid.into(),
+                    contains_local_head: false,
+                    checks: None,
+                    review: None,
+                    updated_at: String::new(),
+                    read: None,
+                }),
+                observed_at_unix_ms: Some(1),
+                diff: None,
+                checks: Vec::new(),
+                changed_files,
+            };
+
+        // 1. No open project: daemon changed_files (including Some(0)) is used directly.
+        assert_eq!(app.pull_request_files(&make_row(Some(5), "aaa")), Some(5));
+        assert_eq!(app.pull_request_files(&make_row(Some(0), "aaa")), Some(0));
+        assert_eq!(app.pull_request_files(&make_row(None, "aaa")), None);
+
+        // 2. Open project lists PR #7 at head "aaa" with 3 files: fallback works
+        //    only when daemon count is None and head_oid matches.
+        let project = crate::model::ProjectId::new();
+        let mut gh_pr = crate::github::fixture_pull_request(7);
+        gh_pr.head_ref_oid = "aaa".into();
+        gh_pr.changed_files = Some(3);
+        app.repository_load.github_availability.insert(
+            project,
+            crate::github::GitHubAvailability::Ready {
+                repository_key: repo_key.clone(),
+                pull_requests: vec![(gh_pr, Vec::new())],
+                read: None,
+            },
+        );
+        assert_eq!(app.pull_request_files(&make_row(Some(5), "aaa")), Some(5));
+        assert_eq!(app.pull_request_files(&make_row(None, "aaa")), Some(3));
+        assert_eq!(app.pull_request_files(&make_row(None, "bbb")), None);
     }
 }

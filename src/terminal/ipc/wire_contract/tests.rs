@@ -975,3 +975,40 @@ fn an_agents_names_reach_an_older_client_only_as_names_it_knows() {
     assert_eq!(seen.agent_title, None);
     assert_eq!(seen.title, pane.title);
 }
+
+#[test]
+fn conversation_pull_request_changed_files_is_omitted_for_older_clients_and_preserved_for_current()
+{
+    use crate::{
+        github_identity::GitHubRepoKey,
+        terminal_ipc::CONVERSATION_PULL_REQUEST_FILES,
+        work::{ConversationPullRequest, DiffStat, Relation},
+    };
+
+    let row = ConversationPullRequest {
+        repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+        number: 42,
+        relation: Relation::Created,
+        by_subagent: false,
+        current_branch: false,
+        pull_request: None,
+        observed_at_unix_ms: Some(1_000),
+        diff: Some(DiffStat {
+            additions: 14,
+            deletions: 5,
+        }),
+        checks: Vec::new(),
+        changed_files: Some(4),
+    };
+    let older = CONVERSATION_PULL_REQUEST_FILES - 1;
+    let older_bytes = encoding_for(older, || postcard::to_stdvec(&(&row, 9u32))).unwrap();
+    let current_bytes = postcard::to_stdvec(&(&row, 9u32)).unwrap();
+    assert!(
+        older_bytes.len() < current_bytes.len(),
+        "older protocol must omit trailing changed_files"
+    );
+    let (decoded, following): (ConversationPullRequest, u32) =
+        postcard::from_bytes(&current_bytes).unwrap();
+    assert_eq!(following, 9);
+    assert_eq!(decoded, row);
+}

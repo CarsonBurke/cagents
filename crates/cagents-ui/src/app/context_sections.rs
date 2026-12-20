@@ -379,6 +379,13 @@ pub(super) fn section_grip_id(card: CardId, section: Section) -> widget::Id {
     card_control_id(card, &format!("inspector.grip.{section:?}"))
 }
 
+/// The control ID of the disclosure chevron for `section` of `card`'s
+/// inspector, which receives keyboard focus if the section's grip disappears
+/// while focused.
+pub(super) fn section_chevron_id(card: CardId, section: Section) -> widget::Id {
+    card_control_id(card, &format!("inspector.chevron.{section:?}"))
+}
+
 impl Cagents {
     /// Whether `card`'s workspace section folds in its pane alone: the pane
     /// follows no conversation's pull requests or worktrees, as a terminal
@@ -726,6 +733,25 @@ impl Cagents {
             .filter(|pane| pane.section != Section::Environment)
             .nth(1)
             .is_some();
+        // Watch every non-Environment section whose chevron is currently
+        // rendered (Workspace always renders either standalone or inline inside
+        // Work/Mentioned) so focus transfers to its chevron when its grip
+        // disappears without attempting to focus a vanished section's chevron.
+        let grip_fallbacks = Section::ALL
+            .into_iter()
+            .filter(|&section| {
+                section != Section::Environment
+                    && (section == Section::Workspace
+                        || panes.iter().any(|pane| pane.section == section))
+            })
+            .map(|section| {
+                let present = movable && panes.iter().any(|pane| pane.section == section);
+                (
+                    present.then(|| section_grip_id(card, section)),
+                    section_chevron_id(card, section),
+                )
+            })
+            .collect();
         let mut toggle = Some(toggle);
         let mut blocks: Vec<(Section, Element<'_, Message>)> = Vec::with_capacity(panes.len());
         for (index, pane) in panes.into_iter().enumerate() {
@@ -817,6 +843,7 @@ impl Cagents {
                 )
             },
         );
+        let sections = crate::interaction::focus_fallbacks(sections, grip_fallbacks);
         crate::interaction::keyboard_list(sections, true)
     }
 
@@ -1138,6 +1165,7 @@ impl Cagents {
             .center(Length::Fill),
         )
         .name(tip.clone())
+        .id(section_chevron_id(card, section))
         .class(crate::ui_controls::control_style(false, None))
         .padding(0)
         .width(Length::Fixed(design::DENSE_ROW_HEIGHT))
@@ -2597,5 +2625,97 @@ pub(super) mod tests {
                 "inspector for {card:?} must display its branch and changes directly: {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn focused_grip_hands_focus_to_chevron_when_last_neighbour_disappears() {
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        use iced::{
+            Size,
+            advanced::{
+                Layout, layout,
+                widget::{Operation as _, Tree, operation},
+            },
+        };
+
+        let renderer = headless_renderer();
+        let limits = layout::Limits::new(
+            Size::ZERO,
+            Size::new(design::INSPECTOR_DEFAULT_WIDTH, 600.0),
+        );
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let card = app.workspace.focused().unwrap();
+        let project = app.sidebar_model.projects[0].id;
+        let repository = app.sidebar_model.projects[0].repository.clone();
+        let worktree = app.sidebar_model.projects[0].worktrees[0].path.clone();
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(crate::repository_widget::RepositoryRuntime::new(
+                crate::model::RepositoryView {
+                    project,
+                    repository,
+                    worktree,
+                    selected_file: None,
+                    reveal: None,
+                },
+            ))),
+        );
+        let context = inspector::LspInspectorContext {
+            notice: Some(inspector::LspNotice::Failure("server exited".into())),
+            ..Default::default()
+        };
+        app.lsp_ui.contexts.insert(
+            card,
+            super::lsp_ui::LspInspectorState {
+                context,
+                ..Default::default()
+            },
+        );
+        let focused = |el: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node| {
+            let mut op = operation::focusable::find_focused();
+            el.as_widget_mut().operate(
+                tree,
+                Layout::new(node),
+                &renderer,
+                &mut operation::black_box(&mut op),
+            );
+            match op.finish() {
+                operation::Outcome::Some(id) => Some(id),
+                _ => None,
+            }
+        };
+
+        let mut with_grip = app.context_card_view(card, app.pane_inspector_toggle(card, true));
+        let mut tree = Tree::new(&with_grip);
+        let node = with_grip
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut focus =
+            operation::focusable::focus::<()>(section_grip_id(card, Section::Workspace));
+        with_grip
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        assert_eq!(
+            focused(&mut with_grip, &mut tree, &node),
+            Some(section_grip_id(card, Section::Workspace)),
+            "Workspace grip must be present and focused when Locations is a neighbour"
+        );
+        drop(with_grip);
+
+        // Removing Locations makes Workspace the sole section beneath
+        // Environment -> grip disappears and focus moves to Workspace's chevron.
+        app.lsp_ui.contexts.remove(&card);
+        let mut without_grip = app.context_card_view(card, app.pane_inspector_toggle(card, true));
+        tree.diff_isolated(without_grip.as_widget_mut());
+        let node = without_grip
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            focused(&mut without_grip, &mut tree, &node),
+            Some(section_chevron_id(card, Section::Workspace)),
+            "disappearing focused grip must hand keyboard focus to its section's chevron"
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName updatedAt mergedAt closedAt url additions deletions";
+const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName updatedAt mergedAt closedAt url additions deletions changedFiles";
 /// A check run or status context, in the shape gh's rollup gives it.
 macro_rules! context {
     () => {
@@ -376,6 +376,7 @@ mod tests {
         let mut checked = node(2, "OPEN");
         checked["reviewDecision"] = "APPROVED".into();
         checked["additions"] = 7.into();
+        checked["changedFiles"] = 3.into();
         checked["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
             {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
              "checkSuite": {"workflowRun": {"workflow": {"name": "Build"}}}},
@@ -391,6 +392,7 @@ mod tests {
         merged["closedAt"] = "2026-11-12T00:00:00Z".into();
         merged["additions"] = 14.into();
         merged["deletions"] = 5.into();
+        merged["changedFiles"] = 4.into();
         let response = serde_json::json!({"data": {
             "viewer": {"login": "me"},
             "open": open_page_with_nodes(vec![checked, unchecked], None),
@@ -423,6 +425,7 @@ mod tests {
             Some(RemoteValue("APPROVED".into()))
         );
         assert_eq!(listing.open[0].additions, Some(7));
+        assert_eq!(listing.open[0].changed_files, Some(3));
         assert_eq!(listing.open[1].status_check_rollup, Some(vec![]));
         assert_eq!(
             listing.all.iter().map(|pr| pr.number).collect::<Vec<_>>(),
@@ -430,8 +433,12 @@ mod tests {
         );
         assert_eq!(listing.all[0].status_check_rollup, None);
         assert_eq!(
-            (listing.all[1].additions, listing.all[1].deletions),
-            (Some(14), Some(5))
+            (
+                listing.all[1].additions,
+                listing.all[1].deletions,
+                listing.all[1].changed_files,
+            ),
+            (Some(14), Some(5), Some(4))
         );
         assert_eq!(
             (

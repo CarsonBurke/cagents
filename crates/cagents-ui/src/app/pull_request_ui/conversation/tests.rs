@@ -53,6 +53,7 @@ fn row(number: u64, relation: Relation) -> ConversationPullRequest {
         observed_at_unix_ms: None,
         diff: None,
         checks: Vec::new(),
+        changed_files: None,
     }
 }
 
@@ -1729,4 +1730,35 @@ fn hold_pull_requests_caches_next_lapse_until_crossed_or_list_changes() {
     );
     assert_eq!(state.lapses_at, None);
     assert_eq!(state.hold_pull_requests(2_500), Some(newer_lapse));
+}
+
+#[test]
+fn merged_pull_request_shows_changed_files_from_daemon_without_open_project() {
+    let mut merged = merged_pull_request(42);
+    merged.diff = Some(crate::work::DiffStat {
+        additions: 18,
+        deletions: 7,
+    });
+    merged.changed_files = Some(5);
+    let list = ConversationPullRequests {
+        generated_at_unix_ms: 0,
+        repository: Some(repo("me")),
+        pull_requests: vec![merged.clone()],
+        issues: Vec::new(),
+        transcript: crate::work::TranscriptCoverage::Complete,
+        forge_error: None,
+        worktrees: Vec::new(),
+    };
+    let work = Work::PullRequest {
+        row: &merged,
+        worktree: None,
+    };
+    // Simulate Cagents::pull_request_files with no open projects: daemon's
+    // changed_files supplies the count directly.
+    let parts = row_parts(Some(&list), 0, work, &|_| false, &|row| row.changed_files);
+    assert_eq!(parts.files, Some((5, "5 files changed".to_owned())));
+    assert_eq!(
+        parts.described(work, false, false),
+        "Show Change 42, merged, #42, 5 files changed, +18 −7 lines in the pull request"
+    );
 }

@@ -556,6 +556,7 @@ struct ConversationFact<'a> {
     failing: Option<(&'a str, Option<&'a str>)>,
     review: Option<Review>,
     diff: Option<DiffStat>,
+    changed_files: Option<u64>,
 }
 
 impl<'a> ConversationLink<'a> {
@@ -583,6 +584,7 @@ impl<'a> ConversationLink<'a> {
                     }),
                     review: pull_request.review,
                     diff: row.diff,
+                    changed_files: row.changed_files,
                 }),
         }
     }
@@ -609,7 +611,7 @@ impl ConversationFact<'_> {
                 size: self.diff.map(|diff| Size {
                     additions: diff.additions,
                     deletions: diff.deletions,
-                    files: None,
+                    files: self.changed_files,
                 }),
                 relation: Some(relation).filter(|relation| relation.worked_on()),
                 read_at,
@@ -1929,6 +1931,7 @@ pub mod fixture {
             observed_at_unix_ms: Some(u64::MAX),
             diff: None,
             checks: Vec::new(),
+            changed_files: None,
         }
     }
 

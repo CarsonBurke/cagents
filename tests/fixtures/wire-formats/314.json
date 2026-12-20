@@ -18406,6 +18406,12 @@
               "Container": "cagents::work::Check"
             }
           }
+        ],
+        [
+          "changed_files",
+          {
+            "Option": "U64"
+          }
         ]
       ]
     },
