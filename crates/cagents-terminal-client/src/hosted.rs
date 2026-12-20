@@ -1604,11 +1604,7 @@ struct SpawnIntent {
 impl SpawnIntent {
     fn matches_source(&self, current: &TerminalSession) -> bool {
         // Runtime continuity, transcript location and resume hints can evolve.
-        current.id == self.session.id
-            && current.launch == self.session.launch
-            && current.owned_codex_listener == self.session.owned_codex_listener
-            && current.recovery_origin == self.session.recovery_origin
-            && current.predecessor == self.session.predecessor
+        current.same_terminal(&self.session)
     }
 }
 

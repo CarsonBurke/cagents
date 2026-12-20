@@ -351,10 +351,11 @@ impl PublishedWorkers {
     }
 }
 
+/// Whether a close's `before` source still names `current`. Self-reported
+/// metadata a window can miss, such as the conversation the terminal would
+/// resume or its transcript, never makes it another terminal (#7756).
 fn same_source(before: &TerminalSession, current: &TerminalSession) -> bool {
-    let mut comparable = current.clone();
-    comparable.continuity = before.continuity.clone();
-    comparable == *before
+    current.same_terminal(before)
         && current
             .continuity
             .live_proof()
@@ -471,8 +472,6 @@ impl HostState {
         }
         if let Some(record) = self.terminals.get(&source.id) {
             let current = self.descriptor(0, source.id)?.session;
-            let mut same_fields = current.clone();
-            same_fields.continuity = source.continuity.clone();
             let ended_source = matches!(
                 source.continuity,
                 TerminalContinuity::Exited { .. }
@@ -481,7 +480,7 @@ impl HostState {
                         ..
                     }
             );
-            if !(same_source(source, &current) || (ended_source && same_fields == *source)) {
+            if !(same_source(source, &current) || (ended_source && current.same_terminal(source))) {
                 return Err(refused());
             }
             return Ok(TerminalRemovalBasis::Worker {
