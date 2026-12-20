@@ -222,6 +222,8 @@ pub enum Action {
     Rendered(u64, Box<Action>),
     /// The clock moved: relative times are redrawn.
     Tick,
+    /// Reconnects the board watch immediately after a failure.
+    Retry,
     ScopeMenu(bool),
     /// Opens or closes the details of what the board could not read.
     Problems(bool),
@@ -287,6 +289,11 @@ pub enum Effect {
 #[derive(Debug, Default)]
 pub struct State {
     pane: u64,
+    /// Monotonic generation for the active board-watch subscription: bumped on
+    /// `reset()`, `Retry`, daemon return while disconnected, and computer wake
+    /// so stale watch messages from dropped threads are ignored without
+    /// retiring rendered controls or in-flight pins.
+    watch_generation: u64,
     /// Whether the window does not offer candidates, so the pane neither
     /// shows them nor switches to them.
     hides_candidates: bool,
@@ -308,6 +315,22 @@ pub struct State {
     version: Option<BoardVersion>,
     /// Why the subscription is down, while it is retried.
     lost: Option<String>,
+    /// True while a user-initiated or reconnect watch attempt is in flight
+    /// after a loss, so Try again shows "Trying again…" until it answers.
+    retrying: bool,
+    /// True while the current watch subscription has delivered a live board
+    /// and has not detached (focus loss, occlusion, sleep, or layout switch).
+    /// Used so a live idle push stream dropping timestamps `last_read_ms` at
+    /// disconnect, whereas a failed connect after being hidden or asleep keeps
+    /// the older `last_read_ms`.
+    watch_live: bool,
+    /// Local wall-clock timestamp (Unix ms) of the last live board state, for
+    /// stale-age wording when disconnected (kept purely on the local clock so
+    /// remote daemon clock skew never freezes the stale age).
+    last_read_ms: Option<u64>,
+    /// Local wall-clock timestamp (Unix ms) refreshed on board events and
+    /// `Tick`, paired with `last_read_ms` for stale-age formatting.
+    local_now_ms: u64,
     scope: Option<PathBuf>,
     scope_menu: bool,
     /// Whether the details of what the board could not read are open.
@@ -369,6 +392,7 @@ impl State {
             pull_requests,
             pins,
             pane: self.pane + 1,
+            watch_generation: self.watch_generation.wrapping_add(1),
             scope,
             layout,
             board_layout,
@@ -379,6 +403,47 @@ impl State {
 
     pub fn pane(&self) -> u64 {
         self.pane
+    }
+
+    /// The active watch subscription's generation, used as the subscription's
+    /// identity and to fence incoming [`Action::Watched`] updates.
+    pub fn watch_generation(&self) -> u64 {
+        self.watch_generation
+    }
+
+    /// Clears transient live/retrying state when the board watch detaches
+    /// (e.g., focus loss, occlusion, or switching away from the board layout).
+    pub fn watch_detached(&mut self) {
+        self.retrying = false;
+        self.watch_live = false;
+    }
+
+    /// Replaces the active board watch immediately (bumping its subscription
+    /// generation so any sleeping backoff or sleep-stalled socket is torn down
+    /// and a fresh watch starts at once).
+    pub fn reconnect(&mut self) {
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.retrying = self.lost.is_some();
+        self.watch_live = false;
+    }
+
+    /// Reconnects immediately if the board watch is currently disconnected.
+    pub fn reconnect_if_lost(&mut self) {
+        if self.lost.is_some() {
+            self.reconnect();
+        }
+    }
+
+    /// Reconnects immediately if the last confirmed board came from a
+    /// different daemon incarnation than `bound`.
+    pub fn reconnect_if_daemon_changed(&mut self, bound: Option<&HostSessionProof>) {
+        let daemon_changed = matches!(
+            (&self.version, bound),
+            (Some(version), Some(bound)) if version.daemon.as_ref() != bound
+        );
+        if daemon_changed {
+            self.reconnect();
+        }
     }
 
     /// The board shown.
@@ -440,6 +505,8 @@ impl State {
     fn fold_filter_off_board(&mut self) {
         if !self.layout.is_board() {
             self.filter.fold();
+            self.retrying = false;
+            self.watch_live = false;
         }
     }
 
@@ -449,13 +516,13 @@ impl State {
                 self.update(*action)
             }
             Action::Watched(
-                pane,
+                generation,
                 Watch::Board {
                     version,
                     board,
                     first,
                 },
-            ) if pane == self.pane => {
+            ) if generation == self.watch_generation => {
                 // A board pushed while the subscription was answered can
                 // arrive before the answer; the newer one stands.
                 if self
@@ -470,6 +537,9 @@ impl State {
                     });
                     self.version = Some(version);
                     self.now_unix_ms = board.generated_at_unix_ms.max(now_unix_ms());
+                    let local_now = crate::live_read::now_ms();
+                    self.local_now_ms = local_now;
+                    self.last_read_ms = Some(local_now);
                     let (order, sorted_at) = settled_order(
                         self.confirmed
                             .as_deref()
@@ -502,17 +572,45 @@ impl State {
                     self.confirmed = Some(board);
                     self.apply_pins();
                     self.lost = None;
+                    self.retrying = false;
+                    self.watch_live = true;
                 } else if first {
+                    self.now_unix_ms = board.generated_at_unix_ms.max(now_unix_ms());
+                    let local_now = crate::live_read::now_ms();
+                    self.local_now_ms = local_now;
+                    self.last_read_ms = Some(local_now);
                     self.lost = None;
+                    self.retrying = false;
+                    self.watch_live = true;
                 }
                 None
             }
-            Action::Watched(pane, Watch::Lost(error)) if pane == self.pane => {
+            Action::Watched(generation, Watch::Lost(error))
+                if generation == self.watch_generation =>
+            {
+                let local_now = crate::live_read::now_ms();
+                self.local_now_ms = local_now;
+                // A live push stream is current right up until it drops, so
+                // mark the disconnect moment only when this watch had actually
+                // been live; a failed connect after being hidden or asleep
+                // preserves the true older `last_read_ms`.
+                if self.watch_live && self.lost.is_none() && self.board.is_some() {
+                    self.last_read_ms = Some(local_now);
+                }
                 self.lost = Some(error);
+                self.retrying = false;
+                self.watch_live = false;
+                None
+            }
+            Action::Retry => {
+                if self.lost.is_some() && !self.retrying {
+                    self.reconnect();
+                }
                 None
             }
             Action::Tick => {
                 self.now_unix_ms = now_unix_ms();
+                self.local_now_ms = crate::live_read::now_ms();
                 None
             }
             // One popover at a time, however it was opened.
@@ -934,14 +1032,27 @@ impl State {
         self.filter.shown()
     }
 
+    fn retry_control(&self, modal_open: bool) -> crate::live_read::Retry<Action> {
+        if self.retrying {
+            crate::live_read::Retry::Trying
+        } else if modal_open {
+            crate::live_read::Retry::Blocked
+        } else {
+            crate::live_read::Retry::Ready(Action::Retry)
+        }
+    }
+
     /// The pane. `shortcuts` name the chord that opens the card filter.
     pub fn view<'a>(
         &'a self,
+        modal_open: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
+        daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
-        let view: Element<'a, Action> =
-            crate::ui_controls::responsive(move |size| self.layout_view(size.width, shortcuts))
-                .into();
+        let view: Element<'a, Action> = crate::ui_controls::responsive(move |size| {
+            self.layout_view(size.width, modal_open, shortcuts, daemon_health)
+        })
+        .into();
         let pane = self.pane;
         owned(
             pane,
@@ -952,11 +1063,13 @@ impl State {
     fn layout_view<'a>(
         &'a self,
         width: f32,
+        modal_open: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
+        daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
-        let header = self.header(shortcuts);
+        let header = self.header(modal_open, shortcuts, daemon_health);
         let body = match &self.board {
-            None => self.waiting(),
+            None => self.waiting(modal_open, daemon_health),
             Some(board) if board.projects.is_empty() => placeholder("No Git projects are open")
                 .icon(Icon::Branch.handle())
                 .detail(
@@ -977,12 +1090,19 @@ impl State {
             .into()
     }
 
-    fn waiting(&self) -> Element<'_, Action> {
+    fn waiting<'a>(
+        &'a self,
+        modal_open: bool,
+        daemon_health: &'a crate::daemon_health::State,
+    ) -> Element<'a, Action> {
         match &self.lost {
-            Some(error) => placeholder("The Work board is unavailable")
-                .icon(Icon::Warning.handle())
-                .detail(design::failure_retrying(error, "Retrying…"))
-                .into(),
+            Some(error) => crate::live_read::failed(
+                "The Work board is unavailable",
+                error,
+                self.retry_control(modal_open),
+                daemon_health,
+            )
+            .into(),
             None => widget::container(
                 widget::row::with_children(vec![
                     crate::ui_controls::activity_spinner(14.0, design::muted_color),
@@ -1000,7 +1120,9 @@ impl State {
 
     fn header<'a>(
         &'a self,
+        modal_open: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
+        daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
         let layout = layout_switch(self.layout, !self.hides_candidates);
         // The filter is the toolbar's one flexible element, between the
@@ -1022,6 +1144,19 @@ impl State {
         let mut header = widget::column::with_children(vec![toolbar.into()]).spacing(space::XS);
         if let Some(status) = self.status() {
             header = header.push(status);
+        }
+        // A board that never loaded says why in its body instead.
+        if self.board.is_some()
+            && let Some(error) = &self.lost
+        {
+            header = header.push(crate::live_read::stale_notice(
+                "the Work board",
+                self.last_read_ms,
+                self.local_now_ms,
+                error,
+                self.retry_control(modal_open),
+                daemon_health,
+            ));
         }
         widget::container(header)
             .padding(Padding::from([space::S, space::L]))
@@ -1121,22 +1256,6 @@ impl State {
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
         ];
-        if let Some(error) = &self.lost {
-            // The whole board is as of the connection's loss. The word says
-            // so in any width; the transport's reason is for the curious.
-            parts.push(crate::interaction::tooltip(
-                widget::row::with_children(vec![
-                    warning_icon(),
-                    design::caption("Disconnected, retrying")
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-                error.clone(),
-            ));
-        }
         if let Some(error) = &self.error {
             // A pin the user asked for, which they may make again.
             parts.push(

@@ -137,6 +137,9 @@ impl Cagents {
             .live_panes
             .take_health_recovery(self.notification_ui.has_bound_host(), Instant::now())
         {
+            if self.work_board_watched() {
+                self.work_ui.reconnect_if_lost();
+            }
             let mut tasks = vec![self.live_panes_owed()];
             if crate::device::is_remote() {
                 tasks.push(self.device_daemon_returned_pull_requests());
@@ -148,9 +151,18 @@ impl Cagents {
     }
 
     /// Owes every live pane a read once when the notification stream binds a
-    /// host after an outage or disconnect.
+    /// host after an outage or disconnect, and replaces the Work board watch if
+    /// it was disconnected or bound to an earlier daemon incarnation.
     pub(super) fn live_panes_host_bound(&mut self) -> Task<Message> {
-        if self.live_panes.take_host_bound_recovery() {
+        let recovered = self.live_panes.take_host_bound_recovery();
+        if self.work_board_watched() {
+            if recovered {
+                self.work_ui.reconnect_if_lost();
+            }
+            self.work_ui
+                .reconnect_if_daemon_changed(self.notification_ui.bound_host());
+        }
+        if recovered {
             let mut tasks = vec![self.live_panes_owed()];
             if crate::device::is_remote() {
                 tasks.push(self.device_daemon_returned_pull_requests());

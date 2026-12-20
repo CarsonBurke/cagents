@@ -16850,7 +16850,7 @@ impl PullRequestSurfaces {
     /// The daemon's Work board has it.
     fn board(&mut self, state: PullRequestState, minute: u32, read: Option<crate::work::Read>) {
         self.revision += 1;
-        let pane = self.app.work_ui.pane();
+        let generation = self.app.work_ui.watch_generation();
         let item = crate::work::Item {
             project: "/w/widgets".into(),
             project_name: "widgets".into(),
@@ -16873,7 +16873,7 @@ impl PullRequestSurfaces {
         drop(
             self.app
                 .update(Message::WorkUi(crate::work_ui::Action::Watched(
-                    pane,
+                    generation,
                     crate::work_ui::Watch::Board {
                         version: crate::work_ui::BoardVersion {
                             daemon: Arc::new(HostSessionProof {

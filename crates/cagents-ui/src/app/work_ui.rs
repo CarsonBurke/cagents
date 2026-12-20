@@ -2,6 +2,7 @@ use super::*;
 use crate::work_ui::{Action, BoardVersion, Effect, Watch};
 use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
+use std::sync::Condvar;
 
 pub(super) mod transport;
 
@@ -9,19 +10,21 @@ pub(super) mod transport;
 const CLOCK: Duration = Duration::from_secs(30);
 
 impl Cagents {
+    /// Whether an open Work pane is currently showing the board/list on screen
+    /// in a visible window.
+    pub(super) fn work_board_watched(&self) -> bool {
+        self.refresh_ui.watching() && !self.work_ui.shows_other() && self.work_pane_visible()
+    }
+
     /// Only a Work pane the user can see keeps the daemon's listings fresh.
     pub(super) fn work_subscription(&self) -> Subscription<Message> {
-        let visible = self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Work
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        });
         // The checkouts come from the window's own project model, and the
         // candidates from reads of their own.
-        if !self.refresh_ui.watching() || !visible || self.work_ui.shows_other() {
+        if !self.work_board_watched() {
             return Subscription::none();
         }
-        let watch = Subscription::run_with(self.work_ui.pane(), watch_board).map(Message::WorkUi);
+        let watch = Subscription::run_with(self.work_ui.watch_generation(), watch_board)
+            .map(Message::WorkUi);
         Subscription::batch([
             watch,
             cosmic::iced::time::every(CLOCK).map(|_| Message::WorkUi(Action::Tick)),
@@ -52,7 +55,14 @@ impl Cagents {
     }
 
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
-        if let Action::Watched(_, Watch::Board { board, .. }) = &action {
+        let is_retry = matches!(&action, Action::Retry)
+            || matches!(&action, Action::Rendered(_, inner) if matches!(inner.as_ref(), Action::Retry));
+        if is_retry && (!self.work_board_watched() || self.modal_is_open()) {
+            return Task::none();
+        }
+        if let Action::Watched(generation, Watch::Board { board, .. }) = &action
+            && *generation == self.work_ui.watch_generation()
+        {
             self.observe_pull_requests(|seen| seen.take_board(board));
             self.work_ui
                 .show_pull_requests(&self.pull_request_observations);
@@ -198,41 +208,67 @@ fn mutation<T: Send + 'static>(
     })
 }
 
+#[derive(Default)]
+struct WatchStop {
+    stopped: bool,
+    hangup: Option<crate::control::Hangup>,
+}
+
 /// The daemon's boards, from a thread that holds the subscription.
 ///
-/// Dropping the stream, when Work is hidden or the window loses focus, hangs
-/// up the connection: the thread's blocking read then fails, it finds no one
-/// listening, and the daemon forgets the watcher.
-fn watch_board(pane: &u64) -> impl cosmic::iced::futures::Stream<Item = Action> + use<> {
-    let pane = *pane;
+/// Dropping the stream — when Work is hidden, the window loses focus, or a
+/// reconnect/Retry bumps `generation` — closes the receiver, marks `stopped`,
+/// hangs up the socket, and wakes the backoff wait under one mutex so the
+/// thread exits without lingering or missing a hangup, and the daemon forgets
+/// the watcher.
+fn watch_board(generation: &u64) -> impl cosmic::iced::futures::Stream<Item = Action> + use<> {
+    let generation = *generation;
     let context = transport::Context::capture();
     cosmic::iced::stream::channel(4, async move |mut output| {
         let (sender, receiver) = async_channel::bounded(1);
-        let hangup = Arc::new(Mutex::new(None));
-        let held = hangup.clone();
+        let stop = Arc::new((Mutex::new(WatchStop::default()), Condvar::new()));
+        let thread_stop = stop.clone();
         let spawned = std::thread::Builder::new()
             .name("cagents-work-board".into())
             .spawn(move || {
-                while !sender.is_closed() {
-                    let watched = watch(&context, &sender, &held);
+                let mut failures: u32 = 0;
+                while !is_stopped(&thread_stop) && !sender.is_closed() {
+                    let mut delivered = false;
+                    let watched = watch(&context, &sender, &thread_stop, &mut delivered);
                     // A connection this side gave up on must not stay open
                     // through the retry delay, where the daemon would keep
                     // queueing boards for it.
-                    if let Some(hangup) = held.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let hangup = thread_stop
+                        .0
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .hangup
+                        .take();
+                    if let Some(hangup) = hangup {
                         hangup.hang_up();
                     }
+                    if is_stopped(&thread_stop) || sender.is_closed() {
+                        break;
+                    }
+                    if delivered {
+                        failures = 0;
+                    }
+                    failures = failures.saturating_add(1);
                     if let Err(error) = watched
                         && sender.send_blocking(Watch::Lost(error)).is_err()
                     {
                         break;
                     }
-                    std::thread::sleep(crate::daemon_health::retry_delay());
+                    let delay = crate::live_read::retry_wait(failures);
+                    if wait_interruptible(&thread_stop, delay) {
+                        break;
+                    }
                 }
             });
         if let Err(error) = spawned {
             let _ = output
                 .send(Action::Watched(
-                    pane,
+                    generation,
                     Watch::Lost(
                         super::request_failure::Failure::of(
                             super::request_failure::Activity::ViewWork,
@@ -244,19 +280,38 @@ fn watch_board(pane: &u64) -> impl cosmic::iced::futures::Stream<Item = Action> 
                 .await;
             return;
         }
-        let _hangup = HangUpOnDrop(hangup);
-        while let Ok(watch) = receiver.recv().await {
-            if output.send(Action::Watched(pane, watch)).await.is_err() {
+        let guard = HangUpOnDrop { stop, receiver };
+        while let Ok(watch) = guard.receiver.recv().await {
+            if output
+                .send(Action::Watched(generation, watch))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
     })
 }
 
+fn is_stopped(stop: &(Mutex<WatchStop>, Condvar)) -> bool {
+    stop.0.lock().unwrap_or_else(|p| p.into_inner()).stopped
+}
+
+/// Waits up to `delay`, returning `true` immediately if `stop` is signalled.
+fn wait_interruptible(stop: &(Mutex<WatchStop>, Condvar), delay: Duration) -> bool {
+    let guard = stop.0.lock().unwrap_or_else(|p| p.into_inner());
+    let (guard, _) = stop
+        .1
+        .wait_timeout_while(guard, delay, |state| !state.stopped)
+        .unwrap_or_else(|p| p.into_inner());
+    guard.stopped
+}
+
 fn watch(
     context: &transport::Context,
     sender: &async_channel::Sender<Watch>,
-    hangup: &Mutex<Option<crate::control::Hangup>>,
+    stop: &(Mutex<WatchStop>, Condvar),
+    delivered: &mut bool,
 ) -> Result<(), String> {
     // Never start a daemon merely to watch it; the window starts one as soon
     // as it needs one, and this reconnects then.
@@ -265,14 +320,21 @@ fn watch(
         super::request_failure::message(error, super::request_failure::Activity::ViewWork, scoped)
     };
     let mut client = context.connect(false, transport::Purpose::Read)?;
-    *hangup.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(client.hangup().map_err(format_error)?);
-    // The pane closed while this connected.
-    if sender.is_closed() {
-        return Ok(());
+    let handle = client.hangup().map_err(format_error)?;
+    // Atomically check shutdown while installing the hangup handle so a drop
+    // during `connect` can never miss hanging up this socket.
+    {
+        let mut state = stop.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.stopped || sender.is_closed() {
+            drop(state);
+            handle.hang_up();
+            return Ok(());
+        }
+        state.hangup = Some(handle);
     }
     let daemon = Arc::new(client.proof().clone());
     let (mut revision, board) = work_client::watch_work(&mut client).map_err(format_error)?;
+    *delivered = true;
     sender
         .send_blocking(Watch::Board {
             version: BoardVersion {
@@ -300,11 +362,21 @@ fn watch(
     }
 }
 
-struct HangUpOnDrop(Arc<Mutex<Option<crate::control::Hangup>>>);
+struct HangUpOnDrop {
+    stop: Arc<(Mutex<WatchStop>, Condvar)>,
+    receiver: async_channel::Receiver<Watch>,
+}
 
 impl Drop for HangUpOnDrop {
     fn drop(&mut self) {
-        if let Some(hangup) = self.0.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        let hangup = {
+            let mut state = self.stop.0.lock().unwrap_or_else(|p| p.into_inner());
+            state.stopped = true;
+            state.hangup.take()
+        };
+        self.stop.1.notify_all();
+        self.receiver.close();
+        if let Some(hangup) = hangup {
             hangup.hang_up();
         }
     }
@@ -414,6 +486,166 @@ mod tests {
             subscriptions(&app),
             2,
             "uncovered window resumes watching Work"
+        );
+    }
+
+    fn subscription_ids(app: &Cagents) -> Vec<u64> {
+        use cosmic::iced::advanced::subscription::{Hasher, into_recipes};
+        use std::hash::Hasher as _;
+        into_recipes(app.work_subscription())
+            .into_iter()
+            .map(|recipe| {
+                let mut hasher = Hasher::default();
+                recipe.hash(&mut hasher);
+                hasher.finish()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn work_watch_reconnects_immediately_on_retry_daemon_return_and_computer_wake() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let work = CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Work".into(),
+            width_fraction: 1.0,
+            existence: Existence::Open,
+            kind: CardKind::Work,
+        };
+        Arc::make_mut(&mut app.durable).cards.push(work);
+        app.refresh_ui.focused = true;
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1200.0);
+        app.workspace.native_scroll(0.0, 1200.0);
+
+        let initial_ids = subscription_ids(&app);
+        assert_eq!(initial_ids.len(), 2);
+
+        // DaemonHealth(Responsive) while healthy leaves the live watch intact.
+        app.live_panes.mark_disconnected();
+        drop(app.live_panes_health_returned());
+        assert_eq!(
+            subscription_ids(&app),
+            initial_ids,
+            "healthy Work board watch is not torn down on daemon health return"
+        );
+
+        // Once disconnected, DaemonHealth(Responsive) bumps the watch
+        // subscription identity so any sleeping backoff reconnects immediately.
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(Action::Watched(
+            generation,
+            Watch::Lost("daemon offline".into()),
+        )));
+        app.live_panes.mark_disconnected();
+        drop(app.live_panes_health_returned());
+        let after_health = subscription_ids(&app);
+        assert_ne!(
+            after_health, initial_ids,
+            "disconnected Work board watch replaces its subscription on daemon return"
+        );
+
+        // Retry after another failure also bumps the subscription identity.
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(Action::Watched(generation, Watch::Lost("timeout".into()))));
+        drop(app.update_work_ui(Action::Retry));
+        let after_retry = subscription_ids(&app);
+        assert_ne!(
+            after_retry, after_health,
+            "Try again immediately replaces the Work board watch subscription"
+        );
+
+        // Computer wake replaces even a healthy watch (to drop sleep-stalled
+        // sockets) without entering a stuck "Trying again…" state.
+        let generation = app.work_ui.watch_generation();
+        let proof_a = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host-a"),
+            boot_id: crate::model::BootId::new("boot-a"),
+            host_incarnation: crate::model::HostIncarnation::new("inc-a"),
+        };
+        let empty_board = || {
+            Arc::new(crate::work::Board {
+                generated_at_unix_ms: 1_000,
+                stale_after_days: 7,
+                projects: Vec::new(),
+                items: Vec::new(),
+                linear_unavailable: None,
+            })
+        };
+        drop(app.update_work_ui(Action::Watched(
+            generation,
+            Watch::Board {
+                version: BoardVersion {
+                    daemon: Arc::new(proof_a.clone()),
+                    revision: 1,
+                },
+                board: empty_board(),
+                first: true,
+            },
+        )));
+        let healthy_before_wake = subscription_ids(&app);
+        drop(app.computer_woke(Duration::from_secs(300)));
+        let healthy_after_wake = subscription_ids(&app);
+        assert_ne!(
+            healthy_after_wake, healthy_before_wake,
+            "computer wake replaces even a healthy Work board watch"
+        );
+
+        // HostBound with a different daemon incarnation replaces a healthy
+        // watch so a half-open remote socket recovers after a daemon restart.
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(Action::Watched(
+            generation,
+            Watch::Board {
+                version: BoardVersion {
+                    daemon: Arc::new(proof_a),
+                    revision: 2,
+                },
+                board: empty_board(),
+                first: true,
+            },
+        )));
+        let before_restart = subscription_ids(&app);
+        let proof_b = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host-b"),
+            boot_id: crate::model::BootId::new("boot-b"),
+            host_incarnation: crate::model::HostIncarnation::new("inc-b"),
+        };
+        drop(app.update_notifications(notification_ui::Action::HostBound(proof_b)));
+        assert_ne!(
+            subscription_ids(&app),
+            before_restart,
+            "HostBound with a new daemon incarnation replaces the Work board watch"
+        );
+
+        // Unfocused/detached Retry is ignored and never leaves retrying stuck.
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(Action::Watched(generation, Watch::Lost("offline".into()))));
+        app.refresh_ui.focused = false;
+        let detached_gen = app.work_ui.watch_generation();
+        drop(app.update_work_ui(Action::Retry));
+        assert_eq!(
+            app.work_ui.watch_generation(),
+            detached_gen,
+            "Retry while detached must not bump watch_generation or get stuck retrying"
+        );
+    }
+
+    #[test]
+    fn interruptible_backoff_wait_wakes_immediately_when_stopped() {
+        let stop = Arc::new((Mutex::new(WatchStop::default()), Condvar::new()));
+        let thread_stop = stop.clone();
+        let started = Instant::now();
+        let handle =
+            std::thread::spawn(move || wait_interruptible(&thread_stop, Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(20));
+        stop.0.lock().unwrap().stopped = true;
+        stop.1.notify_all();
+        assert!(handle.join().unwrap());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop signal must wake a 60s backoff wait immediately"
         );
     }
 }
