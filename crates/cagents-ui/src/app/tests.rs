@@ -10870,7 +10870,7 @@ fn editor_language_results_expand_their_section() {
             Section::Problems,
         ),
         (
-            repository_widget::EditorLspAction::References,
+            repository_widget::EditorLspAction::References(None),
             Section::Locations,
         ),
     ] {
@@ -10924,6 +10924,109 @@ fn editor_language_results_expand_their_section() {
     );
     assert_eq!(settings_captures() - captures, 1);
     assert_eq!(source_control_rebinds() - rebinds, 1);
+}
+
+#[test]
+fn unfocused_escape_dismisses_editor_hover_before_find_and_keeps_inspector_locations() {
+    let mut app = lsp_test_app();
+    let card = repository_card(&mut app, "/repo");
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "lib.rs", "fn main() {}\n");
+    runtime.set_editor_hover(
+        Some("`fn main()`"),
+        Some(crate::lsp::LspPosition::new(0, 3)),
+    );
+    drop(runtime.update(RepositoryAction::OpenFind { card }));
+    assert!(runtime.has_editor_results());
+    assert!(runtime.find_is_open());
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    app.workspace
+        .add_card(
+            WorkspaceCard::new(card, "Repository", CardWidth::Fraction(0.5)).unwrap(),
+            0,
+            false,
+        )
+        .unwrap();
+    app.workspace.focus(card).unwrap();
+    lsp_state(&mut app, card)
+        .context
+        .attachment
+        .results
+        .locations = Some((crate::lsp::LocationKind::References, Vec::new()));
+
+    let escape = iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    };
+    let _ = app.update(Message::KeyEvent {
+        event: escape.clone(),
+        captured: false,
+    });
+
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
+        panic!("expected repository card");
+    };
+    assert!(
+        !runtime.has_editor_results(),
+        "first Escape dismisses the unfocused editor hover card"
+    );
+    assert!(
+        runtime.find_is_open(),
+        "Find stays open while hover took the first Escape"
+    );
+    assert!(
+        lsp_state(&mut app, card)
+            .context
+            .attachment
+            .results
+            .locations
+            .is_some(),
+        "dismissing hover keeps inspector Locations intact"
+    );
+
+    let _ = app.update(Message::KeyEvent {
+        event: escape.clone(),
+        captured: false,
+    });
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
+        panic!("expected repository card");
+    };
+    assert!(!runtime.find_is_open(), "second Escape closes Find");
+
+    // Hover card over a second unfocused repository card also dismisses on Escape.
+    let second = repository_card(&mut app, "/repo2");
+    let (mut runtime2, _) = RepositoryRuntime::open_fixture(second, "other.rs", "fn other() {}\n");
+    runtime2.set_editor_hover(
+        Some("`fn other()`"),
+        Some(crate::lsp::LspPosition::new(0, 3)),
+    );
+    app.cards
+        .insert(second, CardRuntime::Repository(Box::new(runtime2)));
+    app.workspace
+        .add_card(
+            WorkspaceCard::new(second, "Repository 2", CardWidth::Fraction(0.5)).unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+    app.workspace.resize_viewport(1200.0);
+    app.workspace.focus(card).unwrap();
+    let _ = app.update(Message::KeyEvent {
+        event: escape,
+        captured: false,
+    });
+    let Some(CardRuntime::Repository(runtime2)) = app.cards.get(&second) else {
+        panic!("expected second repository card");
+    };
+    assert!(
+        !runtime2.has_editor_results(),
+        "Escape dismisses hover card over another visible repository pane"
+    );
 }
 
 fn lsp_state(app: &mut Cagents, card: CardId) -> &mut LspInspectorState {

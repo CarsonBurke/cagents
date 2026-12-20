@@ -2268,6 +2268,106 @@ fn visible_pointer_presses_keep_editor_and_context_menu_behavior() {
 }
 
 #[test]
+fn right_click_reports_hit_position_and_escape_with_shown_popup_leaves_dismissal_to_host() {
+    #[derive(Debug, Clone, PartialEq)]
+    enum Msg {
+        Edit(Action),
+        Hover(Option<Position>),
+        Context(Option<Position>),
+    }
+
+    let renderer = headless_renderer();
+    let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let content = Content::with_text("fn alpha() { beta(); }\n");
+    let mut editor = TextEditor::new(&content)
+        .padding(10.0)
+        .on_action(Msg::Edit)
+        .on_hover(Msg::Hover)
+        .on_context_menu(Msg::Context)
+        .popup(
+            Some(cosmic::widget::text("hover").into()),
+            Some(Position { line: 0, column: 3 }),
+        );
+    let mut tree = widget::Tree::new(&editor as &dyn Widget<Msg, cosmic::Theme, cosmic::Renderer>);
+    let node = editor.layout(&mut tree, &renderer, &limits);
+
+    // 1. Right-click inside the text publishes the hit buffer position without
+    //    emitting a caret-moving edit action.
+    let mut messages = Vec::new();
+    let mut clipboard = cosmic::iced::advanced::clipboard::Null;
+    let mut shell = Shell::new(&mut messages);
+    editor.update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        Layout::new(&node),
+        mouse::Cursor::Available(Point::new(40.0, 18.0)),
+        &renderer,
+        &mut clipboard,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|msg| matches!(msg, Msg::Context(Some(pos)) if pos.line == 0)),
+        "right-click over text must publish the hit position: {messages:?}"
+    );
+    assert!(
+        !messages.iter().any(|msg| matches!(msg, Msg::Edit(_))),
+        "right-click must not emit an edit/click action that moves the caret"
+    );
+
+    // 2. While unfocused with a shown pointer-dwell popup, Escape clears the
+    //    internal hover state without publishing Hover(None) uncaptured, so
+    //    the host's Escape handler dismisses the popup once instead of
+    //    double-dismissing a panel beneath it.
+    {
+        let state = tree.state.downcast_mut::<State<highlighter::PlainText>>();
+        state.focus = None;
+        state.hover = Some((
+            Position { line: 0, column: 3 },
+            std::time::Instant::now(),
+            true,
+        ));
+        state.shown_hover = Some(Position { line: 0, column: 3 });
+    }
+    messages.clear();
+    let mut shell = Shell::new(&mut messages);
+    editor.update(
+        &mut tree,
+        &Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+            key: cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Escape),
+            modified_key: cosmic::iced::keyboard::Key::Named(
+                cosmic::iced::keyboard::key::Named::Escape,
+            ),
+            physical_key: cosmic::iced::keyboard::key::Physical::Code(
+                cosmic::iced::keyboard::key::Code::Escape,
+            ),
+            location: cosmic::iced::keyboard::Location::Standard,
+            modifiers: cosmic::iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        !messages.iter().any(|msg| matches!(msg, Msg::Hover(None))),
+        "Escape over a shown popup must not pre-clear hover uncaptured: {messages:?}"
+    );
+    let state = tree.state.downcast_ref::<State<highlighter::PlainText>>();
+    assert!(
+        state.hover.is_some(),
+        "state.hover stays intact so if a modal or another pane took Escape, CursorLeft/Unfocused can still dismiss it"
+    );
+}
+
+#[test]
 fn primary_paste_resolves_once_and_cannot_follow_a_replaced_buffer() {
     type Reply = Box<dyn FnOnce(Option<String>) + Send>;
 

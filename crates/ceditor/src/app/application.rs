@@ -139,6 +139,9 @@ impl Application for Editor {
             lsp,
             language_server_assistance,
             next_document: 1,
+            next_location_generation: 0,
+            location_edit_epoch: 0,
+            path_edit_epochs: std::collections::BTreeMap::new(),
             operation_recovery: Default::default(),
             restoring_session: !startup_paths.is_empty(),
             saved_session,
@@ -319,6 +322,16 @@ impl Application for Editor {
                         return Task::none();
                     }
                     return self.update(Message::Settings);
+                }
+                if !*captured
+                    && let Some(tab) = self.current()
+                    && tab.runtime.has_editor_results()
+                {
+                    let card = tab.id;
+                    return self.editor_language(
+                        card,
+                        cagents_ui_kit::repository_widget::EditorLspAction::Dismiss,
+                    );
                 }
                 if !*captured
                     && let Some(tab) = self.current()
@@ -2087,6 +2100,10 @@ impl Application for Editor {
                 Message::LocationResolved(id, epoch, resolved) => {
                     self.location_resolved(id, epoch, resolved)
                 }
+                Message::LocationPreviews(id, generation, loaded) => {
+                    self.apply_location_previews(id, generation, loaded);
+                    Task::none()
+                }
                 Message::CloseLocations(id) => self.close_locations(id),
                 Message::Jump(id, at) => {
                     // The diagnostics list is this message's only producer.
@@ -2532,7 +2549,7 @@ impl Application for Editor {
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
                     ))
-                    .height(150)
+                    .height(if listed { 210 } else { 150 })
                     .into(),
                 );
             }

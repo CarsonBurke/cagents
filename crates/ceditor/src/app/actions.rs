@@ -538,6 +538,7 @@ impl Editor {
             locations: None,
             problems_shown: false,
             lsp_path: None,
+            open_buffer_path: None,
             mutation,
             snapshot_loading: false,
             snapshot_refresh_pending: false,
@@ -1351,6 +1352,7 @@ impl Editor {
             return Task::none();
         };
         let updates = editor_assistance::take_runtime_updates(id, &mut tab.runtime);
+        let buffer_edits = tab.runtime.take_buffer_edits();
         let (intents, edits) = (updates.intents, updates.edits);
         let autosave = repository_task(updates.auto_save);
         let working_diff = repository_task(updates.working_diff);
@@ -1365,11 +1367,12 @@ impl Editor {
                     // The intent names the file the bytes belong to. A link's
                     // buffer is the target, which is not the row that was clicked.
                     self.close_document(id);
-                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-                        && tab.lsp_path.as_ref() != Some(&absolute_path)
-                    {
-                        tab.problems_shown = false;
-                        tab.lsp_path = Some(absolute_path.clone());
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.open_buffer_path = Some(absolute_path.clone());
+                        if tab.lsp_path.as_ref() != Some(&absolute_path) {
+                            tab.problems_shown = false;
+                            tab.lsp_path = Some(absolute_path.clone());
+                        }
                     }
                     if !self.language_server_assistance {
                         continue;
@@ -1413,8 +1416,20 @@ impl Editor {
                         tab.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
-                LspIntent::Close => self.close_document(id),
+                LspIntent::Close => {
+                    self.close_document(id);
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+                        && !tab.runtime.retains_reload_buffer()
+                    {
+                        tab.open_buffer_path = None;
+                    }
+                }
             }
+        }
+        if let Some(buffer_edits) = buffer_edits
+            && let Some(edited_path) = self.tab(id).and_then(|tab| tab.open_buffer_path.clone())
+        {
+            self.reconcile_locations_after_edit(id, &edited_path, &buffer_edits);
         }
         // The panel holds its room for a file the server holds, or one a
         // Reload is reading back; with neither, nothing will refill it.

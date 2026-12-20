@@ -302,6 +302,9 @@ struct Tab {
     /// The file the language server was last given, which a Reload that
     /// keeps its buffer gives it again.
     lsp_path: Option<PathBuf>,
+    /// The canonical file path currently open in this tab's editable buffer,
+    /// tracked independently of whether language-server assistance is enabled.
+    open_buffer_path: Option<PathBuf>,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
     /// The open file was deleted from the sidebar while it held unsaved
@@ -510,6 +513,8 @@ pub enum Message {
     OpenLocation(CardId, cagents_ui_kit::lsp::LspLocation),
     /// The file a chosen location names was found, for the open it was.
     LocationResolved(CardId, u64, Result<language::ResolvedLocation, String>),
+    /// Line previews read off the UI thread for an open locations list.
+    LocationPreviews(CardId, u64, Vec<language::LoadedLocationPreview>),
     CloseLocations(CardId),
     Key(keyboard::Event, bool),
     ClipboardReadFailed,
@@ -979,6 +984,9 @@ pub struct Editor {
     lsp: LspManager,
     language_server_assistance: bool,
     next_document: u64,
+    next_location_generation: u64,
+    location_edit_epoch: u64,
+    path_edit_epochs: std::collections::BTreeMap<PathBuf, u64>,
     operation_recovery: cagents_ui_kit::operation_recovery::Shared,
     restoring_session: bool,
     saved_session: crate::preferences::Session,

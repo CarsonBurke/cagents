@@ -680,6 +680,7 @@ where
     popup_at: Option<Position>,
     on_hover: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
     on_definition: Option<Box<dyn Fn(Position) -> Message + 'a>>,
+    on_context_menu: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
     on_focus: Option<Box<dyn Fn(FocusChange) -> Message + 'a>>,
     /// Whether the owner takes the editor to hold focus.
     assumed_focus: bool,
@@ -726,6 +727,7 @@ where
             popup_at: None,
             on_hover: None,
             on_definition: None,
+            on_context_menu: None,
             on_focus: None,
             assumed_focus: false,
             name: None,
@@ -809,6 +811,14 @@ where
 
     pub fn on_definition(mut self, on_definition: impl Fn(Position) -> Message + 'a) -> Self {
         self.on_definition = Some(Box::new(on_definition));
+        self
+    }
+
+    pub fn on_context_menu(
+        mut self,
+        on_context_menu: impl Fn(Option<Position>) -> Message + 'a,
+    ) -> Self {
+        self.on_context_menu = Some(Box::new(on_context_menu));
         self
     }
 
@@ -897,6 +907,7 @@ where
             popup_at: self.popup_at,
             on_hover: self.on_hover,
             on_definition: self.on_definition,
+            on_context_menu: self.on_context_menu,
             on_focus: self.on_focus,
             assumed_focus: self.assumed_focus,
             name: self.name,
@@ -2797,6 +2808,18 @@ where
                         return;
                     }
                 }
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }) if popup_shown => {
+                    // Let the editor's key binding (when focused) or the hosting
+                    // application's Escape handler (when unfocused) dismiss the
+                    // visible popup once, rather than clearing hover uncaptured
+                    // and letting the same Escape also close a panel beneath it.
+                    // Keep `state.hover` intact so that if a modal or another
+                    // pane took Escape instead, CursorLeft/Unfocused/typing can
+                    // still dismiss the hover cleanly.
+                }
                 Event::Keyboard(keyboard::Event::KeyPressed { .. })
                 | Event::Mouse(mouse::Event::CursorLeft)
                 | Event::Window(window::Event::Unfocused) => end_hover(state, shell),
@@ -2914,6 +2937,24 @@ where
                             state.focus = Some(Focus::now());
                         }
                         state.context_menu_position = Some(pos);
+                        if let Some(on_context_menu) = &self.on_context_menu {
+                            let content_bounds = layout.bounds().shrink(self.text_padding());
+                            let hit = content_bounds
+                                .contains(pos)
+                                .then(|| {
+                                    let internal = self.content.0.borrow();
+                                    let local = pos
+                                        - content_bounds.position()
+                                        - Vector::new(internal.horizontal_translation(), 0.0);
+                                    let cursor = internal.editor.buffer().hit(local.x, local.y)?;
+                                    Some(Position {
+                                        line: cursor.line,
+                                        column: cursor.index,
+                                    })
+                                })
+                                .flatten();
+                            shell.publish(on_context_menu(hit));
+                        }
                         shell.capture_event();
                         return;
                     }

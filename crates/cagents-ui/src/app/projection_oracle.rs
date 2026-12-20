@@ -458,6 +458,7 @@ impl Cagents {
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::ContextMenuAt { .. }
                             | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
                             | RepositoryAction::DiskComparisonViewport { .. }

@@ -12924,6 +12924,7 @@ fn replace_field_enter_replaces_and_ctrl_or_ctrl_alt_enter_replaces_all() {
     let press = |modifiers: keyboard::Modifiers, key: keyboard::key::Named| {
         super::replace_field_key(
             card,
+            false,
             &keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key),
                 modified_key: keyboard::Key::Named(key),
@@ -16511,4 +16512,104 @@ fn preview_alignment_and_fragment_transitions_keep_scroll_state_consistent() {
         "entering Preview from Edit on a non-matching fragment must restore retained scroll"
     );
     assert_eq!(runtime.preview_scroll(), Some(360.0));
+}
+
+#[test]
+fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_click_position() {
+    let card = CardId::new();
+    let (mut runtime, _) =
+        RepositoryRuntime::open_fixture(card, "lib.rs", "fn first() {}\nfn second() {}\n");
+    assert_eq!(runtime.line_text(0).as_deref(), Some("fn first() {}"));
+    assert_eq!(runtime.line_text(1).as_deref(), Some("fn second() {}"));
+    assert_eq!(runtime.line_text(9), None);
+
+    // Without an attached LSP document, only edit/clipboard commands appear.
+    let DocumentState::Editable(doc) = &runtime.document else {
+        panic!("expected editable document");
+    };
+    let without_lsp = view::editor_context_menu(card, doc, false, false, None);
+    // 6 commands + 1 divider = 7 entries
+    assert_eq!(without_lsp.len(), 7);
+
+    // With an attached LSP document, Go to definition and Find references
+    // appear after a second divider, targeting the recorded context-menu position.
+    runtime.set_lsp_document(Some(LspDocumentId(1)));
+    let clicked = LspPosition::new(1, 4);
+    drop(runtime.update(RepositoryAction::ContextMenuAt {
+        card,
+        at: Some(clicked),
+    }));
+    assert_eq!(runtime.language.context_menu_at, Some(clicked));
+    let DocumentState::Editable(doc) = &runtime.document else {
+        panic!("expected editable document");
+    };
+    let with_lsp = view::editor_context_menu(
+        card,
+        doc,
+        false,
+        runtime.lsp_document().is_some(),
+        runtime.language.context_menu_at,
+    );
+    // 6 commands + 2 dividers + 2 LSP actions = 10 entries
+    assert_eq!(with_lsp.len(), 10);
+
+    // Any normal editor action clears the stale right-click anchor.
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Move(text_editor::Motion::Right),
+    }));
+    assert_eq!(runtime.language.context_menu_at, None);
+
+    // has_editor_results tracks hover/completions/diagnostics accurately.
+    assert!(!runtime.has_editor_results());
+    runtime.set_editor_hover(Some("`fn first()`"), Some(LspPosition::new(0, 3)));
+    assert!(runtime.has_editor_results());
+    // Replace field Escape dismisses editor results before closing Find.
+    let escape_event = keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    };
+    assert!(matches!(
+        super::replace_field_key(card, true, &escape_event),
+        Some(RepositoryAction::Language {
+            action: EditorLspAction::Dismiss,
+            ..
+        })
+    ));
+    assert!(matches!(
+        super::replace_field_key(card, false, &escape_event),
+        Some(RepositoryAction::CloseFind { .. })
+    ));
+    runtime.dismiss_editor_results();
+    assert!(!runtime.has_editor_results());
+
+    // Multi-edit Replace All records every replacement in take_buffer_edits(),
+    // even when no LSP document is attached.
+    let (mut rt, _) = RepositoryRuntime::open_fixture(card, "multi.txt", "foo\nfoo\nfoo\n");
+    drop(rt.take_buffer_edits());
+    drop(rt.update(RepositoryAction::OpenReplace { card }));
+    drop(rt.update(RepositoryAction::FindQueryChanged {
+        card,
+        query: "foo".into(),
+    }));
+    drop(rt.update(RepositoryAction::ReplaceQueryChanged {
+        card,
+        query: "bar\nbaz".into(),
+    }));
+    drop(rt.update(RepositoryAction::ReplaceMatch { card, all: true }));
+    let buffer_edits = rt
+        .take_buffer_edits()
+        .expect("Replace All records buffer edits without LSP");
+    assert_eq!(
+        buffer_edits.len(),
+        3,
+        "all three replacements must be captured, not only the first"
+    );
 }

@@ -543,7 +543,7 @@ pub enum EditorLspAction {
     },
     Hover(Option<LspPosition>),
     Definition(Option<LspPosition>),
-    References,
+    References(Option<LspPosition>),
     Diagnostics,
     Diagnostic(bool),
     Choose {
@@ -580,6 +580,10 @@ struct EditorLanguageState {
     /// The hover's fences, highlighted when it arrived.
     hover_fences: crate::code_fence::Fences,
     hover_at: Option<text_editor::Position>,
+    /// Text position under the pointer when the editor context menu opened,
+    /// so Go to definition and Find references act on the clicked symbol
+    /// without moving the caret or clearing an active selection.
+    context_menu_at: Option<LspPosition>,
 }
 
 /// Keep one compact hover response for the reader's next pass over the symbol.
@@ -819,6 +823,11 @@ pub enum RepositoryAction {
     Language {
         card: CardId,
         action: EditorLspAction,
+    },
+    /// Records the buffer position where the editor context menu opened.
+    ContextMenuAt {
+        card: CardId,
+        at: Option<LspPosition>,
     },
     Clipboard {
         card: CardId,
@@ -1148,6 +1157,7 @@ impl RepositoryAction {
             | Self::SelectBranchBase { card, .. }
             | Self::EditorAction { card, .. }
             | Self::Language { card, .. }
+            | Self::ContextMenuAt { card, .. }
             | Self::Clipboard { card, .. }
             | Self::Save { card, .. }
             | Self::RetryDocumentWatch { card }
@@ -2736,6 +2746,14 @@ impl Drop for FindReplacementJob {
     }
 }
 
+#[derive(Debug, Default)]
+enum BufferEdits {
+    #[default]
+    None,
+    Exact(Vec<LspTextEdit>),
+    Inexact,
+}
+
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
     /// The file and Changes group the host last opened a working diff of
@@ -3008,6 +3026,9 @@ pub struct RepositoryRuntime {
     /// transition. One edit this runtime cannot express as a range makes the
     /// batch unusable until the next drain.
     lsp_edits_exact: bool,
+    /// Buffer edits accumulated since the last [`RepositoryRuntime::take_buffer_edits`]
+    /// drain, independent of whether a language server document is attached.
+    buffer_edits: BufferEdits,
     markdown_debounce: MarkdownDebounce,
     /// Languages the reader chose for buffers their names do not type, by
     /// the source's path under its worktree, since a reused file pane can

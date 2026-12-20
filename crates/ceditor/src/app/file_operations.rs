@@ -513,6 +513,9 @@ impl Editor {
         let duplicate = dialog.kind == FileOperationKind::Duplicate;
         let focus_target = RepoPath::parse(destination).ok();
         let source = dialog.root.join(&dialog.source);
+        if !duplicate {
+            self.mark_locations_stale_under(&source);
+        }
         let destination = dialog.root.join(destination);
         let moved = |path: &Path| {
             let rest = path.strip_prefix(&source).ok()?;
@@ -747,6 +750,7 @@ impl Editor {
     /// file.
     fn finish_delete(&mut self, dialog: &FileOperationDialog) -> Vec<Task<Message>> {
         let deleted = dialog.root.join(&dialog.source);
+        self.mark_locations_stale_under(&deleted);
         let mut tasks = Vec::new();
         let mut refresh = Vec::new();
         let mut close = Vec::new();
