@@ -407,10 +407,14 @@ mod tests {
     }
 
     /// A session bus of its own, which stops when the returned process drops.
+    /// Services it starts, such as an unlock prompt, inherit its environment,
+    /// so none of them can reach the desktop.
     fn private_session_bus() -> (Process, String) {
         let mut bus = Process(
             Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -479,9 +483,6 @@ mod tests {
             .env("HOME", root.path())
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("XDG_RUNTIME_DIR", &runtime)
-            // No unlock prompt the private bus might start can reach a desktop.
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .env_remove("XDG_CURRENT_DESKTOP");
         run_fixture(child, Duration::from_secs(30));
     }
