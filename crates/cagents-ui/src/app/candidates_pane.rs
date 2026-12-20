@@ -564,6 +564,17 @@ impl Cagents {
     }
 }
 
+/// Whether a daemon revision requires a full read compared against `known`.
+/// Returns `None` when nothing changed; otherwise `Some(revision)` to record
+/// once the full read finishes. A daemon that keeps no revision (`None`)
+/// always forces a read.
+fn changed_since_revision(
+    revision: Option<wire::Revision>,
+    known: Option<wire::Revision>,
+) -> Option<Option<wire::Revision>> {
+    (revision.is_none() || revision != known).then_some(revision)
+}
+
 /// The daemon's revision of the candidates, unless it is `known`, the one
 /// what is shown was read at: then nothing needs reading. Read before the
 /// candidates, so a change made while they are read leaves a newer revision
@@ -573,8 +584,7 @@ fn changed_since(
     client: &mut crate::control::ControlClient,
     known: Option<wire::Revision>,
 ) -> Result<Option<Option<wire::Revision>>, crate::control::ControlError> {
-    let revision = client.candidate_revision()?;
-    Ok((revision.is_none() || revision != known).then_some(revision))
+    Ok(changed_since_revision(client.candidate_revision()?, known))
 }
 
 /// The candidates' facts, not their Git ones, from the daemon: every
@@ -844,3 +854,38 @@ fn blocking<T: Send + 'static>(
 }
 
 const GIT_FAILED: &str = "Git stopped unexpectedly";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_since_distinguishes_unchanged_moved_and_unversioned_daemons() {
+        let r1 = wire::Revision {
+            epoch: uuid::Uuid::from_u128(1),
+            sequence: 10,
+        };
+        let r2 = wire::Revision {
+            epoch: uuid::Uuid::from_u128(1),
+            sequence: 11,
+        };
+        let r_restarted = wire::Revision {
+            epoch: uuid::Uuid::from_u128(2),
+            sequence: 10,
+        };
+
+        // First read (`known: None`) always reads and remembers `r1`.
+        assert_eq!(changed_since_revision(Some(r1), None), Some(Some(r1)));
+        // Matching revision skips the full read.
+        assert_eq!(changed_since_revision(Some(r1), Some(r1)), None);
+        // Moved sequence or new daemon epoch triggers a full read.
+        assert_eq!(changed_since_revision(Some(r2), Some(r1)), Some(Some(r2)));
+        assert_eq!(
+            changed_since_revision(Some(r_restarted), Some(r1)),
+            Some(Some(r_restarted))
+        );
+        // Older daemon returning `None` always triggers a full read.
+        assert_eq!(changed_since_revision(None, Some(r1)), Some(None));
+        assert_eq!(changed_since_revision(None, None), Some(None));
+    }
+}

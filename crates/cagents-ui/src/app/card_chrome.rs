@@ -1145,6 +1145,7 @@ impl Cagents {
                     self.work_ui.reset();
                     self.worktrees_ui.reset();
                     self.candidates_ui.reset();
+                    self.agents_ui.reset();
                 }
                 CardRuntime::Loading
                 | CardRuntime::Failed(_)

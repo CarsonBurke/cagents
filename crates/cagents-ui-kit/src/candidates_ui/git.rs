@@ -36,7 +36,7 @@ pub struct Tips {
 }
 
 impl Tips {
-    fn of(head: &str, base: &str) -> Self {
+    pub(super) fn of(head: &str, base: &str) -> Self {
         Self {
             head: head.to_owned(),
             base: base.to_owned(),
@@ -536,5 +536,86 @@ mod tests {
         assert_eq!(short_ref("refs/heads/main"), "main");
         assert_eq!(short_ref("refs/remotes/origin/main"), "origin/main");
         assert_eq!(short_ref("main"), "main");
+    }
+
+    #[test]
+    fn stats_counts_skips_unchanged_recounts_on_new_commit_and_marks_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(arguments)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(root.path().join("a.txt"), "one\ntwo\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "--quiet", "-m", "Base"]);
+        git(&["checkout", "--quiet", "-b", "topic"]);
+        std::fs::write(root.path().join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        git(&["commit", "--quiet", "-am", "Add two lines"]);
+
+        let cid = CandidateId::from(uuid::Uuid::from_u128(42));
+        let request = |known| StatRequest {
+            id: cid,
+            project: root.path().to_path_buf(),
+            branch: "topic".into(),
+            base: "refs/heads/main".into(),
+            known,
+        };
+
+        // 1. Initial count returns Counted(tips, +2/-0).
+        let [(got_id, first)] = &stats(vec![request(None)])[..] else {
+            panic!("expected one stat");
+        };
+        assert_eq!(*got_id, cid);
+        let Stat::Counted(tips_1, diff_1) = first.clone() else {
+            panic!("expected Counted, got {first:?}");
+        };
+        assert_eq!(
+            diff_1,
+            DiffStat {
+                files: 1,
+                added: 2,
+                removed: 0
+            }
+        );
+
+        // 2. Same tips -> Unchanged.
+        let [(_, unchanged)] = &stats(vec![request(Some(tips_1.clone()))])[..] else {
+            panic!("expected one stat");
+        };
+        assert_eq!(*unchanged, Stat::Unchanged);
+
+        // 3. New commit on branch -> re-Counted with updated diff.
+        std::fs::write(root.path().join("a.txt"), "one\nthree\nfour\nfive\n").unwrap();
+        git(&["commit", "--quiet", "-am", "Modify"]);
+        let [(_, recounted)] = &stats(vec![request(Some(tips_1))])[..] else {
+            panic!("expected one stat");
+        };
+        let Stat::Counted(tips_2, diff_2) = recounted.clone() else {
+            panic!("expected Counted after commit, got {recounted:?}");
+        };
+        assert_eq!(
+            diff_2,
+            DiffStat {
+                files: 1,
+                added: 3,
+                removed: 1
+            }
+        );
+
+        // 4. Deleting the branch -> Missing.
+        git(&["checkout", "--quiet", "main"]);
+        git(&["branch", "-D", "topic"]);
+        let [(_, missing)] = &stats(vec![request(Some(tips_2))])[..] else {
+            panic!("expected one stat");
+        };
+        assert_eq!(*missing, Stat::Missing);
     }
 }

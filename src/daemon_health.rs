@@ -399,6 +399,7 @@ pub fn is_transport_failure(message: &str) -> bool {
         || message.contains("Timed out waiting for the daemon response")
         || message.contains("the daemon did not answer within")
         || message.contains("could not connect to the daemon: Connection refused")
+        || message.contains("could not connect to the daemon: No such file or directory")
         || message.contains("the daemon closed the connection before responding")
         || message.contains("Daemon disconnected")
 }
@@ -436,6 +437,10 @@ mod tests {
                 &format!("File save failed: {error}")
             ));
         }
+        assert!(replaces_notice(
+            &offline,
+            "Couldn't view agents.\ncould not connect to the daemon: No such file or directory (os error 2)"
+        ));
         assert!(!replaces_notice(
             &offline,
             "I/O error while transferring IPC frame: Permission denied (os error 13)"

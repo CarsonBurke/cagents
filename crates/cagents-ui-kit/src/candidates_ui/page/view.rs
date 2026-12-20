@@ -38,6 +38,7 @@ pub(in crate::candidates_ui) struct Context<'a> {
     pub now_ms: u64,
     /// Whether the candidate's repository is on this computer.
     pub local: bool,
+    pub daemon_health: &'a crate::daemon_health::State,
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -90,6 +91,7 @@ impl Page {
                     "This candidate couldn’t be read",
                     error,
                     crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                    context.daemon_health,
                 )
                 .into(),
                 None => widget::container(crate::ui_controls::activity_spinner(
@@ -189,6 +191,7 @@ impl Page {
                 context.now_ms,
                 error,
                 crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                context.daemon_health,
             ));
         }
         lines.push(self.tabs(context));

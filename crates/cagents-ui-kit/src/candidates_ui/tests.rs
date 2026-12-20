@@ -179,7 +179,7 @@ fn accessible_rows(state: &State) -> Vec<iced_accessibility::A11yNode> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view(false, &shortcuts);
+    let mut element = state.view(false, &shortcuts, &crate::daemon_health::State::Responsive);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -995,6 +995,7 @@ fn a_failed_later_read_offers_try_again_beside_the_earlier_list() {
             state,
             modal_open: false,
             shortcuts: &shortcuts,
+            daemon_health: &crate::daemon_health::State::Responsive,
         };
         crate::ui_controls::accessibility_probe::control_bounds(view.header(), 900.0)
             .into_iter()
@@ -1028,6 +1029,7 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
             state,
             modal_open: false,
             shortcuts: &shortcuts,
+            daemon_health: &crate::daemon_health::State::Responsive,
         };
         crate::ui_controls::accessibility_probe::assert_controls_whole(
             || view.header(),
@@ -1071,7 +1073,7 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let page_controls = |state: &State| {
         crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(false, &shortcuts),
+            state.view(false, &shortcuts, &crate::daemon_health::State::Responsive),
             900.0,
         )
         .into_iter()
@@ -1170,29 +1172,105 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
         "switching back to a failed Commits tab retries automatically: {switched:?}"
     );
-    // Fail again, then simulate the 5-second page poll: poll retries automatically.
+    // Fail three consecutive times on scheduled polls (backoff 2 s, 4 s, 8 s):
+    // after the 3rd failure, a 5-second page poll skips retrying until the
+    // 8-second backoff elapses, while an explicit RetryRead still retries at once.
     state.update(Action::Page(page::Action::Commits(
         "topic-1".into(),
-        Err("still unavailable".into()),
+        Err("still unavailable 1".into()),
     )));
+    // 1st failure wait is 2 s (< 5 s PAGE_POLL), so the first 5 s poll retries.
     state.age_page(page::PAGE_POLL);
-    let poll_effects = state.freshen_page();
-    let poll_ticket = poll_effects
+    let poll_ticket = state
+        .freshen_page()
         .iter()
         .find_map(|effect| match effect {
             Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
             _ => None,
         })
         .expect("poll refreshes the candidate");
-    let recovered = state.update(Action::Page(page::Action::Shown(
+    let retried_1 = state.update(Action::Page(page::Action::Shown(
         poll_ticket,
         Ok(Some(shown_reply())),
     )));
     assert!(
+        retried_1
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "page poll retries Commits once its 2 s backoff elapses: {retried_1:?}"
+    );
+    // 2nd failure (4 s wait) -> 5 s poll retries.
+    state.update(Action::Page(page::Action::Commits(
+        "topic-1".into(),
+        Err("still unavailable 2".into()),
+    )));
+    state.age_page(page::PAGE_POLL);
+    let poll_ticket = state
+        .freshen_page()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    let retried_2 = state.update(Action::Page(page::Action::Shown(poll_ticket, Ok(None))));
+    assert!(
+        retried_2
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "page poll retries Commits once its 4 s backoff elapses: {retried_2:?}"
+    );
+    // 3rd failure (8 s wait) -> a 5 s poll must NOT hammer Git yet.
+    state.update(Action::Page(page::Action::Commits(
+        "topic-1".into(),
+        Err("still unavailable 3".into()),
+    )));
+    state.age_page(page::PAGE_POLL);
+    let poll_ticket = state
+        .freshen_page()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    let backed_off = state.update(Action::Page(page::Action::Shown(poll_ticket, Ok(None))));
+    assert!(
+        !backed_off
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "5 s poll must respect the 8 s backoff after 3 failures: {backed_off:?}"
+    );
+    // Once the remaining 3 s of the 8 s wait elapses on the next 5 s poll,
+    // the scheduled poll retries Commits without needing RetryRead.
+    state.age_page(page::PAGE_POLL);
+    let poll_ticket = state
+        .freshen_page()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    let recovered = state.update(Action::Page(page::Action::Shown(poll_ticket, Ok(None))));
+    assert!(
         recovered
             .iter()
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
-        "page poll retries a failed Commits tab automatically: {recovered:?}"
+        "page poll retries Commits once the 8 s backoff elapses: {recovered:?}"
+    );
+    // 4th failure (16 s wait) -> an explicit RetryRead still bypasses backoff
+    // immediately.
+    state.update(Action::Page(page::Action::Commits(
+        "topic-1".into(),
+        Err("still unavailable 4".into()),
+    )));
+    let explicit = state.update(Action::Page(page::Action::RetryRead));
+    assert!(
+        explicit
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "explicit RetryRead must bypass backoff: {explicit:?}"
     );
 
     // 3. Failed Files tab offers Try again and auto-recovers on tab switch and poll.
@@ -1295,4 +1373,254 @@ fn an_unchanged_list_is_kept_and_read_in_full_once_a_minute() {
         matches!(state.update(Action::Tick)[..], [Effect::List(_, None)]),
         "a minute after the last full read, the next reads everything"
     );
+}
+
+#[test]
+fn an_unchanged_page_is_kept_and_read_in_full_once_a_minute() {
+    let revision = crate::candidates::Revision {
+        epoch: uuid::Uuid::from_u128(9),
+        sequence: 5,
+    };
+    let mut state = State::default();
+    state.set_local(true);
+    let open = state.update(Action::Open(id(1)));
+    let ticket = open
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show {
+                ticket,
+                known: None,
+                ..
+            }) => Some(*ticket),
+            _ => None,
+        })
+        .expect("opening a candidate performs a full first read");
+    let shown_effects = state.update(Action::Page(page::Action::Shown(
+        ticket,
+        Ok(Some(Box::new(page::Shown {
+            candidate: candidate(1, "Kept page", 10),
+            timeline: crate::candidates::TimelinePage {
+                events: vec![crate::candidates::Event {
+                    sequence: 1,
+                    at_ms: 10,
+                    kind: crate::candidates::EventKind::Comment {
+                        session: None,
+                        text: "Ready".into(),
+                    },
+                }],
+                earlier: None,
+                through_ms: Some(20),
+            },
+            sessions: Vec::new(),
+            revision: Some(revision),
+        }))),
+    )));
+    assert!(
+        shown_effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::MarkViewed { .. })))
+    );
+
+    // After PAGE_POLL, the page asks using its known revision; Ok(None) keeps
+    // candidate & events, clears reading, and does not re-emit MarkViewed.
+    state.age_page(page::PAGE_POLL);
+    let poll = state.freshen_page();
+    let poll_ticket = poll
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show {
+                ticket,
+                known: Some(known),
+                ..
+            }) if *known == revision => Some(*ticket),
+            _ => None,
+        })
+        .expect("scheduled poll checks against the known revision");
+    let unchanged = state.update(Action::Page(page::Action::Shown(poll_ticket, Ok(None))));
+    assert!(
+        !unchanged
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::MarkViewed { .. }))),
+        "unchanged page must not re-mark viewed: {unchanged:?}"
+    );
+    let page = state.page().unwrap();
+    assert!(!page.reading());
+    assert_eq!(page.candidate().unwrap().title, "Kept page");
+    assert_eq!(page.events().count(), 1);
+
+    // Once FULL_READ_EVERY elapses, the next poll forces a full read (known: None).
+    state.age_page(crate::live_read::FULL_READ_EVERY);
+    let full = state.freshen_page();
+    assert!(
+        full.iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { known: None, .. }))),
+        "page must read in full at least once a minute: {full:?}"
+    );
+}
+
+#[test]
+fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let controls = |state: &State, health: &crate::daemon_health::State| {
+        crate::ui_controls::accessibility_probe::control_bounds(
+            state.view(false, &shortcuts, health),
+            900.0,
+        )
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>()
+    };
+
+    let mut state = State::default();
+    let open = state.update(Action::Open(id(1)));
+    let ticket = open
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    state.update(Action::Page(page::Action::Shown(
+        ticket,
+        Ok(Some(Box::new(page::Shown {
+            candidate: candidate(1, "Loaded", 10),
+            timeline: crate::candidates::TimelinePage {
+                events: Vec::new(),
+                earlier: None,
+                through_ms: None,
+            },
+            sessions: Vec::new(),
+            revision: None,
+        }))),
+    )));
+
+    // 1. Non-outage failure ("database is locked") shows Try again even if the
+    // daemon is unreachable; clicking RetryRead starts a Show and switches the
+    // button to "Trying again…".
+    state.age_page(page::PAGE_POLL);
+    let poll_ticket = state
+        .freshen_page()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    state.update(Action::Page(page::Action::Shown(
+        poll_ticket,
+        Err("Couldn't view candidates.\ndatabase is locked".into()),
+    )));
+    let offline = crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::UNIX_EPOCH,
+    };
+    let shown = controls(&state, &offline);
+    assert!(
+        shown.iter().any(|name| name == "Try again"),
+        "non-outage error must still offer Try again: {shown:?}"
+    );
+    let retry = state.update(Action::Page(page::Action::RetryRead));
+    let retry_ticket = retry
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .expect("Try again starts a Show read");
+    let while_trying = controls(&state, &crate::daemon_health::State::Responsive);
+    assert!(
+        while_trying.iter().any(|name| name == "Trying again…"),
+        "in-flight retry shows Trying again…: {while_trying:?}"
+    );
+
+    // 2. Transport failure during a daemon outage defers to the bottom daemon
+    // banner and omits the competing Try again button; when daemon_health is
+    // Responsive, Try again is still offered.
+    state.update(Action::Page(page::Action::Shown(
+        retry_ticket,
+        Err(
+            "Couldn't view candidates.\ncould not connect to the daemon: No such file or directory"
+                .into(),
+        ),
+    )));
+    let deferred = controls(&state, &offline);
+    assert!(
+        !deferred.iter().any(|name| name == "Try again"),
+        "outage transport failure defers to daemon banner without competing Try again: {deferred:?}"
+    );
+    let responsive = controls(&state, &crate::daemon_health::State::Responsive);
+    assert!(
+        responsive.iter().any(|name| name == "Try again"),
+        "without an active outage banner, Try again remains available: {responsive:?}"
+    );
+}
+
+#[test]
+fn recounting_changed_lines_tracks_counted_unchanged_missing_and_avoids_overlap() {
+    let mut state = State::default();
+    state.set_local(true);
+    let [Effect::List(ticket, None)] = state.update(Action::Refresh)[..] else {
+        panic!("expected initial list");
+    };
+    let effects = state.update(Action::Listed(
+        ticket,
+        Ok(Some(Listed {
+            candidates: vec![candidate(1, "One", 1)],
+            sessions: Vec::new(),
+            truncated: false,
+            revision: Some(crate::candidates::Revision {
+                epoch: uuid::Uuid::from_u128(3),
+                sequence: 1,
+            }),
+        })),
+    ));
+    let [Effect::Stats(requests)] = &effects[..] else {
+        panic!("expected initial stats request: {effects:?}");
+    };
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].known.is_none());
+
+    // While counting is in flight, an unchanged list must not start an
+    // overlapping Effect::Stats.
+    state.age_list(LIST_POLL);
+    let [Effect::List(poll_ticket, Some(_))] = state.update(Action::Tick)[..] else {
+        panic!("expected revision check");
+    };
+    let overlapping = state.update(Action::Listed(poll_ticket, Ok(None)));
+    assert!(
+        !overlapping
+            .iter()
+            .any(|effect| matches!(effect, Effect::Stats(_))),
+        "must not start overlapping stats while counting: {overlapping:?}"
+    );
+
+    // Missing marks the candidate unresolved; a subsequent Counted clears it
+    // and records tips so the next request carries `known: Some(tips)`.
+    state.update(Action::Stats(vec![(id(1), git::Stat::Missing)]));
+    state.age_list(LIST_POLL);
+    let [Effect::List(poll_ticket, Some(_))] = state.update(Action::Tick)[..] else {
+        panic!("expected second revision check");
+    };
+    let recount = state.update(Action::Listed(poll_ticket, Ok(None)));
+    assert!(matches!(&recount[..], [Effect::Stats(_)]), "{recount:?}");
+    let tips = git::Tips::of("head-1", "base-1");
+    let stat = git::DiffStat {
+        files: 2,
+        added: 12,
+        removed: 3,
+    };
+    state.update(Action::Stats(vec![(
+        id(1),
+        git::Stat::Counted(tips.clone(), stat),
+    )]));
+
+    state.age_list(LIST_POLL);
+    let [Effect::List(poll_ticket, Some(_))] = state.update(Action::Tick)[..] else {
+        panic!("expected third revision check");
+    };
+    let recount = state.update(Action::Listed(poll_ticket, Ok(None)));
+    let [Effect::Stats(requests)] = &recount[..] else {
+        panic!("expected stats recount: {recount:?}");
+    };
+    assert_eq!(requests[0].known, Some(tips));
+    state.update(Action::Stats(vec![(id(1), git::Stat::Unchanged)]));
 }

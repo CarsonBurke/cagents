@@ -1334,6 +1334,7 @@ impl State {
         &'a self,
         modal_open: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
+        daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
         if let Some(page) = &self.page {
             let context = page::Context {
@@ -1341,6 +1342,7 @@ impl State {
                 modal_open,
                 now_ms: self.now_ms.max(1),
                 local: self.local,
+                daemon_health,
             };
             return page.view(context).map(Action::Page);
         }
@@ -1348,6 +1350,7 @@ impl State {
             state: self,
             modal_open,
             shortcuts,
+            daemon_health,
         };
         widget::column::with_children(vec![view.header(), design::horizontal_rule(), view.body()])
             .width(Length::Fill)
@@ -1559,6 +1562,7 @@ struct View<'a> {
     state: &'a State,
     modal_open: bool,
     shortcuts: &'a crate::settings::KeyboardShortcuts,
+    daemon_health: &'a crate::daemon_health::State,
 }
 
 impl<'a> View<'a> {
@@ -1666,6 +1670,7 @@ impl<'a> View<'a> {
                 state.now_ms,
                 error,
                 crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
+                self.daemon_health,
             ));
         }
         widget::container(header)
@@ -1988,6 +1993,7 @@ impl<'a> View<'a> {
                     "Candidates couldn’t be read",
                     error,
                     crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
+                    self.daemon_health,
                 )
                 .into(),
                 None => widget::container(crate::ui_controls::activity_spinner(
@@ -2363,6 +2369,16 @@ impl State {
     /// The ticket the list read in flight will answer with.
     pub fn reading_ticket(&self) -> Option<Ticket> {
         self.list.in_flight()
+    }
+
+    /// The ticket the open page's read in flight will answer with.
+    pub fn page_reading_ticket(&self) -> Option<Ticket> {
+        self.page.as_ref().and_then(Page::reading_ticket)
+    }
+
+    /// Whether a list read is owed regardless of age.
+    pub fn list_owed(&self) -> bool {
+        self.list.owed()
     }
 
     /// Makes the list `by` older than it is.

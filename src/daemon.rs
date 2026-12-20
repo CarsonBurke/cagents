@@ -1178,34 +1178,46 @@ pub struct RestartTarget {
     proof: HostSessionProof,
 }
 
+/// Pins the running daemon so a confirmation dialog can stop that exact
+/// process before starting a replacement, or returns `Ok(None)` when confirmed
+/// that no daemon is running and only starting one is needed.
 #[cfg(feature = "ui")]
-pub fn restart_target() -> Result<RestartTarget, PlatformError> {
+pub fn restart_target() -> Result<Option<RestartTarget>, PlatformError> {
     restart_target_at(&RuntimePaths::discover()?)
 }
 
 #[cfg(feature = "ui")]
-fn restart_target_at(paths: &RuntimePaths) -> Result<RestartTarget, PlatformError> {
+fn restart_target_at(paths: &RuntimePaths) -> Result<Option<RestartTarget>, PlatformError> {
     #[derive(Deserialize)]
     struct Metadata {
         pid: u32,
         proof: HostSessionProof,
     }
-    let mut lock = OpenOptions::new()
+    let mut lock = match OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS)
-        .open(&paths.lock)?;
-    let _discovered = daemon_pidfd_from_lock(&mut lock, paths)?
-        .ok_or_else(|| io::Error::other("the daemon has already stopped"))?;
+        .open(&paths.lock)
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            verify_no_socket_running(&paths.socket)?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some(_discovered) = daemon_pidfd_from_lock(&mut lock, paths)? else {
+        return Ok(None);
+    };
     lock.seek(SeekFrom::Start(0))?;
     let metadata: Metadata = read_lock_metadata(&mut lock)?;
     let process = open_validated_pidfd(&lock, metadata.pid)?;
     if lease_owner(&paths.lock, &metadata.proof)? != metadata.pid {
         return Err(io::Error::other("daemon ownership changed while opening confirmation").into());
     }
-    Ok(RestartTarget {
+    Ok(Some(RestartTarget {
         process: Some(process),
         proof: metadata.proof,
-    })
+    }))
 }
 
 #[cfg(feature = "ui")]
@@ -1393,6 +1405,29 @@ fn validate_owner(
 ) -> Result<(), PlatformError> {
     if metadata.uid() != effective_uid {
         return Err(PlatformError::WrongRuntimeOwner {
+            path: path.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Read-only check used during dialog preparation when no lock file exists:
+/// verifies no live daemon is listening on `path` without mutating the
+/// filesystem (locked stale-socket cleanup happens when starting the daemon).
+#[cfg(feature = "ui")]
+fn verify_no_socket_running(path: &Path) -> Result<(), PlatformError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(PlatformError::UnsafeSocketPath {
+            path: path.to_owned(),
+        });
+    }
+    if crate::descriptor::connect_settled(path).is_ok() {
+        return Err(PlatformError::AlreadyRunning {
             path: path.to_owned(),
         });
     }
