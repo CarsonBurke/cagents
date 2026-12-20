@@ -61,20 +61,22 @@ pub(super) enum StripBody {
 /// edge rather than two a few pixels apart.
 pub(super) const TIMELINE_EDGE: f32 = GAP_S;
 
-/// The line above a live group's newest rows that counts the rows it
-/// leaves out, and opens the group on them.
-fn earlier_rows<'a>(group: &str, earlier: usize, open: Action) -> virtualized::Row<'a, Message> {
+/// The line above a live group's newest rows that says what it leaves out,
+/// and opens the group on it: how many steps, which is what the group's own
+/// line counts, or the thinking alone where that is all it leaves out.
+fn earlier_rows<'a>(group: &str, steps: usize, open: Action) -> virtualized::Row<'a, Message> {
     use std::hash::{Hash, Hasher};
     let mut key = crate::fingerprint::hasher();
     ("earlier rows", group).hash(&mut key);
-    let label = match earlier {
+    let label = match steps {
+        0 => "Earlier thinking".to_owned(),
         1 => "1 earlier step".to_owned(),
-        earlier => format!("{earlier} earlier steps"),
+        steps => format!("{steps} earlier steps"),
     };
-    let name = format!("Show {label}");
+    let name = format!("Show {}", label.to_lowercase());
     virtualized::Row::once(
         key.finish(),
-        earlier as u64,
+        steps as u64,
         GAP_XS + view::TIMELINE_ROW,
         None,
         move || {
@@ -663,8 +665,9 @@ impl Runtime {
     /// choice about it, shows its newest rows beneath its line: a reader
     /// following the agent sees the step running now and what led to it
     /// without opening anything, as they did before thoughts joined the
-    /// steps. Once the agent moves on, by speaking or finishing, the group
-    /// is its line again, unless the reader opened one of those rows.
+    /// steps, and any of them they opened. Once the agent moves on, by
+    /// speaking or finishing, the group is its line again, unless the reader
+    /// opened one of those rows.
     pub(super) fn strip_body(&self, turn: &turn::Turn) -> StripBody {
         if self.strip_stands_for_step(turn) {
             return StripBody::Closed;
@@ -675,13 +678,23 @@ impl Runtime {
         if !turn.live || turn.messages || self.opened.contains_key(&turn.key) {
             return StripBody::Closed;
         }
-        let rows = self.strip_rows(turn).len();
+        let rows = self.strip_rows(turn);
+        let newest = rows.len().saturating_sub(LIVE_PREVIEW_ROWS);
+        // A row the reader opened stays as newer rows arrive beneath it,
+        // rather than slipping out of the preview while they read it.
+        let read = rows[..newest].iter().position(|row| match *row {
+            StripRow::Step(at) => turn
+                .steps
+                .get(at)
+                .and_then(|placed| self.step_items().get(placed.index))
+                .is_some_and(|item| self.row_expanded(item)),
+            StripRow::Pause(_) => false,
+        });
         // One row left out is drawn rather than counted: the line saying so
         // would take its room and tell less.
-        let earlier = if rows > LIVE_PREVIEW_ROWS + 1 {
-            rows - LIVE_PREVIEW_ROWS
-        } else {
-            0
+        let earlier = match read.unwrap_or(newest) {
+            0 | 1 => 0,
+            earlier => earlier,
         };
         StripBody::Preview { earlier }
     }
@@ -814,7 +827,8 @@ impl Runtime {
         let target = self.target;
         let key = turn.key.as_str();
         let body = self.strip_body(turn);
-        let open = body == StripBody::Open;
+        // The line reads as open while rows show beneath it, and closes them.
+        let open = body != StripBody::Closed;
         let elapsed = if turn.running {
             turn.started_at()
                 .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
@@ -858,7 +872,7 @@ impl Runtime {
                     self.strip_status(turn),
                     elapsed,
                     Some(open),
-                    Some(toggle.clone()),
+                    Some(toggle),
                 )
             }
         };
@@ -872,8 +886,19 @@ impl Runtime {
                 let all = self.strip_rows(turn);
                 let shown = all.get(earlier..).unwrap_or_default();
                 let mut rows = Vec::with_capacity(shown.len() + 1);
-                if earlier > 0 {
-                    rows.push(earlier_rows(key, earlier, toggle));
+                if let Some(left) = all.get(..earlier).filter(|left| !left.is_empty()) {
+                    let steps = left
+                        .iter()
+                        .filter(|row| match **row {
+                            StripRow::Step(at) => turn
+                                .steps
+                                .get(at)
+                                .is_some_and(|placed| placed.slot != turn::Slot::Thinking),
+                            StripRow::Pause(_) => false,
+                        })
+                        .count();
+                    let open = Action::OpenTurn(target, key.to_owned());
+                    rows.push(earlier_rows(key, steps, open));
                 }
                 rows.extend(steps(shown));
                 Some(rows)

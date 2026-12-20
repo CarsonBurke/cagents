@@ -92,17 +92,17 @@ fn the_live_group_shows_its_newest_rows_beneath_its_line() {
     assert!(runtime.steps_shown(turn));
     assert!(!runtime.group_open(turn), "the reader has not opened it");
 
-    let said = texts(&runtime, &mut None);
-    assert!(shows(&said, "Ran 6 commands, running 1"), "{said:?}");
+    let drawn = texts(&runtime, &mut None);
+    assert!(shows(&drawn, "Ran 6 commands, running 1"), "{drawn:?}");
     assert!(
-        shows(&said, &format!("{earlier} earlier steps")),
-        "{said:?}"
+        shows(&drawn, &format!("{earlier} earlier steps")),
+        "{drawn:?}"
     );
     for shown in ["c5", "c6", "c7"] {
-        assert!(shows(&said, &format!("cargo test {shown}")), "{said:?}");
+        assert!(shows(&drawn, &format!("cargo test {shown}")), "{drawn:?}");
     }
     for hidden in ["c1", "c2", "c3", "c4"] {
-        assert!(!shows(&said, &format!("cargo test {hidden}")), "{said:?}");
+        assert!(!shows(&drawn, &format!("cargo test {hidden}")), "{drawn:?}");
     }
     // Its line, the line counting what it leaves out, and its newest rows.
     assert_eq!(
@@ -123,10 +123,10 @@ fn a_short_live_group_shows_every_row_rather_than_count_one() {
     let (runtime, _handle) = working(&work(LIVE_PREVIEW_ROWS + 1, true));
     let turn = &runtime.turns[0];
     assert_eq!(runtime.strip_body(turn), StripBody::Preview { earlier: 0 });
-    let said = texts(&runtime, &mut None);
-    assert!(!shows(&said, "earlier step"), "{said:?}");
+    let drawn = texts(&runtime, &mut None);
+    assert!(!shows(&drawn, "earlier step"), "{drawn:?}");
     for step in 1..=LIVE_PREVIEW_ROWS + 1 {
-        assert!(shows(&said, &format!("cargo test c{step}")), "{said:?}");
+        assert!(shows(&drawn, &format!("cargo test c{step}")), "{drawn:?}");
     }
 }
 
@@ -158,8 +158,8 @@ fn a_thought_among_the_newest_rows_is_read_where_it_fell() {
     let turn = &runtime.turns[0];
     let rows = runtime.strip_rows(turn);
     assert_eq!(rows.last(), Some(&StripRow::Step(5)), "the thought is last");
-    let said = texts(&runtime, &mut None);
-    assert!(shows(&said, "Checking why beta is slow"), "{said:?}");
+    let drawn = texts(&runtime, &mut None);
+    assert!(shows(&drawn, "Checking why beta is slow"), "{drawn:?}");
 }
 
 #[test]
@@ -176,8 +176,8 @@ fn once_the_agent_speaks_the_group_is_its_line_again() {
     let turn = &runtime.turns[0];
     assert!(!turn.live, "the agent has moved on from that work");
     assert_eq!(runtime.strip_body(turn), StripBody::Closed);
-    let said = texts(&runtime, &mut None);
-    assert!(!shows(&said, "cargo test c5"), "{said:?}");
+    let drawn = texts(&runtime, &mut None);
+    assert!(!shows(&drawn, "cargo test c5"), "{drawn:?}");
 
     // Nor is a group live once the agent stops working.
     let (mut runtime, _handle) = prepared_runtime_for_test(&work(5, false));
@@ -235,24 +235,137 @@ fn the_readers_choice_outranks_the_preview() {
 }
 
 #[test]
-fn the_earlier_steps_line_and_the_groups_line_open_the_whole_group() {
+fn the_earlier_steps_line_opens_the_group_and_its_line_closes_the_preview() {
     let (runtime, _handle) = working(&work(7, true));
     let target = runtime.target;
     let key = runtime.turns[0].key.clone();
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    // Both send the group's toggle, which opens it from its preview.
-    drop(app.handle_chat_ui(Action::ToggleTurn(target, key.clone())));
+    // The line counting what the preview leaves out opens every row.
+    drop(app.handle_chat_ui(Action::OpenTurn(target, key.clone())));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
-    let said = texts(runtime, &mut None);
-    assert!(shows(&said, "cargo test c1"), "{said:?}");
-    assert!(!shows(&said, "earlier step"), "{said:?}");
-    // Closing it again is the reader's choice, which the preview keeps.
+    let drawn = texts(runtime, &mut None);
+    assert!(shows(&drawn, "cargo test c1"), "{drawn:?}");
+    assert!(!shows(&drawn, "earlier step"), "{drawn:?}");
+    // The group's line closes it, a choice the preview keeps.
+    drop(app.handle_chat_ui(Action::ToggleTurn(target, key.clone())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+
+    // From the preview, which reads as open, the line closes it at once.
+    let (runtime, _handle) = working(&work(7, true));
+    let target = runtime.target;
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     drop(app.handle_chat_ui(Action::ToggleTurn(target, key)));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+    let drawn = texts(runtime, &mut None);
+    assert!(!shows(&drawn, "cargo test c7"), "{drawn:?}");
+}
+
+#[test]
+fn the_earlier_line_counts_the_steps_it_leaves_out() {
+    // Thoughts between the commands are rows of the preview, but the line
+    // counts the steps, as the group's own line does.
+    let mut items = vec![prompt()];
+    for step in 1..=4u64 {
+        items.push(said(
+            &format!("t{step}"),
+            chat::Role::Assistant,
+            &format!("Thinking about step {step}"),
+            true,
+            step * 2_000,
+        ));
+        items.push(command(
+            &format!("c{step}"),
+            chat::ToolStatus::Succeeded,
+            step * 2_000 + 1_000,
+        ));
+    }
+    let (runtime, _handle) = working(&items);
+    // Eight rows, five left out: three thoughts and two commands.
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview { earlier: 5 }
+    );
+    let drawn = texts(&runtime, &mut None);
+    assert!(shows(&drawn, "2 earlier steps"), "{drawn:?}");
+
+    // Where it leaves out only thinking, it says so.
+    let mut items = vec![prompt()];
+    for step in 1..=3u64 {
+        items.push(said(
+            &format!("t{step}"),
+            chat::Role::Assistant,
+            &format!("Thinking about step {step}"),
+            true,
+            step * 1_000,
+        ));
+    }
+    for step in 4..=6u64 {
+        items.push(command(
+            &format!("c{step}"),
+            chat::ToolStatus::Succeeded,
+            step * 1_000,
+        ));
+    }
+    let (runtime, _handle) = working(&items);
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview { earlier: 3 }
+    );
+    let drawn = texts(&runtime, &mut None);
+    assert!(shows(&drawn, "Earlier thinking"), "{drawn:?}");
+}
+
+#[test]
+fn a_picture_the_agent_shows_does_not_end_the_preview() {
+    let mut items = work(5, false);
+    items.push(stamped(
+        "shot",
+        chat::Role::Assistant,
+        ItemContent::Image {
+            path: "/project/shot.png".into(),
+            description: "Screenshot".into(),
+            reference: None,
+        },
+        8_000,
+    ));
+    items.push(command("c6", chat::ToolStatus::Running, 9_000));
+    let (runtime, _handle) = working(&items);
+    let [turn] = &runtime.turns[..] else {
+        panic!("work after a picture joins its group: {:?}", runtime.turns);
+    };
+    assert!(turn.live);
+    assert!(matches!(
+        runtime.strip_body(turn),
+        StripBody::Preview { .. }
+    ));
+}
+
+#[test]
+fn a_row_the_reader_opened_stays_in_the_preview_as_newer_rows_arrive() {
+    // The reader opened c3 while the preview showed c3 to c5, and four more
+    // steps have arrived beneath it since.
+    let (mut runtime, _handle) = working(&work(9, true));
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview { earlier: 6 }
+    );
+    runtime.expanded.edit().insert("c3".into());
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview { earlier: 2 },
+        "c3 stays, with everything after it"
+    );
+    let drawn = texts(&runtime, &mut None);
+    for shown in 3..=9 {
+        assert!(shows(&drawn, &format!("cargo test c{shown}")), "{drawn:?}");
+    }
+    assert!(!shows(&drawn, "cargo test c2"), "{drawn:?}");
 }
 
 /// The work ends with an answer, as the provider publishes it.

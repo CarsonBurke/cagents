@@ -266,6 +266,9 @@ pub enum Action {
     /// Opens or closes one group's step strip, addressed by the id of the item
     /// that started the group.
     ToggleTurn(Target, String),
+    /// Opens one group's step strip on all of its rows, from the line that
+    /// counts what its live preview leaves out.
+    OpenTurn(Target, String),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
     /// The pointer came over the inspector's Agents rows, or left them, so
@@ -875,6 +878,7 @@ impl Action {
             Self::CommandsDue(..) => "CommandsDue",
             Self::Toggle(..) => "Toggle",
             Self::ToggleTurn(..) => "ToggleTurn",
+            Self::OpenTurn(..) => "OpenTurn",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",

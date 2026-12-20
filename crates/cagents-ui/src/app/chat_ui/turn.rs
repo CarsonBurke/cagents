@@ -545,6 +545,18 @@ pub(super) fn is_carded_edit(item: &Item) -> bool {
 /// The answer, not its narration and not its reasoning: those are part of the
 /// work rather than a report on it. Their consecutive text chunks stay
 /// together; a later tool starts a new chronological group.
+/// Whether the agent has said something after `turn`'s steps: anything
+/// among its prose but thoughts and pictures, which work after them joins.
+fn said<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
+    turn.prose.iter().any(|placed| {
+        placed.slot != Slot::Thinking
+            && !matches!(
+                items[placed.index].borrow().content,
+                ItemContent::Image { .. }
+            )
+    })
+}
+
 fn speaks(item: &Item) -> bool {
     matches!(
         (item.role, &item.content),
@@ -965,16 +977,8 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // group's steps rather than drawn as prose that splits it, which is
         // what turned a long stretch of work into a column of one-step rows,
         // one per thought.
-        let resumes_tools = slot == Slot::Step
-            && turns.last().is_some_and(|turn| {
-                turn.prose.iter().any(|placed| {
-                    placed.slot != Slot::Thinking
-                        && !matches!(
-                            items[placed.index].borrow().content,
-                            ItemContent::Image { .. }
-                        )
-                })
-            });
+        let resumes_tools =
+            slot == Slot::Step && turns.last().is_some_and(|turn| said(turn, items));
         if state == Open::Closed
             || (state == Open::Spoke && !speech)
             || resumes_tools
@@ -1165,11 +1169,12 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         turn.newest_running = true;
     }
     // The agent is at the newest group's work while it still takes steps:
-    // it has not spoken since them, nor asked the reader anything.
+    // it has said nothing since them but pictures, nor asked the reader
+    // anything.
     if presented.working()
         && state == Open::Taking
         && let Some(turn) = turns.last_mut()
-        && turn.prose.is_empty()
+        && !said(turn, items)
         && !turn.steps.is_empty()
     {
         turn.live = true;

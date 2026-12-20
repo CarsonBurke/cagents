@@ -598,6 +598,7 @@ impl Runtime {
                 &self.turns,
                 &self.snapshot.items,
                 turns,
+                self.tool_groups_expanded,
             );
         }
         let current_anchor = self.notice_anchor(&self.snapshot, &self.turns);

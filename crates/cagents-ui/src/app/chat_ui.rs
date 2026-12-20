@@ -2080,7 +2080,8 @@ fn open_folded_messages(
 /// A row the reader opened among the live group's newest rows stays in
 /// view when the agent moves on from that work: the group opens on it rather
 /// than folding back to its line and taking the row with it. A group the
-/// reader made a choice about keeps that choice.
+/// reader made a choice about keeps that choice, and where every group opens
+/// by the setting, there was no preview to keep.
 fn keep_previewed_rows_open(
     opened: &mut Revised<HashMap<String, bool>>,
     search: &mut find::Disclosure,
@@ -2088,10 +2089,15 @@ fn keep_previewed_rows_open(
     previous: &[turn::Turn],
     previous_items: &[Arc<chat::Item>],
     next: &[turn::Turn],
+    groups_open: bool,
 ) {
-    let Some(was) = previous.iter().rev().find(|turn| turn.live) else {
+    // Only the newest group is ever live.
+    let Some(was) = previous.last().filter(|turn| turn.live && !turn.messages) else {
         return;
     };
+    if groups_open {
+        return;
+    }
     let still = next.iter().rev().find(|turn| turn.key == was.key);
     if still.is_none_or(|turn| turn.live) || search.reader_turn(&was.key, opened).is_some() {
         return;

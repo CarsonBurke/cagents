@@ -382,6 +382,38 @@ impl Cagents {
             _ => Task::none(),
         }
     }
+    /// Opens or closes the step strip of the group keyed `key`, or opens it
+    /// whatever it shows where `opens` is set.
+    ///
+    /// The first toggle inverts what the strip shows, and the choice is then
+    /// remembered across paging; a stale key is ignored. A live group's
+    /// preview of its newest rows reads as open, so its line closes it, and
+    /// the line counting the rows it leaves out opens it on all of them.
+    fn disclose_turn(&mut self, target: Target, key: String, opens: bool) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.find_navigation.cancel();
+        let Some(turn) = runtime.turns.iter().find(|turn| turn.key == key) else {
+            return Task::none();
+        };
+        let open = opens || runtime.strip_body(turn) == step::StripBody::Closed;
+        // A strip that stands for its only step opens and closes that step,
+        // as its own row does.
+        if runtime.strip_stands_for_step(turn)
+            && let Some(only) = runtime.strip_work(turn).into_iter().next()
+            && let Some(item) = runtime.snapshot.items.get(only.index)
+        {
+            let row = runtime.row_target(item);
+            return self.handle_chat_action(Action::Toggle(target, row));
+        }
+        runtime.ensure_disclosure_synced();
+        runtime.find_disclosure.manual_turn(&key);
+        runtime.opened.edit().insert(key.clone(), open);
+        runtime.note_disclosure_turn(key);
+        Task::none()
+    }
+
     pub(super) fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
         if let Some(target) = action.device_files_target() {
             if let Action::Attach(_) = action {
@@ -2993,29 +3025,8 @@ impl Cagents {
                     refresh_item_detail_cache(runtime, item, detail_open);
                 }
             }
-            Action::ToggleTurn(target, key) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.find_navigation.cancel();
-                    // Invert the visible default on the first toggle, then
-                    // remember explicit choices across paging. Ignore stale keys.
-                    if let Some(turn) = runtime.turns.iter().find(|turn| turn.key == key) {
-                        let open = !runtime.group_open(turn);
-                        // A strip that stands for its only step opens and
-                        // closes that step, as its own row does.
-                        if runtime.strip_stands_for_step(turn)
-                            && let Some(only) = runtime.strip_work(turn).into_iter().next()
-                            && let Some(item) = runtime.snapshot.items.get(only.index)
-                        {
-                            let row = runtime.row_target(item);
-                            return self.handle_chat_action(Action::Toggle(target, row));
-                        }
-                        runtime.ensure_disclosure_synced();
-                        runtime.find_disclosure.manual_turn(&key);
-                        runtime.opened.edit().insert(key.clone(), open);
-                        runtime.note_disclosure_turn(key);
-                    }
-                }
-            }
+            Action::ToggleTurn(target, key) => return self.disclose_turn(target, key, false),
+            Action::OpenTurn(target, key) => return self.disclose_turn(target, key, true),
             Action::ToggleFailure(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime

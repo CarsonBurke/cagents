@@ -1969,6 +1969,7 @@ impl Runtime {
             &self.turns,
             &self.snapshot.items,
             &turns,
+            self.tool_groups_expanded,
         );
         let reports = reports_by_launch(&turns, &self.snapshot.items);
         // An open row a report newly folds into shows it, so it is prepared.
