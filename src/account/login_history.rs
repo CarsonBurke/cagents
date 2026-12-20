@@ -1,6 +1,7 @@
 //! Local account sign-in observations. This data contains account IDs,
 //! timestamps, and provider process identities, with no provider output.
 
+use crate::digest::sha256_hex;
 use std::{
     collections::BTreeMap,
     io::{self, Read},
@@ -8,7 +9,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{AccountId, UsageSource, login_activity::ProcessActivity};
 
@@ -65,7 +65,7 @@ pub(super) fn installation_directory() -> Option<PathBuf> {
 }
 
 fn record_path(directory: &Path, account: &AccountId) -> PathBuf {
-    directory.join(format!("{:x}.json", Sha256::digest(account.as_str())))
+    directory.join(format!("{}.json", sha256_hex(account.as_str())))
 }
 
 fn read_record(path: &Path) -> io::Result<Record> {
@@ -169,7 +169,7 @@ pub(super) fn record(
     }
     crate::secure_file::reject_symlink_components(directory)?;
     let path = record_path(directory, account);
-    let home = format!("{:x}", Sha256::digest(key));
+    let home = sha256_hex(key);
     let mut record = match read_record(&path) {
         Ok(record) if record.account == *account => record,
         Ok(_) => {

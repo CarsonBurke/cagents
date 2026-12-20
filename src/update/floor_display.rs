@@ -1,5 +1,6 @@
 //! The separate, explicitly destructive part of an update review.
 
+use crate::digest::sha256_hex;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
@@ -10,7 +11,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{UpdateChoice, impact};
 use crate::model::TerminalId;
@@ -66,7 +66,7 @@ impl StopList {
             identities,
         ))
         .expect("stop lists contain only serializable values");
-        format!("{:x}", Sha256::digest(encoded))
+        sha256_hex(encoded)
     }
 
     pub fn render(&self) -> String {
@@ -176,7 +176,7 @@ pub(super) fn terminal_item(
 
 fn identity(value: &impl Serialize) -> String {
     let encoded = serde_json::to_vec(value).expect("source descriptors are serializable");
-    format!("{:x}", Sha256::digest(encoded))
+    sha256_hex(encoded)
 }
 
 /// `--yes` accepts only the ordinary review. A person at a terminal must type

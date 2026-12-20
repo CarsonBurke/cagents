@@ -1,6 +1,7 @@
 //! Exact GitHub review-request authority, independent of a provider session.
 
 use crate::github_identity::GitHubRepoKey;
+use cagents_os::digest::hex;
 use serde::{Deserialize, Serialize};
 
 fn valid_node(id: &str) -> bool {
@@ -82,7 +83,7 @@ impl ReviewRequest {
             digest.update(part);
         }
         digest.update(self.port.unwrap_or(443).to_le_bytes());
-        format!("review:{:x}", digest.finalize())
+        format!("review:{}", hex(&digest.finalize()))
     }
 
     pub fn repository_key(&self) -> GitHubRepoKey {

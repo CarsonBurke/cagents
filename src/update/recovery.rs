@@ -2,6 +2,7 @@
 //! Ordinary verification reads evidence. Retiring verification can finish
 //! archiving the exact settled checkpoint.
 use super::*;
+use crate::digest::sha256_hex;
 use crate::{
     model::{HostSessionProof, TerminalContinuity, TerminalId, TerminalSession},
     terminal_ipc::{StartupState, TerminalDescriptor},
@@ -297,7 +298,7 @@ impl Census {
         Ok(())
     }
     pub(crate) fn digest(&self) -> Result<String, UpdateError> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        Ok(sha256_hex(serde_json::to_vec(self)?))
     }
     pub fn load(path: &Path) -> Result<Self, UpdateError> {
         let census: Self = serde_json::from_slice(&read_private(path, JOB_STATE_LIMIT)?)?;

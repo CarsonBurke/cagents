@@ -749,6 +749,7 @@ fn ensure_no_ambiguous_adoption(host: &SharedHost) -> Result<(), String> {
 mod tests {
     use super::super::client::serve_fixture_user;
     use super::*;
+    use crate::digest::sha256_hex;
     use crate::{
         chat::{self, Session},
         model::{
@@ -989,7 +990,6 @@ mod tests {
     }
 
     fn settled_restart_case(provider_kind: crate::agent::Provider, case: SettledCase) {
-        use sha2::{Digest, Sha256};
         use std::os::unix::fs::PermissionsExt;
 
         const ROOT: &str = "CAGENTS_SETTLED_RESTART_TEST_ROOT";
@@ -1028,7 +1028,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
             return;
         };
-        let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let hash = |bytes: &[u8]| sha256_hex(bytes);
         let proof = |epoch| HostSessionProof {
             host_session_id: HostSessionId::new("settled-restart"),
             boot_id: crate::daemon::read_boot_id().unwrap(),

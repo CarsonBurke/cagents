@@ -1,6 +1,7 @@
 //! Record the current confirmed turn and its unknown outcome, if any.
 //! An outcome can restore only against the exchange it originally ended.
 use crate::chat::{Launch, UnknownTurnOutcome};
+use crate::digest::{DigestWriter, sha256_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -146,7 +147,7 @@ impl Exchange {
             return;
         }
         let fingerprint = message["timestamp"].as_u64().and_then(|_| {
-            let mut digest = Sha256::new();
+            let mut digest = DigestWriter(Sha256::new());
             serde_json::to_writer(
                 &mut digest,
                 &(
@@ -157,7 +158,7 @@ impl Exchange {
                 ),
             )
             .ok()?;
-            Some(digest.finalize().into())
+            Some(digest.0.finalize().into())
         });
         match (role, fingerprint) {
             ("user", prompt) => {
@@ -302,7 +303,7 @@ impl SavedOutcome {
     pub(super) fn for_launch(launch: &Launch) -> Option<Self> {
         let namespace = crate::agent::omp_prompt_namespace(&launch.recipe)?;
         let location = serde_json::to_vec(&(namespace, &launch.recipe.working_directory)).ok()?;
-        let directory = root()?.join(format!("{:x}", Sha256::digest(location)));
+        let directory = root()?.join(sha256_hex(location));
         Some(Self::new(directory, launch.session_id.is_some()))
     }
 

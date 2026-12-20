@@ -1,6 +1,7 @@
 //! Probe the executable that will actually be installed, from verified bytes.
 mod archive;
 use super::*;
+use crate::digest::hex;
 
 const EXECUTABLE_LIMIT: u64 = 512 * 1024 * 1024;
 const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -92,7 +93,7 @@ pub(super) fn open_prepared_binary(
         hasher.update(&buf[..count]);
         sealed.write_all(&buf[..count])?;
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hex(&hasher.finalize());
     if total == 0 {
         return Err(invalid("the prepared candidate executable is empty"));
     }
@@ -437,6 +438,7 @@ esac
     #[cfg(target_os = "linux")]
     mod archive_probe {
         use super::*;
+        use crate::digest::sha256_hex;
 
         const CLI: &str = "cagents-9.8.7/bin/cagents";
         const DAEMON: &str = "cagents-9.8.7/bin/cagentsd";
@@ -504,14 +506,9 @@ esac
             assert_eq!(candidate.identity.version, "9.8.7");
             assert_eq!(
                 candidate.identity.digest,
-                format!(
-                    "{:x}",
-                    Sha256::digest(
-                        fs::read(format!("/proc/self/fd/{}", archive.as_raw_fd())).unwrap()
-                    )
-                )
+                sha256_hex(fs::read(format!("/proc/self/fd/{}", archive.as_raw_fd())).unwrap())
             );
-            assert_eq!(daemon_digest, format!("{:x}", Sha256::digest(DAEMON_BYTES)));
+            assert_eq!(daemon_digest, sha256_hex(DAEMON_BYTES));
         }
 
         #[test]

@@ -9,8 +9,8 @@ use super::kept::{
     is_private_file, open_existing, read_record, record_name, storage_error, validate_private,
 };
 use super::{Kind, MAX_PAGE_BYTES, Record, Shown, clean_title, page_name};
+use crate::digest::sha256_hex;
 use crate::fs_safety::{self, Root};
-use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
@@ -74,7 +74,7 @@ pub fn save(directory: &Path, page: Page<'_>) -> Result<Shown, String> {
         session: page.session,
         source: clean_title(page.source),
         bytes: size,
-        sha256: format!("{:x}", Sha256::digest(page.bytes)),
+        sha256: sha256_hex(page.bytes),
         created_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -208,6 +208,7 @@ fn write_new(store: &Root, name: &str, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::super::kept;
     use super::*;
+    use crate::digest::sha256_hex;
     use std::os::unix::fs::PermissionsExt;
 
     fn page<'a>(bytes: &'a [u8]) -> Page<'a> {
@@ -237,7 +238,7 @@ mod tests {
             (record.version, record.kind, record.session, record.bytes),
             (1, Kind::Html, Uuid::from_u128(9), body.len() as u64)
         );
-        assert_eq!(record.sha256, format!("{:x}", Sha256::digest(body)));
+        assert_eq!(record.sha256, sha256_hex(body));
         // A second page is a second copy; the first stays.
         let again = save(&directory, page(b"<p>two</p>")).unwrap();
         assert_ne!(again.id, shown.id);

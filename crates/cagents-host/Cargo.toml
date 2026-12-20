@@ -50,10 +50,10 @@ clap = { workspace = true, features = ["derive"] }
 crossbeam-channel.workspace = true
 directories.workspace = true
 futures-util = "0.3"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 base64.workspace = true
 getrandom.workspace = true
-hkdf = "0.12"
+hkdf = "0.13"
 p256 = { workspace = true, features = ["arithmetic", "ecdh", "ecdsa"] }
 jiff.workspace = true
 libc.workspace = true

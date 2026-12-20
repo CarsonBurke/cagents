@@ -17,6 +17,7 @@
 //! and file metadata used to validate routing. It is kept private to the user
 //! like every other file in the data directories.
 
+use crate::digest::sha256_hex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
@@ -1298,9 +1299,7 @@ impl Cache {
         key: &str,
         operation: i32,
     ) -> io::Result<Option<crate::instance::OwnedLock>> {
-        use sha2::{Digest, Sha256};
-
-        self.probe_lock_with(&format!("routing-{:x}", Sha256::digest(key)), operation)
+        self.probe_lock_with(&format!("routing-{}", sha256_hex(key)), operation)
     }
 
     fn probe_lock_with(
@@ -1326,13 +1325,11 @@ impl Cache {
         account: &super::Account,
         home_key: Option<&str>,
     ) -> io::Result<Option<ProbeLock>> {
-        use sha2::{Digest, Sha256};
-
         let Some(account) = self.try_probe_lock(&account.lock_name())? else {
             return Ok(None);
         };
         let home = if let Some(key) = home_key {
-            let name = format!("home-{:x}", Sha256::digest(key));
+            let name = format!("home-{}", sha256_hex(key));
             match self.try_probe_lock(&name) {
                 Ok(Some(lock)) => Some(lock),
                 Ok(None) => return Ok(None),

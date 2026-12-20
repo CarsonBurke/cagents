@@ -1454,10 +1454,10 @@ pub(crate) fn process_error(error: io::Error) -> String {
 pub mod handoff {
     use super::*;
     use crate::chat;
+    use crate::digest::sha256_hex;
     use crate::fs_safety;
     use crate::terminal_ipc::TerminalSpawnOptions;
     use serde::{Deserialize, Serialize};
-    use sha2::{Digest, Sha256};
     use std::io::{self, Write};
     use std::{ffi::OsStr, path::PathBuf};
 
@@ -1957,7 +1957,7 @@ pub mod handoff {
                 return Ok(None);
             }
             let bytes = checkpoint_phase_bytes(saved, Phase::Ready)?;
-            Ok(Some(format!("{:x}", Sha256::digest(&bytes))))
+            Ok(Some(sha256_hex(&bytes)))
         }
     }
 
@@ -2566,7 +2566,7 @@ pub mod handoff {
             Ok(Some(CheckpointStatus {
                 proof: envelope.proof,
                 phase: envelope.phase,
-                digest: format!("{:x}", Sha256::digest(&bytes)),
+                digest: sha256_hex(&bytes),
             }))
         }
 
@@ -2607,7 +2607,7 @@ pub mod handoff {
                 }
                 return Ok(None);
             };
-            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let digest = sha256_hex(&bytes);
             if expected_digest.is_some_and(|expected| digest != expected) {
                 return Err("The acknowledged Ready checkpoint changed before restoration".into());
             }
@@ -2630,14 +2630,14 @@ pub mod handoff {
             to: Phase,
         ) -> Result<String, String> {
             let bytes = self.read_bytes()?.ok_or("Upgrade checkpoint disappeared")?;
-            if format!("{:x}", Sha256::digest(&bytes)) != expected_digest {
+            if sha256_hex(&bytes) != expected_digest {
                 return Err(
                     "Upgrade checkpoint changed before its restore phase transition".into(),
                 );
             }
             let bytes = checkpoint_phase_bytes(&bytes, to)?;
             self.write_named(FILE, &bytes)?;
-            Ok(format!("{:x}", Sha256::digest(&bytes)))
+            Ok(sha256_hex(&bytes))
         }
 
         #[cfg(all(target_os = "macos", feature = "host"))]
@@ -2648,11 +2648,7 @@ pub mod handoff {
                 .map(|bytes| {
                     let checkpoint = decode_checkpoint(&bytes)?;
                     let ready_digest = checkpoint.adoption_ready_digest(&bytes)?;
-                    Ok((
-                        checkpoint,
-                        format!("{:x}", Sha256::digest(&bytes)),
-                        ready_digest,
-                    ))
+                    Ok((checkpoint, sha256_hex(&bytes), ready_digest))
                 })
                 .transpose()
         }

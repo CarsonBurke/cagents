@@ -1,4 +1,5 @@
 use super::*;
+use crate::digest::sha256_hex;
 use std::collections::BTreeMap;
 
 // Keep the v1 report readable by the previous installation. An entry's
@@ -149,7 +150,7 @@ impl ProofShard {
 
 fn proof_file(proof: &HostSessionProof) -> Result<String, String> {
     let bytes = serde_json::to_vec(proof).map_err(|error| error.to_string())?;
-    Ok(format!("{:x}.json", Sha256::digest(bytes)))
+    Ok(format!("{}.json", sha256_hex(bytes)))
 }
 
 fn archive_store(root: &fs_safety::Root, lineage: uuid::Uuid) -> Result<Option<Store>, String> {
@@ -1164,6 +1165,7 @@ impl Store {
                                 .ok_or("Recovered conversation revision exhausted")?,
                         },
                         None => {
+                            use sha2::{Digest, Sha256};
                             // A retry of the same published predecessor writes
                             // the same archive, even if the first publication
                             // stopped between a shard and the recovered head.

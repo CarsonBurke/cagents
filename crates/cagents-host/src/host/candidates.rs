@@ -4,6 +4,7 @@
 mod git;
 mod store;
 
+use crate::digest::sha256_hex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
@@ -16,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -667,7 +667,7 @@ impl Handle {
             actor.session(),
         ))
         .map_err(|error| invalid(error.to_string()))?;
-        let key = format!("{:x}", Sha256::digest(encoded));
+        let key = sha256_hex(encoded);
         if let Some(existing) = self.store().created(id, &key).map_err(invalid)? {
             return Ok(existing);
         }

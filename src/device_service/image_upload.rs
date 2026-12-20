@@ -52,6 +52,7 @@ pub use receive::{expire_idle, forget_connection, receive};
 mod receive {
     use super::{ImagePart, PART_BYTES};
     use crate::chat::attachment_assets::MAX_IMAGE_BYTES;
+    use crate::digest::sha256_hex;
     use std::{
         collections::HashMap,
         sync::{Mutex, PoisonError},
@@ -105,9 +106,8 @@ mod receive {
         /// The image only if its bytes match the digest it was sent with.
         /// Hashing waits for no lock, so other uploads go on meanwhile.
         pub(super) fn checked(self) -> Result<Self, String> {
-            use sha2::Digest;
             if let Self::Image { bytes, sha256, .. } = &self
-                && format!("{:x}", sha2::Sha256::digest(bytes)) != *sha256
+                && sha256_hex(bytes) != *sha256
             {
                 return Err(
                     "The image changed on its way to the device. Attach the image again.".into(),
@@ -392,10 +392,10 @@ pub(super) fn send_with(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, crate::device_service::Failure>,
 ) -> Result<crate::chat::Attachment, SendError> {
-    use sha2::Digest;
+    use crate::digest::sha256_hex;
     let name = within(name, MAX_NAME_BYTES);
     let upload = uuid::Uuid::new_v4();
-    let sha256 = format!("{:x}", sha2::Sha256::digest(bytes));
+    let sha256 = sha256_hex(bytes);
     let total = bytes.len() as u64;
     let mut offset = 0usize;
     for chunk in bytes.chunks(PART_BYTES) {
@@ -463,11 +463,11 @@ fn failure_message(failure: crate::device_service::Failure, device: &str) -> Sen
 mod tests {
     use super::{receive::*, *};
     use crate::agent::Provider;
+    use crate::digest::sha256_hex;
     use std::time::{Duration, Instant};
 
     fn digest(bytes: &[u8]) -> String {
-        use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(bytes))
+        sha256_hex(bytes)
     }
 
     fn parts(bytes: &[u8], provider: Provider) -> Vec<ImagePart> {

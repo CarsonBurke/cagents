@@ -13,6 +13,7 @@ use crate::{
     },
     review::{Census, ScanPoint},
 };
+use cagents_os::digest::hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path, sync::Arc};
@@ -415,7 +416,7 @@ fn name(credentials: &str, repository: &GitHubRepoKey) -> String {
         digest.update((part.len() as u64).to_le_bytes());
         digest.update(part.as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    hex(&digest.finalize())
 }
 
 fn poll_with(

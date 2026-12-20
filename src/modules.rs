@@ -56,6 +56,7 @@ pub mod device_service;
 pub mod device_stats;
 pub mod device_trust;
 pub mod diagnostics;
+pub use cagents_os::digest;
 #[cfg(feature = "ui")]
 pub mod document_link;
 #[cfg(any(feature = "ui", feature = "host"))]

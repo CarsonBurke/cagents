@@ -3,6 +3,7 @@
 //! descriptor for the database or its shared memory can release them. Keep
 //! that descriptor in the helper from open through close, even for aliases.
 
+use crate::digest::hex;
 use crate::{
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
     fs_safety::{self, FileRevision, ResolveError, Root},
@@ -612,7 +613,7 @@ fn digest_versioned(
     }
     check_opened_version(file)?;
     file.rewind()?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex(&hasher.finalize()))
 }
 
 fn content_identity(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
@@ -656,6 +657,7 @@ fn read_chunk_versioned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digest::sha256_hex;
     use std::{
         fs,
         os::unix::{ffi::OsStringExt, fs::symlink},
@@ -842,7 +844,7 @@ mod tests {
 
             let mut file = Reader::open(&directory.path().join(name)).unwrap();
             let digest = file.digest().unwrap();
-            assert_eq!(digest, format!("{:x}", sha2::Sha256::digest(&copy)));
+            assert_eq!(digest, sha256_hex(&copy));
             let chunk = file.read_chunk(0, copy.len().min(64) as u32).unwrap();
             assert_eq!(chunk, copy[..chunk.len()]);
             drop(file);
@@ -863,7 +865,7 @@ mod tests {
 
         let mut reader = Reader::open_nonblocking(&path).unwrap();
         assert_eq!(reader.info.bytes, payload.len() as u64);
-        let expected_digest = format!("{:x}", sha2::Sha256::digest(&payload));
+        let expected_digest = sha256_hex(&payload);
         assert_eq!(reader.digest().unwrap(), expected_digest);
 
         let mut reassembled = Vec::with_capacity(payload.len());
@@ -886,7 +888,7 @@ mod tests {
         fs::write(&path, original).unwrap();
 
         let mut reader = Reader::open_nonblocking(&path).unwrap();
-        let expected = format!("{:x}", sha2::Sha256::digest(original));
+        let expected = sha256_hex(original);
         assert_eq!(reader.digest().unwrap(), expected);
 
         // Atomic replacement swaps the directory entry to a new inode and
@@ -905,10 +907,7 @@ mod tests {
         // WouldBlock rather than serving mismatched bytes.
         let mut live = Reader::open_nonblocking(&path).unwrap();
         assert_eq!(live.info.bytes, 8);
-        assert_eq!(
-            live.digest().unwrap(),
-            format!("{:x}", sha2::Sha256::digest(b"replaced"))
-        );
+        assert_eq!(live.digest().unwrap(), sha256_hex(b"replaced"));
         fs::write(&path, b"mutated-in-place").unwrap();
         let error = live.read_chunk(0, 8).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);

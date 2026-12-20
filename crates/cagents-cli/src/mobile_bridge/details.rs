@@ -1,4 +1,5 @@
 //! On-demand access to content owned by a watched transcript.
+use cagents::digest::hex;
 use std::{
     io::Cursor,
     path::PathBuf,
@@ -103,7 +104,7 @@ impl Scope {
         hash.update((item.len() as u64).to_le_bytes());
         hash.update(item.as_bytes());
         hash.update(path.as_bytes());
-        format!("{:x}", hash.finalize())
+        hex(&hash.finalize())
     }
 }
 

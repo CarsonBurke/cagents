@@ -3,6 +3,7 @@ use super::floor_display::{StopList, chat_item_with_state, terminal_item};
 use super::in_flight::{Fate, InFlight, Outcome, ResumePoint};
 use super::*;
 use crate::control::ChatCloseError;
+use crate::digest::sha256_hex;
 use crate::model::TerminalId;
 use crate::terminal_ipc::{ShutdownCapability, ShutdownOutcome, TerminalDescriptor};
 use crate::upgrade::handoff::{UnattachedDisposition, UnattachedSummary};
@@ -222,7 +223,7 @@ fn stop_list(
             String::new()
         } else {
             let encoded = serde_json::to_vec(&tasks).map_err(UpdateError::from)?;
-            format!("{:x}", Sha256::digest(encoded))
+            sha256_hex(encoded)
         };
         (tasks.len() as u64, identity)
     };
@@ -266,7 +267,7 @@ fn descriptor_impact<T: Serialize>(
         id,
         kind,
         title: title.into(),
-        identity: format!("{:x}", Sha256::digest(serde_json::to_vec(descriptor)?)),
+        identity: sha256_hex(serde_json::to_vec(descriptor)?),
         disposition: impact::Disposition::Blocked,
         reason: "".into(),
         paired_input_pending: false,

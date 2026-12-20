@@ -1996,6 +1996,7 @@ mod tests {
     #[test]
     #[ignore = "opt-in transcript measurement"]
     fn measure_rollout_page() {
+        use crate::digest::sha256_hex;
         use std::{fs, io::Write as _, path::Path, time::Instant};
 
         fn metric(path: &str, key: &str) -> u64 {
@@ -2053,10 +2054,9 @@ mod tests {
         let took = start.elapsed();
         let read_bytes = metric("/proc/self/io", "rchar:") - io_before;
         let rss_kib = metric("/proc/self/status", "VmHWM:");
-        use sha2::{Digest as _, Sha256};
-        let page_hash = Sha256::digest(serde_json::to_vec(&result).unwrap());
+        let page_hash = sha256_hex(serde_json::to_vec(&result).unwrap());
         println!(
-            "{scenario}: {took:?}, rchar delta {read_bytes}, peak RSS {rss_kib} KiB, page SHA-256 {page_hash:x}"
+            "{scenario}: {took:?}, rchar delta {read_bytes}, peak RSS {rss_kib} KiB, page SHA-256 {page_hash}"
         );
     }
 

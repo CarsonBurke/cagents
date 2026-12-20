@@ -1,3 +1,4 @@
+use crate::digest::{DigestWriter, hex};
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -168,9 +169,9 @@ pub(super) fn verify_file(file: &Path, size: u64, checksum: &str) -> io::Result<
     if file.metadata()?.len() != size {
         return Ok(false);
     }
-    let mut digest = Sha256::new();
+    let mut digest = DigestWriter(Sha256::new());
     let found = io::copy(&mut file, &mut digest)?;
-    Ok(found == size && format!("{:x}", digest.finalize()).eq_ignore_ascii_case(checksum))
+    Ok(found == size && hex(&digest.0.finalize()).eq_ignore_ascii_case(checksum))
 }
 
 #[derive(Deserialize)]

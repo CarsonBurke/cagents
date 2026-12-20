@@ -10,9 +10,9 @@ use super::observed_at;
 use crate::chat::{
     Command, CommandAction, Event, Item, ItemContent, Phase, Role, ToolSettlementDetail, ToolStatus,
 };
+use crate::digest::sha256_hex;
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -628,11 +628,11 @@ impl Store {
             "data:image/gif" => "gif",
             _ => return Err("Unsupported inline image format".into()),
         };
-        let digest = Sha256::digest(url.as_bytes());
+        let digest = sha256_hex(url.as_bytes());
         let path = self
             .directory
             .path
-            .join(format!("image-{digest:x}.{extension}"));
+            .join(format!("image-{digest}.{extension}"));
         if !path.exists() {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)

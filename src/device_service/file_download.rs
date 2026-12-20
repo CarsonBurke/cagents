@@ -760,6 +760,7 @@ fn fetch_with(
     mut received: impl FnMut(u64, u64),
     mut request: impl FnMut(super::Operation) -> Result<super::Reply, String>,
 ) -> Result<PathBuf, String> {
+    use crate::digest::hex;
     use sha2::Digest;
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -840,7 +841,7 @@ fn fetch_with(
         }
     }
     let (_, sha256) = whole.expect("a part was received");
-    if format!("{:x}", hasher.finalize()) != sha256 {
+    if hex(&hasher.finalize()) != sha256 {
         return Err(format!("{name} changed on its way here. Open it again."));
     }
     if let Some(file) = partial_file.take() {
@@ -907,11 +908,11 @@ pub fn fetch(
 mod tests {
     use super::{serve::*, *};
     use crate::device_service::{Operation, Reply};
+    use crate::digest::sha256_hex;
     use std::path::Path;
 
     fn digest(bytes: &[u8]) -> String {
-        use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(bytes))
+        sha256_hex(bytes)
     }
 
     fn with_local<T>(test: impl FnOnce(&Path) -> T) -> T {

@@ -2,11 +2,11 @@
 //! A caller retries its original request, independent of later GitHub data,
 //! project defaults, provider selection, or changes to the saved command.
 
+use crate::digest::sha256_hex;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{Registry, commands::require_command_revision, repository_key};
@@ -421,7 +421,7 @@ fn subject_key(
     // Run input is validated against the command definition before admission.
     // A label requires input, and commands without a label take none.
     match request.input.as_deref() {
-        Some(input) => Ok(format!("input:{:x}:{subject}", Sha256::digest(input))),
+        Some(input) => Ok(format!("input:{}:{subject}", sha256_hex(input))),
         None => Ok(subject),
     }
 }

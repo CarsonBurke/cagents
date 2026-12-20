@@ -47,5 +47,5 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
-ed25519-dalek = { workspace = true, features = ["std"] }
+ed25519-dalek.workspace = true
 postcard = { workspace = true, features = ["use-std"] }

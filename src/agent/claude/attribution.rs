@@ -2,6 +2,7 @@
 //! request it writes credits the account the person chose. Terminal recovery
 //! and native chat both apply it.
 use crate::agent::Provider;
+use crate::digest::sha256_hex;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -36,8 +37,7 @@ pub const MAX_INLINE_ATTRIBUTION: usize = 4 * 1024;
 const MAX_SETTINGS_FILE: u64 = 2 * 1024 * 1024;
 
 fn attribution_filename(settings: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!(".claude-attribution-{:x}.json", Sha256::digest(settings))
+    format!(".claude-attribution-{}.json", sha256_hex(settings))
 }
 
 fn write_attribution_file(directory: &Path, settings: &str) -> std::io::Result<String> {

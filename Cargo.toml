@@ -25,6 +25,7 @@ nonminimal_bool = "allow"
 arc-swap = "1.7"
 ashpd = { version = "0.12.3", default-features = false }
 async-channel = "2.5"
+base16ct = { version = "1.0", features = ["alloc"] }
 base64 = "0.22"
 bitflags = "2.11.0"
 blake3 = "1.8"
@@ -33,7 +34,7 @@ clap_complete = "=4.5.61"
 croner = { version = "4.0", default-features = false }
 crossbeam-channel = "0.5"
 directories = "6.0"
-ed25519-dalek = { version = "2.1", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
 foldhash = "0.2"
 getrandom = "0.4"
 glob = "0.3.4"
@@ -43,7 +44,7 @@ jiff = "0.2.35"
 libc = "0.2.189"
 memchr = "2.8"
 notify = "9"
-p256 = { version = "0.13", default-features = false }
+p256 = { version = "0.14", default-features = false }
 png = "0.18"
 postcard = { version = "1.1", default-features = false }
 pulldown-cmark = { version = "0.12.2", default-features = false }
@@ -53,7 +54,7 @@ rustix = "1.1.4"
 semver = "1.0"
 serde = "1.0"
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3.21"
 thiserror = "2.0"
 tokio = "1.47"
@@ -163,14 +164,14 @@ clap_complete.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
 # Verifies the signature on a release's metadata before an update trusts it.
-ed25519-dalek = { workspace = true, features = ["std"] }
+ed25519-dalek.workspace = true
 errno = "0.3"
 # The one-time key a phone pairs with; already in the graph through uuid.
 getrandom.workspace = true
 glob.workspace = true
 # Seals the messages the daemon delivers between sessions, so a conversation
 # can tell them apart from text that merely looks like one. Daemon only.
-hmac = { version = "0.12", optional = true }
+hmac = { version = "0.13", optional = true }
 # Finds what the daemon recognizes in a transcript it relays still encoded,
 # without decoding one that holds none. Daemon only.
 memchr = { workspace = true, optional = true }
@@ -218,11 +219,6 @@ zstd = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 # System tray over D-Bus. macOS has no tray yet.
 ksni = { version = "0.3.6", optional = true }
-
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-# Exact recovery repeatedly authenticates large executable images. This
-# version selects the arm64 SHA instructions in Rust without a C build.
-sha2-image = { package = "sha2", version = "0.11" }
 
 [dev-dependencies]
 cagents-os = { path = "crates/cagents-os", features = ["test-support"] }

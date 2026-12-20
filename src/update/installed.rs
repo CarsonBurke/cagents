@@ -285,8 +285,6 @@ fn validate_program(binary: &str, metadata: &fs::Metadata) -> Result<(), UpdateE
 }
 
 pub(super) fn digest(root: &Path, binaries: &[&str]) -> Result<String, UpdateError> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    use sha2_image::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     for &binary in binaries {

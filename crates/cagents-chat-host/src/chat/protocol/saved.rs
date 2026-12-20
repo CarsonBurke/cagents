@@ -1,4 +1,5 @@
 //! Private facts omitted from provider transcripts, stored by kind and session.
+use crate::digest::sha256_hex;
 use crate::fs_safety::{self, ResolveError, Root};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -87,7 +88,7 @@ pub(super) fn root() -> Option<PathBuf> {
 }
 
 fn file_name(identity: &str) -> String {
-    format!("{:x}.json", Sha256::digest(identity.as_bytes()))
+    format!("{}.json", sha256_hex(identity.as_bytes()))
 }
 
 fn io_error(error: ResolveError) -> io::Error {

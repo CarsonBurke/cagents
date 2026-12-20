@@ -1,5 +1,6 @@
 //! Durable evidence of the exact panes a person chose to stop for an update.
 //! It prevents orphan adoption and automatic reopening from undoing that choice.
+use crate::digest::sha256_hex;
 use crate::{
     chat::{ExitedQueue, Session},
     model::{HostSessionProof, TerminalId},
@@ -308,10 +309,9 @@ impl Record {
     }
 
     fn file_name(&self) -> Result<String, String> {
-        use sha2::{Digest, Sha256};
         Ok(format!(
-            "{:x}.json",
-            Sha256::digest(serde_json::to_vec(&self.source).map_err(|e| e.to_string())?)
+            "{}.json",
+            sha256_hex(serde_json::to_vec(&self.source).map_err(|e| e.to_string())?)
         ))
     }
 

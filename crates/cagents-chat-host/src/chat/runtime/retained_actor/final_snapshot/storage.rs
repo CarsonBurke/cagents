@@ -2,6 +2,7 @@
 //! interchange format for old helpers and stopped-store rollback.
 
 use super::{Receipt, execution_exit, path, receipt_bytes, save_with_prefix};
+use crate::digest::sha256_hex;
 use crate::{
     daemon::holder_registry::{self as registry, Kind, Record},
     model::{BootId, HostSessionProof},
@@ -31,8 +32,7 @@ struct Location {
 }
 
 fn fingerprint(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    sha256_hex(bytes)
 }
 
 fn boot_prefix(boot: &BootId) -> String {

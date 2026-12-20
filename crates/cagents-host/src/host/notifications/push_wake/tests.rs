@@ -57,7 +57,7 @@ const RECEIVER_SECRET: &str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94";
 /// What the phone reads from a wake encrypted to [`RECEIVER_SECRET`].
 fn decrypt(body: &[u8]) -> Vec<u8> {
     use aes_gcm::{Aes128Gcm, KeyInit, aead::Aead};
-    use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
 
     let receiver = p256::SecretKey::from_slice(&decode(RECEIVER_SECRET)).unwrap();
     let auth = decode("BTBZMqHH6r4Tts7J_aSIgg");
@@ -72,7 +72,7 @@ fn decrypt(body: &[u8]) -> Vec<u8> {
     );
     let info = [
         &b"WebPush: info\0"[..],
-        receiver.public_key().to_encoded_point(false).as_bytes(),
+        receiver.public_key().to_sec1_point(false).as_bytes(),
         sender,
     ]
     .concat();
