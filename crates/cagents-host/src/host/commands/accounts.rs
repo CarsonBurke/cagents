@@ -4,7 +4,7 @@ use super::super::agent_execution::account_selection::{
 };
 use crate::{
     account::{
-        AccountId,
+        AccountId, forecasts,
         routing::{self, AdmissionBlock},
     },
     agent::{self, Provider},
@@ -28,10 +28,29 @@ pub(super) fn select(
     let accounts = AccountSelection::installation().map_err(RunError::Unavailable)?;
     let mut routing = Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
-    let (spec, decision) = select_from(definition, target, ceiling, override_account, &accounts)?;
+    let Selection {
+        spec,
+        decision,
+        forecast,
+    } = select_from(definition, target, ceiling, override_account, &accounts)?;
     let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
-    let reservation = routing.reserve(&account, accounts.proposal().autonomous, accounts.now());
+    let reservation = routing.reserve(
+        &account,
+        accounts.proposal().autonomous,
+        accounts.now(),
+        forecast,
+    );
     Ok((spec, decision, reservation))
+}
+
+/// The command's launch settings and account, and how they were chosen.
+#[derive(Debug, PartialEq)]
+struct Selection {
+    /// Names the chosen account.
+    spec: Spec,
+    decision: RoutingDecision,
+    /// What automatic routing expected of the accounts it compared.
+    forecast: Option<forecasts::Decision>,
 }
 
 fn select_from(
@@ -40,7 +59,7 @@ fn select_from(
     ceiling: Option<&Ceiling>,
     override_account: Option<&AccountId>,
     accounts: &AccountSelection,
-) -> Result<(Spec, RoutingDecision), RunError> {
+) -> Result<Selection, RunError> {
     if let Some(account) = override_account {
         account
             .as_str()
@@ -92,7 +111,12 @@ fn select_from(
         };
         for id in candidates {
             spec.account = id.cloned();
-            let Ok(routing::Selected { account, score }) = accounts.select_scored(&spec) else {
+            let Ok(routing::Selected {
+                account,
+                score,
+                decision: forecast,
+            }) = accounts.select_scored(&spec)
+            else {
                 refusals.push(
                     provider,
                     spec.account.clone(),
@@ -125,7 +149,11 @@ fn select_from(
                         },
                         refused: refusals.candidates,
                     };
-                    return Ok((spec, decision));
+                    return Ok(Selection {
+                        spec,
+                        decision,
+                        forecast,
+                    });
                 }
             };
             let reason = match block {
@@ -334,7 +362,8 @@ mod tests {
         );
         definition.variants[1].reasoning_effort = Some("medium".into());
         let accounts = AccountSelection::load(store, None, Some(cache), NOW).unwrap();
-        let (spec, decision) = select_from(&definition, &target, None, None, &accounts).unwrap();
+        let Selection { spec, decision, .. } =
+            select_from(&definition, &target, None, None, &accounts).unwrap();
         assert_eq!(spec.provider, Provider::Codex);
         assert_eq!(spec.account, Some(codex.id()));
         assert_eq!(decision.account, codex.id());
@@ -368,6 +397,67 @@ mod tests {
                 account: Some(claude.id()),
             })
         );
+    }
+
+    #[test]
+    fn automatic_routing_among_measured_accounts_carries_its_forecast() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let store = registry::Store::at(fixture.path().join("registry"));
+        let cache = cache::Cache::at(fixture.path().join("cache"));
+        let accounts: Vec<Account> = (1..=2)
+            .map(|key| linked(&store, fixture.path(), Provider::Codex, key))
+            .collect();
+        for (index, account) in accounts.iter().enumerate() {
+            cache
+                .store(
+                    &account.cache_key().unwrap(),
+                    cache::Entry {
+                        identity: Some(crate::account::Identity {
+                            email: Some(format!("{index}@example.invalid")),
+                            ..Default::default()
+                        }),
+                        snapshot: UsageSnapshot {
+                            windows: vec![UsageWindow {
+                                key: "weekly".into(),
+                                kind: WindowKind::Weekly,
+                                label: "Weekly".into(),
+                                used: 0.3 + 0.2 * index as f32,
+                                resets_at: Some((NOW / 1_000 + 86_400) as i64),
+                                span_secs: Some(7 * 86_400),
+                                binding: false,
+                            }],
+                            ..UsageSnapshot::state(UsageStatus::Ok, "", NOW)
+                        },
+                        inventory_observed_at: None,
+                    },
+                )
+                .unwrap();
+        }
+        let selection = AccountSelection::load(store, None, Some(cache), NOW).unwrap();
+        let definition = definition(vec![variant(Provider::Codex, None)], Accounts::Auto);
+        let Selection { spec, forecast, .. } =
+            select_from(&definition, &target(), None, None, &selection).unwrap();
+        let forecast = forecast.expect("routed among measured accounts");
+        let keys = |chosen: bool| {
+            forecast
+                .accounts
+                .iter()
+                .filter(|prediction| prediction.chosen == chosen)
+                .map(|prediction| prediction.key.clone())
+                .collect::<Vec<_>>()
+        };
+        let chosen = accounts
+            .iter()
+            .find(|account| Some(account.id()) == spec.account)
+            .unwrap();
+        assert_eq!(keys(true), [chosen.cache_key().unwrap()]);
+        assert_eq!(keys(false).len(), 1);
+
+        // An account named by the caller is not routed, and forecasts nothing.
+        let forced = accounts[0].id();
+        let Selection { forecast, .. } =
+            select_from(&definition, &target(), None, Some(&forced), &selection).unwrap();
+        assert_eq!(forecast, None);
     }
 
     #[test]
@@ -419,7 +509,7 @@ mod tests {
             })
         );
         let forced = codex.id();
-        let (spec, decision) =
+        let Selection { spec, decision, .. } =
             select_from(&definition, &target(), None, Some(&forced), &accounts).unwrap();
         assert_eq!(spec.account.as_ref(), Some(&forced));
         assert_eq!(decision.account, forced);
@@ -430,7 +520,8 @@ mod tests {
             select_from(&definition, &target(), None, Some(&outside_pin), &accounts),
             Err(RunError::NoEligibleAccount { earliest: None })
         );
-        let (spec, _) = select_from(&definition, &target(), None, None, &stale).unwrap();
+        let Selection { spec, .. } =
+            select_from(&definition, &target(), None, None, &stale).unwrap();
         assert_eq!(
             spec.account,
             Some(claude.id()),
@@ -438,7 +529,8 @@ mod tests {
         );
 
         definition.accounts = Accounts::Pinned(vec![codex.id(), omitted.id()]);
-        let (spec, _) = select_from(&definition, &target(), None, None, &accounts).unwrap();
+        let Selection { spec, .. } =
+            select_from(&definition, &target(), None, None, &accounts).unwrap();
         assert_eq!(spec.account, Some(omitted.id()));
         definition.accounts = Accounts::Pinned(vec![
             "claude/00000000-0000-0000-0000-000000000004"
@@ -464,7 +556,7 @@ mod tests {
             Accounts::Auto,
         );
         let ceiling = Ceiling::confirmed(Provider::Claude, Some("default"));
-        let (spec, decision) =
+        let Selection { spec, decision, .. } =
             select_from(&definition, &target(), Some(&ceiling), None, &accounts).unwrap();
         assert_eq!(spec.provider, Provider::Muse);
         assert_eq!(
@@ -494,7 +586,8 @@ mod tests {
             select_from(&definition, &target(), Some(&ceiling), None, &accounts),
             Err(RunError::PermissionDenied(_))
         ));
-        let (spec, _) = select_from(&definition, &target(), None, None, &accounts).unwrap();
+        let Selection { spec, .. } =
+            select_from(&definition, &target(), None, None, &accounts).unwrap();
         assert_eq!(spec.permission_mode.as_deref(), Some("bypassPermissions"));
     }
 

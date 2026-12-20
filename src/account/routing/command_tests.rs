@@ -1181,3 +1181,42 @@ fn only_windows_every_conversation_draws_on_take_learned_rates() {
     };
     assert!(!whole_account(Provider::Codex, None, &scoped));
 }
+
+#[test]
+fn a_capacity_score_forecasts_every_window_that_binds_the_account() {
+    let claude = Account::system(Provider::Claude).id();
+    let usage = reading([
+        window(WindowKind::Session, 0.4, Some(3 * HOUR)),
+        window(WindowKind::Weekly, 0.2, Some(4 * DAY)),
+    ]);
+    let sessions = busy(2);
+    let accounts = [CommandAccount {
+        sessions: &sessions,
+        ..account(&claude, Provider::Claude, Some(&usage))
+    }];
+    let decision = route(&[variant(Provider::Claude)], &accounts, None, NOW);
+    let forecasts = &capacity(&decision).forecasts;
+    assert_eq!(
+        forecasts
+            .iter()
+            .map(|forecast| (forecast.key.as_str(), forecast.window))
+            .collect::<Vec<_>>(),
+        [
+            ("5-hour", ScoredWindow::Session),
+            ("Weekly", ScoredWindow::Weekly)
+        ]
+    );
+    let session = &forecasts[0];
+    assert_eq!(session.remaining_ppm, 600_000);
+    assert_eq!(session.observed_at, NOW);
+    assert_eq!(session.reset_ms, Some(NOW + 3 * HOUR * 1_000));
+    // The two conversations already working spend something; the proposed
+    // one adds to it.
+    assert!(session.committed.mean_ppm > 0, "{session:?}");
+    assert!(
+        session.with_proposed.mean_ppm > session.committed.mean_ppm,
+        "{session:?}"
+    );
+    assert!(session.with_proposed.sd_ppm >= session.committed.sd_ppm);
+    assert_eq!(session.span_ms, 5 * HOUR * 1_000);
+}

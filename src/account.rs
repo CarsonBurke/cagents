@@ -29,6 +29,7 @@ pub mod cache;
 pub mod capacity;
 pub mod claude;
 pub mod codex;
+pub mod forecasts;
 #[cfg(feature = "host")]
 pub mod handoff;
 pub mod history;

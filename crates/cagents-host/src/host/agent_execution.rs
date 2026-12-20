@@ -484,9 +484,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
-    let account = accounts.select(&selected).map_err(invalid)?;
-    let (account, routing) = if let Some(refresh) =
-        accounts.prepare_routing_refresh(host, &selected, &account)
+    let routed = accounts.select_scored(&selected).map_err(invalid)?;
+    let (routed, routing) = if let Some(refresh) =
+        accounts.prepare_routing_refresh(host, &selected, &routed.account)
     {
         // Other launches may route while the provider is read.
         drop(routing);
@@ -519,15 +519,21 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         }
         let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
         let mut routing = account_selection::Routing::lock(&reservations);
-        let account = installation
+        let routed = installation
             .with_load(host, &mut routing)
-            .select(&selected)
+            .select_scored(&selected)
             .map_err(invalid)?;
-        (account, routing)
+        (routed, routing)
     } else {
-        (account, routing)
+        (routed, routing)
     };
-    let reservation = routing.reserve(&account, accounts.proposal().autonomous, accounts.now());
+    let account = routed.account;
+    let reservation = routing.reserve(
+        &account,
+        accounts.proposal().autonomous,
+        accounts.now(),
+        routed.decision,
+    );
     selected.account = Some(account.id());
     let accepted = execution_registry
         .lock()
@@ -1325,14 +1331,14 @@ fn dispatch_accepted_with_options(
     directory: Option<Arc<std::fs::File>>,
     inherit_sandbox: bool,
 ) -> Result<(), String> {
-    let registry =
-        registry(host).inspect_err(|_| account_selection::release_run(host, accepted.run.id))?;
+    let registry = registry(host)
+        .inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))?;
     let claimed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .claim_agent_dispatch(&accepted, now());
-    if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id))? {
-        account_selection::release_run(host, accepted.run.id);
+    if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))? {
+        account_selection::release_run(host, accepted.run.id, false);
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
@@ -1348,13 +1354,13 @@ fn dispatch_accepted_with_options(
             let dispatched = dispatch(&worker, &accepted, directory, inherit_sandbox);
             // The conversation is hosted and counts for itself now, or it
             // never started.
-            account_selection::release_run(&worker, run);
+            account_selection::release_run(&worker, run, dispatched.is_ok());
             if let Err((state, diagnostic)) = dispatched {
                 finish_failure(&worker, run, state, diagnostic);
             }
         })
         .map_err(|error| {
-            account_selection::release_run(host, run);
+            account_selection::release_run(host, run, false);
             // No worker exists, so no provider could have received this run.
             let message = format!("Cannot create the agent dispatch worker: {error}");
             if finish_failure_registry(&registry, run, State::Failed, message.clone()) {

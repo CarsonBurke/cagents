@@ -112,6 +112,9 @@ pub struct CapacityScore {
     /// Conversation-hours of stalls the conversation is expected to add, in
     /// thousandths.
     pub added_disruption_millihours: u32,
+    /// What the model expects of each window that binds the account, for
+    /// scoring against what follows.
+    pub forecasts: Vec<super::forecasts::WindowForecast>,
 }
 
 impl CapacityScore {
@@ -127,6 +130,23 @@ impl CapacityScore {
         let budget = index_of(outlook.budget()?)?;
         let binding = index_of(outlook.binding()?)?;
         let budget_outlook = &outlook.windows[budget];
+        // In a fixed order, so the score doesn't depend on the order the
+        // provider reported its windows in.
+        let mut forecasts: Vec<_> = windows
+            .iter()
+            .zip(&outlook.windows)
+            .map(|(window, outlook)| super::forecasts::WindowForecast {
+                key: window.key.clone(),
+                window: window.kind,
+                span_ms: window.span_ms,
+                remaining_ppm: super::forecasts::ppm(outlook.remaining),
+                observed_at: window.observed_at,
+                reset_ms: window.reset_ms,
+                committed: super::forecasts::Moments::new(outlook.committed),
+                with_proposed: super::forecasts::Moments::new(outlook.with_proposed),
+            })
+            .collect();
+        forecasts.sort_by(|left, right| left.key.cmp(&right.key));
         Some(Self {
             window: windows[budget].kind,
             remaining_basis_points: fraction(budget_outlook.remaining),
@@ -142,6 +162,7 @@ impl CapacityScore {
             added_disruption_millihours: (outlook.added_disruption() * 1e3)
                 .round()
                 .clamp(0.0, f64::from(u32::MAX)) as u32,
+            forecasts,
         })
     }
 
@@ -191,7 +212,11 @@ fn rank(basis: &RoutingBasis) -> (u8, (bool, i64, i32)) {
 
 /// One window that binds a candidate, as the capacity model sees it.
 struct ScoredCapacity {
+    /// The provider's key for the window.
+    key: String,
     kind: ScoredWindow,
+    /// Unix milliseconds of the reading the window's figures come from.
+    observed_at: u64,
     reset_ms: Option<u64>,
     span_ms: u64,
 }
@@ -484,8 +509,11 @@ fn command_basis(
         else {
             continue;
         };
+        let observed_at = snapshot.window_observed_at(window);
         scored.push(ScoredCapacity {
+            key: window.key.clone(),
             kind: scored_window,
+            observed_at,
             reset_ms,
             span_ms,
         });
@@ -498,7 +526,7 @@ fn command_basis(
             .and_then(|evidence| evidence.get(&window.key));
         modeled.push(capacity::Window {
             remaining: f64::from(window.left()),
-            observed_at: snapshot.window_observed_at(window),
+            observed_at,
             reset_ms,
             span_ms,
             rate: learned.map_or(prior, |evidence| evidence.rate(prior)),
@@ -1026,6 +1054,7 @@ pub fn select_cached<'e>(
     let unrouted = |account| Selected {
         account,
         score: None,
+        decision: None,
     };
     let provider = preferred.provider;
     let pool = match (provider, model) {
@@ -1141,12 +1170,32 @@ pub fn select_cached<'e>(
     let Some(index) = ids.iter().position(|id| *id == chosen.account) else {
         return unrouted(preferred);
     };
+    let predictions: Vec<super::forecasts::Prediction> = evaluation
+        .candidates
+        .iter()
+        .filter_map(|candidate| {
+            let Ok(RoutingBasis::Capacity(score)) = &candidate.outcome else {
+                return None;
+            };
+            let at = ids.iter().position(|id| *id == candidate.account)?;
+            Some(super::forecasts::Prediction {
+                key: candidates[at].cache_key()?,
+                chosen: at == index,
+                windows: score.forecasts.clone(),
+            })
+        })
+        .collect();
     Selected {
         account: candidates[index].clone(),
         score: match &chosen.outcome {
             Ok(RoutingBasis::Capacity(score)) => Some(score.clone()),
             _ => None,
         },
+        decision: (!predictions.is_empty()).then_some(super::forecasts::Decision {
+            at: now,
+            autonomous: proposal.autonomous,
+            accounts: predictions,
+        }),
     }
 }
 
@@ -1157,6 +1206,10 @@ pub fn select_cached<'e>(
 pub struct Selected {
     pub account: super::Account,
     pub score: Option<CapacityScore>,
+    /// What the capacity model expected of each measured account it
+    /// compared, where it compared any, to be recorded if the launch goes
+    /// ahead.
+    pub decision: Option<super::forecasts::Decision>,
 }
 
 #[derive(Clone, Copy)]

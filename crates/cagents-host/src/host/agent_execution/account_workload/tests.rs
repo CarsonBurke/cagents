@@ -154,3 +154,34 @@ fn conversations_without_an_account_count_for_none_and_unknown_ones_are_looked_u
     assert_eq!(sampler.known_account(keyless), Some(Resolved::None));
     assert_eq!(sampler.known_account(unread), None);
 }
+
+#[test]
+fn routing_decisions_are_written_in_batches_and_when_stopping() {
+    let decision = |at| Decision {
+        at,
+        autonomous: false,
+        accounts: Vec::new(),
+    };
+    let mut queue = Decisions::default();
+    assert!(queue.take_due(T, true).is_empty());
+    queue.push(decision(T));
+    // Not yet due: one decision, briefly waiting.
+    assert!(queue.take_due(T + TICK_MS, false).is_empty());
+    assert_eq!(queue.take_due(T + TICK_MS, true).len(), 1);
+    // Due once the oldest has waited long enough.
+    queue.push(decision(T));
+    queue.push(decision(T + DECISIONS_FLUSH_MS));
+    assert_eq!(queue.take_due(T + DECISIONS_FLUSH_MS, false).len(), 2);
+    // Or once there are enough of them.
+    for _ in 0..DECISIONS_BATCH {
+        queue.push(decision(T));
+    }
+    assert_eq!(queue.take_due(T, false).len(), DECISIONS_BATCH);
+    // Nothing writing them keeps the newest.
+    for index in 0..2 * MAX_QUEUED_DECISIONS as u64 {
+        queue.push(decision(T + index));
+    }
+    let kept = queue.take_due(T, true);
+    assert_eq!(kept.len(), MAX_QUEUED_DECISIONS);
+    assert_eq!(kept[0].at, T + MAX_QUEUED_DECISIONS as u64);
+}
