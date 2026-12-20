@@ -927,7 +927,10 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                 .unwrap()
                 .unwrap();
             let prompts = std::fs::read_to_string(root.join("prompts")).unwrap();
-            assert!(!handle.release_run(&host, &firing, 10_000).unwrap());
+            assert!(
+                !handle.release_run(&host, &firing, 10_000).unwrap(),
+                "busy cleanup released the held run {mode:?}"
+            );
             // Each failure prints the automation: its `blocked` diagnostic
             // names the cleanup error that paused it (#7853).
             let retained = registry.lock().unwrap().automation(automation.id).unwrap();
@@ -958,14 +961,20 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                 )
                 .unwrap();
             assert_eq!(overlap.firing.skip, Some(SkipReason::Overlap));
-            assert!(overlap.accepted.is_none());
+            assert!(
+                overlap.accepted.is_none(),
+                "overlapping firing started a run {mode:?}"
+            );
             if pause {
                 registry
                     .lock()
                     .unwrap()
                     .set_automation_enabled(enabled.id, enabled.revision, None, false, 310)
                     .unwrap();
-                assert!(!handle.release_run(&host, &firing, 10_001).unwrap());
+                assert!(
+                    !handle.release_run(&host, &firing, 10_001).unwrap(),
+                    "paused busy cleanup released the held run {mode:?}"
+                );
                 let paused = registry.lock().unwrap().automation(enabled.id).unwrap();
                 assert!(
                     !paused.enabled,
@@ -999,7 +1008,10 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                 .automation_firing(firing.id)
                 .unwrap();
             assert_eq!(history.state, FiringState::Failed);
-            assert!(!history.release_pending);
+            assert!(
+                !history.release_pending,
+                "released firing still pending {mode:?}: {history:?}"
+            );
             assert_eq!(
                 std::fs::read_to_string(root.join("prompts")).unwrap(),
                 prompts
