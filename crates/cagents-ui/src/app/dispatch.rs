@@ -2498,8 +2498,7 @@ impl Cagents {
                     Task::batch([promoted, self.open_link(url), reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
-                    self.status =
-                        Some(PullRequestNotSent::Refused(failure.to_string()).notice());
+                    self.status = Some(super::pull_request_cards::not_created_notice(&failure));
                     self.restore_pull_request_dialog(*dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {

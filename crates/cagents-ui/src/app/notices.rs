@@ -102,6 +102,9 @@ pub(super) enum NoticeKey {
     /// The pane closing, or its terminal starting or reconnecting, withdraws
     /// it.
     Terminal(CardId, TerminalTopic),
+    /// Several terminals the last terminal theme didn't reach. The next
+    /// theme applied replaces it.
+    TerminalThemes,
     /// Unloading this pane while it was out of view, which failed. A later
     /// unload, or the pane closing, withdraws it.
     PaneUnload(CardId),

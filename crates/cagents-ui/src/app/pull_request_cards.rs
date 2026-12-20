@@ -610,12 +610,25 @@ impl PullRequestNotSent {
                 cause,
             ),
             Self::DeviceOutdated(device) => {
-                let device = device.as_deref().unwrap_or("This device");
+                let device = device.as_deref().unwrap_or("The device this project is on");
                 TransientNotice::error(format!(
                     "{device} has an older cagents that can't create pull requests from here. Update it, then try again."
                 ))
             }
         }
+    }
+}
+
+/// What `gh` said when it created no pull request. Exit status 4 is how it
+/// says it isn't signed in, which only signing in fixes.
+pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> TransientNotice {
+    if failure.exit_code == Some(4) {
+        TransientNotice::failure(
+            "Couldn't create the pull request because the GitHub CLI isn't signed in. Run gh auth login, then try again. Your title and description are kept.",
+            failure,
+        )
+    } else {
+        PullRequestNotSent::Refused(failure.to_string()).notice()
     }
 }
 
@@ -707,10 +720,34 @@ mod tests {
         );
         assert_eq!(refused.details.as_deref(), Some("rate limited until 12:00"));
 
+        let mut signed_out = crate::process::process_failure(
+            &crate::process::CommandSpec::new("gh"),
+            crate::process::ProcessFailureKind::Exit,
+            "authentication required",
+            true,
+        );
+        signed_out.exit_code = Some(4);
+        let signed_out = not_created_notice(&signed_out);
+        assert!(
+            signed_out.message.contains("Run gh auth login"),
+            "{}",
+            signed_out.message
+        );
+        assert!(
+            !not_created_notice(&crate::process::process_failure(
+                &crate::process::CommandSpec::new("gh"),
+                crate::process::ProcessFailureKind::Spawn,
+                "gh not found",
+                false,
+            ))
+            .message
+            .contains("gh auth login")
+        );
+
         let outdated = PullRequestNotSent::DeviceOutdated(None).notice();
         assert_eq!(
             outdated.message,
-            "This device has an older cagents that can't create pull requests from here. Update it, then try again."
+            "The device this project is on has an older cagents that can't create pull requests from here. Update it, then try again."
         );
     }
 }

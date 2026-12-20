@@ -440,8 +440,8 @@ mod tests {
     }
 
     /// A pane that couldn't unload keeps its own report, which neither
-    /// replaces nor is replaced by its terminal's, and closing the pane
-    /// withdraws it.
+    /// replaces nor is replaced by its terminal's. Showing the pane again or
+    /// closing it withdraws it.
     #[test]
     fn a_failed_unload_has_its_own_report() {
         let mut app = super::super::tests::context_inspector_test_app(false);
@@ -465,6 +465,23 @@ mod tests {
         app.resolve_notice(NoticeKey::PaneUnload(card));
         assert!(!app.notices.has(NoticeKey::PaneUnload(card)));
         assert!(app.notices.has(key(card, TerminalTopic::Runtime)));
+
+        // Shown again, the pane is meant to stay loaded.
+        let shown = app.unload_failed_notice(card, "busy".into());
+        app.notices.record(shown);
+        drop(app.apply_viewport(
+            ViewportUpdate {
+                offset_changed: false,
+                transitions: vec![VisibilityTransition {
+                    id: card,
+                    from: VisibilityClass::Offscreen,
+                    to: VisibilityClass::Visible,
+                }],
+            },
+            false,
+            DurableChange::None,
+        ));
+        assert!(!app.notices.has(NoticeKey::PaneUnload(card)));
 
         let again = app.unload_failed_notice(card, "busy".into());
         app.notices.record(again);

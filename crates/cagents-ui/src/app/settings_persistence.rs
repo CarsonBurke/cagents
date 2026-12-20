@@ -479,26 +479,27 @@ impl Cagents {
     pub(super) fn apply_terminal_theme(&mut self, theme: crate::terminal::TerminalTheme) {
         let minimum_contrast = self.settings.terminal_minimum_contrast;
         // One report however many terminals refused it, naming the pane
-        // when only one did.
-        let mut refused = None;
-        let mut count = 0_usize;
-        let mut applied = Vec::new();
+        // when only one did. This pass's outcome replaces every earlier
+        // report: a pane it reached is fine, and the panes it didn't are
+        // named again, or summed up, below.
+        let mut refused = Vec::new();
+        let mut first_error = None;
         for (card, runtime) in &self.cards {
             if let CardRuntime::Terminal(surface) = runtime {
-                match surface.set_theme(theme, minimum_contrast) {
-                    Ok(()) => applied.push(*card),
-                    Err(error) => {
-                        count += 1;
-                        refused.get_or_insert((*card, error));
-                    }
+                self.notices
+                    .resolve(NoticeKey::Terminal(*card, TerminalTopic::Theme));
+                if let Err(error) = surface.set_theme(theme, minimum_contrast) {
+                    refused.push(*card);
+                    first_error.get_or_insert(error);
                 }
             }
         }
-        for card in applied {
-            self.resolve_notice(NoticeKey::Terminal(card, TerminalTopic::Theme));
-        }
-        if let Some((card, error)) = refused {
-            let pane = (count == 1).then(|| (card, self.terminal_notice_pane(card)));
+        self.resolve_notice(NoticeKey::TerminalThemes);
+        if let Some(error) = first_error {
+            let pane = match refused.as_slice() {
+                [card] => Some((*card, self.terminal_notice_pane(*card))),
+                _ => None,
+            };
             self.status = Some(terminal_theme_failure(
                 pane.as_ref().map(|(card, pane)| (*card, pane.as_str())),
                 error,
@@ -1012,7 +1013,8 @@ impl Cagents {
 /// A terminal theme that didn't reach one pane, named with its card, or some
 /// terminals when it is `None`. The terminal keeps the colors it had. A
 /// single pane's report is filed under it, so the theme reaching it later, or
-/// the pane closing, withdraws it.
+/// the pane closing, withdraws it; the summary of several is filed under
+/// [`NoticeKey::TerminalThemes`], which the next theme applied replaces.
 pub(super) fn terminal_theme_failure(
     pane: Option<(CardId, &str)>,
     cause: impl std::fmt::Display,
@@ -1025,10 +1027,10 @@ pub(super) fn terminal_theme_failure(
         format!("Couldn't apply the terminal theme to {subject}, so {outcome}."),
         cause,
     );
-    match pane {
-        Some((card, _)) => notice.with_key(NoticeKey::Terminal(card, TerminalTopic::Theme)),
-        None => notice,
-    }
+    notice.with_key(match pane {
+        Some((card, _)) => NoticeKey::Terminal(card, TerminalTopic::Theme),
+        None => NoticeKey::TerminalThemes,
+    })
 }
 
 #[cfg(test)]
@@ -1054,11 +1056,13 @@ mod tests {
             notice.details.as_deref(),
             Some("terminal worker has closed")
         );
+        let several = terminal_theme_failure(None, "x");
         assert!(
-            terminal_theme_failure(None, "x")
+            several
                 .message
                 .contains("some terminals, so they keep their previous colors")
         );
+        assert_eq!(several.key, Some(NoticeKey::TerminalThemes));
     }
 
     #[test]

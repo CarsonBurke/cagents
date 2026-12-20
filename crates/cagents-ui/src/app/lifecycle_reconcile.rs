@@ -234,6 +234,11 @@ impl Cagents {
         for transition in update.transitions {
             tracing::debug!(target: "cagents::pane_open", stage = "visibility", card = ?transition.id, to = ?transition.to);
             self.set_exposure(transition.id, transition.to.into());
+            // A pane back in view is meant to stay loaded, so failing to
+            // unload it while it was away no longer matters.
+            if transition.to == VisibilityClass::Visible {
+                self.resolve_notice(NoticeKey::PaneUnload(transition.id));
+            }
             // Whether an unreachable agent still runs can change while its
             // card is out of sight, so it is asked again whenever it is shown.
             if transition.to == VisibilityClass::Visible
@@ -679,6 +684,7 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hydration_finished(card, epoch, Ok(()));
                             self.set_residency(card, Residency::Hot);
+                            self.resolve_notice(NoticeKey::PaneUnload(card));
                             tasks.push(self.resume_lsp_document(card));
                             schedule_sweep |= offscreen_hot(&self.lifecycle, card);
                         }
