@@ -324,14 +324,18 @@ pub fn now_ms() -> u64 {
         })
 }
 
-/// `reason` as a sentence, ending in a full stop.
+/// `reason` as a sentence: capitalized, ending in a full stop.
 fn sentence(reason: &str) -> String {
     let reason = reason.trim();
-    if reason.ends_with(['.', '!', '?']) {
-        reason.to_owned()
-    } else {
-        format!("{reason}.")
+    let mut chars = reason.chars();
+    let mut sentence: String = chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    if !sentence.ends_with(['.', '!', '?']) {
+        sentence.push('.');
     }
+    sentence
 }
 
 /// What a pane's Try again does: start `Message`, wait for the read
@@ -376,8 +380,13 @@ impl<Message> Retry<Message> {
 fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> String {
     let reason = sentence(error);
     match read_ms {
+        // Within the first minute, "just now" would read as current beside
+        // a failure; say how recent it is instead.
+        Some(read) if now_ms.saturating_sub(read) < 60_000 => {
+            format!("Showing {what} last read less than a minute ago. Couldn’t update: {reason}")
+        }
         Some(read) => format!(
-            "Showing {what} as of {}. Couldn’t update: {reason}",
+            "Showing {what} last read {}. Couldn’t update: {reason}",
             crate::work_ui::ago(now_ms, read)
         ),
         None => format!("Couldn’t update {what}: {reason}"),
@@ -593,9 +602,18 @@ mod tests {
                 "The daemon isn't running"
             ),
             format!(
-                "Showing the agents as of {}. Couldn’t update: The daemon isn't running.",
+                "Showing the agents last read {}. Couldn’t update: The daemon isn't running.",
                 crate::work_ui::ago(now, now - 180_000)
             )
+        );
+        assert_eq!(
+            stale_text(
+                "the candidates",
+                Some(now - 20_000),
+                now,
+                "the daemon did not answer"
+            ),
+            "Showing the candidates last read less than a minute ago. Couldn’t update: The daemon did not answer."
         );
         assert_eq!(
             stale_text("this candidate", None, now, "Gone"),
@@ -620,5 +638,9 @@ mod tests {
             "The daemon isn't running."
         );
         assert_eq!(sentence("Gone."), "Gone.");
+        assert_eq!(
+            sentence("the daemon did not answer within 5 s"),
+            "The daemon did not answer within 5 s."
+        );
     }
 }

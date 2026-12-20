@@ -708,8 +708,9 @@ impl State {
                         self.take(listed.candidates, listed.sessions);
                         self.count()
                     }
-                    // Unchanged since the list shown: the counts that
-                    // failed or were never taken are asked for again.
+                    // Unchanged since the list shown: every row's branch
+                    // tips are checked again, and a row whose tips moved,
+                    // or whose count failed, is counted again.
                     Some(None) => self.count(),
                     // Failed, which keeps the list shown and says so.
                     None => Vec::new(),

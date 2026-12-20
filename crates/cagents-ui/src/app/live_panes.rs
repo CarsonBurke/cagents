@@ -40,8 +40,9 @@ fn deadline_stream(
     })
 }
 
-/// Wakes `pane` when its next read falls due at `at`; nothing while a read
-/// is in flight, whose answer sets the next.
+/// Wakes `pane` when its next read falls due at `at`: while a read is in
+/// flight, the moment it is given up on, as its answer otherwise sets the
+/// next; nothing when `at` is `None`.
 pub(super) fn deadline(pane: LivePane, at: Option<Instant>) -> Subscription<Message> {
     at.map_or_else(Subscription::none, |at| {
         Subscription::run_with(Deadline { pane, at }, deadline_stream)
