@@ -319,11 +319,13 @@ mod tests {
     /// firing opened its run's pane and which run panes it opened, and schema
     /// 56 the conversations taken over from automations and whether each
     /// agent shows in the workspace, as every older agent does. Schema 59
-    /// adds the name an agent gave a channel or pane, which none has.
+    /// adds the name an agent gave a channel or pane, which none has. Schema
+    /// 64 adds the agent lineage that created a channel, which none has.
     fn schema_26_rows(
         mut rows: BTreeMap<String, Vec<Vec<Value>>>,
     ) -> BTreeMap<String, Vec<Vec<Value>>> {
         for channel in rows.get_mut("channels").unwrap() {
+            assert_eq!(channel.pop(), Some(Value::Null));
             assert_eq!(channel.pop(), Some(Value::Null));
             assert_eq!(channel.pop(), Some(Value::Integer(0)));
             assert_eq!(channel.pop(), Some(Value::Null));

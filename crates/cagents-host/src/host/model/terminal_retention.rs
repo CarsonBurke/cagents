@@ -861,8 +861,10 @@ mod tests {
             // Schema 30 adds each channel's checkout, which a channel made
             // before it lacks: it works in the main checkout. Schema 51 marks
             // a channel internal, which none of these is. Schema 59 adds the
-            // name an agent gave it, which none has.
+            // name an agent gave it, which none has. Schema 64 adds the agent
+            // lineage that created it, which none has.
             for channel in after.get_mut("channels").unwrap() {
+                assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Integer(0)));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
