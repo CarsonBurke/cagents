@@ -1433,7 +1433,7 @@ impl Editor {
 
     /// Closes `id`, or asks what to do with edits or work that keep it open.
     pub(super) fn close_or_prompt(&mut self, id: CardId) -> Task<Message> {
-        if self.block_close_if_review_busy(id) {
+        if self.block_close_if_review_busy(id) || self.block_close_if_carrying_edits(Some(id)) {
             return Task::none();
         }
         if let Some(focus) = self.close_prompt_focus(id) {
@@ -1464,7 +1464,29 @@ impl Editor {
         }
     }
 
+    /// Keeps tab `id` (or, for `None`, the window) open while a renamed
+    /// file it shows is still opening with the unsaved edits it carries,
+    /// which closing would leave in a note nobody is shown.
+    fn block_close_if_carrying_edits(&mut self, id: Option<CardId>) -> bool {
+        let carrying = self
+            .tabs
+            .iter()
+            .filter(|tab| id.is_none_or(|id| tab.id == id))
+            .any(|tab| tab.carried_text.is_some());
+        if carrying {
+            self.exiting = false;
+            self.closing = None;
+            self.close_confirmed = false;
+            self.notice =
+                Some("Wait for the renamed file to open: it carries your unsaved edits.".into());
+        }
+        carrying
+    }
+
     pub(super) fn continue_exit(&mut self) -> Task<Message> {
+        if self.block_close_if_carrying_edits(None) {
+            return Task::none();
+        }
         if self.note_operation_recovery_close_blocked() {
             self.exiting = false;
             self.notice = Some(

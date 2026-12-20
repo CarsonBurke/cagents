@@ -1461,13 +1461,12 @@ pub fn delete_entry(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
     validate_repo_path(path)?;
     let root = worktree_root(worktree)?;
     let (parent, name) = fs_safety::open_parent_beneath(&root, path).map_err(resolve_error)?;
-    let device = {
-        use std::os::unix::fs::MetadataExt;
-        fs_safety::metadata_beneath(&parent, Path::new(&name))
-            .map_err(resolve_error)?
-            .dev()
-    };
-    remove_tree(&parent, &name, device, 0)?;
+    // The mount the entry's folder is on, not the entry's own: a folder
+    // that is itself a mount point is another filesystem, not one to empty.
+    let mount = fs_safety::recovery_directory_stamp(&parent)
+        .map_err(io_error)?
+        .mount_id;
+    remove_tree(&parent, &name, mount, 0)?;
     sync_published_directory(&parent);
     Ok(())
 }
@@ -1475,18 +1474,12 @@ pub fn delete_entry(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
 fn remove_tree(
     parent: &Root,
     name: &std::ffi::OsStr,
-    device: u64,
+    mount: u64,
     depth: usize,
 ) -> Result<(), FileIoError> {
-    use std::os::unix::fs::MetadataExt;
     let metadata = fs_safety::metadata_beneath(parent, Path::new(name)).map_err(resolve_error)?;
     if !metadata.is_dir() {
         return fs_safety::unlink_within(parent, name).map_err(resolve_error);
-    }
-    if metadata.dev() != device {
-        return Err(FileIoError::Io(
-            "the folder holds another mounted filesystem".into(),
-        ));
     }
     if depth == MAX_DELETE_DEPTH {
         return Err(FileIoError::Io(
@@ -1495,6 +1488,18 @@ fn remove_tree(
     }
     let directory =
         fs_safety::open_directory_beneath(parent, Path::new(name)).map_err(resolve_error)?;
+    // Checked on the folder opened, by mount rather than device, so a bind
+    // mount of the same filesystem, or a mount made after the lookup, is
+    // refused as well.
+    if fs_safety::recovery_directory_stamp(&directory)
+        .map_err(io_error)?
+        .mount_id
+        != mount
+    {
+        return Err(FileIoError::Io(
+            "the folder holds another mounted filesystem".into(),
+        ));
+    }
     loop {
         let (names, _) =
             fs_safety::first_entries_within(&directory, 1024).map_err(resolve_error)?;
@@ -1502,7 +1507,7 @@ fn remove_tree(
             break;
         }
         for child in &names {
-            remove_tree(&directory, child, device, depth + 1)?;
+            remove_tree(&directory, child, mount, depth + 1)?;
         }
     }
     fs_safety::remove_directory_within(parent, name).map_err(resolve_error)

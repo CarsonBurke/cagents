@@ -5761,6 +5761,32 @@ fn renaming_a_dirty_file_carries_its_unsaved_edits_to_the_new_name() {
 }
 
 #[test]
+fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let mut app = configured(&configuration);
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    // A rename finished during shutdown: its edits wait for the file to open.
+    app.tab_mut(id).unwrap().carried_text = Some(("renamed.txt".into(), "unsaved\n".into()));
+
+    drop(app.update(Message::CloseTab(id)));
+    assert!(app.tab(id).is_some(), "closing the tab waits for its edits");
+    app.exiting = true;
+    drop(app.continue_exit());
+    assert!(!app.exiting, "closing the window waits for them too");
+    assert!(app.tab(id).is_some());
+    assert_eq!(
+        app.tab(id).unwrap().carried_text,
+        Some(("renamed.txt".into(), "unsaved\n".into()))
+    );
+    assert!(
+        app.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("unsaved edits"))
+    );
+}
+
+#[test]
 fn edits_that_cannot_follow_a_rename_are_kept_in_a_new_note() {
     let (_directory, root) = plain_folder();
     let configuration = tempfile::tempdir().unwrap();

@@ -645,6 +645,9 @@ impl Editor {
         match kept {
             Ok((root, note)) => {
                 let file = note.file_name().map(PathBuf::from);
+                if !self.owns_session {
+                    self.notes_created.insert(note);
+                }
                 self.notice = Some(format!(
                     "Your unsaved edits to {name} couldn't be put back after renaming it, so they are kept in the note {}.",
                     file.as_deref().unwrap_or(Path::new("")).display()
