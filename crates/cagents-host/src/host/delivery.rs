@@ -350,6 +350,7 @@ enum SlotKey {
     ChatActivity(TerminalId),
     Bell(TerminalId),
     WorkBoard,
+    CandidatesChanged,
     DeviceStats,
     Mobile(crate::terminal_ipc::MobileWatch),
 }
@@ -365,6 +366,7 @@ fn coalescible(message: &ServerMessage) -> Option<SlotKey> {
             ..
         } => Some(SlotKey::Bell(*terminal_id)),
         ServerMessage::WorkBoard { .. } => Some(SlotKey::WorkBoard),
+        ServerMessage::CandidatesChanged => Some(SlotKey::CandidatesChanged),
         ServerMessage::DeviceStats { .. } => Some(SlotKey::DeviceStats),
         ServerMessage::MobileChanged { topic } => Some(SlotKey::Mobile(*topic)),
         _ => None,
@@ -487,8 +489,11 @@ impl Pending {
                         return Ok(());
                     }
                 }
-                ServerMessage::ChatChanged { .. } | ServerMessage::MobileChanged { .. }
-                    if self.messages[index].message() == message.message() =>
+                ServerMessage::ChatChanged { .. }
+                | ServerMessage::MobileChanged { .. }
+                | ServerMessage::CandidatesChanged
+                    if self.messages[index].proof == message.proof
+                        && self.messages[index].message() == message.message() =>
                 {
                     return Ok(());
                 }
@@ -1797,5 +1802,28 @@ mod tests {
         assert_eq!(error.code, ProtocolErrorCode::QueueFull);
         assert!(error.retryable);
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn candidates_changed_bursts_coalesce_into_one_queued_frame() {
+        let proof = Arc::new(redraw(TerminalId::new(), 0).proof);
+        let queue = DeliveryQueue::new(7, 2);
+        for _ in 0..8 {
+            queue
+                .push(Outbound::broadcast(
+                    &proof,
+                    ServerMessage::CandidatesChanged,
+                ))
+                .unwrap();
+        }
+        queue.close_after_drain();
+        assert_eq!(
+            queue.pop().unwrap().into_message(),
+            ServerMessage::CandidatesChanged
+        );
+        assert!(
+            queue.pop().is_none(),
+            "burst of CandidatesChanged notifications must coalesce into one queued frame"
+        );
     }
 }

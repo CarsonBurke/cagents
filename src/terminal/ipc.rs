@@ -593,7 +593,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 315 appends `notifications::Target::MergedWorktree` and
 /// `notifications::Kind::MergedWorktree` for daemon-owned merged worktree
 /// alerts; see `MERGED_WORKTREE_NOTICES`.
-pub const PROTOCOL_VERSION: u16 = 315;
+/// Version 316 appends `ServerMessage::CandidatesChanged`, which tells
+/// notification subscribers showing Candidates (or Worktrees links) to catch up
+/// when candidate records or daemon-refreshed Git/roster/PR observations change.
+pub const PROTOCOL_VERSION: u16 = 316;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -1561,6 +1564,10 @@ pub enum ServerMessage {
     /// An automation, one of its runs, or what was recorded about them
     /// changed. Notification subscribers showing automations read them again.
     AutomationsChanged,
+    /// Candidate records, or daemon-refreshed Git, roster, or pull-request
+    /// observations for them, changed. Notification subscribers showing
+    /// candidates catch up immediately.
+    CandidatesChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

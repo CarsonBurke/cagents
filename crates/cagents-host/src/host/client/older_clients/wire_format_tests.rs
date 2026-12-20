@@ -125,6 +125,7 @@ fn older_clis_cannot_read_newer_unsolicited_messages() {
             182,
         ),
         (ServerMessage::AutomationsChanged, 306),
+        (ServerMessage::CandidatesChanged, 316),
     ] {
         let index = variant_index(&message).unwrap();
         for client in OLDER_CLIENTS

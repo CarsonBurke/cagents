@@ -580,4 +580,195 @@ mod tests {
         assert_eq!(page_id.len(), 1);
         assert_ne!(page_id, list_settled);
     }
+
+    /// Daemon-pushed `CandidatesChanged` catches up immediately while watched,
+    /// queues a follow-up read when arriving mid-read or while hidden, and is a
+    /// no-op when Candidates are disabled or Work is closed.
+    #[test]
+    fn candidates_changed_push_catches_up_immediately_and_queues_when_hidden_or_in_flight() {
+        let (mut app, card) = open_work_on(crate::work_ui::Layout::Candidates);
+        // Settle an initial list read so the list is fresh (not due by cadence).
+        drop(app.candidates_shown());
+        let first_ticket = app.candidates_ui.reading_ticket().unwrap();
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                first_ticket,
+                Ok(Some(crate::candidates_ui::Listed {
+                    candidates: Vec::new(),
+                    sessions: Vec::new(),
+                    truncated: false,
+                    revision: None,
+                })),
+            )),
+        );
+        assert!(!app.candidates_ui.reading());
+        assert!(!app.candidates_ui.list_owed());
+
+        // 1. Push while watched -> reads immediately even though list is fresh.
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(app.candidates_ui.reading());
+        assert!(!app.candidates_ui.list_owed());
+
+        // 2. Push arriving while a read is already in flight stays owed and
+        // starts one follow-up read as soon as the in-flight read succeeds.
+        let second_ticket = app.candidates_ui.reading_ticket().unwrap();
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(app.candidates_ui.list_owed());
+        assert_eq!(app.candidates_ui.reading_ticket(), Some(second_ticket));
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                second_ticket,
+                Ok(Some(crate::candidates_ui::Listed {
+                    candidates: Vec::new(),
+                    sessions: Vec::new(),
+                    truncated: false,
+                    revision: None,
+                })),
+            )),
+        );
+        assert!(
+            app.candidates_ui.reading(),
+            "push arriving mid-read must trigger one follow-up read on completion"
+        );
+        assert!(!app.candidates_ui.list_owed());
+        let third_ticket = app.candidates_ui.reading_ticket().unwrap();
+        assert_ne!(third_ticket, second_ticket);
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                third_ticket,
+                Ok(Some(crate::candidates_ui::Listed {
+                    candidates: Vec::new(),
+                    sessions: Vec::new(),
+                    truncated: false,
+                    revision: None,
+                })),
+            )),
+        );
+        assert!(!app.candidates_ui.reading());
+
+        // 3. Open candidate page receiving CandidatesChanged mid-Show catches
+        // up immediately once the wrapped Action::Answer(..., Shown(Ok)) lands.
+        let candidate_id = crate::candidates::CandidateId::from(uuid::Uuid::from_u128(9));
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::Open(candidate_id)));
+        let visit = app.candidates_ui.page_visit().unwrap();
+        let first_page_ticket = app.candidates_ui.page_reading_ticket().unwrap();
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(app.candidates_ui.page_owed());
+        // Settle the list read that CandidatesChanged also started.
+        let list_ticket = app.candidates_ui.reading_ticket().unwrap();
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::Listed(list_ticket, Ok(None))));
+        // Completing the in-flight page Show via Action::Answer must kick off
+        // the owed follow-up page Show immediately.
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Answer(
+                visit,
+                crate::candidates_ui::page::Action::Shown(first_page_ticket, Ok(None)),
+            )),
+        );
+        let second_page_ticket = app
+            .candidates_ui
+            .page_reading_ticket()
+            .expect("owed page follow-up Show must start on Answer(Shown(Ok))");
+        assert_ne!(second_page_ticket, first_page_ticket);
+        assert!(!app.candidates_ui.page_owed());
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Answer(
+                visit,
+                crate::candidates_ui::page::Action::Shown(second_page_ticket, Ok(None)),
+            )),
+        );
+        assert!(app.candidates_ui.page_reading_ticket().is_none());
+
+        // 4. Switching Work to Worktrees with an open candidate page: settle
+        // the layout-switch list read, then a push refreshes the list only
+        // without looping on the hidden page's debt.
+        drop(app.update_work_ui(crate::work_ui::Action::Layout(
+            crate::work_ui::Layout::Worktrees,
+        )));
+        if let Some(switch_ticket) = app.candidates_ui.reading_ticket() {
+            drop(
+                app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                    switch_ticket,
+                    Ok(None),
+                )),
+            );
+        }
+        assert!(!app.candidates_ui.reading());
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(app.candidates_ui.reading());
+        assert!(!app.candidates_ui.list_owed());
+        assert!(app.candidates_ui.page_owed());
+        let wt_ticket = app.candidates_ui.reading_ticket().unwrap();
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::Listed(wt_ticket, Ok(None))));
+        assert!(!app.candidates_ui.reading());
+        assert!(app.candidates_ui.page_reading_ticket().is_none());
+
+        // 5. Failure backoff: a live push overrides backoff once without looping.
+        drop(app.update_work_ui(crate::work_ui::Action::Layout(
+            crate::work_ui::Layout::Candidates,
+        )));
+        let t = app
+            .candidates_ui
+            .reading_ticket()
+            .expect("switching back to Candidates starts a list read");
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                t,
+                Err("database is locked".into()),
+            )),
+        );
+        assert!(!app.candidates_ui.reading());
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(
+            app.candidates_ui.reading(),
+            "live CandidatesChanged push overrides failure backoff"
+        );
+        assert!(!app.candidates_ui.list_owed());
+        let retry_ticket = app.candidates_ui.reading_ticket().unwrap();
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                retry_ticket,
+                Err("still locked".into()),
+            )),
+        );
+        assert!(!app.candidates_ui.reading());
+        assert!(!app.candidates_ui.list_owed());
+
+        // 6. Push while hidden (unfocused) does not read immediately, marks
+        // owed, and reads immediately once the view returns.
+        app.refresh_ui.focused = false;
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(!app.candidates_ui.reading());
+        assert!(app.candidates_ui.list_owed());
+        app.refresh_ui.focused = true;
+        drop(app.candidates_caught_up());
+        assert!(app.candidates_ui.reading());
+        let fourth_ticket = app.candidates_ui.reading_ticket().unwrap();
+        drop(
+            app.update_candidates_ui(crate::candidates_ui::Action::Listed(
+                fourth_ticket,
+                Ok(Some(crate::candidates_ui::Listed {
+                    candidates: Vec::new(),
+                    sessions: Vec::new(),
+                    truncated: false,
+                    revision: None,
+                })),
+            )),
+        );
+
+        // 7. Disabled Candidates or closed Work ignores CandidatesChanged.
+        app.settings.candidates_enabled = false;
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(!app.candidates_ui.reading());
+        assert!(!app.candidates_ui.list_owed());
+
+        app.settings.candidates_enabled = true;
+        app.teardown_removed_card(card);
+        std::sync::Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|c| c.id != card);
+        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
+        assert!(!app.candidates_ui.reading());
+        assert!(!app.candidates_ui.list_owed());
+    }
 }

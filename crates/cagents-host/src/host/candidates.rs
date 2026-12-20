@@ -8,7 +8,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -24,7 +27,7 @@ use crate::{
         Response, Revision, SessionStatus, State,
     },
     model::{ChannelId, ChannelTitleSource, MessageId, ProjectKind, TerminalId},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
     workspace_model::ModelEdit,
 };
 
@@ -35,11 +38,24 @@ pub(super) struct Handle(Arc<Inner>);
 
 struct Inner {
     store: Mutex<store::Store>,
+    /// Last `Store` revision already broadcast via `ServerMessage::CandidatesChanged`.
+    last_notified: AtomicU64,
     /// Each candidate can have one feedback handoff underway. A concurrent
     /// caller can retry without blocking reads or another candidate.
     handing_off: Mutex<HashSet<CandidateId>>,
     epoch: Uuid,
     refresh: Mutex<Refresh>,
+}
+
+struct NotifyGuard<'a> {
+    handle: &'a Handle,
+    host: &'a SharedHost,
+}
+
+impl Drop for NotifyGuard<'_> {
+    fn drop(&mut self) {
+        self.handle.notify_if_changed(self.host);
+    }
 }
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -82,8 +98,11 @@ impl Handle {
     }
 
     fn at(path: &Path) -> Result<Self, String> {
+        let store = store::Store::open(path)?;
+        let initial_revision = store.revision();
         Ok(Self(Arc::new(Inner {
-            store: Mutex::new(store::Store::open(path)?),
+            store: Mutex::new(store),
+            last_notified: AtomicU64::new(initial_revision),
             handing_off: Mutex::new(HashSet::new()),
             epoch: Uuid::new_v4(),
             refresh: Mutex::new(Refresh {
@@ -94,6 +113,22 @@ impl Handle {
                 closed_diffs: BTreeMap::new(),
             }),
         })))
+    }
+
+    fn notify_guard<'a>(&'a self, host: &'a SharedHost) -> NotifyGuard<'a> {
+        NotifyGuard { handle: self, host }
+    }
+
+    /// Broadcasts `ServerMessage::CandidatesChanged` once whenever `Store`'s
+    /// monotonic revision has advanced past `last_notified`. Must be called
+    /// without holding `self.0.store` or `self.0.refresh`.
+    fn notify_if_changed(&self, host: &SharedHost) {
+        let current = self.store().revision();
+        let previous = self.0.last_notified.fetch_max(current, Ordering::AcqRel);
+        if current > previous {
+            host.watchers()
+                .notify_window_watchers(ServerMessage::CandidatesChanged);
+        }
     }
 
     fn store(&self) -> MutexGuard<'_, store::Store> {
@@ -142,6 +177,7 @@ impl Handle {
     }
 
     fn refresh_observations(&self, host: &SharedHost) {
+        let _notify = self.notify_guard(host);
         let candidates = match self.store().active() {
             Ok(candidates) => candidates,
             Err(error) => {
@@ -213,6 +249,7 @@ impl Handle {
     }
 
     fn repair_pending_feedback(&self, host: &SharedHost) -> Result<(), String> {
+        let _notify = self.notify_guard(host);
         let pending = self.store().pending_feedback()?;
         if pending.is_empty() {
             return Ok(());
@@ -286,6 +323,7 @@ impl Handle {
         authority: Authority,
         request: Request,
     ) -> Result<Response, ProtocolError> {
+        let _notify = self.notify_guard(host);
         match request {
             Request::List {
                 project,
@@ -1030,6 +1068,11 @@ impl Handle {
                 title_source: ChannelTitleSource::Manual,
                 checkout: Some(candidate.worktree.clone()),
             })?;
+            // Advance the revision after CreateChannel commits so watchers are
+            // notified once the channel is visible in the registry even if a
+            // concurrent read advanced `last_notified` after `reserve_channel`
+            // or a previous attempt already reserved `channel`.
+            self.store().invalidate();
         }
         if registry
             .lock()

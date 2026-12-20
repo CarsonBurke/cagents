@@ -1469,3 +1469,101 @@ fn person_shell_acts_as_user_for_candidate_writes() {
         },
     );
 }
+
+#[test]
+fn candidates_changed_pushes_on_store_mutations_and_refresh_observations_not_noops() {
+    use crate::control::ControlClient;
+    use std::{os::unix::net::UnixStream, thread};
+
+    let (_temp, host, _repo, worktree) = fixture();
+    let handle = host.services().candidates().unwrap();
+    handle.0.refresh.lock().unwrap().next = Some(Instant::now() + Duration::from_secs(60));
+
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || client::serve_fixture_user(peer, 11, daemon_host));
+    let mut watcher = ControlClient::from_stream(stream).unwrap();
+    watcher
+        .watch_notifications(crate::notifications::Presence {
+            window: "candidates-push-test".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let expect_push = |reader: &mut UnixStream| {
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let update: crate::terminal_ipc::ServerEnvelope =
+            crate::terminal_ipc::read_frame(reader).unwrap().unwrap();
+        assert_eq!(update.request_id, None);
+        assert_eq!(update.message, ServerMessage::CandidatesChanged);
+    };
+    let expect_silent = |reader: &mut UnixStream| {
+        reader
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        let error = crate::terminal_ipc::read_frame::<crate::terminal_ipc::ServerEnvelope>(reader)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::terminal_ipc::FrameError::Io(ref io)
+                    if matches!(
+                        io.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+            ),
+            "expected no CandidatesChanged push, got {error:?}"
+        );
+    };
+
+    // 1. Store creation pushes CandidatesChanged.
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    assert_eq!(candidate.id, id);
+    expect_push(&mut reader);
+
+    // 2. Read-only Show and idempotent repeat Create push nothing.
+    send(&host, Request::Show { id });
+    expect_silent(&mut reader);
+    let _ = create(&host, id, &worktree);
+    expect_silent(&mut reader);
+
+    // 3. Comment pushes CandidatesChanged.
+    send(
+        &host,
+        Request::Comment {
+            id,
+            text: "Looks ready".into(),
+        },
+    );
+    expect_push(&mut reader);
+
+    // 4. MarkViewed pushes once; repeating the same through_ms is a no-op.
+    let viewed_request = Request::MarkViewed {
+        id,
+        through_ms: u64::MAX,
+    };
+    send(&host, viewed_request.clone());
+    expect_push(&mut reader);
+    send(&host, viewed_request);
+    expect_silent(&mut reader);
+
+    // 5. Background refresh discovering a new Git commit pushes immediately;
+    // a second refresh with no new changes pushes nothing.
+    git(&worktree, &["commit", "--allow-empty", "-m", "Push check"]);
+    handle.refresh_observations(&host);
+    expect_push(&mut reader);
+    handle.refresh_observations(&host);
+    expect_silent(&mut reader);
+
+    // 6. Closing a candidate (Discard) pushes CandidatesChanged.
+    send(&host, Request::Discard { id });
+    expect_push(&mut reader);
+
+    drop(reader);
+    drop(watcher);
+    daemon.join().unwrap();
+}

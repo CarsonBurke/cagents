@@ -575,11 +575,11 @@ impl State {
         &self.facts
     }
 
-    /// What the view needs read when it is shown: the list, and the open
-    /// page's candidate.
-    pub fn shown_again(&mut self) -> Vec<Effect> {
+    /// What the view needs read when it is shown: the list, and when
+    /// `include_page` is true, the open page's candidate.
+    pub fn shown_again(&mut self, include_page: bool) -> Vec<Effect> {
         let mut effects: Vec<Effect> = self.read().into_iter().collect();
-        if let Some(page) = &mut self.page {
+        if include_page && let Some(page) = &mut self.page {
             effects.extend(page.refresh().into_iter().map(Effect::Page));
         }
         effects
@@ -625,6 +625,16 @@ impl State {
         if let Some(page) = &mut self.page {
             page.owe(now);
         }
+    }
+
+    /// Whether the list owes a read regardless of age.
+    pub fn list_owed(&self) -> bool {
+        self.list.owed()
+    }
+
+    /// Whether the open page owes a read regardless of age.
+    pub fn page_owed(&self) -> bool {
+        self.page.as_ref().is_some_and(Page::owed)
     }
 
     /// When the list's next read falls due, while none is in flight.
@@ -695,7 +705,7 @@ impl State {
             Action::Refresh => {
                 // A read in flight may predate what this is to show.
                 self.list.owe(std::time::Instant::now());
-                self.shown_again()
+                self.shown_again(true)
             }
             Action::Tick => {
                 let mut effects: Vec<Effect> = self.freshen().into_iter().collect();
@@ -2374,11 +2384,6 @@ impl State {
     /// The ticket the open page's read in flight will answer with.
     pub fn page_reading_ticket(&self) -> Option<Ticket> {
         self.page.as_ref().and_then(Page::reading_ticket)
-    }
-
-    /// Whether a list read is owed regardless of age.
-    pub fn list_owed(&self) -> bool {
-        self.list.owed()
     }
 
     /// Makes the list `by` older than it is.
