@@ -332,7 +332,7 @@ fn paired_codex_close_prepares_floor_resume_with_exact_receipts() {
     )
     .unwrap();
     let mut close_source = CloseFixtureChat(&host, 1, Some(chat_id));
-    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
     wait_durable(&handle);
 
     let (view, _, _) = super::super::client::process_request(
@@ -518,7 +518,7 @@ fn paired_codex_close_prepares_floor_resume_with_exact_receipts() {
     .unwrap();
     let mut close_resumed = CloseFixtureChat(&host, 1, Some(resumed_id));
     assert!(matches!(resumed, ServerResponse::ChatAttached { .. }));
-    let resumed_handle = host.lock().unwrap().chats[&resumed_id].handle.clone();
+    let resumed_handle = host.lock().unwrap().chats[&resumed_id].handle();
     wait_durable(&resumed_handle);
     let current_proof = host.lock().unwrap().proof().clone();
     assert_eq!(
@@ -617,7 +617,7 @@ fi";
     )
     .unwrap();
     let mut close_source = CloseFixtureChat(&host, 0, Some(chat_id));
-    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
     wait_until(
         || {
             if let Some(error) = handle.failure() {

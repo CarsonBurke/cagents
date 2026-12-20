@@ -6,7 +6,7 @@ use crate::host::agent_execution::directory::context;
 use crate::{
     agent::ActivityState,
     agent_execution::permission::Restriction,
-    browser_agent::{Reply as BrowserReply, Request as BrowserRequest},
+    browser_agent::Request as BrowserRequest,
     chat::{Command as ChatCommand, Request as ChatRequest, RequestKind},
     host::client::{process_request, process_wire_request},
     model::{LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession},
@@ -15,6 +15,9 @@ use crate::{
         TerminalSpawnOptions,
     },
 };
+// Only Linux mints a browser endpoint for a sandboxed agent.
+#[cfg(target_os = "linux")]
+use crate::browser_agent::Reply as BrowserReply;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
