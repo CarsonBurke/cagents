@@ -132,7 +132,9 @@ pub(super) fn is_tab_press(event: &keyboard::Event) -> Option<bool> {
     }
 }
 
-pub(super) use sidebar::{commit_report, mutation_report, push_report};
+pub(super) use sidebar::{
+    MutationOperation, MutationReport, commit_report, mutation_report, push_report,
+};
 
 pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {

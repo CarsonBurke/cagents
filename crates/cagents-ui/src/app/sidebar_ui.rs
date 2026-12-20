@@ -861,11 +861,12 @@ impl Cagents {
                 Self::mutation_task(
                     key,
                     operation,
+                    MutationOperation::MarkResolved,
                     RepositoryRequest::StageWithConflictMarkers(request),
                     |reply| {
                         (
                             mutation_report(
-                                "Mark resolved",
+                                MutationOperation::MarkResolved,
                                 reply.and_then(RepositoryReply::into_mutation),
                             ),
                             false,
@@ -881,9 +882,10 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     kind,
                 };
-                Self::mutation_task(key, operation, request, |reply| {
+                let action = MutationOperation::Abort(Some(kind));
+                Self::mutation_task(key, operation, action, request, move |reply| {
                     (
-                        mutation_report("Abort", reply.and_then(RepositoryReply::into_mutation)),
+                        mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
                         false,
                     )
                 })
@@ -907,13 +909,14 @@ impl Cagents {
                     kind,
                     message,
                 };
-                Self::mutation_task(key, operation, request, |reply| {
+                let action = MutationOperation::Continue(Some(kind));
+                Self::mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
                     let applied = matches!(
                         outcome,
                         Ok(MutationOutcome::Applied { .. } | MutationOutcome::PartiallyApplied { .. })
                     );
-                    (mutation_report("Continue", outcome), applied)
+                    (mutation_report(action, outcome), applied)
                 })
             }
             SidebarAction::SkipOperation { key, kind } => {
@@ -931,13 +934,14 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     kind,
                 };
-                Self::mutation_task(key, operation, request, |reply| {
+                let action = MutationOperation::Skip;
+                Self::mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
                     let applied = matches!(
                         outcome,
                         Ok(MutationOutcome::Applied { .. } | MutationOutcome::PartiallyApplied { .. })
                     );
-                    (mutation_report("Skip", outcome), applied)
+                    (mutation_report(action, outcome), applied)
                 })
             }
             SidebarAction::Unstage { key, selection } => {
@@ -948,12 +952,21 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     selection,
                 };
-                Self::mutation_task(key, operation, RepositoryRequest::Unstage(request), |reply| {
-                    (
-                        mutation_report("Unstage", reply.and_then(RepositoryReply::into_mutation)),
-                        false,
-                    )
-                })
+                Self::mutation_task(
+                    key,
+                    operation,
+                    MutationOperation::Unstage,
+                    RepositoryRequest::Unstage(request),
+                    |reply| {
+                        (
+                            mutation_report(
+                                MutationOperation::Unstage,
+                                reply.and_then(RepositoryReply::into_mutation),
+                            ),
+                            false,
+                        )
+                    },
+                )
             }
             // The only arm that destroys work, and the only one the
             // dialog can raise: `RequestDiscard` builds the request
@@ -964,12 +977,21 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Discard, None) else {
                     return ControlFlow::Break(Task::none());
                 };
-                Self::mutation_task(key, operation, RepositoryRequest::Discard(request), |reply| {
-                    (
-                        mutation_report("Discard", reply.and_then(RepositoryReply::into_mutation)),
-                        false,
-                    )
-                })
+                Self::mutation_task(
+                    key,
+                    operation,
+                    MutationOperation::Discard,
+                    RepositoryRequest::Discard(request),
+                    |reply| {
+                        (
+                            mutation_report(
+                                MutationOperation::Discard,
+                                reply.and_then(RepositoryReply::into_mutation),
+                            ),
+                            false,
+                        )
+                    },
+                )
             }
             SidebarAction::Commit { key, message, amend } => {
                 let commit_revision = self.sidebar_state.submitted_commit_revision(&key, &message, amend);
@@ -980,9 +1002,13 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     message,
                 };
-                Self::mutation_task(key, operation, RepositoryRequest::Commit { request, amend }, |reply| {
-                    commit_report(reply.and_then(RepositoryReply::into_commit))
-                })
+                Self::mutation_task(
+                    key,
+                    operation,
+                    MutationOperation::Commit,
+                    RepositoryRequest::Commit { request, amend },
+                    |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
+                )
             }
             SidebarAction::Push {
                 key,
@@ -997,9 +1023,13 @@ impl Cagents {
                     branch,
                     target,
                 };
-                Self::mutation_task(key, operation, RepositoryRequest::Push(request), |reply| {
-                    (push_report(reply.and_then(RepositoryReply::into_push)), false)
-                })
+                Self::mutation_task(
+                    key,
+                    operation,
+                    MutationOperation::Push,
+                    RepositoryRequest::Push(request),
+                    |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
+                )
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.

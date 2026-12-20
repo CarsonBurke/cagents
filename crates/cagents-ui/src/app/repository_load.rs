@@ -10,7 +10,7 @@ use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
 use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
 use super::worktree_pr_refresh::LoadedRepository;
-use super::{review_request_ui, worktree_ui};
+use super::{display_path, review_request_ui, worktree_ui};
 
 pub(super) fn repository_refresh_targets(projects: &[SidebarProject]) -> Vec<(PathBuf, ProjectId)> {
     projects
@@ -117,7 +117,7 @@ pub(super) fn load_project(
             let location =
                 crate::project_location::discover_checkout(&directory).map_err(|error| {
                     tracing::debug!(path = %directory.display(), %error, "Project discovery failed");
-                    format!("Could not identify the project at {}", directory.display())
+                    discover_checkout_error(&directory, error).summary
                 })?;
             location.kind == ProjectKind::Folder
         }
@@ -162,28 +162,94 @@ pub(super) fn project_read_location(
     }
 }
 
+/// Plain-language repository discovery/load failure paired with an optional
+/// technical cause for notice details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryLoadError {
+    pub(super) summary: String,
+    pub(super) cause: Option<String>,
+}
+
+impl RepositoryLoadError {
+    pub(super) fn plain(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            cause: None,
+        }
+    }
+
+    pub(super) fn with_cause(summary: impl Into<String>, cause: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            cause: Some(cause.into()),
+        }
+    }
+}
+
+impl From<&str> for RepositoryLoadError {
+    fn from(summary: &str) -> Self {
+        Self::plain(summary)
+    }
+}
+
+pub(super) fn discover_checkout_error(
+    path: &Path,
+    error: crate::project_location::DiscoverError,
+) -> RepositoryLoadError {
+    use crate::project_location::DiscoverError;
+    let cause = error.to_string();
+    let shown = display_path(crate::workspace_model::primary_checkout(path));
+    match error {
+        DiscoverError::ResolveFolder { path, error } => {
+            RepositoryLoadError::with_cause(project_path_error(&path, None, error), cause)
+        }
+        DiscoverError::NotADirectory { path } => {
+            RepositoryLoadError::plain(format!("{} is not a folder", display_path(&path)))
+        }
+        DiscoverError::RunGit { .. } => {
+            RepositoryLoadError::with_cause(format!("Could not run Git to inspect {shown}"), cause)
+        }
+        DiscoverError::InvalidGitPath(_)
+        | DiscoverError::ResolveGitDirectory { .. }
+        | DiscoverError::GitDiscoveryFailed { .. } => RepositoryLoadError::with_cause(
+            format!("Could not read Git metadata for the checkout at {shown}"),
+            cause,
+        ),
+        DiscoverError::ReadFolder { path, error } => RepositoryLoadError::with_cause(
+            project_path_error(&path, Some(ProjectKind::Folder), error),
+            cause,
+        ),
+        DiscoverError::InspectPath { error, .. } => {
+            // Keep internal marker probe paths (`HEAD`, `objects`, `refs`, `.git`)
+            // in `cause`, reporting the user's selected checkout in the summary.
+            let summary = match error.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    format!("Permission denied inspecting Git metadata for {shown}")
+                }
+                _ => format!("Could not read Git metadata for the checkout at {shown}"),
+            };
+            RepositoryLoadError::with_cause(summary, cause)
+        }
+    }
+}
+
 pub(super) fn project_path_error(
     path: &Path,
     kind: Option<ProjectKind>,
     error: std::io::Error,
 ) -> String {
     let (location, subject) = project_read_location(path, kind);
+    let shown = display_path(location);
     tracing::debug!(path = %path.display(), %error, "Project path could not be read");
     match error.kind() {
         std::io::ErrorKind::NotFound if location != path && location.is_dir() => {
-            format!(
-                "Could not read Git metadata for the checkout at {}",
-                location.display()
-            )
+            format!("Could not read Git metadata for the checkout at {shown}")
         }
-        std::io::ErrorKind::NotFound => format!("No folder found at {}", location.display()),
+        std::io::ErrorKind::NotFound => format!("No folder found at {shown}"),
         std::io::ErrorKind::PermissionDenied => {
-            format!(
-                "Permission denied reading the {subject} at {}",
-                location.display()
-            )
+            format!("Permission denied reading the {subject} at {shown}")
         }
-        _ => format!("Could not read the {subject} at {}", location.display()),
+        _ => format!("Could not read the {subject} at {shown}"),
     }
 }
 
@@ -218,23 +284,18 @@ pub(super) fn load_repository_checkout(
         .canonicalize()
         .map_err(|error| project_path_error(path, Some(ProjectKind::Git), error))?;
     let (location, _) = project_read_location(&directory, Some(ProjectKind::Git));
+    let shown = display_path(location);
     let repository = service
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            format!(
-                "Could not read Git metadata for the checkout at {}",
-                location.display()
-            )
+            format!("Could not read Git metadata for the checkout at {shown}")
         })?;
     let worktrees = service
         .list_worktrees(&repository.common_dir, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Worktree listing failed");
-            format!(
-                "Could not list worktrees for the checkout at {}",
-                location.display()
-            )
+            format!("Could not list worktrees for the checkout at {shown}")
         })?
         .into_iter()
         .filter(|worktree| worktree_ui::worktree_directory_available(&worktree.path))

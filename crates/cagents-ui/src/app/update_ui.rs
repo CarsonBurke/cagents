@@ -821,6 +821,9 @@ impl IdleWait<'_> {
     }
 }
 
+const START_UPDATE_ERROR: &str = "Couldn't start the update";
+const UPDATE_STATUS_UNAVAILABLE: &str = "Update status is unavailable";
+
 impl State {
     /// A window's update state, watching the installation it runs from if
     /// it runs from one.
@@ -876,17 +879,19 @@ impl State {
     /// the way on from it.
     fn problem(&self) -> Option<(String, Action)> {
         let error = self.error.as_ref()?;
-        let outcome = if self.refusal().is_some() {
-            "Update not installed"
+        let lead = if self.refusal().is_some() {
+            format!("Update not installed: {error}")
+        } else if error == START_UPDATE_ERROR || error == UPDATE_STATUS_UNAVAILABLE {
+            error.clone()
         } else {
-            "Update failed"
+            format!("Update failed: {error}")
         };
         Some(match &self.result {
             Some(UpdateState::Available { release }) => (
-                format!("{outcome}: {error}. Retry update to {}", release.version),
+                format!("{lead}. Retry update to {}", release.version),
                 Action::Apply,
             ),
-            _ => (format!("{outcome}: {error}. Check again"), Action::CheckNow),
+            _ => (format!("{lead}. Check again"), Action::CheckNow),
         })
     }
 
@@ -1864,8 +1869,8 @@ impl Cagents {
             || (state.check_failures > 0 && state.last_checked.is_some());
         let (status, failed) = if state.checking {
             ("Checking for updates…".to_owned(), false)
-        } else if let Some(error) = &state.check_error {
-            (format!("Could not check for updates: {error}"), true)
+        } else if state.check_error.is_some() {
+            ("Could not check for updates".to_owned(), true)
         } else if quiet {
             (
                 "Update checks are off in development builds".to_owned(),
@@ -2055,8 +2060,11 @@ impl Cagents {
                         self.update_ui.check_error = Some(error);
                     }
                     // About shows its own failure; the background check's
-                    // schedule and backoff stay its own.
+                    // schedule and backoff stay its own. Keep passive About
+                    // checks quiet on global `self.status` (explicit user
+                    // clicks use `CheckOrigin::Person`).
                     Err(error) if origin == CheckOrigin::About => {
+                        tracing::warn!(%error, "update check from About failed");
                         self.update_ui.check_error = Some(error);
                     }
                     Err(error) => {
@@ -2313,7 +2321,7 @@ impl Cagents {
                             "Couldn't start the update.",
                             &error,
                         ));
-                        self.update_ui.error = Some(error);
+                        self.update_ui.error = Some(START_UPDATE_ERROR.into());
                     }
                 }
                 Task::none()
@@ -2479,7 +2487,7 @@ impl Cagents {
                         }
                         self.update_ui.confirmation = None;
                         if self.update_ui.poll_retry && expected_job.is_some() {
-                            self.update_ui.error = Some("Update status is unavailable".into());
+                            self.update_ui.error = Some(UPDATE_STATUS_UNAVAILABLE.into());
                         }
                     }
                     Err(error) => {
@@ -2489,7 +2497,8 @@ impl Cagents {
                             job.confirmation = None;
                         }
                         self.update_ui.confirmation = None;
-                        self.update_ui.error = Some(error);
+                        tracing::warn!(%error, "update status poll failed");
+                        self.update_ui.error = Some(UPDATE_STATUS_UNAVAILABLE.into());
                     }
                 }
                 followup

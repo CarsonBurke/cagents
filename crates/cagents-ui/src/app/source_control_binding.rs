@@ -817,8 +817,11 @@ impl Cagents {
                         paths,
                     };
                 }
-                Ok((_, outcome)) => mutation_report("Stage", outcome),
-                Err(error) => Some(format!("Git worker failed: {error}")),
+                Ok((_, outcome)) => mutation_report(MutationOperation::Stage, outcome),
+                Err(error) => Some(MutationReport::worker_failed(
+                    MutationOperation::Stage,
+                    error,
+                )),
             };
             Message::SourceControlMutated {
                 key,
@@ -832,12 +835,15 @@ impl Cagents {
     /// The task one finished mutation turns into: run `request` where the
     /// worktree is, report what Git did, then re-read the worktree, because
     /// the index is the only authority on what the mutation left behind.
-    /// `report` words the answer and says whether a commit was made.
+    /// `report` builds the structured outcome and says whether a commit was made.
     pub(super) fn mutation_task(
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
+        action: MutationOperation,
         request: RepositoryRequest,
-        report: impl FnOnce(Result<RepositoryReply, String>) -> (Option<String>, bool) + Send + 'static,
+        report: impl FnOnce(Result<RepositoryReply, String>) -> (Option<MutationReport>, bool)
+        + Send
+        + 'static,
     ) -> Task<Message> {
         cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
@@ -849,7 +855,7 @@ impl Cagents {
             .await;
             let (report, committed) = match joined {
                 Ok(outcome) => outcome,
-                Err(error) => (Some(format!("Git worker failed: {error}")), false),
+                Err(error) => (Some(MutationReport::worker_failed(action, error)), false),
             };
             Message::SourceControlMutated {
                 key,

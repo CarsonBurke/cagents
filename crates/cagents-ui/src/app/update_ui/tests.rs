@@ -415,12 +415,46 @@ fn a_reconciled_historical_failure_clears_the_live_warning() {
 #[test]
 fn an_update_that_failed_before_creating_a_job_keeps_its_warning() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    drop(app.update_update_ui(Action::Applied(Err("Could not start update".into()))));
+    let raw = "spawn failed: /home/user/.local/bin/cagents (os error 13)";
+    drop(app.update_update_ui(Action::Applied(Err(raw.into()))));
     drop(app.update_update_ui(Action::Polled(None, Ok(None))));
     assert_eq!(
         app.update_ui.error.as_deref(),
-        Some("Could not start update")
+        Some("Couldn't start the update")
     );
+    assert!(!app.update_ui.error.as_deref().unwrap().contains("os error"));
+    assert_eq!(
+        app.update_ui.problem().map(|(label, _)| label).as_deref(),
+        Some("Couldn't start the update. Check again")
+    );
+
+    // Poll errors also avoid leaking raw error strings and do not falsely claim
+    // "Update failed" in the header problem bar.
+    drop(app.update_update_ui(Action::Polled(
+        None,
+        Err("permission denied (os error 13)".into()),
+    )));
+    assert_eq!(
+        app.update_ui.error.as_deref(),
+        Some("Update status is unavailable")
+    );
+    assert_eq!(
+        app.update_ui.problem().map(|(label, _)| label).as_deref(),
+        Some("Update status is unavailable. Check again")
+    );
+
+    // Passive About check failure stays quiet on global app.status and omits
+    // raw transport errors from the About summary status line.
+    app.status = None;
+    app.update_ui.checking = true;
+    app.update_ui.check_origin = CheckOrigin::About;
+    drop(app.update_update_ui(Action::Checked(Err(
+        "curl: (6) Could not resolve host: api.github.com".into(),
+    ))));
+    assert!(app.status.is_none());
+    let summary = app.summarize_updates(false);
+    assert_eq!(summary.status, "Could not check for updates");
+    assert!(!summary.status.contains("curl"));
 }
 
 #[test]

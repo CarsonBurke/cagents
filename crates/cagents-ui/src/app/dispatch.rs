@@ -832,14 +832,22 @@ impl Cagents {
                         let Some(operation) = self.begin_mutation(&key, kind, None) else {
                             return Task::none();
                         };
-                        let label = if stage { "Stage" } else { "Unstage" };
+                        let action = if stage {
+                            MutationOperation::Stage
+                        } else {
+                            MutationOperation::Unstage
+                        };
                         Self::mutation_task(
                             key,
                             operation,
+                            action,
                             RepositoryRequest::ApplyIndexPatch(request),
                             move |reply| {
                                 (
-                                    mutation_report(label, reply.and_then(RepositoryReply::into_mutation)),
+                                    mutation_report(
+                                        action,
+                                        reply.and_then(RepositoryReply::into_mutation),
+                                    ),
                                     false,
                                 )
                             },
@@ -1305,7 +1313,7 @@ impl Cagents {
                             "Couldn't save your settings. Change the setting again to retry."
                         };
                         self.status = Some(TransientNotice::warning(message).with_cause(&error));
-                        self.settings_ui.save_error = Some(error);
+                        self.settings_ui.save_error = Some(message.to_owned());
                     }
                     Err(_) => {}
                 }
@@ -3153,7 +3161,7 @@ impl Cagents {
                     Task::batch([settled, ask])
                 } else {
                     let report = mutation_report(
-                        "Stage",
+                        MutationOperation::Stage,
                         Ok(MutationOutcome::NotApplied {
                             failure: crate::repository::MutationFailure::ConflictMarkers { paths },
                         }),

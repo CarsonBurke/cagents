@@ -419,7 +419,7 @@ impl Cagents {
         &mut self,
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
-        report: Option<String>,
+        report: Option<MutationReport>,
         committed: bool,
     ) -> Handled {
         if self
@@ -442,7 +442,7 @@ impl Cagents {
         &mut self,
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
-        report: Option<String>,
+        report: Option<MutationReport>,
         committed: bool,
     ) -> Handled {
         let Some(mutation) = self
@@ -467,6 +467,7 @@ impl Cagents {
                 refreshes.push(repository_task(runtime.refresh_after_mutation(card)));
             }
         }
+        let inline_error = report.as_ref().map(|report| report.headline_for(None));
         let bound = self
             .sidebar_model
             .source_control
@@ -474,7 +475,7 @@ impl Cagents {
             .filter(|source| source.key.canonical_path == key.canonical_path)
             .map(|source| {
                 source.set_mutation(None);
-                source.set_error(report.clone());
+                source.set_error(inline_error.clone());
                 source.key.clone()
             });
         let secondary: Vec<ActiveWorktreeKey> = self
@@ -484,13 +485,28 @@ impl Cagents {
             .filter(|entry| entry.model.key.canonical_path == key.canonical_path)
             .map(|entry| {
                 entry.model.set_mutation(None);
-                entry.model.set_error(report.clone());
+                entry.model.set_error(inline_error.clone());
                 entry.model.key.clone()
             })
             .collect();
         if let Some(report) = report {
-            let notice =
-                TransientNotice::error(format!("{}: {report}", display_path(&key.canonical_path)));
+            let location = display_path(&key.canonical_path);
+            let headline = report.headline_for(Some(&location));
+            let cause = report.cause.trim();
+            let notice = if report.is_error() {
+                if cause.is_empty() {
+                    TransientNotice::error(headline)
+                } else {
+                    TransientNotice::failure(headline, cause)
+                }
+            } else {
+                let warning = TransientNotice::warning(headline);
+                if cause.is_empty() {
+                    warning
+                } else {
+                    warning.with_cause(cause)
+                }
+            };
             self.status = Some(match notice_key {
                 Some(key) => notice.with_key(key),
                 None => notice,

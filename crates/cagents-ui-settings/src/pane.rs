@@ -1660,7 +1660,7 @@ fn settings_layout<'a>(
         // sitting under a control.
         results.insert(
             0,
-            design::body(format!("Settings could not be saved: {message}"))
+            design::body(message)
                 .class(cosmic::theme::Text::Custom(design::destructive_text))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
@@ -3554,6 +3554,45 @@ mod keyboard_table_tests {
         assert!(
             !cost_only.iter().any(|control| control.name == "Branch"),
             "searching dollars should narrow to Cost: {cost_only:#?}"
+        );
+    }
+
+    #[test]
+    fn settings_feedback_error_renders_verbatim_without_redundant_prefix() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let message = "Couldn't save your settings. Change the setting again to retry.";
+        let feedback = SettingsFeedback::Error(message.to_owned());
+        let mut context = test_context(&invalid, DictationSettings::default());
+        context.feedback = Some(&feedback);
+        let mut element = settings_layout(SettingsCategory::General, &draft, "", &context, 900.0);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 2000.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let labels: Vec<String> = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+            .collect();
+        assert!(
+            labels.iter().any(|label| label == message),
+            "expected verbatim plain message in rendered labels: {labels:#?}"
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.contains("Settings could not be saved:")),
+            "must not double-prefix SettingsFeedback::Error: {labels:#?}"
         );
     }
 }

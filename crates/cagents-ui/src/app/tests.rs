@@ -94,17 +94,31 @@ fn terminal_scrollback_settings_draft_reaches_runtime_as_bytes() {
 
 #[test]
 fn completed_push_observation_warning_preserves_known_completion() {
-    let notice = super::push_report(Ok(crate::repository::PushOutcome::OutcomeUnknown {
+    let report = super::push_report(Ok(crate::repository::PushOutcome::OutcomeUnknown {
         failure: crate::repository::MutationFailure::Reconciliation {
             reason: "The source branch changed during the push".into(),
         },
     }))
     .unwrap();
-    assert!(notice.starts_with("Push completed,"));
-    assert!(notice.contains("published commit is uncertain"));
-    assert!(notice.contains("Checking what Git holds now."));
-    assert!(!notice.contains("may or may not have reached"));
-    assert!(!notice.to_ascii_lowercase().contains("refresh"));
+    let headline = report.headline_for(None);
+    assert!(headline.starts_with("Push completed,"), "{headline}");
+    assert!(
+        headline.contains("published commit couldn't be confirmed"),
+        "{headline}"
+    );
+    assert!(
+        headline.contains("Checking what Git holds now."),
+        "{headline}"
+    );
+    assert!(
+        !headline.contains("may or may not have reached"),
+        "{headline}"
+    );
+    assert!(
+        !headline.to_ascii_lowercase().contains("refresh"),
+        "{headline}"
+    );
+    assert_eq!(report.cause, "The source branch changed during the push");
 }
 
 use super::*;
@@ -1877,7 +1891,7 @@ fn source_control_mutated(
     app: &mut Cagents,
     key: &ActiveWorktreeKey,
     operation: uuid::Uuid,
-    report: Option<String>,
+    report: Option<MutationReport>,
     committed: bool,
 ) {
     drop(app.update(Message::SourceControlMutated {
@@ -3650,8 +3664,13 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
         "Couldn't save your settings. Change the setting again to retry."
     );
     assert_eq!(notice.details.as_deref(), Some(raw));
-    // The settings page still shows its own reason.
-    assert_eq!(app.settings_ui.save_error.as_deref(), Some(raw));
+    // The settings page shows the same plain message rather than the raw error
+    // or full settings path.
+    assert_eq!(
+        app.settings_ui.save_error.as_deref(),
+        Some("Couldn't save your settings. Change the setting again to retry.")
+    );
+    assert!(!app.settings_ui.save_error.as_deref().unwrap().contains(raw));
 
     // Settings that couldn't be read aren't saved until they're reset, so
     // changing the setting again wouldn't help.
@@ -3666,6 +3685,12 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
         latest_notice(&app).message,
         "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
     );
+    assert_eq!(
+        app.settings_ui.save_error.as_deref(),
+        Some(
+            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+        )
+    );
 
     // Without a place to keep settings, neither retrying nor a reset helps.
     let mut app = context_inspector_test_app(false);
@@ -3678,6 +3703,10 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     assert_eq!(
         latest_notice(&app).message,
         "Couldn't find where to keep your settings, so changes won't be saved."
+    );
+    assert_eq!(
+        app.settings_ui.save_error.as_deref(),
+        Some("Couldn't find where to keep your settings, so changes won't be saved.")
     );
 
     let mut app = context_inspector_test_app(false);
@@ -12749,7 +12778,10 @@ fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     app.active_workspace = Some(key.canonical_path.clone());
     drop(app.rebind_source_control());
     let operation = app.begin_mutation(&key, MutationKind::Stage, None).unwrap();
-    let report = mutation_report("Stage", Ok(MutationOutcome::Applied { paths: Vec::new() }));
+    let report = mutation_report(
+        MutationOperation::Stage,
+        Ok(MutationOutcome::Applied { paths: Vec::new() }),
+    );
     assert!(report.is_none());
     source_control_mutated(&mut app, &key, operation, report, false);
     assert!(
@@ -12809,7 +12841,10 @@ fn a_stale_git_completion_cannot_clear_or_replace_a_newer_owners_notice() {
         &mut app,
         &key,
         retry,
-        Some("stale other failure".into()),
+        Some(MutationReport::worker_failed(
+            MutationOperation::Stage,
+            "stale other failure",
+        )),
         false,
     );
     drop(app.update(Message::DismissNotice(first_notice.id)));
@@ -12877,7 +12912,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
         );
         let first = app.source_control_mutations[&key.canonical_path];
         assert_eq!(first.kind, MutationKind::Stage);
-        let report = mutation_report("Stage", Ok(outcome));
+        let report = mutation_report(MutationOperation::Stage, Ok(outcome));
         assert!(report.is_some());
         source_control_mutated(&mut app, &key, first.id, report, false);
         assert_eq!(app.notices.len(), 1);
@@ -12896,7 +12931,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
         assert_eq!(second.kind, MutationKind::Stage);
         assert_ne!(second.id, first.id);
         let report = mutation_report(
-            "Stage",
+            MutationOperation::Stage,
             Ok(MutationOutcome::Applied {
                 paths: vec![path_b.clone()],
             }),
@@ -12950,7 +12985,16 @@ fn git_mutation_ownership_survives_navigation_and_fences_old_completions() {
     let newer = app
         .begin_mutation(&key, MutationKind::Unstage, None)
         .unwrap();
-    source_control_mutated(&mut app, &key, first, Some("stale failure".into()), true);
+    source_control_mutated(
+        &mut app,
+        &key,
+        first,
+        Some(MutationReport::worker_failed(
+            MutationOperation::Stage,
+            "stale failure",
+        )),
+        true,
+    );
     assert!(source_control(&app).busy());
     assert_eq!(app.source_control_mutations[&key.canonical_path].id, newer);
     assert!(source_control(&app).error.is_none());
@@ -18029,7 +18073,7 @@ fn a_mutation_that_did_not_do_all_of_what_it_was_asked_says_so() {
     let path = RepoPath::parse("src/app.rs").expect("a repository path");
     assert_eq!(
         mutation_report(
-            "Stage",
+            MutationOperation::Stage,
             Ok(MutationOutcome::Applied {
                 paths: vec![path.clone()]
             })
@@ -18040,7 +18084,7 @@ fn a_mutation_that_did_not_do_all_of_what_it_was_asked_says_so() {
     );
 
     let partial = mutation_report(
-        "Stage",
+        MutationOperation::Stage,
         Ok(MutationOutcome::PartiallyApplied {
             paths: vec![path.clone()],
             failures: vec![crate::repository::MutationFailure::Rejected {
@@ -18049,11 +18093,16 @@ fn a_mutation_that_did_not_do_all_of_what_it_was_asked_says_so() {
         }),
     )
     .expect("a partial application is a failure with a known good half");
-    assert!(partial.contains("1 path"), "{partial}");
-    assert!(partial.contains("pathspec did not match"), "{partial}");
+    let partial_headline = partial.headline_for(Some("~/repo"));
+    assert!(partial_headline.contains("1 file"), "{partial_headline}");
+    assert!(
+        partial.cause.contains("pathspec did not match"),
+        "{}",
+        partial.cause
+    );
 
     let unknown = mutation_report(
-        "Stage",
+        MutationOperation::Stage,
         Ok(MutationOutcome::OutcomeUnknown {
             failure: crate::repository::MutationFailure::Rejected {
                 reason: "git was killed".into(),
@@ -18061,14 +18110,138 @@ fn a_mutation_that_did_not_do_all_of_what_it_was_asked_says_so() {
         }),
     )
     .expect("an unknown outcome is not a success");
-    assert!(unknown.contains("may or may not"), "{unknown}");
+    let unknown_headline = unknown.headline_for(Some("~/repo"));
     assert!(
-        unknown.contains("Checking what Git holds now."),
-        "{unknown}"
+        unknown_headline.contains("may or may not"),
+        "{unknown_headline}"
     );
     assert!(
-        !unknown.to_ascii_lowercase().contains("refresh"),
-        "{unknown}"
+        unknown_headline.contains("Checking what Git holds now."),
+        "{unknown_headline}"
+    );
+    assert!(
+        !unknown_headline.to_ascii_lowercase().contains("refresh"),
+        "{unknown_headline}"
+    );
+    assert_eq!(unknown.cause, "git was killed");
+}
+
+#[test]
+fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report_in_details() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let shown = display_path(&key.canonical_path);
+
+    // Failed commit -> plain headline, raw pre-commit stderr in details, inline error omits path.
+    let op = app
+        .begin_mutation(&key, MutationKind::Commit, None)
+        .unwrap();
+    let (report, committed) = commit_report(Ok(CommitOutcome::NotCreated {
+        failure: crate::repository::MutationFailure::Rejected {
+            reason: "pre-commit hook failed: exit status 1".into(),
+        },
+    }));
+    source_control_mutated(&mut app, &key, op, report, committed);
+    let notice = latest_notice(&app);
+    assert_eq!(notice.severity, NoticeSeverity::Error);
+    assert_eq!(notice.message, format!("Couldn't commit in {shown}."));
+    assert_eq!(
+        notice.details.as_deref(),
+        Some("pre-commit hook failed: exit status 1")
+    );
+    assert_eq!(
+        source_control(&app).error.as_deref(),
+        Some("Couldn't commit.")
+    );
+
+    // Partial discard -> Warning with exact counts, raw per-path failure in details.
+    let op = app
+        .begin_mutation(&key, MutationKind::Discard, None)
+        .unwrap();
+    let report = mutation_report(
+        MutationOperation::Discard,
+        Ok(MutationOutcome::PartiallyApplied {
+            paths: vec![
+                RepoPath::parse("a.rs").unwrap(),
+                RepoPath::parse("b.rs").unwrap(),
+                RepoPath::parse("c.rs").unwrap(),
+            ],
+            failures: vec![crate::repository::MutationFailure::Path {
+                path: RepoPath::parse("d.rs").unwrap(),
+                reason: "Permission denied (os error 13)".into(),
+            }],
+        }),
+    );
+    source_control_mutated(&mut app, &key, op, report, false);
+    let notice = latest_notice(&app);
+    assert_eq!(notice.severity, NoticeSeverity::Warning);
+    assert_eq!(
+        notice.message,
+        format!("Discarded 3 of 4 files in {shown}.")
+    );
+    assert!(
+        notice
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains("d.rs") && details.contains("os error 13"))
+    );
+    assert_eq!(
+        source_control(&app).error.as_deref(),
+        Some("Discarded 3 of 4 files.")
+    );
+}
+
+#[test]
+fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
+    let mut app = context_inspector_test_app(false);
+    let project_id = ProjectId::new();
+    let raw = "could not discover project /tmp/broken: fatal: bad config line 1";
+    let err = repository_load::discover_checkout_error(
+        Path::new("/tmp/broken"),
+        crate::project_location::DiscoverError::GitDiscoveryFailed {
+            directory: PathBuf::from("/tmp/broken"),
+            diagnostic: "fatal: bad config line 1".into(),
+        },
+    );
+    assert_eq!(
+        err.summary,
+        "Could not read Git metadata for the checkout at /tmp/broken"
+    );
+    assert_eq!(err.cause.as_deref(), Some(raw));
+
+    app.project_ui
+        .resolving_picks
+        .insert(project_id, HashMap::new());
+    drop(app.update(Message::RepositoryLocationResolved {
+        project_id,
+        result: Err(err.clone()),
+    }));
+    let notice = latest_notice(&app);
+    assert_eq!(notice.message, err.summary);
+    assert_eq!(notice.details.as_deref(), Some(raw));
+    assert!(!notice.message.contains("fatal:"));
+
+    // InspectPath errors keep internal Git probe paths (HEAD/objects/refs) out
+    // of the inline summary and strip a trailing `.git` segment.
+    let inspect = repository_load::discover_checkout_error(
+        Path::new("/tmp/broken/.git"),
+        crate::project_location::DiscoverError::InspectPath {
+            path: PathBuf::from("/tmp/parent/HEAD"),
+            error: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        },
+    );
+    assert_eq!(
+        inspect.summary,
+        "Permission denied inspecting Git metadata for /tmp/broken"
+    );
+    assert!(!inspect.summary.contains("HEAD"));
+    assert!(!inspect.summary.contains(".git"));
+    assert!(
+        inspect
+            .cause
+            .as_deref()
+            .is_some_and(|cause| cause.contains("/tmp/parent/HEAD"))
     );
 }
 
@@ -18090,8 +18263,10 @@ fn only_a_created_commit_clears_the_message_the_user_typed() {
         }],
     }));
     assert!(committed, "the commit exists; the hook ran after it");
+    let warning = report.expect("a failing hook is reported");
+    assert!(!warning.is_error());
     assert!(
-        report.expect("a failing hook is reported").contains("hook"),
+        warning.cause.contains("hook"),
         "a warning that is not shown is a commit the user thinks was clean"
     );
 

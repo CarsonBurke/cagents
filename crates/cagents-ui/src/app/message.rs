@@ -66,7 +66,7 @@ pub enum Message {
     SourceControlMutated {
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
-        report: Option<String>,
+        report: Option<sidebar::MutationReport>,
         /// A commit that succeeded clears the message input; one that did not
         /// must keep it, because the text is the user's work.
         committed: bool,
@@ -150,7 +150,7 @@ pub enum Message {
     RepositorySelected(Result<PathBuf, String>),
     RepositoryLocationResolved {
         project_id: ProjectId,
-        result: Result<repository_loaded::PickedRepository, String>,
+        result: Result<repository_loaded::PickedRepository, repository_load::RepositoryLoadError>,
     },
     DeviceProjectLoaded {
         project_id: ProjectId,
