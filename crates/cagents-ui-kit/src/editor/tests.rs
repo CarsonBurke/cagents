@@ -1407,3 +1407,76 @@ fn svg_preview_reuses_cached_fontdb_until_font_version_changes() {
     assert!(std::sync::Arc::ptr_eq(&c, &d));
     assert_eq!(loads, 2);
 }
+
+#[test]
+fn deleting_a_folder_removes_links_in_it_without_following_them() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    std::fs::write(outside.path().join("kept.txt"), "kept").unwrap();
+    std::fs::create_dir_all(root.path().join("doomed/nested/deeper")).unwrap();
+    std::fs::write(root.path().join("doomed/nested/deeper/file.txt"), "x").unwrap();
+    symlink(outside.path(), root.path().join("doomed/nested/link")).unwrap();
+    std::fs::write(root.path().join("beside.txt"), "beside").unwrap();
+
+    delete_entry(root.path(), Path::new("doomed")).unwrap();
+
+    assert!(!root.path().join("doomed").exists());
+    assert!(root.path().join("beside.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("kept.txt")).unwrap(),
+        "kept",
+        "a link is removed as itself, never through"
+    );
+    assert!(delete_entry(root.path(), Path::new("")).is_err());
+    assert!(delete_entry(root.path(), Path::new("../escape")).is_err());
+}
+
+#[test]
+fn a_folder_renames_beside_itself_but_never_into_itself_or_over_anything() {
+    let root = tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("old/inner")).unwrap();
+    std::fs::write(root.path().join("old/inner/file.txt"), "x").unwrap();
+    std::fs::create_dir(root.path().join("taken")).unwrap();
+    std::fs::write(root.path().join("plain.txt"), "plain").unwrap();
+    symlink(root.path().join("old"), root.path().join("link")).unwrap();
+
+    assert!(rename_directory(root.path(), Path::new("old"), Path::new("old/inner/x")).is_err());
+    assert!(rename_directory(root.path(), Path::new("old"), Path::new("taken")).is_err());
+    assert!(rename_directory(root.path(), Path::new("plain.txt"), Path::new("p")).is_err());
+    assert!(
+        rename_directory(root.path(), Path::new("link"), Path::new("moved")).is_err(),
+        "a link to a folder is not the folder"
+    );
+    rename_directory(root.path(), Path::new("old"), Path::new("new")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("new/inner/file.txt")).unwrap(),
+        "x"
+    );
+    assert!(!root.path().join("old").exists());
+}
+
+#[test]
+fn new_entries_make_missing_folders_and_never_replace_or_follow_links() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    std::fs::write(root.path().join("taken.txt"), "taken").unwrap();
+    symlink(outside.path(), root.path().join("out")).unwrap();
+
+    create_file(root.path(), Path::new("a/b/new.txt")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("a/b/new.txt")).unwrap(),
+        ""
+    );
+    create_directory(root.path(), Path::new("c/d")).unwrap();
+    assert!(root.path().join("c/d").is_dir());
+
+    assert!(create_file(root.path(), Path::new("taken.txt")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("taken.txt")).unwrap(),
+        "taken"
+    );
+    assert!(create_directory(root.path(), Path::new("c/d")).is_err());
+    assert!(create_file(root.path(), Path::new("out/escaped.txt")).is_err());
+    assert!(create_directory(root.path(), Path::new("out/escaped")).is_err());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}

@@ -402,6 +402,12 @@ enum FileContextCommand<'a> {
         path: &'a RepoPath,
         command: FileCommand,
     },
+    /// A new file, or with `directory` a new folder, in the folder `path`.
+    New {
+        key: &'a ActiveWorktreeKey,
+        path: &'a RepoPath,
+        directory: bool,
+    },
     Editor {
         key: &'a ActiveWorktreeKey,
         path: &'a RepoPath,
@@ -418,6 +424,15 @@ impl widget::menu::Action for FileContextCommand<'_> {
                 key: (*key).clone(),
                 path: (*path).clone(),
                 command: *command,
+            },
+            Self::New {
+                key,
+                path,
+                directory,
+            } => SidebarAction::NewEntry {
+                key: (*key).clone(),
+                parent: Some((*path).clone()),
+                directory: *directory,
             },
             Self::Editor {
                 key,
@@ -463,12 +478,12 @@ impl<'a> FileMenus<'a> {
 /// The file commands a row offers, in the order its menu draws them.
 ///
 /// `file_management` is the host's willingness to mutate the working tree, so
-/// it gates Rename and Duplicate and nothing else: copying a path is a
-/// clipboard write, and a row that offers no command at all reads as dead
-/// chrome. Directories are copyable for the same reason, and only the two
-/// mutations have nothing to do on one. A device's file shows in its own
-/// folder in cagents' device browser, since this computer's file manager
-/// can't reach it.
+/// it gates Rename, Duplicate and Delete and nothing else: copying a path is
+/// a clipboard write, and a row that offers no command at all reads as dead
+/// chrome. Directories are copyable for the same reason, and renamed and
+/// deleted like files; only Duplicate has nothing to do on one. A device's
+/// file shows in its own folder in cagents' device browser, since this
+/// computer's file manager can't reach it.
 pub(super) fn file_commands(
     directory: bool,
     menus: FileMenus<'_>,
@@ -495,16 +510,61 @@ pub(super) fn file_commands(
             FileCommand::CopyRelativePath,
         ),
         (reveal, Icon::OpenFolder, FileCommand::RevealInFileManager),
+        ("Delete…".to_owned(), Icon::Delete, FileCommand::Delete),
     ]
     .into_iter()
-    .filter(move |(_, _, command)| {
-        !matches!(command, FileCommand::Rename | FileCommand::CopyFile)
-            || (menus.file_management && !directory)
+    .filter(move |(_, _, command)| match command {
+        FileCommand::Rename | FileCommand::Delete => menus.file_management,
+        FileCommand::CopyFile => menus.file_management && !directory,
+        FileCommand::CopyPath
+        | FileCommand::CopyRelativePath
+        | FileCommand::RevealInFileManager => true,
     })
 }
 
+/// What a folder row's menu creates in it, ahead of its other commands:
+/// a new file and a new folder, where the host manages files.
+pub(super) fn new_entry_commands(
+    directory: bool,
+    menus: FileMenus<'_>,
+) -> impl Iterator<Item = (&'static str, Icon, bool)> {
+    [
+        ("New file…", Icon::AddedFile, false),
+        ("New folder…", Icon::FolderAdd, true),
+    ]
+    .into_iter()
+    .filter(move |_| directory && menus.file_management)
+}
+
+/// The command a key pressed on a focused file row asks for: F2 renames
+/// it and Delete deletes it, as file managers do, where the host manages
+/// files.
+pub(super) fn file_row_key(
+    event: &cosmic::iced::keyboard::Event,
+    menus: FileMenus<'_>,
+) -> Option<FileCommand> {
+    use cosmic::iced::keyboard::{Event, Key, key::Named};
+    let Event::KeyPressed {
+        key: Key::Named(key),
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if !menus.file_management || !modifiers.is_empty() {
+        return None;
+    }
+    match key {
+        Named::F2 => Some(FileCommand::Rename),
+        Named::Delete => Some(FileCommand::Delete),
+        _ => None,
+    }
+}
+
 /// The right-click menu for one file-tree row. Every row has one: see
-/// [`file_commands`].
+/// [`file_commands`]. Where the host manages files, F2 and Delete on the
+/// focused row rename and delete it.
 pub(super) fn file_context_controls<'a>(
     content: Element<'a, SidebarAction>,
     key: &ActiveWorktreeKey,
@@ -517,13 +577,31 @@ pub(super) fn file_context_controls<'a>(
     }
     let path = &row.path;
     let editors = menus.editors;
-    let mut entries = Vec::with_capacity(5 + editors.len());
-    let mut previous_group = None;
+    let mut entries = Vec::with_capacity(8 + editors.len());
+    for (label, icon, directory) in new_entry_commands(row.directory, menus) {
+        entries.push(widget::menu::Item::Button(
+            label.to_owned(),
+            Some(icon.handle()),
+            FileContextCommand::New {
+                key,
+                path,
+                directory,
+            },
+        ));
+    }
+    let mut previous_group = (!entries.is_empty()).then_some(0);
+    let mut delete = None;
     for (label, icon, command) in file_commands(row.directory, menus) {
         let group = match command {
-            FileCommand::Rename | FileCommand::CopyFile => 0,
-            FileCommand::CopyPath | FileCommand::CopyRelativePath => 1,
-            FileCommand::RevealInFileManager => 2,
+            FileCommand::Rename | FileCommand::CopyFile => 1,
+            FileCommand::CopyPath | FileCommand::CopyRelativePath => 2,
+            FileCommand::RevealInFileManager => 3,
+            // Last, apart, after the editors: the one command that
+            // removes what the row names.
+            FileCommand::Delete => {
+                delete = Some((label, icon));
+                continue;
+            }
         };
         if previous_group.is_some_and(|previous| previous != group) {
             entries.push(widget::menu::Item::Divider);
@@ -548,10 +626,34 @@ pub(super) fn file_context_controls<'a>(
             )
         }));
     }
-    crate::interaction::context_menu(
+    if let Some((label, icon)) = delete {
+        entries.push(widget::menu::Item::Divider);
+        entries.push(widget::menu::Item::Button(
+            label,
+            Some(icon.handle()),
+            FileContextCommand::Manage {
+                key,
+                path,
+                command: FileCommand::Delete,
+            },
+        ));
+    }
+    let menu = crate::interaction::context_menu(
         content,
         widget::menu::items(&std::collections::HashMap::new(), entries),
-    )
+    );
+    if !menus.file_management {
+        return menu;
+    }
+    let key = key.clone();
+    let path = path.clone();
+    crate::interaction::focused_key(menu, move |event| {
+        file_row_key(event, menus).map(|command| SidebarAction::FileCommand {
+            key: key.clone(),
+            path: path.clone(),
+            command,
+        })
+    })
 }
 
 fn editor_icon(editor: &SidebarEditor) -> icon::Handle {

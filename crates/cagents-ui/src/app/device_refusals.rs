@@ -61,6 +61,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::SetChangesTab { key, .. }
         | A::OpenFileInEditor { key, .. }
         | A::FileCommand { key, .. }
+        | A::NewEntry { key, .. }
         | A::ToggleDirectory { key, .. }
         | A::ToggleChangeDirectory { key, .. }
         | A::OpenFile { key, .. }

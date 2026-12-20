@@ -116,7 +116,14 @@ pub fn worktree_sidebar_with_body<'a, M: 'a>(
     };
     let worktree = bound_worktree(model, source);
     let view = PanelView::new(panel, navigation, state).shown(source);
-    let header = source_control_header(state, source, worktree, modal_open, view);
+    let header = source_control_header(
+        state,
+        source,
+        worktree,
+        modal_open,
+        view,
+        FileMenus::of(model).file_management,
+    );
     let navigation = panel_navigation(
         source,
         modal_open,
@@ -564,13 +571,17 @@ fn source_control_header_parts_scoped<'a>(
     }
 }
 
-/// The worktree title row of the standalone and full-height panels.
+/// The worktree title row of the standalone and full-height panels. Where
+/// the host manages files, Files leads its controls with New file and New
+/// folder, which create at the top of the tree; a folder's own menu creates
+/// inside it.
 pub(super) fn source_control_header<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     worktree: Option<&'a SidebarWorktree>,
     modal_open: bool,
     view: PanelView,
+    file_management: bool,
 ) -> Element<'a, SidebarAction> {
     let parts = source_control_header_parts_scoped(
         state,
@@ -604,10 +615,17 @@ pub(super) fn source_control_header<'a>(
         .width(Length::Fill)
         .into(),
     ]);
+    let creates = (file_management
+        && view == PanelView::Files
+        && matches!(source.data_state, SidebarDataState::Ready))
+    .then(|| new_entry_controls(&source.key, modal_open))
+    .into_iter()
+    .flatten();
     for control in parts
         .upload
         .into_iter()
         .chain(parts.copy_branch)
+        .chain(creates)
         .chain(parts.controls)
     {
         header = header.push(control);
@@ -618,6 +636,40 @@ pub(super) fn source_control_header<'a>(
         .height(design::HEADER_CONTENT_HEIGHT)
         .width(Length::Fill)
         .into()
+}
+
+/// New file and New folder, at the top of the worktree `key` names.
+fn new_entry_controls<'a>(
+    key: &ActiveWorktreeKey,
+    modal_open: bool,
+) -> [Element<'a, SidebarAction>; 2] {
+    [
+        (Icon::AddedFile, "New file", false),
+        (Icon::FolderAdd, "New folder", true),
+    ]
+    .map(|(icon, label, directory)| {
+        crate::ui_controls::icon_button(icon, label)
+            .on_press_maybe(gated(
+                SidebarAction::NewEntry {
+                    key: key.clone(),
+                    parent: None,
+                    directory,
+                },
+                modal_open,
+            ))
+            .id(new_entry_control_id(key, directory))
+            .into()
+    })
+}
+
+/// The header's New file control, or with `directory` its New folder
+/// control, for the worktree `key` names.
+pub fn new_entry_control_id(key: &ActiveWorktreeKey, directory: bool) -> Id {
+    Id::new(format!(
+        "sidebar.files.new-{}.{}",
+        if directory { "folder" } else { "file" },
+        key.worktree_id
+    ))
 }
 
 /// Whether `tab` shows a list of changed files right now, which the
@@ -772,7 +824,14 @@ fn source_control_panel<'a>(
     width: f32,
 ) -> Element<'a, SidebarAction> {
     let view = PanelView::new(panel, navigation, state).shown(source);
-    let header = source_control_header(state, source, worktree, modal_open, view);
+    let header = source_control_header(
+        state,
+        source,
+        worktree,
+        modal_open,
+        view,
+        menus.file_management,
+    );
     let tabs = panel_navigation(source, modal_open, view, navigation, width);
     let parts = panel_parts(
         state,
