@@ -105,6 +105,8 @@ pub mod performance;
 #[cfg(all(test, feature = "ui"))]
 #[path = "persistence_fixture.rs"]
 mod persistence;
+#[cfg(feature = "host")]
+pub use cagents_os::peer_confinement;
 pub use cagents_os::pinned_process;
 pub use cagents_os::process;
 pub mod project_catalog;

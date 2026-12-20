@@ -18,6 +18,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
             reported: None,
             sandbox: None,
             provider_sandbox: false,
+            unproven_origin: false,
         });
         let modes = provider
             .permission_modes()
@@ -31,6 +32,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
                 reported: None,
                 sandbox: None,
                 provider_sandbox: false,
+                unproven_origin: false,
             });
         }
     }
@@ -42,6 +44,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
         reported: None,
         sandbox: None,
         provider_sandbox: false,
+        unproven_origin: false,
     });
     for ceiling in ceilings {
         assert_eq!(
@@ -661,6 +664,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             reported: None,
             sandbox: None,
             provider_sandbox: false,
+            unproven_origin: false,
         },
         Ceiling::confirmed(Provider::Omp, Some("write")),
     ];
@@ -674,6 +678,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 reported: None,
                 sandbox: None,
                 provider_sandbox: false,
+                unproven_origin: false,
             });
         }
     }
@@ -685,6 +690,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             reported: None,
             sandbox: None,
             provider_sandbox: false,
+            unproven_origin: false,
         });
         let named = provider
             .permission_modes()
@@ -699,6 +705,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 reported: None,
                 sandbox: None,
                 provider_sandbox: false,
+                unproven_origin: false,
             });
         }
     }
@@ -762,6 +769,7 @@ fn a_refusal_names_the_mode_an_omitted_one_gives() {
         reported: None,
         sandbox: None,
         provider_sandbox: false,
+        unproven_origin: false,
     };
     assert_eq!(
         never.child(Provider::Codex, Some("never/danger-full-access")),
@@ -2391,4 +2399,61 @@ fn terminal_launch_snapshot_captures_file_settings_and_skips_lazy_providers() {
         ..shell
     };
     assert_eq!(Ceiling::terminal_launch_snapshot(&omp), None);
+}
+
+#[test]
+fn unknown_or_non_provider_child_ceiling_disables_unconfined_bypass() {
+    let claude_default = Ceiling::confirmed(Provider::Claude, Some("default"));
+    let claude_plan = Ceiling::confirmed(Provider::Claude, Some("plan"));
+    let codex_ws = Ceiling::confirmed(Provider::Codex, Some("on-request/workspace-write"));
+
+    assert!(claude_default.allows_unconfined_bypass());
+    assert!(claude_plan.allows_unconfined_bypass());
+    assert!(codex_ws.allows_unconfined_bypass());
+    assert!(!Ceiling::unknown().allows_unconfined_bypass());
+
+    // Absorbing `Ceiling::unknown()` in either argument position must disable
+    // unconfined sandbox bypass even when `provider` stays `Some(...)`.
+    assert!(
+        !claude_default
+            .clone()
+            .within(Ceiling::unknown())
+            .allows_unconfined_bypass()
+    );
+    assert!(
+        !claude_plan
+            .clone()
+            .within(Ceiling::unknown())
+            .allows_unconfined_bypass()
+    );
+    assert!(
+        !Ceiling::unknown()
+            .within(claude_plan.clone())
+            .allows_unconfined_bypass()
+    );
+    assert!(
+        !Ceiling::unknown()
+            .within(codex_ws.clone())
+            .allows_unconfined_bypass()
+    );
+
+    // Combining two known providers preserves unconfined bypass.
+    assert!(
+        claude_default
+            .within(codex_ws.clone())
+            .allows_unconfined_bypass()
+    );
+
+    // Non-provider child shell marker disables unconfined bypass and propagates
+    // through `within()`.
+    let child_shell = codex_ws.clone().without_provider_escalation();
+    assert!(!child_shell.allows_unconfined_bypass());
+    assert!(child_shell.sandbox().is_some());
+    assert!(
+        !child_shell
+            .clone()
+            .within(claude_plan.clone())
+            .allows_unconfined_bypass()
+    );
+    assert!(!claude_plan.within(child_shell).allows_unconfined_bypass());
 }

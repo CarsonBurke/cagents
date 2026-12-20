@@ -6,6 +6,8 @@ pub mod child_events;
 pub mod child_reaper;
 #[cfg(all(feature = "host", target_os = "macos"))]
 pub mod descendants;
+#[cfg(feature = "host")]
+pub use crate::peer_confinement::{Confinement, ConfinementReason, socket_peer_confinement};
 /// The exact-process pin the daemon waits on and signals, which no process
 /// that later takes its pid can stand in for.
 pub use crate::pinned_process::PinnedProcess;

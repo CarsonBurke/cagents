@@ -386,6 +386,10 @@ pub struct Ceiling {
     /// same-provider children in the same sandbox; Claude Code caps
     /// same-provider delegation at `AutoEdit` too.
     provider_sandbox: bool,
+    /// Whether an unrecognised ceiling (`Ceiling::unknown()`) or a non-provider
+    /// child terminal contributed to this ceiling, disabling Linux unconfined
+    /// sandbox bypass even when `provider` is `Some(...)`.
+    unproven_origin: bool,
 }
 
 /// What restricts a session beyond what its provider reports of its mode,
@@ -466,6 +470,7 @@ impl Ceiling {
                 .then(|| Restriction::Sandbox.sandbox(Some(provider)))
                 .flatten(),
             provider_sandbox: provider == Provider::Muse,
+            unproven_origin: false,
         }
     }
 
@@ -478,6 +483,7 @@ impl Ceiling {
             reported: None,
             sandbox: None,
             provider_sandbox: false,
+            unproven_origin: false,
         }
     }
 
@@ -559,6 +565,7 @@ impl Ceiling {
             reported: None,
             sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
             provider_sandbox: muse_sandboxed.is_some(),
+            unproven_origin: false,
         };
         if let Some(restriction) = claude_sandbox(provider, recipe, arguments, observed) {
             ceiling = ceiling.restricted(restriction);
@@ -609,6 +616,7 @@ impl Ceiling {
                 reported: None,
                 sandbox: confirmed.sandbox.clone(),
                 provider_sandbox: confirmed.provider_sandbox,
+                unproven_origin: false,
             };
             if launched.mode.is_some() && launched.tier() <= Tier::Ask {
                 launched
@@ -728,13 +736,31 @@ impl Ceiling {
         {
             stricter.sandbox = Some(sandbox.into());
         }
+        if looser.unproven_origin || looser.provider.is_none() || stricter.provider.is_none() {
+            stricter.unproven_origin = true;
+        }
         stricter
+    }
+
+    /// Marks a ceiling inherited by a non-provider child terminal (such as a
+    /// plain shell started by a sandboxed agent) so it cannot bypass its
+    /// inherited sandbox via Linux unconfined-peer detection.
+    pub fn without_provider_escalation(mut self) -> Self {
+        self.unproven_origin = true;
+        self
     }
 
     /// Whether the session may approve a tool request for an agent it
     /// started: only when it runs with nothing asking itself.
     pub fn may_approve(&self) -> bool {
         self.tier() == Tier::Full
+    }
+
+    /// Whether an unconfined Linux peer may bypass this ceiling's sandbox
+    /// prompt: only when the ceiling comes strictly from known providers
+    /// (never `Ceiling::unknown()` or a non-provider child shell).
+    pub fn allows_unconfined_bypass(&self) -> bool {
+        self.provider.is_some() && !self.unproven_origin
     }
 
     /// Where a sandbox confines the session's own commands, as in "inside
@@ -1630,6 +1656,7 @@ impl Ceiling {
             reported: None,
             sandbox: None,
             provider_sandbox: false,
+            unproven_origin: false,
         })
     }
 }

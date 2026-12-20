@@ -7077,3 +7077,34 @@ fn device_relay_statuses_requires_negotiation_and_person_standing() {
     serve(peer, 3, Arc::clone(&host));
     agent.join().unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handshake_records_linux_peer_confinement_from_socket() {
+    let (_, host) = panic_test_host("peer-confinement-handshake");
+    let (client, server) = UnixStream::pair().unwrap();
+    let expected = crate::daemon::peer_credentials(&server)
+        .ok()
+        .is_some_and(|peer| crate::daemon::socket_peer_confinement(&server, peer).is_unconfined());
+    let server_host = Arc::clone(&host);
+    let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+    let server_thread = thread::spawn(move || {
+        serve_connection(
+            server,
+            7,
+            server_host,
+            |host, client_id, request, stream, transcript| {
+                let _ = observed_tx.send(host.client_standing().peer_unconfined(client_id));
+                process_wire_request(host, client_id, request, Some(stream), transcript)
+            },
+        );
+    });
+    let mut control = crate::control::ControlClient::from_stream(client).unwrap();
+    let _ = control.daemon_status().unwrap();
+    assert_eq!(
+        observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        expected
+    );
+    drop(control);
+    server_thread.join().unwrap();
+}
