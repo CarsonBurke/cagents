@@ -478,7 +478,27 @@ fn read(path: &Path) -> io::Result<Record> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
     })
+    .map_err(|error| {
+        if error.kind() != io::ErrorKind::PermissionDenied {
+            return error;
+        }
+        // Name the holder kind and terminal: a close can read several records.
+        let name = |path: Option<&Path>| {
+            path.and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        io::Error::new(
+            error.kind(),
+            format!("{error} at {}/{}", name(path.parent()), name(Some(path))),
+        )
+    })
 }
+
+/// How many opens [`read_current`] tries before refusing a path that names a
+/// freshly unlinked record on every one.
+const CURRENT_READ_ATTEMPTS: usize = 3;
 
 /// A record its holder unlinks between our open and fstat no longer names the
 /// path. Open the path again to read whatever it names now, rather than
@@ -486,16 +506,19 @@ fn read(path: &Path) -> io::Result<Record> {
 /// both decides this and authorizes the read: an unlink after it leaves the
 /// held bytes intact.
 fn read_current(mut open: impl FnMut() -> io::Result<std::fs::File>) -> io::Result<Record> {
-    for _ in 1..3 {
+    for _ in 0..CURRENT_READ_ATTEMPTS {
         let file = open()?;
         let metadata = file.metadata()?;
         if metadata.nlink() != 0 {
             return read_checked(file, &metadata, false);
         }
     }
-    read_file(open()?, false)
+    Err(unsafe_record(format_args!(
+        "unlinked before it could be read on each of {CURRENT_READ_ATTEMPTS} opens"
+    )))
 }
 
+#[cfg(any(feature = "host", test))]
 fn read_file(file: std::fs::File, allow_unlinked: bool) -> io::Result<Record> {
     let metadata = file.metadata()?;
     read_checked(file, &metadata, allow_unlinked)
@@ -506,20 +529,48 @@ fn read_checked(
     metadata: &fs::Metadata,
     allow_unlinked: bool,
 ) -> io::Result<Record> {
-    if !private_regular_file(metadata)
-        || (metadata.nlink() != 1 && !(allow_unlinked && metadata.nlink() == 0))
-        || metadata.len() > 4096
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unsafe holder discovery record",
-        ));
+    if let Some(reason) = unsafe_reason(metadata, allow_unlinked) {
+        return Err(unsafe_record(reason));
     }
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
+/// The first check a discovery record's metadata fails, worded so that a
+/// refusal names what was observed rather than only that it was unsafe.
+fn unsafe_reason(metadata: &fs::Metadata, allow_unlinked: bool) -> Option<String> {
+    let uid = crate::daemon::current_uid();
+    let links = metadata.nlink();
+    if !metadata.is_file() {
+        Some(format!(
+            "not a regular file (type {:o})",
+            metadata.mode() & 0o170000
+        ))
+    } else if metadata.uid() != uid {
+        Some(format!("owned by uid {}, not {uid}", metadata.uid()))
+    } else if metadata.mode() & 0o077 != 0 {
+        Some(format!(
+            "mode {:o} grants group or other access",
+            metadata.mode() & 0o7777
+        ))
+    } else if links != 1 && !(allow_unlinked && links == 0) {
+        Some(format!("{links} links where 1 was expected"))
+    } else if metadata.len() > 4096 {
+        Some(format!("{} bytes exceeds 4096", metadata.len()))
+    } else {
+        None
+    }
+}
+
+fn unsafe_record(reason: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("unsafe holder discovery record: {reason}"),
+    )
+}
+
+#[cfg(all(feature = "host", any(test, target_os = "macos")))]
 fn private_regular_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file()
         && metadata.uid() == crate::daemon::current_uid()
@@ -1284,9 +1335,11 @@ mod tests {
             successor.create(&directory).unwrap();
             Ok(file)
         });
+        let churning = churning.unwrap_err();
+        assert_eq!(churning.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
-            churning.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+            churning.to_string(),
+            "unsafe holder discovery record: unlinked before it could be read on each of 3 opens"
         );
         // Unlinked after the fstat that authorized it: the held bytes read.
         let file = open().unwrap();
@@ -1684,6 +1737,45 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    /// #6826: a close refused an unsafe record without saying which record
+    /// or which of its checks failed, leaving the failure unexplained.
+    #[test]
+    fn unsafe_record_refusals_name_the_record_and_failed_check() {
+        let root = crate::test_fixture::tempdir_with_prefix("holder-unsafe-").unwrap();
+        let directory = root.path().join("holders");
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let record = record();
+        let path = record.path(&directory);
+        let refusal = |expected: &str| {
+            let error = read(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unsafe holder discovery record: {expected} at holders/{}.json",
+                    record.terminal
+                )
+            );
+        };
+
+        record.create(&directory).unwrap();
+        let alias = directory.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        refusal("2 links where 1 was expected");
+        fs::remove_file(&alias).unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        refusal("mode 640 grants group or other access");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::write(&path, vec![b' '; 4097]).unwrap();
+        refusal("4097 bytes exceeds 4096");
+        fs::remove_file(&path).unwrap();
+
+        fs::create_dir(&path).unwrap();
+        refusal("not a regular file (type 40000)");
     }
 
     #[test]
