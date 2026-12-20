@@ -164,7 +164,9 @@ impl Failure {
                 details: None,
             };
         }
-        Self::of(activity, error)
+        // The daemon's own words, without the transport's framing, which
+        // would read as the report's first words beneath the sentence.
+        Self::of(activity, error.reason())
     }
 
     /// `activity` didn't happen, for the reason `cause` gives in its
@@ -400,7 +402,9 @@ mod tests {
                 message: "store read failed: EIO".into(),
                 retryable: false,
             };
-            let raw = internal().to_string();
+            // The daemon's words, not the transport's "daemon rejected the
+            // request (…)" framing around them.
+            let raw = internal().reason();
             let failure = Failure::control(internal(), activity, false);
             assert_eq!(failure.message, expected);
             assert_eq!(failure.details.as_deref(), Some(raw.as_str()));
@@ -415,7 +419,8 @@ mod tests {
             let closed = Failure::control(ControlError::ConnectionClosed, activity, false);
             assert_eq!(closed.message, expected);
             let details = closed.details.unwrap();
-            assert!(details.starts_with("Try again once cagents reconnects.\n"));
+            // The advice the ui-kit drops where a surface retries itself.
+            assert!(details.starts_with(&format!("{}\n", crate::design::RECONNECT_ADVICE)));
             assert!(details.ends_with(&ControlError::ConnectionClosed.to_string()));
         }
     }
@@ -476,7 +481,7 @@ mod tests {
         let text = message(error(), Activity::ViewAgents, false);
         assert_eq!(
             crate::design::failure_parts(&text),
-            ("Couldn't view agents.", Some(error().to_string().as_str()))
+            ("Couldn't view agents.", Some(store))
         );
     }
 
@@ -497,7 +502,7 @@ mod tests {
         );
         let (sentence, report) = crate::design::failure_parts(&text);
         assert_eq!(sentence, "Couldn't change automations.");
-        assert!(report.unwrap().contains(guidance));
+        assert_eq!(report, Some(guidance));
         assert!(crate::design::failure_cause(&text).contains(guidance));
     }
 }

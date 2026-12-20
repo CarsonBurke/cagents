@@ -555,7 +555,12 @@ fn request(
                 })
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string().into()));
+        .unwrap_or_else(|error| {
+            Err(super::request_failure::Failure::of(
+                Activity::ControlBrowser,
+                error,
+            ))
+        });
         Message::BrowserAgent(answer(result))
     })
 }

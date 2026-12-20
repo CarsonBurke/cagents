@@ -28,6 +28,40 @@ pub fn failure_cause(failure: &str) -> &str {
     report.unwrap_or(sentence)
 }
 
+/// The advice a lost connection's report leads with: the person's request
+/// can be made again once cagents is back.
+pub const RECONNECT_ADVICE: &str = "Try again once cagents reconnects.";
+
+/// What a surface that tries again on its own says beneath its headline:
+/// `retrying`, its own word on that, after the failure's sentence when the
+/// sentence is all there is, or else above the failure's report, left as the
+/// component wrote it. A report's advice to try again once cagents reconnects
+/// is dropped: the surface does so itself.
+pub fn failure_retrying(failure: &str, retrying: &str) -> String {
+    match failure_parts(failure) {
+        (_, Some(_)) => format!(
+            "{retrying}\n{}",
+            retried_report(failure).unwrap_or_default()
+        ),
+        (sentence, None) if sentence.trim_end().ends_with(['.', '!', '?']) => {
+            format!("{} {retrying}", sentence.trim_end())
+        }
+        (sentence, None) => format!("{}. {retrying}", sentence.trim_end()),
+    }
+}
+
+/// `failure`'s report as the component wrote it, for a surface that tries
+/// again on its own or offers to, without the advice to try again once
+/// cagents reconnects.
+pub fn retried_report(failure: &str) -> Option<&str> {
+    let report = failure_parts(failure).1?;
+    Some(
+        report
+            .strip_prefix(RECONNECT_ADVICE)
+            .map_or(report, |rest| rest.trim_start_matches('\n')),
+    )
+}
+
 /// `failure`'s sentence in destructive body text, with its report as a muted
 /// caption beneath, so a raw report never reads as the message.
 pub fn failure<'a, Message: 'a>(failure: &str) -> Element<'a, Message> {
@@ -82,6 +116,29 @@ mod tests {
             )
         );
         assert_eq!(failure_parts("Refused.\n "), ("Refused.", None));
+    }
+
+    #[test]
+    fn a_surface_that_retries_gives_one_word_on_it_and_leaves_the_report_as_written() {
+        assert_eq!(
+            failure_retrying(
+                &format!("Couldn't view Work.\n{RECONNECT_ADVICE}\nconnection closed"),
+                "Retrying…"
+            ),
+            "Retrying…\nconnection closed"
+        );
+        assert_eq!(
+            failure_retrying("Couldn't view Work.\ndatabase is locked", "Retrying…"),
+            "Retrying…\ndatabase is locked"
+        );
+        assert_eq!(
+            failure_retrying("The daemon isn't running", "Retrying…"),
+            "The daemon isn't running. Retrying…"
+        );
+        assert_eq!(
+            failure_retrying("An update is in progress.", "Retrying…"),
+            "An update is in progress. Retrying…"
+        );
     }
 
     #[test]
