@@ -357,8 +357,10 @@ pub enum Message {
     SessionOpened(u64, Vec<RestoredTab>, Launched),
     /// A later launch handed its paths to this editor.
     LaunchRequested(crate::launch::Handoff),
-    /// What a launch named, resolved in order, with where to put the caret.
-    LaunchOpened(u64, Launched),
+    /// What launches named, resolved in order per launch, with where to put
+    /// the caret. `Some(id)` identifies an in-flight external handoff; `None`
+    /// is this window's own deferred command-line targets.
+    LaunchOpened(u64, Vec<(Option<u64>, Launched)>),
     FileResolved(CardId, u64, Result<PathBuf, String>),
     Select(CardId),
     TabStrip(chrome::TabStripEvent),
@@ -949,8 +951,17 @@ pub struct Editor {
     /// [`Flags::owns_session`].
     owns_session: bool,
     launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
-    /// What launches named while the saved tabs were reopening, opened
-    /// after them.
+    /// Identifiers for external handoffs whose targets are resolving off the
+    /// event loop.
+    next_launch_id: u64,
+    /// External launches waiting for the saved tabs to finish reopening before
+    /// resolving and placing their targets.
+    deferred_handoffs: Vec<crate::launch::Handoff>,
+    /// External launches currently resolving targets off the event loop,
+    /// awaiting placement (`commit`) or close refusal (`decline`).
+    in_flight_launches: HashMap<u64, crate::launch::Handoff>,
+    /// What this window's own launch named while the saved tabs were reopening
+    /// or a close was in progress, opened once ready.
     deferred_launches: Vec<crate::launch::Target>,
     /// Scratch files of the notes this editor started, which only an
     /// editor that doesn't keep the saved tabs needs: closing it removes

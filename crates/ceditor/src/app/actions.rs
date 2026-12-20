@@ -1408,22 +1408,19 @@ impl Editor {
             && tab.review.is_open()
     }
 
-    fn block_close_if_review_busy(&mut self, id: CardId) -> bool {
-        let Some(reason) = self.tab(id).and_then(|tab| tab.review.restart_blocker()) else {
-            return false;
-        };
+    fn block_close_if_review_busy(&mut self, id: CardId) -> Option<Task<Message>> {
+        let reason = self.tab(id).and_then(|tab| tab.review.restart_blocker())?;
         if self.closing == Some(id) {
             self.closing = None;
             self.close_confirmed = false;
         }
-        self.exiting = false;
         self.notice = Some(reason.to_owned());
-        true
+        Some(self.cancel_exit())
     }
 
     pub(super) fn request_close(&mut self, id: CardId) -> Task<Message> {
-        if self.block_close_if_review_busy(id) {
-            return Task::none();
+        if let Some(task) = self.block_close_if_review_busy(id) {
+            return task;
         }
         if let Some(save) = self.close_after_save(id) {
             return save;
@@ -1433,8 +1430,8 @@ impl Editor {
 
     /// Closes `id`, or asks what to do with edits or work that keep it open.
     pub(super) fn close_or_prompt(&mut self, id: CardId) -> Task<Message> {
-        if self.block_close_if_review_busy(id) {
-            return Task::none();
+        if let Some(task) = self.block_close_if_review_busy(id) {
+            return task;
         }
         if let Some(task) = self.block_close_if_carrying_edits(Some(id)) {
             return task;
@@ -1482,7 +1479,7 @@ impl Editor {
         if carrying.is_empty() {
             return None;
         }
-        self.exiting = false;
+        let deferred = self.cancel_exit();
         if id.is_none() || self.closing == id {
             self.closing = None;
             self.close_confirmed = false;
@@ -1497,6 +1494,7 @@ impl Editor {
             self.notice =
                 Some("Wait for the renamed file to open: it carries your unsaved edits.".into());
         }
+        tasks.push(deferred);
         Some(Task::batch(tasks))
     }
 
@@ -1505,20 +1503,18 @@ impl Editor {
             return task;
         }
         if self.note_operation_recovery_close_blocked() {
-            self.exiting = false;
             self.notice = Some(
                 "Finish or resolve retained file operations before closing this window.".into(),
             );
-            return Task::none();
+            return self.cancel_exit();
         }
         if let Some(reason) = self
             .tabs
             .iter()
             .find_map(|tab| tab.review.restart_blocker())
         {
-            self.exiting = false;
             self.notice = Some(reason.to_owned());
-            return Task::none();
+            return self.cancel_exit();
         }
 
         // Settle every tab before closing any: a cancelled prompt must leave
@@ -1529,8 +1525,10 @@ impl Editor {
             .map(|tab| tab.id)
             .find(|id| self.close_prompt_focus(*id).is_some())
         {
+            self.decline_pending_launches();
             return self.request_close(id);
         }
+        self.close_launch_requests();
         for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
             self.remove_tab(id);
         }

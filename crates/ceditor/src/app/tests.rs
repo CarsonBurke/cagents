@@ -1349,6 +1349,9 @@ fn editor() -> Editor {
         saved_session: crate::preferences::Session::default(),
         owns_session: true,
         launch_requests: None,
+        next_launch_id: 1,
+        deferred_handoffs: Vec::new(),
+        in_flight_launches: HashMap::new(),
         session_settling: false,
         deferred_launches: Vec::new(),
         notes_created: HashSet::new(),
@@ -5058,7 +5061,7 @@ fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
     let launch = |app: &mut Editor, opened| {
         app.selection_epoch += 1;
         let epoch = app.selection_epoch;
-        drop(app.update(Message::LaunchOpened(epoch, opened)));
+        drop(app.update(Message::LaunchOpened(epoch, vec![(None, opened)])));
         epoch
     };
 
@@ -5118,7 +5121,7 @@ fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
     assert_ne!(app.selection_epoch, stale);
     drop(app.update(Message::LaunchOpened(
         stale,
-        vec![(None, opened("/workspace", Some("d.rs")))],
+        vec![(None, vec![(None, opened("/workspace", Some("d.rs")))])],
     )));
     assert_eq!(app.tabs.len(), 6);
     assert_eq!(app.active, Some(b));
@@ -5131,13 +5134,16 @@ fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
     assert_eq!(app.active, Some(folder));
 }
 
-/// Takes `targets` as a later launch hands them over, and returns whether
-/// the window took them.
-fn hand_over(app: &mut Editor, targets: Vec<crate::launch::Target>) -> bool {
-    let (handoff, answered) =
+/// Sends `targets` to `app` as a later launch hands them over, and returns
+/// the observer for its lifecycle transitions.
+fn hand_over(
+    app: &mut Editor,
+    targets: Vec<crate::launch::Target>,
+) -> crate::launch::HandoffObserver {
+    let (handoff, observer) =
         crate::launch::Handoff::new(crate::launch::Request::new(targets, None));
     drop(app.update(Message::LaunchRequested(handoff)));
-    answered.try_recv().unwrap()
+    observer
 }
 
 fn target(path: &str) -> crate::launch::Target {
@@ -5149,43 +5155,109 @@ fn target(path: &str) -> crate::launch::Target {
 
 #[test]
 fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
+    use crate::launch::HandoffState;
+
     let mut app = editor();
-    // While the saved tabs reopen, a launch is taken and kept for after
-    // them, so its files land after them in the strip.
+    // While the saved tabs reopen, a launch moves to Working (not Committed
+    // yet) and waits for SessionOpened before resolving and placing its files.
     app.restoring_session = true;
-    assert!(hand_over(&mut app, vec![target("/workspace/later.rs")]));
-    assert_eq!(app.deferred_launches, vec![target("/workspace/later.rs")]);
+    let deferred = hand_over(&mut app, vec![target("/workspace/later.rs")]);
+    assert_eq!(deferred.state(), HandoffState::Working);
+    assert_eq!(app.deferred_handoffs.len(), 1);
     assert!(app.tabs.is_empty());
     let task = app.update(Message::SessionOpened(0, Vec::new(), Vec::new()));
-    assert!(app.deferred_launches.is_empty());
+    assert!(app.deferred_handoffs.is_empty());
+    assert_eq!(app.in_flight_launches.len(), 1);
+    assert_eq!(deferred.state(), HandoffState::Working);
     assert!(task.units() > 0);
+    let (&launch_id, _) = app.in_flight_launches.iter().next().unwrap();
+    drop(app.update(Message::LaunchOpened(
+        app.selection_epoch,
+        vec![(
+            Some(launch_id),
+            vec![(
+                None,
+                Ok(Opened {
+                    root: "/workspace".into(),
+                    file: Some("later.rs".into()),
+                    snapshot: None,
+                    language: None,
+                }),
+            )],
+        )],
+    )));
+    assert_eq!(deferred.state(), HandoffState::Committed);
+    assert!(app.in_flight_launches.is_empty());
+    assert_eq!(app.tabs.len(), 1);
 
-    // A closing window turns a launch down, so the launch waits to take its
-    // place; one it took just before closing waits for a cancelled close.
+    // A closing window turns a new launch down immediately, and declines any
+    // in-flight external launch so the waiting launcher takes over on exit (or
+    // retries on cancel); this window's own startup targets still wait for a
+    // cancelled close.
     let a = add(&mut app, "/workspace", Some("a.rs"));
+    let in_flight = hand_over(&mut app, vec![target("/workspace/in_flight.rs")]);
+    assert_eq!(in_flight.state(), HandoffState::Working);
+    let (&in_flight_id, _) = app.in_flight_launches.iter().next().unwrap();
     app.exiting = true;
-    assert!(!hand_over(&mut app, vec![target("/workspace/b.rs")]));
+    app.decline_pending_launches();
+    assert_eq!(in_flight.state(), HandoffState::Declined);
+    assert!(app.in_flight_launches.is_empty());
+
+    // A stale LaunchOpened for the declined launch is discarded silently
+    // (no tab added, no stale error notice).
+    app.notice = None;
+    drop(app.update(Message::LaunchOpened(
+        app.selection_epoch,
+        vec![(
+            Some(in_flight_id),
+            vec![
+                (
+                    None,
+                    Ok(Opened {
+                        root: "/workspace".into(),
+                        file: Some("in_flight.rs".into()),
+                        snapshot: None,
+                        language: None,
+                    }),
+                ),
+                (None, Err("/gone/stale.rs: No such file".into())),
+            ],
+        )],
+    )));
+    assert_eq!(app.tabs.len(), 2);
+    assert!(app.notice.is_none());
+
+    // A launch arriving while exiting is declined immediately.
+    let while_exiting = hand_over(&mut app, vec![target("/workspace/b.rs")]);
+    assert_eq!(while_exiting.state(), HandoffState::Declined);
+
+    // This window's own deferred launch (`None`) still waits for a cancelled close.
     drop(app.update(Message::LaunchOpened(
         app.selection_epoch,
         vec![(
             None,
-            Ok(Opened {
-                root: "/workspace".into(),
-                file: Some("c.rs".into()),
-                snapshot: None,
-                language: None,
-            }),
+            vec![(
+                None,
+                Ok(Opened {
+                    root: "/workspace".into(),
+                    file: Some("c.rs".into()),
+                    snapshot: None,
+                    language: None,
+                }),
+            )],
         )],
     )));
-    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs.len(), 2);
     assert_eq!(app.deferred_launches, vec![target("/workspace/c.rs")]);
     drop(app.update(Message::CancelClose));
     assert!(app.deferred_launches.is_empty());
     assert_eq!(app.active, Some(a));
 
-    // A close begun while the saved tabs reopen keeps what the command
-    // line named for a cancelled close, and later launches still open.
+    // A close begun while the saved tabs reopen declines external launches
+    // and keeps this window's own command-line targets for a cancelled close.
     app.restoring_session = true;
+    let restore_external = hand_over(&mut app, vec![target("/workspace/ext.rs")]);
+    assert_eq!(restore_external.state(), HandoffState::Working);
     app.exiting = true;
     drop(app.update(Message::SessionOpened(
         0,
@@ -5201,11 +5273,197 @@ fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
         )],
     )));
     assert!(!app.restoring_session);
+    assert_eq!(restore_external.state(), HandoffState::Declined);
     assert_eq!(app.deferred_launches, vec![target("/workspace/d.rs")]);
     drop(app.update(Message::CancelClose));
     assert!(app.deferred_launches.is_empty());
-    assert!(hand_over(&mut app, vec![target("/workspace/e.rs")]));
+
+    // After cancelling close, a later launch begins working cleanly.
+    let after_cancel = hand_over(&mut app, vec![target("/workspace/e.rs")]);
+    assert_eq!(after_cancel.state(), HandoffState::Working);
     assert!(app.deferred_launches.is_empty());
+}
+
+#[test]
+fn close_window_declines_in_flight_handoffs_and_persists_committed_ones() {
+    use crate::launch::{Handoff, HandoffState, Request};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    app.settings_writable = true;
+    app.owns_session = true;
+    let (sender, receiver) = async_channel::bounded(4);
+    let extra_receiver_clone = receiver.clone();
+    app.launch_requests = Some(receiver);
+
+    // 1. Committed handoff followed immediately by CloseWindow is saved in session.json.
+    let committed = hand_over(&mut app, vec![target("/workspace/placed.rs")]);
+    let (&placed_id, _) = app.in_flight_launches.iter().next().unwrap();
+    drop(app.update(Message::LaunchOpened(
+        app.selection_epoch,
+        vec![(
+            Some(placed_id),
+            vec![(
+                None,
+                Ok(Opened {
+                    root: "/workspace".into(),
+                    file: Some("placed.rs".into()),
+                    snapshot: None,
+                    language: None,
+                }),
+            )],
+        )],
+    )));
+    assert_eq!(committed.state(), HandoffState::Committed);
+
+    // 2. An in-flight handoff plus an unread queued handoff when CloseWindow
+    // runs (with no dirty tabs) are both declined, the channel is closed even
+    // while `extra_receiver_clone` exists, and `placed.rs` is persisted.
+    let in_flight = hand_over(&mut app, vec![target("/workspace/unplaced.rs")]);
+    assert_eq!(in_flight.state(), HandoffState::Working);
+    let (queued, queued_obs) =
+        Handoff::new(Request::new(vec![target("/workspace/queued.rs")], None));
+    sender.try_send(queued).unwrap();
+
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(in_flight.state(), HandoffState::Declined);
+    assert_eq!(queued_obs.state(), HandoffState::Declined);
+    assert!(sender.is_closed());
+    drop(extra_receiver_clone);
+
+    let saved = crate::preferences::load_session(&app.settings_path).unwrap();
+    assert_eq!(saved.paths, vec![PathBuf::from("/workspace/placed.rs")]);
+}
+
+#[test]
+fn timed_out_handoff_is_dropped_without_opening_duplicate_tabs() {
+    use crate::launch::{Handoff, HandoffState, Request};
+
+    let mut app = editor();
+    // 1. Timed out before dequeue (LaunchRequested).
+    let (stale, stale_obs) = Handoff::new(Request::new(vec![target("/workspace/stale.rs")], None));
+    stale_obs.timeout_now();
+    assert_eq!(stale_obs.state(), HandoffState::TimedOut);
+    drop(app.update(Message::LaunchRequested(stale)));
+    assert!(app.in_flight_launches.is_empty());
+    assert!(app.tabs.is_empty());
+
+    // 2. Timed out while open_targets was in flight (before LaunchOpened).
+    let in_flight_obs = hand_over(&mut app, vec![target("/workspace/slow.rs")]);
+    let (&slow_id, _) = app.in_flight_launches.iter().next().unwrap();
+    in_flight_obs.timeout_now();
+    drop(app.update(Message::LaunchOpened(
+        app.selection_epoch,
+        vec![(
+            Some(slow_id),
+            vec![(
+                None,
+                Ok(Opened {
+                    root: "/workspace".into(),
+                    file: Some("slow.rs".into()),
+                    snapshot: None,
+                    language: None,
+                }),
+            )],
+        )],
+    )));
+    assert!(app.tabs.is_empty());
+    assert!(app.in_flight_launches.is_empty());
+}
+
+#[test]
+fn exit_aborted_by_carried_edits_resumes_deferred_launches() {
+    let mut app = editor();
+    let id = add(&mut app, "/workspace", Some("a.rs"));
+    app.tab_mut(id).unwrap().carried_text =
+        Some((PathBuf::from("/workspace/a.rs"), "unsaved".into()));
+    app.deferred_launches.push(target("/workspace/deferred.rs"));
+    app.exiting = true;
+
+    let task = app.continue_exit();
+    assert!(!app.exiting);
+    assert!(app.deferred_launches.is_empty());
+    assert!(task.units() > 0);
+}
+
+#[test]
+fn multi_group_launch_opened_keeps_focus_on_the_last_group() {
+    use crate::launch::HandoffState;
+
+    let mut app = editor();
+    let a = add(&mut app, "/workspace", Some("a.rs"));
+    let _b = add(&mut app, "/workspace", Some("b.rs"));
+
+    app.restoring_session = true;
+    let first = hand_over(&mut app, vec![target("/workspace/a.rs")]);
+    let second = hand_over(&mut app, vec![target("/workspace/c.rs")]);
+    drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+    let mut ids: Vec<u64> = app.in_flight_launches.keys().copied().collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2);
+
+    // Group 1 selects already-open `a.rs` (bumping `selection_epoch`);
+    // Group 2 opens `c.rs` and must still end up active in front.
+    drop(app.update(Message::LaunchOpened(
+        app.selection_epoch,
+        vec![
+            (
+                Some(ids[0]),
+                vec![(
+                    None,
+                    Ok(Opened {
+                        root: "/workspace".into(),
+                        file: Some("a.rs".into()),
+                        snapshot: None,
+                        language: None,
+                    }),
+                )],
+            ),
+            (
+                Some(ids[1]),
+                vec![(
+                    None,
+                    Ok(Opened {
+                        root: "/workspace".into(),
+                        file: Some("c.rs".into()),
+                        snapshot: None,
+                        language: None,
+                    }),
+                )],
+            ),
+        ],
+    )));
+    assert_eq!(first.state(), HandoffState::Committed);
+    assert_eq!(second.state(), HandoffState::Committed);
+    assert_eq!(app.tabs.len(), 3);
+    let c = app.tabs[2].id;
+    assert_ne!(c, a);
+    assert_eq!(app.active, Some(c));
+}
+
+#[test]
+fn empty_target_handoff_waits_for_session_restore_before_committing_or_declining() {
+    use crate::launch::HandoffState;
+
+    let mut app = editor();
+    app.restoring_session = true;
+    let obs = hand_over(&mut app, Vec::new());
+    assert_eq!(obs.state(), HandoffState::Working);
+    assert_eq!(app.deferred_handoffs.len(), 1);
+
+    // SessionOpened commits the empty-target handoff immediately without
+    // spawning an in-flight target resolution.
+    drop(app.update(Message::SessionOpened(0, Vec::new(), Vec::new())));
+    assert_eq!(obs.state(), HandoffState::Committed);
+    assert!(app.deferred_handoffs.is_empty());
+    assert!(app.in_flight_launches.is_empty());
+
+    // Closing while restoring declines an empty-target handoff instead.
+    app.restoring_session = true;
+    let closing_obs = hand_over(&mut app, Vec::new());
+    assert_eq!(closing_obs.state(), HandoffState::Working);
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(closing_obs.state(), HandoffState::Declined);
 }
 
 #[test]
