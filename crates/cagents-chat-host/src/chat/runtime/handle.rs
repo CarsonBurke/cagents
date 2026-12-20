@@ -256,6 +256,11 @@ impl Handle {
             remote.open_mailbox_frames(recognizer);
         }
     }
+    /// Whether a retained helper in another process keeps this conversation,
+    /// so its state here is a cache [`Self::refresh_retained_state`] renews.
+    pub fn is_retained_actor(&self) -> bool {
+        matches!(&self.0, Owner::Remote(_))
+    }
     pub fn is_close_only(&self) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.is_close_only())
     }

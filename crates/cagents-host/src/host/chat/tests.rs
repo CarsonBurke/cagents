@@ -914,34 +914,15 @@ fn update_checkpoints_the_conversation_a_retained_helper_confirmed_before_publis
     if isolated_chat_case("CAGENTS_RETAINED_PREPARE_REFRESH_CASE") {
         return;
     }
-    let mut recipe = LaunchRecipe::shell("/".into()).unwrap();
-    recipe.program = "claude".into();
-    recipe.arguments.clear();
-    let (host, chat_id, helper) = retained_fixture(recipe);
+    let (host, chat_id, helper) = retained_claude_fixture();
     let handle = host.lock().unwrap().chats[&chat_id].handle();
     let confirmed = uuid::Uuid::new_v4().to_string();
     helper.script.lock().unwrap().confirmed_session = Some(confirmed.clone());
     assert_eq!(handle.confirmed_session_id(), None, "not yet published");
 
     let directory = tempfile::tempdir().unwrap();
-    let capability = host
-        .lock()
-        .unwrap()
-        .shutdown_preflight(Instant::now())
-        .unwrap()
-        .capability;
-    crate::host::state::prepare_upgrade_with(&host, capability, || Store::open(directory.path()))
-        .unwrap();
-    let prepared = Store::open(directory.path())
-        .unwrap()
-        .load()
-        .unwrap()
-        .unwrap();
-    let [chat] = prepared.chats.as_slice() else {
-        panic!("one retained conversation is checkpointed");
-    };
-    assert_eq!(chat.source.launch.session_id.as_deref(), Some(&*confirmed));
-    assert_eq!(chat.launch.session_id.as_deref(), Some(&*confirmed));
+    prepare_retained_update(&host, directory.path()).unwrap();
+    assert_checkpointed_conversation(directory.path(), &confirmed);
 
     // The proxy thread's own publication can still land before preservation.
     handle.refresh_retained_state().unwrap();
@@ -957,6 +938,91 @@ fn update_checkpoints_the_conversation_a_retained_helper_confirmed_before_publis
         Some(&*confirmed)
     );
     assert_eq!(helper.script.lock().unwrap().calls_of("preserve"), 1);
+}
+
+// A helper that cannot report its state leaves preparation to checkpoint the
+// conversation the proxy last published, once the refresh budget runs out,
+// rather than refuse the update or wait on that helper.
+#[test]
+fn update_checkpoints_the_published_conversation_when_a_retained_helper_cannot_report() {
+    // Preparation also checks the process-global child reaper.
+    if isolated_chat_case("CAGENTS_RETAINED_PREPARE_UNREPORTED_CASE") {
+        return;
+    }
+    for refuses in [false, true] {
+        let (host, chat_id, helper) = retained_claude_fixture();
+        let published = uuid::Uuid::new_v4().to_string();
+        host.lock().unwrap().chats[&chat_id]
+            .handle()
+            .fixture_confirm_session(published.clone());
+        // The helper has since confirmed a conversation it cannot report.
+        helper.script.lock().unwrap().confirmed_session = Some(uuid::Uuid::new_v4().to_string());
+        let held = helper.hold_next_json("state");
+
+        let directory = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let prepared = thread::scope(|scope| {
+            let preparing = scope.spawn(|| prepare_retained_update(&host, directory.path()));
+            let reply = held
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .expect("preparation asks the helper for its state");
+            // Without its reply the helper refuses; holding it never answers.
+            let unanswered = (!refuses).then_some(reply);
+            let prepared = preparing.join().unwrap();
+            drop(unanswered);
+            prepared
+        });
+        let elapsed = started.elapsed();
+        prepared.unwrap_or_else(|error| panic!("refuses {refuses}: {error:?}"));
+        if !refuses {
+            assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        }
+        // Well inside the 5 s a helper request otherwise waits.
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "refuses {refuses}: {elapsed:?}"
+        );
+        assert_checkpointed_conversation(directory.path(), &published);
+    }
+}
+
+/// [`retained_fixture`] launched as Claude, so a confirmed conversation has
+/// an exact resume recipe to checkpoint.
+fn retained_claude_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHelper) {
+    let mut recipe = LaunchRecipe::shell("/".into()).unwrap();
+    recipe.program = "claude".into();
+    recipe.arguments.clear();
+    retained_fixture(recipe)
+}
+
+/// Prepares an update of `host` that checkpoints into `directory`.
+fn prepare_retained_update(
+    host: &SharedHost,
+    directory: &std::path::Path,
+) -> Result<(u64, u64), crate::terminal_ipc::ProtocolError> {
+    let capability = host
+        .lock()
+        .unwrap()
+        .shutdown_preflight(Instant::now())
+        .unwrap()
+        .capability;
+    crate::host::state::prepare_upgrade_with(host, capability, || {
+        crate::upgrade::handoff::Store::open(directory)
+    })
+}
+
+/// The prepared checkpoint in `directory` holds one conversation, `confirmed`.
+fn assert_checkpointed_conversation(directory: &std::path::Path, confirmed: &str) {
+    let prepared = crate::upgrade::handoff::Store::open(directory)
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    let [chat] = prepared.chats.as_slice() else {
+        panic!("one retained conversation is checkpointed");
+    };
+    assert_eq!(chat.source.launch.session_id.as_deref(), Some(confirmed));
+    assert_eq!(chat.launch.session_id.as_deref(), Some(confirmed));
 }
 
 fn assert_shutdown_preflight_admitted(host: &SharedHost) {

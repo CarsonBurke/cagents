@@ -242,18 +242,24 @@ fn refresh_retained_chats(
         state
             .chats
             .iter()
-            .filter(|(_, record)| {
-                record.handle().owns_work()
-                    && record.handle().native_continuity().retains_provider()
+            .filter_map(|(&id, record)| {
+                let handle = record.handle();
+                (handle.is_retained_actor() && handle.owns_work()).then_some((id, handle))
             })
-            .map(|(&id, record)| (id, record.handle()))
             .collect::<Vec<_>>()
     };
     let deadline = Instant::now() + RETAINED_REFRESH_BUDGET;
+    // A refresh publishes through the daemon's notify callbacks. Should one
+    // panic, that is logged here rather than unwound into the update.
     let refresh = |id: TerminalId, handle: &crate::chat::runtime::Handle| {
-        if let Err(error) = handle.refresh_retained_state_until(deadline) {
-            tracing::warn!(chat = %id, %error,
-                "could not refresh a retained provider before checkpointing it; the update uses its last published state");
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.refresh_retained_state_until(deadline)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(chat = %id, %error,
+                "could not refresh a retained provider before checkpointing it; the update uses its last published state"),
+            Err(_) => tracing::error!(chat = %id,
+                "refreshing a retained provider panicked; the update uses its last published state"),
         }
     };
     std::thread::scope(|scope| {
