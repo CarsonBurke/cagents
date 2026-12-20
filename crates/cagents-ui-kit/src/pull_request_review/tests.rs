@@ -2797,3 +2797,352 @@ fn resolve_action_and_apply_action_drain_review_effects_together() {
     assert!(state.take_effects().is_empty());
     assert_eq!(applied.open_urls, vec![url]);
 }
+
+#[test]
+fn rate_limited_review_and_list_resume_on_cooldown_expiry_and_catch_up_respects_cooldown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleCooldownApi {
+        inner: ScriptedApi,
+        limited: AtomicBool,
+    }
+
+    impl GitHubReviewApi for ToggleCooldownApi {
+        fn review_context(
+            &self,
+            key: &PullRequestKey,
+            cancellation: &CancellationToken,
+        ) -> Result<ReviewContext, crate::github::GitHubError> {
+            self.inner.review_context(key, cancellation)
+        }
+        fn review_refresh(
+            &self,
+            key: &PullRequestKey,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::ReviewRefresh, crate::github::GitHubError> {
+            self.inner.review_refresh(key, cancellation)
+        }
+        fn review_merge_base(
+            &self,
+            key: &PullRequestKey,
+            base: &str,
+            head: &str,
+            cancellation: &CancellationToken,
+        ) -> Result<String, crate::github::GitHubError> {
+            self.inner.review_merge_base(key, base, head, cancellation)
+        }
+        fn pull_request_files(
+            &self,
+            key: &PullRequestKey,
+            cancellation: &CancellationToken,
+        ) -> Result<PullRequestFiles, crate::github::GitHubError> {
+            self.inner.pull_request_files(key, cancellation)
+        }
+        fn pull_request_file_page(
+            &self,
+            key: &PullRequestKey,
+            after: Option<&str>,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::PullRequestFilePage, crate::github::GitHubError> {
+            self.inner.pull_request_file_page(key, after, cancellation)
+        }
+        fn conversation(
+            &self,
+            key: &PullRequestKey,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::PullRequestConversation, crate::github::GitHubError> {
+            self.inner.conversation(key, cancellation)
+        }
+        fn set_file_viewed(
+            &self,
+            repository: &GitHubRepoKey,
+            pull_request_id: &str,
+            path: &str,
+            viewed: bool,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::ReviewMutationOutcome<()>, crate::github::GitHubError> {
+            self.inner
+                .set_file_viewed(repository, pull_request_id, path, viewed, cancellation)
+        }
+        fn set_files_viewed(
+            &self,
+            repository: &GitHubRepoKey,
+            pull_request_id: &str,
+            paths: &[String],
+            viewed: bool,
+            cancellation: &CancellationToken,
+        ) -> Vec<(
+            String,
+            Result<crate::github::ReviewMutationOutcome<()>, crate::github::GitHubError>,
+        )> {
+            self.inner
+                .set_files_viewed(repository, pull_request_id, paths, viewed, cancellation)
+        }
+        fn add_review_thread(
+            &self,
+            repository: &GitHubRepoKey,
+            request: &crate::github::AddReviewThreadRequest,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            crate::github::ReviewMutationOutcome<crate::github::PullRequestReviewThread>,
+            crate::github::GitHubError,
+        > {
+            self.inner
+                .add_review_thread(repository, request, cancellation)
+        }
+        fn add_single_review_thread(
+            &self,
+            key: &PullRequestKey,
+            commit_oid: &str,
+            request: &crate::github::AddReviewThreadRequest,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::ReviewMutationOutcome<()>, crate::github::GitHubError> {
+            self.inner
+                .add_single_review_thread(key, commit_oid, request, cancellation)
+        }
+        fn start_review(
+            &self,
+            repository: &GitHubRepoKey,
+            pull_request_id: &str,
+            commit_oid: &str,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            crate::github::ReviewMutationOutcome<crate::github::PendingReview>,
+            crate::github::GitHubError,
+        > {
+            self.inner
+                .start_review(repository, pull_request_id, commit_oid, cancellation)
+        }
+        fn submit_review(
+            &self,
+            repository: &GitHubRepoKey,
+            request: &crate::github::SubmitReviewRequest,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            crate::github::ReviewMutationOutcome<crate::github::SubmittedReview>,
+            crate::github::GitHubError,
+        > {
+            self.inner.submit_review(repository, request, cancellation)
+        }
+        fn reply_to_thread(
+            &self,
+            repository: &GitHubRepoKey,
+            request: &crate::github::ReplyToThreadRequest,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            crate::github::ReviewMutationOutcome<crate::github::PullRequestComment>,
+            crate::github::GitHubError,
+        > {
+            self.inner
+                .reply_to_thread(repository, request, cancellation)
+        }
+        fn update_comment(
+            &self,
+            repository: &GitHubRepoKey,
+            comment_id: &str,
+            body: &str,
+            cancellation: &CancellationToken,
+        ) -> Result<
+            crate::github::ReviewMutationOutcome<crate::github::PullRequestComment>,
+            crate::github::GitHubError,
+        > {
+            self.inner
+                .update_comment(repository, comment_id, body, cancellation)
+        }
+        fn delete_comment(
+            &self,
+            repository: &GitHubRepoKey,
+            comment_id: &str,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::ReviewMutationOutcome<()>, crate::github::GitHubError> {
+            self.inner
+                .delete_comment(repository, comment_id, cancellation)
+        }
+        fn discard_review(
+            &self,
+            repository: &GitHubRepoKey,
+            review_id: &str,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::ReviewMutationOutcome<()>, crate::github::GitHubError> {
+            self.inner
+                .discard_review(repository, review_id, cancellation)
+        }
+        fn set_thread_resolved(
+            &self,
+            repository: &GitHubRepoKey,
+            thread_id: &str,
+            resolved: bool,
+            cancellation: &CancellationToken,
+        ) -> Result<crate::github::ReviewMutationOutcome<()>, crate::github::GitHubError> {
+            self.inner
+                .set_thread_resolved(repository, thread_id, resolved, cancellation)
+        }
+        fn list_pull_requests(
+            &self,
+            request: &crate::github::ListPullRequestsRequest,
+            cancellation: &CancellationToken,
+        ) -> Result<Vec<PullRequest>, crate::github::GitHubError> {
+            self.inner.list_pull_requests(request, cancellation)
+        }
+        fn pull_request_page(
+            &self,
+            repository: &GitHubRepoKey,
+            after: Option<&str>,
+            cancellation: &CancellationToken,
+        ) -> Result<PullRequestPage, crate::github::GitHubError> {
+            self.inner
+                .pull_request_page(repository, after, cancellation)
+        }
+        fn search_pull_requests(
+            &self,
+            repository: &GitHubRepoKey,
+            query: &str,
+            after: Option<&str>,
+            cancellation: &CancellationToken,
+        ) -> Result<PullRequestPage, crate::github::GitHubError> {
+            self.inner
+                .search_pull_requests(repository, query, after, cancellation)
+        }
+        fn pull_request(
+            &self,
+            key: &PullRequestKey,
+            cancellation: &CancellationToken,
+        ) -> Result<PullRequest, crate::github::GitHubError> {
+            self.inner.pull_request(key, cancellation)
+        }
+        fn polling_ready(&self, _host: &str, _manual: bool) -> bool {
+            !self.limited.load(Ordering::SeqCst)
+        }
+        fn polling_rate_limit(&self, _host: &str) -> Option<crate::github::polling::RateLimit> {
+            self.limited.load(Ordering::SeqCst).then(|| {
+                crate::github::polling::RateLimit::secondary(crate::github::polling::now() + 600)
+            })
+        }
+    }
+
+    let host = "pr-cooldown-resume-test.invalid";
+    let repo = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+
+    // 1. Selected review: fails under rate limit, avoids requests during
+    // cooldown, then resumes immediately once cooldown lifts without waiting
+    // a full 30s monotonic cadence.
+    let api = Arc::new(ToggleCooldownApi {
+        inner: ScriptedApi::new(),
+        limited: AtomicBool::new(true),
+    });
+    let mut state = State::new(api.clone(), RepositoryService::system("git"));
+    let mut selected = target(11);
+    selected.repository = repo.clone();
+    state.target = Some(selected);
+    state.load = LoadState::Loading;
+    state.last_refresh = Some(Instant::now());
+
+    drop(state.update(Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Err("GitHub rate limit reached".into()),
+    }));
+    assert!(matches!(state.load, LoadState::Failed(_)));
+    assert!(state.review_catch_up_owed);
+
+    let before = state.load_generation;
+    drop(state.update(Action::RefreshIfDue(Instant::now())));
+    drop(state.update(Action::CatchUp));
+    assert_eq!(
+        state.load_generation, before,
+        "no requests while rate limit is active"
+    );
+
+    // Cooldown expires: RefreshIfDue reloads immediately with < 30s elapsed.
+    api.limited.store(false, Ordering::SeqCst);
+    drop(state.update(Action::RefreshIfDue(Instant::now())));
+    assert_eq!(
+        state.load_generation,
+        before + 1,
+        "selected review resumes immediately after cooldown expires"
+    );
+    assert_eq!(state.load, LoadState::Loading);
+    assert!(!state.review_catch_up_owed);
+
+    // 2. Open PR list & search: rate-limited failures and browser_paused arm
+    // catch_up_owed, avoid requests during cooldown, then resume immediately
+    // once cooldown lifts; editing/clearing the search query clears
+    // search_request.catch_up_owed so no undebounced search fires mid-keystroke.
+    let list_api = Arc::new(ToggleCooldownApi {
+        inner: ScriptedApi::new(),
+        limited: AtomicBool::new(true),
+    });
+    let mut list_state = State::new(list_api.clone(), RepositoryService::system("git"));
+    list_state.source = Some(ReviewSource {
+        repository: repo.clone(),
+        worktree: "/repo".into(),
+    });
+    list_state.list = ListState::Ready(vec![listed(1)]);
+    list_state.list_request.last_refresh = Some(Instant::now());
+    list_state.browser_query = "fix".into();
+    list_state.search_request.last_refresh = Some(Instant::now());
+
+    // ListLoaded / search_loaded errors while rate-limited arm catch_up_owed.
+    list_state.list_request.loading = true;
+    let list_gen = list_state.list_request.generation;
+    drop(list_state.update(Action::ListLoaded {
+        generation: list_gen,
+        result: Err("rate limited".into()),
+    }));
+    assert!(list_state.list_request.catch_up_owed);
+    list_state.search_request.loading = true;
+    list_state.search_request.query = "fix".into();
+    list_state.search_loaded(Err("rate limited".into()));
+    assert!(list_state.search_request.catch_up_owed);
+
+    let gen_before = list_state.browser_generation;
+    drop(list_state.update(Action::CatchUp));
+    assert_eq!(
+        list_state.browser_generation, gen_before,
+        "CatchUp never bypasses active rate limit"
+    );
+    assert!(list_state.list_request.catch_up_owed);
+    assert!(list_state.search_request.catch_up_owed);
+
+    // Clearing the search query cancels search_request and clears catch_up_owed.
+    drop(list_state.update(Action::BrowserQuery(String::new())));
+    assert!(
+        !list_state.search_request.catch_up_owed,
+        "clearing search query must clear search_request.catch_up_owed"
+    );
+
+    list_api.limited.store(false, Ordering::SeqCst);
+    drop(list_state.update(Action::RefreshIfDue(Instant::now())));
+    assert_eq!(
+        list_state.browser_generation,
+        gen_before + 1,
+        "open PR list resumes immediately after cooldown expires"
+    );
+    assert!(!list_state.list_request.catch_up_owed);
+
+    // 3. Loaded (LoadState::Ready) review catches up immediately via Action::CatchUp
+    // even when < 30s monotonic elapsed (computer wake / device reconnect).
+    let ready_api = Arc::new(ToggleCooldownApi {
+        inner: ScriptedApi::new(),
+        limited: AtomicBool::new(false),
+    });
+    let mut ready_state = State::new(ready_api, RepositoryService::system("git"));
+    let mut ready_target = target(15);
+    ready_target.repository = repo;
+    ready_state.target = Some(ready_target);
+    ready_state.load = LoadState::Ready;
+    ready_state.last_refresh = Some(Instant::now());
+    let ready_before = ready_state.load_generation;
+    drop(ready_state.update(Action::RefreshIfDue(Instant::now())));
+    assert_eq!(
+        ready_state.load_generation, ready_before,
+        "regular tick waits for 30s cadence"
+    );
+    drop(ready_state.update(Action::CatchUp));
+    assert_eq!(
+        ready_state.load_generation,
+        ready_before + 1,
+        "CatchUp refreshes a LoadState::Ready review immediately past monotonic sleep"
+    );
+    assert!(ready_state.refreshing);
+}

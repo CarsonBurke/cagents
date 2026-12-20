@@ -20,7 +20,7 @@ mod isolated_git;
 mod scale_support;
 
 #[cfg(feature = "ui")]
-pub use device_review::{DeviceReview, review_outdated, window_review};
+pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
 pub use discard_recovery::DiscardRecovery;
 pub use history_mutations::HistoryMutations;
 pub use index::Index;

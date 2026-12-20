@@ -248,6 +248,19 @@ pub fn rate_limit_for(host: &str, resource: &str) -> Option<RateLimit> {
     with_resource(resource, || rate_limit(host))
 }
 
+fn record_transient_failure(budget: &mut Budget, host: &str) {
+    if !budget.rate_limited || budget.due <= now() {
+        let delay = 30u64.saturating_mul(1u64 << budget.failures.saturating_sub(1).min(6));
+        // A per-host/time offset staggers windows recovering together.
+        let jitter = host
+            .bytes()
+            .fold(now(), |n, b| n.wrapping_mul(31).wrapping_add(b as u64))
+            % 11;
+        budget.due = now().saturating_add(delay.min(1800) + jitter);
+        budget.rate_limited = false;
+    }
+}
+
 pub fn failed(host: &str, error: &GitHubError) {
     let rate_limit = error
         .rate_limit()
@@ -267,16 +280,19 @@ pub fn failed(host: &str, error: &GitHubError) {
     budget.failures = budget.failures.saturating_add(1);
     if let Some(limit) = rate_limit {
         budget.pause(limit);
-    } else if !budget.rate_limited || budget.due <= now() {
-        let delay = 30u64.saturating_mul(1u64 << budget.failures.saturating_sub(1).min(6));
-        // A per-host/time offset staggers windows recovering together.
-        let jitter = host
-            .bytes()
-            .fold(now(), |n, b| n.wrapping_mul(31).wrapping_add(b as u64))
-            % 11;
-        budget.due = now().saturating_add(delay.min(1800) + jitter);
-        budget.rate_limited = false;
+    } else {
+        record_transient_failure(budget, host);
     }
+}
+
+/// Records a transient non-rate-limit failure a gh elsewhere met for `host`
+/// (such as a device's), backing off automatic polls in the current scope
+/// only without touching any other process's shared cooldowns.
+pub fn failed_scoped(host: &str) {
+    let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let budget = budgets.entry(budget_key(host)).or_default();
+    budget.failures = budget.failures.saturating_add(1);
+    record_transient_failure(budget, host);
 }
 
 /// Waits out a rate limit a gh elsewhere met for `host`, such as a device's,

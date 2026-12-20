@@ -1253,6 +1253,15 @@ impl Cagents {
             return Task::none();
         };
         let Some(target) = self.pull_request_target(project, number) else {
+            // While GitHub is rate-limited, keep `pending_number` instead of
+            // firing an uncached exact lookup that would immediately fail and
+            // drop the restored selection before the cooldown expires.
+            if matches!(
+                self.repository_load.github_availability.get(&project),
+                Some(GitHubAvailability::RateLimited { .. })
+            ) {
+                return Task::none();
+            }
             // Sidebar refreshes are bounded. A saved PR outside that first
             // batch still deserves an exact lookup, not a silent dismissal.
             if pane.review.source().is_some()

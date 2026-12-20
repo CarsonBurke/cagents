@@ -1121,7 +1121,7 @@ impl Cagents {
                 self.publish_loaded_workspace_project(project_id);
             }
         }
-        self.device_ui.disconnected.remove(&project_id);
+        let was_disconnected = self.device_ui.disconnected.remove(&project_id);
         // The device answered: any project still lost is read now.
         self.device_ui.probe.recovered(project_id, Instant::now());
         self.refresh_ui.finished(project_id, true);
@@ -1129,9 +1129,27 @@ impl Cagents {
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
         let github = self.device_checkouts_listed(project_id, records, asked);
+        let pull_requests = if was_disconnected {
+            // Reconnecting lifts transient transport backoff for this device
+            // without touching any active GitHub rate-limit cooldown.
+            if let Some(host) = self.device_github_host(project_id) {
+                let scope = Self::device_polling_scope();
+                crate::github::polling::with_scope(&scope, || {
+                    crate::github::polling::succeeded(&host);
+                });
+            }
+            self.catch_up_pull_requests(Some(project_id))
+        } else {
+            Task::none()
+        };
         self.refresh_sidebar_channels();
         let reconciled = self.reconcile_shared_views();
-        Task::batch([reconciled, github, self.enter_chosen_device_project()])
+        Task::batch([
+            reconciled,
+            github,
+            pull_requests,
+            self.enter_chosen_device_project(),
+        ])
     }
 
     /// Enters the project just chosen on the device once its checkouts are
