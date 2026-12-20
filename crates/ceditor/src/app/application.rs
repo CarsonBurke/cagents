@@ -1674,17 +1674,19 @@ impl Application for Editor {
                     self.finish_mutation(id, notice)
                 }
                 Message::Committed(id, submitted, result) => {
-                    let (notice, created) = sidebar::commit_report(result);
+                    let (report, created) = sidebar::commit_report(result);
                     if created
                         && let Some(tab) = self.tab_mut(id)
                         && tab.navigation.commit_message() == submitted
                     {
                         tab.navigation.clear_commit_message();
                     }
+                    let notice = report.map(|report| report.into_single_text(None));
                     self.finish_mutation(id, notice)
                 }
                 Message::Pushed(id, result) => {
-                    let notice = sidebar::push_report(result);
+                    let notice =
+                        sidebar::push_report(result).map(|report| report.into_single_text(None));
                     self.finish_mutation(id, notice)
                 }
                 Message::Settings => {

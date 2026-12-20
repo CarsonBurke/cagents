@@ -73,27 +73,96 @@ pub fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Structured failure from project/checkout discovery so UI surfaces can show
+/// plain-language reasons without leaking raw paths, `io::Error` codes, or Git
+/// stderr, while CLI/host callers still get the full `Display` message.
+#[derive(Debug)]
+pub enum DiscoverError {
+    ResolveFolder {
+        path: PathBuf,
+        error: io::Error,
+    },
+    NotADirectory {
+        path: PathBuf,
+    },
+    RunGit {
+        error: io::Error,
+    },
+    InvalidGitPath(&'static str),
+    ResolveGitDirectory {
+        key: String,
+        error: io::Error,
+    },
+    ReadFolder {
+        path: PathBuf,
+        error: io::Error,
+    },
+    InspectPath {
+        path: PathBuf,
+        error: io::Error,
+    },
+    GitDiscoveryFailed {
+        directory: PathBuf,
+        diagnostic: String,
+    },
+}
+
+impl std::fmt::Display for DiscoverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ResolveFolder { path, error } => {
+                write!(f, "could not resolve folder {}: {error}", path.display())
+            }
+            Self::NotADirectory { path } => write!(f, "`{}` is not a directory", path.display()),
+            Self::RunGit { error } => write!(f, "could not run git: {error}"),
+            Self::InvalidGitPath(message) => f.write_str(message),
+            Self::ResolveGitDirectory { key, error } => {
+                write!(f, "could not resolve Git directory {key}: {error}")
+            }
+            Self::ReadFolder { path, error } => {
+                write!(f, "could not read folder {}: {error}", path.display())
+            }
+            Self::InspectPath { path, error } => {
+                write!(f, "could not inspect {}: {error}", path.display())
+            }
+            Self::GitDiscoveryFailed {
+                directory,
+                diagnostic,
+            } => write!(
+                f,
+                "could not discover project {}: {}",
+                directory.display(),
+                diagnostic
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DiscoverError {}
+
 /// Git projects use the common metadata directory; plain folders use their
 /// canonical directory. Only Git's specific no-repository answer permits the
 /// latter, and existing metadata must not be hidden by that fallback.
 pub fn discover(path: &Path) -> Result<ProjectLocation, String> {
-    discover_with_context(path, true)
+    discover_with_context(path, true).map_err(|error| error.to_string())
 }
 
 /// Resolve a path selected in the application independently of the Git
 /// environment of the shell that launched it, like the full repository read.
-pub fn discover_checkout(path: &Path) -> Result<ProjectLocation, String> {
+pub fn discover_checkout(path: &Path) -> Result<ProjectLocation, DiscoverError> {
     discover_with_context(path, false)
 }
 
 fn discover_with_context(
     path: &Path,
     inherit_git_context: bool,
-) -> Result<ProjectLocation, String> {
-    let directory = fs::canonicalize(path)
-        .map_err(|error| format!("could not resolve folder {}: {error}", path.display()))?;
+) -> Result<ProjectLocation, DiscoverError> {
+    let directory = fs::canonicalize(path).map_err(|error| DiscoverError::ResolveFolder {
+        path: path.to_path_buf(),
+        error,
+    })?;
     if !directory.is_dir() {
-        return Err(format!("`{}` is not a directory", directory.display()));
+        return Err(DiscoverError::NotADirectory { path: directory });
     }
     let mut command = Command::new("git");
     if !inherit_git_context {
@@ -108,19 +177,24 @@ fn discover_with_context(
         .current_dir(&directory)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
+        .map_err(|error| DiscoverError::RunGit { error })?;
     if output.status.success() {
-        let key = String::from_utf8(output.stdout)
-            .map_err(|_| "git reported a repository path that is not valid UTF-8".to_owned())?;
+        let key = String::from_utf8(output.stdout).map_err(|_| {
+            DiscoverError::InvalidGitPath("git reported a repository path that is not valid UTF-8")
+        })?;
         // Git writes one output newline; whitespace before it belongs to the
         // directory name, including a newline at the end of that name.
         let key = key.strip_suffix('\n').unwrap_or(&key);
         if key.is_empty() {
-            return Err("git reported an empty repository path".into());
+            return Err(DiscoverError::InvalidGitPath(
+                "git reported an empty repository path",
+            ));
         }
         return Ok(ProjectLocation {
-            key: fs::canonicalize(key)
-                .map_err(|error| format!("could not resolve Git directory {key}: {error}"))?,
+            key: fs::canonicalize(key).map_err(|error| DiscoverError::ResolveGitDirectory {
+                key: key.to_owned(),
+                error,
+            })?,
             kind: ProjectKind::Git,
         });
     }
@@ -135,29 +209,33 @@ fn discover_with_context(
             ));
     if missing && !has_git_metadata(&directory, inherit_git_context)? {
         // Verify that the selected folder is readable as well as searchable.
-        fs::read_dir(&directory)
-            .map_err(|error| format!("could not read folder {}: {error}", directory.display()))?;
+        fs::read_dir(&directory).map_err(|error| DiscoverError::ReadFolder {
+            path: directory.clone(),
+            error,
+        })?;
         return Ok(ProjectLocation {
             key: directory,
             kind: ProjectKind::Folder,
         });
     }
-    Err(format!(
-        "could not discover project {}: {}",
-        directory.display(),
-        diagnostic
-    ))
+    Err(DiscoverError::GitDiscoveryFailed {
+        directory,
+        diagnostic: diagnostic.to_owned(),
+    })
 }
 
-fn exists(path: &Path) -> Result<bool, String> {
+fn exists(path: &Path) -> Result<bool, DiscoverError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
+        Err(error) => Err(DiscoverError::InspectPath {
+            path: path.to_path_buf(),
+            error,
+        }),
     }
 }
 
-fn has_git_metadata(directory: &Path, inherit_git_context: bool) -> Result<bool, String> {
+fn has_git_metadata(directory: &Path, inherit_git_context: bool) -> Result<bool, DiscoverError> {
     if inherit_git_context
         && ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
             .iter()
@@ -171,10 +249,11 @@ fn has_git_metadata(directory: &Path, inherit_git_context: bool) -> Result<bool,
         } else {
             ancestor.join(".git")
         };
-        if crate::git_marker::present(&marker)
-            .map_err(|error| format!("could not inspect {}: {error}", marker.display()))?
-            || (exists(&ancestor.join("HEAD"))?
-                && (exists(&ancestor.join("objects"))? || exists(&ancestor.join("refs"))?))
+        if crate::git_marker::present(&marker).map_err(|error| DiscoverError::InspectPath {
+            path: marker,
+            error,
+        })? || (exists(&ancestor.join("HEAD"))?
+            && (exists(&ancestor.join("objects"))? || exists(&ancestor.join("refs"))?))
         {
             return Ok(true);
         }

@@ -751,108 +751,648 @@ pub fn join_mutation_failures(failures: &[crate::repository::MutationFailure]) -
         .join("; ")
 }
 
-/// Formats one worktree mutation outcome for user display, returning `None`
-/// when the operation succeeded cleanly.
-pub fn mutation_report(
-    label: &str,
-    outcome: Result<crate::repository::MutationOutcome, String>,
-) -> Option<String> {
-    use crate::repository::MutationOutcome;
-    match outcome {
-        Ok(MutationOutcome::Applied { .. }) => None,
-        Ok(MutationOutcome::PartiallyApplied { paths, failures }) => Some(format!(
-            "{label} applied to {} path(s); {}",
-            paths.len(),
-            join_mutation_failures(&failures)
-        )),
-        Ok(MutationOutcome::NotApplied { failure }) => Some(format!("{label} failed: {failure}")),
-        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(format!(
-            "{label} may or may not have run: {failure}. Checking what Git holds now."
-        )),
-        Err(error) => Some(format!("{label} could not run: {error}")),
+/// The user-facing Git action whose outcome is being reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationOperation {
+    Stage,
+    MarkResolved,
+    Unstage,
+    Discard,
+    Commit,
+    Push,
+    Abort(Option<crate::repository::OperationKind>),
+    Continue(Option<crate::repository::OperationKind>),
+    Skip,
+}
+
+/// How far a source-control mutation got when it did not succeed cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutationReportOutcome {
+    /// Completed, but Git or post-step preservation reported non-fatal warnings
+    /// (for example a failing post-commit hook or discard-recovery warning).
+    SucceededWithWarnings { warnings: usize },
+    /// Part of the request succeeded and part failed.
+    /// `applied` is the distinct count of affected paths (`0` for sequence
+    /// steps like Continue/Skip where `paths` is empty), and `failed_paths` is
+    /// `Some(n)` when every failure maps to a distinct unapplied path.
+    Partial {
+        applied: usize,
+        failed_paths: Option<usize>,
+    },
+    /// Nothing was applied, or the worker failed before running Git.
+    Failed,
+    /// Git finished the write/push, but post-operation reconciliation could
+    /// not confirm the published result.
+    CompletedUncertain,
+    /// Git exited in a way that leaves whether anything changed unknown.
+    Uncertain,
+}
+
+/// Structured report returned when a source-control mutation does not succeed
+/// cleanly. Clean success continues to return `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationReport {
+    pub operation: MutationOperation,
+    pub outcome: MutationReportOutcome,
+    /// Affected paths (such as `PartiallyApplied::paths` or `ConflictMarkers::paths`).
+    pub paths: Vec<crate::repository::RepoPath>,
+    /// Component's own raw report for disclosure in notice details.
+    pub cause: String,
+    /// True specifically when staging was refused because conflict markers remain.
+    pub conflict_markers: bool,
+}
+
+impl MutationReport {
+    /// Builds a structured failure report when the background worker task
+    /// failed before returning a Git outcome.
+    pub fn worker_failed(operation: MutationOperation, error: impl std::fmt::Display) -> Self {
+        Self {
+            operation,
+            outcome: MutationReportOutcome::Failed,
+            paths: Vec::new(),
+            cause: format!("Git worker failed: {error}"),
+            conflict_markers: false,
+        }
+    }
+
+    /// Whether this report represents an outright failure (`NoticeSeverity::Error`)
+    /// rather than a partial outcome, warning, or uncertain state (`NoticeSeverity::Warning`).
+    pub fn is_error(&self) -> bool {
+        matches!(self.outcome, MutationReportOutcome::Failed)
+    }
+
+    /// Plain-language headline describing what happened. Pass `Some(location)`
+    /// (such as `"~/repo"`) for global notices where the worktree isn't implicit,
+    /// or `None` for the inline caption beneath that worktree's header.
+    pub fn headline_for(&self, location: Option<&str>) -> String {
+        let in_loc = location.map(|loc| format!(" in {loc}")).unwrap_or_default();
+        match &self.outcome {
+            MutationReportOutcome::Failed => {
+                if self.conflict_markers {
+                    return format!("Couldn't stage{in_loc}: conflict markers remain.");
+                }
+                match self.operation {
+                    MutationOperation::Stage => format!("Couldn't stage changes{in_loc}."),
+                    MutationOperation::MarkResolved => {
+                        format!("Couldn't mark files resolved{in_loc}.")
+                    }
+                    MutationOperation::Unstage => format!("Couldn't unstage changes{in_loc}."),
+                    MutationOperation::Discard => format!("Couldn't discard changes{in_loc}."),
+                    MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
+                    MutationOperation::Push => format!("Couldn't push{in_loc}."),
+                    MutationOperation::Abort(kind) => {
+                        format!("Couldn't abort the {}{in_loc}.", operation_noun(kind))
+                    }
+                    MutationOperation::Continue(kind) => {
+                        format!("Couldn't continue the {}{in_loc}.", operation_noun(kind))
+                    }
+                    MutationOperation::Skip => format!("Couldn't skip the step{in_loc}."),
+                }
+            }
+            MutationReportOutcome::SucceededWithWarnings { warnings } => {
+                let suffix = if *warnings == 1 {
+                    "with a warning"
+                } else {
+                    "with warnings"
+                };
+                match self.operation {
+                    MutationOperation::Commit => format!("Committed{in_loc}, {suffix}."),
+                    MutationOperation::Discard if !self.paths.is_empty() => format!(
+                        "Discarded {}{in_loc}, {suffix}.",
+                        file_count(self.paths.len())
+                    ),
+                    MutationOperation::Stage if !self.paths.is_empty() => {
+                        format!("Staged {}{in_loc}, {suffix}.", file_count(self.paths.len()))
+                    }
+                    MutationOperation::Unstage if !self.paths.is_empty() => format!(
+                        "Unstaged {}{in_loc}, {suffix}.",
+                        file_count(self.paths.len())
+                    ),
+                    MutationOperation::MarkResolved if !self.paths.is_empty() => format!(
+                        "Marked {} resolved{in_loc}, {suffix}.",
+                        file_count(self.paths.len())
+                    ),
+                    _ => format!("Finished{in_loc}, {suffix}."),
+                }
+            }
+            MutationReportOutcome::Partial {
+                applied,
+                failed_paths,
+            } => {
+                if *applied > 0 {
+                    if let Some(failed) = failed_paths {
+                        let total = applied.saturating_add(*failed);
+                        match self.operation {
+                            MutationOperation::Stage => {
+                                format!("Staged {applied} of {total} files{in_loc}.")
+                            }
+                            MutationOperation::MarkResolved => {
+                                format!("Marked {applied} of {total} files resolved{in_loc}.")
+                            }
+                            MutationOperation::Unstage => {
+                                format!("Unstaged {applied} of {total} files{in_loc}.")
+                            }
+                            MutationOperation::Discard => {
+                                format!("Discarded {applied} of {total} files{in_loc}.")
+                            }
+                            _ => format!("Updated {applied} of {total} files{in_loc}."),
+                        }
+                    } else {
+                        let files = file_count(*applied);
+                        match self.operation {
+                            MutationOperation::Stage => {
+                                format!(
+                                    "Staged {files}{in_loc}, but the operation didn't finish cleanly."
+                                )
+                            }
+                            MutationOperation::MarkResolved => format!(
+                                "Marked {files} resolved{in_loc}, but the operation didn't finish cleanly."
+                            ),
+                            MutationOperation::Unstage => format!(
+                                "Unstaged {files}{in_loc}, but the operation didn't finish cleanly."
+                            ),
+                            MutationOperation::Discard => format!(
+                                "Discarded {files}{in_loc}, but the operation didn't finish cleanly."
+                            ),
+                            _ => format!(
+                                "Updated {files}{in_loc}, but the operation didn't finish cleanly."
+                            ),
+                        }
+                    }
+                } else {
+                    match self.operation {
+                        MutationOperation::Continue(kind) => format!(
+                            "Continued part of the {}{in_loc}, then stopped.",
+                            operation_noun(kind)
+                        ),
+                        MutationOperation::Skip => {
+                            format!("Skipped a step{in_loc}, then stopped.")
+                        }
+                        _ => format!("Only part of the operation finished{in_loc}."),
+                    }
+                }
+            }
+            MutationReportOutcome::CompletedUncertain => match self.operation {
+                MutationOperation::Push => format!(
+                    "Push completed{in_loc}, but its published commit couldn't be confirmed. Checking what Git holds now."
+                ),
+                _ => format!(
+                    "Finished{in_loc}, but its final state couldn't be confirmed. Checking what Git holds now."
+                ),
+            },
+            MutationReportOutcome::Uncertain => match self.operation {
+                MutationOperation::Push => format!(
+                    "Push{in_loc} may or may not have reached the remote. Checking what Git holds now."
+                ),
+                MutationOperation::Commit => format!(
+                    "Commit{in_loc} may or may not have been created. Checking what Git holds now."
+                ),
+                MutationOperation::Stage => format!(
+                    "Staging{in_loc} may or may not have finished. Checking what Git holds now."
+                ),
+                MutationOperation::MarkResolved => format!(
+                    "Marking files resolved{in_loc} may or may not have finished. Checking what Git holds now."
+                ),
+                MutationOperation::Unstage => format!(
+                    "Unstaging{in_loc} may or may not have finished. Checking what Git holds now."
+                ),
+                MutationOperation::Discard => format!(
+                    "Discarding changes{in_loc} may or may not have finished. Checking what Git holds now."
+                ),
+                MutationOperation::Abort(kind) => format!(
+                    "Aborting the {}{in_loc} may or may not have finished. Checking what Git holds now.",
+                    operation_noun(kind)
+                ),
+                MutationOperation::Continue(kind) => format!(
+                    "Continuing the {}{in_loc} may or may not have finished. Checking what Git holds now.",
+                    operation_noun(kind)
+                ),
+                MutationOperation::Skip => format!(
+                    "Skipping the step{in_loc} may or may not have finished. Checking what Git holds now."
+                ),
+            },
+        }
+    }
+
+    /// Plain headline paired with the raw cause on a second line for surfaces
+    /// that show a single text string rather than a separate details drawer.
+    pub fn into_single_text(self, location: Option<&str>) -> String {
+        let headline = self.headline_for(location);
+        let cause = self.cause.trim();
+        if cause.is_empty() {
+            headline
+        } else {
+            format!("{headline}\n{cause}")
+        }
     }
 }
 
-/// Formats a commit outcome and reports whether a commit was actually created
-/// (so callers only clear the commit message draft on real creation).
+fn file_count(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{count} files")
+    }
+}
+
+fn operation_noun(kind: Option<crate::repository::OperationKind>) -> &'static str {
+    use crate::repository::OperationKind;
+    match kind {
+        Some(OperationKind::Merge) => "merge",
+        Some(OperationKind::Rebase) => "rebase",
+        Some(OperationKind::CherryPick) => "cherry-pick",
+        Some(OperationKind::Revert) => "revert",
+        None => "operation",
+    }
+}
+
+/// Builds a structured report for one worktree mutation outcome, returning
+/// `None` when the operation succeeded cleanly.
+pub fn mutation_report(
+    operation: MutationOperation,
+    outcome: Result<crate::repository::MutationOutcome, String>,
+) -> Option<MutationReport> {
+    use crate::repository::{MutationFailure, MutationOutcome};
+    match outcome {
+        Ok(MutationOutcome::Applied { .. }) => None,
+        Ok(MutationOutcome::PartiallyApplied { paths, failures }) => {
+            let mut applied_set = std::collections::HashSet::with_capacity(paths.len());
+            let mut deduped_paths = Vec::with_capacity(paths.len());
+            for path in paths {
+                if applied_set.insert(path.clone()) {
+                    deduped_paths.push(path);
+                }
+            }
+            let mut unapplied_failed = std::collections::HashSet::new();
+            let mut overlapping_warnings = 0usize;
+            let mut has_non_path_failure = false;
+            for failure in &failures {
+                match failure {
+                    MutationFailure::Path { path, .. } => {
+                        if applied_set.contains(path) {
+                            overlapping_warnings += 1;
+                        } else {
+                            unapplied_failed.insert(path);
+                        }
+                    }
+                    _ => has_non_path_failure = true,
+                }
+            }
+            // When every failure is a warning on a path that *was* applied
+            // (for example discard-recovery sealing after removing a file),
+            // report completion with warnings instead of a bogus "1 of 2 files".
+            let outcome = if !deduped_paths.is_empty()
+                && !has_non_path_failure
+                && unapplied_failed.is_empty()
+                && overlapping_warnings > 0
+            {
+                MutationReportOutcome::SucceededWithWarnings {
+                    warnings: overlapping_warnings,
+                }
+            } else {
+                let failed_paths = (!has_non_path_failure
+                    && overlapping_warnings == 0
+                    && !unapplied_failed.is_empty())
+                .then_some(unapplied_failed.len());
+                MutationReportOutcome::Partial {
+                    applied: deduped_paths.len(),
+                    failed_paths,
+                }
+            };
+            Some(MutationReport {
+                operation,
+                outcome,
+                paths: deduped_paths,
+                cause: join_mutation_failures(&failures),
+                conflict_markers: false,
+            })
+        }
+        Ok(MutationOutcome::NotApplied { failure }) => {
+            let (paths, conflict_markers) = match &failure {
+                MutationFailure::ConflictMarkers { paths } => (paths.clone(), true),
+                MutationFailure::Path { path, .. } => (vec![path.clone()], false),
+                _ => (Vec::new(), false),
+            };
+            Some(MutationReport {
+                operation,
+                outcome: MutationReportOutcome::Failed,
+                paths,
+                cause: failure.to_string(),
+                conflict_markers,
+            })
+        }
+        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
+            operation,
+            outcome: MutationReportOutcome::Uncertain,
+            paths: Vec::new(),
+            cause: failure.to_string(),
+            conflict_markers: false,
+        }),
+        Err(error) => Some(MutationReport {
+            operation,
+            outcome: MutationReportOutcome::Failed,
+            paths: Vec::new(),
+            cause: error,
+            conflict_markers: false,
+        }),
+    }
+}
+
+/// Builds a structured commit report and reports whether a commit was actually
+/// created (so callers only clear the commit message draft on real creation).
 pub fn commit_report(
     outcome: Result<crate::repository::CommitOutcome, String>,
-) -> (Option<String>, bool) {
+) -> (Option<MutationReport>, bool) {
     use crate::repository::CommitOutcome;
     match outcome {
         Ok(CommitOutcome::Created { warnings, .. }) if warnings.is_empty() => (None, true),
         Ok(CommitOutcome::Created { warnings, .. }) => (
-            Some(format!(
-                "Commit created, but {}",
-                join_mutation_failures(&warnings)
-            )),
+            Some(MutationReport {
+                operation: MutationOperation::Commit,
+                outcome: MutationReportOutcome::SucceededWithWarnings {
+                    warnings: warnings.len(),
+                },
+                paths: Vec::new(),
+                cause: join_mutation_failures(&warnings),
+                conflict_markers: false,
+            }),
             true,
         ),
-        Ok(CommitOutcome::NotCreated { failure }) => {
-            (Some(format!("Commit failed: {failure}")), false)
-        }
-        Ok(CommitOutcome::OutcomeUnknown { failure }) => (
-            Some(format!(
-                "Commit may or may not have been created: {failure}. Checking what Git holds now."
-            )),
+        Ok(CommitOutcome::NotCreated { failure }) => (
+            Some(MutationReport {
+                operation: MutationOperation::Commit,
+                outcome: MutationReportOutcome::Failed,
+                paths: Vec::new(),
+                cause: failure.to_string(),
+                conflict_markers: false,
+            }),
             false,
         ),
-        Err(error) => (Some(format!("Commit could not run: {error}")), false),
+        Ok(CommitOutcome::OutcomeUnknown { failure }) => (
+            Some(MutationReport {
+                operation: MutationOperation::Commit,
+                outcome: MutationReportOutcome::Uncertain,
+                paths: Vec::new(),
+                cause: failure.to_string(),
+                conflict_markers: false,
+            }),
+            false,
+        ),
+        Err(error) => (
+            Some(MutationReport {
+                operation: MutationOperation::Commit,
+                outcome: MutationReportOutcome::Failed,
+                paths: Vec::new(),
+                cause: error,
+                conflict_markers: false,
+            }),
+            false,
+        ),
     }
 }
 
-/// Formats a push outcome for user display, returning `None` on success.
-pub fn push_report(outcome: Result<crate::repository::PushOutcome, String>) -> Option<String> {
+/// Builds a structured push report, returning `None` on success.
+pub fn push_report(
+    outcome: Result<crate::repository::PushOutcome, String>,
+) -> Option<MutationReport> {
     use crate::repository::{MutationFailure, PushOutcome};
     match outcome {
         Ok(PushOutcome::Pushed { .. }) => None,
-        Ok(PushOutcome::NotPushed { failure }) => Some(format!("Push failed: {failure}")),
+        Ok(PushOutcome::NotPushed { failure }) => Some(MutationReport {
+            operation: MutationOperation::Push,
+            outcome: MutationReportOutcome::Failed,
+            paths: Vec::new(),
+            cause: failure.to_string(),
+            conflict_markers: false,
+        }),
         Ok(PushOutcome::OutcomeUnknown {
             failure: MutationFailure::Reconciliation { reason },
-        }) => Some(format!(
-            "Push completed, but its published commit is uncertain: {reason}. Checking what Git holds now."
-        )),
-        Ok(PushOutcome::OutcomeUnknown { failure }) => Some(format!(
-            "Push may or may not have reached the remote: {failure}. Checking what Git holds now."
-        )),
-        Err(error) => Some(format!("Push could not run: {error}")),
+        }) => Some(MutationReport {
+            operation: MutationOperation::Push,
+            outcome: MutationReportOutcome::CompletedUncertain,
+            paths: Vec::new(),
+            cause: reason,
+            conflict_markers: false,
+        }),
+        Ok(PushOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
+            operation: MutationOperation::Push,
+            outcome: MutationReportOutcome::Uncertain,
+            paths: Vec::new(),
+            cause: failure.to_string(),
+            conflict_markers: false,
+        }),
+        Err(error) => Some(MutationReport {
+            operation: MutationOperation::Push,
+            outcome: MutationReportOutcome::Failed,
+            paths: Vec::new(),
+            cause: error,
+            conflict_markers: false,
+        }),
     }
 }
 
 #[cfg(test)]
 mod report_tests {
     use super::*;
-    use crate::repository::{CommitOutcome, MutationFailure, MutationOutcome, PushOutcome};
+    use crate::repository::{
+        CommitOutcome, MutationFailure, MutationOutcome, OperationKind, PushOutcome, RepoPath,
+    };
 
     #[test]
     fn commit_and_push_reports_distinguish_reconciliation_and_warnings() {
-        assert_eq!(
-            commit_report(Ok(CommitOutcome::Created {
-                oid: crate::repository::Oid::parse_object(
-                    "0123456789abcdef0123456789abcdef01234567"
-                )
+        let (report, created) = commit_report(Ok(CommitOutcome::Created {
+            oid: crate::repository::Oid::parse_object("0123456789abcdef0123456789abcdef01234567")
                 .unwrap(),
-                warnings: vec![MutationFailure::Reconciliation {
+            warnings: vec![MutationFailure::Reconciliation {
+                reason: "index busy".into(),
+            }],
+        }));
+        assert!(created);
+        let report = report.expect("warning produces a report");
+        assert_eq!(
+            report.outcome,
+            MutationReportOutcome::SucceededWithWarnings { warnings: 1 }
+        );
+        assert!(!report.is_error());
+        assert_eq!(
+            report.headline_for(Some("~/repo")),
+            "Committed in ~/repo, with a warning."
+        );
+        assert_eq!(report.cause, "index busy");
+
+        let (multi_warn, created) = commit_report(Ok(CommitOutcome::Created {
+            oid: crate::repository::Oid::parse_object("0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            warnings: vec![
+                MutationFailure::Reconciliation {
                     reason: "index busy".into(),
-                }],
-            })),
-            (Some("Commit created, but index busy".into()), true)
-        );
-        assert_eq!(
-            push_report(Ok(PushOutcome::OutcomeUnknown {
-                failure: MutationFailure::Reconciliation {
-                    reason: "ref unread".into(),
                 },
-            })),
-            Some(
-                "Push completed, but its published commit is uncertain: ref unread. Checking what Git holds now."
-                    .into()
-            )
-        );
+                MutationFailure::Rejected {
+                    reason: "post-commit hook failed".into(),
+                },
+            ],
+        }));
+        assert!(created);
         assert_eq!(
-            mutation_report("Stage", Ok(MutationOutcome::Applied { paths: Vec::new() })),
+            multi_warn.unwrap().headline_for(Some("~/repo")),
+            "Committed in ~/repo, with warnings."
+        );
+
+        let push = push_report(Ok(PushOutcome::OutcomeUnknown {
+            failure: MutationFailure::Reconciliation {
+                reason: "ref unread".into(),
+            },
+        }))
+        .expect("reconciliation produces a report");
+        assert_eq!(push.outcome, MutationReportOutcome::CompletedUncertain);
+        assert!(!push.is_error());
+        assert_eq!(
+            push.headline_for(Some("~/repo")),
+            "Push completed in ~/repo, but its published commit couldn't be confirmed. Checking what Git holds now."
+        );
+        assert_eq!(push.cause, "ref unread");
+        assert_eq!(
+            mutation_report(
+                MutationOperation::Stage,
+                Ok(MutationOutcome::Applied { paths: Vec::new() })
+            ),
             None
         );
+    }
+
+    #[test]
+    fn partial_and_sequence_mutation_reports_word_counts_and_steps_cleanly() {
+        let partial = mutation_report(
+            MutationOperation::Discard,
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: vec![
+                    RepoPath::parse("a.rs").unwrap(),
+                    RepoPath::parse("b.rs").unwrap(),
+                    RepoPath::parse("c.rs").unwrap(),
+                ],
+                failures: vec![MutationFailure::Path {
+                    path: RepoPath::parse("locked.rs").unwrap(),
+                    reason: "permission denied".into(),
+                }],
+            }),
+        )
+        .expect("partial discard produces a report");
+        assert_eq!(
+            partial.outcome,
+            MutationReportOutcome::Partial {
+                applied: 3,
+                failed_paths: Some(1),
+            }
+        );
+        assert!(!partial.is_error());
+        assert_eq!(
+            partial.headline_for(Some("~/repo")),
+            "Discarded 3 of 4 files in ~/repo."
+        );
+        assert_eq!(partial.headline_for(None), "Discarded 3 of 4 files.");
+        assert!(partial.cause.contains("locked.rs"));
+
+        // Overlapping path failure on an already-discarded file (e.g. discard
+        // recovery seal warning) reports completion with a warning rather than
+        // miscounting "1 of 2 files".
+        let preserve_warn = mutation_report(
+            MutationOperation::Discard,
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("foo.rs").unwrap()],
+                failures: vec![MutationFailure::Path {
+                    path: RepoPath::parse("foo.rs").unwrap(),
+                    reason: "discard recovery could not be sealed".into(),
+                }],
+            }),
+        )
+        .expect("preserve warning produces a report");
+        assert_eq!(
+            preserve_warn.outcome,
+            MutationReportOutcome::SucceededWithWarnings { warnings: 1 }
+        );
+        assert!(!preserve_warn.is_error());
+        assert_eq!(
+            preserve_warn.headline_for(Some("~/repo")),
+            "Discarded 1 file in ~/repo, with a warning."
+        );
+
+        // Duplicate failed paths are deduplicated before computing totals.
+        let dup_failed = mutation_report(
+            MutationOperation::Discard,
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("ok.rs").unwrap()],
+                failures: vec![
+                    MutationFailure::Path {
+                        path: RepoPath::parse("bad.rs").unwrap(),
+                        reason: "first error".into(),
+                    },
+                    MutationFailure::Path {
+                        path: RepoPath::parse("bad.rs").unwrap(),
+                        reason: "second error".into(),
+                    },
+                ],
+            }),
+        )
+        .expect("duplicate path failure produces a report");
+        assert_eq!(
+            dup_failed.headline_for(Some("~/repo")),
+            "Discarded 1 of 2 files in ~/repo."
+        );
+
+        // Post-step non-path cleanup failure doesn't claim other files failed.
+        let cleanup_failed = mutation_report(
+            MutationOperation::Discard,
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("only.rs").unwrap()],
+                failures: vec![MutationFailure::Rejected {
+                    reason: "could not release the discard index lock".into(),
+                }],
+            }),
+        )
+        .expect("cleanup failure produces a report");
+        assert_eq!(
+            cleanup_failed.headline_for(Some("~/repo")),
+            "Discarded 1 file in ~/repo, but the operation didn't finish cleanly."
+        );
+
+        // Conflict markers refusal and worker failure + into_single_text.
+        let conflict = mutation_report(
+            MutationOperation::Stage,
+            Ok(MutationOutcome::NotApplied {
+                failure: MutationFailure::ConflictMarkers {
+                    paths: vec![RepoPath::parse("src/lib.rs").unwrap()],
+                },
+            }),
+        )
+        .expect("conflict markers refusal produces a report");
+        assert!(conflict.is_error() && conflict.conflict_markers);
+        assert_eq!(
+            conflict.headline_for(Some("~/repo")),
+            "Couldn't stage in ~/repo: conflict markers remain."
+        );
+        let worker = MutationReport::worker_failed(MutationOperation::Push, "join panicked");
+        assert!(worker.is_error());
+        assert_eq!(
+            worker.into_single_text(None),
+            "Couldn't push.\nGit worker failed: join panicked"
+        );
+
+        // History continue/skip partial outcomes carry empty `paths`.
+        let rebase_stopped = mutation_report(
+            MutationOperation::Continue(Some(OperationKind::Rebase)),
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: Vec::new(),
+                failures: vec![MutationFailure::Rejected {
+                    reason: "next commit has conflicts".into(),
+                }],
+            }),
+        )
+        .expect("partial rebase continue produces a report");
+        assert_eq!(
+            rebase_stopped.headline_for(Some("~/repo")),
+            "Continued part of the rebase in ~/repo, then stopped."
+        );
+        assert_eq!(rebase_stopped.cause, "next commit has conflicts");
     }
 
     #[test]

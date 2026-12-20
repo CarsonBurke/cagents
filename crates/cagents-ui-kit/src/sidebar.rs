@@ -66,7 +66,10 @@ mod context_menus;
 mod project_list;
 mod rail;
 mod source_control;
-pub use source_control::{commit_report, join_mutation_failures, mutation_report, push_report};
+pub use source_control::{
+    MutationOperation, MutationReport, MutationReportOutcome, commit_report,
+    join_mutation_failures, mutation_report, push_report,
+};
 mod state;
 mod worktree_panel;
 #[cfg(test)]

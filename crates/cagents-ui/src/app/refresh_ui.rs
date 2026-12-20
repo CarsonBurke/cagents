@@ -1278,7 +1278,10 @@ impl Cagents {
             } else {
                 tokio::task::spawn_blocking(read)
                     .await
-                    .map_err(|error| format!("repository loader join failed: {error}"))
+                    .map_err(|error| {
+                        tracing::warn!(%error, "repository loader join failed");
+                        "The project reader stopped unexpectedly".to_owned()
+                    })
                     .and_then(|result| result)
             };
             Message::RepositoryLoaded {

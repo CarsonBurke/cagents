@@ -955,7 +955,7 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
             amend: false,
         },
     );
-    assert!(app.notice.as_deref().unwrap().contains("Commit failed"));
+    assert!(app.notice.as_deref().unwrap().contains("Couldn't commit."));
     assert_eq!(
         app.tab(id).unwrap().navigation.commit_message(),
         "Keep my message"

@@ -106,7 +106,9 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let checkout = path.canonicalize().map_err(|error| {
-                    format!("could not resolve project {}: {error}", path.display())
+                    let cause = format!("could not resolve project {}: {error}", path.display());
+                    let summary = project_path_error(&path, kind, error);
+                    repository_load::RepositoryLoadError::with_cause(summary, cause)
                 })?;
                 let kind = kind.or_else(|| {
                     known
@@ -119,12 +121,15 @@ impl Cagents {
                         kind: ProjectKind::Folder,
                     }
                 } else {
-                    let location = crate::project_location::discover_checkout(&checkout)?;
+                    let location =
+                        crate::project_location::discover_checkout(&checkout).map_err(|error| {
+                            repository_load::discover_checkout_error(&checkout, error)
+                        })?;
                     if kind == Some(ProjectKind::Git) && location.kind != ProjectKind::Git {
-                        return Err(format!(
+                        return Err(repository_load::RepositoryLoadError::plain(format!(
                             "{} is no longer a Git checkout",
-                            checkout.display()
-                        ));
+                            display_path(&checkout)
+                        )));
                     }
                     location
                 };
@@ -135,7 +140,12 @@ impl Cagents {
                 })
             })
             .await
-            .map_err(|error| format!("project picker discovery join failed: {error}"))
+            .map_err(|error| {
+                repository_load::RepositoryLoadError::with_cause(
+                    "The project reader stopped unexpectedly",
+                    format!("project picker discovery join failed: {error}"),
+                )
+            })
             .and_then(|result| result);
             Message::RepositoryLocationResolved { project_id, result }
         })
@@ -144,7 +154,7 @@ impl Cagents {
     pub(super) fn picked_repository_resolved(
         &mut self,
         project_id: ProjectId,
-        result: Result<PickedRepository, String>,
+        result: Result<PickedRepository, repository_load::RepositoryLoadError>,
     ) -> Task<Message> {
         let Some(closed_at_selection) = self.project_ui.resolving_picks.remove(&project_id) else {
             return Task::none();
@@ -156,8 +166,11 @@ impl Cagents {
         } = match result {
             Ok(resolved) => resolved,
             Err(error) => {
-                self.status = Some(TransientNotice::error(error.clone()));
-                finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
+                self.status = Some(match error.cause {
+                    Some(cause) => TransientNotice::failure(error.summary.clone(), cause),
+                    None => TransientNotice::error(error.summary.clone()),
+                });
+                finish_repository_load_failure(&mut self.sidebar_model, project_id, error.summary);
                 return Task::none();
             }
         };
