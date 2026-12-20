@@ -68,9 +68,13 @@ pub(super) const SHARED_MASTER_PERSIST_SECONDS: u32 = if crate::instance::IS_DEV
     180
 };
 /// How long a process waits for another's dial before connecting on its own.
-/// It exceeds `ConnectTimeout`, so when the device does not answer, the
-/// waiting process finds the dial's record instead of making the same dial.
-pub(super) const DIAL_WAIT: Duration = Duration::from_secs(16);
+/// The dialling process takes the lock only to dial, so this exceeds
+/// `ConnectTimeout`: when the device does not answer, the waiting process
+/// finds the dial's record instead of making the same dial.
+pub(super) const DIAL_WAIT: Duration = Duration::from_secs(super::CONNECT_TIMEOUT.as_secs() + 1);
+// A session that waits out a dial must still have time to connect on its
+// own before the client asking for it gives up.
+const _: () = assert!(DIAL_WAIT.as_secs() < crate::control::REMOTE_HANDSHAKE_TIMEOUT.as_secs());
 /// How often a waiting process looks again.
 pub(super) const DIAL_POLL: Duration = Duration::from_millis(200);
 /// How long a session that joined a listening master has to reach the
@@ -265,7 +269,8 @@ impl Destination {
     /// `leads`, which may try a scope, and the user's configuration, read
     /// by `ssh -G`, are asked only once this session is to connect and its
     /// route depends on them: a session held back by a down record or by
-    /// another's dial runs neither.
+    /// another's dial runs neither. They are asked before the dial lock is
+    /// taken, so that the lock, which others wait on, covers only the dial.
     pub(super) fn admission(
         &self,
         no_start: bool,
@@ -273,11 +278,17 @@ impl Destination {
         leads: impl FnOnce() -> bool,
         now: SystemTime,
     ) -> Admission {
-        if let Some(down) = self.read_down().filter(|down| down.holds(now))
-            && (no_start
-                || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since)))
-        {
-            return Admission::Down(UnreachableReason::Reported(down.reason));
+        let held_back = || {
+            self.read_down()
+                .filter(|down| down.holds(now))
+                .filter(|down| {
+                    no_start
+                        || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since))
+                })
+                .map(|down| Admission::Down(UnreachableReason::Reported(down.reason)))
+        };
+        if let Some(down) = held_back() {
+            return down;
         }
         let plan = |route, dial| {
             Admission::Start(Plan {
@@ -305,7 +316,7 @@ impl Destination {
         // A dial under way may bring up a master to join or find the device
         // down; a connection of its own to a device lately reached, which
         // keeps no one else waiting, waits for it too.
-        if !in_doubt && self.dialling() {
+        if self.dialling() {
             return Admission::Wait;
         }
         let take_lock = || match self.begin_dial() {
@@ -316,29 +327,25 @@ impl Destination {
                 Err(plan(Route::Alone, None))
             }
         };
-        // While the device may be down, this session dials for all, so it
-        // takes the lock before deciding its route. Its first scope trial
-        // and `ssh -G`, each bounded at 5 s and usually milliseconds, then
-        // count against the others' `DIAL_WAIT`.
-        let held = if in_doubt {
-            match take_lock() {
-                Ok(dial) => Some(dial),
-                Err(admission) => return admission,
-            }
-        } else {
-            None
-        };
+        // Its first scope trial and `ssh -G`, each bounded at 5 s and
+        // usually milliseconds, then kept for the process, run before the
+        // lock, so they never count against the others' `DIAL_WAIT`.
         let master = if leads() { self.master() } else { None };
-        let dial = match held {
-            Some(dial) => dial,
-            // Outside doubt, a connection of its own takes no lock.
-            None if master.is_none() => return plan(Route::Alone, None),
-            None => match take_lock() {
-                Ok(dial) => dial,
-                Err(admission) => return admission,
-            },
+        // While the device may be down, this session dials for all, so it
+        // takes the lock even to connect on its own. Outside doubt, a
+        // connection of its own takes no lock.
+        if !in_doubt && master.is_none() {
+            return plan(Route::Alone, None);
+        }
+        let dial = match take_lock() {
+            Ok(dial) => dial,
+            Err(admission) => return admission,
         };
-        // A dial that let go of the lock since may have started one.
+        // A dial that let go of the lock while this session read may have
+        // found the device down, or started a master.
+        if let Some(down) = held_back() {
+            return down;
+        }
         if let Some(master) = listening() {
             return plan(Route::Join(master), None);
         }
@@ -359,9 +366,9 @@ impl Destination {
     /// keeps others that ask at the same time from seeing a dial.
     ///
     /// While one is held, a session that would take the lock to dial sees
-    /// it taken and waits one `DIAL_POLL`, 200 ms. That is kept: a session
-    /// asks only outside doubt, and a connection of its own leaves at once,
-    /// so the overlap is rare and short, and costs at most one poll. Retrying
+    /// it taken and waits one `DIAL_POLL`, 200 ms. That is kept: the probe
+    /// lasts only a system call, so the overlap is rare and short, and costs
+    /// at most one poll. Retrying
     /// the lock instead would need a wait chosen to cover a probe without
     /// holding back a real dial's waiters, for no more than that poll.
     fn dialling(&self) -> bool {
@@ -1446,8 +1453,7 @@ mod tests {
         assert!(matches!(plan.route, Route::Lead(_)));
         assert_eq!(asked(), (1, 1), "read once the window dials");
         drop(plan);
-        // While the device may be down, only once this session holds the
-        // dial.
+        // While the device may be down, only once no other session dials.
         let (route, dialling) = route(window.admission(false, None, leads, now));
         assert!(matches!(route, Route::Lead(_)) && dialling);
         assert_eq!(asked(), (2, 2));

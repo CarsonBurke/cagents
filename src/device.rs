@@ -437,6 +437,8 @@ const STREAMS_PER_MASTER: usize = 8;
 /// Bridges the gaps between one process's connections, and bounds how long an
 /// authenticated transport outlives a process that died without `Cleanup`.
 const MASTER_PERSIST_SECONDS: u32 = 60;
+/// How long SSH tries to reach a device before giving up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Exceeds `ConnectTimeout`. A stream still connected then without a master
 /// either cannot multiplex here or is authenticating unusually slowly, so later
 /// streams stop waiting on one for `MULTIPLEX_RETRY`.
@@ -1334,12 +1336,9 @@ fn ssh_options(command: &mut Command) {
     // A session's capability is this computer's alone; on the device it
     // proves itself through a link instead. A `SendEnv` must not carry it.
     command.env_remove(crate::agent_execution::AUTHORITY_ENV);
+    command.args(["-T", "-o", "BatchMode=yes", "-o"]);
+    command.arg(format!("ConnectTimeout={}", CONNECT_TIMEOUT.as_secs()));
     command.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=15",
         "-o",
         "ServerAliveInterval=15",
         "-o",
