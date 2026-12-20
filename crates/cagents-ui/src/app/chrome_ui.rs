@@ -358,7 +358,7 @@ pub enum Action {
     /// The daemon answered the person's removal of an agent's name: the
     /// registry's edge renames the pane or channel, so only a refusal says
     /// anything.
-    AgentNameRemoved(Result<(), String>),
+    AgentNameRemoved(Result<(), super::request_failure::Failure>),
     CloseOthers(CardId),
     CloseToRight(CardId),
     Clone(CardId),
@@ -1141,10 +1141,11 @@ impl Cagents {
             }
             Action::RenameCancel => self.dismiss_rename(),
             Action::AgentNameRemoved(result) => {
-                if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "Couldn't remove the agent's name: {error}"
-                    )));
+                if let Err(failure) = result {
+                    self.status = Some(
+                        TransientNotice::error("Couldn't remove the agent's name.")
+                            .with_details(failure.cause()),
+                    );
                 }
                 Task::none()
             }
@@ -2675,13 +2676,20 @@ impl Cagents {
                     Ok(Some(_)) => Ok(()),
                     Ok(None) => Err(
                         "This computer's cagents service is older than this window. Restart cagents, then try again."
-                            .to_owned(),
+                            .into(),
                     ),
-                    Err(error) => Err(super::request_failure::message(error, activity, scoped)),
+                    Err(error) => Err(super::request_failure::Failure::control(
+                        error, activity, scoped,
+                    )),
                 }
             })
             .await
-            .unwrap_or_else(|error| Err(error.to_string()));
+            .unwrap_or_else(|error| {
+                Err(super::request_failure::Failure::of(
+                    Activity::RemoveAgentNames,
+                    error,
+                ))
+            });
             Message::ChromeUi(Action::AgentNameRemoved(result))
         });
         Task::batch([restore, removal])

@@ -919,7 +919,7 @@ impl Page {
         ];
         if let Some((outgoing, error)) = &self.failed {
             let mut row = vec![
-                design::caption(format!("Not sent: {error}"))
+                design::caption(format!("Not sent: {}", design::failure_cause(error)))
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .width(Length::Fill)
                     .into(),

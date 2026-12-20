@@ -378,18 +378,24 @@ impl<Message> Retry<Message> {
 /// The words of [`stale_notice`]: how old the data shown is, then why it
 /// could not be updated.
 fn stale_text(what: &str, read_ms: Option<u64>, now_ms: u64, error: &str) -> String {
-    let reason = sentence(error);
-    match read_ms {
+    let shown = match read_ms {
         // Within the first minute, "just now" would read as current beside
         // a failure; say how recent it is instead.
         Some(read) if now_ms.saturating_sub(read) < 60_000 => {
-            format!("Showing {what} last read less than a minute ago. Couldn’t update: {reason}")
+            format!("Showing {what} last read less than a minute ago. Couldn’t update")
         }
         Some(read) => format!(
-            "Showing {what} last read {}. Couldn’t update: {reason}",
+            "Showing {what} last read {}. Couldn’t update",
             crate::work_ui::ago(now_ms, read)
         ),
-        None => format!("Couldn’t update {what}: {reason}"),
+        None => format!("Couldn’t update {what}"),
+    };
+    // The text already says what couldn't happen: a failure's sentence
+    // reads as its reason, and a report stays beneath as written, without
+    // advice to retry, which Try again beside it offers.
+    match crate::design::retried_report(error) {
+        Some(report) => format!("{shown}.\n{report}"),
+        None => format!("{shown}: {}", sentence(error)),
     }
 }
 
@@ -431,10 +437,12 @@ pub fn failed<'a, Message: Clone + 'a>(
 ) -> crate::ui_controls::Placeholder<'a, Message> {
     crate::ui_controls::placeholder(title)
         .icon(crate::ui_controls::Icon::Warning.handle())
-        .detail(format!(
-            "{} Cagents tries again on its own.",
-            sentence(error)
-        ))
+        .detail(match crate::design::failure_parts(error) {
+            (_, Some(_)) => {
+                crate::design::failure_retrying(error, "Cagents tries again on its own.")
+            }
+            (reason, None) => format!("{} Cagents tries again on its own.", sentence(reason)),
+        })
         .action(crate::ui_controls::button::secondary(retry.label()).on_press_maybe(retry.action()))
 }
 
@@ -618,6 +626,30 @@ mod tests {
         assert_eq!(
             stale_text("this candidate", None, now, "Gone"),
             "Couldn’t update this candidate: Gone."
+        );
+        // A request's failure arrives as its sentence over its report; the
+        // caption already says what couldn't happen, so only the report
+        // follows, as written and without the advice to retry.
+        assert_eq!(
+            stale_text(
+                "this candidate",
+                None,
+                now,
+                "Couldn't view candidates.\ndatabase is locked"
+            ),
+            "Couldn’t update this candidate.\ndatabase is locked"
+        );
+        assert_eq!(
+            stale_text(
+                "the agents",
+                None,
+                now,
+                &format!(
+                    "Couldn't view agents.\n{}\nconnection closed",
+                    crate::design::RECONNECT_ADVICE
+                )
+            ),
+            "Couldn’t update the agents.\nconnection closed"
         );
     }
 

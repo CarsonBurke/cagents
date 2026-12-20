@@ -399,15 +399,18 @@ pub enum Effect {
     },
     /// Delete the worktrees the confirmation named for these candidates,
     /// now dismissed, then say how the dismissal went: `text`, and whatever
-    /// the deletions add to it.
+    /// the deletions add to it, with `details` as [`Effect::Notice`] has.
     DeleteWorktrees {
         dismissed: Vec<CandidateId>,
         text: String,
+        details: Option<String>,
         warning: bool,
     },
-    /// Say how a bulk action went.
+    /// Say how an action went: `text`, with the failing request's own
+    /// report, if any, as `details` beneath it.
     Notice {
         text: String,
+        details: Option<String>,
         warning: bool,
     },
 }
@@ -826,11 +829,13 @@ impl State {
                         ))]
                     }
                     page::Action::Discarded(_, Err(error)) => vec![Effect::Notice {
-                        text: format!("The candidate couldn’t be dismissed: {error}"),
+                        text: "The candidate couldn’t be dismissed.".to_owned(),
+                        details: Some(crate::design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
                     page::Action::Sent(_, Err(error)) => vec![Effect::Notice {
-                        text: format!("Your feedback couldn’t be sent: {error}"),
+                        text: "Your feedback couldn’t be sent.".to_owned(),
+                        details: Some(crate::design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
                     _ => Vec::new(),
@@ -1029,7 +1034,7 @@ impl State {
                     let title = self
                         .candidate(id)
                         .map_or_else(|| "A candidate".to_owned(), |c| format!("“{}”", c.title));
-                    refused.push(format!("{title}: {error}"));
+                    refused.push((title, error));
                 }
             }
         }
@@ -1062,24 +1067,33 @@ impl State {
         };
         let warning = !refused.is_empty();
         // One reason is enough to act on; a whole list of them would bury
-        // the notice, and the refused rows stay selected to look at.
-        let text = if let Some(first) = refused.first() {
-            match refused.len() {
-                1 => format!("{text}. The other stays selected. {first}"),
+        // the notice, and the refused rows stay selected to look at. Its
+        // sentence joins the summary, and any report it keeps goes beneath.
+        let (text, details) = if let Some((title, error)) = refused.first() {
+            let (reason, report) = crate::design::failure_parts(error);
+            let text = match refused.len() {
+                1 => format!("{text}. The other stays selected. {title}: {reason}"),
                 others => format!(
-                    "{text}. The rest stay selected. {first}, and {} more",
+                    "{text}. The rest stay selected. {title}: {}, and {} more",
+                    reason.trim_end_matches('.'),
                     others - 1
                 ),
-            }
+            };
+            (text, report.map(str::to_owned))
         } else {
-            text
+            (text, None)
         };
         let mut effects = vec![if dismissed.is_empty() {
-            Effect::Notice { text, warning }
+            Effect::Notice {
+                text,
+                details,
+                warning,
+            }
         } else {
             Effect::DeleteWorktrees {
                 dismissed,
                 text,
+                details,
                 warning,
             }
         }];

@@ -506,14 +506,14 @@ pub enum Action {
         browser: BrowserId,
         control: BrowserControl,
         pressed: bool,
-        result: Result<(), String>,
+        result: Result<(), super::request_failure::Failure>,
     },
     /// A page in an agent's pane opened a popup, which the daemon was asked
     /// to open as another of the agent's panes.
     #[cfg(target_os = "linux")]
     PopupOpened {
         opener: BrowserId,
-        result: Result<(), String>,
+        result: Result<(), super::request_failure::Failure>,
     },
     /// A notice under a pane's toolbar has been read long enough.
     #[cfg(target_os = "linux")]
@@ -531,7 +531,7 @@ pub enum Action {
 /// Sends one browser pane request as the person, off the UI thread.
 fn request(
     browser_request: Request,
-    answer: impl FnOnce(Result<(), String>) -> Action + Send + 'static,
+    answer: impl FnOnce(Result<(), super::request_failure::Failure>) -> Action + Send + 'static,
 ) -> Task<Message> {
     use super::{request_failure::Activity, work_ui::transport};
     let context = transport::Context::capture();
@@ -547,11 +547,20 @@ fn request(
                 .browser(browser_request)
                 .map(|_| ())
                 .map_err(|error| {
-                    super::request_failure::message(error, Activity::ControlBrowser, scoped)
+                    super::request_failure::Failure::control(
+                        error,
+                        Activity::ControlBrowser,
+                        scoped,
+                    )
                 })
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()));
+        .unwrap_or_else(|error| {
+            Err(super::request_failure::Failure::of(
+                Activity::ControlBrowser,
+                error,
+            ))
+        });
         Message::BrowserAgent(answer(result))
     })
 }
@@ -1208,7 +1217,7 @@ impl Cagents {
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = pressed;
-                if let Err(message) = result {
+                if let Err(failure) = result {
                     if self.browser_agents.requested.get(&browser) == Some(&control) {
                         self.browser_agents.requested.remove(&browser);
                     }
@@ -1216,13 +1225,13 @@ impl Cagents {
                     if control == BrowserControl::Person {
                         self.browser_agents.refused.insert(browser);
                     }
-                    tracing::warn!(%browser, ?control, %message, "an agent browser pane's hand-over failed");
+                    tracing::warn!(%browser, ?control, message = %failure.message, details = failure.details, "an agent browser pane's hand-over failed");
                     self.status = Some(
                         TransientNotice::error(match control {
                             BrowserControl::Person => "Couldn't take over this page",
                             _ => "Couldn't return this page",
                         })
-                        .with_details(message)
+                        .with_details(failure.cause())
                         .answering_request(),
                     );
                 }
@@ -1230,13 +1239,13 @@ impl Cagents {
             }
             #[cfg(target_os = "linux")]
             Action::PopupOpened { opener, result } => {
-                let Err(message) = result else {
+                let Err(failure) = result else {
                     return Task::none();
                 };
                 // The popup would run in the person's profile, under the
                 // person's logins, on a page's say alone; it is blocked.
-                tracing::info!(%opener, %message, "blocked an agent page's popup the daemon refused");
-                let notice = self.blocked_popup_notice(opener, &message);
+                tracing::info!(%opener, message = %failure.message, details = failure.details, "blocked an agent page's popup the daemon refused");
+                let notice = self.blocked_popup_notice(opener, &failure.message);
                 self.show_notice(opener, notice)
             }
             #[cfg(target_os = "linux")]

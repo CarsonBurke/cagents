@@ -120,6 +120,7 @@ use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
 use terminal_notices::TerminalRequest;
+use window_lifecycle::StripAttempt;
 pub(crate) use window_state::Bootstrap;
 use window_state::*;
 pub use window_state::{PullRequestDialog, SettingsSaved, Startup};
@@ -712,7 +713,7 @@ impl Cagents {
                 ])
             }
             Err(error) => {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Focus, Some(id), &error);
                 Task::none()
             }
         }

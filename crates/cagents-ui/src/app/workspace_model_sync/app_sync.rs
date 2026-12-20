@@ -2952,7 +2952,7 @@ impl Cagents {
                 self.apply_viewport(update, true, DurableChange::None)
             })
             .unwrap_or_else(|error| {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Restore, Some(card_id), &error);
                 Task::none()
             });
         Some(Task::batch([attach, task]))

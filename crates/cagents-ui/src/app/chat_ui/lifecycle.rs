@@ -1209,7 +1209,7 @@ impl Cagents {
                 true,
             )
             .unwrap_or_else(|error| {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
                 ViewportUpdate::unchanged()
             });
         let skills = match reopening {
@@ -3366,7 +3366,7 @@ impl Cagents {
         };
         handoff
             .inspect_err(|error| {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Close, Some(card), error);
             })
             .ok()
     }

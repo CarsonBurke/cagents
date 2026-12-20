@@ -891,7 +891,7 @@ impl Cagents {
                 true,
             )
             .unwrap_or_else(|error| {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
                 ViewportUpdate::unchanged()
             });
         self.cards.insert(card_id, CardRuntime::Loading);
@@ -1088,7 +1088,7 @@ impl Cagents {
         ) {
             Ok(update) => update,
             Err(error) => {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Open, Some(id), &error);
                 return Task::none();
             }
         };
@@ -1507,7 +1507,7 @@ impl Cagents {
                 true,
             )
             .unwrap_or_else(|error| {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
                 ViewportUpdate::unchanged()
             });
         self.persist();

@@ -535,6 +535,49 @@ fn a_blocked_popup_says_when_its_agent_is_at_its_limit() {
     );
 }
 
+/// The daemon refuses a popup as an invalid request, in a sentence of its
+/// own: the notice still says why, from the failure the request produced.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_popup_refused_by_the_daemon_says_why_through_the_request_failure() {
+    use crate::{browser_agent::refusals, control::ControlError, terminal_ipc::ProtocolErrorCode};
+    let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
+    let refused = |message: String| {
+        Err(super::super::request_failure::Failure::control(
+            ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message,
+                retryable: false,
+            },
+            super::super::request_failure::Activity::ControlBrowser,
+            false,
+        ))
+    };
+    for (message, expected) in [
+        (
+            refusals::SESSION_CLOSED.to_owned(),
+            "Blocked a popup: the agent that opened this page has ended".to_owned(),
+        ),
+        (
+            format!("{}12 agent browser panes", refusals::LIMIT),
+            format!(
+                "Blocked a popup: agents already have {} pages open. Close one to open more.",
+                crate::browser_agent::MAX_AGENT_BROWSERS
+            ),
+        ),
+        (
+            "database is locked".to_owned(),
+            "Blocked a popup from this page".to_owned(),
+        ),
+    ] {
+        drop(app.update_browser_agent(Action::PopupOpened {
+            opener: browser,
+            result: refused(message),
+        }));
+        assert_eq!(app.browser_agents.notices[&browser].text, expected);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_page_the_model_lists_as_an_agents_leaves_the_record_of_the_persons() {

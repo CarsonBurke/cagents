@@ -623,7 +623,10 @@ impl Page {
                         effects
                     }
                     Err(error) => {
-                        self.notice = Some(format!("Earlier events couldn’t be read: {error}"));
+                        self.notice = Some(format!(
+                            "Earlier events couldn’t be read: {}",
+                            crate::design::failure_cause(&error)
+                        ));
                         Vec::new()
                     }
                 }
@@ -963,7 +966,10 @@ impl Page {
                         effects
                     }
                     Err(error) => {
-                        self.notice = Some(format!("The candidate couldn’t be dismissed: {error}"));
+                        self.notice = Some(format!(
+                            "The candidate couldn’t be dismissed: {}",
+                            crate::design::failure_cause(&error)
+                        ));
                         Vec::new()
                     }
                 }
@@ -990,7 +996,10 @@ impl Page {
                         channel.map(Effect::OpenChannel).into_iter().collect()
                     }
                     Err(error) => {
-                        self.notice = Some(format!("The channel couldn’t be opened: {error}"));
+                        self.notice = Some(format!(
+                            "The channel couldn’t be opened: {}",
+                            crate::design::failure_cause(&error)
+                        ));
                         Vec::new()
                     }
                 }
