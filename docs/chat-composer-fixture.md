@@ -343,6 +343,15 @@ the tests"},"result":"error[E0308]: mismatched types","is_error":true}`.
 Every turn emits each call and its result in order, before its answer, and
 records them in the synthetic history like the other behaviors.
 
+To see a command the computer stopped for running out of memory, give a
+call's line `"out_of_memory":true`, as `{"name":"Bash","input":{"command":"cargo
+build"},"result":"Killed","is_error":true,"out_of_memory":true}`. After the
+call, the fixture runs a real command that waits to be moved to a cgroup of
+its own, limits that cgroup to 32 MiB and writes past it, so the kernel ends
+it and cagents reports the stop while the turn goes on. Outside a cagents
+process scope, such as a provider started by hand, the command ends at once
+and nothing is reported.
+
 Claude Code's permission settings answer with no rules. To stand for a
 settings file edited while the app runs, write `fixture-permission-settings.json`
 in the config directory as the whole `get_settings` answer, such as

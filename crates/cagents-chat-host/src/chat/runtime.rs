@@ -1212,6 +1212,16 @@ fn memory_exit_report(
     )
 }
 
+/// The transcript's notice of `report`. Its identity is new for every
+/// report, so a command stopped again gets a notice of its own.
+fn command_stop_notice(report: String) -> Item {
+    super::failure::command_stop_notice(
+        format!("cagents-command-stop:{}", uuid::Uuid::new_v4()),
+        report,
+        super::now_ms(),
+    )
+}
+
 /// One notice for the commands memory exhaustion stopped since the last
 /// check. `earlier` were stopped before them since the agent started: a retried
 /// command stopped again still gets a notice of its own.
