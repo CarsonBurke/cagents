@@ -18616,9 +18616,11 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
     focus(&mut app, false);
     focus(&mut app, true);
     assert!(!app.candidates_ui.reading(), "backing off");
-    app.daemon_health_ui.health = crate::daemon_health::State::Unreachable {
-        since: std::time::SystemTime::now(),
-    };
+    drop(app.update(Message::DaemonHealth(
+        crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        },
+    )));
     drop(app.update(Message::DaemonHealth(
         crate::daemon_health::State::Responsive,
     )));
