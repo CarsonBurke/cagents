@@ -17,15 +17,15 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 pbkdf2 = "0.12"
 rusqlite = { workspace = true, features = ["bundled", "backup", "serialize"] }
-secret-service = { version = "4", features = ["rt-tokio-crypto-rust"], optional = true }
+secret-service = { version = "5.2", default-features = false, features = ["crypto-rust", "rt-tokio"], optional = true }
 serde_json.workspace = true
 sha1 = "0.10"
 sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"], optional = true }
 url.workspace = true
 zeroize.workspace = true
-# The same zbus the Secret Service client uses, for KWallet.
-zbus = { version = "4.4", default-features = false, features = ["tokio"], optional = true }
+# The same zbus the Secret Service client and libcosmic use, for KWallet.
+zbus = { workspace = true, features = ["tokio"], optional = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["hooks"] }
