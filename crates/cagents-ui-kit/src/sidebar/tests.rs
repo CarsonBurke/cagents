@@ -141,7 +141,7 @@ fn inspector_header_exposes_an_explicit_copy_branch_action() {
     let state = SidebarState::default();
     let actions = frame_enter_presses(
         &renderer,
-        source_control_header(&state, &source, Some(&row), false, PanelView::Files),
+        source_control_header(&state, &source, Some(&row), false, PanelView::Files, false),
     );
     assert!(actions.iter().any(|action| matches!(action,
         SidebarAction::ProjectCommand { worktree_id: Some(id), command: ProjectCommand::CopyBranch, .. } if *id == row.id)));
@@ -6265,11 +6265,13 @@ fn copying_a_path_needs_neither_file_management_nor_a_file() {
     assert_eq!(
         commands(true, true),
         vec![
+            FileCommand::Rename,
             FileCommand::CopyPath,
             FileCommand::CopyRelativePath,
-            FileCommand::RevealInFileManager
+            FileCommand::RevealInFileManager,
+            FileCommand::Delete,
         ],
-        "a directory has nothing to rename or duplicate"
+        "a directory is renamed and deleted like a file, but not duplicated"
     );
     assert_eq!(
         commands(false, true),
@@ -6279,7 +6281,73 @@ fn copying_a_path_needs_neither_file_management_nor_a_file() {
             FileCommand::CopyPath,
             FileCommand::CopyRelativePath,
             FileCommand::RevealInFileManager,
+            FileCommand::Delete,
         ],
+    );
+}
+
+#[test]
+fn only_a_managed_folder_row_offers_new_files_and_folders() {
+    let menus = |file_management| FileMenus {
+        editors: &[],
+        file_management,
+        device: None,
+    };
+    assert_eq!(
+        new_entry_commands(true, menus(true))
+            .map(|(label, _, directory)| (label, directory))
+            .collect::<Vec<_>>(),
+        vec![("New file…", false), ("New folder…", true)],
+    );
+    for (directory, file_management) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(
+            new_entry_commands(directory, menus(file_management)).count(),
+            0,
+            "directory={directory} file_management={file_management}"
+        );
+    }
+}
+
+#[test]
+fn f2_and_delete_on_a_managed_row_rename_and_delete_it() {
+    use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+    let press = |named, modifiers| keyboard::Event::KeyPressed {
+        key: Key::Named(named),
+        modified_key: Key::Named(named),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    };
+    let menus = |file_management| FileMenus {
+        editors: &[],
+        file_management,
+        device: None,
+    };
+    assert_eq!(
+        file_row_key(&press(Named::F2, Modifiers::empty()), menus(true)),
+        Some(FileCommand::Rename)
+    );
+    assert_eq!(
+        file_row_key(&press(Named::Delete, Modifiers::empty()), menus(true)),
+        Some(FileCommand::Delete)
+    );
+    assert_eq!(
+        file_row_key(&press(Named::Delete, Modifiers::SHIFT), menus(true)),
+        None,
+        "a modified key is someone else's shortcut"
+    );
+    assert_eq!(
+        file_row_key(&press(Named::Enter, Modifiers::empty()), menus(true)),
+        None
+    );
+    assert_eq!(
+        file_row_key(&press(Named::Delete, Modifiers::empty()), menus(false)),
+        None,
+        "a host that doesn't manage files has nothing to delete"
     );
 }
 

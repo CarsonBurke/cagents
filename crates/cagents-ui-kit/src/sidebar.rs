@@ -70,6 +70,8 @@ pub use source_control::{commit_report, join_mutation_failures, mutation_report,
 mod state;
 mod worktree_panel;
 #[cfg(test)]
+use context_menus::{file_row_key, new_entry_commands};
+#[cfg(test)]
 use project_list::{
     ATTENTION_COUNT_GAP, CardContextCommand, ChannelContextCommand, ChannelMenuCommand,
     ContextCommand, FoldedContents, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS,
@@ -105,8 +107,8 @@ pub use worktree_panel::{
     discard_confirmation_dialog, file_panel, files_inspector_panel, files_inspector_panel_for,
     folded_git_inspector_panel, folded_git_inspector_panel_for, git_confirmation_cancel_id,
     git_confirmation_confirm_id, git_confirmation_dialog, git_inspector_panel,
-    git_inspector_panel_for, git_panel, resolve_group_command, worktree_sidebar,
-    worktree_sidebar_with_body, worktree_sidebar_with_footer,
+    git_inspector_panel_for, git_panel, new_entry_control_id, resolve_group_command,
+    worktree_sidebar, worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 #[cfg(test)]
 use worktree_panel::{
@@ -3334,11 +3336,15 @@ pub struct SidebarState {
 /// File operations offered by hosts that enable file management.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCommand {
+    /// Renames a file or a folder in place.
     Rename,
     CopyFile,
     CopyPath,
     CopyRelativePath,
     RevealInFileManager,
+    /// Removes a file or a folder, to the trash where the desktop has one,
+    /// once the host has asked.
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3588,6 +3594,14 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         path: RepoPath,
         command: FileCommand,
+    },
+    /// Asks for the name of a new file, or with `directory` a new folder,
+    /// in `parent`, or at the top of the worktree for `None`. Offered only
+    /// by hosts that enable file management.
+    NewEntry {
+        key: ActiveWorktreeKey,
+        parent: Option<RepoPath>,
+        directory: bool,
     },
     ToggleDirectory {
         key: ActiveWorktreeKey,

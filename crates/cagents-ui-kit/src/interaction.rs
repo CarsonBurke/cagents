@@ -3319,19 +3319,22 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             if shell.is_event_captured() {
                 return;
             }
-            let mut focus = ChildFocus::default();
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut focus,
-            );
-            if focus.0
-                && let Some(message) = on_key(event)
-            {
-                shell.publish(message);
-                shell.capture_event();
-                return;
+            // The key is asked about first: it is a match on one event,
+            // where finding focus walks the content, and a list can wrap
+            // every row this way while the reader types elsewhere.
+            if let Some(message) = on_key(event) {
+                let mut focus = ChildFocus::default();
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut focus,
+                );
+                if focus.0 {
+                    shell.publish(message);
+                    shell.capture_event();
+                    return;
+                }
             }
         }
         if let Kind::KeyboardList(true) = self.kind

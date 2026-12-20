@@ -27,6 +27,7 @@ impl Tab {
             .to_string_lossy()
             .into_owned();
         self.owned_file = None;
+        self.deleted = false;
         self.pending_file = None;
         self.pending_fragment = None;
         self.sync_file_selection();

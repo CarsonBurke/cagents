@@ -57,6 +57,10 @@ const SETTINGS_UNWRITABLE: &str =
     "The settings file couldn't be read, so preferences can't be saved until it is repaired.";
 
 mod checkout;
+mod file_operations;
+use file_operations::FileOperationDialog;
+#[cfg(test)]
+use file_operations::{FileOperationKind, file_operation_destination, new_entry_destination};
 mod chrome;
 mod language;
 mod launched;
@@ -291,6 +295,12 @@ struct Tab {
     lsp_path: Option<PathBuf>,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
+    /// The open file was deleted from the sidebar while it held unsaved
+    /// edits: saving offers a new file rather than recreating it.
+    deleted: bool,
+    /// Unsaved edits of a file renamed from the sidebar, to put over it once
+    /// it opens under its new name, which is the first field.
+    carried_text: Option<(PathBuf, String)>,
     /// The pull request review behind the sidebar's Pull requests panel. It
     /// lists the GitHub repository the worktree's remotes name and drives
     /// `runtime` through the files of whichever pull request is open.
@@ -298,6 +308,12 @@ struct Tab {
 }
 
 impl Tab {
+    /// The file the tab shows, unless it was deleted from under its unsaved
+    /// edits: that path names nothing now, or a new file of the same name.
+    fn shown_file(&self) -> Option<&Path> {
+        self.owned_file.as_deref().filter(|_| !self.deleted)
+    }
+
     #[cfg(test)]
     fn set_lsp_document(&mut self, document: Option<LspDocumentId>) {
         self.attachment.document = document;
@@ -316,15 +332,6 @@ fn review_source_for_remotes(
     remotes: &[cagents::repository::RemoteRecord],
 ) -> Option<ReviewSource> {
     ReviewSource::from_remotes(root, remotes)
-}
-
-struct FileOperationDialog {
-    root: PathBuf,
-    source: PathBuf,
-    name: String,
-    duplicate: bool,
-    busy: bool,
-    error: Option<String>,
 }
 
 /// Files and folders a launch named, each with where to put the caret.
@@ -1203,20 +1210,6 @@ fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
 }
 
 use cagents_ui_kit::editor_assistance::language_server_failure;
-
-fn file_operation_destination(source: &Path, name: &str) -> Result<PathBuf, String> {
-    let mut components = Path::new(name).components();
-    if !matches!(components.next(), Some(std::path::Component::Normal(leaf)) if leaf == name)
-        || components.next().is_some()
-    {
-        return Err("Enter a file name, not a path.".into());
-    }
-    let destination = source.parent().unwrap_or(Path::new("")).join(name);
-    if destination == source {
-        return Err("Choose a different file name.".into());
-    }
-    Ok(destination)
-}
 
 fn chosen_path(
     response: Result<

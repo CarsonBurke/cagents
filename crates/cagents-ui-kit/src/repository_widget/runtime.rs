@@ -4321,6 +4321,36 @@ impl RepositoryRuntime {
         true
     }
 
+    /// Puts `text` over the file just opened at `path`, as unsaved edits:
+    /// the buffer a file held before it was renamed, carried to the name it
+    /// was renamed to. Undo takes it back to the file's saved text. The
+    /// caret and scroll stay on the same text where the lines allow.
+    ///
+    /// Refused, answering `false`, unless `path` is open, editable and
+    /// clean, so nothing typed since it opened is replaced.
+    pub fn carry_unsaved_text(&mut self, path: &Path, text: &str) -> bool {
+        let DocumentState::Editable(document) = &mut self.document else {
+            return false;
+        };
+        if document.path != path || document.dirty || document.active_save.is_some() {
+            return false;
+        }
+        let edits = match document.replace_changed_lines(text).or_else(|| {
+            document.replace_text_in_place(text, |_, _, cursor, scroll| (cursor, scroll))
+        }) {
+            Some(edits) => {
+                document.text_changed();
+                edits
+            }
+            None => {
+                document.replace_text(text);
+                vec![None]
+            }
+        };
+        self.push_lsp_edits(edits);
+        true
+    }
+
     pub fn save_error(&self) -> Option<&str> {
         match &self.document {
             DocumentState::Editable(document) => document

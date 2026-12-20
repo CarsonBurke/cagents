@@ -1046,10 +1046,10 @@ impl Cagents {
                     self.save_window_view_soon(),
                 ])
             }
-            // Renaming and duplicating belong to standalone ceditor;
-            // this model never enables those menu items. The two copy
-            // commands are pure clipboard work that a worktree browser
-            // needs regardless of file management.
+            // Creating, renaming, duplicating and deleting belong to
+            // standalone ceditor; this model never enables those menu
+            // items. The two copy commands are pure clipboard work that a
+            // worktree browser needs regardless of file management.
             SidebarAction::FileCommand { key, path, command } => match command {
                 sidebar::FileCommand::RevealInFileManager => {
                     if !self.source_control_is_active(&key) {
@@ -1087,10 +1087,11 @@ impl Cagents {
                     iced::clipboard::write(path.display().into_owned())
                         .map(cosmic::Action::App)
                 }
-                sidebar::FileCommand::Rename | sidebar::FileCommand::CopyFile => {
-                    Task::none()
-                }
+                sidebar::FileCommand::Rename
+                | sidebar::FileCommand::CopyFile
+                | sidebar::FileCommand::Delete => Task::none(),
             },
+            SidebarAction::NewEntry { .. } => Task::none(),
             // Hiding removes the control that did it.
             SidebarAction::HideReadAttention => {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())

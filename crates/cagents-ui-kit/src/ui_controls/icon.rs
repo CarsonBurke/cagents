@@ -105,6 +105,7 @@ icons! {
     Filter => "filter",
     First => "first",
     Folder => "folder",
+    FolderAdd => "folder-add",
     Grid => "grid",
     Grip => "grip",
     Hide => "hide",

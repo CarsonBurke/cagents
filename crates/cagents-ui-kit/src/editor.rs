@@ -1283,6 +1283,236 @@ pub fn copy_file(worktree: &Path, source: &Path, destination: &Path) -> Result<(
     copy_file_before_publish(worktree, source, destination, || Ok(()))
 }
 
+/// Moves a folder and everything in it to a new repository-relative name
+/// without replacing any existing entry. A symlink in either path, or as the
+/// source itself, is refused, and a folder can't be moved inside itself.
+///
+/// Errors and durability are reported as by [`rename_file`].
+pub fn rename_directory(
+    worktree: &Path,
+    source: &Path,
+    destination: &Path,
+) -> Result<(), FileIoError> {
+    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
+    let root = file_operation_root(worktree, source, destination)?;
+    if destination.starts_with(source) {
+        return Err(FileIoError::Io(
+            "a folder can't be moved inside itself".into(),
+        ));
+    }
+    let (source_parent, source_name) =
+        fs_safety::open_parent_beneath(&root, source).map_err(resolve_error)?;
+    let (destination_parent, destination_name) =
+        fs_safety::open_parent_beneath(&root, destination).map_err(resolve_error)?;
+    let kind = fs_safety::metadata_beneath(&source_parent, Path::new(&source_name))
+        .map_err(resolve_error)?
+        .file_type();
+    if !kind.is_dir() {
+        return Err(FileIoError::Io("the source is not a folder".into()));
+    }
+    require_new_destination(&destination_parent, Path::new(&destination_name))?;
+    fs_safety::rename_new_between(
+        &source_parent,
+        &source_name,
+        &destination_parent,
+        &destination_name,
+    )
+    .map_err(resolve_error)?;
+    sync_published_directory(&destination_parent);
+    if source.parent() != destination.parent() {
+        sync_published_directory(&source_parent);
+    }
+    Ok(())
+}
+
+/// Creates an empty regular file at a new repository-relative path, and any
+/// folders above it that don't exist yet, never replacing an existing entry
+/// or following a symlink.
+pub fn create_file(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
+    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
+    validate_repo_path(path)?;
+    let root = worktree_root(worktree)?;
+    let parent = create_parents(&root, path)?;
+    let name = path.file_name().expect("a validated path has a final name");
+    let raw = std::ffi::CString::new(name.as_encoded_bytes())
+        .map_err(|_| FileIoError::InvalidRepositoryPath)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let file = crate::descriptor::openat(parent.descriptor(), &raw, flags, 0o666)
+        .map(File::from)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                FileIoError::Io("the destination already exists".into())
+            } else {
+                io_error(error)
+            }
+        })?;
+    file.sync_all().map_err(io_error)?;
+    sync_published_directory(&parent);
+    Ok(())
+}
+
+/// Creates a folder at a new repository-relative path, and any folders above
+/// it that don't exist yet, never following a symlink. An entry already at
+/// `path` is refused.
+pub fn create_directory(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
+    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
+    validate_repo_path(path)?;
+    let root = worktree_root(worktree)?;
+    let parent = create_parents(&root, path)?;
+    let name = path.file_name().expect("a validated path has a final name");
+    let raw = std::ffi::CString::new(name.as_encoded_bytes())
+        .map_err(|_| FileIoError::InvalidRepositoryPath)?;
+    // SAFETY: the name and the retained parent descriptor outlive mkdirat,
+    // which never follows a symbolic link in its final component.
+    if unsafe { libc::mkdirat(parent.descriptor(), raw.as_ptr(), 0o777) } < 0 {
+        let error = io::Error::last_os_error();
+        return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+            FileIoError::Io("the destination already exists".into())
+        } else {
+            io_error(error)
+        });
+    }
+    sync_published_directory(&parent);
+    Ok(())
+}
+
+/// The folder a new entry at `path` goes in, created with the folders above
+/// it where they are missing.
+fn create_parents(root: &Root, path: &Path) -> Result<Root, FileIoError> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    fs_safety::create_directories_beneath(root, parent, 0o777).map_err(resolve_error)
+}
+
+/// Moves a file or a folder beneath the worktree to the desktop's trash,
+/// through the trash portal, where it can be restored from. A symlink is
+/// refused rather than handed over, since the portal trashes whatever a
+/// descriptor leads to, which for a link is its target.
+///
+/// An error means nothing was trashed, including where the desktop offers no
+/// trash, which a caller can follow with [`delete_entry`] once asked.
+pub async fn trash_entry(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
+    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
+    let entry = trash_descriptor(worktree, path)?;
+    trash_descriptor_entry(entry).await
+}
+
+/// A descriptor of the entry at `path`, checked to be the regular file or
+/// folder the name held when it was looked at without following it.
+fn trash_descriptor(worktree: &Path, path: &Path) -> Result<std::os::fd::OwnedFd, FileIoError> {
+    validate_repo_path(path)?;
+    let root = worktree_root(worktree)?;
+    let (parent, name) = fs_safety::open_parent_beneath(&root, path).map_err(resolve_error)?;
+    let listed = fs_safety::metadata_beneath(&parent, Path::new(&name)).map_err(resolve_error)?;
+    if !(listed.is_file() || listed.is_dir()) {
+        return Err(FileIoError::Io(
+            "only regular files and folders can be moved to the trash".into(),
+        ));
+    }
+    let raw = std::ffi::CString::new(name.as_encoded_bytes())
+        .map_err(|_| FileIoError::InvalidRepositoryPath)?;
+    // The portal refuses a descriptor opened without following links, so
+    // the entry is opened plainly and then checked to be the one listed: a
+    // link put in its place since would describe another inode.
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
+    let entry = crate::descriptor::openat(parent.descriptor(), &raw, flags, 0).map_err(io_error)?;
+    let opened = File::from(entry);
+    let metadata = fs_safety::metadata_of(&opened).map_err(io_error)?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != (listed.dev(), listed.ino()) {
+            return Err(FileIoError::Io(
+                "the entry changed while it was being trashed".into(),
+            ));
+        }
+    }
+    Ok(opened.into())
+}
+
+#[cfg(target_os = "linux")]
+async fn trash_descriptor_entry(entry: std::os::fd::OwnedFd) -> Result<(), FileIoError> {
+    let trash = ashpd::desktop::trash::TrashProxy::new()
+        .await
+        .map_err(|error| FileIoError::Io(format!("the desktop offers no trash ({error})")))?;
+    trash
+        .trash_file(&entry)
+        .await
+        .map_err(|error| FileIoError::Io(format!("the desktop couldn't trash it ({error})")))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn trash_descriptor_entry(_entry: std::os::fd::OwnedFd) -> Result<(), FileIoError> {
+    Err(FileIoError::Io("this desktop offers no trash".into()))
+}
+
+/// How deep [`delete_entry`] follows folders before giving up, well short of
+/// exhausting the stack.
+const MAX_DELETE_DEPTH: usize = 256;
+
+/// Removes a file, a symlink (as itself) or a folder and everything in it,
+/// for good, beneath the worktree. Nothing is followed through a symlink,
+/// and a folder holding another mounted filesystem is refused rather than
+/// emptied. Removal stops at the first entry that can't be removed, leaving
+/// what is left in place.
+pub fn delete_entry(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
+    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
+    validate_repo_path(path)?;
+    let root = worktree_root(worktree)?;
+    let (parent, name) = fs_safety::open_parent_beneath(&root, path).map_err(resolve_error)?;
+    // The mount the entry's folder is on, not the entry's own: a folder
+    // that is itself a mount point is another filesystem, not one to empty.
+    let mount = fs_safety::recovery_directory_stamp(&parent)
+        .map_err(io_error)?
+        .mount_id;
+    remove_tree(&parent, &name, mount, 0)?;
+    sync_published_directory(&parent);
+    Ok(())
+}
+
+fn remove_tree(
+    parent: &Root,
+    name: &std::ffi::OsStr,
+    mount: u64,
+    depth: usize,
+) -> Result<(), FileIoError> {
+    let metadata = fs_safety::metadata_beneath(parent, Path::new(name)).map_err(resolve_error)?;
+    if !metadata.is_dir() {
+        return fs_safety::unlink_within(parent, name).map_err(resolve_error);
+    }
+    if depth == MAX_DELETE_DEPTH {
+        return Err(FileIoError::Io(
+            "the folder is nested too deeply to delete".into(),
+        ));
+    }
+    let directory =
+        fs_safety::open_directory_beneath(parent, Path::new(name)).map_err(resolve_error)?;
+    // Checked on the folder opened, by mount rather than device, so a bind
+    // mount of the same filesystem, or a mount made after the lookup, is
+    // refused as well.
+    if fs_safety::recovery_directory_stamp(&directory)
+        .map_err(io_error)?
+        .mount_id
+        != mount
+    {
+        return Err(FileIoError::Io(
+            "the folder holds another mounted filesystem".into(),
+        ));
+    }
+    loop {
+        let (names, _) =
+            fs_safety::first_entries_within(&directory, 1024).map_err(resolve_error)?;
+        if names.is_empty() {
+            break;
+        }
+        for child in &names {
+            remove_tree(&directory, child, mount, depth + 1)?;
+        }
+    }
+    fs_safety::remove_directory_within(parent, name).map_err(resolve_error)
+}
+
 fn copy_file_before_publish(
     worktree: &Path,
     source: &Path,

@@ -199,6 +199,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         // in a pane that reads it on the device; Reveal shows its folder in
         // Device files.
         SidebarAction::FileCommand { .. }
+        | SidebarAction::NewEntry { .. }
         | SidebarAction::ToggleFilesFilter { .. }
         | SidebarAction::FilesPage { .. }
         | SidebarAction::FilesQueryChanged { .. }
