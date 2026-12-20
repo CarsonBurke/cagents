@@ -6,9 +6,10 @@
 //! would land and changes nothing else. A press anywhere but on a [`grip`]
 //! reaches the blocks as usual.
 //!
-//! The list may hold the scrollable its blocks scroll in, with a block pinned
-//! above it (see [`scrolled`]). Grips and blocks are then found where they are
-//! drawn, scrolled or not, and a drag near the scrollable's edges scrolls it.
+//! The list may hold the scrollable its blocks scroll in, beneath a fixed
+//! header that stays above it (see [`scrolled`]). Grips and blocks are then
+//! found where they are drawn, scrolled or not, and a drag near the
+//! scrollable's edges scrolls it.
 
 use crate::design;
 use cosmic::iced::advanced::Renderer as _;
@@ -42,11 +43,12 @@ where
     scrolled(None, blocks, enabled, moved, |content| content)
 }
 
-/// As [`list`], with `pinned`, the first block, kept above the others, which
-/// `wrap` places in the scrollable they scroll in. The pinned block moves as
-/// any other; it is the application that pins whichever block comes first.
+/// As [`list`], beneath `header`, which `wrap` leaves out of the scrollable
+/// it places the blocks in. The header is not a block: it never moves, and
+/// nothing is dropped above it, so whatever it holds stays where the reader
+/// left it while the blocks below scroll and move.
 pub fn scrolled<'a, K, Message: 'a>(
-    pinned: Option<(K, Element<'a, Message>)>,
+    header: Option<Element<'a, Message>>,
     blocks: Vec<(K, Element<'a, Message>)>,
     enabled: bool,
     moved: impl Fn(K, Option<K>) -> Message + 'a,
@@ -55,21 +57,16 @@ pub fn scrolled<'a, K, Message: 'a>(
 where
     K: Copy + PartialEq + std::hash::Hash + Send + 'static,
 {
-    let mut keys = Vec::with_capacity(blocks.len() + 1);
+    let mut keys = Vec::with_capacity(blocks.len());
     let mut column = cosmic::iced::widget::Column::with_capacity(2).width(Length::Fill);
-    // The scrollable keeps its place among the column's children whether a
-    // block is pinned or not, so pinning one keeps its scroll and the
-    // blocks' state.
-    let slot: Element<'a, Message> = match pinned {
-        Some((key, block)) => {
-            keys.push(key);
-            marked(block, Mark::Block(key))
-        }
-        None => cosmic::iced::widget::Space::new()
+    // The scrollable keeps its place among the column's children whether
+    // there is a header or not, so it keeps its scroll and the blocks' state.
+    let slot: Element<'a, Message> = header.unwrap_or_else(|| {
+        cosmic::iced::widget::Space::new()
             .width(Length::Fixed(0.0))
             .height(Length::Fixed(0.0))
-            .into(),
-    };
+            .into()
+    });
     column = column.push(cosmic::iced::widget::container(slot).width(Length::Fill));
     let mut rest = Vec::with_capacity(blocks.len());
     for (key, block) in blocks {
@@ -396,8 +393,8 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
         };
         let y = drag.position.y;
         let bottom = bounds.y + bounds.height;
-        // Only within the scrollable: above it, over a pinned block, the
-        // pointer is choosing a place there.
+        // Only within the scrollable: above it, over the header, the
+        // pointer is choosing the first place.
         let depth = if (bounds.y..bounds.y + EDGE).contains(&y) {
             -(bounds.y + EDGE - y)
         } else if (bottom - EDGE..=bottom).contains(&y) {
@@ -1047,12 +1044,18 @@ mod tests {
         ))
     }
 
-    /// A pinned, then B and C in a 60-pixel scrollable, scrolled 20 pixels
-    /// down: B's top half hides under A, and C shows from 60 to 100.
+    /// A 40-pixel header, then B and C in a 60-pixel scrollable, scrolled
+    /// 20 pixels down: B's top half hides under the header, and C shows
+    /// from 60 to 100.
     fn scrolled_surface() -> Surface {
         let id = Id::new("section_reorder.test.scroll");
+        let header = widget::button::custom(widget::Space::new())
+            .width(Length::Fill)
+            .height(40)
+            .on_press(Action::Pressed)
+            .into();
         let mut surface = Surface::new(scrolled(
-            Some(block(Key::A)),
+            Some(header),
             vec![block(Key::B), block(Key::C)],
             true,
             Action::Moved,
@@ -1163,50 +1166,22 @@ mod tests {
         let mut surface = scrolled_surface();
         assert_eq!(
             surface.drag(Point::new(10.0, 65.0), Point::new(10.0, 5.0)),
-            vec![Action::Moved(Key::C, Some(Key::A))],
-            "C's grip shows at 60 to 100, where B's would unscrolled, and moves C above the pinned A"
+            vec![Action::Moved(Key::C, Some(Key::B))],
+            "C's grip shows at 60 to 100, where B's would unscrolled; over the header, C goes first"
         );
         let mut surface = scrolled_surface();
-        assert_eq!(
-            surface.drag(Point::new(10.0, 30.0), Point::new(10.0, 99.0)),
-            vec![Action::Moved(Key::A, None)],
-            "at 30, B's grip is scrolled under A, whose grip it is"
+        assert!(
+            !surface
+                .drag(Point::new(10.0, 30.0), Point::new(10.0, 99.0))
+                .iter()
+                .any(|action| matches!(action, Action::Moved(..))),
+            "at 30, B's grip is scrolled under the header, which moves nothing"
         );
         let mut surface = scrolled_surface();
         assert_eq!(
             surface.drag(Point::new(10.0, 50.0), Point::new(10.0, 95.0)),
             vec![Action::Moved(Key::B, None)],
             "B, half shown, drops below C's shown middle"
-        );
-    }
-
-    #[test]
-    fn unpinning_a_block_keeps_the_others_scrolled() {
-        let mut surface = scrolled_surface();
-        // A moves into the scrollable, now at the top, which stays scrolled
-        // 20 pixels: at 25 is B's grip, 45 pixels down the blocks, not A's.
-        let mut element = scrolled(
-            None,
-            vec![block(Key::A), block(Key::B), block(Key::C)],
-            true,
-            Action::Moved,
-            |content| {
-                widget::scrollable(content)
-                    .id(Id::new("section_reorder.test.scroll"))
-                    .height(60)
-                    .into()
-            },
-        );
-        surface.tree.diff(element.as_widget_mut());
-        surface.node = element.as_widget_mut().layout(
-            &mut surface.tree,
-            &surface.renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(200.0, 120.0)),
-        );
-        surface.element = element;
-        assert_eq!(
-            surface.drag(Point::new(10.0, 25.0), Point::new(10.0, 1.0)),
-            vec![Action::Moved(Key::B, Some(Key::A))],
         );
     }
 }

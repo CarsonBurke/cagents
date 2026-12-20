@@ -229,23 +229,27 @@ determine which models and permission modes are available.
 
 ## Inspector and source control
 
-The right-hand inspector stacks collapsible sections; the sidebar toggle hides
-or reveals it. Each header counts what its section holds, so a collapsed one
-still reads at a glance, and the inspector remembers which are expanded.
+Each pane's inspector stacks collapsible sections; the toggle at its top right,
+or **Alt+I**, shows or hides it. Each header counts what its section holds, so
+a collapsed one still reads at a glance, and every header keeps its chevron.
+Point at a header, or tab to its grip, to show the grip: drag the grip, or press
+**Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
+remembers the order and which sections are expanded.
 
-- **Pull requests** lists the PRs the focused conversation worked on (see
-  [A conversation's work](#a-conversations-work)). It appears
-  once there is one.
-- **Worktrees** lists the other worktrees the conversation edited, most
-  recently edited first: those whose branch heads no PR it worked on, such as
-  the default branch. Each row shows its branch, uncommitted changes
-  (untracked files included) and their line counts. The row for the current
-  worktree says so; choosing another opens it, which moves the workspace to
-  that worktree.
-- **Source control** and **Files** share one section, titled for the view
-  shown, behind a switch in its header; both show the current worktree. It starts collapsed while the sections
-  above have something to show, and is always shown when they have nothing.
-  A folder that is not a Git worktree has only **Files**.
+- **Environment** always heads the inspector. Its header names the device the
+  pane works on and ends with the pane's controls: a new terminal in its
+  folder, open in your editor, show in the file manager, and the inspector
+  toggle. Expand it for the project, its folder and the branch with its
+  upstream.
+- **Work** lists what the focused conversation worked on (see
+  [A conversation's work](#a-conversations-work)). It appears once there is
+  something to list.
+- **Source control** and **Files** share one section, titled for the view shown,
+  behind a switch in its header. In a chat it sits beneath the Work row it
+  belongs to, and folding it folds it in every chat in the window. In a terminal
+  or an editor, which follows no conversation, it opens by default, and folding
+  it there folds it in that pane until cagents restarts. A folder that is not a
+  Git worktree has only **Files**.
 - With an editor focused, **Problems** lists its language server's
   diagnostics, and a references or definitions request lists its results.
   Neither appears while there is nothing to show. When the server can't be
@@ -522,26 +526,31 @@ including the history a resumed chat loads. When some of that history isn't
 read, such as one the provider doesn't hand over in full, the section says
 the list may leave out older work.
 
-A row's glyph is the PR's state: open, draft, merged or closed. An open PR's
-row ends with a glyph for its checks, the worst of them, and one for its
-review decision, as the board shows them; hover either for the detail.
-Beneath its title, the row gives how many files its worktree has not
-committed yet, the lines it adds and removes, and why it is listed. A PR in
+Each row reads its title first, then the lines it adds and removes, its files,
+its status glyphs and, on the right, its pull request number. The row's
+leading glyph is the PR's state: open, draft, merged or closed. The status
+glyphs give its checks, the worst of them, its review decision, commits not
+yet pushed and changes not yet committed; hover one for the detail. A PR in
 another repository names that repository beneath its title. When GitHub can't
 be reached, rows keep their last known state and say when it was read.
 
-The **Changes** and **Files** section below shows one piece of work: its header
-names which while it is collapsed, and its first row once it is open. Choose a
-row to show it there. Until you do, it shows the worktree the conversation runs
-in, else the first work checked out in Projects.
-Work whose worktree isn't in Projects says so in place of changes, rather than
-showing another worktree's.
-Choosing work changes only what the inspector shows; the sidebar keeps its
-selection, and each conversation keeps its choice while cagents runs. The
-chosen PR also lists its checks, the ones most in need of
-attention first; choose a check to open its page, or **Open pull request** to
-open it where **Settings → Open pull requests in** says: the review pane, or
-GitHub. A PR with no worktree here says so in place of changes.
+Pressing a row opens it: a pull request in the review pane, or on GitHub,
+as **Settings → Open pull requests in** says, and a worktree without one at its
+first change in the diff editor. The shown work's changes and files sit beneath
+its row, so they never belong to a worktree you have to guess at; with Work
+folded, or a search leaving that row out, they return as their own section.
+Until you press a row, the shown work is the worktree the conversation runs in,
+else the first work checked out in Projects. Pressing one changes only what the
+inspector shows: the sidebar keeps its selection, and each conversation keeps
+its choice while cagents runs.
+An open PR's row also lists its checks, the ones most in need of attention
+first; choose a check to open its page. A PR with no worktree here says so in
+place of changes.
+
+A long list folds its merged pull requests into one **Merged** row; press it to
+list them. The search button on the Work header, shown on hover or focus, finds
+work by title, branch, folder or number, folded rows included. **Escape**
+clears it.
 
 PRs the conversation only mentioned are left out unless **Settings →
 Appearance → Mentioned pull requests** is on. They then fold under

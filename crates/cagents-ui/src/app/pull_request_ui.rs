@@ -2039,6 +2039,14 @@ mod tests {
                 Section::Workspace
             ]
         );
+        // With two sections to order beneath Environment, each has a grip.
+        let names = context_sections::tests::card_names(&app, chat);
+        for grip in ["Move Work section", "Move Mentioned section"] {
+            assert!(
+                names.iter().any(|name| name.starts_with(grip)),
+                "{grip}: {names:?}"
+            );
+        }
 
         // A conversation that only mentioned pull requests lists its
         // mentions, and no Work section.
