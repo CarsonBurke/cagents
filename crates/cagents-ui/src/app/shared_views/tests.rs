@@ -14057,3 +14057,352 @@ fn stale_deleted_and_parked_active_channels_do_not_hold_startup_admission() {
     assert_eq!(app.active_view_scope(), None);
     assert_eq!(app.shared_views_active_scope_hold(), None);
 }
+
+/// Dragging the resize edge of an editor pane (`CardKind::Repository`) updates
+/// its width, keeps the person's in-progress width when a CLI `pane width`
+/// lands mid-drag (while still applying concurrent non-width edits like a
+/// rename), and commits `Change::Update { before, pane }` on release so the
+/// person's width wins cleanly.
+#[test]
+fn editor_pane_edge_drag_beats_mid_drag_remote_pane_width_and_preserves_rename() {
+    let (mut app, channel, _, second_pane) = fixture();
+    let scope = Scope::Channel(channel);
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+    let mut model = app.workspace_model.clone();
+    let editor_id = CardId::new();
+    let repo_path = PathBuf::from("/tmp/arrange-drag-repo");
+    let editor_kind = CardKind::Repository(crate::model::RepositoryView {
+        project: app.durable.channels[0].project_id,
+        repository: repo_path.clone(),
+        worktree: repo_path.clone(),
+        selected_file: Some(PathBuf::from("release.md")),
+        reveal: None,
+    });
+    let editor_pane = Pane {
+        id: editor_id,
+        title: "release.md".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        kind: views::shared_kind(&editor_kind),
+        scope: Some(repo_path),
+    };
+
+    // Place both panes in the channel view so resizing the editor pane is a
+    // shared view update with a neighbor beside it.
+    let before = model.clone();
+    let mut view = View::empty(channel);
+    view.panes = vec![editor_pane.clone(), second_pane.clone()];
+    model.views.push(view);
+    advance_views(&mut model, std::slice::from_ref(&scope));
+    let effects = view_effects(&before, &model, std::slice::from_ref(&scope));
+    drop(app.apply_workspace_model_update(observe_views(
+        &before,
+        &model,
+        ModelEdit::SeedView {
+            scope: scope.clone(),
+            panes: vec![editor_pane.clone(), second_pane],
+            closed: Vec::new(),
+        },
+        effects,
+    )));
+    app.workspace.resize_viewport(1_000.0);
+
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+
+    // 1. Person drags the editor pane edge from 0.50 -> 0.66 (must NOT be
+    // dropped just because the pane is CardKind::Repository).
+    drop(app.update(Message::ResizeCard {
+        card: editor_id,
+        width: 660.0,
+    }));
+    let dragged_fraction = app.card_state(editor_id).unwrap().width_fraction;
+    assert!(
+        (dragged_fraction - 0.66).abs() < 0.001,
+        "editor pane drag must update width_fraction: {dragged_fraction}"
+    );
+    assert!(
+        (app.workspace.geometry().card(editor_id).unwrap().width() - 660.0).abs() < 0.5,
+        "editor pane drag must update rendered width"
+    );
+    assert!(
+        app.is_resizing_shared_card(editor_id),
+        "editor pane drag must be tracked in workspace_resize"
+    );
+    assert!(
+        requests.try_recv_request().is_err(),
+        "mid-drag must not publish half-dragged width before release"
+    );
+
+    // 2. While the drag is still held, a CLI `pane width 0.75` AND a concurrent
+    // user title update arrive from the daemon.
+    let before_remote = model.clone();
+    let mut remote_pane = editor_pane.clone();
+    remote_pane.width_fraction = 0.75;
+    remote_pane.user_title = Some("CLI renamed".into());
+    let expected_revision = model
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .revision;
+    {
+        let view = model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scope)
+            .unwrap();
+        view.panes[0] = remote_pane.clone();
+    }
+    advance_views(&mut model, std::slice::from_ref(&scope));
+    let effects = view_effects(&before_remote, &model, std::slice::from_ref(&scope));
+    drop(app.apply_workspace_model_update(observe_views(
+        &before_remote,
+        &model,
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: editor_pane,
+                pane: remote_pane.clone(),
+            },
+        },
+        effects,
+    )));
+
+    // Person's dragged width survives both in durable card state and rendered
+    // workspace geometry, while the concurrent rename still applies cleanly.
+    assert!(
+        (app.card_state(editor_id).unwrap().width_fraction - dragged_fraction).abs() < 0.001,
+        "mid-drag CLI width must not overwrite card width_fraction"
+    );
+    assert!(
+        (app.workspace.geometry().card(editor_id).unwrap().width() - 660.0).abs() < 0.5,
+        "mid-drag CLI width must not snap rendered width back"
+    );
+    assert_eq!(
+        app.chrome_ui
+            .user_titles
+            .get(&editor_id)
+            .map(String::as_str),
+        Some("CLI renamed"),
+        "concurrent non-width fields must still project during a resize drag"
+    );
+    assert!(
+        requests.try_recv_request().is_err(),
+        "reconciling a mid-drag remote update must not publish before release"
+    );
+
+    // 3. Person releases the pointer without moving further -> commits
+    // `Change::Update { before (0.75), pane (0.66) }` at the new revision,
+    // preserving the concurrent rename so the person's width wins.
+    drop(app.update(Message::ResizeCardFinished(editor_id)));
+    assert!(!app.is_resizing_shared_card(editor_id));
+    let published = std::iter::from_fn(|| requests.try_recv_request().ok())
+        .filter(|request| matches!(&request.edit, ModelEdit::ChangeView { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        published.len(),
+        1,
+        "release must emit exactly one ChangeView update: {published:?}"
+    );
+    let ModelEdit::ChangeView {
+        scope: published_scope,
+        expected_revision: published_revision,
+        change:
+            Change::Update {
+                before: before_pane,
+                pane: after_pane,
+            },
+        ..
+    } = &published[0].edit
+    else {
+        panic!(
+            "expected Change::Update on release, got {:?}",
+            published[0].edit
+        );
+    };
+    assert_eq!(published_scope, &scope);
+    let latest_revision = model
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .revision;
+    assert_eq!(*published_revision, latest_revision);
+    assert_eq!(before_pane.width_fraction, 0.75);
+    assert!((after_pane.width_fraction - dragged_fraction).abs() < 0.001);
+    assert_eq!(
+        after_pane.user_title.as_deref(),
+        Some("CLI renamed"),
+        "release update must preserve the concurrent title change"
+    );
+
+    // 4. Back-to-back drag while drag #1's Change::Update (0.66) is still in
+    // `shared_views.pending` (workspace_model.views still holds 0.75): an
+    // unrelated persist mid-drag must NOT emit a spurious revert to 0.75, and
+    // releasing drag #2 emits Change::Update { before: 0.66, pane: 0.72 }.
+    drop(app.update(Message::ResizeCard {
+        card: editor_id,
+        width: 720.0,
+    }));
+    let second_drag = app.card_state(editor_id).unwrap().width_fraction;
+    assert!((second_drag - 0.72).abs() < 0.001);
+    app.persist();
+    assert!(
+        requests.try_recv_request().is_err(),
+        "mid-drag persist while prior drag is pending must not emit a spurious revert"
+    );
+    drop(app.update(Message::ResizeCardFinished(editor_id)));
+    let second_published = std::iter::from_fn(|| requests.try_recv_request().ok())
+        .filter(|request| matches!(&request.edit, ModelEdit::ChangeView { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        second_published.len(),
+        1,
+        "second release emits one Change::Update: {second_published:?}"
+    );
+    let ModelEdit::ChangeView {
+        change:
+            Change::Update {
+                before: second_before,
+                pane: second_after,
+            },
+        ..
+    } = &second_published[0].edit
+    else {
+        panic!("expected Change::Update on second release");
+    };
+    assert!((second_before.width_fraction - dragged_fraction).abs() < 0.001);
+    assert!((second_after.width_fraction - second_drag).abs() < 0.001);
+}
+
+/// If a remote `channel move` transfers a pane out of the active strip while
+/// the person is dragging its edge, `workspace_resize` clears immediately so
+/// the destination view's width projects cleanly rather than getting stuck.
+#[test]
+fn remote_transfer_mid_drag_clears_resize_state_and_projects_destination_width() {
+    let (mut app, source_channel, destination_channel, second_pane) = fixture();
+    let source_scope = Scope::Channel(source_channel);
+    let destination_scope = Scope::Channel(destination_channel);
+    Arc::make_mut(&mut app.durable).active_channel = Some(source_channel);
+    let mut model = app.workspace_model.clone();
+    let editor_id = CardId::new();
+    let repo_path = PathBuf::from("/tmp/arrange-transfer-repo");
+    let editor_kind = CardKind::Repository(crate::model::RepositoryView {
+        project: app.durable.channels[0].project_id,
+        repository: repo_path.clone(),
+        worktree: repo_path.clone(),
+        selected_file: Some(PathBuf::from("release.md")),
+        reveal: None,
+    });
+    let editor_pane = Pane {
+        id: editor_id,
+        title: "release.md".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        kind: views::shared_kind(&editor_kind),
+        scope: Some(repo_path),
+    };
+
+    let before = model.clone();
+    let mut source_view = View::empty(source_channel);
+    source_view.panes = vec![editor_pane.clone(), second_pane.clone()];
+    model.views.push(source_view);
+    model.views.push(View::empty(destination_channel));
+    advance_views(
+        &mut model,
+        &[source_scope.clone(), destination_scope.clone()],
+    );
+    let effects = view_effects(
+        &before,
+        &model,
+        &[source_scope.clone(), destination_scope.clone()],
+    );
+    drop(app.apply_workspace_model_update(observe_views(
+        &before,
+        &model,
+        ModelEdit::SeedView {
+            scope: source_scope.clone(),
+            panes: vec![editor_pane.clone(), second_pane.clone()],
+            closed: Vec::new(),
+        },
+        effects,
+    )));
+    app.workspace.resize_viewport(1_000.0);
+
+    // Start dragging editor_id in source_channel.
+    drop(app.update(Message::ResizeCard {
+        card: editor_id,
+        width: 680.0,
+    }));
+    assert!(app.is_resizing_shared_card(editor_id));
+
+    // Remote transfer moves editor_id (canonical width 0.5, not the abandoned
+    // 0.68 drag) into destination_channel.
+    let before_move = model.clone();
+    let moved_pane = editor_pane;
+    let source_revision = model
+        .views
+        .iter()
+        .find(|view| view.scope == source_scope)
+        .unwrap()
+        .revision;
+    model
+        .views
+        .iter_mut()
+        .find(|view| view.scope == source_scope)
+        .unwrap()
+        .panes
+        .retain(|pane| pane.id != editor_id);
+    model
+        .views
+        .iter_mut()
+        .find(|view| view.scope == destination_scope)
+        .unwrap()
+        .panes
+        .push(moved_pane);
+    advance_views(
+        &mut model,
+        &[source_scope.clone(), destination_scope.clone()],
+    );
+    let effects = view_effects(
+        &before_move,
+        &model,
+        &[source_scope.clone(), destination_scope.clone()],
+    );
+    drop(app.apply_workspace_model_update(observe_views(
+        &before_move,
+        &model,
+        ModelEdit::ChangeView {
+            scope: source_scope,
+            expected_revision: source_revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Transfer {
+                id: editor_id,
+                destination: destination_scope,
+                before: None,
+            },
+        },
+        effects,
+    )));
+
+    assert!(
+        !app.is_resizing_shared_card(editor_id),
+        "transferring the dragged pane out of the active strip must end the resize"
+    );
+    assert!(
+        app.workspace_resize.is_none(),
+        "workspace_resize must not stay leaked after a remote transfer"
+    );
+    assert_eq!(
+        app.card_state(editor_id).unwrap().width_fraction,
+        0.5,
+        "canonical destination width (0.5) must project rather than leaving the abandoned 0.68 drag"
+    );
+}

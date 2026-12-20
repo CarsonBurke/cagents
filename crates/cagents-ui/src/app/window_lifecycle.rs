@@ -584,6 +584,9 @@ impl Cagents {
     /// pane in view. Refused,
     /// changing nothing, while a pane it would resize cannot save its layout.
     pub(super) fn fit_panes(&mut self) -> Task<Message> {
+        if let Some((resized, ..)) = self.workspace_resize.take() {
+            let _ = self.workspace.finish_card_resize(resized);
+        }
         // The workspace's slots share the window by their own widths.
         if self.slots_shown() {
             self.slots_ui.slots.clear_widths();

@@ -75,6 +75,7 @@ enum LocalPane<'a> {
         card: &'a CardState,
         kind: &'a CardKind,
         title: &'a str,
+        width_fraction: f32,
         user_title: Option<&'a String>,
         /// The registry's, echoed so publishing the pane never changes it.
         agent_title: Option<&'a String>,
@@ -91,6 +92,7 @@ impl<'p> LocalPane<'p> {
                 card,
                 kind,
                 title,
+                width_fraction,
                 user_title,
                 agent_title,
                 pending_terminal_start,
@@ -101,7 +103,7 @@ impl<'p> LocalPane<'p> {
                 user_title: user_title.cloned(),
                 agent_title: agent_title.cloned(),
                 pending_terminal_start,
-                width_fraction: card.width_fraction,
+                width_fraction,
                 kind: views::shared_kind(kind),
                 scope: scope.map(Path::to_owned),
             },
@@ -131,6 +133,7 @@ impl<'p> LocalPane<'p> {
                 card,
                 kind,
                 title,
+                width_fraction,
                 user_title,
                 agent_title: _,
                 pending_terminal_start,
@@ -150,7 +153,7 @@ impl<'p> LocalPane<'p> {
                     && shared_title == title
                     && shared_user_title.as_ref() == user_title
                     && *shared_pending == pending_terminal_start
-                    && *shared_width == card.width_fraction
+                    && *shared_width == width_fraction
                     && shared_scope.as_deref() == scope
                     && views::is_shared_kind(kind, shared_kind)
             }
@@ -167,6 +170,7 @@ impl<'p> LocalPane<'p> {
             card,
             kind,
             title,
+            width_fraction,
             user_title,
             agent_title: _,
             pending_terminal_start,
@@ -189,7 +193,7 @@ impl<'p> LocalPane<'p> {
             && shared_title == title
             && shared_user_title.as_ref() == user_title
             && *shared_pending == pending_terminal_start
-            && *shared_width == card.width_fraction
+            && *shared_width == width_fraction
             && shared_scope.as_deref() == scope
             && matches!(
                 shared_kind,

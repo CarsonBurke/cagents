@@ -1184,6 +1184,11 @@ impl Workspace {
         limits
     }
 
+    /// The card whose edge is currently being resized, if any.
+    pub fn resizing_card(&self) -> Option<CardId> {
+        self.resize_limits.map(|(id, _)| id)
+    }
+
     /// Ends a resize of `id`. The strip then decides again which panes fill,
     /// so a neighbour the new width leaves unable to share the viewport fills
     /// it once the pointer lets go.

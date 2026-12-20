@@ -31,6 +31,19 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` on this thread right before each view edit `arrange` commits,
+/// as a concurrent edit landing between snapshot and commit would; `None`
+/// removes it.
+#[cfg(test)]
+pub(in crate::host) fn before_arrange_commit(hook: Option<Box<dyn FnMut()>>) {
+    BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = hook);
+}
+
 pub(in crate::host) fn arrange(
     host: &SharedHost,
     origin: ClientId,
@@ -172,6 +185,14 @@ fn commit_view(
         operation: uuid::Uuid::new_v4(),
         change,
     };
+    #[cfg(test)]
+    {
+        let hook = BEFORE_COMMIT.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+            BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
     let (applied, view) = edit_then_guarded(
         host,
         origin,

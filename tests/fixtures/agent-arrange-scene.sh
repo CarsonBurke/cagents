@@ -25,6 +25,9 @@
 #               this change, release.md first and the three panes a third
 #               of the strip each, and Notes at the top of the sidebar list;
 #               before it, the CLI refuses the commands and nothing moves
+#   mid-drag    after dragging release.md's right resize handle wider while
+#               `pane width 0.75` lands mid-drag: the person's dragged width
+#               wins on release rather than jumping to 0.75
 set -u
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -50,6 +53,35 @@ for key in sys.argv[1].split("."):
 print(value)' "$1"
 }
 cli() { "$ne" cli "$@"; }
+
+# Compute the exact right edge (in logical pixels) of pane 0 (`release.md`)
+# from `drive observe`: each editor pane toolbar wraps its row in
+# `design::TOOLBAR_INSET` (12 px), so the rightmost `[aN]` button in pane 0's
+# toolbar (left of `plan.md`'s toolbar label) ends 12 px left of the splitter.
+pane0_right_edge() {
+    "$ne" drive observe 2>/dev/null | python3 -I -c '
+import re, sys
+toolbar_nodes = []
+plan_x = None
+line_re = re.compile(r"^\s*\[([at]\d+)\]\s+(\d+),\s*(\d+)\s+(\d+)x(\d+)\s+(.*)$")
+for line in sys.stdin:
+    m = line_re.match(line)
+    if not m:
+        continue
+    tag, x, y, w, h, rest = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), m.group(6)
+    if 44 <= y <= 105:
+        if "plan.md" in rest and (plan_x is None or x < plan_x):
+            plan_x = x
+        if tag.startswith("a") and h <= 44:
+            toolbar_nodes.append((x, y, w, h, rest))
+if plan_x is None:
+    sys.exit(1)
+left_edges = [x + w for (x, _, w, _, _) in toolbar_nodes if x + w < plan_x]
+if not left_edges:
+    sys.exit(1)
+print(max(left_edges) + 12)
+'
+}
 
 mkdir -p "$project"
 for file in plan notes release; do
@@ -98,5 +130,50 @@ cli pane width 0.34 --pane "${pane[notes]}" || log "pane width refused"
 cli channel order --channel "${channel[Notes]}" --first || log "channel order refused"
 sleep 3
 shot arranged
+
+# Mid-drag check: drag release.md's right resize handle wider (+160 px, ~46%),
+# land a CLI `pane width 0.75` while the pointer is still held, and confirm the
+# person's dragged width wins on release.
+vptr=${VPTR:-}
+if [ -z "$vptr" ] || [ ! -x "$vptr" ]; then
+    for candidate in \
+        "$HOME/.local/lib/niri-harness/build/vptr" \
+        "${CAGENTS_EVIDENCE_REAL_HOME:-$HOME}/.local/lib/niri-harness/build/vptr"; do
+        if [ -x "$candidate" ]; then
+            vptr=$candidate
+            break
+        fi
+    done
+fi
+if [ -n "$vptr" ] && [ -x "$vptr" ]; then
+    # Click release.md's tab first so the strip is scrolled to 0 and pane 0 is
+    # fully visible.
+    "$ne" drive click 'release.md' >/dev/null 2>&1 || :
+    sleep 1
+    if before_edge=$(pane0_right_edge); then
+        handle_x=$((before_edge - 1))
+        log "mid-drag starting at splitter x=$handle_x (pane0 right edge=$before_edge)"
+        "$ne" nested sh -c 'NIRI_HARNESS_INJECT_DISPLAY=$WAYLAND_DISPLAY exec "$@"' sh \
+            "$vptr" a "$handle_x" 400 \; w 120 \; d left \; w 100 \; \
+            r 20 0 \; w 25 \; r 20 0 \; w 25 \; r 20 0 \; w 25 \; r 20 0 \; w 25 \; \
+            r 20 0 \; w 25 \; r 20 0 \; w 25 \; r 20 0 \; w 25 \; r 20 0 \; w 25 \; \
+            w 2800 \; u left >/dev/null 2>&1 &
+        drag_pid=$!
+        sleep 1.4
+        cli pane width 0.75 --pane "${pane[release]}" || log "mid-drag pane width refused"
+        wait "$drag_pid" || log "vptr drag exited non-zero"
+        sleep 2
+        if after_edge=$(pane0_right_edge); then
+            log "mid-drag settled pane0 right edge: before=$before_edge after=$after_edge (delta=$((after_edge - before_edge)))"
+        else
+            log "could not read pane0 right edge after drag"
+        fi
+        shot mid-drag
+    else
+        log "could not locate pane0 splitter edge from drive observe"
+    fi
+else
+    log "vptr injector not available; skipping mid-drag check"
+fi
 
 log done

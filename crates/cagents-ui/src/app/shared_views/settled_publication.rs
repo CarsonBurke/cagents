@@ -57,6 +57,7 @@ pub(super) struct Inputs {
     active_workspace: Option<PathBuf>,
     unused_default_chats: HashSet<CardId>,
     reported_titles: HashSet<CardId>,
+    resizing_card: Option<CardId>,
     pending_creations: HashSet<CardId>,
     sent_pending_creations: HashSet<CardId>,
     reconciled: bool,
@@ -81,6 +82,7 @@ impl Inputs {
             active_workspace: app.active_workspace.clone(),
             unused_default_chats: app.unused_default_chats().collect(),
             reported_titles: app.reported_title_save.cards.clone(),
+            resizing_card: app.resizing_shared_card(),
             pending_creations: app.durable.pending_terminal_creations.clone(),
             sent_pending_creations: app
                 .durable
@@ -111,6 +113,7 @@ impl Inputs {
             && (self.active_workspace == app.active_workspace
                 || app.discovery_covers_active_workspace())
             && self.reported_titles == app.reported_title_save.cards
+            && self.resizing_card == app.resizing_shared_card()
             && self.pending_creations == app.durable.pending_terminal_creations
             && self.pending_creations.iter().all(|id| {
                 self.sent_pending_creations.contains(id)

@@ -1551,6 +1551,90 @@ impl Cagents {
         }
     }
 
+    /// The shared card the person is actively edge-resizing in the current
+    /// strip against the current shared workspace registry, if any.
+    pub(super) fn resizing_shared_card(&self) -> Option<CardId> {
+        let (resized, registry, ..) = self.workspace_resize.as_ref()?;
+        (*registry == self.workspace_model.identity
+            && self.workspace.resizing_card() == Some(*resized))
+        .then_some(*resized)
+    }
+
+    /// Whether the person is actively edge-resizing `card` against the
+    /// current shared workspace registry.
+    pub(super) fn is_resizing_shared_card(&self, card: CardId) -> bool {
+        self.resizing_shared_card() == Some(card)
+    }
+
+    /// An active edge resize is not published until the drag finishes: while
+    /// dragging, the pane presents the latest pending or registry width (falling
+    /// back to baseline) so an unrelated save or a remote `pane width` landing
+    /// mid-drag updates the baseline cleanly without reverting an in-flight
+    /// earlier drag or overwriting the active drag, and releasing commits
+    /// `Change::Update { before, pane }` with the person's width winning.
+    pub(super) fn held_resize_width(&self, scope: &Scope, card: CardId) -> Option<f32> {
+        if !self.is_resizing_shared_card(card) {
+            return None;
+        }
+        let pending_width = self
+            .shared_views
+            .pending
+            .iter()
+            .rev()
+            .filter(|(operation, _, _)| {
+                !self
+                    .shared_views
+                    .deferred_transfer_receipts
+                    .contains(operation)
+                    && !self
+                        .shared_views
+                        .deferred_view_conflicts
+                        .iter()
+                        .any(|conflict| conflict.operation == *operation)
+            })
+            .find_map(|(_, _, change)| match change {
+                Change::Update { before, pane }
+                | Change::UpdateTerminalSource { before, pane, .. }
+                    if pane.id == card && before.width_fraction != pane.width_fraction =>
+                {
+                    Some(pane.width_fraction)
+                }
+                Change::Insert { pane, .. } | Change::InsertIfEmpty { pane } if pane.id == card => {
+                    Some(pane.width_fraction)
+                }
+                _ => None,
+            });
+        if pending_width.is_some() {
+            return pending_width;
+        }
+        self.workspace_model
+            .views
+            .iter()
+            .find(|view| &view.scope == scope)
+            .and_then(|view| view.panes.iter().find(|pane| pane.id == card))
+            .or_else(|| {
+                self.workspace_model
+                    .views
+                    .iter()
+                    .flat_map(|view| &view.panes)
+                    .find(|pane| pane.id == card)
+            })
+            .or_else(|| {
+                let in_scope = self.shared_views.baseline.get(scope).into_iter();
+                let elsewhere = self
+                    .shared_views
+                    .baseline
+                    .iter()
+                    .filter(|(other, _)| *other != scope)
+                    .map(|(_, panes)| panes);
+                in_scope
+                    .chain(elsewhere)
+                    .flatten()
+                    .find(|shared| shared.id == card)
+            })
+            .map(|pane| pane.width_fraction)
+    }
+
     /// A reported title waiting for its deferred save is not published yet:
     /// the pane keeps the title this window last shared for it, so neither an
     /// edit nor a captured baseline carries the newer one before that save.
@@ -1619,6 +1703,9 @@ impl Cagents {
             title: self
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
+            width_fraction: self
+                .held_resize_width(scope, id)
+                .unwrap_or(card.width_fraction),
             user_title: self.chrome_ui.user_titles.get(&id),
             agent_title: self.chrome_ui.agent_names.get(&id),
             pending_terminal_start: matches!(card.kind, CardKind::Terminal(_))

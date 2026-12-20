@@ -938,6 +938,21 @@ impl Cagents {
                     // A reported title waiting for its save is newer than the
                     // shared one, which it replaces when that save publishes it.
                     let reported = self.reported_title_save.cards.contains(&pane.id);
+                    // A remote transfer moving the dragged pane out of the
+                    // active strip ends the drag so the destination view's
+                    // width projects cleanly rather than staying stuck.
+                    if self
+                        .workspace_resize
+                        .as_ref()
+                        .is_some_and(|(resized, ..)| *resized == pane.id)
+                        && self.active_view_scope().as_ref() != Some(&view.scope)
+                    {
+                        self.workspace_resize = None;
+                    }
+                    // An active edge resize keeps the person's width until
+                    // release so a remote `pane width` landing mid-drag cannot
+                    // snap the pane back or overwrite the dragged width.
+                    let keep_width = keep_live || self.is_resizing_shared_card(pane.id);
                     // Writing a card copies it while a save still holds it,
                     // so only a card the view changes is written.
                     let (title, changed) =
@@ -946,7 +961,7 @@ impl Cagents {
                                 .then(|| self.canonical_pane_title(pane))
                                 .filter(|title| current.title != *title);
                             let changed = title.is_some()
-                                || !keep_live && current.width_fraction != pane.width_fraction
+                                || !keep_width && current.width_fraction != pane.width_fraction
                                 || (!keeps_chat_start && current.kind != *kind);
                             (title, changed)
                         });
@@ -954,7 +969,7 @@ impl Cagents {
                         if let Some(title) = title {
                             current.title = title.to_owned();
                         }
-                        if !keep_live {
+                        if !keep_width {
                             current.width_fraction = pane.width_fraction;
                         }
                         if !keeps_chat_start {
@@ -1776,6 +1791,8 @@ impl Cagents {
     /// goes on elsewhere: the strip reports no visibility for a pane it no
     /// longer holds, so nothing else would.
     pub(in crate::app) fn hide_departing_surface(&mut self, id: CardId) {
+        self.workspace_resize
+            .take_if(|(resized, ..)| *resized == id);
         if let Some(runtime) = self.cards.get_mut(&id) {
             runtime.hide_departing();
         }
@@ -1837,10 +1854,15 @@ impl Cagents {
                         })
                         .flatten()
                         .unwrap_or_else(|| current.accessible_name.clone());
+                    let resizing = self.is_resizing_shared_card(pane.id);
                     Some(WorkspaceCard {
                         id: pane.id,
                         accessible_name,
-                        width: CardWidth::fraction(pane.width_fraction).unwrap_or(current.width),
+                        width: if resizing {
+                            current.width
+                        } else {
+                            CardWidth::fraction(pane.width_fraction).unwrap_or(current.width)
+                        },
                     })
                 }
                 None => {
