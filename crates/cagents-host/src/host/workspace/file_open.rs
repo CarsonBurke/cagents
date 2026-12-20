@@ -26,7 +26,10 @@ use crate::{
         views::{Change, Pane, Scope, View},
     },
 };
-use std::path::{Path, PathBuf};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 pub(in crate::host) fn open_file(
     host: &SharedHost,
@@ -84,6 +87,9 @@ fn open_once(
         )
     })?;
     let (file, worktree, relative) = confine(&request.path, &checkouts(channel))?;
+    if let Some(line) = request.line {
+        check_line_in_bounds(&worktree, &relative, line)?;
+    }
     let scope = Scope::Channel(channel.id);
     let view = model.views.iter().find(|view| view.scope == scope);
     let reveal = request.line.map(|line| LineReveal {
@@ -362,6 +368,88 @@ fn confine(
     Ok((file, checkout, relative))
 }
 
+/// Maximum bytes scanned when checking a requested line against a file's
+/// length so a huge file cannot stall a daemon worker thread.
+const MAX_LINE_COUNT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuses a line number past the end of `relative` beneath `worktree`, naming
+/// the file's length so the caller can correct its reference. Streams in
+/// bounded chunks and stops as soon as `requested` lines are proven to exist.
+fn check_line_in_bounds(
+    worktree: &Path,
+    relative: &Path,
+    requested: u32,
+) -> Result<(), ProtocolError> {
+    let shown = relative.display();
+    let root = crate::fs_safety::Root::open(worktree)
+        .map_err(|error| refused(format!("Can't read {shown}: {error}")))?;
+    let opened = crate::fs_safety::open_beneath(&root, relative).map_err(|error| match error {
+        crate::fs_safety::ResolveError::Escaped { .. } => refused(format!(
+            "{shown} isn't a file of this channel's project, so it can't open in a pane there. Open a file in the project or one of its worktrees"
+        )),
+        crate::fs_safety::ResolveError::Io { message, .. } => {
+            refused(format!("Can't read {shown}: {message}"))
+        }
+    })?;
+    let metadata = opened
+        .metadata()
+        .map_err(|error| refused(format!("Can't read {shown}: {error}")))?;
+    if !metadata.is_file() {
+        return Err(refused(format!("{shown} isn't a file an editor can open")));
+    }
+    check_reader_line_in_bounds(opened, relative, requested, 64 * 1024, MAX_LINE_COUNT_BYTES)
+}
+
+fn check_reader_line_in_bounds(
+    mut reader: impl Read,
+    relative: &Path,
+    requested: u32,
+    chunk_size: usize,
+    max_bytes: u64,
+) -> Result<(), ProtocolError> {
+    let shown = relative.display();
+    let mut buf = vec![0u8; chunk_size.max(1)];
+    let mut lines: u64 = 0;
+    let mut at_line_start = true;
+    let mut total_read: u64 = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(refused(format!("Can't read {shown}: {error}"))),
+        };
+        let chunk = &buf[..n];
+        if at_line_start {
+            lines += 1;
+        }
+        let newlines = chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+        if chunk[n - 1] == b'\n' {
+            lines += newlines - 1;
+            at_line_start = true;
+        } else {
+            lines += newlines;
+            at_line_start = false;
+        }
+        if lines >= u64::from(requested) {
+            return Ok(());
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read >= max_bytes {
+            return Ok(());
+        }
+    }
+    if lines == 0 {
+        return Err(refused(format!(
+            "{shown} is empty, so line {requested} doesn't exist. Open it without a line number"
+        )));
+    }
+    let unit = if lines == 1 { "line" } else { "lines" };
+    Err(refused(format!(
+        "Line {requested} is past the end of {shown}, which has {lines} {unit}"
+    )))
+}
+
 /// `path` with its deepest existing ancestor resolved to its real path, and
 /// the rest, which doesn't resolve, appended by name, so a missing file in a
 /// project reached through a symbolic link is still seen as the project's.
@@ -395,4 +483,137 @@ fn lexically_normal(path: &Path) -> PathBuf {
         }
     }
     normal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_bounds_match_standard_line_counts_across_chunk_sizes() {
+        let cases: &[(&[u8], u64)] = &[
+            (b"", 0),
+            (b"a", 1),
+            (b"a\n", 1),
+            (b"\n", 1),
+            (b"\na", 2),
+            (b"\n\n", 2),
+            (b"a\nb", 2),
+            (b"a\nb\n", 2),
+            (b"a\r\nb\r\n", 2),
+            (b"a\r\nb", 2),
+            (b"\xff\x00\xfe\n\x80\x81", 2),
+            (b"1\n2\n3\n4\n5", 5),
+            (b"1\n2\n3\n4\n5\n", 5),
+        ];
+        let relative = Path::new("src/lib.rs");
+        for &(content, expected_lines) in cases {
+            for chunk_size in [1, 2, 3, 7, 64 * 1024] {
+                if expected_lines == 0 {
+                    let err = check_reader_line_in_bounds(
+                        content,
+                        relative,
+                        1,
+                        chunk_size,
+                        MAX_LINE_COUNT_BYTES,
+                    )
+                    .unwrap_err();
+                    assert!(err.message.contains("is empty"), "{:?}", err.message);
+                } else {
+                    check_reader_line_in_bounds(
+                        content,
+                        relative,
+                        expected_lines as u32,
+                        chunk_size,
+                        MAX_LINE_COUNT_BYTES,
+                    )
+                    .expect("exact last line must be admitted");
+                    let err = check_reader_line_in_bounds(
+                        content,
+                        relative,
+                        expected_lines as u32 + 1,
+                        chunk_size,
+                        MAX_LINE_COUNT_BYTES,
+                    )
+                    .unwrap_err();
+                    let unit = if expected_lines == 1 { "line" } else { "lines" };
+                    assert!(
+                        err.message
+                            .contains(&format!("which has {expected_lines} {unit}")),
+                        "chunk={chunk_size} content={content:?}: {}",
+                        err.message
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_bounds_stops_at_scan_budget_without_false_refusal() {
+        let content = vec![b'x'; 256];
+        check_reader_line_in_bounds(&content[..], Path::new("huge.bin"), 10, 16, 64)
+            .expect("stopping at scan budget must not falsely report a truncated line count");
+    }
+
+    #[test]
+    fn line_bounds_handles_u32_max_and_stops_early_once_line_is_reached() {
+        let relative = Path::new("src/lib.rs");
+        let empty_err =
+            check_reader_line_in_bounds(&b""[..], relative, u32::MAX, 64, MAX_LINE_COUNT_BYTES)
+                .unwrap_err();
+        assert!(
+            empty_err.message.contains("is empty"),
+            "{}",
+            empty_err.message
+        );
+        let max_err = check_reader_line_in_bounds(
+            &b"one\ntwo\n"[..],
+            relative,
+            u32::MAX,
+            64,
+            MAX_LINE_COUNT_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            max_err.message.contains("which has 2 lines"),
+            "{}",
+            max_err.message
+        );
+
+        struct FailAfterFirstRead(bool);
+        impl Read for FailAfterFirstRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    panic!("must stop reading once requested line is proven to exist");
+                }
+                self.0 = true;
+                let data = b"1\n2\n3\n";
+                buf[..data.len()].copy_from_slice(data);
+                Ok(data.len())
+            }
+        }
+        check_reader_line_in_bounds(
+            FailAfterFirstRead(false),
+            relative,
+            3,
+            64,
+            MAX_LINE_COUNT_BYTES,
+        )
+        .expect("should return early without calling read again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn line_bounds_refuses_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = check_line_in_bounds(dir.path(), Path::new("pipe"), 1).unwrap_err();
+        assert!(
+            err.message.contains("isn't a file an editor can open"),
+            "{}",
+            err.message
+        );
+    }
 }
