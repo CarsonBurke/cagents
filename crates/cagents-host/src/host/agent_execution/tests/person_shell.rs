@@ -873,12 +873,22 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
     host.lock().unwrap().register_client(LEAD);
     host.lock().unwrap().register_client(GUEST);
 
+    // The fake Claude writes beside `$HOME` and exits at once without one, so
+    // give it an empty home of its own: the terminal must stay live for the
+    // whole test, or its authority lapses and the refusals below race it.
+    let claude_home = claude_dir.join("home");
+    std::fs::create_dir_all(&claude_home).unwrap();
+
     let claude_recipe = LaunchRecipe {
         program: root.join("bin/claude").to_string_lossy().into_owned(),
         arguments: vec!["--dangerously-skip-permissions".into()],
         working_directory: project.clone(),
-        environment: [("CLAUDE_CONFIG_DIR".into(), claude_dir.display().to_string())].into(),
-        unset_environment: ["HOME".into(), "CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+        environment: [
+            ("CLAUDE_CONFIG_DIR".into(), claude_dir.display().to_string()),
+            ("HOME".into(), claude_home.display().to_string()),
+        ]
+        .into(),
+        unset_environment: ["CLAUDE_CODE_PERMISSION_MODE".into()].into(),
     };
     let sandboxed_terminal = match process_request(
         &host,
