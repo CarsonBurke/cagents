@@ -136,7 +136,7 @@ impl Cagents {
                 true
             }
             Err(()) => {
-                self.shared_removal_refused();
+                self.shared_removal_refused(card);
                 false
             }
         }
@@ -766,8 +766,9 @@ impl Cagents {
         }
     }
 
-    pub(in crate::app) fn shared_removal_refused(&mut self) {
-        self.status = Some(TransientNotice::warning(PANE_KEPT));
+    pub(in crate::app) fn shared_removal_refused(&mut self, card: CardId) {
+        let message = pane_kept(self.notice_pane_name(card).as_deref());
+        self.report_close_kept(card, TransientNotice::warning(message));
     }
 
     pub(in crate::app) fn prepare_shared_removal(&mut self, card: CardId) -> bool {
@@ -787,7 +788,7 @@ impl Cagents {
         if self.shared_views.quarantined.contains(&card)
             || self.shared_views.detached_closes.contains_key(&card)
         {
-            self.shared_removal_refused();
+            self.shared_removal_refused(card);
             return false;
         }
         let valid = self.shared_views.removals.get(&card).is_some_and(|source| {
@@ -815,7 +816,7 @@ impl Cagents {
                     .is_some_and(|current| views::same_removal_source(before, &current))
         });
         if !valid {
-            self.shared_removal_refused();
+            self.shared_removal_refused(card);
         }
         valid
     }
@@ -947,7 +948,7 @@ impl Cagents {
         if valid {
             *terminal = Some(basis);
         } else {
-            self.shared_removal_refused();
+            self.shared_removal_refused(card);
         }
         valid
     }
@@ -1095,7 +1096,7 @@ impl Cagents {
             || matches!(self.shared_views.removals.get(&card), Some(Some(source))
                 if views::removal_source_retired(&self.workspace_model, &source.scope, &source.change));
         if !ready {
-            self.shared_removal_refused();
+            self.shared_removal_refused(card);
         }
         ready
     }

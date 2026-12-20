@@ -323,19 +323,10 @@ fn restored_ended_terminal() -> (Cagents, CardId) {
 /// released as this window's own.
 #[test]
 fn an_ended_terminal_closes_at_once_after_a_restart() {
-    let kept = |app: &Cagents| {
-        app.notices
-            .entries
-            .iter()
-            .any(|entry| entry.notice.message == super::super::shared_views::PANE_KEPT)
-            || app
-                .status
-                .as_ref()
-                .is_some_and(|notice| notice.message == super::super::shared_views::PANE_KEPT)
-    };
+    let kept = |app: &Cagents, card: CardId| app.notice_stands(NoticeKey::CloseKept(card));
     let (mut app, card) = restored_ended_terminal();
     drop(app.update(Message::CloseCard(card)));
-    assert!(!kept(&app), "held as shared, it closes all the same");
+    assert!(!kept(&app, card), "held as shared, it closes all the same");
     assert_eq!(
         app.terminal_close_state.completed_release, None,
         "nothing is asked of the daemon"
@@ -365,7 +356,7 @@ fn an_ended_terminal_closes_at_once_after_a_restart() {
     drop(app.release_held_terminals());
     assert!(!app.shared_views.attached.contains(&card));
     drop(app.update(Message::CloseCard(card)));
-    assert!(!kept(&app));
+    assert!(!kept(&app, card));
     assert_eq!(
         app.terminal_close_state.completed_release,
         Some(card),
@@ -689,9 +680,7 @@ fn a_pane_closing_despite_a_refused_receipt_isnt_said_to_be_kept() {
     drop(app.update(Message::CommitClose(card)));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(
-        app.status
-            .as_ref()
-            .is_none_or(|notice| notice.message != super::super::shared_views::PANE_KEPT),
+        !app.notice_stands(NoticeKey::CloseKept(card)),
         "{:?}",
         app.status
     );
@@ -3162,4 +3151,222 @@ fn a_given_up_close_forgets_its_reopen_request() {
     assert_eq!(app.reopen_utility, Some(CardKind::Settings));
     app.abandon_removal(settings);
     assert_eq!(app.reopen_utility, None);
+}
+
+#[test]
+fn close_refusals_name_their_pane_and_fall_back_when_unnamed() {
+    let named = super::super::shared_views::pane_kept(Some("“zsh · repo”"));
+    assert_eq!(
+        named,
+        "“zsh · repo” couldn't be removed right now, so it was kept. Close it again."
+    );
+    let unnamed = super::super::shared_views::pane_kept(None);
+    assert_eq!(
+        unnamed,
+        "This pane couldn't be removed right now, so it was kept. Close it again."
+    );
+
+    let (mut app, card) = retry_close_fixture();
+    let expected_name = app
+        .notice_pane_name(card)
+        .expect("named terminal card has a notice pane name");
+    app.shared_removal_refused(card);
+    let notice = app.status.as_ref().expect("refusal sets status notice");
+    assert_eq!(notice.key, Some(NoticeKey::CloseKept(card)));
+    assert!(
+        notice.message.contains(&expected_name),
+        "expected pane name {expected_name} in {:?}",
+        notice.message
+    );
+
+    // Empty and whitespace-only non-terminal titles must return None rather than empty quotes.
+    for blank in ["", "   "] {
+        let unnamed_card = CardId::new();
+        std::sync::Arc::make_mut(&mut app.durable)
+            .cards
+            .push(CardState {
+                id: unnamed_card,
+                generation: 0,
+                title: blank.to_owned(),
+                width_fraction: 0.5,
+                existence: crate::model::Existence::Open,
+                kind: CardKind::Settings,
+            });
+        assert_eq!(
+            app.notice_pane_name(unnamed_card),
+            None,
+            "blank title {blank:?} must map to None"
+        );
+        assert_eq!(app.notice_pane_subject(unnamed_card), "This pane");
+    }
+}
+
+#[test]
+fn close_kept_notices_retire_when_transfer_or_terminal_start_settles() {
+    // 1. Transferring: CloseKept stands while transfer is pending and retires
+    // on both acknowledgement and rejection.
+    for acknowledged in [true, false] {
+        let (mut app, card) = retry_close_fixture();
+        let op = uuid::Uuid::new_v4();
+        let scope = crate::workspace_model::views::Scope::Channel(crate::model::ChannelId::new());
+        app.shared_views.requested_transfers.insert(
+            op,
+            super::super::shared_views::RequestedTransfer {
+                card,
+                created_channel: None,
+            },
+        );
+        drop(app.update(Message::CloseCard(card)));
+        assert!(
+            app.notice_stands(NoticeKey::CloseKept(card)),
+            "transferring close refusal must stand"
+        );
+        let expected_name = app.notice_pane_name(card).unwrap();
+        let message = app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::CloseKept(card)))
+            .map(|entry| entry.notice.message.clone())
+            .expect("CloseKept recorded in notice log");
+        assert!(message.contains(&expected_name), "{message}");
+        assert!(message.contains("is moving to a channel"), "{message}");
+
+        if acknowledged {
+            app.acknowledge_view_edit(scope, Some(op));
+        } else {
+            app.reject_pane_transfer(op, "conflict".into());
+        }
+        assert!(
+            !app.notice_stands(NoticeKey::CloseKept(card)),
+            "acknowledged={acknowledged}: CloseKept must retire once transfer settles"
+        );
+        if !acknowledged {
+            assert!(
+                app.notices
+                    .recent()
+                    .any(|entry| entry.notice.message == "Could not move pane"),
+                "rejection notice must remain after CloseKept retires"
+            );
+        }
+    }
+
+    // 2. Terminal starting: CloseKept stands while spawn is in flight and
+    // retires once the start finishes (success or failure), while an unrelated
+    // CloseKept notice (pane_kept) stays intact while the pane remains open.
+    let (mut app, card) = retry_close_fixture();
+    app.cards.insert(card, CardRuntime::Loading);
+    if let Some(CardState {
+        kind: CardKind::Terminal(session),
+        ..
+    }) = app.card_state_mut(card)
+    {
+        session.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: session.launch.clone(),
+            last_exit: None,
+        };
+    }
+    app.terminal_adoption.begin_start(card);
+    assert!(app.pending_terminal_spawn(card));
+
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.notice_stands(NoticeKey::CloseKept(card)));
+    let message = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::CloseKept(card)))
+        .map(|entry| entry.notice.message.clone())
+        .unwrap();
+    assert!(message.contains("is still starting"), "{message}");
+
+    drop(app.finish_terminal_start(card));
+    assert!(
+        !app.notice_stands(NoticeKey::CloseKept(card)),
+        "CloseKept(TerminalStarting) must retire when terminal start finishes"
+    );
+
+    // Negative check: replacing a conditioned CloseKept with an unconditioned
+    // CloseKept (e.g. pane_kept) keeps the unconditioned notice intact even
+    // when condition resolution runs, and retiring a conditioned CloseKept
+    // while still undrained in `self.status` clears it too.
+    app.report_close_kept_while(
+        card,
+        super::super::notices::CloseKeptCondition::UpdatePrepared,
+        TransientNotice::warning("undrained update refusal"),
+    );
+    app.window_exit.update_prepared = false;
+    app.resolve_card_notices();
+    assert!(
+        !app.notice_stands(NoticeKey::CloseKept(card)),
+        "undrained status CloseKept must retire once UpdatePrepared clears"
+    );
+
+    app.shared_views.registry_unavailable = true;
+    app.shared_views.held_ended.insert(card);
+    app.report_close_kept_while(
+        card,
+        super::super::notices::CloseKeptCondition::ViewsConnecting,
+        TransientNotice::warning("still connecting"),
+    );
+    app.report_status_notice();
+    assert!(app.notice_stands(NoticeKey::CloseKept(card)));
+    app.shared_views.held_ended.remove(&card);
+    assert!(!app.shared_views_unanswered());
+    app.resolve_card_notices();
+    assert!(
+        !app.notice_stands(NoticeKey::CloseKept(card)),
+        "CloseKept(ViewsConnecting) must retire once views finish connecting"
+    );
+
+    app.shared_removal_refused(card);
+    app.report_status_notice();
+    assert!(app.notice_stands(NoticeKey::CloseKept(card)));
+    app.resolve_terminal_notices(card);
+    app.resolve_card_notices();
+    assert!(
+        app.notice_stands(NoticeKey::CloseKept(card)),
+        "unconditioned CloseKept must stay while the pane remains open"
+    );
+
+    // 3. Refused close for a pane not currently shown locally names the pane
+    // from the kept view entry (falling past whitespace user_title to agent_title)
+    // and survives resolve_card_notices().
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let offscreen_state = super::super::tests::terminal_card_state();
+    let offscreen_card = offscreen_state.id;
+    let scope = crate::workspace_model::views::Scope::Channel(crate::model::ChannelId::new());
+    app.workspace_model
+        .views
+        .push(crate::workspace_model::views::View {
+            scope: scope.clone(),
+            revision: 1,
+            panes: vec![crate::workspace_model::views::Pane {
+                id: offscreen_card,
+                title: "Fallback title".to_owned(),
+                user_title: Some("   ".to_owned()),
+                agent_title: Some("Build shell".to_owned()),
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: offscreen_state.kind,
+                scope: None,
+            }],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        });
+    app.report_refused_close(&scope, uuid::Uuid::new_v4(), offscreen_card, None, "busy");
+    app.resolve_card_notices();
+    let kept_elsewhere = app
+        .notices
+        .recent()
+        .find(|entry| {
+            entry
+                .notice
+                .message
+                .contains("couldn't be removed everywhere")
+        })
+        .map(|entry| entry.notice.message.clone())
+        .expect("unshown pane_kept_elsewhere notice must survive resolve_card_notices");
+    assert!(
+        kept_elsewhere.contains("“Build shell”"),
+        "expected pane title in {kept_elsewhere}"
+    );
 }

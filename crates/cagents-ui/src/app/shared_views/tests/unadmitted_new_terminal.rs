@@ -479,14 +479,7 @@ fn an_admitted_new_terminal_that_failed_to_start_closes_when_asked() {
             .is_some_and(|card| card.existence.is_open()),
         "the failed terminal was kept"
     );
-    assert!(
-        !window
-            .app
-            .notices
-            .entries
-            .iter()
-            .any(|entry| { entry.notice.message == crate::app::shared_views::PANE_KEPT })
-    );
+    assert!(!window.app.notice_stands(NoticeKey::CloseKept(card)));
     let removals = std::iter::from_fn(|| window.rx.try_recv().ok())
         .filter(|edit| {
             matches!(edit, ModelEdit::ChangeView {

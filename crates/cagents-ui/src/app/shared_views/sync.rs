@@ -36,7 +36,7 @@ impl Cagents {
             operation,
             change: change.clone(),
         }) {
-            self.shared_views.refused(operation);
+            self.refuse_shared_operation(operation);
             return None;
         }
         self.shared_views.pending.push((operation, scope, change));
@@ -103,7 +103,7 @@ impl Cagents {
                 return self.reconcile_workspace_model();
             }
             let close_retry = self.capture_worktree_close_retry(&scope, operation, &change);
-            self.shared_views.refused(operation);
+            self.refuse_shared_operation(operation);
             self.settle_detached_close(&scope, operation);
             let card = change.pane_id();
             let projected = self.reconcile_workspace_model();
@@ -377,6 +377,16 @@ impl Cagents {
             tracing::debug!(?scope, %operation, %error, %card, "the registry kept a pane whose close is still settling");
             return;
         }
+        let kept_fallback_title = [
+            kept.user_title.as_deref(),
+            kept.agent_title.as_deref(),
+            Some(kept.title.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|title| !title.is_empty())
+        .map(str::to_owned);
         self.index_cards();
         if self.closed_here(card) {
             // The pane stays closed here whatever the registry kept: storage
@@ -394,11 +404,24 @@ impl Cagents {
         } else {
             tracing::warn!(?scope, %operation, %error, %card, "the registry refused a close and kept its pane");
             let shown = self.workspace.order().any(|id| id == card);
-            self.notices.record(TransientNotice::warning(if shown {
-                PANE_KEPT
+            let pane = self.notice_pane_name(card).or_else(|| {
+                self.closed_pane_notice_title(card, scope)
+                    .or(kept_fallback_title)
+                    .map(|title| format!("“{title}”"))
+            });
+            if shown {
+                self.notices.record(
+                    TransientNotice::warning(pane_kept(pane.as_deref()))
+                        .with_key(NoticeKey::CloseKept(card)),
+                );
             } else {
-                PANE_KEPT_ELSEWHERE
-            }));
+                // Not shown locally (so `card` may not be open in `durable.cards`);
+                // leave unkeyed so `resolve_card_notices` does not immediately drop it.
+                self.notices
+                    .record(TransientNotice::warning(pane_kept_elsewhere(
+                        pane.as_deref(),
+                    )));
+            }
         }
     }
 
@@ -452,7 +475,7 @@ impl Cagents {
                 self.retain_local_pane(card);
             }
         }
-        self.shared_views.refused(operation);
+        self.refuse_shared_operation(operation);
         self.settle_detached_close(scope, operation);
         if let Some(card) = refused_creation {
             self.refuse_terminal_creation(scope, card, error);
@@ -2698,7 +2721,7 @@ impl Cagents {
         else {
             return;
         };
-        self.shared_views.refused(operation);
+        self.refuse_shared_operation(operation);
         if let Some(home) = transfer.created_channel {
             self.retire_failed_move_channel(home);
         }
@@ -3367,7 +3390,11 @@ impl Cagents {
     ) {
         if let Some(operation) = operation {
             self.settle_detached_close(&scope, operation);
-            self.shared_views.requested_transfers.remove(&operation);
+            if let Some(transfer) = self.shared_views.requested_transfers.remove(&operation)
+                && !self.pane_transfer_pending(transfer.card)
+            {
+                self.resolve_close_kept_if(transfer.card, CloseKeptCondition::Transferring);
+            }
             if self.workspace_write_held()
                 && self.shared_views.pending.iter().any(|(id, _, change)| {
                     *id == operation

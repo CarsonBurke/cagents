@@ -3,7 +3,7 @@
 //! that offers to start it again.
 use super::tests::assert_send_refusal;
 use super::*;
-use crate::app::shared_views::PANE_KEPT;
+use crate::app::NoticeKey;
 use crate::app::workspace_model_sync::{ModelUpdate, test_server};
 use crate::workspace_model::views::{Change, Pane, Scope, View};
 
@@ -2287,12 +2287,7 @@ fn assert_close_keeps_peer_draft(peer: &Peer, saved: &chat::Session) {
     assert!(!peer.app.chat_ui.phases.contains_key(&card));
     assert!(pending_closes(peer).next().is_none());
     assert!(!peer.app.durable.pending_pane_closes.contains_key(&card));
-    assert!(
-        peer.app
-            .notices
-            .recent()
-            .any(|entry| entry.notice.message == PANE_KEPT)
-    );
+    assert!(peer.app.notice_stands(NoticeKey::CloseKept(card)));
 }
 
 #[test]

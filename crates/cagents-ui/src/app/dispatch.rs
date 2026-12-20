@@ -136,9 +136,14 @@ impl Cagents {
             // Nothing else would ever deliver this removal.
             if let Message::CommitClose(card) = message {
                 self.abandon_removal(card);
-                self.status = Some(TransientNotice::warning(
-                    "An update is being prepared, so the pane was kept. Close it again if the update doesn't go ahead.",
-                ));
+                let subject = self.notice_pane_subject(card);
+                self.report_close_kept_while(
+                    card,
+                    CloseKeptCondition::UpdatePrepared,
+                    TransientNotice::warning(format!(
+                        "{subject} was kept open while an update is being prepared. Close it again if the update doesn't go ahead."
+                    )),
+                );
                 return ControlFlow::Break(self.return_kept_panes());
             }
             // A Close or a Send turned away says why, rather than doing nothing.
@@ -149,10 +154,14 @@ impl Cagents {
                     "An update is being prepared. Your message is kept; send it again afterwards.",
                 );
             } else if let Some(card) = closing {
-                let me = self.pane_name(card);
-                self.status = Some(TransientNotice::warning(format!(
-                    "{me} can't close while an update is being prepared. Close it again if the update is cancelled."
-                )));
+                let subject = self.notice_pane_subject(card);
+                self.report_close_kept_while(
+                    card,
+                    CloseKeptCondition::UpdatePrepared,
+                    TransientNotice::warning(format!(
+                        "{subject} can't close while an update is being prepared. Close it again if the update is cancelled."
+                    )),
+                );
             }
             return ControlFlow::Break(Task::none());
         }

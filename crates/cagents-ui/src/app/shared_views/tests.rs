@@ -9879,7 +9879,9 @@ fn first_start_receipt_starts_a_refused_creation_locally_but_never_a_retired_one
         assert!(app.chat_start_pending(card));
         match case {
             "retired" => app.workspace_model.views[0].retired.push(card),
-            _ => app.shared_views.refused(operation),
+            _ => {
+                let _ = app.shared_views.refused(operation);
+            }
         }
         drop(app.reconcile_shared_views());
         assert!(app.durable.local_only_cards.contains(&card), "{case}");
@@ -10829,8 +10831,11 @@ fn a_closed_chat_its_view_keeps_waits_for_its_conversation_to_stop() {
             .status
             .iter()
             .chain(app.notices.recent().map(|entry| &entry.notice))
+            .filter(|notice| {
+                notice.key == Some(NoticeKey::CloseKept(pane.id))
+                    || notice.message.contains("couldn't be removed everywhere")
+            })
             .map(|notice| notice.message.to_string())
-            .filter(|message| message == PANE_KEPT || message == PANE_KEPT_ELSEWHERE)
             .collect::<Vec<_>>();
         assert!(
             told.is_empty(),

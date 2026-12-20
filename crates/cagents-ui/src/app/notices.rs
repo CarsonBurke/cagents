@@ -176,6 +176,18 @@ impl TerminalTopic {
     pub(super) const ALL: [Self; 3] = [Self::Runtime, Self::Output, Self::Input];
 }
 
+/// Why a [`NoticeKey::CloseKept`] notice is currently standing. When the
+/// condition clears, the notice retires automatically without disturbing
+/// unrelated close refusals on the same pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseKeptCondition {
+    Transferring,
+    TerminalStarting,
+    ReviewCheckout,
+    ViewsConnecting,
+    UpdatePrepared,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TransientNotice {
     pub(super) severity: NoticeSeverity,
@@ -185,6 +197,7 @@ pub(super) struct TransientNotice {
     /// bug report or a search; drawn beneath the message.
     pub(super) details: Option<String>,
     pub(super) key: Option<NoticeKey>,
+    pub(super) close_kept_while: Option<CloseKeptCondition>,
     pub(super) merged_worktree_fingerprint: Option<String>,
     /// Whether this is the only answer to something the reader asked for. The
     /// daemon's health banner stands in for reports nobody asked for, but it
@@ -348,6 +361,15 @@ impl NoticeLog {
     pub(super) fn resolve(&mut self, key: NoticeKey) {
         self.entries
             .retain(|entry| entry.notice.key.as_ref() != Some(&key));
+    }
+
+    /// Withdraws a [`NoticeKey::CloseKept`] notice on `card` only when it was
+    /// filed for `condition`, leaving unrelated close refusals intact.
+    pub(super) fn resolve_close_kept_if(&mut self, card: CardId, condition: CloseKeptCondition) {
+        self.entries.retain(|entry| {
+            !(entry.notice.key == Some(NoticeKey::CloseKept(card))
+                && entry.notice.close_kept_while == Some(condition))
+        });
     }
 
     /// Retires every confirmation due by `now`. Nothing is due while paused,
@@ -557,6 +579,7 @@ impl TransientNotice {
             message: message.into(),
             details: None,
             key: None,
+            close_kept_while: None,
             merged_worktree_fingerprint: None,
             answers_request: false,
             answers_gesture: false,
@@ -601,6 +624,13 @@ impl TransientNotice {
     /// Ties the notice to the operation that raised it; see [`NoticeKey`].
     pub(super) fn with_key(mut self, key: NoticeKey) -> Self {
         self.key = Some(key);
+        self
+    }
+
+    /// Marks a [`NoticeKey::CloseKept`] notice as bound to a transient
+    /// condition so it withdraws once that condition clears.
+    pub(super) fn while_close_kept(mut self, condition: CloseKeptCondition) -> Self {
+        self.close_kept_while = Some(condition);
         self
     }
 

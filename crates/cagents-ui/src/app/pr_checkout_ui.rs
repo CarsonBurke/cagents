@@ -13,18 +13,29 @@ pub struct PrCheckoutOrigin {
 }
 
 impl Cagents {
+    pub(super) fn has_review_checkout_blocker(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane)) if pane.review.restart_blocker().is_some())
+            || self
+                .worktree_operations
+                .values()
+                .any(|operation| operation.pr_creation_running(card))
+    }
+
     pub(super) fn review_checkout_blocker(&self, card: CardId) -> Option<String> {
-        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
+        let reason = if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
             && let Some(reason) = pane.review.restart_blocker()
         {
-            return Some(reason.to_owned());
-        }
-        self.worktree_operations
-            .values()
-            .any(|operation| operation.pr_creation_running(card))
-            .then(|| {
-                "Wait for the PR worktree creation to settle before closing its review.".into()
-            })
+            Some(reason)
+        } else {
+            self.worktree_operations
+                .values()
+                .any(|operation| operation.pr_creation_running(card))
+                .then_some("Wait for the PR worktree creation to settle before closing its review.")
+        }?;
+        Some(match self.notice_pane_name(card) {
+            Some(pane) => format!("{pane}: {reason}"),
+            None => reason.to_owned(),
+        })
     }
 
     pub(super) fn pr_creation_origin_is_current(&self, origin: &PrCheckoutOrigin) -> bool {

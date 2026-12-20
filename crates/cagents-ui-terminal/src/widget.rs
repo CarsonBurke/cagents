@@ -1560,7 +1560,18 @@ impl ShapeCache {
     }
 }
 
-type ErrorMapper<Message> = dyn Fn(TerminalSendError) -> Message + Send + Sync + 'static;
+/// What the terminal widget was trying to send when a hosted command failed,
+/// so notices can name the refused gesture instead of calling everything input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalWidgetCommand {
+    Input,
+    Paste,
+    Scroll,
+    Resize,
+}
+
+type ErrorMapper<Message> =
+    dyn Fn(TerminalWidgetCommand, TerminalSendError) -> Message + Send + Sync + 'static;
 type LinkMapper<Message> = dyn Fn(url::Url, LinkOpenGesture) -> Message + 'static;
 
 #[cfg(test)]
@@ -1968,15 +1979,20 @@ impl<Message> TerminalWidget<Message> {
 
     pub fn on_command_error(
         mut self,
-        mapper: impl Fn(TerminalSendError) -> Message + Send + Sync + 'static,
+        mapper: impl Fn(TerminalWidgetCommand, TerminalSendError) -> Message + Send + Sync + 'static,
     ) -> Self {
         self.on_command_error = Some(Arc::new(mapper));
         self
     }
 
-    fn publish_error(&self, error: TerminalSendError, shell: &mut Shell<'_, Message>) {
+    fn publish_error(
+        &self,
+        command: TerminalWidgetCommand,
+        error: TerminalSendError,
+        shell: &mut Shell<'_, Message>,
+    ) {
         if let Some(mapper) = &self.on_command_error {
-            shell.publish(mapper(error));
+            shell.publish(mapper(command, error));
         }
     }
 
@@ -2011,7 +2027,7 @@ impl<Message> TerminalWidget<Message> {
 
     fn apply_scroll(&self, scroll: ViewportScroll, shell: &mut Shell<'_, Message>) {
         if let Err(error) = scroll.apply(&self.handle) {
-            self.publish_error(error, shell);
+            self.publish_error(TerminalWidgetCommand::Scroll, error, shell);
         }
     }
 
@@ -2049,7 +2065,15 @@ impl<Message> TerminalWidget<Message> {
                     state.selection_click = None;
                 }
             }
-            Err(error) => self.publish_error(error, shell),
+            // Focus state stays unapplied on `Full` so the next frame retries
+            // automatically; don't surface background sync backpressure as input.
+            Err(TerminalSendError::Full) => {
+                shell.request_redraw();
+            }
+            Err(error) if self.model_focused => {
+                self.publish_error(TerminalWidgetCommand::Input, error, shell);
+            }
+            Err(_) => {}
         }
     }
 
@@ -2079,14 +2103,16 @@ impl<Message> TerminalWidget<Message> {
                 }
                 match self.handle.resize(size) {
                     Ok(()) => state.pty_size.applied(size),
-                    Err(error) => {
+                    Err(TerminalSendError::Full) => {
                         // The size stays pending, so the next frame sends it
                         // again without another wait. Once layout is still,
                         // nothing else may ask for that frame.
-                        if matches!(error, TerminalSendError::Full) {
-                            shell.request_redraw();
+                        shell.request_redraw();
+                    }
+                    Err(error) => {
+                        if !self.read_only {
+                            self.publish_error(TerminalWidgetCommand::Resize, error, shell);
                         }
-                        self.publish_error(error, shell);
                     }
                 }
             }
@@ -2101,9 +2127,9 @@ impl<Message> TerminalWidget<Message> {
         action: MouseAction,
         button: Option<MouseButton>,
         shell: &mut Shell<'_, Message>,
-    ) {
+    ) -> bool {
         if self.read_only {
-            return;
+            return true;
         }
         let input = MouseInput {
             action,
@@ -2118,8 +2144,20 @@ impl<Message> TerminalWidget<Message> {
             any_button_pressed: state.pressed_buttons != 0,
         };
         if let Err(error) = self.handle.mouse(input) {
-            self.publish_error(error, shell);
+            // Pointer motion fires continuously across cells; don't flood
+            // notices when the terminal is momentarily busy.
+            if matches!(action, MouseAction::Motion) && matches!(error, TerminalSendError::Full) {
+                return false;
+            }
+            let command = if matches!(button, Some(MouseButton::WheelUp | MouseButton::WheelDown)) {
+                TerminalWidgetCommand::Scroll
+            } else {
+                TerminalWidgetCommand::Input
+            };
+            self.publish_error(command, error, shell);
+            return false;
         }
+        true
     }
 
     /// The cell under a pointer position, within both the laid-out grid and
@@ -2218,7 +2256,7 @@ impl<Message> TerminalWidget<Message> {
         tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.handle.terminal_id(),
             stage = "widget_dispatch", bytes = text.len(), outcome = "hosted");
         if let Err(error) = self.handle.paste(text, PasteOrigin::Clipboard) {
-            self.publish_error(error, shell);
+            self.publish_error(TerminalWidgetCommand::Paste, error, shell);
         }
     }
 
@@ -2738,7 +2776,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                                             key: None,
                                         }))
                                     }
-                                    Err(error) => self.publish_error(error, shell),
+                                    Err(error) => {
+                                        self.publish_error(
+                                            TerminalWidgetCommand::Paste,
+                                            error,
+                                            shell,
+                                        );
+                                    }
                                 }
                             } else {
                                 self.request_paste(state, clipboard, clipboard::Kind::Standard);
@@ -2817,7 +2861,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                                 ..input
                             }),
                         })),
-                        Err(error) => self.publish_error(error, shell),
+                        Err(error) => {
+                            self.publish_error(TerminalWidgetCommand::Paste, error, shell);
+                        }
                     }
                     shell.capture_event();
                     return;
@@ -2842,7 +2888,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         }
                         shell.capture_event();
                     }
-                    Err(error) => self.publish_error(error, shell),
+                    Err(error) => self.publish_error(TerminalWidgetCommand::Input, error, shell),
                 }
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
@@ -2899,7 +2945,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 let input = key_release(key, *physical_key, *modifiers);
                 match self.handle.key(input) {
                     Ok(()) => shell.capture_event(),
-                    Err(error) => self.publish_error(error, shell),
+                    Err(error) => self.publish_error(TerminalWidgetCommand::Input, error, shell),
                 }
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
@@ -3155,14 +3201,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         }
                         if let Some(position) = geometry.cursor_position(cursor) {
                             for _ in 0..notches {
-                                self.send_mouse(
+                                if !self.send_mouse(
                                     state,
                                     geometry,
                                     position,
                                     MouseAction::Press,
                                     Some(button),
                                     shell,
-                                );
+                                ) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3179,7 +3227,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                                 unshifted_codepoint: None,
                             };
                             if let Err(error) = self.handle.key(input) {
-                                self.publish_error(error, shell);
+                                self.publish_error(TerminalWidgetCommand::Scroll, error, shell);
                                 break;
                             }
                         }
@@ -3259,7 +3307,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     if !text.is_empty()
                         && let Err(error) = self.handle.input(text.clone().into_bytes())
                     {
-                        self.publish_error(error, shell);
+                        self.publish_error(TerminalWidgetCommand::Input, error, shell);
                     }
                     state.restart_blink();
                     shell.capture_event();
