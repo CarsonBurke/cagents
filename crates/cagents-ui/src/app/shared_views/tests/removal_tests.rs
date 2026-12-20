@@ -1641,6 +1641,95 @@ fn a_refused_terminal_source_update_speaks_only_for_a_shown_pane() {
     }
 }
 
+#[test]
+fn superseded_terminal_metadata_conflict_suppresses_warning_and_retries_presentation() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let (mut app, original) = close_fixture(directory.path(), true, false);
+    let scope = app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.panes.iter().any(|pane| pane.id == original.id))
+        .unwrap()
+        .scope
+        .clone();
+    let repository = match &scope {
+        Scope::Channel(channel) => app
+            .workspace_model
+            .channel(*channel)
+            .unwrap()
+            .repository
+            .clone(),
+        Scope::Worktree { repository, .. } => repository.clone(),
+    };
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
+    app.workspace_model_tx = tx;
+
+    // Window queued a terminal resume_hint update bundled with a user rename and resize.
+    let mut stale_with_layout = original.clone();
+    if let CardKind::Terminal(session) = &mut stale_with_layout.kind {
+        session.resume_hint = Some("codex resume stale".into());
+    }
+    stale_with_layout.user_title = Some("Pinned title".into());
+    stale_with_layout.title = "Pinned title".into();
+    stale_with_layout.width_fraction = 0.72;
+    let change = Change::UpdateTerminalSource {
+        before: original.clone(),
+        pane: stale_with_layout,
+        worker: views::TerminalRemovalBasis::Worker {
+            owner: HostSessionProof {
+                host_session_id: "fixture".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            },
+            instance: uuid::Uuid::new_v4(),
+        },
+    };
+    let operation = uuid::Uuid::new_v4();
+    app.shared_views
+        .pending
+        .push((operation, scope.clone(), change.clone()));
+    app.shared_views
+        .source_bases
+        .insert(operation, (app.workspace_model.identity, repository));
+
+    // Daemon already advanced resume_hint on the same live terminal.
+    let mut held = view_holding(&app, &scope);
+    let current = held
+        .panes
+        .iter_mut()
+        .find(|pane| pane.id == original.id)
+        .unwrap();
+    if let CardKind::Terminal(session) = &mut current.kind {
+        session.resume_hint = Some("codex resume newer".into());
+    }
+    registry_refuses(&mut app, operation, change, held);
+
+    // No spurious PANE_CHANGED_ELSEWHERE warning is shown, and the user's
+    // rename/resize is retried on top of the daemon's newer resume_hint.
+    assert!(
+        notices(&app).is_empty(),
+        "unexpected notices: {:?}",
+        notices(&app)
+    );
+    let mut retried = Vec::new();
+    while let Ok(request) = published.try_recv() {
+        if let ModelEdit::ChangeView { change, .. } = request.edit {
+            retried.push(change);
+        }
+    }
+    assert_eq!(retried.len(), 1);
+    let Change::Update { pane, .. } = &retried[0] else {
+        panic!("expected presentation retry, got {:?}", retried[0]);
+    };
+    assert_eq!(pane.user_title.as_deref(), Some("Pinned title"));
+    assert!((pane.width_fraction - 0.72).abs() < 1e-6);
+    let CardKind::Terminal(session) = &pane.kind else {
+        unreachable!()
+    };
+    assert_eq!(session.resume_hint.as_deref(), Some("codex resume newer"));
+}
+
 /// A shared ended terminal whose release fails as its pane closes: the pane
 /// closes, and its registry removal waits in the saved outbox for the
 /// release, unpublished.

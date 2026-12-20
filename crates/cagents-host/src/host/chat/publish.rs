@@ -383,6 +383,9 @@ pub(super) fn start_publishing(
             state
                 .presentation
                 .set_resume_hint(session.id, &handle, hint.clone());
+            if let Some(updates) = host.services().terminal_metadata() {
+                updates.offer(session.id);
+            }
             state.inventory_generation += 1;
         }
     }

@@ -2096,7 +2096,7 @@ pub(in crate::app) fn source_update_conflicts(
         return false;
     };
     match model.views.iter().find(|view| &view.scope == scope) {
-        Some(view) => view.source_update_conflicts(before, pane),
+        Some(view) => view.change_source_conflicts(change),
         None => updates_source(before, pane),
     }
 }

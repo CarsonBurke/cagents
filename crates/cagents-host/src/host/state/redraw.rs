@@ -684,6 +684,9 @@ pub(super) fn record_event_from(
                 if record.set_resume_hint(hint.as_deref()) {
                     host.presentation()
                         .set_resume_hint(terminal_id, &record.handle, hint.clone());
+                    if let Some(updates) = host.services().terminal_metadata() {
+                        updates.offer(terminal_id);
+                    }
                     true
                 } else {
                     false

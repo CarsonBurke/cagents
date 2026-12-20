@@ -485,12 +485,13 @@ pub(in crate::app) fn publish_view_conflict(
         .find(|view| view.scope == scope)
         .unwrap()
         .clone();
-    let (Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }) =
-        &change
-    else {
+    if !matches!(
+        &change,
+        Change::Update { .. } | Change::UpdateTerminalSource { .. }
+    ) {
         panic!("fixture requires a pane update");
-    };
-    let retry = !view.source_update_conflicts(before, pane);
+    }
+    let retry = !view.change_source_conflicts(&change);
     let expected = edit.clone();
     let error = error.to_owned();
     let (mut client, server) = publisher_connection(move |peer, proof| {
