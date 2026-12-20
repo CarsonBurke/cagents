@@ -388,6 +388,33 @@ impl Editor {
                 .expect("a same-directory rename stays in every containing root");
             if !duplicate {
                 tab.runtime.invalidate_file_history(relative_source);
+                // A renamed folder stays open as it was, with the folders
+                // open inside it, rather than collapsing.
+                if let Some(key) = tab.navigation.active_worktree().cloned() {
+                    let reopened: Vec<_> = tab
+                        .navigation
+                        .expanded_directory_paths()
+                        .filter_map(|path| {
+                            let rest = path.as_path().strip_prefix(relative_source).ok()?;
+                            let renamed = RepoPath::parse(if rest.as_os_str().is_empty() {
+                                relative_destination.to_path_buf()
+                            } else {
+                                relative_destination.join(rest)
+                            })
+                            .ok()?;
+                            Some((path.clone(), renamed))
+                        })
+                        .collect();
+                    for (old, renamed) in reopened {
+                        let open_renamed = !tab.navigation.directory_is_expanded(&renamed);
+                        for path in std::iter::once(old).chain(open_renamed.then_some(renamed)) {
+                            tab.navigation.apply(&SidebarAction::ToggleDirectory {
+                                key: key.clone(),
+                                path,
+                            });
+                        }
+                    }
+                }
             }
             tab.runtime.invalidate_file_history(relative_destination);
             let reopen = (!duplicate)

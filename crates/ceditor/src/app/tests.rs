@@ -5816,6 +5816,26 @@ fn renaming_a_folder_reopens_the_files_open_inside_it() {
     let (_directory, root) = plain_folder();
     let mut app = editor();
     let id = open_real_folder(&mut app, &root, Some("sub/b.txt"));
+    let expanded = |app: &Editor, folder: &str| {
+        app.tab(id)
+            .unwrap()
+            .navigation
+            .directory_is_expanded(&RepoPath::parse(folder).unwrap())
+    };
+    if !expanded(&app, "sub") {
+        let key = app
+            .tab(id)
+            .unwrap()
+            .navigation
+            .active_worktree()
+            .unwrap()
+            .clone();
+        drop(app.update(Message::Sidebar(SidebarAction::ToggleDirectory {
+            key,
+            path: RepoPath::parse("sub").unwrap(),
+        })));
+    }
+    assert!(expanded(&app, "sub"));
     file_command(&mut app, id, "sub", FileCommand::Rename);
     assert_eq!(
         app.file_dialog.as_ref().unwrap().kind,
@@ -5835,6 +5855,9 @@ fn renaming_a_folder_reopens_the_files_open_inside_it() {
         Some(root.join("moved/b.txt").as_path())
     );
     assert_eq!(tab.runtime.selected_path(), Some(Path::new("moved/b.txt")));
+    // The folder stays open under its new name.
+    assert!(expanded(&app, "moved"));
+    assert!(!expanded(&app, "sub"));
 }
 
 #[test]
