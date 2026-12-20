@@ -212,3 +212,187 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     terminal.send(up(escape, Code::Escape));
     assert_eq!(keys(&terminal.peer), []);
 }
+
+#[test]
+fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
+    use cagents::model::TerminalId;
+    use cagents_terminal_client::HostedTerminalHandle;
+
+    let (handle, release_guard) =
+        HostedTerminalHandle::blocked_commands_for_test(TerminalId::new());
+    let widget = TerminalWidget::new(handle.clone())
+        .id(Id::new("errors"))
+        .model_focused(true)
+        .width_settled(true)
+        .on_command_error(|command, error| (command, error));
+    let mut state = WidgetState::default();
+    let bounds = Rectangle::with_size(Size::new(640.0, 320.0));
+    let geometry =
+        TerminalGeometry::new(bounds, DEFAULT_FONT_SIZE, 1.0, "", LINE_HEIGHT_RATIO, 8.0);
+
+    // 1. Resize `Full` retries via NextFrame redraw and emits no error.
+    state.pty_size.pending = Some((
+        geometry.terminal_size(),
+        Instant::now() - RESIZE_SETTLE - Duration::from_millis(1),
+    ));
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    widget.synchronize_size(&mut state, geometry, &mut shell);
+    assert_eq!(shell.redraw_request(), window::RedrawRequest::NextFrame);
+    assert!(
+        messages.is_empty(),
+        "resize Full must stay silent: {messages:?}"
+    );
+
+    // 2. Focus `Full` retries via request_redraw and emits no error.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    widget.synchronize_focus(&mut state, &mut shell);
+    assert!(shell.redraw_request() != window::RedrawRequest::Wait);
+    assert!(
+        messages.is_empty(),
+        "focus Full must stay silent: {messages:?}"
+    );
+
+    // 3. Mouse motion `Full` stays silent, while wheel reports Scroll and clicks report Input.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    assert!(!widget.send_mouse(
+        &state,
+        geometry,
+        Point::new(40.0, 40.0),
+        MouseAction::Motion,
+        None,
+        &mut shell,
+    ));
+    assert!(
+        messages.is_empty(),
+        "mouse motion Full must stay silent: {messages:?}"
+    );
+
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    assert!(!widget.send_mouse(
+        &state,
+        geometry,
+        Point::new(40.0, 40.0),
+        MouseAction::Press,
+        Some(MouseButton::WheelUp),
+        &mut shell,
+    ));
+    assert_eq!(
+        messages,
+        vec![(TerminalWidgetCommand::Scroll, TerminalSendError::Full)]
+    );
+
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    assert!(!widget.send_mouse(
+        &state,
+        geometry,
+        Point::new(40.0, 40.0),
+        MouseAction::Press,
+        Some(MouseButton::Left),
+        &mut shell,
+    ));
+    assert_eq!(
+        messages,
+        vec![(TerminalWidgetCommand::Input, TerminalSendError::Full)]
+    );
+
+    // 4. Scroll `Full` reports Scroll, not Input.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    widget.apply_scroll(ViewportScroll::Lines(-3), &mut shell);
+    assert_eq!(
+        messages,
+        vec![(TerminalWidgetCommand::Scroll, TerminalSendError::Full)]
+    );
+
+    // 5. Paste `Full` reports Paste, not Input.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    widget.paste("hello".to_owned(), &mut shell);
+    assert_eq!(
+        messages,
+        vec![(TerminalWidgetCommand::Paste, TerminalSendError::Full)]
+    );
+
+    // 6. Keyboard press `Full` reports Input.
+    let mut tree = Tree::new(
+        &widget as &dyn Widget<(TerminalWidgetCommand, TerminalSendError), Theme, Renderer>,
+    );
+    let renderer = renderer();
+    let size = Size::new(640.0, 320.0);
+    let layout = layout::Node::new(size);
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    let mut widget = widget;
+    widget.update(
+        &mut tree,
+        &down(
+            keyboard::Key::Character("x".into()),
+            keyboard::key::Code::KeyX,
+            keyboard::Modifiers::empty(),
+            false,
+        ),
+        Layout::new(&layout),
+        mouse::Cursor::Available(Point::new(80.0, 80.0)),
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    assert_eq!(
+        messages,
+        vec![(TerminalWidgetCommand::Input, TerminalSendError::Full)]
+    );
+
+    // 7. Once closed, resize reports Resize on a live widget and stays silent on read_only;
+    // focus reports Input only when focused and stays silent on unfocused blur.
+    release_guard();
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    widget.synchronize_size(&mut state, geometry, &mut shell);
+    assert_eq!(
+        messages,
+        vec![(TerminalWidgetCommand::Resize, TerminalSendError::Closed)]
+    );
+
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    widget.synchronize_focus(&mut state, &mut shell);
+    assert_eq!(
+        messages,
+        vec![(TerminalWidgetCommand::Input, TerminalSendError::Closed)]
+    );
+
+    let unfocused_widget = TerminalWidget::new(handle.clone())
+        .id(Id::new("errors-blur"))
+        .model_focused(false)
+        .on_command_error(|command, error| (command, error));
+    let mut blur_state = WidgetState {
+        focused: true,
+        ..WidgetState::default()
+    };
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    unfocused_widget.synchronize_focus(&mut blur_state, &mut shell);
+    assert!(
+        messages.is_empty(),
+        "unfocused focus-out Closed must stay silent: {messages:?}"
+    );
+
+    let read_only_widget = TerminalWidget::new(handle)
+        .id(Id::new("errors-ro"))
+        .read_only(true)
+        .width_settled(true)
+        .on_command_error(|command, error| (command, error));
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    read_only_widget.synchronize_size(&mut state, geometry, &mut shell);
+    assert!(
+        messages.is_empty(),
+        "read_only resize Closed must stay silent: {messages:?}"
+    );
+}

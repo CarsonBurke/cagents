@@ -169,7 +169,48 @@ impl Cagents {
     /// would not say which.
     pub(super) fn notice_pane_name(&self, card: CardId) -> Option<String> {
         self.card_state(card)
-            .map(|state| format!("“{}”", self.repository_chrome(state)))
+            .map(|state| self.repository_chrome(state))
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("“{name}”"))
+    }
+
+    /// Sentence-start subject naming `card`, or `"This pane"` when unnamed.
+    pub(super) fn notice_pane_subject(&self, card: CardId) -> String {
+        self.notice_pane_name(card)
+            .unwrap_or_else(|| "This pane".to_owned())
+    }
+
+    fn close_kept_condition_holds(&self, card: CardId, condition: CloseKeptCondition) -> bool {
+        match condition {
+            CloseKeptCondition::Transferring => self.pane_transfer_pending(card),
+            CloseKeptCondition::TerminalStarting => self.pending_terminal_spawn(card),
+            CloseKeptCondition::ReviewCheckout => self.has_review_checkout_blocker(card),
+            CloseKeptCondition::ViewsConnecting => {
+                self.shared_views_unanswered() || self.shared_views.held_ended.contains(&card)
+            }
+            CloseKeptCondition::UpdatePrepared => self.window_exit.update_prepared,
+        }
+    }
+
+    /// Withdraws a [`NoticeKey::CloseKept`] notice on `card` if it was raised
+    /// for `condition`, leaving unrelated close refusals intact.
+    pub(super) fn resolve_close_kept_if(&mut self, card: CardId, condition: CloseKeptCondition) {
+        if self.status.as_ref().is_some_and(|notice| {
+            notice.key == Some(NoticeKey::CloseKept(card))
+                && notice.close_kept_while == Some(condition)
+        }) {
+            self.status = None;
+        }
+        self.notices.resolve_close_kept_if(card, condition);
+    }
+
+    pub(super) fn refuse_shared_operation(&mut self, operation: uuid::Uuid) {
+        if let Some(card) = self.shared_views.refused(operation)
+            && !self.pane_transfer_pending(card)
+        {
+            self.resolve_close_kept_if(card, CloseKeptCondition::Transferring);
+        }
     }
 
     /// Withdraws reports about cards that are gone. A card leaves by many
@@ -224,6 +265,36 @@ impl Cagents {
         for key in restored {
             self.notices.resolve(key);
         }
+        let settled_close_kept = self
+            .notices
+            .entries
+            .iter()
+            .filter_map(
+                |entry| match (entry.notice.key.as_ref(), entry.notice.close_kept_while) {
+                    (Some(NoticeKey::CloseKept(card)), Some(condition))
+                        if !self.close_kept_condition_holds(*card, condition) =>
+                    {
+                        Some((*card, condition))
+                    }
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        for (card, condition) in settled_close_kept {
+            self.resolve_close_kept_if(card, condition);
+        }
+        if let Some((card, condition)) = self.status.as_ref().and_then(|notice| {
+            match (notice.key.as_ref(), notice.close_kept_while) {
+                (Some(NoticeKey::CloseKept(card)), Some(condition))
+                    if !self.close_kept_condition_holds(*card, condition) =>
+                {
+                    Some((*card, condition))
+                }
+                _ => None,
+            }
+        }) {
+            self.resolve_close_kept_if(card, condition);
+        }
     }
 
     /// Whether `key` has a report standing, including one raised earlier in
@@ -253,6 +324,7 @@ impl Cagents {
     /// start, once it has started or reconnected: neither holds any more.
     pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
         self.resolve_notice(NoticeKey::TerminalStart(card));
+        self.resolve_close_kept_if(card, CloseKeptCondition::TerminalStarting);
         for topic in TerminalTopic::ALL {
             self.resolve_notice(NoticeKey::Terminal(card, topic));
         }

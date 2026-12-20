@@ -13,9 +13,13 @@ use cagents_terminal_client::TerminalCommandRefusal;
 /// What the reader asked of a terminal that it refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalRequest {
-    /// Keys, clicks, scrolling or a resize the terminal widget sends itself.
+    /// Keys, clicks, or composed text the terminal widget sends.
     Input,
     Paste,
+    /// Viewport scrolling or wheel input.
+    Scroll,
+    /// Resizing the terminal's PTY.
+    Resize,
     /// Files or text dropped on the pane.
     Drop,
     CopySelection,
@@ -27,6 +31,8 @@ impl TerminalRequest {
         match self {
             Self::Input => format!("Couldn't send input to {pane}"),
             Self::Paste => format!("Couldn't paste into {pane}"),
+            Self::Scroll => format!("Couldn't scroll {pane}"),
+            Self::Resize => format!("Couldn't resize {pane}"),
             Self::Drop => format!("Couldn't drop that into {pane}"),
             Self::CopySelection => format!("Couldn't copy from {pane}"),
             Self::Search => format!("Couldn't search {pane}"),
@@ -415,5 +421,31 @@ mod tests {
             .retain(|state| state.id != card);
         app.resolve_card_notices();
         assert_eq!(reports(&app), 0, "it closed");
+    }
+
+    #[test]
+    fn scroll_and_resize_refusals_name_their_gesture() {
+        let card = CardId::new();
+        let scroll = request_notice(card, PANE, TerminalRequest::Scroll, TerminalSendError::Full);
+        assert!(
+            scroll
+                .message
+                .starts_with(&format!("Couldn't scroll {PANE}")),
+            "{}",
+            scroll.message
+        );
+        let resize = request_notice(
+            card,
+            PANE,
+            TerminalRequest::Resize,
+            TerminalSendError::Closed,
+        );
+        assert!(
+            resize
+                .message
+                .starts_with(&format!("Couldn't resize {PANE}")),
+            "{}",
+            resize.message
+        );
     }
 }

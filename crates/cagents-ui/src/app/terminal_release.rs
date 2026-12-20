@@ -33,7 +33,12 @@ const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// Why Close kept a terminal that hasn't ended while the views this window
 /// shows were still loading.
-const RUNNING_KEPT_UNTIL_VIEWS: &str = "This terminal may still be running, and Cagents is still finding out whether other windows show it, so the pane was kept. Close it again once Cagents has finished connecting.";
+fn running_kept_until_views(pane: Option<&str>) -> String {
+    let subject = pane.unwrap_or("This terminal");
+    format!(
+        "{subject} may still be running, and Cagents is still finding out whether other windows show it, so it was kept open. Close it again once Cagents has finished connecting."
+    )
+}
 
 /// The device whose daemon alone is asked for `release`.
 pub(super) fn release_device(release: &ReleasingTerminal) -> DeviceKey {
@@ -320,7 +325,12 @@ impl Cagents {
         // possibly shared until it has.
         if self.shared_views_unanswered() || self.shared_views.held_ended.contains(&card) {
             if running {
-                self.status = Some(TransientNotice::warning(RUNNING_KEPT_UNTIL_VIEWS));
+                let message = running_kept_until_views(self.notice_pane_name(card).as_deref());
+                self.report_close_kept_while(
+                    card,
+                    CloseKeptCondition::ViewsConnecting,
+                    TransientNotice::warning(message),
+                );
                 return false;
             }
             if let Some(session) = ended {
@@ -349,13 +359,7 @@ impl Cagents {
                 _ => return false,
             }
         }
-        if self
-            .status
-            .as_ref()
-            .is_some_and(|notice| notice.message == super::shared_views::PANE_KEPT)
-        {
-            self.status = None;
-        }
+        self.resolve_notice(NoticeKey::CloseKept(card));
         true
     }
 
@@ -363,7 +367,7 @@ impl Cagents {
     /// whether another window shows a pane isn't known.
     /// A daemon without a shared registry has answered for good: no other
     /// window shows a pane through it.
-    fn shared_views_unanswered(&self) -> bool {
+    pub(super) fn shared_views_unanswered(&self) -> bool {
         self.shared_registry_connecting()
             || (!self.shared_views.registry_unavailable
                 && self.shared_views_startup_hold().is_some())
@@ -950,7 +954,9 @@ mod tests {
             assert!(app.card_state(card).unwrap().existence.is_open());
             assert!(!app.terminal_recovery.releases.staged.contains_key(&card));
             assert!(owed(&app, card).is_none());
-            let said = |message: &str| message == reason;
+            let expected = format!("{}: {reason}", app.notice_pane_name(card).unwrap());
+            let said = |message: &str| message == expected;
+            assert!(app.notice_stands(NoticeKey::CloseKept(card)));
             assert!(
                 app.status
                     .as_ref()
@@ -959,7 +965,7 @@ mod tests {
                         .notices
                         .recent()
                         .any(|entry| said(&entry.notice.message)),
-                "it says why the pane stays"
+                "it names the pane and says why it stays"
             );
         }
     }

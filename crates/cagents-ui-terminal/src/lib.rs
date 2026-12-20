@@ -6,7 +6,7 @@ mod widget;
 
 pub use widget::{
     CellMetrics, ClipboardPaste, ReviewInputBarrier, SnapshotPreview, TerminalWidget,
-    drop_faces_without_advances, monospace_font,
+    TerminalWidgetCommand, drop_faces_without_advances, monospace_font,
 };
 
 cagents::test_binary_setup!();

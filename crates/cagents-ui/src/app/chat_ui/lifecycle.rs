@@ -3027,9 +3027,9 @@ impl Cagents {
         if self.pane_transfer_pending(card) {
             let notice = TransientNotice::warning(format!(
                 "{} is moving to a channel. Wait for the move to finish before closing it.",
-                self.pane_name(card)
+                self.notice_pane_subject(card)
             ));
-            self.report_close_kept(card, notice);
+            self.report_close_kept_while(card, CloseKeptCondition::Transferring, notice);
             return Task::none();
         }
         if matches!(

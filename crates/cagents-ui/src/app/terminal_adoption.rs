@@ -472,6 +472,9 @@ impl Cagents {
     /// held back, then lets the next restored agent attach.
     pub(super) fn finish_terminal_start(&mut self, card: CardId) -> Task<Message> {
         let remaining = self.terminal_adoption.finish_start(card);
+        if !self.pending_terminal_spawn(card) {
+            self.resolve_close_kept_if(card, CloseKeptCondition::TerminalStarting);
+        }
         if remaining > 0 {
             return Task::none();
         }

@@ -261,9 +261,14 @@ pub(super) fn build_terminal_content(
             })
             .on_focus(Message::PaneWidgetFocused(id))
             .on_open_link(move |url, gesture| Message::OpenLink(id, url, gesture))
-            .on_command_error(move |error| Message::TerminalError {
+            .on_command_error(move |command, error| Message::TerminalError {
                 card: id,
-                request: TerminalRequest::Input,
+                request: match command {
+                    cagents_ui_terminal::TerminalWidgetCommand::Input => TerminalRequest::Input,
+                    cagents_ui_terminal::TerminalWidgetCommand::Paste => TerminalRequest::Paste,
+                    cagents_ui_terminal::TerminalWidgetCommand::Scroll => TerminalRequest::Scroll,
+                    cagents_ui_terminal::TerminalWidgetCommand::Resize => TerminalRequest::Resize,
+                },
                 error,
             }),
         ("terminal", id),

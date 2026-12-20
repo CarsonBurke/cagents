@@ -568,11 +568,14 @@ pub(in crate::app) mod tests {
             app.selected_project_removal_blocker(project).as_deref(),
             Some("Save or close this project's unsaved editor buffers first.")
         );
-        assert_eq!(
-            app.selected_project_removal_blocker(reviewing).as_deref(),
-            Some(
+        let review_blocker = app
+            .selected_project_removal_blocker(reviewing)
+            .expect("PR checkout reconciliation blocks project removal");
+        assert!(
+            review_blocker.contains(
                 "Wait for checkout reconciliation to settle before closing or updating the window."
-            )
+            ),
+            "{review_blocker}"
         );
         assert_eq!(app.selected_project_removal_blocker(idle), None);
         // A blocked member still holds the whole group.

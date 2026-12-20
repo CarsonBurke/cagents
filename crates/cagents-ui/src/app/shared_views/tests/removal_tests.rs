@@ -2552,7 +2552,7 @@ fn a_running_listed_terminal_whose_capture_is_refused_stays() {
             "{change}"
         );
         assert!(
-            notices(&app).iter().any(|notice| notice == PANE_KEPT),
+            app.notice_stands(NoticeKey::CloseKept(pane.id)),
             "{change}: it says so: {:?}",
             notices(&app)
         );

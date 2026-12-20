@@ -461,13 +461,19 @@ fn can_retry_source_fields(before: &Pane, current: &Pane) -> bool {
 }
 
 /// A Close that could not take effect, said once the pane is shown again.
-pub(in crate::app) const PANE_KEPT: &str =
-    "This pane couldn't be removed right now, so it was kept. Close it again.";
+pub(in crate::app) fn pane_kept(pane: Option<&str>) -> String {
+    let subject = pane.unwrap_or("This pane");
+    format!("{subject} couldn't be removed right now, so it was kept. Close it again.")
+}
 
 /// A Close the registry kept the pane through, where this window has nothing
 /// to show it in now, such as a worktree with no other open pane.
-pub(super) const PANE_KEPT_ELSEWHERE: &str =
-    "This pane couldn't be removed everywhere, so it may come back. Close it again if it does.";
+pub(super) fn pane_kept_elsewhere(pane: Option<&str>) -> String {
+    let subject = pane.unwrap_or("This pane");
+    format!(
+        "{subject} couldn't be removed everywhere, so it may come back. Close it again if it does."
+    )
+}
 
 /// A Close the registry refused or never received. The pane stays closed
 /// here, under its identity, but other windows may still show it. The notice
@@ -590,9 +596,9 @@ pub(super) struct AwaitedMove {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RequestedTransfer {
-    card: CardId,
-    created_channel: Option<crate::workspace_model::ChannelIncarnation>,
+pub(in crate::app) struct RequestedTransfer {
+    pub(in crate::app) card: CardId,
+    pub(in crate::app) created_channel: Option<crate::workspace_model::ChannelIncarnation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -767,7 +773,7 @@ pub(super) struct State {
     /// A later watcher snapshot must not redefine the origin of a stale edit.
     source_bases: HashMap<uuid::Uuid, (uuid::Uuid, PathBuf)>,
     /// Explicit moves wait for host acceptance before changing local membership.
-    requested_transfers: HashMap<uuid::Uuid, RequestedTransfer>,
+    pub(in crate::app) requested_transfers: HashMap<uuid::Uuid, RequestedTransfer>,
     /// Acknowledged moves whose outstanding edits still need the writable owner.
     deferred_transfer_updates: HashSet<CardId>,
     /// Old-scope receipts that cannot settle a retry against the destination.
@@ -1070,11 +1076,16 @@ impl State {
 
     /// Retire exactly the refused intent; unrelated in-flight edits still
     /// project over the authoritative view until their own acknowledgments.
-    pub(super) fn refused(&mut self, operation: uuid::Uuid) {
-        self.requested_transfers.remove(&operation);
+    /// Returns the pane whose pending transfer was cleared, if any.
+    pub(super) fn refused(&mut self, operation: uuid::Uuid) -> Option<CardId> {
+        let transfer = self
+            .requested_transfers
+            .remove(&operation)
+            .map(|transfer| transfer.card);
         self.peer_presentation.remove(&operation);
         self.source_bases.remove(&operation);
         self.pending.retain(|(id, _, _)| *id != operation);
+        transfer
     }
 
     pub(super) fn prune_restoration_requests(&mut self, workspace: &WorkspaceState) {
