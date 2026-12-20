@@ -461,6 +461,18 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 requires_session_authority = false;
             }
             let pid = peer.map(|peer| peer.pid);
+            let confinement =
+                peer.map(|peer| crate::daemon::socket_peer_confinement(&reader, peer));
+            let unconfined = match confinement {
+                Some(crate::daemon::Confinement::Unconfined) => true,
+                Some(crate::daemon::Confinement::Confined(reason)) => {
+                    if requires_session_authority {
+                        tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
+                    }
+                    false
+                }
+                None => false,
+            };
             #[cfg(feature = "development")]
             {
                 fixture_peer = pid;
@@ -470,6 +482,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     client_id,
                     pid,
                     requires_session_authority,
+                    unconfined,
                     presenter,
                 );
             }
@@ -2108,27 +2121,35 @@ pub(in crate::host) fn process_wire_request(
         None => (None, Some(gate.shared())),
     };
     let mut sandbox_approval = None;
-    if let super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) =
-        admission(&request, || {
-            admit_shared_request_or_challenge(host, client_id, &request)
-        })?
-    {
-        // Release control admission while waiting on the person so shutdown,
-        // updates, and unrelated requests proceed unimpeded.
-        drop(shared.take());
-        await_sandbox_approval(host, client_id, stream, challenge)?;
-        shared = Some(if terminal_io_request(&request) {
-            gate.terminal_io()
-        } else {
-            gate.shared()
-        });
-        if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-            return Err(WireFailure::Abandoned);
+    match admission(&request, || {
+        admit_shared_request_or_challenge(host, client_id, &request)
+    })? {
+        super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
+        super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
+            // The calling process was proved unconfined outside its provider's
+            // sandbox (for example, after provider-side escalation). Mint a
+            // single-connection approval token so a browser CDP endpoint
+            // stays admitted across the 1-second recheck while the session lives.
+            sandbox_approval = Some(uuid::Uuid::new_v4());
         }
-        admission(&request, || {
-            admit_shared_request_after_sandbox_approval(host, client_id, &request)
-        })?;
-        sandbox_approval = Some(uuid::Uuid::new_v4());
+        super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) => {
+            // Release control admission while waiting on the person so shutdown,
+            // updates, and unrelated requests proceed unimpeded.
+            drop(shared.take());
+            await_sandbox_approval(host, client_id, stream, challenge)?;
+            shared = Some(if terminal_io_request(&request) {
+                gate.terminal_io()
+            } else {
+                gate.shared()
+            });
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admission(&request, || {
+                admit_shared_request_after_sandbox_approval(host, client_id, &request)
+            })?;
+            sandbox_approval = Some(uuid::Uuid::new_v4());
+        }
     }
     if let ClientRequest::Agent {
         authority,

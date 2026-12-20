@@ -339,16 +339,22 @@ or asked the person about, the `cagents` command that asks for it, so any
 session no sandbox confines may do them, whatever its mode: Claude and Oh My
 Pi modes, Muse launched with `--disable-sandbox` or `--yolo`, an Antigravity
 session without a sandbox, and Codex with `danger-full-access`. The terminal or
-browser runs outside any sandbox, so a session a sandbox confines is refused,
-naming it: Codex with `read-only` or `workspace-write`, Muse in any mode
+browser runs outside any sandbox, so a session a sandbox confines normally asks
+the person to approve each request in cagents (showing what would start, type,
+or open) and refuses with the sandbox named when denied or when no live chat
+pane can prompt: Codex with `read-only` or `workspace-write`, Muse in any mode
 otherwise, since its sandbox is on by default, and Antigravity with
-`--sandbox` or `enableTerminalSandbox` in its account settings. So is one that
-may be confined, which cagents can't rule out: a Codex or Antigravity session
-in a mode cagents can't confirm, an Antigravity session whose settings it
-can't read, a Muse terminal whose wrapper script adds the switch out of
-cagents' sight, or a plain shell or other program cagents doesn't recognise.
-Ask the person to start the terminal or open the page, or use `cagents agent
-spawn` for a task within the mode.
+`--sandbox` or `enableTerminalSandbox` in its account settings. On Linux, when
+a known provider has already escalated a command out of its sandbox after the
+person approved it there, cagents compares the calling process's kernel
+confinement state (via `SO_PEERPIDFD`, `NoNewPrivs`, seccomp, capabilities,
+namespaces, filesystem root, and LSM labels) against the daemon's own
+unconfined state and admits the escalated request without prompting a second
+time; any uncertainty fails closed back to cagents' own prompt. A session whose
+provider cagents cannot recognise—such as a plain shell or detached program
+outside the person's own shell—never bypasses its refusal via confinement
+detection. Ask the person to start the terminal or open the page, or use
+`cagents agent spawn` for a task within the mode.
 
 What the terminal runs is a child of the session, since its commands and the
 `cagents` requests made from it count as its launch's mode. A provider CLI
@@ -498,7 +504,9 @@ An agent drives its panes over the Chrome DevTools Protocol.
 `cagents browser endpoint` prints a loopback WebSocket URL for a CDP client,
 as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL is
 good for one connection within a minute of minting, and needs a session
-no sandbox confines; one that comes to run in a sandbox, as a Codex
+no sandbox confines—or a one-connection approval from the person (or, on Linux,
+a known-provider command proved unconfined outside its sandbox); an unsandboxed
+session that comes to run in a sandbox, as a Codex
 conversation moved to `workspace-write`, loses its open connections. The daemon serves it on 127.0.0.1, takes connections only from
 its own user's processes, and refuses one that names a web origin, so
 neither a page nor another user on the machine can reach it.

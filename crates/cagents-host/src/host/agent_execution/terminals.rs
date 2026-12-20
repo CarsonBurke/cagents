@@ -590,6 +590,11 @@ const RELAY_REFUSAL: &str =
 /// Result of checking a request's authority when sandbox prompts are allowed.
 pub(in crate::host) enum AdmissionOutcome {
     Admitted,
+    /// A sandboxed known-provider session's calling process was proved by the
+    /// kernel to run outside OS confinement (e.g. after provider-side
+    /// escalation). Admitted without a second cagents prompt, carrying a
+    /// one-connection browser approval token when requesting `Browser::Endpoint`.
+    AdmittedOutsideSandbox,
     NeedsSandboxApproval(SandboxChallenge),
 }
 
@@ -1010,7 +1015,10 @@ fn require_full_terminal_access(
 }
 
 enum OwnWorkCheck {
-    Admitted(Option<Ceiling>),
+    Admitted {
+        ceiling: Option<Ceiling>,
+        outside_sandbox: bool,
+    },
     Sandboxed {
         ceiling: Option<Ceiling>,
         session: Option<TerminalId>,
@@ -1022,7 +1030,7 @@ enum OwnWorkCheck {
 impl OwnWorkCheck {
     fn ceiling(&self) -> Option<&Ceiling> {
         match self {
-            Self::Admitted(ceiling) | Self::Sandboxed { ceiling, .. } => ceiling.as_ref(),
+            Self::Admitted { ceiling, .. } | Self::Sandboxed { ceiling, .. } => ceiling.as_ref(),
         }
     }
 
@@ -1036,7 +1044,14 @@ impl OwnWorkCheck {
             -> Result<super::super::sandbox_approvals::SandboxRequest, ProtocolError>,
     ) -> Result<AdmissionOutcome, ProtocolError> {
         match self {
-            Self::Admitted(_) => Ok(AdmissionOutcome::Admitted),
+            Self::Admitted {
+                outside_sandbox: false,
+                ..
+            } => Ok(AdmissionOutcome::Admitted),
+            Self::Admitted {
+                outside_sandbox: true,
+                ..
+            } => Ok(AdmissionOutcome::AdmittedOutsideSandbox),
             Self::Sandboxed {
                 session,
                 sandbox,
@@ -1084,14 +1099,39 @@ fn check_own_work(
     if super::super::device_trust::is_peer_capability(&authority) {
         require_full_terminal_access(host, client_id, || PEER_OWN_WORK.into())?;
         return super::caller_ceiling(host, &authority)
-            .map(OwnWorkCheck::Admitted)
+            .map(|ceiling| OwnWorkCheck::Admitted {
+                ceiling,
+                outside_sandbox: false,
+            })
             .map_err(denied);
     }
     let (_, session) = super::caller(host, &authority).map_err(denied)?;
     let ceiling = super::caller_ceiling(host, &authority).map_err(denied)?;
     match ceiling.as_ref().and_then(Ceiling::sandbox) {
-        None => Ok(OwnWorkCheck::Admitted(ceiling)),
-        Some(_) if matches!(mode, OwnWorkMode::Approved) => Ok(OwnWorkCheck::Admitted(ceiling)),
+        None => Ok(OwnWorkCheck::Admitted {
+            ceiling,
+            outside_sandbox: false,
+        }),
+        Some(_) if matches!(mode, OwnWorkMode::Approved) => Ok(OwnWorkCheck::Admitted {
+            ceiling,
+            outside_sandbox: true,
+        }),
+        Some(_)
+            if ceiling
+                .as_ref()
+                .is_some_and(Ceiling::allows_unconfined_bypass)
+                && host.client_standing().peer_unconfined(client_id) =>
+        {
+            tracing::debug!(
+                client_id,
+                ?session,
+                "admitting own work from unconfined peer outside known-provider sandbox"
+            );
+            Ok(OwnWorkCheck::Admitted {
+                ceiling,
+                outside_sandbox: true,
+            })
+        }
         Some(sandbox) => {
             let message = refusal(&sandbox);
             match mode {

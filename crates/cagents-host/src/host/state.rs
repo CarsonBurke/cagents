@@ -1375,6 +1375,8 @@ enum PublicationSource {
 pub(in crate::host) struct ClientPeer {
     pid: Option<u32>,
     requires_session_authority: bool,
+    /// Whether the kernel proved this peer runs outside OS confinement on Linux.
+    unconfined: bool,
     /// What the daemon saw of the peer's process inside a terminal.
     presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
 }
@@ -1424,6 +1426,7 @@ impl SharedClientStanding {
         client: ClientId,
         pid: Option<u32>,
         requires_session_authority: bool,
+        unconfined: bool,
         presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
     ) {
         self.lock().peers.insert(
@@ -1431,6 +1434,7 @@ impl SharedClientStanding {
             ClientPeer {
                 pid,
                 requires_session_authority,
+                unconfined,
                 presenter,
             },
         );
@@ -1471,6 +1475,31 @@ impl SharedClientStanding {
             .peers
             .get(&client)
             .is_some_and(|peer| peer.requires_session_authority)
+    }
+
+    pub(in crate::host) fn peer_unconfined(&self, client: ClientId) -> bool {
+        self.lock()
+            .peers
+            .get(&client)
+            .is_some_and(|peer| peer.unconfined)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn set_peer_unconfined(&self, client: ClientId, unconfined: bool) {
+        let mut standing = self.lock();
+        if let Some(peer) = standing.peers.get_mut(&client) {
+            peer.unconfined = unconfined;
+        } else {
+            standing.peers.insert(
+                client,
+                ClientPeer {
+                    pid: None,
+                    requires_session_authority: false,
+                    unconfined,
+                    presenter: None,
+                },
+            );
+        }
     }
 
     pub(in crate::host) fn acting_for(
@@ -2096,8 +2125,13 @@ impl HostState {
         presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
     ) {
         if self.clients.contains_key(&client) {
-            self.client_standing
-                .record_peer(client, pid, requires_session_authority, presenter);
+            self.client_standing.record_peer(
+                client,
+                pid,
+                requires_session_authority,
+                false,
+                presenter,
+            );
         }
     }
 

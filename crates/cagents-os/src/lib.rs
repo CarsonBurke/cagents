@@ -20,6 +20,8 @@ pub mod fs_safety;
 pub mod fs_watch;
 pub mod git_marker;
 pub mod instance_identity;
+#[cfg(feature = "host")]
+pub mod peer_confinement;
 pub mod pinned_process;
 pub mod process;
 pub mod recovery_authority;

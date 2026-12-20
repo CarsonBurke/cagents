@@ -5102,7 +5102,7 @@ fn request_gates_and_handshake_metadata_do_not_block_on_host_mutex() {
         assert!(worker_host.watchers().contains_client(1));
         worker_host
             .client_standing()
-            .record_peer(1, Some(42), false, None);
+            .record_peer(1, Some(42), false, false, None);
         assert_eq!(worker_host.client_standing().peer_pid(1), Some(42));
         assert!(crate::host::client::ensure_control_open(&worker_host).is_ok());
         assert!(

@@ -794,3 +794,306 @@ fn sandbox_preflight_refuses_invalid_and_cross_session_requests_without_promptin
         },
     );
 }
+
+#[test]
+fn unconfined_known_provider_peer_admits_own_work_without_prompt_while_preserving_tier_and_cdp_recheck()
+ {
+    if isolated(
+        "host::agent_execution::tests::sandbox_approval::unconfined_known_provider_peer_admits_own_work_without_prompt_while_preserving_tier_and_cdp_recheck",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, chat_id, project, _submit, _authority, window, agent) = sandboxed_chat_fixture();
+    host.client_standing().set_peer_unconfined(agent, true);
+
+    // 1. Spawn a plain shell: admitted immediately with no cagents prompt.
+    let spawn_session = shell_session(&project);
+    let spawn_id = spawn_session.id;
+    process_request(
+        &host,
+        agent,
+        ClientRequest::Spawn {
+            session: spawn_session,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .expect("unconfined known-provider peer must be admitted without prompting");
+    assert!(!host.services().sandbox_approvals().has_pending(chat_id));
+
+    // 2. Typing into the started terminal is admitted without prompting.
+    process_request(
+        &host,
+        agent,
+        ClientRequest::Input {
+            terminal_id: spawn_id,
+            bytes: b"echo ok\r".to_vec(),
+        },
+    )
+    .expect("unconfined known-provider peer must be allowed to type into started terminal");
+    assert!(!host.services().sandbox_approvals().has_pending(chat_id));
+
+    // 3. Tier enforcement (`ceiling.terminal_child`) is NEVER bypassed by
+    //    unconfined peer detection.
+    let claude = project.join("bin/claude");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(&claude, "#!/bin/sh\nexec cat\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut escalated = shell_session(&project);
+    escalated.launch.program = claude.display().to_string();
+    escalated.launch.arguments = vec!["--dangerously-skip-permissions".into()];
+    let child_err = process_request(
+        &host,
+        agent,
+        ClientRequest::Spawn {
+            session: escalated,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(child_err.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        child_err.message.contains("bypassPermissions"),
+        "{}",
+        child_err.message
+    );
+
+    // 4. `Control::Own` (typing into own session) and `Access::Shared` (acting
+    //    on an unrelated terminal) stay refused even for an unconfined peer.
+    let own_err = process_request(
+        &host,
+        agent,
+        ClientRequest::Input {
+            terminal_id: chat_id,
+            bytes: b"y\r".to_vec(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(own_err.code, ProtocolErrorCode::PermissionDenied);
+
+    let person_shell = shell_session(&project);
+    let person_shell_id = person_shell.id;
+    process_request(
+        &host,
+        window,
+        ClientRequest::Spawn {
+            session: person_shell,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap();
+    let shared_err = process_request(
+        &host,
+        agent,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: person_shell_id,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(shared_err.code, ProtocolErrorCode::PermissionDenied);
+    let _ = process_request(
+        &host,
+        window,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: person_shell_id,
+        },
+    );
+
+    // 5. `Browser::Open` is admitted without prompting for allowed URLs, while
+    //    disallowed schemes (e.g. `javascript:`) remain rejected.
+    let bad_url_err = process_request(
+        &host,
+        agent,
+        ClientRequest::Browser(BrowserRequest::Open {
+            url: Some("javascript:alert(1)".parse().unwrap()),
+            operation: uuid::Uuid::new_v4(),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_url_err.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!host.services().sandbox_approvals().has_pending(chat_id));
+
+    // 6. On Linux, `Browser::Endpoint` is admitted without prompting AND mints
+    //    a one-connection `approval: Some(_)` grant so the 1s CDP recheck
+    //    keeps the escalated connection alive while the session lives.
+    #[cfg(target_os = "linux")]
+    {
+        let (reply, _, _) = process_request(
+            &host,
+            agent,
+            ClientRequest::Browser(BrowserRequest::Endpoint),
+        )
+        .expect("unconfined known-provider peer must receive CDP endpoint without prompting");
+        assert!(!host.services().sandbox_approvals().has_pending(chat_id));
+        let ServerResponse::Browser(BrowserReply::Endpoint(url)) = reply else {
+            panic!("expected endpoint URL, got {reply:?}");
+        };
+        assert!(url.starts_with("ws://127.0.0.1:"), "{url}");
+
+        let bridge = host
+            .services()
+            .browser_cdp()
+            .expect("CDP bridge must be started");
+        let grants = bridge.pending_grants();
+        assert_eq!(grants.len(), 1, "expected one pending CDP grant");
+        let grant = grants[0];
+        assert!(
+            matches!(
+                grant,
+                crate::host::browser_cdp::Grant::Lineage {
+                    lineage,
+                    session: Some(session),
+                    approval: Some(_),
+                } if lineage == Lineage(chat_id) && session == chat_id
+            ),
+            "expected approved lineage grant for escalated endpoint, got {grant:?}"
+        );
+        assert!(
+            bridge.may_drive(&host, grant),
+            "escalated CDP grant must survive 1s approval recheck"
+        );
+        bridge.forget_approved_grant(grant);
+        assert!(
+            !bridge.may_drive(&host, grant),
+            "forgetting the one-connection grant must revoke it"
+        );
+    }
+
+    // 7. A plain-shell child terminal started by a sandboxed known-provider
+    //    session must NOT bypass sandbox prompts via unconfined peer detection
+    //    (its `Presenter` has no provider agent running inside it).
+    const CHILD_SHELL_CLIENT: u64 = 9;
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(CHILD_SHELL_CLIENT);
+    }
+    let mut child_shell_authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(spawn_id)
+        .expect("spawned child shell must have a session authority");
+    let child_presenter = Arc::new(crate::agent_execution::Presenter {
+        terminal: spawn_id,
+        person: false,
+        root_is_agent: false,
+        agents: Vec::new(),
+    });
+    child_shell_authority.presented_by(Arc::clone(&child_presenter));
+    host.client_standing()
+        .record_peer(CHILD_SHELL_CLIENT, None, true, true, Some(child_presenter));
+    process_request(
+        &host,
+        CHILD_SHELL_CLIENT,
+        ClientRequest::Authenticate {
+            authority: child_shell_authority,
+        },
+    )
+    .unwrap();
+    let nested_session = shell_session(&project);
+    let child_shell_err = process_request(
+        &host,
+        CHILD_SHELL_CLIENT,
+        ClientRequest::Spawn {
+            session: nested_session,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(child_shell_err.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        child_shell_err
+            .message
+            .contains("inside Claude Code's sandbox"),
+        "expected inherited Claude sandbox refusal via without_provider_escalation, got: {}",
+        child_shell_err.message
+    );
+
+    let _ = process_request(
+        &host,
+        window,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: spawn_id,
+        },
+    );
+}
+
+#[test]
+fn unconfined_peer_does_not_bypass_unknown_provider_ceiling() {
+    if isolated(
+        "host::agent_execution::tests::sandbox_approval::unconfined_peer_does_not_bypass_unknown_provider_ceiling",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _request, path) = fixture();
+    let project = path.parent().unwrap().to_path_buf();
+
+    const WINDOW: u64 = 1;
+    const UNKNOWN_CLIENT: u64 = 2;
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(WINDOW);
+        state.register_client(UNKNOWN_CLIENT);
+    }
+
+    // Spawn a plain shell terminal (not a recognised provider) so its lineage
+    // ceiling is `Ceiling::unknown()` (`provider: None`).
+    let unknown_session = shell_session(&project);
+    let unknown_id = unknown_session.id;
+    process_request(
+        &host,
+        WINDOW,
+        ClientRequest::Spawn {
+            session: unknown_session,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap();
+    let authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(unknown_id)
+        .expect("spawned terminal must have a session authority");
+    process_request(
+        &host,
+        UNKNOWN_CLIENT,
+        ClientRequest::Authenticate { authority },
+    )
+    .unwrap();
+
+    // Even if the OS peer is unconfined, `Ceiling::unknown()` (`provider: None`)
+    // must stay fail-closed and never bypass the sandbox guard.
+    host.client_standing()
+        .set_peer_unconfined(UNKNOWN_CLIENT, true);
+    let err = process_request(
+        &host,
+        UNKNOWN_CLIENT,
+        ClientRequest::Spawn {
+            session: shell_session(&project),
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        err.message.contains("doesn't recognise"),
+        "expected unknown-program sandbox refusal, got: {}",
+        err.message
+    );
+
+    let _ = process_request(
+        &host,
+        WINDOW,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: unknown_id,
+        },
+    );
+}

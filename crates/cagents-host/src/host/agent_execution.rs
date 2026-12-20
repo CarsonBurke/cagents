@@ -276,6 +276,12 @@ fn session_ceiling(
                     Some(starter) => root.within(starter),
                     None => root,
                 })
+            } else if presenter.agents.is_empty() {
+                // A plain shell or non-provider program running in a terminal
+                // started by a sandboxed agent is not a known provider
+                // escalating a single command; preserve the starter's tier and
+                // sandbox, but disable unconfined-peer sandbox bypass.
+                starter.map(Ceiling::without_provider_escalation)
             } else {
                 starter
             };

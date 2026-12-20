@@ -299,6 +299,11 @@ impl Bridge {
         self.authorities.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::host) fn pending_grants(&self) -> Vec<Grant> {
+        self.service.pending_grants().into_iter().collect()
+    }
+
     /// Forgets a one-connection sandbox approval once its connection closes or
     /// fails to attach.
     pub(in crate::host) fn forget_approved_grant(&self, grant: Grant) {
