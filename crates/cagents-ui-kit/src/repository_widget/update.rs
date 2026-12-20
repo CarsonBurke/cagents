@@ -1588,11 +1588,15 @@ impl RepositoryRuntime {
                 // top visible source line (#7819); entering Preview from Diff
                 // keeps Preview's own retained viewport.
                 let scroll = if preview && was_edit {
-                    if let Some(aligned) = self.align_preview_to_editor(card) {
-                        // Reset retained preview offset so aligning to the top
-                        // (y = 0.0, which TrackScroll does not report) never
-                        // falls back to a stale pre-Edit scroll offset.
-                        self.viewports.preview = 0.0;
+                    if let Some((aligned, at_top)) = self.align_preview_to_editor(card) {
+                        if at_top {
+                            // Aligning to the top (y = 0.0) produces no delta
+                            // on a freshly mounted Preview; clear any stale
+                            // pre-Edit offset so viewports.preview,
+                            // restore_visible_scroll(), and preview_scroll()
+                            // all agree on 0.0.
+                            self.viewports.preview = 0.0;
+                        }
                         aligned
                     } else {
                         self.restore_visible_scroll()

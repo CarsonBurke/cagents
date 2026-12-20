@@ -16391,3 +16391,124 @@ fn preview_at_and_restore_find_preserve_scroll_and_caret_without_clobbering() {
     assert_eq!(code_runtime.find_total, 80);
     assert_eq!(code_runtime.find_index, 50);
 }
+
+#[test]
+fn preview_alignment_and_fragment_transitions_keep_scroll_state_consistent() {
+    let card = CardId::new();
+    let text = (0..60)
+        .map(|i| format!("## Section {i}\n\nParagraph content for section {i}.\n\n"))
+        .collect::<String>();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", &text);
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+    }
+    if let Some(selected) = &mut runtime.selected {
+        selected.unstaged = true;
+    }
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", &text))),
+    );
+
+    // 1. Preview (520.0) -> Edit at line 0 -> Preview aligned to top clears
+    //    viewports.preview so repeated Preview, Diff roundtrip, and
+    //    restore_visible_scroll() all stay at 0.0.
+    drop(runtime.preview_at(card, 520.0));
+    assert_eq!(runtime.preview_scroll(), Some(520.0));
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    runtime.viewports.editor.line = 0;
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, 0.0);
+    assert_eq!(runtime.preview_scroll(), None);
+
+    // Repeated ApplyMarkdownMode { preview: true } keeps 0.0.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, 0.0);
+    assert_eq!(runtime.preview_scroll(), None);
+
+    // Preview -> Diff -> Preview keeps 0.0.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, 0.0);
+    assert_eq!(runtime.preview_scroll(), None);
+
+    // 2. Edit (lower line) -> Preview: executing programmatic scroll_to_item_fraction
+    //    via operate() BEFORE the first TrackScroll::update immediately records
+    //    preview_scroll_seen without setting preview_user_scrolled.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    runtime.viewports.editor.line = 120;
+    let align_task = runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    });
+    assert!(align_task.units() > 0);
+    let renderer = headless_renderer();
+    let bounds = iced::Size::new(600.0, 260.0);
+    let mut element = editor_surface(card, &runtime, TabFocus::default());
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds),
+    );
+    use cosmic::iced::futures::Stream as _;
+    let operation: Task<RepositoryAction> = iced::widget::scrollable::scroll_to(
+        runtime.preview_scroll_id.clone(),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(360.0),
+        },
+    );
+    // Execute programmatic scroll_to via TrackScroll::operate before any update().
+    if let Some(mut stream) = iced::runtime::task::into_stream(operation) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        while let std::task::Poll::Ready(Some(action)) =
+            std::pin::Pin::new(&mut stream).poll_next(&mut cx)
+        {
+            if let iced::runtime::Action::Widget(mut op) = action {
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    op.as_mut(),
+                );
+            }
+        }
+    }
+    assert_eq!(runtime.preview_scroll_seen.get(), Some(360.0));
+    assert_eq!(runtime.preview_scroll(), Some(360.0));
+    assert!(
+        !runtime.preview_user_scrolled.get(),
+        "programmatic operate() scroll must not mark preview_user_scrolled"
+    );
+    drop(element);
+
+    // 3. Direct non-matching preview_fragment from Edit restores retained scroll
+    //    so the UI and preview_scroll() stay synchronized.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.viewports.preview, 360.0);
+    let missing_task = runtime.preview_fragment(card, "no-such-heading");
+    assert!(
+        missing_task.units() > 0,
+        "entering Preview from Edit on a non-matching fragment must restore retained scroll"
+    );
+    assert_eq!(runtime.preview_scroll(), Some(360.0));
+}

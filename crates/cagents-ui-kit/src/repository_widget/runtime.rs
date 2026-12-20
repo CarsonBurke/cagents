@@ -3282,19 +3282,30 @@ impl RepositoryRuntime {
             return Task::none();
         }
         document.sync_markdown(self.syntax_theme);
+        let was_preview = self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview;
         let target_heading =
             crate::markdown_links::heading_index(&document.markdown_items, fragment);
         self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Preview);
-        self.viewports.preview = 0.0;
-        self.preview_scroll_seen.set(None);
-        self.preview_user_scrolled.set(false);
-        self.pending_preview_scroll = None;
-        let scroll = target_heading.map_or_else(Task::none, |index| {
-            crate::markdown_links::scroll_to_heading(
-                self.preview_scroll_id.clone(),
-                crate::markdown_links::heading_id(card, index),
-            )
-        });
+        let scroll = match target_heading {
+            Some(index) => {
+                if !was_preview {
+                    // Coming from Edit or Diff mounts Preview at y = 0; clear
+                    // any stale retained offset so jumping to a heading at y = 0
+                    // reports 0 while TrackScroll::operate records non-zero jumps.
+                    self.viewports.preview = 0.0;
+                    self.preview_scroll_seen.set(None);
+                }
+                self.preview_user_scrolled.set(false);
+                self.pending_preview_scroll = None;
+                crate::markdown_links::scroll_to_heading(
+                    self.preview_scroll_id.clone(),
+                    crate::markdown_links::heading_id(card, index),
+                )
+            }
+            None if !was_preview => self.restore_visible_scroll(),
+            None => Task::none(),
+        };
         Task::batch([scroll, self.diagram_task(card)])
     }
 

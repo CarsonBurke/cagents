@@ -1379,9 +1379,24 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
+        let mut before = FirstScrollable::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut before);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
+        let mut after = FirstScrollable::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut after);
+        if let (Some((before_y, _)), Some((after_y, _))) = (before.0, after.0)
+            && before_y != after_y
+        {
+            let state = tree.state.downcast_mut::<TrackScrollState>();
+            state.last_offset = Some(after_y);
+            self.seen.set_scroll_y(after_y);
+        }
     }
     fn update(
         &mut self,
