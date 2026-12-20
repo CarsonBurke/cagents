@@ -2058,14 +2058,29 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
     assert!(early.failed.is_empty() && !early.settling);
     assert_eq!(reused(), Some(first.agent), "not idle long enough yet");
 
-    let late = service::retire_expired_reuse(
-        &host,
-        &registry(&host).unwrap(),
-        Some(automation.id),
-        expires,
-    )
-    .unwrap();
-    assert!(late.failed.is_empty(), "{:?}", late.failed);
+    // Trailing turn output (such as final usage) can advance an idle actor's
+    // generation between the snapshot and `try_close_if_idle_for_resume`,
+    // returning `settling = true` so the broker retries shortly. Retry here
+    // just as `reconcile_settled` does.
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    let late = loop {
+        let late = service::retire_expired_reuse(
+            &host,
+            &registry(&host).unwrap(),
+            Some(automation.id),
+            expires,
+        )
+        .unwrap();
+        assert!(late.failed.is_empty(), "{:?}", late.failed);
+        if !late.settling {
+            break late;
+        }
+        assert!(
+            Instant::now() < hang_guard,
+            "expired reuse agent stayed settling"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(late.next, None);
     assert_eq!(reused(), None);
     {
