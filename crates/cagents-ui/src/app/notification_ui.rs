@@ -250,6 +250,10 @@ impl State {
     pub(super) fn has_bound_host(&self) -> bool {
         self.host.is_some()
     }
+
+    pub(super) fn bound_host(&self) -> Option<&HostSessionProof> {
+        self.host.as_ref()
+    }
 }
 
 impl Default for State {

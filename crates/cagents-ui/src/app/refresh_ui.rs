@@ -942,6 +942,9 @@ impl Cagents {
         self.refresh_ui.focused = focused;
         let now_watching = self.refresh_ui.watching();
         let regained_watching = now_watching && !was_watching;
+        if !now_watching {
+            self.work_ui.watch_detached();
+        }
         crate::ui_controls::animate_activity(now_watching);
         let mut tasks = Vec::new();
         if !focused {
@@ -971,6 +974,9 @@ impl Cagents {
         let was_watching = self.refresh_ui.watching();
         self.refresh_ui.occluded = Some(occluded);
         let now_watching = self.refresh_ui.watching();
+        if !now_watching {
+            self.work_ui.watch_detached();
+        }
         crate::ui_controls::animate_activity(now_watching);
         if now_watching && !was_watching {
             self.catch_up_watching()

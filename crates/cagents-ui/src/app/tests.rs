@@ -9361,9 +9361,9 @@ fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     // button says, so Find opens nothing.
     find(&mut app);
     assert!(!app.work_ui.filter_shown());
-    let pane = app.work_ui.pane();
+    let generation = app.work_ui.watch_generation();
     drop(app.update(Message::WorkUi(crate::work_ui::Action::Watched(
-        pane,
+        generation,
         crate::work_ui::Watch::Board {
             version: crate::work_ui::BoardVersion {
                 daemon: Arc::new(HostSessionProof {

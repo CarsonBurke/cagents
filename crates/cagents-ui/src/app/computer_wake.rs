@@ -79,6 +79,11 @@ impl Cagents {
         if crate::device::is_remote() {
             self.device_ui.probe.returned(now);
         }
+        // Sleep can silently sever an idle board-watch socket or pause a
+        // backoff wait; replace the watch immediately if the board is visible.
+        if self.work_board_watched() {
+            self.work_ui.reconnect();
+        }
         let chats = self.chat_computer_woke(now);
         Task::batch([
             chats,

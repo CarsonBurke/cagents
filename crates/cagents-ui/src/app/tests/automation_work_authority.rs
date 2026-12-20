@@ -364,7 +364,7 @@ fn start(app: &mut Cagents, operation: Operation) -> Task<Message> {
         }
         Operation::Pin { .. } => {
             drop(app.update_work_ui(crate::work_ui::Action::Watched(
-                app.work_ui.pane(),
+                app.work_ui.watch_generation(),
                 crate::work_ui::Watch::Board {
                     version: crate::work_ui::BoardVersion {
                         daemon: Arc::new(proof()),

@@ -102,7 +102,7 @@ fn version(revision: u64) -> BoardVersion {
 
 fn watched(state: &mut State, revision: u64, board: Arc<Board>) {
     state.update(Action::Watched(
-        state.pane(),
+        state.watch_generation(),
         Watch::Board {
             version: version(revision),
             board,
@@ -113,7 +113,7 @@ fn watched(state: &mut State, revision: u64, board: Arc<Board>) {
 
 fn connected(state: &mut State, revision: u64, board: Arc<Board>) {
     state.update(Action::Watched(
-        state.pane(),
+        state.watch_generation(),
         Watch::Board {
             version: version(revision),
             board,
@@ -396,7 +396,7 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
     let mut state = State::default();
     connected(&mut state, 1, rate_limited(16));
     state.update(Action::Watched(
-        state.pane(),
+        state.watch_generation(),
         Watch::Lost("the daemon closed the socket".into()),
     ));
     let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
@@ -416,7 +416,7 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
             .unwrap_or_else(|| panic!("{wanted} is drawn: {laid_out:?}"))
             .1
     };
-    for fixed in ["16 cards", "Disconnected, retrying", "· 16 projects"] {
+    for fixed in ["16 cards", "· 16 projects"] {
         let fixed = bounds(fixed);
         assert!(
             fixed.width > 0.0 && fixed.x + fixed.width <= 400.0,
@@ -427,6 +427,25 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
     let summary = bounds(&format!("Pull requests may be out of date: {RATE_LIMIT}"));
     assert!(summary.width > 0.0, "{laid_out:?}");
     assert!(bounds("The daemon did not save the pin").width > 0.0);
+
+    // Disconnection is shown as a dedicated stale notice beneath the status row
+    // so it keeps full width and Try again without crowding the count.
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let health = crate::daemon_health::State::default();
+    let header_texts: Vec<String> = self::laid_out(state.header(false, &shortcuts, &health), 400.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert!(
+        header_texts
+            .iter()
+            .any(|text| text.contains("the daemon closed the socket")),
+        "stale notice should surface the disconnect reason: {header_texts:?}"
+    );
+    assert!(
+        header_texts.iter().any(|text| text == "Try again"),
+        "stale notice should offer Try again: {header_texts:?}"
+    );
 }
 
 #[test]
@@ -477,7 +496,7 @@ fn an_older_board_never_replaces_a_newer_one() {
     let mut restarted = version(1);
     Arc::make_mut(&mut restarted.daemon).host_incarnation = "new daemon".into();
     state.update(Action::Watched(
-        state.pane(),
+        state.watch_generation(),
         Watch::Board {
             version: restarted,
             board: board(vec![item("restarted", "cagents")]),
@@ -532,8 +551,9 @@ fn scope_and_query_filter_cards_and_a_closed_project_leaves_scope() {
 /// Each focusable control the header lays out `width` wide, by id.
 fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle> {
     let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let health = crate::daemon_health::State::Responsive;
     crate::ui_controls::accessibility_probe::focusable_bounds(
-        state.header(&shortcuts),
+        state.header(false, &shortcuts, &health),
         width,
         &[FILTER_ID, FILTER_TOGGLE_ID, SCOPE_CONTROL_ID],
     )
@@ -641,8 +661,9 @@ fn every_toolbar_control_stays_whole_inside_a_narrow_pane() {
     let mut state = State::default();
     watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
     let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let health = crate::daemon_health::State::Responsive;
     let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
-        || state.header(&shortcuts),
+        || state.header(false, &shortcuts, &health),
         1600.0,
         &[720.0, 360.0, 285.0],
     );
@@ -944,6 +965,7 @@ fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
     let original = board(vec![a.clone(), b.clone()]);
     connected(&mut state, 1, original.clone());
     let pane = state.pane();
+    let generation = state.watch_generation();
     a.worktree.as_mut().unwrap().path = "/repos/replacement".into();
     watched(&mut state, 2, board(vec![a, b.clone()]));
     assert!(
@@ -962,7 +984,7 @@ fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
     state.reset();
     connected(&mut state, 1, board(vec![b]));
     state.update(Action::Watched(
-        pane,
+        generation,
         Watch::Board {
             version: version(100),
             board: original,
@@ -1746,8 +1768,9 @@ fn board_frame_workload() {
             let mut stages = [Duration::ZERO; 2];
             for frame in 0..WARMUP + FRAMES {
                 let clock = Instant::now();
+                let health = crate::daemon_health::State::default();
                 let mut ui = UserInterface::build(
-                    state.view(&shortcuts),
+                    state.view(false, &shortcuts, &health),
                     SCREEN,
                     std::mem::replace(&mut cache, Cache::new()),
                     &mut renderer,
@@ -1770,7 +1793,8 @@ fn board_frame_workload() {
             }
             let [build, draw] = stages.map(|stage| millis(stage) / FRAMES as f64);
 
-            let view = state.view(&shortcuts);
+            let health = crate::daemon_health::State::default();
+            let view = state.view(false, &shortcuts, &health);
             let mut ui = UserInterface::build(view, SCREEN, cache, &mut renderer);
             let cursor = iced::mouse::Cursor::Available(pointer);
             ui.draw(&mut renderer, &theme, &style, cursor);
@@ -1873,8 +1897,9 @@ fn the_wheel_scrolls_the_lane_under_the_pointer_when_the_board_scrolls_sideways(
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     // Too narrow for every lane, so the board scrolls sideways.
+    let health = crate::daemon_health::State::default();
     let mut ui = UserInterface::build(
-        state.view(&shortcuts),
+        state.view(false, &shortcuts, &health),
         iced::Size::new(1000.0, 700.0),
         Cache::new(),
         &mut renderer,
@@ -1959,4 +1984,129 @@ fn dismissing_a_popover_returns_to_what_opened_it() {
         assert_eq!(opener, card.control_id(role));
         dismissed(&mut state, opener);
     }
+}
+
+#[test]
+fn failed_and_stale_work_board_defer_to_daemon_health_outage_and_offer_retry_otherwise() {
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let healthy = crate::daemon_health::State::Responsive;
+    let outage = crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::UNIX_EPOCH,
+    };
+    let transport_error = "Couldn't view Work.\nI/O error while transferring IPC frame: Connection reset by peer (os error 104)";
+    let other_error = "Work board snapshot rejected";
+
+    // 1. Empty board failed with a daemon transport error defers to the bottom
+    // daemon banner when daemon_health is unavailable, omitting raw socket
+    // details and a duplicate Try again button.
+    let mut empty = State::default();
+    let generation = empty.watch_generation();
+    empty.update(Action::Watched(
+        generation,
+        Watch::Lost(transport_error.into()),
+    ));
+
+    let outage_texts: Vec<String> = laid_out(empty.waiting(false, &outage), 600.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert!(
+        outage_texts
+            .iter()
+            .any(|text| text.contains("Updates resume automatically once cagents reconnects.")),
+        "{outage_texts:?}"
+    );
+    assert!(
+        !outage_texts.iter().any(|text| text == "Try again"),
+        "outage defers recovery to the daemon banner: {outage_texts:?}"
+    );
+
+    // Non-outage failure shows the error and Try again; clicking Retry bumps
+    // watch_generation, shows "Trying again…", and ignores stale Lost messages
+    // from the dropped previous generation.
+    empty.update(Action::Watched(generation, Watch::Lost(other_error.into())));
+    let failed_texts: Vec<String> = laid_out(empty.waiting(false, &healthy), 600.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert!(failed_texts.iter().any(|text| text.contains(other_error)));
+    assert!(failed_texts.iter().any(|text| text == "Try again"));
+
+    empty.update(Action::Retry);
+    assert_eq!(empty.watch_generation(), generation + 1);
+    let trying_texts: Vec<String> = laid_out(empty.waiting(false, &healthy), 600.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert!(trying_texts.iter().any(|text| text == "Trying again…"));
+
+    // A stale Lost from the previous generation is ignored and does not clear retrying.
+    empty.update(Action::Watched(generation, Watch::Lost("stale EOF".into())));
+    assert!(empty.retrying);
+
+    // A Lost from the new generation clears retrying back to Try again.
+    empty.update(Action::Watched(
+        generation + 1,
+        Watch::Lost(other_error.into()),
+    ));
+    assert!(!empty.retrying);
+
+    // 2. Loaded board preserves all cards on disconnect and shows stale age;
+    // defers to daemon banner on outage, offers Try again otherwise.
+    let mut loaded = State::default();
+    connected(&mut loaded, 1, board(vec![item("fix", "cagents")]));
+    assert!(loaded.last_read_ms.is_some());
+    let loaded_gen = loaded.watch_generation();
+    loaded.update(Action::Watched(
+        loaded_gen,
+        Watch::Lost(transport_error.into()),
+    ));
+    assert!(loaded.board.is_some(), "last good board is preserved");
+
+    let stale_outage: Vec<String> = laid_out(loaded.header(false, &shortcuts, &outage), 700.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert!(
+        stale_outage
+            .iter()
+            .any(|text| text.contains("Showing the Work board last read")),
+        "{stale_outage:?}"
+    );
+    assert!(
+        stale_outage
+            .iter()
+            .any(|text| text.contains("Updates resume once cagents reconnects.")),
+        "{stale_outage:?}"
+    );
+    assert!(!stale_outage.iter().any(|text| text == "Try again"));
+
+    // Modal open blocks Try again action without crashing.
+    loaded.update(Action::Watched(loaded_gen, Watch::Lost(other_error.into())));
+    assert!(matches!(
+        loaded.retry_control(true),
+        crate::live_read::Retry::Blocked
+    ));
+    assert!(matches!(
+        loaded.retry_control(false),
+        crate::live_read::Retry::Ready(Action::Retry)
+    ));
+
+    // Detaching (e.g. hidden/unfocused/asleep) clears watch_live so a failed
+    // reconnect preserves the older last_read_ms instead of resetting it to now.
+    let mut detached = State::default();
+    connected(&mut detached, 1, board(vec![item("fix", "cagents")]));
+    let three_hours_ago = crate::live_read::now_ms().saturating_sub(3 * 60 * 60 * 1_000);
+    detached.last_read_ms = Some(three_hours_ago);
+    detached.watch_detached();
+    let detached_gen = detached.watch_generation();
+    detached.update(Action::Watched(
+        detached_gen,
+        Watch::Lost(other_error.into()),
+    ));
+    assert_eq!(
+        detached.last_read_ms,
+        Some(three_hours_ago),
+        "failed reconnect after detach must preserve the older last_read_ms"
+    );
 }

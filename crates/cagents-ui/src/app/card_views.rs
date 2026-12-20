@@ -653,7 +653,11 @@ impl Cagents {
                 .map(Message::AgentsUi),
             Some(CardRuntime::Work) => self
                 .work_ui
-                .view(&self.settings.keyboard_shortcuts)
+                .view(
+                    self.modal_is_open(),
+                    &self.settings.keyboard_shortcuts,
+                    &self.daemon_health_ui.health,
+                )
                 .map(Message::WorkUi),
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
