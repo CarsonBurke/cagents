@@ -1499,6 +1499,8 @@ impl RepositoryRuntime {
                 }
                 self.retain_viewports();
                 self.preview_scroll_seen.set(None);
+                self.preview_user_scrolled.set(false);
+                self.pending_preview_scroll = None;
                 self.diff_scroll_seen.set(None);
                 self.retain_current_file_history();
                 self.push_lsp_close();
@@ -1586,8 +1588,15 @@ impl RepositoryRuntime {
                 // top visible source line (#7819); entering Preview from Diff
                 // keeps Preview's own retained viewport.
                 let scroll = if preview && was_edit {
-                    self.align_preview_to_editor(card)
-                        .unwrap_or_else(|| self.restore_visible_scroll())
+                    if let Some(aligned) = self.align_preview_to_editor(card) {
+                        // Reset retained preview offset so aligning to the top
+                        // (y = 0.0, which TrackScroll does not report) never
+                        // falls back to a stale pre-Edit scroll offset.
+                        self.viewports.preview = 0.0;
+                        aligned
+                    } else {
+                        self.restore_visible_scroll()
+                    }
                 } else {
                     self.restore_visible_scroll()
                 };
@@ -1628,7 +1637,30 @@ impl RepositoryRuntime {
                 document.diagram_cancel = None;
                 if document.revision == revision {
                     document.diagrams.extend(result);
-                    self.diagram_task(identity.card)
+                    let next = self.diagram_task(identity.card);
+                    let settled = matches!(
+                        &self.document,
+                        DocumentState::Editable(document) if document.diagram_pending.is_none()
+                    );
+                    if settled
+                        && self.preview_surface_visible()
+                        && let Some(target) = self.pending_preview_scroll.take()
+                        && !self.preview_user_scrolled.get()
+                    {
+                        self.viewports.preview = target;
+                        self.preview_scroll_seen.set(None);
+                        return Task::batch([
+                            next,
+                            iced::widget::scrollable::scroll_to(
+                                self.preview_scroll_id.clone(),
+                                iced::widget::scrollable::AbsoluteOffset {
+                                    x: None,
+                                    y: Some(target),
+                                },
+                            ),
+                        ]);
+                    }
+                    next
                 } else {
                     // A superseded worker never bypasses the typing debounce.
                     self.markdown_task(identity.card)
@@ -1650,6 +1682,9 @@ impl RepositoryRuntime {
                     None => {
                         self.language_choices.remove(&key);
                     }
+                }
+                if !document.markdown {
+                    self.pending_preview_scroll = None;
                 }
                 if self.markdown_mode != MarkdownMode::Preview {
                     return Task::none();

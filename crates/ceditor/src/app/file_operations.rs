@@ -566,6 +566,7 @@ impl Editor {
                     .starts_with(&deleted)
             }) {
                 tab.pending_file = None;
+                tab.clear_pending_view();
             }
             let Some(file) = tab
                 .shown_file()

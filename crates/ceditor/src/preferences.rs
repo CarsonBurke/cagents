@@ -48,14 +48,55 @@ pub struct Session {
     pub window: Option<WindowGeometry>,
 }
 
-/// Where a tab's file was left: the caret, selection and scroll, and whether
-/// it showed its rendered preview rather than its text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Maximum UTF-8 byte length of a saved Find query in `session.json`.
+const MAX_SAVED_FIND_BYTES: usize = 4096;
+
+/// Where a tab's file was left: the caret, selection and scroll, whether it
+/// showed its rendered preview (and at what scroll offset), and whether Find
+/// was open (and its query).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TabView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorNavigation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preview: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_scroll: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find: Option<String>,
+}
+
+impl TabView {
+    /// Returns a finite, strictly positive preview scroll offset, or `None`
+    /// for top-of-document (`<= 0.0`) and non-finite values so `NaN` can
+    /// never poison `PartialEq` or serialize as `null`.
+    pub fn sanitize_preview_scroll(offset: f32) -> Option<f32> {
+        (offset.is_finite() && offset > 0.0).then_some(offset)
+    }
+
+    /// Strips control characters (including line breaks and NULs) and caps a
+    /// saved single-line Find query on a UTF-8 char boundary.
+    pub fn sanitize_find_query(query: &str) -> String {
+        let mut out = String::with_capacity(query.len().min(MAX_SAVED_FIND_BYTES));
+        for ch in query.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if out.len() + ch.len_utf8() > MAX_SAVED_FIND_BYTES {
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    pub fn sanitized_preview_scroll(&self) -> Option<f32> {
+        self.preview_scroll.and_then(Self::sanitize_preview_scroll)
+    }
+
+    pub fn sanitized_find(&self) -> Option<String> {
+        self.find.as_deref().map(Self::sanitize_find_query)
+    }
 }
 
 /// The window's logical size, before any maximizing, and whether it was
@@ -257,7 +298,7 @@ impl Session {
                 path: path.clone(),
                 focus: restore_focus && self.active == Some(index),
                 language: self.languages.get(index).copied().flatten(),
-                view: self.views.get(index).copied().flatten(),
+                view: self.views.get(index).cloned().flatten(),
             })
             .collect()
     }
@@ -626,10 +667,14 @@ mod tests {
                         scroll_horizontal: 0.0,
                     }),
                     preview: false,
+                    preview_scroll: None,
+                    find: Some("needle".into()),
                 }),
                 Some(TabView {
                     editor: None,
                     preview: true,
+                    preview_scroll: Some(384.5),
+                    find: Some(String::new()),
                 }),
             ],
             window: Some(WindowGeometry {
@@ -780,12 +825,58 @@ mod tests {
             vec![
                 Some(TabView {
                     editor: None,
-                    preview: true
+                    preview: true,
+                    ..TabView::default()
                 }),
                 None,
                 None
             ]
         );
+        // Corrupt preview_scroll or find types drop only that tab's view.
+        let bad_fields: Session = serde_json::from_str(
+            r#"{"paths":["/a","/b","/c"],"active":0,"views":[{"preview":true,"preview_scroll":482.5,"find":"needle"},{"preview":true,"preview_scroll":"not-a-number"},{"find":123}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_fields.views,
+            vec![
+                Some(TabView {
+                    editor: None,
+                    preview: true,
+                    preview_scroll: Some(482.5),
+                    find: Some("needle".into()),
+                }),
+                None,
+                None,
+            ]
+        );
+        // Unknown future fields inside TabView are ignored cleanly.
+        let future: Session = serde_json::from_str(
+            r#"{"paths":["/a"],"active":0,"views":[{"preview":true,"preview_scroll":120.0,"find":"","future_flag":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            future.views,
+            vec![Some(TabView {
+                editor: None,
+                preview: true,
+                preview_scroll: Some(120.0),
+                find: Some(String::new()),
+            })]
+        );
+        // Sanitization guards against non-finite/non-positive scroll offsets,
+        // control characters, and oversized Find queries on UTF-8 boundaries.
+        assert_eq!(TabView::sanitize_preview_scroll(f32::NAN), None);
+        assert_eq!(TabView::sanitize_preview_scroll(f32::INFINITY), None);
+        assert_eq!(TabView::sanitize_preview_scroll(-12.0), None);
+        assert_eq!(TabView::sanitize_preview_scroll(-0.0), None);
+        assert_eq!(TabView::sanitize_preview_scroll(0.0), None);
+        assert_eq!(TabView::sanitize_preview_scroll(245.5), Some(245.5));
+        assert_eq!(TabView::sanitize_find_query("ab\ncd\r\0ef\t"), "abcdef");
+        let long = "é".repeat(MAX_SAVED_FIND_BYTES);
+        let sanitized = TabView::sanitize_find_query(&long);
+        assert!(sanitized.len() <= MAX_SAVED_FIND_BYTES);
+        assert!(sanitized.chars().all(|ch| ch == 'é'));
         // JSON has no infinity: such a size reads back as null.
         let unreadable: Session = serde_json::from_str(
             r#"{"paths":["/a"],"active":null,"window":{"width":null,"height":600.0}}"#,

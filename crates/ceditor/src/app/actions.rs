@@ -234,34 +234,50 @@ impl Editor {
     }
 
     /// Where the file `tab` holds was left, which is the file the session
-    /// reopens it on: its caret, selection and scroll, and whether it shows
-    /// its preview. A tab on a folder, or on a change, has none.
+    /// reopens it on: its caret, selection and scroll, whether it shows its
+    /// preview (and its preview scroll), and whether Find is open (and its
+    /// query). A tab on a folder, or on a change, has none.
     pub(super) fn saved_view(tab: &Tab) -> Option<crate::preferences::TabView> {
-        // A preview asked for and not yet shown, as on a tab restored in the
-        // background and never visited.
-        let preview_pending = tab.pending_fragment.as_deref() == Some("");
+        use crate::preferences::TabView;
+        // A preview or Find bar asked for and not yet shown, as on a tab
+        // restored in the background and never visited.
+        let preview_pending = tab
+            .pending_preview_scroll
+            .or_else(|| (tab.pending_fragment.as_deref() == Some("")).then_some(0.0));
+        let find_pending = tab
+            .pending_find
+            .as_deref()
+            .map(TabView::sanitize_find_query);
         if let Some(pending) = &tab.pending_file {
             let OpenOrigin::Initial(editor) = pending.origin else {
                 return None;
             };
-            return pending
-                .change
-                .is_none()
-                .then_some(crate::preferences::TabView {
-                    editor,
-                    preview: preview_pending,
-                });
+            return pending.change.is_none().then_some(TabView {
+                editor,
+                preview: preview_pending.is_some(),
+                preview_scroll: preview_pending.and_then(TabView::sanitize_preview_scroll),
+                find: find_pending,
+            });
         }
         tab.owned_file.as_ref()?;
         let runtime = &tab.runtime;
-        Some(crate::preferences::TabView {
+        let preview_live = runtime.preview_surface_visible();
+        let preview = preview_pending.is_some() || preview_live;
+        let preview_scroll = if preview_live {
+            runtime
+                .preview_scroll()
+                .and_then(TabView::sanitize_preview_scroll)
+        } else {
+            preview_pending.and_then(TabView::sanitize_preview_scroll)
+        };
+        let find = find_pending.or_else(|| runtime.find_query().map(TabView::sanitize_find_query));
+        Some(TabView {
             editor: runtime
                 .navigation()
                 .and_then(|navigation| navigation.editor),
-            preview: preview_pending
-                || (runtime.editor_text().is_some()
-                    && !runtime.shows_diff()
-                    && !runtime.editable_surface_visible()),
+            preview,
+            preview_scroll,
+            find,
         })
     }
 
@@ -361,13 +377,13 @@ impl Editor {
     ) -> Task<Message> {
         let count = self.tabs.len();
         let task = self.add_at(opened, focus, view.editor);
-        if view.preview
-            && self.tabs.len() > count
+        if self.tabs.len() > count
             && let Some(tab) = self.tabs.last_mut()
         {
-            // An empty fragment previews the file from its top once it
-            // loads, as Markdown or not at all.
-            tab.pending_fragment = Some(String::new());
+            if view.preview {
+                tab.pending_preview_scroll = Some(view.sanitized_preview_scroll().unwrap_or(0.0));
+            }
+            tab.pending_find = view.sanitized_find();
         }
         task
     }
@@ -509,6 +525,8 @@ impl Editor {
             navigation,
             pending_file,
             pending_fragment: None,
+            pending_preview_scroll: None,
+            pending_find: None,
             owned_file: None,
             next_open: 1,
             files_loaded: false,
@@ -800,7 +818,7 @@ impl Editor {
             }
             return self.continue_exit();
         }
-        let crate::preferences::TabView { editor, preview } = self
+        let view = self
             .tab(id)
             .filter(|_| open)
             .and_then(Self::saved_view)
@@ -818,8 +836,7 @@ impl Editor {
             scratch: pending.scratch,
             path: path.clone(),
             text,
-            editor,
-            preview,
+            view,
             waits: 0,
         };
         cosmic::task::future(async move {
@@ -932,17 +949,17 @@ impl Editor {
             self.active = None;
         }
         let count = self.tabs.len();
-        let task = self.add_at(opened, active, note.editor);
+        let task = self.add_at(opened, active, note.view.editor);
         if self.active.is_none() {
             self.active = fallback;
         }
         if self.tabs.len() > count {
             let mut tab = self.tabs.pop().expect("a tab was just added");
-            if note.preview {
-                // An empty fragment previews the file from its top once it
-                // loads, as Markdown or not at all.
-                tab.pending_fragment = Some(String::new());
+            if note.view.preview {
+                tab.pending_preview_scroll =
+                    Some(note.view.sanitized_preview_scroll().unwrap_or(0.0));
             }
+            tab.pending_find = note.view.sanitized_find();
             self.tabs.insert(index.min(self.tabs.len()), tab);
         }
         task
@@ -1000,7 +1017,7 @@ impl Editor {
             return Task::none();
         };
         tab.pending_file = None;
-        tab.pending_fragment = None;
+        tab.clear_pending_view();
         if RepoPath::parse(&path).is_err() {
             return Task::none();
         }
@@ -1089,7 +1106,7 @@ impl Editor {
                 awaits_save: true,
             });
             tab.next_open = tab.next_open.wrapping_add(1);
-            tab.pending_fragment = None;
+            tab.clear_pending_view();
             return save;
         }
         let previous = self.current().map(Tab::location);
@@ -1118,7 +1135,7 @@ impl Editor {
         tab.owned_file = Some(tab.runtime.descriptor.worktree.join(path.as_path()));
         tab.deleted = false;
         tab.pending_file = None;
-        tab.pending_fragment = None;
+        tab.clear_pending_view();
         let task = repository_task(tab.runtime.update(RepositoryAction::OpenWorkingDiff {
             card: id,
             file,

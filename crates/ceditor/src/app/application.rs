@@ -258,6 +258,8 @@ impl Application for Editor {
                 | Message::SavedAs(..)
                 | Message::NoteSaved(..)
                 | Message::Repository(RepositoryAction::ChooseLanguage { .. })
+                | Message::WindowFocused(_, false)
+                | Message::RefreshVisible
         );
         let view_changed = matches!(
             &message,
@@ -532,7 +534,11 @@ impl Application for Editor {
                             .and_then(|id| self.tab_mut(id))
                             .map_or_else(Task::none, |tab| {
                                 tab.pending_fragment = fragment;
-                                if visible && tab.runtime.editor_text().is_some() {
+                                if tab.pending_fragment.is_some() {
+                                    tab.pending_preview_scroll = None;
+                                    tab.pending_find = None;
+                                }
+                                if visible && tab.runtime.has_editable_document() {
                                     tab.pending_fragment.take().map_or_else(
                                         Task::none,
                                         |fragment| {
@@ -632,12 +638,14 @@ impl Application for Editor {
                             || (tab.runtime.blocks_navigation() && !pending.awaits_save))
                     {
                         tab.pending_file = None;
+                        tab.clear_pending_view();
                         return Task::none();
                     }
                     match result {
                         Ok(canonical) => pending.canonical = Some(canonical),
                         Err(error) => {
                             tab.pending_file = None;
+                            tab.clear_pending_view();
                             if let OpenOrigin::History(direction, _) = origin {
                                 self.history.discard(direction);
                             }
@@ -1055,11 +1063,8 @@ impl Application for Editor {
                         })
                         .map(cosmic::Action::App);
                     let mut tasks = vec![task];
-                    if focus_loaded
-                        && tab.runtime.editor_text().is_some()
-                        && let Some(fragment) = tab.pending_fragment.take()
-                    {
-                        tasks.push(repository_task(tab.runtime.preview_fragment(id, &fragment)));
+                    if focus_loaded {
+                        tasks.push(tab.apply_pending_view(id));
                     }
                     if listing_changed
                         && !tab.git
@@ -2066,6 +2071,30 @@ impl Application for Editor {
                     .update(RepositoryAction::CloseFind { card: id }),
             );
         }
+        // Apply deferred preview scroll / Find / fragment restoration whenever
+        // the active tab is loaded and unobstructed (covering tab switches,
+        // closing the active tab, re-opening an owned file, and modal dismiss).
+        let restored_view = if !self.modal_open() && !self.exiting {
+            let was_preview = self
+                .active
+                .and_then(|id| self.tab(id))
+                .is_some_and(|tab| tab.runtime.preview_surface_visible());
+            let apply = self
+                .active
+                .and_then(|id| self.tab_mut(id).map(|tab| tab.apply_pending_view(id)))
+                .unwrap_or_else(Task::none);
+            let now_preview = self
+                .active
+                .and_then(|id| self.tab(id))
+                .is_some_and(|tab| tab.runtime.preview_surface_visible());
+            if !was_preview && now_preview {
+                Task::batch([apply, self.focus_active_editor()])
+            } else {
+                apply
+            }
+        } else {
+            Task::none()
+        };
         let session = if navigation_changed || previous_tabs != (self.active, self.tabs.len()) {
             self.save_session()
         } else if view_changed && !self.session_settling && self.owns_session {
@@ -2096,6 +2125,7 @@ impl Application for Editor {
         };
         Task::batch([
             task,
+            restored_view,
             self.keep_focus_in_emptied_notices(had_notices),
             self.notification_focus(),
             self.open_requested_review(),
