@@ -2071,11 +2071,12 @@ fn palette_pane_navigation_preserves_scope_when_original_protection_is_refused()
                 ),
                 before
             );
-            assert!(
-                app.notices
-                    .recent()
-                    .any(|entry| entry.notice.message.contains("Cannot open this worktree"))
-            );
+            assert!(app.notices.recent().any(|entry| {
+                entry
+                    .notice
+                    .message
+                    .contains("This worktree is being removed")
+            }));
         } else {
             assert_eq!(app.active_workspace.as_ref(), Some(&path));
             assert_eq!(app.workspace.focused(), Some(target));

@@ -153,9 +153,7 @@ impl Cagents {
         // A worktree being removed is refused here as the strip refuses it,
         // before an existing channel would send new panes into it.
         if let Err(error) = self.worktree_protections.protect_next(&root) {
-            self.status = Some(TransientNotice::warning(format!(
-                "Cannot open this worktree yet: {error}"
-            )));
+            self.status = Some(super::super::worktree_ui::worktree_hold_notice(error));
             return (false, Task::none());
         }
         let (id, created) = match self.channel_for_checkout(project_id, checkout.as_deref()) {
@@ -207,9 +205,7 @@ impl Cagents {
             return None;
         }
         if let Err(error) = self.worktree_protections.protect_next(&root) {
-            self.status = Some(TransientNotice::warning(format!(
-                "Cannot open this worktree yet: {error}"
-            )));
+            self.status = Some(super::super::worktree_ui::worktree_hold_notice(error));
             return None;
         }
         let (id, created) = match self.channel_for_checkout(project_id, checkout.as_deref()) {

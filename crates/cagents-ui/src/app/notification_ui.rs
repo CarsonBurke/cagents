@@ -1184,7 +1184,12 @@ impl Cagents {
             }
             Action::ReviewsReported(result) => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::warning(format!("Review alerts: {error}")));
+                    self.status = Some(
+                        TransientNotice::warning(
+                            "Couldn't send desktop alerts for new review requests.",
+                        )
+                        .with_cause(error),
+                    );
                 }
                 Task::none()
             }
@@ -1315,9 +1320,12 @@ impl Cagents {
                 Task::none()
             }
             Action::Failed(error) => {
-                self.status = Some(TransientNotice::warning(format!(
-                    "Notification service unavailable: {error}"
-                )));
+                self.status = Some(
+                    TransientNotice::warning(
+                        "Couldn't update desktop alerts for this window, so some may be missed or out of date.",
+                    )
+                    .with_cause(error),
+                );
                 Task::none()
             }
         }
@@ -1727,15 +1735,17 @@ fn test_notice(outcome: Result<TestOutcome, String>) -> TransientNotice {
         Ok(TestOutcome::Sent) => TransientNotice::success(
             "Test notification sent. Your desktop decides how it looks and whether it plays a sound.",
         ),
-        Ok(TestOutcome::Unavailable(error)) => TransientNotice::error(format!(
-            "Your desktop's notification service is unavailable: {error}"
-        )),
+        Ok(TestOutcome::Unavailable(error)) => TransientNotice::failure(
+            "Your desktop's notification service isn't available, so the test notification wasn't shown.",
+            error,
+        ),
         Ok(TestOutcome::TimedOut) => {
             TransientNotice::error("Your desktop's notification service did not answer in time.")
         }
-        Err(error) => TransientNotice::error(format!(
-            "Could not reach the cagents daemon to send a test notification: {error}"
-        )),
+        Err(error) => TransientNotice::failure(
+            "Couldn't send a test notification, because cagents' background service didn't answer. Try again.",
+            error,
+        ),
     }
 }
 

@@ -396,7 +396,12 @@ impl Cagents {
     /// started it and is still open, and in the window's notices otherwise.
     pub(super) fn report_file_open(&mut self, in_dialog: bool, notice: TransientNotice) {
         if in_dialog && self.device_ui.open {
-            self.device_ui.notice = Some(notice.message);
+            // The dialog's line has no room of its own for the details, so
+            // they follow the message beneath it.
+            self.device_ui.notice = Some(match notice.details {
+                Some(details) => format!("{}\n{details}", notice.message),
+                None => notice.message,
+            });
         } else {
             self.status = Some(notice);
         }

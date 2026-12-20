@@ -463,9 +463,10 @@ impl Cagents {
                 }
             }
             Err(error) => {
-                self.status = Some(TransientNotice::error(format!(
-                    "Worktree journal recovery failed: {error}"
-                )))
+                self.status = Some(TransientNotice::failure(
+                    "Couldn't check on worktree changes that were under way when cagents last closed, so they aren't listed.",
+                    error,
+                ))
             }
         }
         self.sync_worktree_operation_rows();

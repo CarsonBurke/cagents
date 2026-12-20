@@ -1431,9 +1431,10 @@ impl Cagents {
                 self.open_file_path_at(target.card, path, line.map(|number| format!("L{number}")))
             }
             Err(error) => {
-                self.status = Some(TransientNotice::error(format!(
-                    "Could not open the reported file: {error}"
-                )));
+                self.status = Some(TransientNotice::failure(
+                    "Couldn't open the file the agent reported. It may have been moved or deleted.",
+                    error,
+                ));
                 Task::none()
             }
         }

@@ -1995,9 +1995,10 @@ impl Cagents {
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {
-                    self.status = Some(TransientNotice::error(format!(
-                        "Could not open the release notes: {error}"
-                    )));
+                    self.status = Some(TransientNotice::failure(
+                        "Couldn't open the release notes: their address isn't valid.",
+                        error,
+                    ));
                     Task::none()
                 }
             },
@@ -2026,9 +2027,10 @@ impl Cagents {
                         // The header's "Check again" has already cleared the
                         // failure it showed, and `check_error` is only shown
                         // on the About page, so say so where the user is.
-                        self.status = Some(TransientNotice::error(format!(
-                            "Could not check for updates: {error}"
-                        )));
+                        self.status = Some(TransientNotice::failure(
+                            "Couldn't check for updates. Try again.",
+                            &error,
+                        ));
                         self.update_ui.check_error = Some(error);
                     }
                     // About shows its own failure; the background check's

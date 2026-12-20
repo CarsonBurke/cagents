@@ -26,6 +26,15 @@ const WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Space out failures without making an unsuccessful status read fresh.
 const READ_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
+/// What the window says when it can't follow a project's Git state as it
+/// changes, and falls back to reading it once a minute.
+fn git_watch_unavailable(error: impl std::fmt::Display) -> TransientNotice {
+    TransientNotice::warning(
+        "Changes to this project's files may take up to a minute to show here.",
+    )
+    .with_cause(error)
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     repository: RepositoryInfo,
@@ -1056,9 +1065,7 @@ impl Cagents {
                     .get(&project)
                     .is_some_and(|entry| entry.fallback.as_ref() != Some(error))
             {
-                self.status = Some(TransientNotice::warning(format!(
-                    "Local Git watching unavailable; checking once a minute: {error}"
-                )));
+                self.status = Some(git_watch_unavailable(error));
             }
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
                 self.refresh_ui
@@ -1315,9 +1322,7 @@ impl Cagents {
                 if let Some(error) = error {
                     let entry = self.refresh_ui.git.entries.get_mut(&project).unwrap();
                     if entry.read_failure.as_ref() != Some(&error) {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "Local Git watching unavailable; checking once a minute: {error}"
-                        )));
+                        self.status = Some(git_watch_unavailable(&error));
                     }
                     entry.read_failure = Some(error);
                     entry.read_retry_at = Some(Instant::now() + READ_RETRY_INTERVAL);

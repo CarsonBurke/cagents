@@ -396,7 +396,9 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
         .notices
         .recent()
         .filter(|entry| {
-            entry.notice.message == "Your added accounts could not be read: registry unreadable"
+            entry.notice.message
+                == "Couldn't read your added accounts, so the list may be out of date."
+                && entry.notice.details.as_deref() == Some("registry unreadable")
         })
         .collect();
     assert_eq!(notices.len(), 1);

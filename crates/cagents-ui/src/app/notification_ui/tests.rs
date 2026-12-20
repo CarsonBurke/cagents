@@ -309,8 +309,9 @@ fn a_test_notification_is_not_requested_again_while_one_is_pending() {
             .next()
             .unwrap()
             .notice
-            .message
-            .contains(reason)
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains(reason))
     );
 }
 
