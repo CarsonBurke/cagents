@@ -174,6 +174,7 @@ pub use receive::{expire_idle, forget_connection, receive, receive_terminal};
 #[cfg(feature = "host")]
 mod receive {
     use super::{FilePart, MAX_STORED, PART_BYTES, RETENTION, Rule, StagedFile, TerminalFilePart};
+    use crate::digest::hex;
     use crate::fs_safety::{self, Root};
     use sha2::Digest;
     use std::{
@@ -607,7 +608,7 @@ mod receive {
 
     /// Keeps a whole file whose bytes match the digest it was sent with.
     fn finish(mut upload: Upload) -> Result<PathBuf, String> {
-        let digest = base16ct::lower::encode_string(&std::mem::take(&mut upload.hasher).finalize());
+        let digest = hex(&std::mem::take(&mut upload.hasher).finalize());
         if digest != upload.sha256 {
             return Err(format!(
                 "The file changed on its way to the device. {}",
@@ -865,6 +866,7 @@ impl Source {
         rule: Rule,
         active: &dyn Fn() -> Result<(), String>,
     ) -> Result<Self, SendError> {
+        use crate::digest::hex;
         use sha2::Digest;
         use std::{io::Read, os::unix::fs::OpenOptionsExt};
         let name = path
@@ -916,7 +918,7 @@ impl Source {
             file,
             name,
             total,
-            sha256: base16ct::lower::encode_string(&hasher.finalize()),
+            sha256: hex(&hasher.finalize()),
         })
     }
 }
@@ -1011,11 +1013,11 @@ fn failure_message(failure: crate::device_service::Failure, device: &str, rule: 
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::{receive::*, *};
+    use crate::digest::sha256_hex;
     use crate::{agent::Provider, device_service::Reply};
 
     fn digest(bytes: &[u8]) -> String {
-        use sha2::Digest;
-        base16ct::lower::encode_string(&sha2::Sha256::digest(bytes))
+        sha256_hex(bytes)
     }
 
     fn parts(bytes: &[u8], name: &str, provider: Provider) -> Vec<FilePart> {

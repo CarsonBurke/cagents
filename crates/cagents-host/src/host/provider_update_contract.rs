@@ -3,6 +3,7 @@ use super::{
     fixture_test::{self, MATCHED_HELPER},
     user_fixture,
 };
+use crate::digest::sha256_hex;
 use cagents::{
     account::{
         cache::Cache,
@@ -28,7 +29,6 @@ use cagents::{
 };
 use cagents_window_store::persistence::{SnapshotBase, StateStore};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -445,7 +445,7 @@ impl Fixture {
         }
         fs::write(release.join("claude"), &binary).unwrap();
         fs::write(release.join("manifest.json.sig"), "test signature\n").unwrap();
-        let artifact = json!({"binary": "claude", "checksum": base16ct::lower::encode_string(&Sha256::digest(binary.as_bytes())), "size": binary.len()});
+        let artifact = json!({"binary": "claude", "checksum": sha256_hex(binary.as_bytes()), "size": binary.len()});
         let manifest = json!({"version": version, "platforms": {"linux-x64": artifact, "linux-arm64": artifact}});
         fs::write(release.join("manifest.json"), manifest.to_string()).unwrap();
         fs::write(source.join("latest"), version).unwrap();
@@ -920,6 +920,7 @@ fn cleanup_keeps_saved_recipes_launches_and_external_pins_at_capacity() {
 #[cfg(target_arch = "x86_64")]
 mod omp {
     use super::*;
+    use crate::digest::sha256_hex;
     use ProviderUpdateResult::{Deferred, Failed, Skipped, Updated};
 
     const BINARY: &str = r#"
@@ -952,7 +953,7 @@ esac
                 "build": {"product": "omp", "version": version, "channel": "stable"},
                 "file": {
                     "name": "omp-linux-x64", "platform": "linux", "arch": "x86_64",
-                    "size": binary.len(), "sha256": base16ct::lower::encode_string(&Sha256::digest(binary)),
+                    "size": binary.len(), "sha256": sha256_hex(binary),
                 },
                 "download": "https://dl.stencil.so/omp",
             });

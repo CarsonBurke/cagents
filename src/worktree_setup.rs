@@ -4,13 +4,13 @@
 //! retain the created checkout, display the error, and own terminal cancellation.
 //! This module never executes repository-supplied shell commands itself.
 
+use crate::digest::sha256_hex;
 use crate::{
     fs_safety,
     git_lock::{self, GitFileLock},
     process::{CancellationToken, ProcessExecutor, SystemProcessExecutor},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashSet},
     ffi::OsString,
@@ -457,7 +457,7 @@ pub fn load(primary: &Path) -> Result<Option<SetupPlan>, SetupError> {
     Ok(Some(SetupPlan {
         copy: config.copy,
         commands,
-        fingerprint: base16ct::lower::encode_string(&Sha256::digest(&bytes)),
+        fingerprint: sha256_hex(&bytes),
     }))
 }
 

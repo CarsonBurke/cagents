@@ -11,6 +11,8 @@ pub mod descriptor;
 pub mod descriptor_frame;
 #[doc(hidden)]
 pub mod device_selection;
+/// Hashes as the lowercase hex that names files, records and locks on disk.
+pub mod digest;
 #[doc(hidden)]
 pub mod filesystem_recovery_context;
 #[doc(hidden)]

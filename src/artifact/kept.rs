@@ -8,8 +8,8 @@
 //! and SHA-256, so a copy changed or swapped since it was kept is refused.
 
 use super::{Kind, MAX_PAGE_BYTES, Record, page_name};
+use crate::digest::sha256_hex;
 use crate::fs_safety::{self, Root};
-use sha2::{Digest, Sha256};
 use std::{os::unix::fs::MetadataExt, path::Path};
 use uuid::Uuid;
 
@@ -32,9 +32,7 @@ pub fn page(directory: &Path, id: Uuid) -> Result<Kept, String> {
         fs_safety::open_beneath(&store, Path::new(&page_name(id))).map_err(storage_error)?;
     validate_private(&file)?;
     let bytes = fs_safety::read_bounded(&mut file, MAX_PAGE_BYTES).map_err(storage_error)?;
-    if bytes.len() as u64 != record.bytes
-        || base16ct::lower::encode_string(&Sha256::digest(&bytes)) != record.sha256
-    {
+    if bytes.len() as u64 != record.bytes || sha256_hex(&bytes) != record.sha256 {
         return Err("The page's saved copy changed after it was shown.".into());
     }
     Ok(Kept { record, bytes })

@@ -12,6 +12,7 @@
 //! be unsent: the copy differs from its base. The window holds a lock on the
 //! folder while it watches it. A running window on the same device takes
 //! over a copy with an unsent edit once its lock is released.
+use crate::digest::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -51,8 +52,7 @@ pub struct Record {
 
 /// What [`Record::submitted`] keeps of a text sent to the device.
 pub fn digest(text: &str) -> String {
-    use sha2::Digest as _;
-    base16ct::lower::encode_string(&sha2::Sha256::digest(text.as_bytes()))
+    sha256_hex(text.as_bytes())
 }
 
 /// The record's name in its copy's folder.

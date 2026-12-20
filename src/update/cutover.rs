@@ -2,6 +2,7 @@
 //! This record can admit saved windows after exact live work is verified. It
 //! carries no authority to start a daemon or restore a checkpoint.
 use super::*;
+use crate::digest::sha256_hex;
 use crate::model::HostSessionProof;
 #[cfg(feature = "host")]
 use crate::terminal_ipc::StartupState;
@@ -380,7 +381,7 @@ impl Intent {
             &state.join(format!("{}.request", self.job)),
             SMALL_ASSET_LIMIT,
         )?;
-        if base16ct::lower::encode_string(&Sha256::digest(request)) != self.request_digest {
+        if sha256_hex(request) != self.request_digest {
             return Err(invalid("Installed cutover request changed"));
         }
         Ok(())
@@ -624,9 +625,7 @@ impl Intent {
 }
 
 fn hashed_json(value: &impl Serialize) -> Result<String, UpdateError> {
-    Ok(base16ct::lower::encode_string(&Sha256::digest(
-        serde_json::to_vec(value)?,
-    )))
+    Ok(sha256_hex(serde_json::to_vec(value)?))
 }
 
 /// Written with the transferred worker lease and launch fence held, after
@@ -1291,6 +1290,7 @@ fn finish_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digest::sha256_hex;
 
     fn empty_inventory() -> OriginalInventory {
         OriginalInventory {
@@ -1552,7 +1552,7 @@ mod tests {
         let inventory = empty_inventory();
         let bytes = serde_json::to_vec(&Witness {
             version: 1,
-            intent_digest: base16ct::lower::encode_string(&Sha256::digest(&original)),
+            intent_digest: sha256_hex(&original),
             inventory_digest: hashed_json(&inventory).unwrap(),
             inventory,
         })

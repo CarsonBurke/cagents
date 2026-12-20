@@ -1,3 +1,4 @@
+use crate::digest::{DigestWriter, hex};
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -7,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use crate::digest_writer::DigestWriter;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -171,8 +171,7 @@ pub(super) fn verify_file(file: &Path, size: u64, checksum: &str) -> io::Result<
     }
     let mut digest = DigestWriter(Sha256::new());
     let found = io::copy(&mut file, &mut digest)?;
-    Ok(found == size
-        && base16ct::lower::encode_string(&digest.0.finalize()).eq_ignore_ascii_case(checksum))
+    Ok(found == size && hex(&digest.0.finalize()).eq_ignore_ascii_case(checksum))
 }
 
 #[derive(Deserialize)]

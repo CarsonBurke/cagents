@@ -7,6 +7,7 @@ use crate::{
         SystemProcessExecutor,
     },
 };
+use cagents_os::digest::hex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -600,7 +601,7 @@ pub fn credential_fingerprint() -> Result<String, String> {
             None => add_digest(&mut digest, b"absent"),
         }
     }
-    Ok(base16ct::lower::encode_string(&digest.finalize()))
+    Ok(hex(&digest.finalize()))
 }
 
 fn add_digest(digest: &mut Sha256, bytes: &[u8]) {
@@ -613,7 +614,7 @@ fn digest(parts: &[&str]) -> String {
     for part in parts {
         add_digest(&mut digest, part.as_bytes());
     }
-    base16ct::lower::encode_string(&digest.finalize())
+    hex(&digest.finalize())
 }
 
 fn target_name(credentials: &str, key: &PullRequestKey) -> String {

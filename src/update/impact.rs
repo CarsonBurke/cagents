@@ -1,6 +1,7 @@
 //! The update confirmation describes one candidate and one observed inventory.
 //! A count alone cannot authorize losing a different conversation or process.
 
+use crate::digest::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -749,8 +750,6 @@ impl DaemonImpact {
     /// Exact digest binding explicit "park idle sessions" consent to this
     /// source daemon and the exact set of parkable idle conversations.
     pub fn parkable_idle_digest(&self) -> Option<String> {
-        use sha2::{Digest, Sha256};
-
         if !self.parkable_idle_only() {
             return None;
         }
@@ -761,7 +760,7 @@ impl DaemonImpact {
             .collect();
         sessions.sort_by_key(|(id, _)| *id);
         let bytes = serde_json::to_vec(&(&self.capability.proof, &sessions)).ok()?;
-        Some(base16ct::lower::encode_string(&Sha256::digest(bytes)))
+        Some(sha256_hex(bytes))
     }
 
     /// Action label when the only blockers are idle conversations that can be

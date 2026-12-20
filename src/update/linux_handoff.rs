@@ -3,6 +3,7 @@ use super::{
     floor::{RecordedWork, WorkRestore, interrupted_turns_report},
     *,
 };
+use crate::digest::sha256_hex;
 use crate::{
     daemon::holder_registry::Process,
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
@@ -61,7 +62,7 @@ fn request(state: &Path, job: &str) -> Result<Vec<u8>, UpdateError> {
 }
 
 fn request_digest(request: &[u8]) -> String {
-    base16ct::lower::encode_string(&Sha256::digest(request))
+    sha256_hex(request)
 }
 
 impl Handoff {

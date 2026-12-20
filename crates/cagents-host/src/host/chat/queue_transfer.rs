@@ -1,5 +1,5 @@
 use super::{ClientId, error, retryable_unavailable};
-use crate::digest_writer::DigestWriter;
+use crate::digest::DigestWriter;
 use crate::{
     chat::{ExitedQueue, Session},
     fs_safety::{self, Root},

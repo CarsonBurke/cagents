@@ -8,6 +8,7 @@
 //! has opened them for [`RETENTION`], and the least recently opened go first
 //! once they take more than [`MAX_TOTAL_BYTES`] together.
 use super::*;
+use cagents::digest::sha256_hex;
 use std::time::{Duration, SystemTime};
 
 /// The folder of this instance's cache that keeps the copies.
@@ -96,11 +97,10 @@ fn keep_in(
     bytes: &[u8],
     now: SystemTime,
 ) -> Result<PathBuf, Failure> {
-    use sha2::Digest;
     if bytes.len() > MAX_STORED_IMAGE_BYTES {
         return Err(Failure::TooLarge(MAX_STORED_IMAGE_BYTES));
     }
-    let digest = base16ct::lower::encode_string(&sha2::Sha256::digest(bytes));
+    let digest = sha256_hex(bytes);
     if digest != reference.sha256 {
         return Err(Failure::Altered);
     }
@@ -205,17 +205,17 @@ fn prune(directory: &Path, kept: &Path, kept_bytes: u64, now: SystemTime) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cagents::digest::sha256_hex;
     use std::os::unix::fs::PermissionsExt;
 
     /// A reference whose receipt holds `bytes`.
     fn reference(bytes: &[u8]) -> chat::ImageReference {
-        use sha2::Digest;
         chat::ImageReference {
             id: uuid::Uuid::new_v4(),
             number: 3,
             device: uuid::Uuid::new_v4(),
             name: "picture.png".into(),
-            sha256: base16ct::lower::encode_string(&sha2::Sha256::digest(bytes)),
+            sha256: sha256_hex(bytes),
             extension: "png".into(),
         }
     }

@@ -1,5 +1,6 @@
 //! Presentation-only incidents. Sources remain in the original snapshot/history.
 use super::*;
+use cagents::digest::sha256_hex;
 use cagents_ui_composer::history::message_key;
 use chat::failure::{DeliveryOutcome, Failure, FailureKind};
 
@@ -391,8 +392,7 @@ fn beyond_summary<'a>(text: &'a str, summary: &str) -> &'a str {
 }
 
 fn diagnostic_key(text: &str) -> String {
-    use sha2::Digest;
-    base16ct::lower::encode_string(&sha2::Sha256::digest(text.as_bytes()))
+    sha256_hex(text.as_bytes())
 }
 
 // Shared by the actual bounded preview widget and its transcript catalog.

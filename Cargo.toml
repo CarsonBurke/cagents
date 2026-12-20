@@ -199,7 +199,6 @@ serde_bytes = "0.11"
 serde_ignored = "0.1"
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error = "0.1"
-base16ct.workspace = true
 sha2.workspace = true
 # `cagents device update` sends this computer's installed tree as a release
 # archive and checks the glibc it needs against the device's.

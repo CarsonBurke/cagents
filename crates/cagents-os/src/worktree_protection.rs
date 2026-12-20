@@ -4,7 +4,7 @@
 //! Locks live outside repositories and are never unlinked: every process must
 //! contend on the same file description, including across daemon restarts.
 
-use sha2::{Digest, Sha256};
+use crate::digest::sha256_hex;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -115,7 +115,7 @@ fn lock_path(runtime: &Path, directory: &Path) -> io::Result<PathBuf> {
     crate::secure_file::prepare_private_directory(&locks)?;
     Ok(locks.join(format!(
         "{}.lock",
-        base16ct::lower::encode_string(&Sha256::digest(directory.as_os_str().as_bytes()))
+        sha256_hex(directory.as_os_str().as_bytes())
     )))
 }
 

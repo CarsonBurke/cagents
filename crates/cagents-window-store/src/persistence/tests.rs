@@ -1,3 +1,4 @@
+use crate::digest::sha256_hex;
 use std::{
     collections::BTreeMap,
     fs,
@@ -326,7 +327,6 @@ fn assert_retained_ui_fixture(
 
 #[test]
 fn retained_ui_format_normal_writer_reopens_and_exports_only_when_requested() {
-    use sha2::{Digest, Sha256};
     use std::os::unix::fs::DirBuilderExt;
     let temporary = tempdir().unwrap();
     let export = std::env::var_os("CAGENTS_TEST_RETAINED_UI_EXPORT_DIR").map(PathBuf::from);
@@ -360,7 +360,7 @@ fn retained_ui_format_normal_writer_reopens_and_exports_only_when_requested() {
                 .unwrap_or(0),
             0
         );
-        let digest = base16ct::lower::encode_string(&Sha256::digest(fs::read(&path).unwrap()));
+        let digest = sha256_hex(fs::read(&path).unwrap());
         let manifest = serde_json::json!({
             "head": head, "schema_version": CURRENT_SCHEMA_VERSION,
             "producer_version": crate::version(),

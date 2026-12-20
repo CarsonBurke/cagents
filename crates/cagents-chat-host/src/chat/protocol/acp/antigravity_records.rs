@@ -1,4 +1,5 @@
 //! Conversation facts omitted by Antigravity's session/load.
+use crate::digest::{hex, sha256_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -84,7 +85,7 @@ impl AntigravityTranscriptHome {
         let mut scope = self.0.get()?.digest.clone();
         scope.update([0]);
         scope.update(session.as_bytes());
-        Some(base16ct::lower::encode_string(&scope.finalize()))
+        Some(hex(&scope.finalize()))
     }
 
     #[cfg(test)]
@@ -259,5 +260,5 @@ fn known_mode(mode: &str) -> bool {
 }
 
 fn call_key(call: &str) -> String {
-    base16ct::lower::encode_string(&Sha256::digest(call.as_bytes()))
+    sha256_hex(call.as_bytes())
 }

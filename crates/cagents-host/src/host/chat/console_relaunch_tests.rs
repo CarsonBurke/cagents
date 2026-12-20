@@ -1,6 +1,7 @@
 //! A fake old console exits on daemon EOF while a real retained actor keeps
 //! its slow fixture provider running. The replacement never resends its turn.
 use super::*;
+use crate::digest::sha256_hex;
 use crate::{
     agent_execution::{Destination, HostedSession, Origin, Spec, State, Submit, Surface, Target},
     model::{CardId, CardKind, HostIncarnation, HostSessionId, LaunchRecipe, ProjectKind},
@@ -437,10 +438,8 @@ while True:
     if let Some(point) = crash {
         super::console_relaunch::fail_after_for_test(point);
         let error = if rollback {
-            use sha2::{Digest, Sha256};
-
             let checkpoint = fs::read(Store::discover().unwrap().path).unwrap();
-            let digest = base16ct::lower::encode_string(&Sha256::digest(checkpoint));
+            let digest = sha256_hex(checkpoint);
             let restored = super::super::state::restore_upgrade_with_digest(
                 &successor,
                 Path::new("/proc"),

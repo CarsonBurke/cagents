@@ -294,7 +294,7 @@ impl TerminalLineage {
         let digest = encoding_for(TERMINAL_LINEAGE_PROTOCOL, || {
             postcard::to_io(
                 &(sources, relaunches),
-                crate::digest_writer::DigestWriter(Sha256::new()),
+                crate::digest::DigestWriter(Sha256::new()),
             )
         })?
         .0

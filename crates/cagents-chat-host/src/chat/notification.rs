@@ -3,6 +3,7 @@
 pub use cagents::chat::notification::Preview;
 
 use super::{Event, Request, RequestKind, Snapshot};
+use crate::digest::hex;
 use crate::notifications::{Content, Kind, RequestType, presentation};
 use std::collections::HashSet;
 
@@ -202,7 +203,7 @@ pub(crate) fn waiting_fingerprint(requests: &[Request]) -> Option<String> {
             }
         }
     }
-    Some(base16ct::lower::encode_string(&digest.finalize()))
+    Some(hex(&digest.finalize()))
 }
 
 /// Compose notification content from resident metadata, without paging the transcript.

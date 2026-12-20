@@ -1,7 +1,7 @@
 //! Install the instruction-only bundle through provider-native skill discovery.
 //! Callers hold the account lifecycle lease across installation and child spawn.
 use crate::agent::Provider;
-use sha2::{Digest, Sha256};
+use crate::digest::sha256_hex;
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -578,7 +578,7 @@ fn read_regular(path: &Path, flags: libc::c_int) -> io::Result<(Vec<u8>, fs::Met
 }
 
 fn sha256(content: &[u8]) -> String {
-    base16ct::lower::encode_string(&Sha256::digest(content))
+    sha256_hex(content)
 }
 
 fn directory(path: &Path) -> io::Result<()> {

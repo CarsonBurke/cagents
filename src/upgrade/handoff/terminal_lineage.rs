@@ -2,6 +2,7 @@
 //! An interrupted publication leaves only unreferenced pages. History is
 //! continuity evidence and cannot confer custody or authorize a recipe.
 use super::*;
+use crate::digest::sha256_hex;
 use crate::terminal_ipc::UpgradeRelaunch;
 use std::collections::BTreeMap;
 
@@ -32,10 +33,7 @@ fn holder_binding_name(
     owner: [u8; 32],
 ) -> Result<String, String> {
     let identity = serde_json::to_vec(&(record, owner)).map_err(|error| error.to_string())?;
-    Ok(format!(
-        "holder-{}",
-        base16ct::lower::encode_string(&Sha256::digest(identity))
-    ))
+    Ok(format!("holder-{}", sha256_hex(identity)))
 }
 
 impl Reference {
@@ -95,7 +93,7 @@ impl Store {
     ) -> Result<String, String> {
         let link = Link { prior, entry };
         let bytes = encode_bounded(&link, "One upgrade lineage page exceeds its byte limit")?;
-        let digest = base16ct::lower::encode_string(&Sha256::digest(&bytes));
+        let digest = sha256_hex(&bytes);
         if let Some(saved) = self.read_named(&digest)? {
             if saved != bytes {
                 return Err("An immutable upgrade lineage page changed".into());
@@ -236,7 +234,7 @@ impl Store {
         let bytes = self
             .read_named(digest)?
             .ok_or("A referenced upgrade lineage page is missing")?;
-        if base16ct::lower::encode_string(&Sha256::digest(&bytes)) != digest {
+        if sha256_hex(&bytes) != digest {
             return Err("A referenced upgrade lineage page changed".into());
         }
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())
@@ -434,6 +432,7 @@ fn keep_immediate_edge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digest::sha256_hex;
     use crate::model::{BootId, HostIncarnation, HostSessionId, TerminalContinuity, TerminalId};
     use crate::terminal_ipc::{TerminalDescriptor, TerminalLineage, TerminalLineageEvidence};
     use std::os::unix::fs::PermissionsExt;
@@ -521,7 +520,7 @@ mod tests {
             }
             store.save(&checkpoint).unwrap();
             let bytes = store.read_bytes().unwrap().unwrap();
-            let digest = base16ct::lower::encode_string(&Sha256::digest(&bytes));
+            let digest = sha256_hex(&bytes);
             let read = store.load_for_restore(Some(&digest)).unwrap().unwrap();
             assert_eq!(
                 read.terminals[0].previous_sources,
@@ -605,7 +604,7 @@ mod tests {
         // An old writer still has all of its issued sources inline.
         let legacy = encode_checkpoint(&checkpoint).unwrap();
         store.write_named(FILE, &legacy).unwrap();
-        let legacy_digest = base16ct::lower::encode_string(&Sha256::digest(&legacy));
+        let legacy_digest = sha256_hex(&legacy);
         assert!(
             store
                 .transition_restore_phase("foreign", Phase::Ready)
@@ -654,7 +653,7 @@ mod tests {
 
         store.save(&checkpoint).unwrap();
         let published = store.read_bytes().unwrap().unwrap();
-        let digest = base16ct::lower::encode_string(&Sha256::digest(&published));
+        let digest = sha256_hex(&published);
         std::fs::remove_file(&page).unwrap();
         assert!(validate_checkpoint_at(&store.path, &published).is_err());
         assert!(store.load_for_restore(Some(&digest)).is_err());

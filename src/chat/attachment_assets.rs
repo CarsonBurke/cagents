@@ -9,6 +9,7 @@
 //! budget, so failed transports cannot grow storage without bound. No image
 //! is silently evicted to admit a new one.
 use super::{Attachment, ImageReference};
+use crate::digest::sha256_hex;
 use crate::fs_safety::{self, Root};
 #[cfg(any(feature = "host", feature = "ui"))]
 use base64::Engine;
@@ -644,7 +645,7 @@ fn storage_error(error: impl std::fmt::Display) -> String {
     format!("Image storage: {error}")
 }
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    base16ct::lower::encode_string(&Sha256::digest(bytes))
+    sha256_hex(bytes)
 }
 
 fn now_ms() -> Result<u64, String> {

@@ -1,7 +1,7 @@
 //! Explicit, account-bound reset attempts. No path here retries a consume.
 use super::super::resets::{ConsumeOutcome, ConsumeStatus, ResetActor, may_act_for};
 use super::*;
-use sha2::{Digest, Sha256};
+use crate::digest::sha256_hex;
 
 pub async fn consume(
     account: Account,
@@ -320,7 +320,7 @@ fn binding(
     expected: &Identity,
     actor: Option<ResetActor>,
 ) -> Binding {
-    let identity = base16ct::lower::encode_string(&Sha256::digest(
+    let identity = sha256_hex(
         format!(
             "{}\n{}",
             expected
@@ -337,8 +337,8 @@ fn binding(
                 .to_lowercase()
         )
         .as_bytes(),
-    ));
-    let key = base16ct::lower::encode_string(&Sha256::digest(key.as_bytes()));
+    );
+    let key = sha256_hex(key.as_bytes());
     let directory =
         crate::instance::project_dirs().map(|dirs| dirs.data_local_dir().join("reset-attempts"));
     Binding {

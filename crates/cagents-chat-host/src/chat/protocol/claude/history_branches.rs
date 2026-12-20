@@ -1,6 +1,7 @@
 //! Display the recorded main conversation across resume branches while keeping
 //! tool correlation confined to the ancestry of each result.
 use super::{CompactRecord, HistoryNode, Skipped};
+use crate::digest::hex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -339,10 +340,7 @@ fn identity(uuid: &str, block: usize) -> String {
     let mut digest = Sha256::new();
     digest.update(uuid.as_bytes());
     digest.update((block as u64).to_be_bytes());
-    format!(
-        "history:{}",
-        base16ct::lower::encode_string(&digest.finalize())
-    )
+    format!("history:{}", hex(&digest.finalize()))
 }
 
 #[derive(Default)]

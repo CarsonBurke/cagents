@@ -12,6 +12,7 @@ pub mod verified;
 pub use retention::collect_superseded;
 
 use super::handoff::Phase;
+use crate::digest::sha256_hex;
 use crate::{
     chat::Session,
     daemon::lease_handoff::LeaseHandoff,
@@ -2586,7 +2587,7 @@ fn same_effective_recipe(known: &crate::chat::Launch, effective: &crate::chat::L
 }
 
 fn digest(bytes: &[u8]) -> String {
-    base16ct::lower::encode_string(&Sha256::digest(bytes))
+    sha256_hex(bytes)
 }
 
 fn open_checkpoint(path: &Path) -> Result<Option<File>, String> {

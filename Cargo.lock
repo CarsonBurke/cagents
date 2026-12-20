@@ -948,7 +948,6 @@ version = "0.2.19"
 dependencies = [
  "arc-swap",
  "async-channel",
- "base16ct",
  "base64 0.22.1",
  "bitflags 2.13.1",
  "blake3",
@@ -1045,7 +1044,6 @@ dependencies = [
 name = "cagents-chat-host"
 version = "0.0.0"
 dependencies = [
- "base16ct",
  "base64 0.22.1",
  "cagents",
  "cagents-fixture-workspace",
@@ -1072,7 +1070,6 @@ dependencies = [
 name = "cagents-cli"
 version = "0.2.19"
 dependencies = [
- "base16ct",
  "base64 0.22.1",
  "cagents",
  "cagents-mobile-api",
@@ -1169,7 +1166,6 @@ version = "0.2.19"
 dependencies = [
  "aes-gcm",
  "ashpd 0.12.3",
- "base16ct",
  "base64 0.22.1",
  "blake3",
  "cagents",
@@ -1264,7 +1260,6 @@ dependencies = [
 name = "cagents-repository"
 version = "0.0.0"
 dependencies = [
- "base16ct",
  "cagents-os",
  "jiff",
  "libc",
@@ -1337,7 +1332,6 @@ name = "cagents-ui"
 version = "0.2.19"
 dependencies = [
  "async-channel",
- "base16ct",
  "base64 0.22.1",
  "blake3",
  "block2 0.6.2",
@@ -1535,7 +1529,6 @@ name = "cagents-window-store"
 version = "0.0.0"
 dependencies = [
  "async-channel",
- "base16ct",
  "cagents",
  "libc",
  "rusqlite",

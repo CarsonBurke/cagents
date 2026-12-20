@@ -1,7 +1,7 @@
 //! Install mailbox hooks at the terminal's actual spawn boundary.
+use crate::digest::sha256_hex;
 use crate::{agent::Provider, model::LaunchRecipe};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -117,9 +117,7 @@ fn claude_option(runtime: &Path, cli: &str) -> io::Result<String> {
     .to_string();
     // A terminal can outlive the daemon. Stage changed plugin contents in a
     // new directory so a running process still has what it launched with.
-    let digest = base16ct::lower::encode_string(&Sha256::digest(
-        [manifest.as_bytes(), hooks.as_bytes()].concat(),
-    ));
+    let digest = sha256_hex([manifest.as_bytes(), hooks.as_bytes()].concat());
     let plugin = runtime
         .join(PLUGIN_PARENT)
         .join(format!("{PLUGIN_NAME}-{digest}"));
@@ -172,7 +170,7 @@ fn codex_option(cli: &str) -> String {
                 "type": "command",
             }],
         });
-        let hash = base16ct::lower::encode_string(&Sha256::digest(normalized.to_string()));
+        let hash = sha256_hex(normalized.to_string());
         let source = format!("/<session-flags>/config.toml:{key}:0:0");
         trust.push(format!(r#""{source}"={{trusted_hash="sha256:{hash}"}}"#));
         let command = toml::Value::String(command);

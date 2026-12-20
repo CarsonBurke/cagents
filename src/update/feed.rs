@@ -564,6 +564,7 @@ fn download_time(size: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digest::sha256_hex;
 
     #[test]
     fn a_large_release_gets_time_for_a_slow_connection() {
@@ -775,7 +776,7 @@ mod tests {
             fs::write(release_dir.join(name), bytes).unwrap();
             value["assets"][name] = serde_json::json!({
                 "size": bytes.len(),
-                "sha256": base16ct::lower::encode_string(&Sha256::digest(bytes)),
+                "sha256": sha256_hex(bytes),
             });
         }
         let bytes = serde_json::to_vec(&value).unwrap();
@@ -895,7 +896,7 @@ mod tests {
             fs::write(directory.join(name), bytes).unwrap();
             value["assets"][name] = serde_json::json!({
                 "size": bytes.len(),
-                "sha256": base16ct::lower::encode_string(&Sha256::digest(bytes)),
+                "sha256": sha256_hex(bytes),
             });
         }
         let bytes = serde_json::to_vec(&value).unwrap();
