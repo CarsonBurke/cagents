@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"], 
 url.workspace = true
 zeroize.workspace = true
 # The same zbus the Secret Service client and libcosmic use, for KWallet.
-zbus = { workspace = true, features = ["tokio"], optional = true }
+zbus = { workspace = true, features = ["blocking-api", "tokio"], optional = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["hooks"] }

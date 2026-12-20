@@ -392,6 +392,22 @@ mod tests {
             exercise_private_bus();
             return;
         }
+        let (_bus, address) = private_session_bus();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "keyring::tests::stalled_secret_service_allows_wallet_fallback_and_cancellation",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .env("XDG_CURRENT_DESKTOP", "KDE");
+        run_fixture(child, Duration::from_secs(15));
+    }
+
+    /// A session bus of its own, which stops when the returned process drops.
+    fn private_session_bus() -> (Process, String) {
         let mut bus = Process(
             Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
@@ -403,21 +419,14 @@ mod tests {
         BufReader::new(bus.0.stdout.take().unwrap())
             .read_line(&mut address)
             .unwrap();
-        assert!(!address.is_empty());
-        let mut child = Process(
-            Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "keyring::tests::stalled_secret_service_allows_wallet_fallback_and_cancellation",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("DBUS_SESSION_BUS_ADDRESS", address.trim())
-                .env("XDG_CURRENT_DESKTOP", "KDE")
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(15);
+        assert!(!address.trim().is_empty());
+        (bus, address.trim().to_owned())
+    }
+
+    /// Runs this test executable as a fixture and requires it to pass in time.
+    fn run_fixture(mut fixture: Command, timeout: Duration) {
+        let mut child = Process(fixture.spawn().unwrap());
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.0.try_wait().unwrap() {
                 assert!(status.success(), "private keyring fixture failed: {status}");
@@ -437,12 +446,11 @@ mod tests {
     #[test]
     fn a_real_secret_service_returns_the_browsers_password_over_an_encrypted_session() {
         const CHILD: &str = "CAGENTS_TEST_PRIVATE_GNOME_KEYRING";
-        let tools = ["dbus-run-session", "gnome-keyring-daemon", "secret-tool"];
         if std::env::var_os(CHILD).is_some() {
             read_from_private_gnome_keyring();
             return;
         }
-        if let Some(missing) = tools.iter().find(|tool| {
+        if let Some(missing) = ["gnome-keyring-daemon", "secret-tool"].iter().find(|tool| {
             Command::new(tool)
                 .arg("--version")
                 .stdout(Stdio::null())
@@ -457,38 +465,25 @@ mod tests {
         let runtime = root.path().join("runtime");
         std::fs::create_dir(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut child = Process(
-            Command::new("dbus-run-session")
-                .arg("--")
-                .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "keyring::tests::a_real_secret_service_returns_the_browsers_password_over_an_encrypted_session",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("HOME", root.path())
-                .env("XDG_DATA_HOME", root.path().join("data"))
-                .env("XDG_RUNTIME_DIR", &runtime)
-                .env_remove("XDG_CURRENT_DESKTOP")
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "private GNOME Keyring fixture failed: {status}"
-                );
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "private GNOME Keyring fixture timed out"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The keyring daemon leaves with the bus, whichever way the test ends.
+        let (_bus, address) = private_session_bus();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "keyring::tests::a_real_secret_service_returns_the_browsers_password_over_an_encrypted_session",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .env("HOME", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            // No unlock prompt the private bus might start can reach a desktop.
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_CURRENT_DESKTOP");
+        run_fixture(child, Duration::from_secs(30));
     }
 
     fn read_from_private_gnome_keyring() {
