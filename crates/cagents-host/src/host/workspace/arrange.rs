@@ -15,8 +15,8 @@
 use super::{
     super::agent_execution::terminals::{self, Mover, PaneAct, Reach},
     edit_then_guarded,
-    pane_move::{ATTEMPTS, shows},
-    rename::{authorize_channel, denied, refused},
+    pane_move::ATTEMPTS,
+    rename::{Unlocated, authorize_channel, denied, find_pane, listed, refused},
     snapshot,
 };
 use crate::{
@@ -89,10 +89,22 @@ fn order_pane(
             Some(anchor) if *anchor == found.id => {
                 refused("Place the pane before or after another pane, not itself")
             }
-            Some(anchor) => refused(format!(
-                "Pane {anchor} isn't in the same strip as pane {}. Panes are ordered within one channel; `cagents channel move` moves a pane to another",
-                found.id
-            )),
+            Some(anchor) => {
+                let named = |id: CardId| {
+                    model
+                        .views
+                        .iter()
+                        .flat_map(|view| &view.panes)
+                        .find(|pane| pane.id == id)
+                        .map_or_else(|| format!("Pane {id}"), |pane| format!("{:?}", pane.shown_title()))
+                };
+                refused(format!(
+                    "{} isn't in the same strip as {}. Panes are ordered within one channel; `cagents channel move` moves a pane to another",
+                    named(*anchor),
+                    named(found.id)
+                ))
+            }
+            // First and Last always place it.
             None => refused("The pane has nowhere to go"),
         }
     })?;
@@ -328,11 +340,7 @@ fn order_project(
             lineage,
             reach: Reach::Full,
             ..
-        } => tracing::info!(
-            agent_lineage = %lineage.0,
-            request = "Arrange",
-            "an agent with Full approvals acted beyond its own sessions"
-        ),
+        } => terminals::attribute(*lineage, "Arrange", None),
         Mover::Agent { .. } => {
             return Err(denied(
                 "The projects are the person's whole sidebar, so only an agent with Full approvals moves one. Order the channels you work in with `cagents channel order`, or ask the person",
@@ -423,51 +431,40 @@ fn locate_pane<'a>(
     mover: &Mover,
     pane: Option<CardId>,
 ) -> Result<(&'a View, &'a Pane), ProtocolError> {
-    let panes = || {
-        model
-            .views
-            .iter()
-            .flat_map(|view| view.panes.iter().map(move |pane| (view, pane)))
-    };
-    if let Some(id) = pane {
-        return panes().find(|(_, pane)| pane.id == id).ok_or_else(|| {
-            refused(format!(
-                "Pane {id} isn't shared yet; arrange it in the window that shows it. `cagents ls` lists the sessions whose panes you can arrange"
-            ))
-        });
-    }
-    let Some(session) = mover.own_session() else {
-        return Err(refused(
-            "Name the pane to arrange: its ID, its session's ID or its agent's name",
-        ));
-    };
-    let mut showing = panes().filter(|(_, pane)| shows(pane, session));
-    let found = showing.next().ok_or_else(|| {
-        refused("Your session has no saved pane in a channel yet. Name the pane to arrange")
-    })?;
-    let others: Vec<_> = showing.map(|(_, pane)| pane.id.to_string()).collect();
-    if !others.is_empty() {
-        return Err(refused(format!(
-            "Your session shows in more than one saved pane. Name the pane to arrange: {}, {}",
-            found.1.id,
-            others.join(", ")
-        )));
-    }
-    Ok(found)
+    find_pane(model, mover, pane).map_err(|unlocated| match unlocated {
+        Unlocated::NotShared(id) => refused(format!(
+            "Pane {id} isn't shared yet; arrange it in the window that shows it. `cagents ls` lists the sessions whose panes you can arrange"
+        )),
+        Unlocated::Unnamed => {
+            refused("Name the pane to arrange: its ID, its session's ID or its agent's name")
+        }
+        Unlocated::NoSavedPane => {
+            refused("Your session has no saved pane in a channel yet. Name the pane to arrange")
+        }
+        Unlocated::Several(ids) => refused(format!(
+            "Your session shows in more than one saved pane. Name the pane to arrange: {}",
+            listed(&ids)
+        )),
+    })
 }
 
 /// The channel showing the caller's own pane.
 fn own_channel(model: &WorkspaceModel, mover: &Mover) -> Result<ChannelId, ProtocolError> {
-    if mover.own_session().is_none() {
-        return Err(refused(
-            "Name the channel to move: `cagents channel order CHANNEL --before CHANNEL`. List the channels with `cagents channel list`",
-        ));
-    }
-    match locate_pane(model, mover, None)?.0.scope {
-        Scope::Channel(id) => Ok(id),
-        Scope::Worktree { .. } => Err(refused(
-            "Your pane shows in a worktree's own view, not a channel. Name the channel to move",
+    const NAME_IT: &str = "Name the channel to move: `cagents channel order CHANNEL --before CHANNEL`. List the channels with `cagents channel list`";
+    let (view, _) = find_pane(model, mover, None).map_err(|unlocated| match unlocated {
+        Unlocated::Several(_) => refused(format!(
+            "Your session shows in more than one saved pane, so it isn't clear which channel is yours. {NAME_IT}"
         )),
+        Unlocated::NoSavedPane => refused(format!(
+            "Your session has no saved pane in a channel yet. {NAME_IT}"
+        )),
+        Unlocated::NotShared(_) | Unlocated::Unnamed => refused(NAME_IT),
+    })?;
+    match view.scope {
+        Scope::Channel(id) => Ok(id),
+        Scope::Worktree { .. } => Err(refused(format!(
+            "Your pane shows in a worktree's own view, not a channel. {NAME_IT}"
+        ))),
     }
 }
 

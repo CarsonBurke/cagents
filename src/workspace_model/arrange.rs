@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{CardId, ChannelId};
 
-/// The narrowest share of the strip a pane is given: the narrowest width
-/// preset a window offers, a sixth of the strip.
+/// The narrowest share of the strip the CLI gives a pane, a sixth of it: a
+/// window's own width presets go narrower only as far as its width fits more
+/// panes, so a command sent to every window stops at a share each can show.
 pub const MIN_WIDTH_FRACTION: f32 = 1.0 / 6.0;
 
 /// Where an arranged item goes among its siblings.

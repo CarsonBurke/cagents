@@ -785,7 +785,8 @@ fn beyond_lineage(
 
 /// Records, in the daemon's log, that `lineage` acted beyond its own
 /// sessions: no other record of these changes names who made them.
-fn attribute(lineage: Lineage, request: &str, terminal: Option<TerminalId>) {
+/// Logs an act of an agent with Full approvals beyond its own sessions.
+pub(in crate::host) fn attribute(lineage: Lineage, request: &str, terminal: Option<TerminalId>) {
     match terminal {
         Some(terminal) => tracing::info!(
             agent_lineage = %lineage.0,

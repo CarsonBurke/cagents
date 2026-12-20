@@ -289,23 +289,32 @@ pub(super) fn authorize_channel(
     }
     match reach {
         terminals::Reach::Full => {
-            tracing::info!(
-                agent_lineage = %lineage.0,
-                request,
-                "an agent with Full approvals acted beyond its own sessions"
-            );
+            terminals::attribute(*lineage, request, None);
             Ok(())
         }
         _ => Err(denied(refusal(id))),
     }
 }
 
-/// The named saved pane, or the one pane showing the agent's own session.
-fn locate_pane<'a>(
+/// Why [`find_pane`] found no single pane.
+pub(super) enum Unlocated {
+    /// No saved pane has this ID.
+    NotShared(CardId),
+    /// The caller named no pane and has no session of its own.
+    Unnamed,
+    /// The caller's session shows in no saved pane.
+    NoSavedPane,
+    /// The caller's session shows in these saved panes.
+    Several(Vec<CardId>),
+}
+
+/// The named saved pane, or the one pane showing the caller's own session,
+/// for each command to explain in its own words when there is none.
+pub(super) fn find_pane<'a>(
     model: &'a WorkspaceModel,
     mover: &Mover,
     pane: Option<CardId>,
-) -> Result<(&'a View, &'a Pane), ProtocolError> {
+) -> Result<(&'a View, &'a Pane), Unlocated> {
     let panes = || {
         model
             .views
@@ -313,30 +322,48 @@ fn locate_pane<'a>(
             .flat_map(|view| view.panes.iter().map(move |pane| (view, pane)))
     };
     if let Some(id) = pane {
-        return panes().find(|(_, pane)| pane.id == id).ok_or_else(|| {
-            refused(format!(
-                "Pane {id} isn't shared yet; rename it from the window that shows it. `cagents ls` lists the sessions whose panes you can name"
-            ))
-        });
+        return panes()
+            .find(|(_, pane)| pane.id == id)
+            .ok_or(Unlocated::NotShared(id));
     }
-    let Some(session) = mover.own_session() else {
-        return Err(refused(
-            "Name the pane: `cagents pane rename NAME --pane PANE`",
-        ));
-    };
+    let session = mover.own_session().ok_or(Unlocated::Unnamed)?;
     let mut showing = panes().filter(|(_, pane)| shows(pane, session));
-    let found = showing.next().ok_or_else(|| {
-        refused("Your session has no saved pane in a channel yet. Name a pane with `--pane PANE`")
-    })?;
-    let others: Vec<_> = showing.map(|(_, pane)| pane.id.to_string()).collect();
+    let found = showing.next().ok_or(Unlocated::NoSavedPane)?;
+    let others: Vec<_> = showing.map(|(_, pane)| pane.id).collect();
     if !others.is_empty() {
-        return Err(refused(format!(
-            "Your session shows in more than one saved pane. Name the pane with `--pane`: {}, {}",
-            found.1.id,
-            others.join(", ")
-        )));
+        return Err(Unlocated::Several(
+            std::iter::once(found.1.id).chain(others).collect(),
+        ));
     }
     Ok(found)
+}
+
+/// Lists pane IDs for a refusal.
+pub(super) fn listed(ids: &[CardId]) -> String {
+    ids.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn locate_pane<'a>(
+    model: &'a WorkspaceModel,
+    mover: &Mover,
+    pane: Option<CardId>,
+) -> Result<(&'a View, &'a Pane), ProtocolError> {
+    find_pane(model, mover, pane).map_err(|unlocated| match unlocated {
+        Unlocated::NotShared(id) => refused(format!(
+            "Pane {id} isn't shared yet; rename it from the window that shows it. `cagents ls` lists the sessions whose panes you can name"
+        )),
+        Unlocated::Unnamed => refused("Name the pane: `cagents pane rename NAME --pane PANE`"),
+        Unlocated::NoSavedPane => refused(
+            "Your session has no saved pane in a channel yet. Name a pane with `--pane PANE`",
+        ),
+        Unlocated::Several(ids) => refused(format!(
+            "Your session shows in more than one saved pane. Name the pane with `--pane`: {}",
+            listed(&ids)
+        )),
+    })
 }
 
 pub(super) fn refused(message: impl Into<String>) -> ProtocolError {
