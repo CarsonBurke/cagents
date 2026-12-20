@@ -44,8 +44,9 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     let root = path.parent().unwrap().to_owned();
     let project = root.join("project");
     std::fs::create_dir_all(project.join("src")).unwrap();
-    std::fs::write(project.join("src/lib.rs"), "fn lib() {}\n").unwrap();
-    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(project.join("src/lib.rs"), "fn lib() {}\n".repeat(40)).unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n".repeat(10)).unwrap();
+    std::fs::write(project.join("empty.rs"), "").unwrap();
     std::fs::write(root.join("secret.txt"), "outside\n").unwrap();
     std::os::unix::fs::symlink(root.join("secret.txt"), project.join("escape.txt")).unwrap();
     // The project, as a link elsewhere names it.
@@ -252,6 +253,23 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
         ProtocolErrorCode::InvalidRequest,
     );
     assert!(message.contains("lines count from 1"), "{message}");
+    let message = refused(
+        open_as(AGENT, &project.join("src/lib.rs"), Some(41), None),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains("which has 40 lines"), "{message}");
+    let message = refused(
+        open_as(AGENT, &project.join("empty.rs"), Some(1), None),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains("is empty"), "{message}");
+    // Outside-project paths never reveal their line count even with a large line.
+    let message = refused(
+        open_as(AGENT, &project.join("escape.txt"), Some(999), None),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains(outside), "{message}");
+    assert!(!message.contains("line"), "{message}");
     assert_eq!(strip(home).len(), 4);
 
     // Limited approvals open files only in a channel showing a pane the
@@ -259,10 +277,15 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     let opened = open_as(LIMITED, &project.join("README.md"), None, None);
     refused(opened, ProtocolErrorCode::InvalidRequest);
     std::fs::write(project.join("README.md"), "# Project\n").unwrap();
-    let readme = open_as(LIMITED, &project.join("README.md"), None, None).unwrap();
+    let message = refused(
+        open_as(LIMITED, &project.join("README.md"), Some(2), None),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains("which has 1 line"), "{message}");
+    let readme = open_as(LIMITED, &project.join("README.md"), Some(1), None).unwrap();
     assert_eq!(*strip(home).last().unwrap(), readme.pane.id);
     let message = refused(
-        open_as(LIMITED, &project.join("README.md"), None, Some(other)),
+        open_as(LIMITED, &project.join("README.md"), Some(999), Some(other)),
         ProtocolErrorCode::PermissionDenied,
     );
     assert!(message.contains("can't open files in it"), "{message}");
