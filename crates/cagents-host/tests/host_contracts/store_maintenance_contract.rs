@@ -639,14 +639,57 @@ fn begin_chat(chat: &ClientHandle) {
     wait_for_reply(chat, "CONSOLE_RESULT_1");
 }
 
-fn confirmed_chat(client: &mut ControlClient) -> chat::Session {
+fn listed_chat(client: &mut ControlClient) -> chat::Session {
     let [chat] = client.list_chats().unwrap().try_into().unwrap();
-    assert!(chat.launch.session_id.is_some());
-    assert!(matches!(
-        &chat.native_continuity,
-        NativeContinuity::RetainedClaudeActor { .. }
-    ));
-    assert_eq!(chat.proof.as_ref(), Some(client.proof()));
+    chat
+}
+
+/// The daemon's entry for a new conversation, once it names the provider's
+/// session. The daemon learns that identity from the retained actor's state,
+/// which its proxy thread samples apart from the transcript reads a window
+/// makes. A window can therefore show the turn that reported the session
+/// before the daemon's inventory names it.
+fn newly_confirmed_chat(client: &mut ControlClient) -> chat::Session {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let chat = listed_chat(client);
+        if chat.launch.session_id.is_some() {
+            return assert_retained(client, chat);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never named the confirmed conversation: {chat:?}\n{}",
+            daemon_log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn confirmed_chat(client: &mut ControlClient) -> chat::Session {
+    let chat = listed_chat(client);
+    assert!(
+        chat.launch.session_id.is_some(),
+        "{chat:?}\n{}",
+        daemon_log()
+    );
+    assert_retained(client, chat)
+}
+
+fn assert_retained(client: &ControlClient, chat: chat::Session) -> chat::Session {
+    assert!(
+        matches!(
+            &chat.native_continuity,
+            NativeContinuity::RetainedClaudeActor { .. }
+        ),
+        "{chat:?}\n{}",
+        daemon_log()
+    );
+    assert_eq!(
+        chat.proof.as_ref(),
+        Some(client.proof()),
+        "{chat:?}\n{}",
+        daemon_log()
+    );
     chat
 }
 
@@ -784,7 +827,7 @@ fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
     let terminal = start_terminal(&mut client, &root);
     let chat = retained_chat(&root, &paths.socket);
     begin_chat(&chat);
-    let original_chat = confirmed_chat(&mut client);
+    let original_chat = newly_confirmed_chat(&mut client);
     let native = holder_registry::Kind::Native;
     let provider = holder_owner(original_chat.id, native).unwrap().unwrap();
     drop(chat);
