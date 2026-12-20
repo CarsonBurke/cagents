@@ -68,16 +68,13 @@ pub(super) const SHARED_MASTER_PERSIST_SECONDS: u32 = if crate::instance::IS_DEV
     180
 };
 /// How long a process waits for another's dial before connecting on its own.
-/// It exceeds what the dialling process may spend before its dial records
-/// anything: its first scope trial (two tries where systemd predates 254),
-/// `ssh -G`, then `ConnectTimeout`. So when the device does not answer, the
-/// waiting process finds the dial's record instead of making the same dial.
-pub(super) const DIAL_WAIT: Duration = Duration::from_secs(
-    2 * CONFIGURATION_TIMEOUT.as_secs()
-        + CONFIGURATION_TIMEOUT.as_secs()
-        + super::CONNECT_TIMEOUT.as_secs()
-        + 1,
-);
+/// The dialling process takes the lock only to dial, so this exceeds
+/// `ConnectTimeout`: when the device does not answer, the waiting process
+/// finds the dial's record instead of making the same dial.
+pub(super) const DIAL_WAIT: Duration = Duration::from_secs(super::CONNECT_TIMEOUT.as_secs() + 1);
+// A session that waits out a dial must still have time to connect on its
+// own before the client asking for it gives up.
+const _: () = assert!(DIAL_WAIT.as_secs() < crate::control::REMOTE_HANDSHAKE_TIMEOUT.as_secs());
 /// How often a waiting process looks again.
 pub(super) const DIAL_POLL: Duration = Duration::from_millis(200);
 /// How long a session that joined a listening master has to reach the
@@ -109,25 +106,11 @@ static LEADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// Lets this process start the shared masters others join, unless it was
 /// started in a cagents terminal or by an agent. Called once by a window.
 /// Every other process only joins a master that is already there.
-///
-/// A process that leads tries its scope at once, off the caller's thread, so
-/// that its first dial, which holds the dial lock while others wait, seldom
-/// waits for that trial too.
 pub fn lead_shared_ssh_masters() {
     let launched = crate::account::LAUNCH_MARKERS
         .iter()
         .any(|marker| std::env::var_os(marker).is_some());
     LEADS.store(!launched, std::sync::atomic::Ordering::Relaxed);
-    if !launched && cfg!(target_os = "linux") {
-        let tried = thread::Builder::new()
-            .name("cagents-scope-trial".into())
-            .spawn(|| {
-                scope::USER.available();
-            });
-        if let Err(error) = tried {
-            tracing::debug!(%error, "could not try a shared SSH scope ahead of a dial");
-        }
-    }
 }
 
 /// Whether this process may start a shared master now: it was let lead, and
@@ -286,7 +269,8 @@ impl Destination {
     /// `leads`, which may try a scope, and the user's configuration, read
     /// by `ssh -G`, are asked only once this session is to connect and its
     /// route depends on them: a session held back by a down record or by
-    /// another's dial runs neither.
+    /// another's dial runs neither. They are asked before the dial lock is
+    /// taken, so that the lock, which others wait on, covers only the dial.
     pub(super) fn admission(
         &self,
         no_start: bool,
@@ -326,7 +310,7 @@ impl Destination {
         // A dial under way may bring up a master to join or find the device
         // down; a connection of its own to a device lately reached, which
         // keeps no one else waiting, waits for it too.
-        if !in_doubt && self.dialling() {
+        if self.dialling() {
             return Admission::Wait;
         }
         let take_lock = || match self.begin_dial() {
@@ -337,28 +321,19 @@ impl Destination {
                 Err(plan(Route::Alone, None))
             }
         };
-        // While the device may be down, this session dials for all, so it
-        // takes the lock before deciding its route. Its first scope trial,
-        // usually done ahead of any dial, and `ssh -G`, each usually
-        // milliseconds, then count against the others' `DIAL_WAIT`, which
-        // leaves room for their bounds.
-        let held = if in_doubt {
-            match take_lock() {
-                Ok(dial) => Some(dial),
-                Err(admission) => return admission,
-            }
-        } else {
-            None
-        };
+        // Its first scope trial and `ssh -G`, each bounded at 5 s and
+        // usually milliseconds, then kept for the process, run before the
+        // lock, so they never count against the others' `DIAL_WAIT`.
         let master = if leads() { self.master() } else { None };
-        let dial = match held {
-            Some(dial) => dial,
-            // Outside doubt, a connection of its own takes no lock.
-            None if master.is_none() => return plan(Route::Alone, None),
-            None => match take_lock() {
-                Ok(dial) => dial,
-                Err(admission) => return admission,
-            },
+        // While the device may be down, this session dials for all, so it
+        // takes the lock even to connect on its own. Outside doubt, a
+        // connection of its own takes no lock.
+        if !in_doubt && master.is_none() {
+            return plan(Route::Alone, None);
+        }
+        let dial = match take_lock() {
+            Ok(dial) => dial,
+            Err(admission) => return admission,
         };
         // A dial that let go of the lock since may have started one.
         if let Some(master) = listening() {
@@ -1468,8 +1443,7 @@ mod tests {
         assert!(matches!(plan.route, Route::Lead(_)));
         assert_eq!(asked(), (1, 1), "read once the window dials");
         drop(plan);
-        // While the device may be down, only once this session holds the
-        // dial.
+        // While the device may be down, only once no other session dials.
         let (route, dialling) = route(window.admission(false, None, leads, now));
         assert!(matches!(route, Route::Lead(_)) && dialling);
         assert_eq!(asked(), (2, 2));
