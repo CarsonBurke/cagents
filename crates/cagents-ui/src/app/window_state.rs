@@ -67,6 +67,19 @@ impl std::ops::Index<&ProjectId> for GitHubAvailabilityMap {
     }
 }
 
+/// A startup failure: what it means for the person, and the component's own
+/// report, which is what a strict launch hands back.
+pub(crate) struct StartupFailure {
+    pub(super) headline: &'static str,
+    pub(super) cause: String,
+}
+
+impl StartupFailure {
+    pub(super) fn notice(self) -> super::TransientNotice {
+        super::TransientNotice::failure(self.headline, self.cause)
+    }
+}
+
 /// Everything `bootstrap` resolves before iced exists, named rather than
 /// positional: this used to be a nine-wide tuple mutated through `bootstrap.7`.
 pub(crate) struct Bootstrap {
@@ -79,7 +92,7 @@ pub(crate) struct Bootstrap {
     pub(super) settings_write_blocked: bool,
     /// The one failure that is fatal under the launch handshake, so it stays
     /// separate from the advisory warnings below.
-    pub(super) status: Option<String>,
+    pub(super) status: Option<StartupFailure>,
     pub(super) save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
     pub(super) restore_warnings: Vec<cagents_window_store::RestoreWarning>,
