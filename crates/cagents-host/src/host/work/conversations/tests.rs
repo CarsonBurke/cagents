@@ -4084,3 +4084,64 @@ fn issues_named_by_address_are_read_in_batches_and_listed_as_what_they_are() {
             .is_empty()
     );
 }
+
+#[test]
+fn merged_pull_request_carries_changed_files_from_snapshot_and_observation() {
+    // 1. Observed path (`Newest::Observed`):
+    let mut found = listed(1, "feat", "MERGED");
+    found.additions = Some(14);
+    found.deletions = Some(5);
+    found.changed_files = Some(6);
+    let observed = BTreeMap::from([(key("me", 1), observed_now(&found, now_unix_ms(), None))]);
+    let row = pushed_row(&facts("/w/app"), &observed);
+    assert_eq!(row.changed_files, Some(6));
+    assert_eq!(
+        row.diff,
+        Some(DiffStat {
+            additions: 14,
+            deletions: 5,
+        })
+    );
+
+    // 2. Snapshot path (`Newest::Listed`) with empty observations:
+    let mut listed_facts = facts("/w/app");
+    let mut merged = listed(2, "old", "MERGED");
+    merged.additions = Some(9);
+    merged.deletions = Some(2);
+    merged.changed_files = Some(3);
+    let snapshot = listed_facts
+        .project
+        .as_mut()
+        .unwrap()
+        .snapshot
+        .as_mut()
+        .unwrap();
+    Arc::make_mut(snapshot).pull_requests = vec![merged];
+    let watched = watched(&[(
+        Reference::PullRequest(key("me", 2)),
+        Relation::Created,
+        false,
+    )]);
+    let assembled = assemble(
+        &watched,
+        Some(&listed_facts),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+        &bases::Heads::default(),
+    );
+    let snapshot_row = assembled
+        .pull_requests
+        .iter()
+        .find(|row| row.number == 2)
+        .unwrap();
+    assert_eq!(snapshot_row.changed_files, Some(3));
+    assert_eq!(
+        snapshot_row.diff,
+        Some(DiffStat {
+            additions: 9,
+            deletions: 2,
+        })
+    );
+}

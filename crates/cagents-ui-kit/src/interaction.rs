@@ -42,6 +42,8 @@ pub use list_navigation::{
 };
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
+mod focus_fallback;
+pub use focus_fallback::{focus_fallback, focus_fallbacks};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;

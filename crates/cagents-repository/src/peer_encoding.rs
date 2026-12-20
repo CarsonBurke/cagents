@@ -36,6 +36,16 @@ pub fn before_conversation_issues<T>(_: &T) -> bool {
 /// authoritative once the transcript has been read.
 pub const EMPTY_CONVERSATION_REFERENCES: u16 = 298;
 
+/// The first protocol whose conversation pull request rows carry their
+/// changed-file count from GitHub. A client before it is sent them without,
+/// and falls back to open projects' pull request lists.
+pub const CONVERSATION_PULL_REQUEST_FILES: u16 = 314;
+
+/// Omit the trailing changed-file count from older wire layouts.
+pub fn before_conversation_pull_request_files<T>(_: &T) -> bool {
+    encoding_before(CONVERSATION_PULL_REQUEST_FILES)
+}
+
 thread_local! {
     /// The older protocol this thread is encoding a message for.
     static ENCODING_FOR: Cell<Option<u16>> = const { Cell::new(None) };

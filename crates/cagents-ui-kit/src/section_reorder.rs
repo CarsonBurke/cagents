@@ -329,6 +329,11 @@ fn before<K: Copy + PartialEq>(blocks: &[Placed<K>], source: K, y: f32) -> Optio
     blocks
         .iter()
         .filter(|block| block.key != source)
+        .filter(|block| {
+            block
+                .clip
+                .is_none_or(|clip| block.bounds.y + block.bounds.height > clip.y)
+        })
         .find(|block| y < block.shown().center_y())
         .map(|block| block.key)
 }
@@ -393,15 +398,18 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
         };
         let y = drag.position.y;
         let bottom = bounds.y + bounds.height;
-        // Only within the scrollable: above it, over the header, the
-        // pointer is choosing the first place.
-        let depth = if (bounds.y..bounds.y + EDGE).contains(&y) {
-            -(bounds.y + EDGE - y)
-        } else if (bottom - EDGE..=bottom).contains(&y) {
-            y - (bottom - EDGE)
+        // Include the fixed header and overshoots above/below the scrollable
+        // so dragging quickly toward either end auto-scrolls smoothly.
+        let depth = if y < bounds.y + EDGE {
+            -(bounds.y + EDGE - y).min(EDGE)
+        } else if y > bottom - EDGE {
+            (y - (bottom - EDGE)).min(EDGE)
         } else {
             return false;
         };
+        if depth < 0.0 && translation.y <= 0.0 {
+            return false;
+        }
         let mut scroll = operation::scrollable::scroll_by::<()>(
             id,
             AbsoluteOffset {
@@ -425,6 +433,43 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
             drag.scroll = find.scroll;
         }
         true
+    }
+
+    /// Bounds of the 2-pixel drop indicator line for an active drag, clamped
+    /// to the target block's visible region so it never paints over the fixed
+    /// header above a scrolled list.
+    fn indicator_bounds(
+        &self,
+        drag: &Drag<K>,
+        layout_bounds: Rectangle,
+        clipped: Rectangle,
+    ) -> Option<Rectangle> {
+        if !drag.moved {
+            return None;
+        }
+        let before = before(&drag.blocks, drag.source, drag.position.y);
+        if !self.changes(drag.source, before) {
+            return None;
+        }
+        // Above the block it lands before, or below the last, kept
+        // within the part of the window that block shows in.
+        let (y, region) =
+            match before.and_then(|before| drag.blocks.iter().find(|block| block.key == before)) {
+                Some(block) => (block.bounds.y, block.clip),
+                None => drag.blocks.last().map_or((layout_bounds.y, None), |last| {
+                    (last.bounds.y + last.bounds.height, last.clip)
+                }),
+            };
+        let region = match region {
+            Some(region) => region.intersection(&clipped)?,
+            None => clipped,
+        };
+        Some(Rectangle {
+            x: layout_bounds.x + design::space::XS,
+            y: (y - 1.0).clamp(region.y, (region.y + region.height - 2.0).max(region.y)),
+            width: (layout_bounds.width - 2.0 * design::space::XS).max(0.0),
+            height: 2.0,
+        })
     }
 }
 
@@ -694,8 +739,7 @@ where
             return;
         };
         let accent = design::accent_color(theme);
-        let before = before(&drag.blocks, drag.source, drag.position.y);
-        let lands = self.changes(drag.source, before);
+        let indicator = self.indicator_bounds(drag, layout.bounds(), clipped);
         renderer.with_layer(clipped, |renderer| {
             if let Some(source) = drag.blocks.iter().find(|block| block.key == drag.source) {
                 renderer.fill_quad(
@@ -710,43 +754,19 @@ where
                     accent.scale_alpha(0.10),
                 );
             }
-            if !lands {
-                return;
-            }
-            // Above the block it lands before, or below the last, kept
-            // within the part of the window that block shows in.
-            let (y, region) = match before
-                .and_then(|before| drag.blocks.iter().find(|block| block.key == before))
-            {
-                Some(block) => (block.bounds.y, block.clip),
-                None => drag
-                    .blocks
-                    .last()
-                    .map_or((layout.bounds().y, None), |last| {
-                        (last.bounds.y + last.bounds.height, last.clip)
-                    }),
-            };
-            let region = region
-                .and_then(|region| region.intersection(&clipped))
-                .unwrap_or(clipped);
-            let bounds = layout.bounds();
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle {
-                        x: bounds.x + design::space::XS,
-                        y: (y - 1.0)
-                            .clamp(region.y, (region.y + region.height - 2.0).max(region.y)),
-                        width: (bounds.width - 2.0 * design::space::XS).max(0.0),
-                        height: 2.0,
-                    },
-                    border: cosmic::iced::Border {
-                        radius: 1.0.into(),
+            if let Some(indicator) = indicator {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: indicator,
+                        border: cosmic::iced::Border {
+                            radius: 1.0.into(),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
-                    ..Default::default()
-                },
-                accent,
-            );
+                    accent,
+                );
+            }
         });
     }
 
@@ -1010,6 +1030,10 @@ mod tests {
         node: layout::Node,
     }
 
+    fn grip_id(key: Key) -> Id {
+        Id::new(format!("section_reorder.test.grip.{key:?}"))
+    }
+
     /// A 40-pixel block, with a 20-pixel grip at its left and a button
     /// filling the rest.
     fn block(key: Key) -> (Key, Element<'static, Action>) {
@@ -1019,6 +1043,7 @@ mod tests {
                 widget::row::with_children(vec![
                     grip(
                         widget::button::custom(widget::Space::new())
+                            .id(grip_id(key))
                             .width(20)
                             .height(40)
                             .on_press(Action::Pressed),
@@ -1094,8 +1119,9 @@ mod tests {
             }
         }
 
-        fn event(&mut self, event: Event, at: Point) -> Vec<Action> {
+        fn event_with_capture(&mut self, event: Event, at: Point) -> (Vec<Action>, bool) {
             let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
             self.element.as_widget_mut().update(
                 &mut self.tree,
                 &event,
@@ -1103,10 +1129,25 @@ mod tests {
                 mouse::Cursor::Available(at),
                 &self.renderer,
                 &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
+                &mut shell,
                 &Rectangle::with_size(Size::new(200.0, 120.0)),
             );
-            messages
+            let captured = shell.is_event_captured();
+            (messages, captured)
+        }
+
+        fn event(&mut self, event: Event, at: Point) -> Vec<Action> {
+            self.event_with_capture(event, at).0
+        }
+
+        fn focus(&mut self, id: Id) {
+            let mut op = operation::focusable::focus::<()>(id);
+            self.element.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&self.node),
+                &self.renderer,
+                &mut op,
+            );
         }
 
         fn drag(&mut self, from: Point, to: Point) -> Vec<Action> {
@@ -1183,5 +1224,308 @@ mod tests {
             vec![Action::Moved(Key::B, None)],
             "B, half shown, drops below C's shown middle"
         );
+    }
+
+    #[test]
+    fn alt_up_on_first_block_under_scrolled_header_captures_without_moving() {
+        let mut surface = scrolled_surface();
+        surface.focus(grip_id(Key::B));
+        let alt_up = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowUp),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowUp),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT,
+            text: None,
+            repeat: false,
+        });
+        let (messages, captured) = surface.event_with_capture(alt_up, Point::ORIGIN);
+        assert!(
+            messages.is_empty(),
+            "Alt+Up on first block under fixed header must not move it above header: {messages:?}"
+        );
+        assert!(captured, "Alt+Up on a focused grip must capture the key");
+
+        // Alt+Down on that same focused grip moves B after C.
+        let alt_down = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT,
+            text: None,
+            repeat: false,
+        });
+        let (messages, captured) = surface.event_with_capture(alt_down, Point::ORIGIN);
+        assert_eq!(messages, vec![Action::Moved(Key::B, None)]);
+        assert!(captured);
+    }
+
+    #[test]
+    fn dragging_over_scrolled_header_clamps_indicator_to_scrollable_and_autoscrolls_to_top() {
+        let id = Id::new("section_reorder.test.scroll.three");
+        // 40-pixel fixed header, then A (0..40), B (40..80), C (80..120) inside
+        // a 60-pixel scrollable at y=40..100, scrolled 50px down so A is hidden
+        // above the header (y=-10..30), B shows at 40..70, and C shows at 70..100.
+        let header: Element<'static, Action> = widget::button::custom(widget::Space::new())
+            .width(Length::Fill)
+            .height(40)
+            .on_press(Action::Pressed)
+            .into();
+        let rest = [Key::A, Key::B, Key::C]
+            .into_iter()
+            .map(|key| (identity(key), marked(block(key).1, Mark::Block(key))))
+            .collect();
+        let mut reorder = Reorder {
+            content: widget::column::with_children(vec![
+                widget::container(header).width(Length::Fill).into(),
+                widget::scrollable(crate::interaction::keyed_list_rows(rest))
+                    .id(id.clone())
+                    .height(60)
+                    .into(),
+            ])
+            .into(),
+            keys: vec![Key::A, Key::B, Key::C],
+            enabled: true,
+            moved: Box::new(Action::Moved),
+        };
+        let renderer = super::super::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&reorder as &dyn Widget<Action, Theme, Renderer>);
+        let node = reorder.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(200.0, 120.0)),
+        );
+        let mut scroll = operation::scrollable::scroll_to::<()>(
+            id,
+            AbsoluteOffset {
+                x: None,
+                y: Some(50.0),
+            },
+        );
+        reorder.operate(&mut tree, Layout::new(&node), &renderer, &mut scroll);
+
+        let viewport = Rectangle::with_size(Size::new(200.0, 120.0));
+        let send = |reorder: &mut Reorder<'static, Key, Action>,
+                    tree: &mut Tree,
+                    event: Event,
+                    at: Point| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            reorder.update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            messages
+        };
+
+        // Start dragging C's grip (at y=80) up over the fixed header (y=5).
+        assert!(
+            send(
+                &mut reorder,
+                &mut tree,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Point::new(10.0, 80.0),
+            )
+            .is_empty()
+        );
+        assert!(
+            send(
+                &mut reorder,
+                &mut tree,
+                Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(10.0, 5.0),
+                }),
+                Point::new(10.0, 5.0),
+            )
+            .is_empty()
+        );
+
+        // Before auto-scroll finishes, the drop indicator stays clamped to the
+        // top edge of the scrollable (y = 40.0), never painting over the header.
+        let drag = tree
+            .state
+            .downcast_ref::<State<Key>>()
+            .drag
+            .as_ref()
+            .expect("active drag");
+        let indicator = reorder
+            .indicator_bounds(drag, Layout::new(&node).bounds(), viewport)
+            .expect("drop indicator present");
+        assert_eq!(
+            indicator.y, 40.0,
+            "indicator must clamp to scrollable top, not header: {indicator:?}"
+        );
+
+        // Redraw frames while holding over the header auto-scroll all the way
+        // back to y = 0.0, bringing A back into view.
+        let redraw = Event::Window(window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        for _ in 0..10 {
+            let _ = send(
+                &mut reorder,
+                &mut tree,
+                redraw.clone(),
+                Point::new(10.0, 5.0),
+            );
+        }
+        let drag = tree
+            .state
+            .downcast_ref::<State<Key>>()
+            .drag
+            .as_ref()
+            .expect("active drag");
+        assert_eq!(
+            drag.scroll.as_ref().unwrap().translation.y,
+            0.0,
+            "dragging over header must auto-scroll scrollable back to top"
+        );
+        let indicator = reorder
+            .indicator_bounds(drag, Layout::new(&node).bounds(), viewport)
+            .expect("drop indicator present at top");
+        assert_eq!(indicator.y, 40.0);
+
+        // Releasing now drops C before A (visible at top), not off-screen.
+        let dropped = send(
+            &mut reorder,
+            &mut tree,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            Point::new(10.0, 5.0),
+        );
+        assert_eq!(dropped, vec![Action::Moved(Key::C, Some(Key::A))]);
+    }
+
+    #[test]
+    fn tall_header_drag_skips_hidden_block_until_autoscroll_reveals_it() {
+        let id = Id::new("section_reorder.test.scroll.tall_header");
+        // 100-pixel fixed header above a 60-pixel scrollable (y=100..160),
+        // scrolled 50px down so A sits at y=50..90 (hidden above clip y=100),
+        // B sits at y=90..130 (clipped to 100..130), and C sits at y=130..170.
+        let header: Element<'static, Action> = widget::button::custom(widget::Space::new())
+            .width(Length::Fill)
+            .height(100)
+            .on_press(Action::Pressed)
+            .into();
+        let rest = [Key::A, Key::B, Key::C]
+            .into_iter()
+            .map(|key| (identity(key), marked(block(key).1, Mark::Block(key))))
+            .collect();
+        let mut reorder = Reorder {
+            content: widget::column::with_children(vec![
+                widget::container(header).width(Length::Fill).into(),
+                widget::scrollable(crate::interaction::keyed_list_rows(rest))
+                    .id(id.clone())
+                    .height(60)
+                    .into(),
+            ])
+            .into(),
+            keys: vec![Key::A, Key::B, Key::C],
+            enabled: true,
+            moved: Box::new(Action::Moved),
+        };
+        let renderer = super::super::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(200.0, 180.0));
+        let mut tree = Tree::new(&reorder as &dyn Widget<Action, Theme, Renderer>);
+        let node = reorder.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut scroll = operation::scrollable::scroll_to::<()>(
+            id,
+            AbsoluteOffset {
+                x: None,
+                y: Some(50.0),
+            },
+        );
+        reorder.operate(&mut tree, Layout::new(&node), &renderer, &mut scroll);
+
+        let send = |reorder: &mut Reorder<'static, Key, Action>,
+                    tree: &mut Tree,
+                    event: Event,
+                    at: Point| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            reorder.update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            messages
+        };
+
+        // Drag C (y=145) over the tall header (y=30 < A.bounds.y = 50):
+        // before() must skip hidden A and target visible B, not off-screen A.
+        assert!(
+            send(
+                &mut reorder,
+                &mut tree,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Point::new(10.0, 145.0),
+            )
+            .is_empty()
+        );
+        assert!(
+            send(
+                &mut reorder,
+                &mut tree,
+                Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(10.0, 30.0),
+                }),
+                Point::new(10.0, 30.0),
+            )
+            .is_empty()
+        );
+        let drag = tree
+            .state
+            .downcast_ref::<State<Key>>()
+            .drag
+            .as_ref()
+            .expect("active drag");
+        assert_eq!(
+            before(&drag.blocks, drag.source, drag.position.y),
+            Some(Key::B),
+            "before() must pass over hidden A even when pointer y < A.bounds.y"
+        );
+        let indicator = reorder
+            .indicator_bounds(drag, Layout::new(&node).bounds(), viewport)
+            .expect("indicator present");
+        assert_eq!(indicator.y, 100.0);
+
+        // Once auto-scroll brings A into view, before() switches to Some(Key::A).
+        let redraw = Event::Window(window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        for _ in 0..10 {
+            let _ = send(
+                &mut reorder,
+                &mut tree,
+                redraw.clone(),
+                Point::new(10.0, 30.0),
+            );
+        }
+        let dropped = send(
+            &mut reorder,
+            &mut tree,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            Point::new(10.0, 30.0),
+        );
+        assert_eq!(dropped, vec![Action::Moved(Key::C, Some(Key::A))]);
     }
 }
