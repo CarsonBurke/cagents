@@ -491,6 +491,18 @@ impl Card {
     }
 }
 
+/// An in-flight `"Try again"` download request awaiting host confirmation
+/// ([`Event::DownloadRetry`]) before the failed UI row is removed.
+struct PendingRetry {
+    retry: u64,
+    download: DownloadId,
+    pane: PaneId,
+    url: String,
+    /// One-shot replacement pane set when `reopen_in_software` replaces `pane`
+    /// while the retry is still in flight.
+    reroute_pane: Option<PaneId>,
+}
+
 struct Client {
     registrations: Option<Receiver<(Registration, Option<AgentPane>)>>,
     wake: Arc<Wake>,
@@ -533,6 +545,10 @@ struct Client {
     /// downloads were still running; the host closes each once its last active
     /// download ends or is cancelled.
     retired_panes: HashSet<PaneId>,
+    /// Next correlation ID for [`Request::StartDownload`].
+    next_retry: u64,
+    /// `"Try again"` requests sent to the host and awaiting [`Event::DownloadRetry`].
+    pending_retries: Vec<PendingRetry>,
 }
 
 impl Client {
@@ -561,6 +577,8 @@ impl Client {
             downloads_bridge,
             downloads: Vec::new(),
             retired_panes: HashSet::new(),
+            next_retry: 0,
+            pending_retries: Vec::new(),
         };
         loop {
             client.wake.clear();
@@ -823,6 +841,12 @@ impl Client {
             .is_some_and(|pane| self.pane_has_downloads(pane))
     }
 
+    fn card_has_pending_retries(&self, index: usize) -> bool {
+        self.cards[index]
+            .pane
+            .is_some_and(|pane| self.pending_retries.iter().any(|entry| entry.pane == pane))
+    }
+
     fn download_update(&self, id: DownloadId, update: DownloadUpdate) {
         self.downloads_bridge.publish(id, update);
     }
@@ -965,6 +989,38 @@ impl Client {
         }
     }
 
+    fn is_live_person_pane(&self, pane: PaneId) -> bool {
+        self.cards
+            .iter()
+            .any(|card| card.profile.is_none() && card.pane == Some(pane) && !card.closed)
+    }
+
+    fn send_retry(&mut self, download: DownloadId, pane: PaneId, url: String) {
+        let Some(host) = &mut self.host else {
+            self.download_update(download, DownloadUpdate::RetryUnavailable);
+            return;
+        };
+        let retry = self.next_retry.saturating_add(1);
+        let request = Request::StartDownload {
+            pane,
+            retry,
+            url: url.clone(),
+        };
+        if !serde_json::to_vec(&request).is_ok_and(|bytes| bytes.len() <= wire::MAX_MESSAGE) {
+            self.download_update(download, DownloadUpdate::RetryUnavailable);
+            return;
+        }
+        self.next_retry = retry;
+        host.send(request);
+        self.pending_retries.push(PendingRetry {
+            retry,
+            download,
+            pane,
+            url,
+            reroute_pane: None,
+        });
+    }
+
     fn retry_download(&mut self, id: DownloadId, url: String) {
         let pane = self
             .cards
@@ -978,17 +1034,73 @@ impl Client {
                     .find(|card| card.profile.is_none() && card.pane.is_some() && !card.closed)
             })
             .and_then(|card| card.pane);
-        if let (Some(pane), Some(host)) = (pane, &mut self.host) {
-            host.send(Request::StartDownload { pane, url });
-            self.download_update(id, DownloadUpdate::RetryStarted);
+        if let Some(pane) = pane
+            && self.host.is_some()
+        {
+            // Keep the failed row until the host answers `Event::DownloadRetry`
+            // confirming Chromium actually accepted the download.
+            self.send_retry(id, pane, url);
         } else {
             self.download_update(id, DownloadUpdate::RetryUnavailable);
+        }
+    }
+
+    fn download_retry_event(&mut self, pane: PaneId, retry: u64, started: bool) {
+        let Some(pos) = self
+            .pending_retries
+            .iter()
+            .position(|entry| entry.retry == retry && entry.pane == pane)
+        else {
+            return;
+        };
+        let entry = self.pending_retries.remove(pos);
+        if started && self.is_live_person_pane(pane) {
+            self.download_update(entry.download, DownloadUpdate::RetryStarted);
+        } else {
+            self.resolve_failed_retry(entry);
+            if let Some(index) = self.card_for(pane) {
+                self.hibernate_when_idle(index);
+            }
+        }
+    }
+
+    fn resolve_failed_retry(&mut self, entry: PendingRetry) {
+        if let Some(next_pane) = entry.reroute_pane
+            && self.host.is_some()
+            && self.is_live_person_pane(next_pane)
+        {
+            self.send_retry(entry.download, next_pane, entry.url);
+        } else {
+            self.download_update(entry.download, DownloadUpdate::RetryUnavailable);
+        }
+    }
+
+    fn fail_pending_retries_for_pane(&mut self, pane: PaneId) {
+        let mut failed = Vec::new();
+        let mut i = 0;
+        while i < self.pending_retries.len() {
+            if self.pending_retries[i].pane == pane {
+                failed.push(self.pending_retries.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        for entry in failed {
+            self.resolve_failed_retry(entry);
+        }
+    }
+
+    fn fail_all_pending_retries(&mut self) {
+        let retries = std::mem::take(&mut self.pending_retries);
+        for entry in retries {
+            self.download_update(entry.download, DownloadUpdate::RetryUnavailable);
         }
     }
 
     fn cancel_all_downloads(&mut self) {
         let downloads = std::mem::take(&mut self.downloads);
         let retired = std::mem::take(&mut self.retired_panes);
+        self.pending_retries.clear();
         if let Some(host) = &mut self.host {
             for (_, pane, host_id) in downloads {
                 host.send(Request::DownloadDecision {
@@ -1000,6 +1112,9 @@ impl Client {
             for pane in retired {
                 host.send(Request::Close { pane });
             }
+        }
+        for index in 0..self.cards.len() {
+            self.hibernate_when_idle(index);
         }
     }
 
@@ -1243,7 +1358,7 @@ impl Client {
     /// Hibernates card `index` once nothing holds it open, if the window let
     /// it hibernate meanwhile.
     fn hibernate_when_idle(&mut self, index: usize) {
-        if !self.card_has_downloads(index) {
+        if !self.card_has_downloads(index) && !self.card_has_pending_retries(index) {
             let card = &mut self.cards[index];
             if card.pdf_fetch.is_none()
                 && !card.driven
@@ -1411,6 +1526,7 @@ impl Client {
         }
         if self.cards[index].driven
             || self.card_has_downloads(index)
+            || self.card_has_pending_retries(index)
             || self.cards[index].pdf_fetch.is_some()
         {
             self.cards[index].hibernation_deferred = true;
@@ -1631,6 +1747,7 @@ impl Client {
             ));
         }
         self.all_downloads_lost(DOWNLOAD_HOST_GONE);
+        self.fail_all_pending_retries();
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;
@@ -1748,8 +1865,17 @@ impl Client {
                 }
                 return;
             }
+            Event::DownloadRetry {
+                pane,
+                retry,
+                started,
+            } => {
+                self.download_retry_event(*pane, *retry, *started);
+                return;
+            }
             Event::Closed { pane } if self.retired_panes.remove(pane) => {
                 self.downloads_lost_for_pane(*pane, DOWNLOAD_CLOSED);
+                self.fail_pending_retries_for_pane(*pane);
                 return;
             }
             Event::Terminated { pane, .. } if self.retired_panes.remove(pane) => {
@@ -1757,6 +1883,7 @@ impl Client {
                     host.send(Request::Close { pane: *pane });
                 }
                 self.downloads_lost_for_pane(*pane, DOWNLOAD_PAGE_STOPPED);
+                self.fail_pending_retries_for_pane(*pane);
                 return;
             }
             Event::Failed {
@@ -1781,6 +1908,9 @@ impl Client {
             event => event.pane(),
         };
         let Some(index) = pane.and_then(|pane| self.card_for(pane)) else {
+            if let Event::Closed { pane } | Event::Terminated { pane, .. } = event {
+                self.fail_pending_retries_for_pane(pane);
+            }
             return;
         };
         let card = &mut self.cards[index];
@@ -2073,6 +2203,7 @@ impl Client {
                 rehibernate = card.pdf_fetch_event(pane, job, state);
             }
             Event::Download { .. }
+            | Event::DownloadRetry { .. }
             | Event::Ready { .. }
             | Event::FrameMode { .. }
             | Event::FrameCheck { .. }
@@ -2091,6 +2222,7 @@ impl Client {
         }
         if let Some((pane, reason)) = lost_downloads {
             self.downloads_lost_for_pane(pane, reason);
+            self.fail_pending_retries_for_pane(pane);
         }
         if let (Some(pane), Some(host)) = (close, &mut self.host) {
             host.send(Request::Close { pane });
@@ -2117,12 +2249,24 @@ impl Client {
         set_frame_mode(Some(wire::FrameMode::Software {
             reason: reason.to_owned(),
         }));
+        let old_pane = self.cards[index].pane;
         self.close_browser_inner(index, false, true, DOWNLOAD_PAGE_STOPPED);
         if self.cards[index].wants_browser() {
             self.open(index);
         } else {
             let change = self.cards[index].loading.sync();
             self.cards[index].emit_loading(change);
+        }
+        // If any download retry was in flight on the replaced person pane,
+        // reroute it once to the replacement pane if the old pane refuses it.
+        if let (Some(old_pane), Some(new_pane)) = (old_pane, self.cards[index].pane)
+            && self.cards[index].profile.is_none()
+        {
+            for entry in &mut self.pending_retries {
+                if entry.pane == old_pane {
+                    entry.reroute_pane = Some(new_pane);
+                }
+            }
         }
     }
 
@@ -2231,6 +2375,7 @@ impl Client {
                 }
                 self.downloads_lost_for_pane(pane, DOWNLOAD_CLOSED);
             }
+            self.fail_all_pending_retries();
         }
         // Without a surface the presenter has nothing to do, and a later
         // pane may be in another window. It goes before the closed cards'
@@ -2642,6 +2787,8 @@ mod tests {
             downloads_bridge: DownloadBridge::new(),
             downloads: Vec::new(),
             retired_panes: HashSet::new(),
+            next_retry: 0,
+            pending_retries: Vec::new(),
         };
         let (import, answer) = pending_import();
         client.import = Some(import);
@@ -2815,6 +2962,8 @@ mod tests {
             downloads_bridge: DownloadBridge::new(),
             downloads: Vec::new(),
             retired_panes: HashSet::new(),
+            next_retry: 0,
+            pending_retries: Vec::new(),
         };
         (client, teardown_rx)
     }
@@ -2992,5 +3141,297 @@ mod tests {
             shutdown_fail.update,
             DownloadUpdate::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn download_retry_waits_for_host_acceptance_handles_refusal_host_loss_and_reopen() {
+        let pane = PaneId(10);
+        let (mut client, _teardown) = test_client_with_card(pane, true);
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+
+        let first = DownloadId::fixture(1);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: first,
+            url: "https://example.test/report.zip".into(),
+        });
+        client.serve_downloads();
+        client.flush();
+
+        // Must NOT emit RetryStarted before the host confirms acceptance.
+        assert!(
+            client.downloads_bridge.events().try_recv().is_err(),
+            "failed row must stay until host confirms DownloadRetry"
+        );
+        let sent: Request = peer.try_recv().unwrap().unwrap().message;
+        let Request::StartDownload {
+            pane: sent_pane,
+            retry: retry1,
+            url: sent_url,
+        } = sent
+        else {
+            panic!("expected StartDownload, got {sent:?}");
+        };
+        assert_eq!(sent_pane, pane);
+        assert_eq!(sent_url, "https://example.test/report.zip");
+
+        // Host acceptance emits RetryStarted.
+        client.host_event(
+            Event::DownloadRetry {
+                pane,
+                retry: retry1,
+                started: true,
+            },
+            Vec::new(),
+        );
+        let confirmed = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(confirmed.id, first);
+        assert_eq!(confirmed.update, DownloadUpdate::RetryStarted);
+
+        // Host refusal emits RetryUnavailable so the failed row is restored.
+        let second = DownloadId::fixture(2);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: second,
+            url: "https://example.test/second.zip".into(),
+        });
+        client.serve_downloads();
+        client.flush();
+        let Request::StartDownload { retry: retry2, .. } =
+            peer.try_recv().unwrap().unwrap().message
+        else {
+            panic!("expected second StartDownload");
+        };
+        client.host_event(
+            Event::DownloadRetry {
+                pane,
+                retry: retry2,
+                started: false,
+            },
+            Vec::new(),
+        );
+        let refused = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(refused.id, second);
+        assert_eq!(refused.update, DownloadUpdate::RetryUnavailable);
+
+        // Immediate reopen reroute: if a retry is in flight on `pane` when a
+        // replacement pane `pane2` opens, a `started: false` from `pane`
+        // reroutes once to `pane2`, and `started: true` from `pane2` confirms.
+        let third = DownloadId::fixture(3);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: third,
+            url: "https://example.test/reopen.zip".into(),
+        });
+        client.serve_downloads();
+        client.flush();
+        let Request::StartDownload { retry: retry3, .. } =
+            peer.try_recv().unwrap().unwrap().message
+        else {
+            panic!("expected third StartDownload");
+        };
+        let pane2 = PaneId(11);
+        client.cards[0].pane = Some(pane2);
+        for entry in &mut client.pending_retries {
+            if entry.pane == pane {
+                entry.reroute_pane = Some(pane2);
+            }
+        }
+        client.host_event(
+            Event::DownloadRetry {
+                pane,
+                retry: retry3,
+                started: false,
+            },
+            Vec::new(),
+        );
+        client.flush();
+        assert!(
+            client.downloads_bridge.events().try_recv().is_err(),
+            "rerouted retry must stay pending until replacement pane answers"
+        );
+        let Request::StartDownload {
+            pane: rerouted_pane,
+            retry: retry3_rerouted,
+            url: rerouted_url,
+        } = peer.try_recv().unwrap().unwrap().message
+        else {
+            panic!("expected rerouted StartDownload");
+        };
+        assert_eq!(rerouted_pane, pane2);
+        assert_eq!(rerouted_url, "https://example.test/reopen.zip");
+        client.host_event(
+            Event::DownloadRetry {
+                pane: pane2,
+                retry: retry3_rerouted,
+                started: true,
+            },
+            Vec::new(),
+        );
+        let rerouted_ok = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(rerouted_ok.id, third);
+        assert_eq!(rerouted_ok.update, DownloadUpdate::RetryStarted);
+
+        // Host loss clears any in-flight retries with RetryUnavailable.
+        let fourth = DownloadId::fixture(4);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: fourth,
+            url: "https://example.test/crash.zip".into(),
+        });
+        client.serve_downloads();
+        client.host_gone("host crashed".into());
+        let lost = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(lost.id, fourth);
+        assert_eq!(lost.update, DownloadUpdate::RetryUnavailable);
+        assert!(client.pending_retries.is_empty());
+    }
+
+    #[test]
+    fn download_retry_handles_replaced_pane_started_ack_one_shot_reroute_hibernation_and_close() {
+        let pane1 = PaneId(20);
+        let (mut client, _teardown) = test_client_with_card(pane1, true);
+        client.cards[0].visible = false;
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+
+        // Oversized URL is refused immediately instead of being dropped silently
+        // by Host::flush on InvalidInput.
+        let oversized = DownloadId::fixture(10);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: oversized,
+            url: "a".repeat(wire::MAX_MESSAGE),
+        });
+        client.serve_downloads();
+        let rejected = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(rejected.id, oversized);
+        assert_eq!(rejected.update, DownloadUpdate::RetryUnavailable);
+        assert!(client.pending_retries.is_empty());
+
+        // Hibernation defers while a retry is in flight on an offscreen card,
+        // and runs once the retry resolves as failed.
+        let fifth = DownloadId::fixture(11);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: fifth,
+            url: "https://example.test/hibernate.zip".into(),
+        });
+        client.serve_downloads();
+        client.flush();
+        let Request::StartDownload {
+            retry: retry_hib, ..
+        } = peer.try_recv().unwrap().unwrap().message
+        else {
+            panic!("expected StartDownload for hibernate test");
+        };
+        client.hibernate(0);
+        assert_eq!(
+            client.cards[0].pane,
+            Some(pane1),
+            "hibernate must defer while a retry is pending on the pane"
+        );
+        assert!(client.cards[0].hibernation_deferred);
+        client.host_event(
+            Event::DownloadRetry {
+                pane: pane1,
+                retry: retry_hib,
+                started: false,
+            },
+            Vec::new(),
+        );
+        let hib_failed = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(hib_failed.id, fifth);
+        assert_eq!(hib_failed.update, DownloadUpdate::RetryUnavailable);
+        assert_eq!(
+            client.cards[0].pane, None,
+            "deferred hibernation must run once pending retries clear"
+        );
+        client.flush();
+        let close_req: Request = peer.try_recv().unwrap().unwrap().message;
+        assert!(matches!(close_req, Request::Close { pane } if pane == pane1));
+
+        // Even if the old pane races a `started: true` after reopen replaced it,
+        // the client must NOT delete the failed row; it reroutes once to the
+        // replacement pane, and a second refusal terminates with RetryUnavailable.
+        let pane2 = PaneId(21);
+        let pane3 = PaneId(22);
+        client.cards[0].pane = Some(pane2);
+        client.cards[0].visible = true;
+        let sixth = DownloadId::fixture(12);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: sixth,
+            url: "https://example.test/race.zip".into(),
+        });
+        client.serve_downloads();
+        client.flush();
+        let Request::StartDownload {
+            retry: retry_race, ..
+        } = peer.try_recv().unwrap().unwrap().message
+        else {
+            panic!("expected StartDownload for race test");
+        };
+        client.cards[0].pane = Some(pane3);
+        for entry in &mut client.pending_retries {
+            if entry.pane == pane2 {
+                entry.reroute_pane = Some(pane3);
+            }
+        }
+        client.host_event(
+            Event::DownloadRetry {
+                pane: pane2,
+                retry: retry_race,
+                started: true,
+            },
+            Vec::new(),
+        );
+        client.flush();
+        assert!(
+            client.downloads_bridge.events().try_recv().is_err(),
+            "stale started: true on replaced pane must reroute, not emit RetryStarted"
+        );
+        let Request::StartDownload {
+            pane: rerouted_pane,
+            retry: retry_race2,
+            ..
+        } = peer.try_recv().unwrap().unwrap().message
+        else {
+            panic!("expected rerouted StartDownload on pane3");
+        };
+        assert_eq!(rerouted_pane, pane3);
+        // Second refusal ends the one-shot reroute with RetryUnavailable.
+        client.host_event(
+            Event::DownloadRetry {
+                pane: pane3,
+                retry: retry_race2,
+                started: false,
+            },
+            Vec::new(),
+        );
+        let gave_up = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(gave_up.id, sixth);
+        assert_eq!(gave_up.update, DownloadUpdate::RetryUnavailable);
+
+        // Non-retired Closed/Terminated for a detached pane still resolves any
+        // stranded PendingRetry rather than leaving the row stuck.
+        let seventh = DownloadId::fixture(13);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: seventh,
+            url: "https://example.test/detached.zip".into(),
+        });
+        client.serve_downloads();
+        client.cards[0].pane = None;
+        client.host_event(Event::Closed { pane: pane3 }, Vec::new());
+        let detached_lost = client.downloads_bridge.events().try_recv().unwrap();
+        assert_eq!(detached_lost.id, seventh);
+        assert_eq!(detached_lost.update, DownloadUpdate::RetryUnavailable);
+        assert!(client.pending_retries.is_empty());
+
+        // cancel_all_downloads clears pending retries without panicking.
+        let pane4 = PaneId(23);
+        client.cards[0].pane = Some(pane4);
+        client.downloads_bridge.send(DownloadCommand::Retry {
+            id: DownloadId::fixture(14),
+            url: "https://example.test/cancel.zip".into(),
+        });
+        client.serve_downloads();
+        assert_eq!(client.pending_retries.len(), 1);
+        client.cancel_all_downloads();
+        assert!(client.pending_retries.is_empty());
     }
 }

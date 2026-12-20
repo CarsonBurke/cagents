@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -561,8 +561,12 @@ pub enum Request {
     /// Downloads `url` in the person's pane, as the person asked to try a
     /// download again. It starts like any other, with
     /// [`DownloadState::Started`], and counts as the person's own request.
+    /// The host answers with [`Event::DownloadRetry`] once it has started
+    /// Chromium's download (waiting for pane creation if needed) or refused it.
     StartDownload {
         pane: PaneId,
+        #[serde(default)]
+        retry: u64,
         url: String,
     },
     /// Fetches an agent pane's PDF at `url` inside the host, in that pane's
@@ -1084,6 +1088,12 @@ pub enum Event {
         id: u32,
         state: DownloadState,
     },
+    /// The host's acceptance or refusal of [`Request::StartDownload`] `retry`.
+    DownloadRetry {
+        pane: PaneId,
+        retry: u64,
+        started: bool,
+    },
     /// Progress or outcome of [`Request::FetchPdf`] `job` for an agent pane.
     PdfFetch {
         pane: PaneId,
@@ -1307,6 +1317,7 @@ impl Event {
             | Self::Terminated { pane, .. }
             | Self::SoftwareNeeded { pane, .. }
             | Self::Download { pane, .. }
+            | Self::DownloadRetry { pane, .. }
             | Self::PdfFetch { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
@@ -1567,10 +1578,22 @@ mod tests {
         }
         let retry = Request::StartDownload {
             pane: PaneId(7),
+            retry: 42,
             url: "https://example.test/export".into(),
         };
         let text = serde_json::to_string(&retry).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), retry);
+        for started in [true, false] {
+            let outcome = Event::DownloadRetry {
+                pane: PaneId(7),
+                retry: 42,
+                started,
+            };
+            let text = serde_json::to_string(&outcome).unwrap();
+            assert!(text.starts_with(r#"{"type":"download_retry""#), "{text}");
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), outcome);
+            assert_eq!(outcome.pane(), Some(PaneId(7)));
+        }
         let retire = Request::Retire { pane: PaneId(7) };
         let text = serde_json::to_string(&retire).unwrap();
         assert!(text.starts_with(r#"{"type":"retire""#), "{text}");

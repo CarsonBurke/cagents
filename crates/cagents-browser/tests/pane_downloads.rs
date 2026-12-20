@@ -379,10 +379,232 @@ fn downloads_follow_the_page_s_requests_into_the_folder_given() {
     }
     host.send(Request::StartDownload {
         pane: PANE,
+        retry: 1,
         url: format!("{base}/private.zip"),
     });
+    loop {
+        if let Event::DownloadRetry {
+            pane,
+            retry: 1,
+            started,
+        } = host.next(Duration::from_secs(30))
+            && pane == PANE
+        {
+            assert!(started, "expected live pane retry to start");
+            break;
+        }
+    }
     let private = host.accept("private.zip", folder.path(), false);
     assert_eq!(private, ZIP);
+
+    // Asking an unknown pane to start a download reports `started: false`
+    // rather than dropping the request silently.
+    host.send(Request::StartDownload {
+        pane: PaneId(999),
+        retry: 2,
+        url: format!("{base}/report.zip"),
+    });
+    loop {
+        if let Event::DownloadRetry {
+            pane: PaneId(999),
+            retry: 2,
+            started,
+        } = host.next(Duration::from_secs(30))
+        {
+            assert!(!started, "unknown pane retry must be refused");
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_download_retry_sent_before_pane_creation_completes_once_created() {
+    let base = serve();
+    let host = Host::start("precreate-retry");
+    let folder = tempfile::tempdir().unwrap();
+
+    // Open a second pane and immediately send two StartDownload requests (one
+    // direct, one redirected) before waiting for CEF's asynchronous browser
+    // creation (`created()`). Both must start once created and arrive with
+    // `unasked == false`.
+    let fresh_pane = PaneId(2);
+    host.send(Request::Open {
+        pane: fresh_pane,
+        url: "about:blank".into(),
+        size: Size {
+            width: 800,
+            height: 600,
+        },
+        scale: 1.0,
+        hidden: false,
+        focused: false,
+        profile: None,
+        driven: false,
+        software: true,
+        scroll: None,
+    });
+    host.send(Request::StartDownload {
+        pane: fresh_pane,
+        retry: 7,
+        url: format!("{base}/report.zip"),
+    });
+    host.send(Request::StartDownload {
+        pane: fresh_pane,
+        retry: 8,
+        url: format!("{base}/export"),
+    });
+
+    let mut acked_7 = false;
+    let mut acked_8 = false;
+    let mut report_id = None;
+    let mut csv_id = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !acked_7 || !acked_8 || report_id.is_none() || csv_id.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for pre-creation retries"
+        );
+        match host.next(remaining) {
+            Event::DownloadRetry {
+                pane,
+                retry: 7,
+                started,
+            } if pane == fresh_pane => {
+                assert!(started, "first pre-creation retry must start once created");
+                acked_7 = true;
+            }
+            Event::DownloadRetry {
+                pane,
+                retry: 8,
+                started,
+            } if pane == fresh_pane => {
+                assert!(started, "second pre-creation retry must start once created");
+                acked_8 = true;
+            }
+            Event::Download {
+                pane,
+                id,
+                state: DownloadState::Started { name, unasked, .. },
+            } if pane == fresh_pane => {
+                assert!(
+                    !unasked,
+                    "both queued explicit retries must count as person-asked (got unasked for {name})"
+                );
+                if name == "report.zip" {
+                    report_id = Some(id);
+                } else if name == "data.csv" {
+                    csv_id = Some(id);
+                } else {
+                    panic!("unexpected download name {name}");
+                }
+            }
+            _ => {}
+        }
+    }
+    let report_id = report_id.unwrap();
+    let csv_id = csv_id.unwrap();
+    let report_path = folder.path().join("report.zip");
+    let csv_path = folder.path().join("data.csv");
+    host.send(Request::DownloadDecision {
+        pane: fresh_pane,
+        id: report_id,
+        decision: DownloadDecision::Accept {
+            path: report_path.to_string_lossy().into_owned(),
+        },
+    });
+    // Retire `fresh_pane` while `csv_id` is still in `Stage::Asked` so the
+    // retired pane stays open, then verify a retry sent to a retired pane is
+    // explicitly refused with `started: false` rather than dropped.
+    host.send(Request::Retire { pane: fresh_pane });
+    host.send(Request::StartDownload {
+        pane: fresh_pane,
+        retry: 9,
+        url: format!("{base}/report.zip"),
+    });
+    host.send(Request::DownloadDecision {
+        pane: fresh_pane,
+        id: csv_id,
+        decision: DownloadDecision::Accept {
+            path: csv_path.to_string_lossy().into_owned(),
+        },
+    });
+    let mut report_done = false;
+    let mut csv_done = false;
+    let mut retired_refused = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !report_done || !csv_done || !retired_refused {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out finishing pre-creation downloads"
+        );
+        match host.next(remaining) {
+            Event::DownloadRetry {
+                pane,
+                retry: 9,
+                started,
+            } if pane == fresh_pane => {
+                assert!(!started, "retry on a retired pane must be refused");
+                retired_refused = true;
+            }
+            Event::Download {
+                pane,
+                id,
+                state: DownloadState::Done { .. },
+            } if pane == fresh_pane && id == report_id => report_done = true,
+            Event::Download {
+                pane,
+                id,
+                state: DownloadState::Done { .. },
+            } if pane == fresh_pane && id == csv_id => csv_done = true,
+            Event::Download {
+                pane,
+                state: DownloadState::Failed { reason },
+                ..
+            } if pane == fresh_pane => panic!("download failed: {reason}"),
+            _ => {}
+        }
+    }
+    assert_eq!(std::fs::read(&report_path).unwrap(), ZIP);
+    assert_eq!(std::fs::read(&csv_path).unwrap(), CSV.as_bytes());
+
+    // Opening a pane, queuing a retry before creation, and immediately closing
+    // the pane must refuse the queued retry with `started: false`.
+    let closing_pane = PaneId(3);
+    host.send(Request::Open {
+        pane: closing_pane,
+        url: "about:blank".into(),
+        size: Size::new(400, 300),
+        scale: 1.0,
+        hidden: true,
+        focused: false,
+        profile: None,
+        driven: false,
+        software: true,
+        scroll: None,
+    });
+    host.send(Request::StartDownload {
+        pane: closing_pane,
+        retry: 10,
+        url: format!("{base}/report.zip"),
+    });
+    host.send(Request::Close { pane: closing_pane });
+    loop {
+        if let Event::DownloadRetry {
+            pane,
+            retry: 10,
+            started,
+        } = host.next(Duration::from_secs(30))
+            && pane == closing_pane
+        {
+            assert!(
+                !started,
+                "retry queued before immediate close must be refused"
+            );
+            break;
+        }
+    }
 }
 
 #[test]

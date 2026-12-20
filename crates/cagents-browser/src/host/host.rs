@@ -115,10 +115,15 @@ struct Pane {
     /// When the person last pressed a button, or a key other than a
     /// modifier or clipboard key, which may have moved the page's focus.
     last_focus_input: Option<Instant>,
-    /// When the page last started a download, and when the person last
-    /// asked for one from the UI: see [`download_unasked`].
+    /// When the page last started a download, when the person last asked for
+    /// one from the UI, and explicit retry URLs requested recently: see
+    /// [`download_unasked`].
     last_download: Option<Instant>,
     download_asked: Option<Instant>,
+    pending_asked_downloads: VecDeque<(String, Instant)>,
+    /// Download retries requested before CEF created `browser`, drained in
+    /// [`created`] (or refused on close/retire/failure).
+    pending_downloads: Vec<(u64, String)>,
     /// The text field each frame reports focused, by frame identifier.
     fields: HashMap<String, Field>,
     /// The frame whose field has the page's focus.
@@ -519,7 +524,6 @@ pub fn handle(request: Option<Request>) {
         | Request::ContextMenu { pane, .. }
         | Request::SetDriven { pane, .. }
         | Request::SetConnected { pane, .. }
-        | Request::StartDownload { pane, .. }
         | Request::FetchPdf { pane, .. }
         | Request::CancelPdfFetch { pane, .. }
             if is_retiring(*pane) =>
@@ -883,16 +887,57 @@ pub fn handle(request: Option<Request>) {
         Request::DownloadDecision { pane, id, decision } => {
             crate::downloads::decide(pane, id, decision);
         }
-        Request::StartDownload { pane, url } => {
-            let Some(browser) = browser_host(pane) else {
-                return;
-            };
-            with_host(|host| {
-                if let Some(state) = host.panes.get_mut(&pane) {
-                    state.download_asked = Some(Instant::now());
+        Request::StartDownload { pane, retry, url } => {
+            enum RetryAction {
+                StartNow(BrowserHost),
+                Queued,
+                Refused,
+            }
+            let action = with_host(|host| {
+                let Some(state) = host.panes.get_mut(&pane) else {
+                    return RetryAction::Refused;
+                };
+                if state.closing || state.retiring || state.stopped {
+                    return RetryAction::Refused;
+                }
+                match state.browser.as_ref() {
+                    Some(browser) => match browser.host() {
+                        Some(browser_host) => {
+                            record_asked_download(state, &url);
+                            RetryAction::StartNow(browser_host)
+                        }
+                        None => RetryAction::Refused,
+                    },
+                    None => {
+                        state.pending_downloads.push((retry, url.clone()));
+                        RetryAction::Queued
+                    }
                 }
             });
-            browser.start_download(Some(&CefString::from(url.as_str())));
+            match action {
+                RetryAction::StartNow(browser) => {
+                    browser.start_download(Some(&CefString::from(url.as_str())));
+                    send(
+                        Event::DownloadRetry {
+                            pane,
+                            retry,
+                            started: true,
+                        },
+                        Vec::new(),
+                    );
+                }
+                RetryAction::Queued => {}
+                RetryAction::Refused => {
+                    send(
+                        Event::DownloadRetry {
+                            pane,
+                            retry,
+                            started: false,
+                        },
+                        Vec::new(),
+                    );
+                }
+            }
         }
         Request::FetchPdf {
             pane,
@@ -940,15 +985,46 @@ fn guard_workers(pane: PaneId) {
     drop(replaced);
 }
 
+/// How long an explicit UI download retry stays eligible to match its
+/// Chromium `on_before_download` callback by URL.
+const ASKED_DOWNLOAD_WINDOW: Duration = Duration::from_secs(30);
+const MAX_ASKED_DOWNLOADS: usize = 32;
+
+fn record_asked_download(state: &mut Pane, url: &str) {
+    let now = Instant::now();
+    state.download_asked = Some(now);
+    state
+        .pending_asked_downloads
+        .retain(|(_, at)| now.saturating_duration_since(*at) <= ASKED_DOWNLOAD_WINDOW);
+    while state.pending_asked_downloads.len() >= MAX_ASKED_DOWNLOADS {
+        state.pending_asked_downloads.pop_front();
+    }
+    state
+        .pending_asked_downloads
+        .push_back((url.to_owned(), now));
+}
+
 /// Whether the page in `pane` starts a download the person should be asked
 /// about first, which it notes as its latest. As in Chrome, a page's first
 /// download goes ahead, and so does one after the person pressed a button or
 /// key in the pane, or asked for one, since its last; a page starting several
 /// at once, or more later by itself, is asked about.
-pub fn download_unasked(pane: PaneId) -> bool {
+pub fn download_unasked(pane: PaneId, original_url: &str, url: &str) -> bool {
     with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
-        let latest = state.last_download.replace(Instant::now());
+        let now = Instant::now();
+        let latest = state.last_download.replace(now);
+        state
+            .pending_asked_downloads
+            .retain(|(_, at)| now.saturating_duration_since(*at) <= ASKED_DOWNLOAD_WINDOW);
+        if let Some(pos) = state
+            .pending_asked_downloads
+            .iter()
+            .position(|(asked_url, _)| asked_url == original_url || asked_url == url)
+        {
+            state.pending_asked_downloads.remove(pos);
+            return Some(false);
+        }
         let asked = state.last_press.max(state.download_asked);
         Some(latest.is_some_and(|latest| asked.is_none_or(|asked| asked < latest)))
     })
@@ -1739,6 +1815,8 @@ fn open(
                 last_focus_input: None,
                 last_download: None,
                 download_asked: None,
+                pending_asked_downloads: VecDeque::new(),
+                pending_downloads: Vec::new(),
                 fields: HashMap::new(),
                 field_frame: None,
                 guarded: HashSet::new(),
@@ -1761,7 +1839,22 @@ fn open(
         return;
     };
     let fail = |message: &str| {
-        with_host(|host| host.panes.remove(&pane));
+        let pending_downloads = with_host(|host| {
+            host.panes
+                .remove(&pane)
+                .map(|state| state.pending_downloads)
+                .unwrap_or_default()
+        });
+        for (retry, _) in pending_downloads {
+            send(
+                Event::DownloadRetry {
+                    pane,
+                    retry,
+                    started: false,
+                },
+                Vec::new(),
+            );
+        }
         send(
             Event::Failed {
                 pane: Some(pane),
@@ -1850,11 +1943,24 @@ fn set_hidden(pane: PaneId, hidden: bool) {
 
 pub fn close(pane: PaneId) {
     cancel_drag(pane, false);
-    let browser = with_host(|host| {
-        let state = host.panes.get_mut(&pane)?;
-        state.closing = true;
-        state.browser.as_ref()?.host()
+    let (browser, pending_downloads) = with_host(|host| match host.panes.get_mut(&pane) {
+        Some(state) => {
+            state.closing = true;
+            let pending = std::mem::take(&mut state.pending_downloads);
+            (state.browser.as_ref().and_then(|b| b.host()), pending)
+        }
+        None => (None, Vec::new()),
     });
+    for (retry, _) in pending_downloads {
+        send(
+            Event::DownloadRetry {
+                pane,
+                retry,
+                started: false,
+            },
+            Vec::new(),
+        );
+    }
     // A held `beforeunload` must not keep the pane open.
     dismiss_dialog(pane);
     // A browser not created yet closes in on_after_created.
@@ -1882,6 +1988,7 @@ fn retire(pane: PaneId) {
         state.hidden = true;
         state.focused = false;
         state.pending_url = None;
+        let pending_downloads = std::mem::take(&mut state.pending_downloads);
         state.restore_scroll = None;
         state.menu = None;
         state.held = None;
@@ -1891,11 +1998,21 @@ fn retire(pane: PaneId) {
         let pool = release_targets(host, &mut state);
         let browser = state.browser.clone();
         host.panes.insert(pane, state);
-        Some((pool, browser))
+        Some((pool, browser, pending_downloads))
     });
-    let Some((pool, browser)) = retired else {
+    let Some((pool, browser, pending_downloads)) = retired else {
         return;
     };
+    for (retry, _) in pending_downloads {
+        send(
+            Event::DownloadRetry {
+                pane,
+                retry,
+                started: false,
+            },
+            Vec::new(),
+        );
+    }
     if let Some(pool) = pool {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }
@@ -2911,22 +3028,41 @@ pub fn view_size(pane: PaneId) -> (i32, i32, f32) {
 }
 
 pub fn created(pane: PaneId, created: Browser) {
-    let (closing, url, hidden, focused) = with_host(|host| match host.panes.get_mut(&pane) {
-        Some(state) => {
-            state.browser = Some(created.clone());
-            (
-                state.closing,
-                state.pending_url.take(),
-                state.hidden,
-                state.focused,
-            )
+    let (closing, retiring, stopped, url, hidden, focused, pending_downloads) =
+        with_host(|host| match host.panes.get_mut(&pane) {
+            Some(state) => {
+                state.browser = Some(created.clone());
+                let pending_downloads = std::mem::take(&mut state.pending_downloads);
+                (
+                    state.closing,
+                    state.retiring,
+                    state.stopped,
+                    state.pending_url.take(),
+                    state.hidden,
+                    state.focused,
+                    pending_downloads,
+                )
+            }
+            None => (true, false, true, None, false, false, Vec::new()),
+        });
+    let refuse_pending = |pending: Vec<(u64, String)>| {
+        for (retry, _) in pending {
+            send(
+                Event::DownloadRetry {
+                    pane,
+                    retry,
+                    started: false,
+                },
+                Vec::new(),
+            );
         }
-        None => (true, None, false, false),
-    });
+    };
     let Some(browser) = created.host() else {
+        refuse_pending(pending_downloads);
         return;
     };
     if closing {
+        refuse_pending(pending_downloads);
         browser.close_browser(1);
         return;
     }
@@ -2962,6 +3098,37 @@ pub fn created(pane: PaneId, created: Browser) {
     }
     if let (Some(url), Some(frame)) = (url, created.main_frame()) {
         frame.load_url(Some(&CefString::from(url.as_str())));
+    }
+    if retiring || stopped {
+        refuse_pending(pending_downloads);
+    } else if !pending_downloads.is_empty() {
+        let can_start = with_host(|host| {
+            let Some(state) = host.panes.get_mut(&pane) else {
+                return false;
+            };
+            if state.closing || state.retiring || state.stopped {
+                return false;
+            }
+            for (_, download_url) in &pending_downloads {
+                record_asked_download(state, download_url);
+            }
+            true
+        });
+        if !can_start {
+            refuse_pending(pending_downloads);
+        } else {
+            for (retry, download_url) in pending_downloads {
+                browser.start_download(Some(&CefString::from(download_url.as_str())));
+                send(
+                    Event::DownloadRetry {
+                        pane,
+                        retry,
+                        started: true,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
     }
 }
 
@@ -3003,16 +3170,30 @@ pub fn scrolled(pane: PaneId, scroll: wire::Scroll) {
 
 pub fn closed(pane: PaneId) {
     dialog_gone(pane);
-    let (last, retired) = with_host(|host| {
-        let retired = host
-            .panes
-            .remove(&pane)
-            .and_then(|mut state| release_targets(host, &mut state));
+    let (last, retired, pending_downloads) = with_host(|host| {
+        let (retired, pending_downloads) = match host.panes.remove(&pane) {
+            Some(mut state) => {
+                let pending = std::mem::take(&mut state.pending_downloads);
+                (release_targets(host, &mut state), pending)
+            }
+            None => (None, Vec::new()),
+        };
         (
             host.quitting && host.panes.is_empty() && host.checker.is_none(),
             retired,
+            pending_downloads,
         )
     });
+    for (retry, _) in pending_downloads {
+        send(
+            Event::DownloadRetry {
+                pane,
+                retry,
+                started: false,
+            },
+            Vec::new(),
+        );
+    }
     if let Some(pool) = retired {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }
@@ -3528,6 +3709,19 @@ fn give_up(
             Event::SoftwareNeeded { pane, reason }
         };
         outgoing.push((event, Vec::new()));
+    }
+    // Emit `DownloadRetry { started: false }` after `SoftwareNeeded` /
+    // `Terminated` so the UI can set `reroute_pane` when reopening in software
+    // before resolving the refused retry.
+    for (retry, _) in std::mem::take(&mut state.pending_downloads) {
+        outgoing.push((
+            Event::DownloadRetry {
+                pane,
+                retry,
+                started: false,
+            },
+            Vec::new(),
+        ));
     }
 }
 
