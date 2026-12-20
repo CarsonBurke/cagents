@@ -1345,6 +1345,10 @@ fn editor() -> Editor {
         operation_recovery: Default::default(),
         restoring_session: false,
         saved_session: crate::preferences::Session::default(),
+        owns_session: true,
+        launch_requests: None,
+        deferred_launches: Vec::new(),
+        notes_created: HashSet::new(),
         sidebar_open: true,
         tab_moves_focus: false,
         pending_save_as: HashMap::new(),
@@ -4844,7 +4848,7 @@ fn restoring_git_tabs_shares_worktree_snapshots() {
         active: Some(2),
         ..Default::default()
     }
-    .startup_paths(Vec::new());
+    .startup_paths(true);
     let executor = Arc::new(CountingGit::default());
     let opened =
         OpenBatch::new(RepositoryService::new("git", Arc::clone(&executor))).restore(paths);
@@ -4927,10 +4931,10 @@ fn restoring_tabs_skips_missing_files_without_losing_order_or_selection() {
         expanded_directories: Default::default(),
         languages: Default::default(),
     };
-    let opened = Editor::resolve_startup(session.startup_paths(Vec::new()));
+    let opened = Editor::resolve_startup(session.startup_paths(true));
     let mut app = editor();
     app.restoring_session = true;
-    drop(app.update(Message::SessionOpened(0, opened)));
+    drop(app.update(Message::SessionOpened(0, opened, Vec::new())));
     assert_eq!(
         app.session(),
         crate::preferences::Session {
@@ -4970,10 +4974,10 @@ fn opened_raw_byte_tabs_persist_and_restore_real_session_files() {
     let saved = crate::preferences::load_session(&app.settings_path).unwrap();
     assert_eq!(saved.paths, vec![normal, raw]);
     assert_eq!(saved.active, Some(1));
-    let opened = Editor::resolve_startup(saved.startup_paths(Vec::new()));
+    let opened = Editor::resolve_startup(saved.startup_paths(true));
     let mut restored = configured(&directory);
     restored.restoring_session = true;
-    drop(restored.update(Message::SessionOpened(0, opened)));
+    drop(restored.update(Message::SessionOpened(0, opened, Vec::new())));
     assert_eq!(restored.session(), saved);
     let id = restored.active.unwrap();
     load_selected(&mut restored, id);
@@ -5001,11 +5005,8 @@ fn explicit_startup_file_is_selected_without_duplicating_a_restored_tab() {
     };
     drop(app.update(Message::SessionOpened(
         0,
-        vec![
-            (false, opened("a.rs")),
-            (false, opened("b.rs")),
-            (true, opened("a.rs")),
-        ],
+        vec![(false, opened("a.rs")), (false, opened("b.rs"))],
+        vec![(None, opened("a.rs"))],
     )));
     assert_eq!(
         app.session(),
@@ -5017,6 +5018,223 @@ fn explicit_startup_file_is_selected_without_duplicating_a_restored_tab() {
             languages: Default::default(),
         }
     );
+}
+
+#[test]
+fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
+    let mut app = editor();
+    let a = add(&mut app, "/workspace", Some("a.rs"));
+    let folder = add(&mut app, "/other", None);
+    let b = add(&mut app, "/workspace", Some("b.rs"));
+    let opened = |root: &str, file: Option<&str>| {
+        Ok(Opened {
+            root: root.into(),
+            file: file.map(PathBuf::from),
+            snapshot: None,
+            language: None,
+        })
+    };
+    let at = |line| {
+        Some(LineTarget {
+            line,
+            column: Some(2),
+        })
+    };
+    // As a request does, each launch starts a selection of its own.
+    let launch = |app: &mut Editor, opened| {
+        app.selection_epoch += 1;
+        let epoch = app.selection_epoch;
+        drop(app.update(Message::LaunchOpened(epoch, opened)));
+        epoch
+    };
+
+    // The file already open: its tab comes forward, caret at the place.
+    launch(&mut app, vec![(at(12), opened("/workspace", Some("a.rs")))]);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, Some(a));
+    assert_eq!(
+        app.tab(a).unwrap().pending_file.as_ref().unwrap().line,
+        at(12)
+    );
+
+    // A folder already open as a tab: that tab, not another.
+    launch(&mut app, vec![(None, opened("/other", None))]);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, Some(folder));
+
+    // A folder whose repository only has file tabs open gets a tab of its
+    // own, which is then the one a later launch of it brings forward.
+    launch(&mut app, vec![(None, opened("/workspace", None))]);
+    assert_eq!(app.tabs.len(), 4);
+    let workspace = app.tabs[3].id;
+    assert!(![a, folder, b].contains(&workspace));
+    assert_eq!(app.active, Some(workspace));
+    drop(app.update(Message::Select(a)));
+    launch(&mut app, vec![(None, opened("/workspace", None))]);
+    assert_eq!(app.tabs.len(), 4);
+    assert_eq!(app.active, Some(workspace));
+
+    // Something new joins the end of the strip, in front, at its place;
+    // everything that failed is listed.
+    let stale = launch(
+        &mut app,
+        vec![
+            (None, Err("/gone/one.rs: No such file or directory".into())),
+            (at(3), opened("/workspace", Some("c.rs"))),
+            (None, Err("/gone/two.rs: No such file or directory".into())),
+        ],
+    );
+    assert_eq!(app.tabs.len(), 5);
+    let c = app.tabs[4].id;
+    assert!(![a, folder, b, workspace].contains(&c));
+    assert_eq!(app.active, Some(c));
+    let pending = app.tab(c).unwrap().pending_file.as_ref().unwrap();
+    assert_eq!(pending.path, Path::new("c.rs"));
+    assert_eq!(pending.line, at(3));
+    let notice = app.notice.as_deref().unwrap();
+    assert!(
+        notice.contains("2 files or folders couldn't be opened")
+            && notice.contains("/gone/one.rs")
+            && notice.contains("/gone/two.rs"),
+        "{notice}"
+    );
+
+    // A tab chosen while the launch was opening stays in front.
+    drop(app.update(Message::Select(b)));
+    assert_ne!(app.selection_epoch, stale);
+    drop(app.update(Message::LaunchOpened(
+        stale,
+        vec![(None, opened("/workspace", Some("d.rs")))],
+    )));
+    assert_eq!(app.tabs.len(), 6);
+    assert_eq!(app.active, Some(b));
+
+    // A launch is what the reader asked for now: the notices list it
+    // would open behind closes.
+    app.notices_open = true;
+    launch(&mut app, vec![(None, opened("/other", None))]);
+    assert!(!app.notices_open);
+    assert_eq!(app.active, Some(folder));
+}
+
+/// Takes `targets` as a later launch hands them over, and returns whether
+/// the window took them.
+fn hand_over(app: &mut Editor, targets: Vec<crate::launch::Target>) -> bool {
+    let (handoff, answered) =
+        crate::launch::Handoff::new(crate::launch::Request::new(targets, None));
+    drop(app.update(Message::LaunchRequested(handoff)));
+    answered.try_recv().unwrap()
+}
+
+fn target(path: &str) -> crate::launch::Target {
+    crate::launch::Target {
+        path: path.into(),
+        line: None,
+    }
+}
+
+#[test]
+fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
+    let mut app = editor();
+    // While the saved tabs reopen, a launch is taken and kept for after
+    // them, so its files land after them in the strip.
+    app.restoring_session = true;
+    assert!(hand_over(&mut app, vec![target("/workspace/later.rs")]));
+    assert_eq!(app.deferred_launches, vec![target("/workspace/later.rs")]);
+    assert!(app.tabs.is_empty());
+    let task = app.update(Message::SessionOpened(0, Vec::new(), Vec::new()));
+    assert!(app.deferred_launches.is_empty());
+    assert!(task.units() > 0);
+
+    // A closing window turns a launch down, so the launch waits to take its
+    // place; one it took just before closing waits for a cancelled close.
+    let a = add(&mut app, "/workspace", Some("a.rs"));
+    app.exiting = true;
+    assert!(!hand_over(&mut app, vec![target("/workspace/b.rs")]));
+    drop(app.update(Message::LaunchOpened(
+        app.selection_epoch,
+        vec![(
+            None,
+            Ok(Opened {
+                root: "/workspace".into(),
+                file: Some("c.rs".into()),
+                snapshot: None,
+                language: None,
+            }),
+        )],
+    )));
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.deferred_launches, vec![target("/workspace/c.rs")]);
+    drop(app.update(Message::CancelClose));
+    assert!(app.deferred_launches.is_empty());
+    assert_eq!(app.active, Some(a));
+
+    // A close begun while the saved tabs reopen keeps what the command
+    // line named for a cancelled close, and later launches still open.
+    app.restoring_session = true;
+    app.exiting = true;
+    drop(app.update(Message::SessionOpened(
+        0,
+        Vec::new(),
+        vec![(
+            None,
+            Ok(Opened {
+                root: "/workspace".into(),
+                file: Some("d.rs".into()),
+                snapshot: None,
+                language: None,
+            }),
+        )],
+    )));
+    assert!(!app.restoring_session);
+    assert_eq!(app.deferred_launches, vec![target("/workspace/d.rs")]);
+    drop(app.update(Message::CancelClose));
+    assert!(app.deferred_launches.is_empty());
+    assert!(hand_over(&mut app, vec![target("/workspace/e.rs")]));
+    assert!(app.deferred_launches.is_empty());
+}
+
+#[test]
+fn an_editor_without_the_saved_tabs_asks_about_notes_when_it_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    app.settings_writable = true;
+    app.owns_session = false;
+    drop(app.update(Message::NewTab));
+    let note = app.active.unwrap();
+    let scratch = app.untitled_scratch_path(note).unwrap();
+    std::fs::write(&scratch, "draft\n").unwrap();
+    load_selected(&mut app, note);
+    drop(app.update(Message::NewTab));
+    let empty = app.active.unwrap();
+    let empty_scratch = app.untitled_scratch_path(empty).unwrap();
+
+    // Nothing reopens these notes, so closing the window asks about the
+    // one with text, and cancelling keeps both.
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(note));
+    drop(app.update(Message::CancelClose));
+    assert_eq!(app.tabs.len(), 2);
+
+    // Discarding it closes the window, leaving no scratch file behind.
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(note));
+    drop(app.update(Message::DiscardClose));
+    assert!(app.tabs.is_empty());
+    assert!(!scratch.exists() && !empty_scratch.exists());
+}
+
+#[test]
+fn an_editor_that_does_not_keep_the_saved_tabs_never_writes_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = editor();
+    app.settings_path = directory.path().join("settings.toml");
+    app.settings_writable = true;
+    app.owns_session = false;
+    let _ = add(&mut app, "/workspace", Some("a.rs"));
+    assert!(app.capture_session_save().is_none());
+    drop(app.update(Message::CloseWindow));
+    assert!(!app.settings_path.with_file_name("session.json").exists());
 }
 
 #[test]
@@ -6350,10 +6568,10 @@ fn an_untitled_note_keeps_its_chosen_language_across_sessions() {
 
     // The next session reopens the note with the choice, and a new note
     // beside it starts without one.
-    let opened = Editor::resolve_startup(session.startup_paths(Vec::new()));
+    let opened = Editor::resolve_startup(session.startup_paths(true));
     let mut restored = configured(&directory);
     restored.restoring_session = true;
-    drop(restored.update(Message::SessionOpened(0, opened)));
+    drop(restored.update(Message::SessionOpened(0, opened, Vec::new())));
     let note = restored.active.unwrap();
     assert_eq!(
         shown_language(&restored, note),
@@ -7304,10 +7522,8 @@ fn every_failed_session_entry_is_reported() {
     let mut app = editor();
     drop(app.update(Message::SessionOpened(
         0,
-        vec![
-            (false, Err("/gone/one: missing".into())),
-            (false, Err("/gone/two: missing".into())),
-        ],
+        vec![(false, Err("/gone/one: missing".into()))],
+        vec![(None, Err("/gone/two: missing".into()))],
     )));
     let notice = app.notice.as_deref().unwrap();
     assert!(notice.starts_with("2 files or folders couldn't be opened"));

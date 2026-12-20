@@ -20,13 +20,29 @@ impl Application for Editor {
             Ok(settings) => (settings, None, true),
             Err(error) => (AppSettings::default(), Some(error.to_string()), false),
         };
+        let owns_session = flags.owns_session;
         let mut saved_session = crate::preferences::load_session(&flags.settings_path)
             .unwrap_or_else(|error| {
                 notice = Some(error);
                 crate::preferences::Session::default()
             });
-        if settings_writable && let Some(directory) = untitled_directory(&flags.settings_path) {
+        if !owns_session {
+            // The editor that keeps these tabs has them open; a second copy
+            // would hold a second buffer of each file. The rest of the saved
+            // view, such as which folders were open, still applies here.
+            saved_session.paths.clear();
+            saved_session.languages.clear();
+            saved_session.active = None;
+        } else if settings_writable
+            && let Some(directory) = untitled_directory(&flags.settings_path)
+        {
             migrate_untitled_names(&directory, &mut saved_session.paths);
+        }
+        if let Some(launch_notice) = flags.launch_notice {
+            notice = Some(match notice.take() {
+                Some(previous) => format!("{previous}\n{launch_notice}"),
+                None => launch_notice,
+            });
         }
         let language_server_assistance =
             crate::preferences::load_language_server_assistance(&flags.settings_path)
@@ -43,8 +59,9 @@ impl Application for Editor {
                 crate::preferences::EditorShortcuts::default()
             });
         let shortcut_draft = shortcuts.clone();
-        let mut startup_paths = saved_session.startup_paths(flags.paths);
-        if startup_paths.is_empty() {
+        let mut targets = flags.targets;
+        let mut startup_paths = saved_session.startup_paths(targets.is_empty());
+        if startup_paths.is_empty() && targets.is_empty() {
             match std::env::current_dir() {
                 Ok(path) => startup_paths.push(crate::preferences::StartupPath {
                     path,
@@ -63,12 +80,14 @@ impl Application for Editor {
         let protection_paths = startup_paths
             .iter()
             .map(|start| start.path.clone())
+            .chain(targets.iter().map(|target| target.path.clone()))
             .collect::<Vec<_>>();
         if let Err(error) =
             cagents::worktree_cleanup::complete_standalone_editor_protection(&protection_paths)
         {
             notice = Some(format!("Cannot safely open editor folders yet: {error}"));
             startup_paths.clear();
+            targets.clear();
         }
         let lsp = LspManager::from_settings(&settings);
         let line_height_draft = settings.terminal_line_height.to_string();
@@ -117,6 +136,10 @@ impl Application for Editor {
             operation_recovery: Default::default(),
             restoring_session: !startup_paths.is_empty(),
             saved_session,
+            owns_session,
+            launch_requests: flags.launch_requests,
+            deferred_launches: Vec::new(),
+            notes_created: HashSet::new(),
             sidebar_open,
             tab_moves_focus: false,
             pending_save_as: HashMap::new(),
@@ -157,8 +180,11 @@ impl Application for Editor {
             app.load_checkout_journal(),
         ];
         tasks.push(app.sync_window_title());
-        if !startup_paths.is_empty() {
-            tasks.push(Self::restore_session(startup_paths));
+        tasks.push(app.next_launch_request());
+        // What the command line named opens after the saved tabs, beside
+        // them in the strip and in front of them.
+        if !startup_paths.is_empty() || !targets.is_empty() {
+            tasks.push(Self::restore_session(startup_paths, targets));
         }
         (app, Task::batch(tasks))
     }
@@ -212,6 +238,7 @@ impl Application for Editor {
                 | Message::OpenedAt(..)
                 | Message::DocumentOpened(..)
                 | Message::SessionOpened(..)
+                | Message::LaunchOpened(..)
                 | Message::FileResolved(..)
                 | Message::FileOperationFinished(..)
                 | Message::CancelClose
@@ -452,8 +479,14 @@ impl Application for Editor {
                     self.notice = Some(error);
                     Task::none()
                 }
-                Message::SessionOpened(epoch, opened) => {
+                Message::SessionOpened(epoch, opened, launched) => {
                     if self.exiting {
+                        // The saved tabs are still saved; what was named
+                        // waits for a cancelled close.
+                        self.restoring_session = false;
+                        let mut failures = Vec::new();
+                        self.defer_launched(launched, &mut failures);
+                        self.report_unopened(failures);
                         return Task::none();
                     }
                     let mut tasks = Vec::new();
@@ -466,21 +499,14 @@ impl Application for Editor {
                             Err(error) => failures.push(error),
                         }
                     }
-                    if !failures.is_empty() {
-                        let count = failures.len();
-                        self.push_notice(format!(
-                            "{count} {} couldn't be opened:\n{}",
-                            if count == 1 {
-                                "file or folder"
-                            } else {
-                                "files or folders"
-                            },
-                            failures.join("\n")
-                        ));
-                    }
                     self.restoring_session = false;
+                    tasks.push(self.place_launched(epoch, launched, &mut failures));
+                    self.report_unopened(failures);
+                    tasks.push(self.open_deferred_launches());
                     Task::batch(tasks)
                 }
+                Message::LaunchRequested(request) => self.launch_requested(request),
+                Message::LaunchOpened(epoch, opened) => self.launch_opened(epoch, opened),
                 Message::OpenedAt(epoch, placement, Ok(opened)) => {
                     self.add_placed(epoch, placement, opened)
                 }
@@ -671,7 +697,7 @@ impl Application for Editor {
                     self.closing = None;
                     self.close_confirmed = false;
                     self.exiting = false;
-                    self.resume_pending_files()
+                    Task::batch([self.resume_pending_files(), self.open_deferred_launches()])
                 }
                 Message::Reaped => iced::exit().map(cosmic::Action::App),
                 Message::ResolvedDiffBasis { card, basis } => {

@@ -6,6 +6,7 @@ cagents::stamp_version!();
 cagents::test_binary_setup!();
 
 mod app;
+mod launch;
 mod preferences;
 
 use clap::Parser;
@@ -31,11 +32,16 @@ const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 #[command(
     version = cagents::version(),
     about,
-    after_help = "Open existing files or folders. With no paths, restore saved tabs or browse the current directory.\nCtrl+T creates an untitled note; Ctrl+O opens a file; Ctrl+Shift+O opens a folder; Ctrl+S saves (or save-as for untitled notes); Ctrl+W closes a tab.\nCtrl+F finds in the open file; Ctrl+H finds and replaces; Ctrl+P opens the quick-open palette; Ctrl+Space requests language-server completions.\nSettings and language-server configuration are independent of cagents."
+    after_help = "Open existing files or folders; FILE:LINE[:COLUMN] puts the caret there. With no paths, restore saved tabs or browse the current directory. While ceditor is open, a later launch opens its paths there and raises its window instead of starting another editor.\nCtrl+T creates an untitled note; Ctrl+O opens a file; Ctrl+Shift+O opens a folder; Ctrl+S saves (or save-as for untitled notes); Ctrl+W closes a tab.\nCtrl+F finds in the open file; Ctrl+H finds and replaces; Ctrl+P opens the quick-open palette; Ctrl+Space requests language-server completions.\nSettings and language-server configuration are independent of cagents."
 )]
 struct Arguments {
     /// Existing files or directories to open, each in its own tab
     paths: Vec<PathBuf>,
+    /// Open the paths in a window of their own, which returns when it
+    /// closes, as `EDITOR` requires. It doesn't reopen or save the saved
+    /// tabs, and later launches don't open anything in it
+    #[arg(long)]
+    new_instance: bool,
     /// Print the independent settings file path without opening a window
     #[arg(long)]
     settings_path: bool,
@@ -109,11 +115,40 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         return Err(command.exec().into());
     }
     let settings_path = settings_path()?;
+    let cwd = std::env::current_dir()?;
+    let targets = arguments
+        .paths
+        .iter()
+        .map(|path| launch::Target::parse(path, &cwd))
+        .collect();
+    let request = launch::Request::from_environment(targets);
+    let mode = if arguments.new_instance {
+        launch::Mode::Apart
+    } else if arguments.notification_window.is_some() {
+        // A review alert reopens the window it was shown in, which must be
+        // a window of its own.
+        launch::Mode::Alongside
+    } else {
+        launch::Mode::Join
+    };
+    // Held until the window closes: it keeps the saved tabs this editor's.
+    let instance = match launch::start(PRODUCT, &settings_path, &request, mode) {
+        launch::Launch::Forwarded => {
+            // A launcher waiting on the window hears it is ready: the
+            // running editor has the request and raises its window.
+            let _ = cagents::instance::report_ui_startup(&Ok(()));
+            return Ok(());
+        }
+        launch::Launch::Run(instance) => instance,
+    };
     cagents::worktree_cleanup::prepare_standalone_editor_protection();
     let flags = app::Flags {
         notification_window: arguments.notification_window,
-        paths: arguments.paths,
+        targets: request.targets,
         settings_path,
+        owns_session: instance.owns_session,
+        launch_requests: instance.requests.clone(),
+        launch_notice: instance.notice.clone(),
     };
     type Shell = Cosmic<app::Editor>;
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
@@ -159,5 +194,6 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })
     .run()?;
+    drop(instance);
     Ok(())
 }

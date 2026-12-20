@@ -40,7 +40,7 @@ use cosmic::{
     widget,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -59,6 +59,7 @@ const SETTINGS_UNWRITABLE: &str =
 mod checkout;
 mod chrome;
 mod language;
+mod launched;
 mod navigation;
 mod tabs;
 use navigation::{Direction, History};
@@ -70,8 +71,16 @@ use quick_open::{LineTarget, Palette};
 #[derive(Clone)]
 pub struct Flags {
     pub notification_window: Option<String>,
-    pub paths: Vec<PathBuf>,
+    /// What the command line named, opened after the saved tabs.
+    pub targets: Vec<crate::launch::Target>,
     pub settings_path: PathBuf,
+    /// Whether this editor reopens and saves the saved tabs, which only one
+    /// editor at a time does.
+    pub owns_session: bool,
+    /// What later launches hand over; see [`crate::launch`].
+    pub launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
+    /// Why this editor runs apart from the one that keeps the saved tabs.
+    pub launch_notice: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +300,9 @@ struct FileOperationDialog {
     error: Option<String>,
 }
 
+/// Files and folders a launch named, each with where to put the caret.
+pub type Launched = Vec<(Option<LineTarget>, Result<Opened, String>)>;
+
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
@@ -307,7 +319,12 @@ pub enum Message {
     /// The tab at this place in the strip; past the end, the last.
     GoToTab(usize),
     DocumentOpened(u64, Option<String>, Result<Opened, String>),
-    SessionOpened(u64, Vec<(bool, Result<Opened, String>)>),
+    /// The saved tabs, then what the command line named.
+    SessionOpened(u64, Vec<(bool, Result<Opened, String>)>, Launched),
+    /// A later launch handed its paths to this editor.
+    LaunchRequested(crate::launch::Handoff),
+    /// What a launch named, resolved in order, with where to put the caret.
+    LaunchOpened(u64, Launched),
     FileResolved(CardId, u64, Result<PathBuf, String>),
     Select(CardId),
     TabStrip(chrome::TabStripEvent),
@@ -877,6 +894,18 @@ pub struct Editor {
     operation_recovery: cagents_ui_kit::operation_recovery::Shared,
     restoring_session: bool,
     saved_session: crate::preferences::Session,
+    /// Whether this editor reopens and saves the saved tabs; see
+    /// [`Flags::owns_session`].
+    owns_session: bool,
+    launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
+    /// What launches named while the saved tabs were reopening, opened
+    /// after them.
+    deferred_launches: Vec<crate::launch::Target>,
+    /// Scratch files of the notes this editor started, which only an
+    /// editor that doesn't keep the saved tabs needs: closing it removes
+    /// them, and no other note, such as one the editor keeping the tabs
+    /// has open.
+    notes_created: HashSet<PathBuf>,
     sidebar_open: bool,
     /// Tab moves focus out of the editor rather than indenting, for this
     /// session, as the reader chose.

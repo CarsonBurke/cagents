@@ -49,9 +49,9 @@ impl Editor {
                 | Target::AgentRun(_)
                 | Target::Automation { .. },
             )) => Task::none(),
-            Action::Observed(notifications_ui::Action::ActivateWindow(token)) => iced::Task::done(
-                cosmic::Action::Cosmic(cosmic::app::Action::Activate(token.unwrap_or_default())),
-            ),
+            Action::Observed(notifications_ui::Action::ActivateWindow(token)) => {
+                self.raise_window(token)
+            }
             Action::Observed(notifications_ui::Action::Failed(error))
             | Action::Focus(notifications_ui::Action::Failed(error))
             | Action::Reported(Err(error)) => {

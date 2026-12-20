@@ -309,20 +309,30 @@ impl Editor {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_startup(
         paths: Vec<crate::preferences::StartupPath>,
     ) -> Vec<(bool, Result<Opened, String>)> {
         OpenBatch::new(RepositoryService::system("git")).restore(paths)
     }
 
-    pub(super) fn restore_session(paths: Vec<crate::preferences::StartupPath>) -> Task<Message> {
+    /// Reopens the saved tabs, then what the command line named, sharing
+    /// one snapshot per repository between them.
+    pub(super) fn restore_session(
+        paths: Vec<crate::preferences::StartupPath>,
+        targets: Vec<crate::launch::Target>,
+    ) -> Task<Message> {
         cosmic::task::future(async move {
             // Resolve in durable order, not background-task completion order.
             // An unavailable entry never prevents the remaining files opening.
-            let opened = tokio::task::spawn_blocking(move || Self::resolve_startup(paths))
-                .await
-                .unwrap_or_else(|error| vec![(false, Err(error.to_string()))]);
-            Message::SessionOpened(0, opened)
+            let (restored, launched) = tokio::task::spawn_blocking(move || {
+                let mut batch = OpenBatch::new(RepositoryService::system("git"));
+                let restored = batch.restore(paths);
+                (restored, Self::resolve_targets(&mut batch, targets))
+            })
+            .await
+            .unwrap_or_else(|error| (vec![(false, Err(error.to_string()))], Vec::new()));
+            Message::SessionOpened(0, restored, launched)
         })
     }
 
@@ -421,7 +431,7 @@ impl Editor {
     /// settings writer, which read and *migrated* settings.toml on the way —
     /// so expanding a folder silently rewrote the user's preferences file.
     pub(super) fn capture_session_save(&mut self) -> Option<PreferenceSave> {
-        if self.exiting || self.restoring_session || !self.settings_writable {
+        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
             return None;
         }
         let session = self.session();
@@ -442,7 +452,7 @@ impl Editor {
     /// Shutdown has no later frame to deliver an acknowledgment on, so the
     /// final navigation write is the one place this blocks.
     pub(super) fn save_session_now(&mut self) {
-        if self.exiting || self.restoring_session || !self.settings_writable {
+        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
             return;
         }
         // A matching captured snapshot may still be waiting in the blocking
@@ -700,6 +710,9 @@ impl Editor {
             .file_name()
             .map(PathBuf::from)
             .expect("allocated untitled path has a file name");
+        if !self.owns_session {
+            self.notes_created.insert(path);
+        }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         self.add(
             Opened {
@@ -1005,9 +1018,12 @@ impl Editor {
     }
 
     pub(super) fn remove_tab(&mut self, id: CardId) {
-        let scratch = (!self.exiting)
-            .then(|| self.untitled_scratch_path(id))
-            .flatten();
+        // Shutdown keeps a note's scratch file for the next session, which
+        // an editor that doesn't keep the saved tabs never has for the
+        // notes it started.
+        let scratch = self
+            .untitled_scratch_path(id)
+            .filter(|path| !self.exiting || self.notes_created.contains(path));
         self.close_document(id);
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
             self.tabs.remove(index);
@@ -1432,9 +1448,11 @@ impl Editor {
     pub(super) fn close_prompt_focus(&self, id: CardId) -> Option<&'static str> {
         let tab = self.tab(id)?;
         // Window shutdown keeps untitled notes on disk for the next session,
-        // so only closing one on its own asks what to do with its text.
-        let untitled_note =
-            !self.exiting && self.tab_is_untitled(tab) && self.untitled_has_content(id);
+        // so only closing one on its own asks what to do with its text. An
+        // editor that doesn't keep the saved tabs has no next session.
+        let untitled_note = (!self.exiting || !self.owns_session)
+            && self.tab_is_untitled(tab)
+            && self.untitled_has_content(id);
         let blocked = tab.runtime.blocks_navigation() || tab.mutation.is_some();
         if !blocked && !(untitled_note && !self.close_confirmed) {
             return None;
@@ -1491,7 +1509,12 @@ impl Editor {
         }
         if self.exiting {
             // This tab is settled; shutdown closes it with the others once
-            // every tab is, so cancelling a later prompt keeps it open.
+            // every tab is, so cancelling a later prompt keeps it open. A
+            // note the reader discarded where no session reopens it closes
+            // now, or the next prompt would ask about it again.
+            if !self.owns_session && self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab)) {
+                self.remove_tab(id);
+            }
             self.closing = None;
             self.close_confirmed = false;
             return self.continue_exit();
