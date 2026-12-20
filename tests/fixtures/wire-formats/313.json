@@ -4702,6 +4702,25 @@
               ]
             ]
           }
+        ],
+        [
+          "pull_request_merged",
+          {
+            "Struct": [
+              [
+                "request",
+                "Bytes"
+              ],
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "number",
+                "U64"
+              ]
+            ]
+          }
         ]
       ]
     },
