@@ -24,6 +24,7 @@ mod pane_move;
 #[cfg(test)]
 mod pending_tests;
 mod rename;
+pub(super) mod terminal_metadata;
 #[cfg(test)]
 mod tests;
 pub(super) mod titles;

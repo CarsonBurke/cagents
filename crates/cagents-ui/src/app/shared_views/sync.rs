@@ -173,13 +173,35 @@ impl Cagents {
             return;
         };
         // Another window can publish the same session update first, as when two
-        // windows attached to one conversation both learn its provider session.
+        // windows attached to one conversation both learn its provider session,
+        // or the daemon advances a live terminal's own self-reported metadata
+        // (`resume_hint` / `transcript_path`) ahead of a window echo.
         // Only a session update qualifies: a refused name or width edit can be lost.
         let session_already_applied = matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } if {
             let same_source = |a: &Pane, b: &Pane| {
                 a.kind == b.kind
                     && a.pending_terminal_start == b.pending_terminal_start
                     && a.scope == b.scope
+            };
+            let superseded_terminal_report = |current: &Pane| {
+                matches!(change, Change::UpdateTerminalSource { .. })
+                    && before.pending_terminal_start == pane.pending_terminal_start
+                    && before.scope == pane.scope
+                    && views::same_removal_source(before, current)
+                    && matches!(
+                        (&before.kind, &pane.kind, &current.kind),
+                        (
+                            CardKind::Terminal(before_terminal),
+                            CardKind::Terminal(pane_terminal),
+                            CardKind::Terminal(current_terminal),
+                        ) if before_terminal.same_terminal(pane_terminal)
+                            && before_terminal.continuity == pane_terminal.continuity
+                            && (before_terminal.resume_hint == pane_terminal.resume_hint
+                                || current_terminal.resume_hint != before_terminal.resume_hint)
+                            && (before_terminal.transcript_path == pane_terminal.transcript_path
+                                || current_terminal.transcript_path
+                                    != before_terminal.transcript_path)
+                    )
             };
             let mut owners = self
                 .workspace_model
@@ -188,7 +210,9 @@ impl Cagents {
                 .flat_map(|view| &view.panes)
                 .filter(|current| current.id == pane.id);
             !same_source(before, pane)
-                && owners.next().is_some_and(|current| same_source(current, pane))
+                && owners
+                    .next()
+                    .is_some_and(|current| same_source(current, pane) || superseded_terminal_report(current))
                 && owners.next().is_none()
         });
         let mut retry = None;
@@ -3262,7 +3286,7 @@ impl Cagents {
                 let change = match change {
                     Change::Update { before, mut pane }
                         if matches!((&before.kind, &pane.kind),
-                            (CardKind::Terminal(a), CardKind::Terminal(b)) if a.id == b.id && a.launch == b.launch)
+                            (CardKind::Terminal(a), CardKind::Terminal(b)) if a.same_terminal(b))
                             && before.kind != pane.kind =>
                     {
                         let worker = match self.cards.get(&pane.id) {

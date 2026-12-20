@@ -589,3 +589,222 @@ fn same_revision_with_a_stale_source_keeps_the_removal_refusal() {
             .unwrap()
     );
 }
+
+#[test]
+fn resume_hint_changed_without_attached_windows_publishes_to_shared_view() {
+    let (_directory, host, _worker, before, removal) = prepared();
+    super::super::terminal_metadata::install(&host);
+    let source = terminal(&before);
+    // Fire ResumeHintChanged directly on the host with zero attached windows.
+    crate::host::state::record_event(
+        &std::sync::Arc::downgrade(&host),
+        source.id,
+        crate::terminal::TerminalEvent::ResumeHintChanged(Some("codex resume detached-42".into())),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let model = snapshot(&host, None).unwrap();
+        let updated = matches!(
+            &model.views[0].panes[0].kind,
+            CardKind::Terminal(session)
+                if session.resume_hint.as_deref() == Some("codex resume detached-42")
+        );
+        if updated && host.services().terminal_metadata().unwrap().idle() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon metadata publisher did not propagate resume_hint to shared view"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // The pre-existing Close capture remains valid because birth_sequence was
+    // preserved across the self-reported metadata update.
+    let ModelEdit::ChangeView {
+        scope,
+        operation,
+        change,
+        ..
+    } = removal
+    else {
+        unreachable!()
+    };
+    let current = snapshot(&host, None).unwrap();
+    let rebased = ModelEdit::ChangeView {
+        scope,
+        expected_revision: current.views[0].revision,
+        operation,
+        change,
+    };
+    let after_close = edit(&host, 1, rebased).unwrap();
+    assert!(after_close.views[0].panes.is_empty());
+}
+
+#[test]
+fn stale_window_update_terminal_source_cannot_regress_live_hint_and_merges_exit() {
+    let (_directory, host, worker, before, removal) = prepared();
+    let source = terminal(&before);
+    let basis = TerminalRemovalBasis::Worker {
+        owner: host.lock().unwrap().proof().clone(),
+        instance: worker.handle.execution_instance(),
+    };
+    // Daemon learns a newer resume_hint and publishes it to the shared view.
+    host.lock()
+        .unwrap()
+        .terminals
+        .get_mut(&source.id)
+        .unwrap()
+        .session
+        .resume_hint = Some("codex resume live-newer".into());
+    super::super::terminal_metadata::refresh(&host, source.id).unwrap();
+
+    let ModelEdit::ChangeView { scope, .. } = removal else {
+        unreachable!()
+    };
+    let current = snapshot(&host, None).unwrap();
+    let rev = current.views[0].revision;
+
+    // A stale window trying to write an older resume_hint is refused.
+    let mut stale_hint = before.clone();
+    if let CardKind::Terminal(session) = &mut stale_hint.kind {
+        session.resume_hint = Some("codex resume stale-older".into());
+    }
+    let stale = ModelEdit::ChangeView {
+        scope: scope.clone(),
+        expected_revision: rev,
+        operation: uuid::Uuid::new_v4(),
+        change: Change::UpdateTerminalSource {
+            before: before.clone(),
+            pane: stale_hint,
+            worker: basis.clone(),
+        },
+    };
+    let stale_err =
+        process_request(&host, 1, ClientRequest::EditWorkspaceModel { edit: stale }).unwrap_err();
+    assert_eq!(stale_err.code, ProtocolErrorCode::ViewConflict);
+    assert!(stale_err.retryable);
+
+    // A window reporting Exited (without changing resume_hint) against the
+    // earlier base merges cleanly and preserves the daemon's newer resume_hint.
+    let mut ended = before.clone();
+    if let CardKind::Terminal(session) = &mut ended.kind {
+        session.continuity = TerminalContinuity::Exited {
+            last_exit: crate::model::TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 99,
+            },
+        };
+    }
+    let end_edit = ModelEdit::ChangeView {
+        scope,
+        expected_revision: rev,
+        operation: uuid::Uuid::new_v4(),
+        change: Change::UpdateTerminalSource {
+            before,
+            pane: ended,
+            worker: basis,
+        },
+    };
+    let merged = edit(&host, 1, end_edit).unwrap();
+    let CardKind::Terminal(saved) = &merged.views[0].panes[0].kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        saved.resume_hint.as_deref(),
+        Some("codex resume live-newer")
+    );
+    assert!(matches!(
+        saved.continuity,
+        TerminalContinuity::Exited { .. }
+    ));
+}
+
+#[test]
+fn pre_insert_resume_hint_and_transcript_catch_up_after_pane_is_seeded() {
+    let (directory, host, _) = fixture();
+    let root = directory.path().canonicalize().unwrap();
+    edit(&host, 1, open_project(&root)).unwrap();
+    super::super::terminal_metadata::install(&host);
+    let launch = LaunchRecipe::shell(root.clone()).unwrap();
+    let mut session = TerminalSession {
+        id: TerminalId::new(),
+        launch: launch.clone(),
+        transcript_path: Some(root.join("daemon-transcript.log")),
+        resume_hint: None,
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+    };
+    let worker = RenderStreamFixture::new(|_| {});
+    let descriptor = host
+        .lock()
+        .unwrap()
+        .finish_spawn(1, session.clone(), worker.handle.clone(), false)
+        .unwrap();
+    // Fire ResumeHintChanged BEFORE any pane exists in SQLite.
+    crate::host::state::record_event(
+        &std::sync::Arc::downgrade(&host),
+        session.id,
+        crate::terminal::TerminalEvent::ResumeHintChanged(Some("codex resume pre-seed".into())),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !host.services().terminal_metadata().unwrap().idle() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Window then seeds the pane with an older copy lacking transcript_path and resume_hint.
+    session.transcript_path = None;
+    session.resume_hint = None;
+    session.continuity = descriptor.session.continuity;
+    let pane = Pane {
+        id: CardId::new(),
+        title: "Pre-insert fixture".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: None,
+        kind: CardKind::Terminal(session),
+    };
+    let scope = Scope::Worktree {
+        repository: root.clone(),
+        path: root.clone(),
+    };
+    edit(
+        &host,
+        1,
+        ModelEdit::SeedView {
+            scope,
+            panes: vec![pane],
+            closed: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let expected_transcript = root.join("daemon-transcript.log");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let model = snapshot(&host, None).unwrap();
+        let caught_up = matches!(
+            &model.views[0].panes[0].kind,
+            CardKind::Terminal(saved)
+                if saved.resume_hint.as_deref() == Some("codex resume pre-seed")
+                    && saved.transcript_path.as_deref() == Some(expected_transcript.as_path())
+        );
+        if caught_up && host.services().terminal_metadata().unwrap().idle() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "seeded pane did not catch up with pre-insert daemon metadata"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

@@ -1024,7 +1024,7 @@ pub(super) fn apply_with_chat_source(
                     // Reject the whole edit before recording its operation ID;
                     // the client can refuse source intent and retry presentation
                     // separately against the authoritative pane.
-                    if view.source_update_conflicts(before, pane) {
+                    if view.change_source_conflicts(change) {
                         return Err(EditError::SourceConflict);
                     }
                     if let Some(reason) = refusal(transaction, scope, change)? {
@@ -1044,10 +1044,16 @@ pub(super) fn apply_with_chat_source(
                             .iter()
                             .find(|current| current.id == pane.id)
                             .map(|current| &current.kind);
+                        let claimed_before =
+                            if matches!(change, Change::UpdateTerminalSource { .. }) {
+                                previous.as_ref().unwrap_or(&before.kind)
+                            } else {
+                                &before.kind
+                            };
                         update_terminal_source(
                             transaction,
                             pane.id,
-                            &before.kind,
+                            claimed_before,
                             previous.as_ref(),
                             current,
                         )?;
@@ -1176,11 +1182,13 @@ pub(super) fn apply_with_chat_source(
             change: Change::UpdateTerminalSource { pane, worker, .. },
             ..
         } = edit
+            && let Some(applied_pane) = view.panes.iter().find(|current| current.id == pane.id)
         {
-            let binding = bindings::read(transaction, pane.id)?.ok_or(EditError::SourceConflict)?;
+            let binding =
+                bindings::read(transaction, applied_pane.id)?.ok_or(EditError::SourceConflict)?;
             bindings::write(
                 transaction,
-                pane,
+                applied_pane,
                 binding.birth_sequence,
                 binding.birth_revision,
                 Some(worker),

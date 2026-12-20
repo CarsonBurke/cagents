@@ -143,15 +143,7 @@ impl SourceAdmission<'_> {
                 let CardKind::Terminal(saved) = &old.kind else {
                     unreachable!()
                 };
-                let mut comparable = session.clone();
-                comparable.continuity = saved.continuity.clone();
-                if saved.resume_hint.is_none()
-                    && comparable.resume_hint
-                        == crate::model::agent_recovery::observed_hint_from_launch(&saved.launch)
-                {
-                    comparable.resume_hint = None;
-                }
-                if comparable != *saved {
+                if !session.same_terminal(saved) {
                     return Err(EditError::RemovalConflict);
                 }
             }
@@ -159,7 +151,7 @@ impl SourceAdmission<'_> {
             if let Some(pending) = pending
                 && (old.id != pending
                     || !old.pending_terminal_start
-                    || !matches!(&old.kind, CardKind::Terminal(s) if s.launch == session.launch))
+                    || !matches!(&old.kind, CardKind::Terminal(s) if s.same_terminal(session)))
             {
                 return Err(EditError::RemovalConflict);
             }
@@ -226,6 +218,131 @@ impl SourceAdmission<'_> {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok((PublishedTerminal(()), edges))
+    }
+
+    /// Publishes self-reported terminal metadata (`resume_hint` and
+    /// `transcript_path`) from the authoritative live worker into the shared
+    /// view without replacing its binding generation or continuity.
+    pub(in crate::host) fn publish_terminal_metadata(
+        self,
+        session: &TerminalSession,
+        worker: &TerminalRemovalBasis,
+    ) -> Result<Option<(ModelEdit, crate::workspace_model::delta::EditReceipt)>, EditError> {
+        let tx = self.tx;
+        let Some(pane_id): Option<String> = tx
+            .query_row(
+                "SELECT id FROM panes WHERE kind='terminal' AND resource=?1",
+                [session.id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let pane_id = pane_id.parse::<CardId>().map_err(|e| e.to_string())?;
+        let Some(binding) = views::bindings::read(&tx, pane_id)? else {
+            return Ok(None);
+        };
+        if binding
+            .basis
+            .as_ref()
+            .is_some_and(|existing| existing != worker)
+        {
+            return Ok(None);
+        }
+        let Some(scope) = views::owner(&tx, pane_id)? else {
+            return Ok(None);
+        };
+        let mut view = views::read(&tx, &scope)?;
+        let Some(index) = view.panes.iter().position(|pane| pane.id == pane_id) else {
+            return Ok(None);
+        };
+        if view.panes[index].pending_terminal_start {
+            return Ok(None);
+        }
+        let CardKind::Terminal(saved) = &view.panes[index].kind else {
+            return Ok(None);
+        };
+        if binding.basis.is_none()
+            && !matches!(
+                worker,
+                TerminalRemovalBasis::Worker { owner, .. }
+                    if saved.continuity.live_proof().as_ref() == Some(owner)
+            )
+        {
+            return Ok(None);
+        }
+        if !saved.same_terminal(session)
+            || (saved.resume_hint == session.resume_hint
+                && saved.transcript_path == session.transcript_path)
+        {
+            return Ok(None);
+        }
+        let before = view.clone();
+        let old = view.panes[index].clone();
+        let mut updated = saved.clone();
+        updated.resume_hint = session.resume_hint.clone();
+        updated.transcript_path = session.transcript_path.clone();
+        view.panes[index].kind = CardKind::Terminal(updated);
+        views::update_terminal_source(
+            &tx,
+            old.id,
+            &old.kind,
+            Some(&old.kind),
+            Some(&view.panes[index].kind),
+        )?;
+        view.revision = views::store::next_revision(&tx)?;
+        let mut recorder = views::Recorder::default();
+        views::write_from(&tx, &before, &view, &mut recorder)?;
+        let sequence: i64 = tx
+            .query_row(
+                "UPDATE metadata SET sequence=sequence+1 WHERE key=0 RETURNING sequence",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        views::bindings::write(
+            &tx,
+            &view.panes[index],
+            binding.birth_sequence,
+            binding.birth_revision,
+            Some(worker),
+        )?;
+        let edit = ModelEdit::ChangeView {
+            scope: view.scope.clone(),
+            expected_revision: before.revision,
+            operation: Uuid::new_v4(),
+            change: Change::UpdateTerminalSource {
+                before: old,
+                pane: view.panes[index].clone(),
+                worker: worker.clone(),
+            },
+        };
+        let mut effects = recorder.finish(&tx)?;
+        effects
+            .views
+            .push(crate::workspace_model::delta::ViewRevision {
+                scope: view.scope.clone(),
+                before: Some(before.revision),
+                after: Some(view.revision),
+            });
+        let identity = tx
+            .query_row("SELECT identity FROM metadata WHERE key=0", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .parse::<Uuid>()
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some((
+            edit,
+            crate::workspace_model::delta::EditReceipt {
+                identity,
+                sequence: sequence as u64,
+                effects,
+            },
+        )))
     }
 }
 
