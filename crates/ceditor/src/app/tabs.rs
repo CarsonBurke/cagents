@@ -287,7 +287,7 @@ impl Editor {
     /// and anything that needs the reader still ask.
     pub(super) fn close_after_save(&mut self, id: CardId) -> Option<Task<Message>> {
         let tab = self.tab(id)?;
-        if self.tab_is_untitled(tab)
+        if self.saves_as(tab)
             || tab.mutation.is_some()
             || !tab.runtime.blocks_navigation()
             || !tab.runtime.save_releases_navigation()

@@ -5642,52 +5642,431 @@ fn file_operation_names_stay_in_the_source_directory() {
 }
 
 #[test]
-fn dirty_file_cannot_be_renamed_but_can_be_duplicated_from_disk() {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("a.txt"), "saved").unwrap();
-    let mut app = editor();
-    let id = add(&mut app, directory.path().to_str().unwrap(), Some("a.txt"));
-    files_loaded(&mut app, id);
-    drop(
-        app.update(Message::Repository(RepositoryAction::FileLoaded {
-            identity: AsyncIdentity {
-                card: id,
-                worktree: directory.path().to_path_buf(),
-                path: "a.txt".into(),
-                generation: 1,
-            },
-            result: cagents_ui_kit::editor::load_file(
-                directory.path(),
-                Path::new("a.txt"),
-                cagents_ui_kit::editor::PdfTone::Original,
-            ),
-        })),
+fn new_entry_names_stay_inside_their_folder() {
+    let parent = Path::new("src");
+    for name in ["", "/", ".", "..", "../outside", "/outside", "a/../b"] {
+        assert!(
+            new_entry_destination(parent, name, true).is_err(),
+            "{name:?}"
+        );
+    }
+    assert!(new_entry_destination(parent, "  ", false).is_err());
+    assert!(
+        new_entry_destination(parent, "docs/", false).is_err(),
+        "a file needs a name after the last /"
     );
-    drop(
-        app.update(Message::Repository(RepositoryAction::EditorAction {
-            card: id,
-            action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(Arc::new(
-                "unsaved".into(),
-            ))),
-        })),
-    );
-    assert!(app.tab(id).unwrap().runtime.is_dirty());
-    drop(app.begin_file_operation(id, "a.txt".into(), false));
-    assert!(app.file_dialog.is_none());
-    assert!(app.tab(id).unwrap().runtime.is_dirty());
     assert_eq!(
-        std::fs::read_to_string(directory.path().join("a.txt")).unwrap(),
-        "saved"
+        new_entry_destination(parent, "notes/a.md", false).unwrap(),
+        Path::new("src/notes/a.md"),
     );
+    assert_eq!(
+        new_entry_destination(Path::new(""), "docs/", true).unwrap(),
+        Path::new("docs"),
+    );
+}
 
-    drop(app.begin_file_operation(id, "a.txt".into(), true));
-    assert!(app.file_dialog.as_ref().unwrap().duplicate);
+/// Opens `file` in the plain folder `root` and runs everything opening it
+/// leads to, autosave off so unsaved edits stay unsaved.
+fn open_real_folder(app: &mut Editor, root: &Path, file: Option<&str>) -> CardId {
+    app.settings.editor_auto_save = false;
+    let task = app.add(
+        Opened {
+            root: root.to_path_buf(),
+            file: file.map(PathBuf::from),
+            snapshot: None,
+            language: None,
+        },
+        true,
+    );
+    run_tasks(app, task);
+    app.active.unwrap()
+}
+
+fn plain_folder() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.txt"), "saved\n").unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/b.txt"), "inner\n").unwrap();
+    (directory, root)
+}
+
+/// Confirms the open file dialog with `name`, running what it leads to.
+fn submit_file_dialog(app: &mut Editor, name: Option<&str>) {
+    if let Some(name) = name {
+        drop(app.update(Message::FileNameChanged(name.into())));
+    }
+    let task = app.update(Message::SubmitFileOperation);
+    run_tasks(app, task);
+}
+
+fn file_command(app: &mut Editor, id: CardId, path: &str, command: FileCommand) {
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    drop(app.update(Message::Sidebar(SidebarAction::FileCommand {
+        key,
+        path: RepoPath::parse(path).unwrap(),
+        command,
+    })));
+}
+
+#[test]
+fn renaming_a_dirty_file_carries_its_unsaved_edits_to_the_new_name() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    let dialog = app
+        .file_dialog
+        .as_ref()
+        .expect("a dirty file can be renamed");
+    assert_eq!(dialog.kind, FileOperationKind::Rename { directory: false });
+    assert!(dialog.unsaved);
+    submit_file_dialog(&mut app, Some("b.txt"));
+
+    assert!(app.file_dialog.is_none());
+    assert!(!root.join("a.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "saved\n",
+        "the edits stay unsaved"
+    );
+    let tab = app.tab(id).unwrap();
+    assert_eq!(
+        tab.owned_file.as_deref(),
+        Some(root.join("b.txt").as_path())
+    );
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
+    assert!(tab.carried_text.is_none());
+
+    // Duplicating still copies the saved file, and cancelling it leaves the
+    // edits where they are.
+    file_command(&mut app, id, "b.txt", FileCommand::CopyFile);
+    assert_eq!(
+        app.file_dialog.as_ref().unwrap().kind,
+        FileOperationKind::Duplicate
+    );
     drop(app.update(Message::CancelFileOperation));
     assert!(app.tab(id).unwrap().runtime.is_dirty());
+}
+
+#[test]
+fn edits_that_cannot_follow_a_rename_are_kept_in_a_new_note() {
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let mut app = configured(&configuration);
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    // Edits carried from a rename whose file another open overtook.
+    app.tab_mut(id).unwrap().carried_text = Some(("renamed.txt".into(), "unsaved saved\n".into()));
+    let task = app.apply_carried_text(id);
+    run_tasks(&mut app, task);
+
+    assert!(app.tab(id).unwrap().carried_text.is_none());
+    assert!(
+        !app.tab(id).unwrap().runtime.is_dirty(),
+        "the file that opened instead keeps its own text"
+    );
+    let note = app
+        .tabs
+        .iter()
+        .find(|tab| app.tab_is_untitled(tab))
+        .expect("the edits open in a note");
+    let scratch = note.owned_file.clone().unwrap();
+    assert_eq!(std::fs::read_to_string(scratch).unwrap(), "unsaved saved\n");
+    assert!(app.notice.as_deref().unwrap().contains("kept in the note"));
+}
+
+#[test]
+fn saves_wait_while_their_file_is_renamed_or_deleted() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    assert!(!app.saves_held(id));
+    app.file_dialog.as_mut().unwrap().busy = true;
+    assert!(
+        app.saves_held(id),
+        "a save now would write the old name back"
+    );
+    let save = app.update(Message::Repository(RepositoryAction::Save {
+        card: id,
+        overwrite: false,
+    }));
+    run_tasks(&mut app, save);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "saved\n"
+    );
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+}
+
+#[test]
+fn renaming_a_folder_reopens_the_files_open_inside_it() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("sub/b.txt"));
+    file_command(&mut app, id, "sub", FileCommand::Rename);
+    assert_eq!(
+        app.file_dialog.as_ref().unwrap().kind,
+        FileOperationKind::Rename { directory: true }
+    );
+    submit_file_dialog(&mut app, Some("moved"));
+
+    assert!(app.file_dialog.is_none());
+    assert!(!root.join("sub").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("moved/b.txt")).unwrap(),
+        "inner\n"
+    );
+    let tab = app.tab(id).unwrap();
+    assert_eq!(
+        tab.owned_file.as_deref(),
+        Some(root.join("moved/b.txt").as_path())
+    );
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("moved/b.txt")));
+}
+
+#[test]
+fn a_folder_another_tab_has_open_cannot_be_renamed_or_deleted() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    open_real_folder(&mut app, &root.join("sub"), None);
+    drop(app.update(Message::Select(id)));
+    for command in [FileCommand::Rename, FileCommand::Delete] {
+        file_command(&mut app, id, "sub", command);
+        assert!(app.file_dialog.is_none());
+        assert!(app.notice.take().unwrap().contains("Another tab"));
+    }
+}
+
+#[test]
+fn new_files_and_folders_are_made_where_asked_and_a_new_file_opens() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+
+    drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+        key: key.clone(),
+        parent: Some(RepoPath::parse("sub").unwrap()),
+        directory: false,
+    })));
+    let dialog = app.file_dialog.as_ref().unwrap();
+    assert_eq!(dialog.kind, FileOperationKind::NewFile);
+    assert_eq!(dialog.source, Path::new("sub"));
+    assert!(dialog.name.is_empty());
+    submit_file_dialog(&mut app, Some("notes/new.md"));
+    assert!(app.file_dialog.is_none());
+    assert_eq!(
+        std::fs::read_to_string(root.join("sub/notes/new.md")).unwrap(),
+        ""
+    );
+    let tab = app.tab(id).unwrap();
+    assert_eq!(
+        tab.runtime.selected_path(),
+        Some(Path::new("sub/notes/new.md"))
+    );
+    for folder in ["sub", "sub/notes"] {
+        assert!(
+            tab.navigation
+                .directory_is_expanded(&RepoPath::parse(folder).unwrap()),
+            "{folder} opens to show the new file"
+        );
+    }
+
+    // At the top of the folder, from the header; an existing name is
+    // refused, never replaced.
+    for (name, error) in [("a.txt", true), ("made", false)] {
+        drop(app.update(Message::Sidebar(SidebarAction::NewEntry {
+            key: key.clone(),
+            parent: None,
+            directory: true,
+        })));
+        assert_eq!(
+            app.file_dialog.as_ref().unwrap().kind,
+            FileOperationKind::NewFolder
+        );
+        submit_file_dialog(&mut app, Some(name));
+        if error {
+            let dialog = app.file_dialog.as_ref().unwrap();
+            assert!(dialog.error.as_deref().unwrap().contains("already exists"));
+            assert!(!dialog.busy);
+            drop(app.update(Message::CancelFileOperation));
+        } else {
+            assert!(app.file_dialog.is_none());
+        }
+    }
+    assert!(root.join("made").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "saved\n"
+    );
+}
+
+#[test]
+fn a_failed_trash_offers_to_delete_permanently_instead() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    file_command(&mut app, id, "a.txt", FileCommand::Delete);
+    let dialog = app.file_dialog.as_mut().unwrap();
+    assert_eq!(dialog.kind, FileOperationKind::Delete { directory: false });
+    assert!(!dialog.permanent);
+    // As a submit does, without asking the desktop's trash from a test.
+    dialog.busy = true;
+    drop(app.finish_file_operation(Err("the desktop offers no trash".into())));
+    let dialog = app.file_dialog.as_ref().unwrap();
+    assert!(dialog.permanent && !dialog.busy);
+    assert!(dialog.error.as_deref().unwrap().contains("trash"));
+    assert!(root.join("a.txt").exists());
+    submit_file_dialog(&mut app, None);
+    assert!(app.file_dialog.is_none());
+    assert!(!root.join("a.txt").exists());
+}
+
+/// Deletes `path` from tab `id`'s sidebar for good, as after a failed trash.
+fn delete_permanently(app: &mut Editor, id: CardId, path: &str) {
+    file_command(app, id, path, FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    submit_file_dialog(app, None);
+    assert!(app.file_dialog.is_none());
+}
+
+#[test]
+fn deleting_clean_open_files_closes_their_tabs_or_shows_the_folder() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let other = open_real_folder(&mut app, &root, Some("a.txt"));
+    let id = open_real_folder(&mut app, &root, Some("sub/b.txt"));
+    assert_ne!(other, id);
+    assert_eq!(app.active, Some(id));
+
+    // The tab the reader deletes from stays, on its folder.
+    delete_permanently(&mut app, id, "sub");
+    assert!(!root.join("sub").exists());
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.owned_file, None);
+    assert_eq!(tab.runtime.selected_path(), None);
+
+    // Another tab on a deleted file closes.
+    delete_permanently(&mut app, id, "a.txt");
+    assert!(app.tab(other).is_none());
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.closing.is_none());
+}
+
+#[test]
+fn deleting_a_dirty_open_file_keeps_its_edits_and_saves_them_as_a_new_file() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    file_command(&mut app, id, "a.txt", FileCommand::Delete);
+    assert!(app.file_dialog.as_ref().unwrap().unsaved);
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    submit_file_dialog(&mut app, None);
+
+    assert!(!root.join("a.txt").exists());
+    let tab = app.tab(id).unwrap();
+    assert!(tab.deleted);
+    assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
+    assert_eq!(app.closing, Some(id), "the reader is asked what to keep");
+    // A new file by the old name is not the deleted one.
+    std::fs::write(root.join("a.txt"), "new\n").unwrap();
+    assert_eq!(app.file_owner(&root.join("a.txt")), None);
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+
+    // Neither Save nor autosave recreates the deleted file: Save asks where.
+    drop(app.update(Message::CancelClose));
+    let save = app.update(Message::Repository(RepositoryAction::Save {
+        card: id,
+        overwrite: false,
+    }));
+    drop(save);
+    assert!(app.pending_save_as.contains_key(&id));
+    assert!(!root.join("a.txt").exists());
+
+    let kept = root.join("kept.txt");
+    let task = app.finish_save_as(id, Ok(Some(kept.clone())));
+    run_tasks(&mut app, task);
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "unsaved saved\n");
+    assert!(!root.join("a.txt").exists());
+    let saved = app
+        .tabs
+        .iter()
+        .find(|tab| tab.owned_file.as_deref() == Some(kept.as_path()));
+    let saved = saved.expect("the saved file opens in the tab");
+    assert!(!saved.deleted);
+    assert!(!saved.runtime.is_dirty());
+}
+
+#[test]
+fn an_autosave_of_a_deleted_file_is_dropped() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    delete_permanently(&mut app, id, "a.txt");
+    drop(app.update(Message::CancelClose));
+    app.tab_mut(id).unwrap().runtime.set_auto_save(true);
+    let due = app.save_now(id);
+    run_tasks(&mut app, due);
+    assert!(!root.join("a.txt").exists());
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    assert!(app.pending_save_as.is_empty());
+}
+
+#[test]
+fn a_plain_folder_lists_new_files_while_one_is_open() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let main = window::Id::RESERVED;
+    app.core.set_main_window_id(Some(main));
+    app.window_focused = true;
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    let listed = |app: &Editor, name: &str| {
+        app.tab(id)
+            .unwrap()
+            .runtime
+            .listed_files()
+            .iter()
+            .any(|file| file.path == Path::new(name))
+    };
+    assert!(!listed(&app, "fresh.txt"));
+
+    std::fs::write(root.join("fresh.txt"), "").unwrap();
+    let task = app.update(Message::RefreshVisible);
+    run_tasks(&mut app, task);
+    assert!(listed(&app, "fresh.txt"), "the periodic refresh lists it");
     assert_eq!(
         app.tab(id).unwrap().runtime.selected_path(),
         Some(Path::new("a.txt"))
     );
+
+    // Coming back to the window lists what changed while it was away.
+    drop(app.update(Message::WindowFocused(main, false)));
+    std::fs::write(root.join("later.txt"), "").unwrap();
+    let task = app.update(Message::WindowFocused(main, true));
+    run_tasks(&mut app, task);
+    assert!(listed(&app, "later.txt"));
 }
 
 #[test]
@@ -5697,7 +6076,11 @@ fn renamed_file_reopens_under_its_new_path_and_releases_the_old_owner() {
     files_loaded(&mut app, owner);
     let folder = add(&mut app, "/workspace/src", None);
     files_loaded(&mut app, folder);
-    drop(app.begin_file_operation(folder, "old.txt".into(), false));
+    drop(app.begin_file_operation(
+        folder,
+        "old.txt".into(),
+        FileOperationKind::Rename { directory: false },
+    ));
     app.file_dialog.as_mut().unwrap().busy = true;
     drop(app.finish_file_operation(Ok("new.txt".into())));
     assert_eq!(app.active, Some(folder));

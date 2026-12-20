@@ -455,7 +455,12 @@ impl Application for Editor {
                             self.tab_history.finish(self.active);
                         }
                         if regained {
-                            review_requests = self.review_requests_focus_regained();
+                            review_requests = Task::batch([
+                                self.review_requests_focus_regained(),
+                                // What changed elsewhere while the window was
+                                // away shows now, not at the next tick.
+                                self.refresh_visible(),
+                            ]);
                         }
                     }
                     Task::batch([self.notification_focus(), review_requests])
@@ -696,7 +701,7 @@ impl Application for Editor {
                 Message::SaveClose => {
                     let Some(card) = self.closing.filter(|id| {
                         self.tab(*id)
-                            .is_some_and(|tab| tab.runtime.can_save() || self.tab_is_untitled(tab))
+                            .is_some_and(|tab| tab.runtime.can_save() || self.saves_as(tab))
                     }) else {
                         return Task::none();
                     };
@@ -715,6 +720,11 @@ impl Application for Editor {
                             pending.close = true;
                         }
                         return task;
+                    }
+                    if self.tab(card).is_some_and(|tab| tab.deleted) {
+                        // The edits of a deleted file move on to the file
+                        // they are saved as, which opens in its tab.
+                        return self.save_as(card);
                     }
                     self.close_confirmed = true;
                     self.update(Message::Repository(RepositoryAction::Save {
@@ -803,10 +813,25 @@ impl Application for Editor {
                     Task::batch(tasks)
                 }
                 Message::Repository(action) => {
-                    if matches!(
-                        &action,
-                        RepositoryAction::Save { .. } | RepositoryAction::AutoSaveDue { .. }
-                    ) && !self.prepare_editor_save(action.card())
+                    // A deleted file's edits are saved only where the reader
+                    // chooses, never by recreating the file they deleted, and
+                    // a file being renamed or deleted isn't written meanwhile.
+                    let held = self.saves_held(action.card());
+                    let deleted = self.tab(action.card()).is_some_and(|tab| tab.deleted);
+                    if (held
+                        && match &action {
+                            RepositoryAction::AutoSaveDue { .. } => true,
+                            // Asks where, below.
+                            RepositoryAction::Save { .. } => !deleted,
+                            _ => false,
+                        })
+                        || (!held
+                            && matches!(
+                                &action,
+                                RepositoryAction::Save { .. }
+                                    | RepositoryAction::AutoSaveDue { .. }
+                            )
+                            && !self.prepare_editor_save(action.card()))
                     {
                         if let RepositoryAction::AutoSaveDue {
                             identity,
@@ -858,7 +883,7 @@ impl Application for Editor {
                         return self.editor_language(card, action);
                     }
                     if let RepositoryAction::Save { card, .. } = &action
-                        && self.tab(*card).is_some_and(|tab| self.tab_is_untitled(tab))
+                        && self.tab(*card).is_some_and(|tab| self.saves_as(tab))
                     {
                         let card = *card;
                         // Chosen from the file actions, which the chooser
@@ -967,6 +992,10 @@ impl Application for Editor {
                     let basis_resolved =
                         matches!(action, RepositoryAction::DiffBasisResolved { .. });
                     let loaded = matches!(action, RepositoryAction::FilesLoaded { .. });
+                    let file_loaded = matches!(
+                        action,
+                        RepositoryAction::FileLoaded { .. } | RepositoryAction::FileLoadedAt { .. }
+                    );
                     let background_loaded =
                         matches!(action, RepositoryAction::DocumentReloaded { .. });
                     let focus_loaded = matches!(
@@ -1086,6 +1115,9 @@ impl Application for Editor {
                         }
                         tasks.push(self.save_settings(false));
                     }
+                    if file_loaded {
+                        tasks.push(self.apply_carried_text(id));
+                    }
                     tasks.push(self.drain(id));
                     if let Some(character) = typed {
                         tasks.push(self.typed_completion(id, character));
@@ -1180,6 +1212,7 @@ impl Application for Editor {
                     let key = match &action {
                         SidebarAction::OpenFile { key, .. }
                         | SidebarAction::FileCommand { key, .. }
+                        | SidebarAction::NewEntry { key, .. }
                         | SidebarAction::RefreshWorktree { key }
                         | SidebarAction::FilesQueryChanged { key, .. }
                         | SidebarAction::ToggleFilesFilter { key }
@@ -1352,46 +1385,47 @@ impl Application for Editor {
                                 Message::Pushed(id, result)
                             })
                         }
-                        SidebarAction::FileCommand { path, command, .. } => {
-                            match command {
-                                FileCommand::RevealInFileManager => {
-                                    if cagents::device::is_remote() {
-                                        self.notice = Some("Reveal in file manager is unavailable on remote devices.".into());
-                                        return Task::none();
-                                    }
-                                    let path = tab.runtime.descriptor.worktree.join(path.as_path());
-                                    cosmic::task::future(async move {
-                                        Message::FileRevealed(
-                                            cagents_ui_kit::file_manager::reveal(&path).await,
-                                        )
-                                    })
+                        SidebarAction::FileCommand { path, command, .. } => match command {
+                            FileCommand::RevealInFileManager => {
+                                if cagents::device::is_remote() {
+                                    self.notice = Some(
+                                        "Reveal in file manager is unavailable on remote devices."
+                                            .into(),
+                                    );
+                                    return Task::none();
                                 }
-                                FileCommand::CopyPath => {
-                                    let full = tab
-                                        .runtime
-                                        .descriptor
-                                        .worktree
-                                        .join(path.as_path())
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    self.clipboard_copy += 1;
-                                    iced::clipboard::write(full).map(cosmic::Action::App)
-                                }
-                                FileCommand::CopyRelativePath => {
-                                    self.clipboard_copy += 1;
-                                    iced::clipboard::write(
-                                        path.as_path().to_string_lossy().into_owned(),
+                                let path = tab.runtime.descriptor.worktree.join(path.as_path());
+                                cosmic::task::future(async move {
+                                    Message::FileRevealed(
+                                        cagents_ui_kit::file_manager::reveal(&path).await,
                                     )
-                                    .map(cosmic::Action::App)
-                                }
-                                FileCommand::Rename | FileCommand::CopyFile => self
-                                    .begin_file_operation(
-                                        id,
-                                        path.as_path().to_path_buf(),
-                                        command == FileCommand::CopyFile,
-                                    ),
+                                })
                             }
-                        }
+                            FileCommand::CopyPath => {
+                                let full = tab
+                                    .runtime
+                                    .descriptor
+                                    .worktree
+                                    .join(path.as_path())
+                                    .to_string_lossy()
+                                    .into_owned();
+                                self.clipboard_copy += 1;
+                                iced::clipboard::write(full).map(cosmic::Action::App)
+                            }
+                            FileCommand::CopyRelativePath => {
+                                self.clipboard_copy += 1;
+                                iced::clipboard::write(
+                                    path.as_path().to_string_lossy().into_owned(),
+                                )
+                                .map(cosmic::Action::App)
+                            }
+                            FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => {
+                                self.begin_file_command(id, path.as_path(), command)
+                            }
+                        },
+                        SidebarAction::NewEntry {
+                            parent, directory, ..
+                        } => self.begin_new_entry(id, parent.as_ref(), directory),
                         SidebarAction::OpenFile { path, .. } => {
                             self.request_file(id, path.as_path().to_path_buf())
                         }
@@ -2505,51 +2539,12 @@ impl Application for Editor {
             ));
         }
         if let Some(dialog) = &self.file_dialog {
-            let title = if dialog.duplicate {
-                "Duplicate file"
-            } else {
-                "Rename file"
-            };
-            let mut name = widget::text_input("File name", &dialog.name)
-                .id(widget::Id::new("ceditor.file.name"));
-            if !dialog.busy {
-                name = name
-                    .on_input(Message::FileNameChanged)
-                    .on_submit(|_| Message::SubmitFileOperation);
-            }
-            let mut content = vec![
-                widget::text::title3(title).into(),
-                widget::text::body(dialog.source.to_string_lossy()).into(),
-                design::caption(if dialog.duplicate {
-                    "Copies the saved file on disk, not unsaved editor changes. Existing files are never replaced."
-                } else {
-                    "Rename in the same directory. Existing files are never replaced."
-                }).into(),
-                name.into(),
-            ];
-            if let Some(error) = &dialog.error {
-                content.push(widget::text::body(error).into());
-            }
-            content.push(
-                widget::row::with_children(vec![
-                    widget::button::standard("Cancel")
-                        .on_press_maybe((!dialog.busy).then_some(Message::CancelFileOperation))
-                        .into(),
-                    widget::button::standard(if dialog.busy { "Working…" } else { title })
-                        .on_press_maybe((!dialog.busy).then_some(Message::SubmitFileOperation))
-                        .into(),
-                ])
-                .spacing(8)
-                .into(),
-            );
-            return Some(dialog_overlay(
-                dialog_surface(widget::column::with_children(content).spacing(12), 480.0),
-                Message::CancelFileOperation,
-            ));
+            return Some(self.file_dialog_view(dialog));
         }
         if let Some(id) = self.closing {
             let tab = self.tab(id)?;
             let untitled_note = self.tab_is_untitled(tab) && self.untitled_has_content(id);
+            let deleted = tab.deleted && tab.runtime.blocks_navigation();
             let ready =
                 !tab.runtime.blocks_navigation() && tab.mutation.is_none() && !untitled_note;
             let mut controls = vec![
@@ -2576,10 +2571,12 @@ impl Application for Editor {
                             .into(),
                     );
                 }
-                if tab.runtime.can_save() || untitled_note {
+                if tab.runtime.can_save() || untitled_note || deleted {
                     controls.push(
                         widget::button::standard(if untitled_note {
                             "Save and close…"
+                        } else if deleted {
+                            "Save as…"
                         } else {
                             "Save and close"
                         })
@@ -2594,6 +2591,8 @@ impl Application for Editor {
                     widget::column::with_children(vec![
                         widget::text::title3(if untitled_note {
                             "Save this note?"
+                        } else if deleted {
+                            "Keep your unsaved edits?"
                         } else if ready {
                             "Close tab?"
                         } else {
@@ -2605,6 +2604,8 @@ impl Application for Editor {
                                 "A Git operation is still running."
                             } else if untitled_note {
                                 "This note has not been saved to a file yet."
+                            } else if deleted {
+                                "This file was deleted, but its tab has unsaved edits. Save them as a new file, or discard them."
                             } else if ready {
                                 "The tab is ready to close."
                             } else {

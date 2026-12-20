@@ -103,178 +103,6 @@ impl Editor {
             .into()
     }
 
-    pub(super) fn rename_blocked(&self, absolute: &Path) -> bool {
-        self.tabs.iter().any(|tab| {
-            if !absolute.starts_with(&tab.runtime.descriptor.worktree) {
-                return false;
-            }
-            tab.mutation.is_some()
-                || tab.pending_file.is_some()
-                || (tab.owned_file.as_deref() == Some(absolute) && tab.runtime.blocks_navigation())
-        })
-    }
-
-    pub(super) fn begin_file_operation(
-        &mut self,
-        id: CardId,
-        source: PathBuf,
-        duplicate: bool,
-    ) -> Task<Message> {
-        let Some(tab) = self.tab(id) else {
-            return Task::none();
-        };
-        let root = tab.runtime.descriptor.worktree.clone();
-        if !duplicate && self.rename_blocked(&root.join(&source)) {
-            self.notice = Some(
-                "Save this file and wait for pending file or Git operations before renaming it."
-                    .into(),
-            );
-            return Task::none();
-        }
-        let name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        self.file_dialog = Some(FileOperationDialog {
-            root,
-            source,
-            name,
-            duplicate,
-            busy: false,
-            error: None,
-        });
-        self.selection_epoch = self.selection_epoch.wrapping_add(1);
-        iced::widget::operation::focus(widget::Id::new("ceditor.file.name"))
-            .map(cosmic::Action::App)
-    }
-
-    pub(super) fn submit_file_operation(&mut self) -> Task<Message> {
-        let Some(dialog) = self.file_dialog.as_ref().filter(|dialog| !dialog.busy) else {
-            return Task::none();
-        };
-        let destination = match file_operation_destination(&dialog.source, &dialog.name) {
-            Ok(destination) => destination,
-            Err(error) => {
-                self.file_dialog.as_mut().unwrap().error = Some(error);
-                return Task::none();
-            }
-        };
-        if !dialog.duplicate && self.rename_blocked(&dialog.root.join(&dialog.source)) {
-            self.file_dialog.as_mut().unwrap().error = Some(
-                "Save this file and wait for pending file or Git operations before renaming it."
-                    .into(),
-            );
-            return Task::none();
-        }
-        let dialog = self.file_dialog.as_mut().unwrap();
-        dialog.busy = true;
-        dialog.error = None;
-        let root = dialog.root.clone();
-        let source = dialog.source.clone();
-        let duplicate = dialog.duplicate;
-        cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let operation = if duplicate {
-                    cagents_ui_kit::editor::copy_file
-                } else {
-                    cagents_ui_kit::editor::rename_file
-                };
-                operation(&root, &source, &destination)
-                    .map(|()| destination)
-                    .map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
-            Message::FileOperationFinished(result)
-        })
-    }
-
-    pub(super) fn finish_file_operation(
-        &mut self,
-        result: Result<PathBuf, String>,
-    ) -> Task<Message> {
-        if !self.file_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
-            return Task::none();
-        }
-        let Some(mut dialog) = self.file_dialog.take() else {
-            return Task::none();
-        };
-        let destination = match result {
-            Ok(destination) => destination,
-            Err(error) => {
-                dialog.busy = false;
-                dialog.error = Some(error);
-                self.file_dialog = Some(dialog);
-                self.exiting = false;
-                return Task::none();
-            }
-        };
-        let source = dialog.root.join(&dialog.source);
-        let destination = dialog.root.join(destination);
-        let mut tasks = Vec::new();
-        let mut refresh = Vec::new();
-        for tab in &mut self.tabs {
-            let root = &tab.runtime.descriptor.worktree;
-            let Ok(relative_source) = source.strip_prefix(root) else {
-                continue;
-            };
-            let relative_destination = destination
-                .strip_prefix(root)
-                .expect("a same-directory rename stays in every containing root");
-            let pending_source = tab.pending_file.as_ref().is_some_and(|pending| {
-                pending.canonical.as_deref() == Some(source.as_path())
-                    || root.join(&pending.path) == source
-            });
-            let reopen =
-                !dialog.duplicate && (tab.owned_file.as_ref() == Some(&source) || pending_source);
-            if !dialog.duplicate {
-                tab.runtime.invalidate_file_history(relative_source);
-            }
-            tab.runtime.invalidate_file_history(relative_destination);
-            refresh.push((tab.id, reopen));
-            if reopen {
-                tasks.push(repository_task(
-                    tab.runtime
-                        .update(RepositoryAction::BackToFiles { card: tab.id }),
-                ));
-                tab.owned_file = None;
-                let path = relative_destination.to_path_buf();
-                tab.title = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                tab.pending_file = Some(PendingFile {
-                    origin: OpenOrigin::Initial(None),
-                    path,
-                    canonical: Some(destination.clone()),
-                    request: tab.next_open,
-                    line: None,
-                    change: None,
-                    awaits_save: false,
-                });
-                tab.next_open = tab.next_open.wrapping_add(1);
-                tab.files_loaded = false;
-            }
-        }
-        for (id, reopened) in refresh {
-            tasks.push(self.drain(id));
-            tasks.push(if reopened {
-                self.refresh_snapshot(id, true)
-            } else {
-                self.refresh(id)
-            });
-        }
-        if self.exiting {
-            tasks.push(self.continue_exit());
-        } else {
-            tasks.push(self.resume_pending_files());
-        }
-        Task::batch(tasks)
-    }
-
     pub(super) fn tab(&self, id: CardId) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
@@ -695,6 +523,8 @@ impl Editor {
             snapshot_loading: false,
             snapshot_refresh_pending: false,
             close_when_saved: false,
+            deleted: false,
+            carried_text: None,
             review,
         });
         self.renew_tab_hold();
@@ -710,7 +540,7 @@ impl Editor {
     pub(super) fn file_owner(&self, canonical: &Path) -> Option<CardId> {
         self.tabs
             .iter()
-            .find(|tab| tab.owned_file.as_deref() == Some(canonical))
+            .find(|tab| tab.shown_file() == Some(canonical))
             .or_else(|| {
                 self.tabs.iter().find(|tab| {
                     tab.pending_file
@@ -740,6 +570,12 @@ impl Editor {
 
     pub(super) fn tab_is_untitled(&self, tab: &Tab) -> bool {
         tab.note
+    }
+
+    /// Whether saving `tab` asks where: an untitled note, or a file deleted
+    /// from the sidebar with its edits still in the tab.
+    pub(super) fn saves_as(&self, tab: &Tab) -> bool {
+        self.tab_is_untitled(tab) || tab.deleted
     }
 
     pub(super) fn untitled_scratch_path(&self, id: CardId) -> Option<PathBuf> {
@@ -855,22 +691,39 @@ impl Editor {
     }
 
     pub(super) fn save_as(&mut self, id: CardId) -> Task<Message> {
-        let Some(tab) = self.tab(id).filter(|tab| self.tab_is_untitled(tab)) else {
+        let Some(tab) = self.tab(id).filter(|tab| self.saves_as(tab)) else {
             return Task::none();
         };
-        let file_name = tab
-            .pending_file
-            .as_ref()
-            .map(|pending| pending.path.as_path())
+        // A deleted file is offered its own name, in the nearest folder that
+        // is still there.
+        let deleted = (!self.tab_is_untitled(tab))
+            .then(|| tab.owned_file.clone())
+            .flatten();
+        let folder = deleted.as_deref().and_then(|file| {
+            file.ancestors()
+                .skip(1)
+                .find(|folder| folder.is_dir())
+                .map(Path::to_path_buf)
+        });
+        let file_name = deleted
+            .as_deref()
+            .or(tab
+                .pending_file
+                .as_ref()
+                .map(|pending| pending.path.as_path()))
             .or(tab.owned_file.as_deref())
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into());
-        let file_name = suggested_note_name(
-            file_name,
-            Self::tab_language(tab),
-            tab.runtime.reads_as_markdown(),
-        );
+        let file_name = if deleted.is_some() {
+            file_name
+        } else {
+            suggested_note_name(
+                file_name,
+                Self::tab_language(tab),
+                tab.runtime.reads_as_markdown(),
+            )
+        };
         if self.pending_save_as.contains_key(&id) || self.opening_saved_notes.contains_key(&id) {
             return Task::none();
         }
@@ -882,9 +735,19 @@ impl Editor {
         };
         self.pending_save_as.insert(id, pending);
         cosmic::task::future(async move {
-            let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                .title("Save note".to_owned())
+            let mut dialog = cosmic::dialog::file_chooser::save::Dialog::new()
+                .title(
+                    if deleted.is_some() {
+                        "Save as"
+                    } else {
+                        "Save note"
+                    }
+                    .to_owned(),
+                )
                 .file_name(file_name);
+            if let Some(folder) = folder {
+                dialog = dialog.directory(folder);
+            }
             Message::SavedAs(id, chosen_save_path(dialog.save_file().await))
         })
     }
@@ -914,7 +777,7 @@ impl Editor {
         }
         // Edits made while the chooser was open belong to the saved note: its
         // tab is about to close, so anything left out of the file would be lost.
-        let open = self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab))
+        let open = self.tab(id).is_some_and(|tab| self.saves_as(tab))
             && match (self.untitled_scratch_path(id), &pending.scratch) {
                 (Some(current), Some(chosen)) => paths_equal(&current, chosen),
                 (current, chosen) => current == *chosen,
@@ -1002,9 +865,7 @@ impl Editor {
         }
         let close = self.opening_saved_notes.remove(&note.card).unwrap_or(false);
         let focus = note.selection_epoch == self.selection_epoch;
-        let shown = self
-            .tab(note.card)
-            .is_some_and(|tab| self.tab_is_untitled(tab))
+        let shown = self.tab(note.card).is_some_and(|tab| self.saves_as(tab))
             && match (self.untitled_scratch_path(note.card), &note.scratch) {
                 (Some(current), Some(saved)) => paths_equal(&current, saved),
                 (current, saved) => current == *saved,
@@ -1094,6 +955,8 @@ impl Editor {
         let scratch = self
             .untitled_scratch_path(id)
             .filter(|path| !self.exiting || self.notes_created.contains(path));
+        // Edits on their way to a renamed file that closes first.
+        let _ = self.keep_carried_text(id);
         self.close_document(id);
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
             self.tabs.remove(index);
@@ -1253,6 +1116,7 @@ impl Editor {
         // the language-server document follow this change rather than the
         // file that was open before the click.
         tab.owned_file = Some(tab.runtime.descriptor.worktree.join(path.as_path()));
+        tab.deleted = false;
         tab.pending_file = None;
         tab.pending_fragment = None;
         let task = repository_task(tab.runtime.update(RepositoryAction::OpenWorkingDiff {
@@ -1369,6 +1233,7 @@ impl Editor {
                 .into_owned();
             tab.title = file_name;
             tab.owned_file = Some(canonical);
+            tab.deleted = false;
             tasks.push(repository_task(tab.runtime.update(
                 RepositoryAction::OpenFile {
                     card: id,
