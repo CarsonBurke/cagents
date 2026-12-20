@@ -894,25 +894,32 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
             agent_execution::dispatch_accepted(&host, accepted.clone()).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !root.join("cleanup-busy").exists() {
-                assert!(std::time::Instant::now() < deadline);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the provider never began its held turn {mode:?}: {:?}",
+                    registry.lock().unwrap().agent_run(accepted.run.id)
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             // A terminal execution result does not prove its native actor
             // is idle. Keep that distinction explicit at the model seam.
-            let current = registry.lock().unwrap().agent_run(accepted.run.id).unwrap();
-            registry
-                .lock()
-                .unwrap()
-                .update_agent_run(
-                    current.id,
-                    current.revision,
-                    Update::Finished {
-                        state: State::Failed,
-                        result: Default::default(),
-                    },
-                    210,
-                )
-                .unwrap();
+            // Read and finish the run under one hold, so a provider
+            // observation committed in between cannot stale the revision.
+            let current = {
+                let mut registry = registry.lock().unwrap();
+                let current = registry.agent_run(accepted.run.id).unwrap();
+                registry
+                    .update_agent_run(
+                        current.id,
+                        current.revision,
+                        Update::Finished {
+                            state: State::Failed,
+                            result: Default::default(),
+                        },
+                        210,
+                    )
+                    .unwrap()
+            };
             let firing = registry
                 .lock()
                 .unwrap()
@@ -920,12 +927,19 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                 .unwrap()
                 .unwrap();
             let prompts = std::fs::read_to_string(root.join("prompts")).unwrap();
-            assert!(!handle.release_run(&host, &firing, 10_000).unwrap());
+            assert!(
+                !handle.release_run(&host, &firing, 10_000).unwrap(),
+                "busy cleanup released the held run {mode:?}"
+            );
+            // Each failure prints the automation: its `blocked` diagnostic
+            // names the cleanup error that paused it (#7853).
             let retained = registry.lock().unwrap().automation(automation.id).unwrap();
-            assert!(retained.enabled);
+            assert!(
+                retained.enabled && retained.blocked.is_none(),
+                "busy cleanup paused {mode:?}: {retained:?}"
+            );
             assert_eq!(retained.next, Some(due.clone()));
             assert_eq!(retained.active_firing, Some(firing.id));
-            assert!(retained.blocked.is_none());
             let next = crate::automations::Occurrence {
                 due_ms: 400,
                 local: "next".into(),
@@ -947,21 +961,24 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                 )
                 .unwrap();
             assert_eq!(overlap.firing.skip, Some(SkipReason::Overlap));
-            assert!(overlap.accepted.is_none());
+            assert!(
+                overlap.accepted.is_none(),
+                "overlapping firing started a run {mode:?}"
+            );
             if pause {
                 registry
                     .lock()
                     .unwrap()
                     .set_automation_enabled(enabled.id, enabled.revision, None, false, 310)
                     .unwrap();
-                assert!(!handle.release_run(&host, &firing, 10_001).unwrap());
                 assert!(
-                    !registry
-                        .lock()
-                        .unwrap()
-                        .automation(enabled.id)
-                        .unwrap()
-                        .enabled
+                    !handle.release_run(&host, &firing, 10_001).unwrap(),
+                    "paused busy cleanup released the held run {mode:?}"
+                );
+                let paused = registry.lock().unwrap().automation(enabled.id).unwrap();
+                assert!(
+                    !paused.enabled,
+                    "busy cleanup re-enabled {mode:?}: {paused:?}"
                 );
             }
             std::fs::write(root.join("cleanup-release"), "release").unwrap();
@@ -973,19 +990,12 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                     pause || observed.enabled,
                     "cleanup unexpectedly paused {mode:?}: {observed:?}"
                 );
-                if registry
-                    .lock()
-                    .unwrap()
-                    .automation(enabled.id)
-                    .unwrap()
-                    .active_firing
-                    .is_none()
-                {
+                if observed.active_firing.is_none() {
                     break;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "idle actor did not release"
+                    "idle actor did not release {mode:?}: {observed:?}"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -998,7 +1008,10 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                 .automation_firing(firing.id)
                 .unwrap();
             assert_eq!(history.state, FiringState::Failed);
-            assert!(!history.release_pending);
+            assert!(
+                !history.release_pending,
+                "released firing still pending {mode:?}: {history:?}"
+            );
             assert_eq!(
                 std::fs::read_to_string(root.join("prompts")).unwrap(),
                 prompts
@@ -1035,10 +1048,13 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                 loop {
                     let run = registry.lock().unwrap().agent_run(resumed.run.id).unwrap();
                     if run.state.is_terminal() {
-                        assert_eq!(run.state, State::Succeeded);
+                        assert_eq!(run.state, State::Succeeded, "{mode:?}: {run:?}");
                         break;
                     }
-                    assert!(std::time::Instant::now() < deadline);
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the next scheduled run never settled {mode:?}: {run:?}"
+                    );
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 assert_eq!(
