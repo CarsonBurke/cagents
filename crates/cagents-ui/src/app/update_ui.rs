@@ -170,7 +170,6 @@ async fn refresh_feed_bounded(
     }
 }
 
-/// When the next background check is due after `failures` in a row.
 /// Why an update choice didn't take.
 #[derive(Debug, Clone)]
 pub enum ChoiceFailure {
@@ -192,6 +191,7 @@ impl ChoiceFailure {
     }
 }
 
+/// When the next background check is due after `failures` in a row.
 fn background_check_interval(failures: u32) -> Duration {
     if failures == 0 {
         return CHECK_INTERVAL;
@@ -2310,7 +2310,7 @@ impl Cagents {
                     Ok(job) => self.update_ui.job = Some(*job),
                     Err(error) => {
                         self.status = Some(TransientNotice::failure(
-                            "Couldn't start the update. Try again.",
+                            "Couldn't start the update.",
                             &error,
                         ));
                         self.update_ui.error = Some(error);

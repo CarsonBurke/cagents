@@ -794,6 +794,7 @@ impl Cagents {
         if strict && let Some(failure) = &status {
             return Err(failure.cause.clone());
         }
+        let status = Vec::from_iter(status);
         if settings.experiment(settings::Experiment::MultiDeviceWindow) {
             crate::device::offer_local_identity();
         }
@@ -911,7 +912,7 @@ impl Cagents {
             Ok(view) => view.flatten(),
             Err(error) if strict => return Err(format!("could not restore window view: {error}")),
             Err(error) => {
-                bootstrap.status = Some(StartupFailure {
+                bootstrap.status.push(StartupFailure {
                     headline: "Couldn't restore this window's layout, so it opened with the default one.",
                     cause: error,
                 });
@@ -1696,7 +1697,7 @@ impl Application for Cagents {
             workspace_cycle_modifiers: keyboard::Modifiers::empty(),
             keyboard_modifiers: keyboard::Modifiers::empty(),
             reopen_utility: None,
-            status: status.map(StartupFailure::notice),
+            status: None,
             lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
             navigation_save: None,
             replica_capture: ReplicaCapture::default(),
@@ -1718,6 +1719,13 @@ impl Application for Cagents {
         }
         for warning in settings_warnings {
             app.notices.record(TransientNotice::warning(warning));
+        }
+        // Every startup failure is reported: a layout that couldn't be
+        // restored mustn't hide why settings changes aren't saved.
+        let mut failures = status.into_iter().map(StartupFailure::notice);
+        app.status = failures.next();
+        for notice in failures {
+            app.notices.record(notice);
         }
         let separate_legacy_titles = window_view
             .as_ref()

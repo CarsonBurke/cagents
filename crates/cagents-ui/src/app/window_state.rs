@@ -90,9 +90,9 @@ pub(crate) struct Bootstrap {
     pub(super) settings: AppSettings,
     pub(super) settings_path: Option<PathBuf>,
     pub(super) settings_write_blocked: bool,
-    /// The one failure that is fatal under the launch handshake, so it stays
+    /// Failures that are fatal under the launch handshake, so they stay
     /// separate from the advisory warnings below.
-    pub(super) status: Option<StartupFailure>,
+    pub(super) status: Vec<StartupFailure>,
     pub(super) save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
     pub(super) restore_warnings: Vec<cagents_window_store::RestoreWarning>,

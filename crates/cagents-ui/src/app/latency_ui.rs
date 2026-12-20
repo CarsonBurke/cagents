@@ -236,7 +236,7 @@ impl Cagents {
             settings: AppSettings::default(),
             settings_path: None,
             settings_write_blocked: true,
-            status: None,
+            status: Vec::new(),
             save_health: None,
             restore_warnings: Vec::new(),
             unread_device_layouts: 0,

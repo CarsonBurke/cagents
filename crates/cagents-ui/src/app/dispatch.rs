@@ -1287,9 +1287,11 @@ impl Cagents {
                         self.acknowledge_settings_save(saved);
                     }
                     Err(error) if generation >= self.settings_persistence.ack_generation => {
-                        let message = if self.settings_write_blocked {
+                        let message = if self.settings_path.is_none() {
+                            "Couldn't find where to keep your settings, so changes won't be saved."
+                        } else if self.settings_write_blocked {
                             // Nothing saves until the unreadable file is replaced.
-                            "Your settings couldn't be read, so changes aren't saved. Use Reset all settings to start over."
+                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
                         } else {
                             "Couldn't save your settings. Change the setting again to retry."
                         };

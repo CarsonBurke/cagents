@@ -3637,6 +3637,7 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     let raw = "Permission denied (os error 13)";
 
     let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(PathBuf::from("/settings.toml"));
     app.settings_write_blocked = false;
     drop(app.update(Message::SettingsSaved {
         generation: app.settings_persistence.ack_generation,
@@ -3654,6 +3655,7 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     // Settings that couldn't be read aren't saved until they're reset, so
     // changing the setting again wouldn't help.
     let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(PathBuf::from("/settings.toml"));
     app.settings_write_blocked = true;
     drop(app.update(Message::SettingsSaved {
         generation: app.settings_persistence.ack_generation,
@@ -3661,7 +3663,20 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     }));
     assert_eq!(
         latest_notice(&app).message,
-        "Your settings couldn't be read, so changes aren't saved. Use Reset all settings to start over."
+        "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+    );
+
+    // Without a place to keep settings, neither retrying nor a reset helps.
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = None;
+    app.settings_write_blocked = true;
+    drop(app.update(Message::SettingsSaved {
+        generation: app.settings_persistence.ack_generation,
+        result: Err(raw.to_owned()),
+    }));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Couldn't find where to keep your settings, so changes won't be saved."
     );
 
     let mut app = context_inspector_test_app(false);
