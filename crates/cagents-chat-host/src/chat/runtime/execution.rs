@@ -238,7 +238,8 @@ impl Tracker {
             | Kind::MessageReceived
             | Kind::AutomationPaused
             | Kind::AutomationBlocked
-            | Kind::NotResumed => {
+            | Kind::NotResumed
+            | Kind::MergedWorktree => {
                 return Err("Attention is not a confirmed provider outcome".into());
             }
         };
@@ -597,6 +598,7 @@ mod tests {
             Kind::MessageReceived,
             Kind::AutomationPaused,
             Kind::AutomationBlocked,
+            Kind::MergedWorktree,
         ] {
             assert!(tracker.finish(run, attention).is_err());
         }

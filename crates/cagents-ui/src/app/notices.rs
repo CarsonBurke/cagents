@@ -217,6 +217,9 @@ pub(super) struct TransientNotice {
     pub(super) key: Option<NoticeKey>,
     pub(super) close_kept_while: Option<CloseKeptCondition>,
     pub(super) merged_worktree_fingerprint: Option<String>,
+    /// Daemon attention notice mirrored into this in-app notice, so dismissing
+    /// or viewing it acknowledges it in the daemon's durable journal too.
+    pub(super) daemon_notice_id: Option<uuid::Uuid>,
     /// Whether this is the only answer to something the reader asked for. The
     /// daemon's health banner stands in for reports nobody asked for, but it
     /// can't say that this request failed, and goes once the daemon answers.
@@ -602,6 +605,7 @@ impl TransientNotice {
             key: None,
             close_kept_while: None,
             merged_worktree_fingerprint: None,
+            daemon_notice_id: None,
             answers_request: false,
             answers_gesture: false,
         }

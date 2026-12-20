@@ -119,6 +119,11 @@ pub fn before_resumed_pane_moves<T>(_: &T) -> bool {
 /// computer started. A client before it is never sent one.
 pub const NOT_RESUMED_NOTICES: u16 = 213;
 
+/// The first protocol whose notices include daemon-generated merged worktree
+/// alerts (`Target::MergedWorktree` / `Kind::MergedWorktree`). A client before
+/// it is never sent one.
+pub const MERGED_WORKTREE_NOTICES: u16 = 315;
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;

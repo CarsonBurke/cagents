@@ -123,6 +123,50 @@ fn a_chats_agent_addresses_are_withheld_from_every_older_client() {
     assert!(variant_index(&addresses).unwrap() >= CANDIDATE_LINE.server_messages);
 }
 
+#[test]
+fn merged_worktree_notices_and_activations_are_withheld_from_older_clients() {
+    use crate::notifications::{
+        Event, MergedWorktree, MergedWorktreeReason, Notice, Snapshot, Target,
+    };
+    let target = MergedWorktree {
+        repository: "/repo".into(),
+        worktree: "/repo/.worktrees/fix".into(),
+        pull_request_repository: "acme/repo".into(),
+        number: 42,
+        branch: "fix".into(),
+        reason: MergedWorktreeReason::Uncommitted,
+    };
+    let snapshot_reply = ServerMessage::Response {
+        response: ServerResponse::Notifications {
+            snapshot: Snapshot {
+                notices: vec![Notice {
+                    id: uuid::Uuid::new_v4(),
+                    event: Event::merged_worktree(target.clone(), "fp-1".into(), None),
+                    delivered: true,
+                    acknowledged: false,
+                    window: None,
+                }],
+                diagnostic: None,
+            },
+        },
+    };
+    let activation = ServerMessage::NotificationActivated {
+        target: Target::MergedWorktree(target),
+    };
+    for client in OLDER_CLIENTS {
+        assert!(
+            !client.admits_message(&snapshot_reply),
+            "protocol {} must not receive merged worktree notices",
+            client.protocol
+        );
+        assert!(
+            !client.admits_message(&activation),
+            "protocol {} must not receive merged worktree activations",
+            client.protocol
+        );
+    }
+}
+
 /// A change to a project's pending automation requests is told only to a
 /// window of this protocol. No listed older client could decode it, so it
 /// is withheld, and such a window keeps finding requests by reading them.

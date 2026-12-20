@@ -442,6 +442,7 @@ impl SharedWatchers {
                         target,
                         crate::notifications::Target::AgentRun(_)
                             | crate::notifications::Target::Automation { .. }
+                            | crate::notifications::Target::MergedWorktree(_)
                     ) && presence.application == Application::Cagents)
                     || preferred.is_some_and(|destination| *destination == presence.destination())
             })

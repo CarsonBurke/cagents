@@ -342,7 +342,7 @@ mod tests {
         let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
         let mut messages = Vec::new();
         let _ = ui.update(
-            &[command("c"), redraw],
+            &[command("c"), redraw.clone()],
             cursor,
             &mut renderer,
             &mut copied,
@@ -355,6 +355,60 @@ mod tests {
         );
 
         let cache = ui.into_cache();
+
+        // Daemon-backed merged-worktree notices also observe visibility and acknowledge in the daemon.
+        let daemon_id = uuid::Uuid::new_v4();
+        let daemon_wt = std::path::PathBuf::from("/repo/.worktrees/daemon-vis");
+        let daemon_wt_id = crate::repository::stable_worktree_id(&daemon_wt);
+        let daemon_notice = crate::notifications::Notice {
+            id: daemon_id,
+            event: crate::notifications::Event::merged_worktree(
+                crate::notifications::MergedWorktree {
+                    repository: "/repo".into(),
+                    worktree: daemon_wt,
+                    pull_request_repository: "acme/repo".into(),
+                    number: 7,
+                    branch: "daemon-vis".into(),
+                    reason: crate::notifications::MergedWorktreeReason::Uncommitted,
+                },
+                "fp-vis".into(),
+                None,
+            ),
+            delivered: true,
+            acknowledged: false,
+            window: None,
+        };
+        drop(
+            app.update_notifications(crate::app::notification_ui::Action::Snapshot(
+                crate::notifications::Snapshot {
+                    notices: vec![daemon_notice],
+                    diagnostic: None,
+                },
+            )),
+        );
+        let daemon_entry = app
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::MergedWorktree(daemon_wt_id)))
+            .expect("daemon notice mirrored")
+            .id;
+        let mut daemon_ui =
+            UserInterface::build(app.notices_list(), size, Cache::new(), &mut renderer);
+        let mut daemon_messages = Vec::new();
+        let _ = daemon_ui.update(
+            std::slice::from_ref(&redraw),
+            cursor,
+            &mut renderer,
+            &mut copied,
+            &mut daemon_messages,
+        );
+        drop(daemon_ui);
+        assert!(daemon_messages.iter().any(|message| matches!(
+            message,
+            Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id)) if *id == daemon_entry
+        )));
+        let _ = app.update_chrome(Action::MergedWorktreeNoticeVisible(daemon_entry));
+        assert!(app.notification_ui.acknowledged_for_test(daemon_id));
         app.report_notice(TransientNotice {
             merged_worktree_fingerprint: Some("other-changes".into()),
             ..TransientNotice::warning("Unrelated changes from a merged worktree")

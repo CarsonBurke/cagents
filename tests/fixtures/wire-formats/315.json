@@ -12288,6 +12288,60 @@
         [
           "NotResumed",
           "Unit"
+        ],
+        [
+          "MergedWorktree",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::notifications::MergedWorktree": {
+      "Struct": [
+        [
+          "repository",
+          "Str"
+        ],
+        [
+          "worktree",
+          "Str"
+        ],
+        [
+          "pull_request_repository",
+          "Str"
+        ],
+        [
+          "number",
+          "U64"
+        ],
+        [
+          "branch",
+          "Str"
+        ],
+        [
+          "reason",
+          {
+            "Container": "cagents::notifications::MergedWorktreeReason"
+          }
+        ]
+      ]
+    },
+    "cagents::notifications::MergedWorktreeReason": {
+      "Enum": [
+        [
+          "Uncommitted",
+          "Unit"
+        ],
+        [
+          "Ignored",
+          "Unit"
+        ],
+        [
+          "UncommittedAndIgnored",
+          "Unit"
+        ],
+        [
+          "Unavailable",
+          "Unit"
         ]
       ]
     },
@@ -12464,6 +12518,14 @@
                 "U64"
               ]
             ]
+          }
+        ],
+        [
+          "MergedWorktree",
+          {
+            "Newtype": {
+              "Container": "cagents::notifications::MergedWorktree"
+            }
           }
         ]
       ]

@@ -162,6 +162,7 @@ fn exercise(refuse: bool) {
                 )),
                 presence: Mutex::default(),
                 snapshot: Mutex::default(),
+                restored: std::sync::atomic::AtomicBool::new(true),
                 wake,
             });
             let mut activation = Activation::default();

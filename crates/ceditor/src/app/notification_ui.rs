@@ -47,7 +47,8 @@ impl Editor {
                 Target::Session(_)
                 | Target::SessionInbox(_)
                 | Target::AgentRun(_)
-                | Target::Automation { .. },
+                | Target::Automation { .. }
+                | Target::MergedWorktree(_),
             )) => Task::none(),
             Action::Observed(notifications_ui::Action::ActivateWindow(token)) => {
                 self.raise_window(token)

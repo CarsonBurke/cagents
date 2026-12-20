@@ -141,11 +141,14 @@ pub(super) fn install(db: &Connection) -> rusqlite::Result<()> {
 
     // Only the modern writer emits projection writes from the durable tables.
     // The older daemon owns its projection while running and writes through
-    // the persistent triggers above.
+    // the persistent triggers above. Rows carrying protocol-315+ variants
+    // (`merged-worktree:%`) stay out of v3 `notices` so a rollback daemon
+    // never fails to decode them.
     for operation in ["INSERT", "UPDATE"] {
         db.execute_batch(&format!(
             "CREATE TEMP TRIGGER attention_project_{operation} AFTER {operation} ON main.attention_notices
                 WHEN NOT EXISTS (SELECT 1 FROM attention_projecting)
+                AND NEW.session NOT LIKE 'merged-worktree:%'
                 AND NEW.ordinal >= coalesce(
                     (SELECT ordinal FROM notices ORDER BY ordinal DESC LIMIT 1 OFFSET {projection_offset}),
                     NEW.ordinal)
@@ -171,7 +174,8 @@ pub(super) fn install(db: &Connection) -> rusqlite::Result<()> {
             DELETE FROM notices WHERE session = OLD.session;
             INSERT INTO notices
                 SELECT {NOTICE_COLUMNS} FROM attention_notices n
-                WHERE NOT EXISTS (SELECT 1 FROM notices WHERE session = n.session)
+                WHERE n.session NOT LIKE 'merged-worktree:%'
+                  AND NOT EXISTS (SELECT 1 FROM notices WHERE session = n.session)
                 ORDER BY n.ordinal DESC LIMIT 1;
             DELETE FROM attention_projecting;
          END;"
@@ -200,11 +204,16 @@ fn populate_desktop_groups(db: &Connection) -> rusqlite::Result<()> {
 fn refresh_projection(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(&format!(
         "INSERT INTO attention_projecting VALUES (1);
+         DELETE FROM notices WHERE session LIKE 'merged-worktree:%';
          DELETE FROM notices WHERE ordinal <
-            (SELECT ordinal FROM attention_notices ORDER BY ordinal DESC LIMIT 1 OFFSET {offset});
+            (SELECT ordinal FROM attention_notices
+             WHERE session NOT LIKE 'merged-worktree:%'
+             ORDER BY ordinal DESC LIMIT 1 OFFSET {offset});
          INSERT INTO notices
             SELECT {NOTICE_COLUMNS} FROM (
-                SELECT {NOTICE_COLUMNS} FROM attention_notices ORDER BY ordinal DESC LIMIT {MAX_SESSIONS}
+                SELECT {NOTICE_COLUMNS} FROM attention_notices
+                WHERE session NOT LIKE 'merged-worktree:%'
+                ORDER BY ordinal DESC LIMIT {MAX_SESSIONS}
             ) n
             WHERE NOT EXISTS (SELECT 1 FROM notices WHERE session = n.session);
          DELETE FROM attention_projecting;",

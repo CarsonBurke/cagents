@@ -27,6 +27,7 @@ struct Inner {
     automations: Option<super::super::automations::Handle>,
     prompt_answering: Option<super::super::automations::prompts::Handle>,
     merge_automations: Option<super::super::automations::merges::Handle>,
+    merged_worktree_notices: Option<super::super::work::merged_notices::Handle>,
     browser_cdp: Option<Arc<super::super::browser_cdp::Bridge>>,
     mobile_relay: Option<super::super::notifications::mobile_relay::Handle>,
     prompt_cache: Arc<super::super::agent_execution::prompt_cache::Calibration>,
@@ -53,6 +54,7 @@ impl Default for Inner {
             automations: None,
             prompt_answering: None,
             merge_automations: None,
+            merged_worktree_notices: None,
             browser_cdp: None,
             mobile_relay: None,
             prompt_cache: Arc::new(
@@ -229,6 +231,36 @@ impl ServiceHandles {
         let mut inner = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if inner.merge_automations.as_ref().is_some_and(matches) {
             inner.merge_automations = None;
+        }
+    }
+
+    pub(in crate::host) fn merged_worktree_notices(
+        &self,
+    ) -> Option<super::super::work::merged_notices::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merged_worktree_notices
+            .clone()
+    }
+
+    pub(in crate::host) fn set_merged_worktree_notices(
+        &self,
+        handle: Option<super::super::work::merged_notices::Handle>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merged_worktree_notices = handle;
+    }
+
+    pub(in crate::host) fn clear_merged_worktree_notices_if(
+        &self,
+        matches: impl FnOnce(&super::super::work::merged_notices::Handle) -> bool,
+    ) {
+        let mut inner = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if inner.merged_worktree_notices.as_ref().is_some_and(matches) {
+            inner.merged_worktree_notices = None;
         }
     }
 

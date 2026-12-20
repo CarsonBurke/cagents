@@ -2,11 +2,59 @@
 //! automations a merge starts are told; see
 //! [`crate::automations::merges`].
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use crate::{automations::merges::Merge, github::GitHubRepoKey, work::branch_name};
 
 use super::{forge::Snapshot, scan::Local};
+
+/// A non-primary, unlocked worktree at its merged pull request's exact commit,
+/// ready for deterministic inspection by `merged_notices`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub project: PathBuf,
+    pub repository: String,
+    pub number: u64,
+    pub worktree: PathBuf,
+    pub branch: String,
+    pub head_oid: String,
+    pub created_at_unix_ms: Option<u64>,
+    pub status_read_at: Option<Instant>,
+    pub has_error: bool,
+}
+
+/// Candidates for merged-worktree alerts in `project`: non-primary, unlocked
+/// worktrees still at the exact commit of their merged pull request.
+pub(super) fn candidates(project: &Path, local: &Local, snapshot: &Snapshot) -> Vec<Candidate> {
+    local
+        .worktrees
+        .iter()
+        .filter(|worktree| !worktree.primary && !worktree.locked)
+        .filter_map(|worktree| {
+            let branch = branch_name(worktree.branch.as_deref()?);
+            let branch = branch.to_str()?;
+            let head = &worktree.head.as_ref()?.oid;
+            let pull_request = snapshot.for_branch(branch, Some(head))?;
+            if pull_request.state.0 != "MERGED" || pull_request.head_ref_oid != *head {
+                return None;
+            }
+            Some(Candidate {
+                project: project.to_path_buf(),
+                repository: name(&snapshot.repository),
+                number: pull_request.number,
+                worktree: worktree.path.clone(),
+                branch: branch.to_owned(),
+                head_oid: head.clone(),
+                created_at_unix_ms: worktree.created_at_unix_ms,
+                status_read_at: worktree.status_read_at,
+                has_error: worktree.error.is_some(),
+            })
+        })
+        .collect()
+}
 
 /// The merges of branches checked out in `project`'s worktrees, other than
 /// its main checkout, each at the very commit that merged.

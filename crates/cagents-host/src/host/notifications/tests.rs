@@ -1570,6 +1570,7 @@ fn notification_panic_publishes_failure_preserves_attention_and_releases_request
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     }));
     let host = crate::host::service::test_host();
@@ -1846,6 +1847,7 @@ fn shutdown_commits_waiting_clears_even_after_taking_the_broker_batch() {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     });
     let handle = Handle(shared.clone());
@@ -2098,6 +2100,7 @@ fn retirement_coalescing_preserves_only_later_worker_evidence() {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     }));
     let session = TerminalId::new();
@@ -2134,6 +2137,7 @@ fn every_test_requester_is_answered_or_released() {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     }));
     let first = handle.test();
@@ -2217,6 +2221,7 @@ fn shared() -> (Arc<Shared>, mpsc::Receiver<()>) {
         retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
         presence: Mutex::default(),
         snapshot: Mutex::default(),
+        restored: std::sync::atomic::AtomicBool::new(true),
         wake,
     });
     (shared, receiver)
