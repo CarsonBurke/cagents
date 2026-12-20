@@ -83,7 +83,7 @@ fn open_once(
     let (channel, beside) = destination(&model, mover, request.channel)?;
     authorize_channel(host, mover, &model, channel.id, "OpenFile", |id| {
         format!(
-            "Channel {id} shows no pane of this session or the terminals and agents it started, so this agent can't open files in it. Open the file in your own channel, or message a session there with `cagents send`"
+            "Channel {id} wasn't created by and shows no pane of this session or the terminals and agents it started, so this agent can't open files in it. Open the file in your own channel, or message a session there with `cagents send`"
         )
     })?;
     let (file, worktree, relative) = confine(&request.path, &checkouts(channel))?;

@@ -161,6 +161,7 @@ fn adopt(transaction: &Transaction<'_>, scope: &Scope, home: &Home) -> Result<Ad
         repository,
         home.as_ref()
             .map(|(checkout, title)| (checkout.as_path(), title.as_str())),
+        None,
     )?;
     let destination = Scope::Channel(channel);
     let mut recorder = views::Recorder::default();
@@ -216,6 +217,7 @@ pub(super) fn checkout_channel(
     transaction: &Transaction<'_>,
     repository: &Path,
     checkout: Option<(&Path, &str)>,
+    creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<(ChannelId, bool), String> {
     let key = repository_key(repository)?;
     let title = checkout.map_or_else(String::new, |(_, title)| {
@@ -247,8 +249,8 @@ pub(super) fn checkout_channel(
     let ordinal = take_ordinal(transaction, "next_channel_ordinal")?;
     transaction
         .execute(
-            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO channels(id, repository, title, ordinal, title_source, checkout, creator_lineage)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id.to_string(),
                 key,
@@ -256,6 +258,7 @@ pub(super) fn checkout_channel(
                 ordinal,
                 ChannelTitleSource::Manual as i64,
                 checkout.map(checkout_key).transpose()?,
+                creator.map(|lineage| lineage.to_string()),
             ],
         )
         .map_err(|error| error.to_string())?;
@@ -898,5 +901,91 @@ mod tests {
             Some(views::WORKTREE_VIEW_CLOSED)
         );
         assert_eq!(store.view(&strip), vec![held]);
+    }
+
+    #[test]
+    fn checkout_channel_records_creator_on_creation_and_preserves_existing_creator() {
+        let mut store = Store::new();
+        let first_creator = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+        let second_creator = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+        let linked = store.checkout.linked.clone();
+        let repo = store.checkout.repository.clone();
+
+        let (channel, created) = {
+            let tx = store.registry.db.transaction().unwrap();
+            let outcome =
+                checkout_channel(&tx, &repo, Some((&linked, "feat")), Some(first_creator)).unwrap();
+            tx.commit().unwrap();
+            outcome
+        };
+        assert!(created);
+        assert_eq!(
+            store.registry.channel_creator(channel).unwrap(),
+            Some(first_creator)
+        );
+
+        // Reusing an existing checkout channel must not overwrite its creator.
+        let (reused, created_again) = {
+            let tx = store.registry.db.transaction().unwrap();
+            let outcome =
+                checkout_channel(&tx, &repo, Some((&linked, "feat")), Some(second_creator))
+                    .unwrap();
+            tx.commit().unwrap();
+            outcome
+        };
+        assert!(!created_again);
+        assert_eq!(reused, channel);
+        assert_eq!(
+            store.registry.channel_creator(channel).unwrap(),
+            Some(first_creator)
+        );
+
+        // `submit_agent` with `Origin::Child { parent }` records `parent` as
+        // creator of the new prompt channel; `Origin::User` records `None`.
+        use crate::agent_execution::{Destination, Origin, Spec, Submit, Surface, Target};
+        let submit = |store: &mut Store, origin: &Origin, prompt: &str| {
+            let accepted = store
+                .registry
+                .submit_agent(
+                    origin,
+                    &Submit {
+                        name: None,
+                        destination: Destination::New(Spec {
+                            provider: crate::agent::Provider::Claude,
+                            account: None,
+                            target: Target {
+                                repository: repo.clone(),
+                                directory: store.checkout.main.clone(),
+                                placement: None,
+                            },
+                            surface: Surface::Terminal,
+                            model: None,
+                            permission_mode: None,
+                            reasoning_effort: None,
+                        }),
+                        prompt: prompt.into(),
+                        idempotency_key: uuid::Uuid::new_v4().to_string(),
+                    },
+                    1,
+                )
+                .unwrap();
+            match accepted.agent.placement {
+                Scope::Channel(id) => id,
+                other => panic!("expected channel placement, got {other:?}"),
+            }
+        };
+        let child_channel = submit(
+            &mut store,
+            &Origin::Child {
+                parent: first_creator,
+            },
+            "Child prompt",
+        );
+        assert_eq!(
+            store.registry.channel_creator(child_channel).unwrap(),
+            Some(first_creator)
+        );
+        let user_channel = submit(&mut store, &Origin::User, "User prompt");
+        assert_eq!(store.registry.channel_creator(user_channel).unwrap(), None);
     }
 }

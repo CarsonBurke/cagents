@@ -926,6 +926,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             ("channels", ", checkout TEXT"),
             ("channels", ", internal INTEGER NOT NULL DEFAULT 0"),
             ("channels", ", agent_title TEXT"),
+            ("channels", ", creator_lineage TEXT"),
             ("messages", ", delivery_claim BLOB"),
             ("messages", ", exact_recipient TEXT"),
             ("messages", ", sender_device TEXT"),
@@ -1603,7 +1604,7 @@ fn each_actual_migration_failure_rolls_back_all_prior_steps_and_header() {
     for step in [
         1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
         27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
-        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
     ] {
         let dir = fixture_dir();
         let path = dir.path().join("rollback.sqlite3");
@@ -2280,6 +2281,69 @@ fn schema_62_backfills_peer_lineage_seen_ms_and_downgrades_cleanly() {
         .query_row("SELECT COUNT(*) FROM device_peer_lineages", [], |r| {
             r.get(0)
         })
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn schema_64_records_channel_creator_lineage_and_downgrades_cleanly() {
+    let dir = fixture_dir();
+    let path = dir.path().join("schema64.sqlite3");
+    let existing = ChannelId::new();
+    let mut db = Connection::open(&path).unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        reference_migration(&tx, 63).unwrap();
+        tx.pragma_update(None, "user_version", 63).unwrap();
+        tx.execute("INSERT INTO projects VALUES('/work','Work',1,'git')", [])
+            .unwrap();
+        tx.execute(
+            "INSERT INTO channels(id,repository,title,ordinal,title_source) \
+             VALUES(?1,'/work','Existing',1,2)",
+            [existing.to_string()],
+        )
+        .unwrap();
+        tx.execute("UPDATE metadata SET next_channel_ordinal = 2", [])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    drop(db);
+
+    let creator = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+    let created = ChannelId::new();
+    {
+        let mut registry = Registry::at(&path).unwrap();
+        assert_eq!(registry.channel_creator(existing).unwrap(), None);
+        registry
+            .apply_chat_source_delta(
+                &ModelEdit::CreateChannel {
+                    id: created,
+                    repository: std::path::PathBuf::from("/work"),
+                    title: "Created".into(),
+                    title_source: ChannelTitleSource::Manual,
+                    checkout: None,
+                },
+                None,
+                Some(creator),
+                |_, _| Ok(((), None)),
+            )
+            .unwrap();
+        assert_eq!(registry.channel_creator(created).unwrap(), Some(creator));
+    }
+
+    // Reopening the registry preserves the stored creator lineage.
+    {
+        let registry = Registry::at(&path).unwrap();
+        assert_eq!(registry.channel_creator(created).unwrap(), Some(creator));
+        assert_eq!(registry.channel_creator(existing).unwrap(), None);
+    }
+
+    // Downgrading 64 -> 63 drops the column while preserving channels.
+    assert_eq!(downgrade(&path, 63).unwrap(), Some(SCHEMA_VERSION));
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(inspect(&db).unwrap().version, 63);
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 2);
 }

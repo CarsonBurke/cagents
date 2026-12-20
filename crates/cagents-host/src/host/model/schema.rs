@@ -248,6 +248,11 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon does not record which agent lineage created a
+            // channel.
+            64 => tx
+                .execute_batch("ALTER TABLE channels DROP COLUMN creator_lineage;")
+                .map_err(|error| error.to_string())?,
             // An older daemon knows no merges.
             63 => super::automation_merges::downgrade(&tx)?,
             62 => tx
@@ -582,6 +587,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static SIXTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static SIXTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -635,6 +641,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         61 => &SIXTY_ONE,
         62 => &SIXTY_TWO,
         63 => &SIXTY_THREE,
+        64 => &SIXTY_FOUR,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
