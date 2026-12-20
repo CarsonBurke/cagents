@@ -20,7 +20,68 @@ single_range_in_vec_init = "allow"
 nonminimal_bool = "allow"
 
 [workspace.dependencies]
+# Versions more than one workspace crate uses, kept in one place. Each crate
+# still names the features it needs and whether the dependency is optional.
+arc-swap = "1.7"
+ashpd = { version = "0.12.3", default-features = false }
+async-channel = "2.5"
+base64 = "0.22"
+bitflags = "2.11.0"
+blake3 = "1.8"
+clap = "4.6.10"
+clap_complete = "=4.5.61"
+croner = { version = "4.0", default-features = false }
+crossbeam-channel = "0.5"
+directories = "6.0"
+ed25519-dalek = { version = "2.1", default-features = false }
+foldhash = "0.2"
+getrandom = "0.4"
+glob = "0.3.4"
+image = { version = "0.25", default-features = false }
+imara-diff = "0.2.0"
+jiff = "0.2.35"
+libc = "0.2.189"
+memchr = "2.8"
 notify = "9"
+p256 = { version = "0.13", default-features = false }
+png = "0.18"
+postcard = { version = "1.1", default-features = false }
+pulldown-cmark = { version = "0.12.2", default-features = false }
+regex = "1.13"
+rusqlite = "0.37"
+rustix = "1.1.4"
+semver = "1.0"
+serde = "1.0"
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.21"
+thiserror = "2.0"
+tokio = "1.47"
+toml = "1.1.4"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tungstenite = { version = "=0.29.0", default-features = false }
+unicode-casefold = "0.2"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
+ureq = { version = "3.5", default-features = false }
+url = "2.5"
+uuid = "1.18"
+wayland-client = "=0.31.15"
+yaml-rust = "0.4.5"
+zeroize = "1.8"
+zstd = { version = "0.13", default-features = false }
+
+# libcosmic and the iced crates it pins, which [patch] below replaces with
+# vendor/ copies. Move this revision together with theirs.
+iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+iced_core = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false }
+iced_futures = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+iced_graphics = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+iced_hot = { package = "iced", git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false }
+iced_winit = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false }
+libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false }
 
 [package]
 name = "cagents"
@@ -55,7 +116,6 @@ host = [
     "dep:image",
     "dep:ksni",
     "dep:memchr",
-    "dep:percent-encoding",
     "dep:rusqlite",
     "dep:tokio",
     "tokio/net",
@@ -91,71 +151,69 @@ cagents-os = { path = "crates/cagents-os" }
 cagents-ids = { path = "crates/cagents-ids" }
 # GitHub and repository state, re-exported under their old module paths.
 cagents-repository = { path = "crates/cagents-repository" }
-yaml-rust = { version = "0.4.5", optional = true }
-unicode-width = "0.2.2"
-arc-swap = "1.7"
-async-channel = { version = "2.5", optional = true }
-base64 = "0.22"
-bitflags = { version = "2.9", features = ["serde"] }
-blake3 = { version = "1.8", optional = true }
-clap = { version = "4.6.10", features = ["derive", "string"] }
-clap_complete = "=4.5.61"
-crossbeam-channel = "0.5"
-directories = "6.0"
+yaml-rust = { workspace = true, optional = true }
+arc-swap.workspace = true
+async-channel = { workspace = true, optional = true }
+base64.workspace = true
+bitflags = { workspace = true, features = ["serde"] }
+blake3 = { workspace = true, optional = true }
+clap = { workspace = true, features = ["derive", "string"] }
+clap_complete.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
 # Verifies the signature on a release's metadata before an update trusts it.
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+ed25519-dalek = { workspace = true, features = ["std"] }
 errno = "0.3"
 # The one-time key a phone pairs with; already in the graph through uuid.
-getrandom = "0.4"
-glob = "0.3.4"
+getrandom.workspace = true
+glob.workspace = true
 # Seals the messages the daemon delivers between sessions, so a conversation
 # can tell them apart from text that merely looks like one. Daemon only.
 hmac = { version = "0.12", optional = true }
 # Finds what the daemon recognizes in a transcript it relays still encoded,
 # without decoding one that holds none. Daemon only.
-memchr = { version = "2.8", optional = true }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-imara-diff = "0.2.0"
-libc = "0.2.189"
+memchr = { workspace = true, optional = true }
+image = { workspace = true, features = ["png"], optional = true }
+imara-diff.workspace = true
+libc.workspace = true
 notify.workspace = true
-p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
-percent-encoding = { version = "2.3", optional = true }
+p256 = { workspace = true, features = ["arithmetic", "ecdsa"] }
 # Used only by test fixtures in `chat::attachment_assets`; `cagents-cli` depends on `png` directly.
-png = { version = "0.18", optional = true }
+png = { workspace = true, optional = true }
 # Binary IPC codec. The terminal snapshot protocol is a per-frame, per-cell
 # binary payload; a self-describing text format costs ~24x more bytes and one
 # heap allocation per character cell on both sides. postcard is already in the
 # resolved dependency graph, needs no additional crates, and its externally
 # tagged enum encoding is why the wire enums below carry no `serde(tag)`.
-postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+postcard = { workspace = true, features = ["use-std"] }
 # Shared bounded notification excerpts use the same CommonMark parser as the UI.
-pulldown-cmark = { version = "0.12.2", default-features = false }
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
-croner = { version = "4.0", default-features = false, features = ["jiff"], optional = true }
-jiff = { version = "0.2.35", optional = true }
-serde = { version = "1.0", features = ["derive", "rc"] }
-semver = { version = "1.0", features = ["serde"] }
+pulldown-cmark.workspace = true
+rusqlite = { workspace = true, features = ["bundled"], optional = true }
+croner = { workspace = true, features = ["jiff"], optional = true }
+jiff = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+semver = { workspace = true, features = ["serde"] }
 serde_bytes = "0.11"
 serde_ignored = "0.1"
-serde_json = { version = "1.0", features = ["raw_value"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error = "0.1"
-sha2 = "0.10"
+sha2.workspace = true
 # `cagents device update` sends this computer's installed tree as a release
 # archive and checks the glibc it needs against the device's.
 flate2 = "1.1"
 object = { version = "0.37", default-features = false, features = ["elf", "read_core", "std"] }
 tar = { version = "0.4", default-features = false }
-thiserror = "2.0"
+thiserror.workspace = true
 # Atomic settings writes are shared by CLI, daemon, and UI.
-tempfile = "3.21"
-tokio = { version = "1.47", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"], optional = true }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
-toml = { version = "1.1.4", features = ["preserve_order"] }
-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"], optional = true }
-url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["serde", "v4"] }
-zstd = { version = "0.13", default-features = false, optional = true }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"], optional = true }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
+toml = { workspace = true, features = ["preserve_order"] }
+tungstenite = { workspace = true, features = ["handshake"], optional = true }
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
+zstd = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 # System tray over D-Bus. macOS has no tray yet.
 ksni = { version = "0.3.6", optional = true }
@@ -170,8 +228,8 @@ cagents-os = { path = "crates/cagents-os", features = ["test-support"] }
 cagents-repository = { path = "crates/cagents-repository", features = ["test-support"] }
 # The real Git contracts share the production source-control runner.
 cagents-source-control = { path = "crates/cagents-source-control", default-features = false }
-png = "0.18"
-tokio = { version = "1.47", features = ["test-util"] }
+png.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 # Match the features tracing-subscriber selects in focused UI tests.
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
 
@@ -269,7 +327,6 @@ opt-level = 2
 [patch."https://github.com/pop-os/winit.git"]
 winit-wayland = { path = "vendor/winit-wayland" }
 
-# Preserve pointer positions while Iced dispatches a queued event batch.
 [patch."https://github.com/pop-os/libcosmic.git"]
 libcosmic = { path = "vendor/libcosmic" }
 # Use the shared Notify major for libcosmic and cosmic-theme.
@@ -281,16 +338,17 @@ iced_futures = { path = "vendor/iced-futures" }
 # Sample upright SVG icons texel-for-pixel and rotated ones filtered; see vendor/iced-wgpu/README.cagents.md.
 iced_wgpu = { path = "vendor/iced-wgpu" }
 iced_accessibility = { path = "vendor/iced-accessibility" }
+# Preserve pointer positions while Iced dispatches a queued event batch.
 iced_runtime = { path = "vendor/iced-runtime" }
 iced_winit = { path = "vendor/iced-winit" }
 iced_widget = { path = "vendor/iced-widget" }
 
-# Backport upstream long-line shaping fix until cosmic-text accepts its release.
 [patch.crates-io]
 # Backport upstream SQLite 3.50.7 while keeping rusqlite 0.37 compatibility.
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 # Display-only immutable full-context layout snapshots; see vendor/cosmic-text/LOCAL_CHANGES.md.
 cosmic-text = { path = "vendor/cosmic-text" }
+# Backport upstream long-line shaping fix until cosmic-text accepts its release.
 harfrust = { path = "vendor/harfrust" }
 # Link the CEF distribution scripts/cef-dist pins, in place; see vendor/cef-dll-sys/README.cagents.md.
 cef-dll-sys = { path = "vendor/cef-dll-sys" }

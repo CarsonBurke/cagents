@@ -15,5 +15,5 @@ workspace = true
 doctest = false
 
 [dependencies]
-bitflags = "2.11.0"
+bitflags.workspace = true
 ghostty-vt-sys = { path = "../ghostty-vt-sys" }

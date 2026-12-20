@@ -32,4 +32,4 @@ bindgen = { version = "0.72.1", default-features = false, features = ["runtime"]
 [build-dependencies]
 jobserver = "0.1.35"
 pkg-config = "0.3.34"
-sha2 = "0.10"
+sha2.workspace = true

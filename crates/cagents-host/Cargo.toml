@@ -46,38 +46,38 @@ cagents-window-store = { path = "../cagents-window-store", features = ["host"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false }
 cagents-git-watch = { path = "../cagents-git-watch" }
 cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false }
-clap = { version = "4.5", features = ["derive"] }
-crossbeam-channel = "0.5"
-directories = "6.0"
+clap = { workspace = true, features = ["derive"] }
+crossbeam-channel.workspace = true
+directories.workspace = true
 futures-util = "0.3"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-base64 = "0.22"
-getrandom = "0.4"
+base64.workspace = true
+getrandom.workspace = true
 hkdf = "0.12"
-p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
-jiff = "0.2.35"
-libc = "0.2.189"
+p256 = { workspace = true, features = ["arithmetic", "ecdh", "ecdsa"] }
+jiff.workspace = true
+libc.workspace = true
 notify.workspace = true
-postcard = { version = "1.1", default-features = false, features = ["use-std"] }
-rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
-rustix = { version = "1.1.4", features = ["fs"] }
-serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
-semver = "1.0"
-sha2 = "0.10"
-tempfile = "3.21"
-thiserror = "2.0"
-tokio = { version = "1.47", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
-toml = { version = "1.1.4", features = ["preserve_order"] }
-tracing = "0.1"
-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
-unicode-casefold = "0.2"
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
-url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["serde", "v4"] }
+postcard = { workspace = true, features = ["use-std"] }
+rusqlite = { workspace = true, features = ["bundled", "hooks"] }
+rustix = { workspace = true, features = ["fs"] }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+semver.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+toml = { workspace = true, features = ["preserve_order"] }
+tracing.workspace = true
+tungstenite = { workspace = true, features = ["handshake"] }
+unicode-casefold.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wayland"] }
+ashpd = { workspace = true, features = ["tokio", "wayland"] }
 
 [dev-dependencies]
 cagents-terminal-client = { path = "../cagents-terminal-client", features = ["host", "test-support"] }
@@ -87,9 +87,9 @@ cagents = { path = "../..", default-features = false, features = ["host", "test-
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false, features = ["test-support"] }
 cagents-git-watch = { path = "../cagents-git-watch", features = ["test-support"] }
 cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false, features = ["test-support"] }
-blake3 = "1.8"
-tokio = { version = "1.47", features = ["test-util"] }
-zstd = { version = "0.13", default-features = false }
+blake3.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1.1.4", features = ["net"] }
+rustix = { workspace = true, features = ["net"] }

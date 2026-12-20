@@ -11,20 +11,20 @@ workspace = true
 
 [dev-dependencies]
 # Root patch selects the same vendored package as the UI, with its production Id.
-iced_core = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y"] }
-iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+iced_core = { workspace = true, features = ["a11y"] }
+iced_accessibility.workspace = true
 # The renderer reuses a frame's prepared text by these identities.
-iced_graphics = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+iced_graphics.workspace = true
 # The runtime queues events for subscriptions through these.
-iced_futures = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+iced_futures.workspace = true
 # The native shell converts window events to iced's through this.
-iced_winit = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false }
+iced_winit.workspace = true
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 accesskit_atspi_common = { git = "https://github.com/wash2/accesskit", tag = "cosmic-0.14" }
 calloop = "0.14.3"
 calloop-wayland-source = "0.4.1"
-rustix = { version = "1", features = ["event", "net"] }
-wayland-client = "0.31.10"
+rustix = { workspace = true, features = ["event", "net"] }
+wayland-client.workspace = true
 winit-wayland = { git = "https://github.com/pop-os/winit.git", tag = "cosmic-0.14", default-features = false, features = ["dlopen"] }
