@@ -256,6 +256,11 @@ impl Handle {
             remote.open_mailbox_frames(recognizer);
         }
     }
+    /// Whether a retained helper in another process keeps this conversation,
+    /// so its state here is a cache [`Self::refresh_retained_state`] renews.
+    pub fn is_remote(&self) -> bool {
+        matches!(&self.0, Owner::Remote(_))
+    }
     pub fn is_close_only(&self) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.is_close_only())
     }
@@ -847,6 +852,13 @@ impl Handle {
         match &self.0 {
             Owner::Local(_) => Ok(()),
             Owner::Remote(remote) => remote.refresh_state(),
+        }
+    }
+    /// [`Self::refresh_retained_state`], bounded by `deadline`.
+    pub fn refresh_retained_state_until(&self, deadline: std::time::Instant) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(_) => Ok(()),
+            Owner::Remote(remote) => remote.refresh_state_until(deadline),
         }
     }
     pub fn continuity_loss(&self) -> Option<super::retained_actor::journal::ContinuityLoss> {

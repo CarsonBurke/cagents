@@ -140,11 +140,13 @@ fn serve_connection(stream: UnixStream, template: &Resident, script: &Mutex<Scri
     }
 }
 
+/// Waits for the test's reply as long as a test waits for anything, so a
+/// held request outlasts every deadline the daemon puts on it.
 fn held_reply<T>(pending: PendingReply<T>) -> Result<T, String> {
     let (reply, response) = mpsc::channel();
     pending.send(reply).map_err(|error| error.to_string())?;
     response
-        .recv_timeout(TIMEOUT)
+        .recv_timeout(crate::test_timing::EVENTUALLY)
         .map_err(|error| error.to_string())
 }
 
@@ -164,7 +166,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 .map_or(script.outbox_ack, |entry| entry.sequence);
             Ok(serde_json::to_value(Some(resident)).unwrap())
         }
-        "recognize_sources" => Ok(Value::Null),
+        "recognize_sources" | "preserve" => Ok(Value::Null),
         "outbox_unacked" => Ok(serde_json::to_value(&script.outbox).unwrap()),
         "ack_outbox" => {
             let (through,): (u64,) = serde_json::from_value(request.args).unwrap();

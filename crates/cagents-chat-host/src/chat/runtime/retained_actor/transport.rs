@@ -800,6 +800,10 @@ impl RemoteActor {
         remote.identity.record.terminal = source.id;
         remote.identity.record.boot = proof.boot_id.clone();
         remote.proof = proof;
+        // An installed helper reports the continuity its source was started
+        // with, so the daemon preserves it across an update.
+        Arc::make_mut(remote.state.get_mut().unwrap()).native_continuity =
+            source.native_continuity.clone();
         remote.source = source;
         remote.launch_account_scope = scope;
         actor
@@ -1297,7 +1301,7 @@ impl RemoteActor {
     pub fn refresh_state(&self) -> Result<(), String> {
         self.refresh_state_until(Instant::now() + TIMEOUT)
     }
-    fn refresh_state_until(&self, deadline: Instant) -> Result<(), String> {
+    pub fn refresh_state_until(&self, deadline: Instant) -> Result<(), String> {
         let resolves_retirement = self.retirement_unconfirmed();
         let closed = self
             .0
