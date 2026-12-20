@@ -103,10 +103,16 @@ pub(super) enum NoticeKey {
     /// it.
     Terminal(CardId, TerminalTopic),
     /// Several terminals the last terminal theme didn't reach. The next
-    /// theme applied replaces it.
+    /// theme applied replaces it, and each refusing terminal starting or
+    /// closing withdraws it once none remain.
     TerminalThemes,
+    /// Opening, reloading, or running this non-terminal pane failed. A newer
+    /// failure replaces it, and the pane starting, recovering, or closing
+    /// withdraws it.
+    PaneFailure(CardId),
     /// Unloading this pane while it was out of view, which failed. Showing
-    /// the pane again, a later unload, or the pane closing withdraws it.
+    /// the pane again, a later unload, or the pane failing or closing
+    /// withdraws it.
     PaneUnload(CardId),
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]

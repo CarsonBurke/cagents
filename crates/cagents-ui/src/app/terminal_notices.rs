@@ -554,4 +554,129 @@ mod tests {
             resize.message
         );
     }
+
+    fn browser_card_state() -> CardState {
+        let url = Url::parse("https://example.com").unwrap();
+        CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Example".into(),
+            width_fraction: 0.7,
+            existence: Existence::Open,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: url.clone(),
+                history: vec![url],
+                history_index: 0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                fidelity: crate::model::BrowserRestoreFidelity::ExactLive,
+            }),
+        }
+    }
+
+    #[test]
+    fn browser_pane_failure_is_keyed_and_withdraws_on_recovery_or_close() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let state = browser_card_state();
+        let card = state.id;
+        std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
+
+        let first = app.fail_runtime_notice(card, "host unavailable".into(), PaneFailure::Open);
+        assert_eq!(first.key, Some(NoticeKey::PaneFailure(card)));
+        app.notices.record(first);
+
+        // A second failure replaces the first instead of stacking.
+        let second = app.fail_runtime_notice(card, "still unavailable".into(), PaneFailure::Reload);
+        assert_eq!(second.key, Some(NoticeKey::PaneFailure(card)));
+        app.notices.record(second);
+        assert_eq!(app.notices.len(), 1);
+
+        // Staying open keeps the report.
+        app.resolve_card_notices();
+        assert!(app.notices.has(NoticeKey::PaneFailure(card)));
+
+        // Starting the browser withdraws the failure report.
+        #[cfg(target_os = "linux")]
+        {
+            app.browser_started(card);
+            assert!(!app.notices.has(NoticeKey::PaneFailure(card)));
+
+            // A crash notice shares the same pane-failure key and withdraws
+            // once the browser reports ready.
+            drop(app.handle_browser_event(
+                card,
+                crate::browser::BrowserEvent::Crashed {
+                    reason: "renderer crashed".into(),
+                    backtrace: None,
+                },
+            ));
+            assert_eq!(
+                app.status.as_ref().and_then(|notice| notice.key.as_ref()),
+                Some(&NoticeKey::PaneFailure(card))
+            );
+            app.report_status_notice();
+            app.notices
+                .record(app.unload_failed_notice(card, "busy".into()));
+            assert!(app.notices.has(NoticeKey::PaneFailure(card)));
+            assert!(app.notices.has(NoticeKey::PaneUnload(card)));
+
+            drop(app.handle_browser_event(
+                card,
+                crate::browser::BrowserEvent::Ready {
+                    backend: crate::browser::BackendSelection {
+                        selected: crate::browser::BrowserBackend::CefHost,
+                    },
+                },
+            ));
+            assert!(!app.notices.has(NoticeKey::PaneFailure(card)));
+            assert!(!app.notices.has(NoticeKey::PaneUnload(card)));
+
+            // Settling a failed browser as unavailable replaces its per-pane
+            // failure instead of leaving a contradictory "Retry" notice up.
+            let notice = app.fail_runtime_notice(card, "crashed".into(), PaneFailure::Open);
+            app.notices.record(notice);
+            app.settle_unavailable_browser(card, crate::capability::BrowserUnavailable::NotWayland);
+            assert!(!app.notices.has(NoticeKey::PaneFailure(card)));
+
+            // Handing a deferred Loading browser back to the lifecycle on
+            // factory recovery withdraws any earlier failure notice, even when
+            // the pane is offscreen and stays hibernated.
+            let notice = app.fail_runtime_notice(card, "crashed".into(), PaneFailure::Open);
+            app.notices.record(notice);
+            app.cards.insert(card, CardRuntime::Loading);
+            app.register_deferred_browsers();
+            assert!(!app.notices.has(NoticeKey::PaneFailure(card)));
+        }
+
+        // Closing the browser pane withdraws its failure report.
+        let notice = app.fail_runtime_notice(card, "gone".into(), PaneFailure::Open);
+        app.notices.record(notice);
+        assert!(app.notices.has(NoticeKey::PaneFailure(card)));
+        std::sync::Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|state| state.id != card);
+        app.resolve_card_notices();
+        assert!(!app.notices.has(NoticeKey::PaneFailure(card)));
+    }
+
+    #[test]
+    fn offscreen_pane_failure_withdraws_stale_unload_notice() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let state = super::super::tests::terminal_card_state();
+        let card = state.id;
+        std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
+
+        // Logged unload failure is withdrawn when the runtime fails.
+        let unload = app.unload_failed_notice(card, "busy".into());
+        app.notices.record(unload);
+        assert!(app.notices.has(NoticeKey::PaneUnload(card)));
+        app.fail_runtime(card, "daemon dropped".into());
+        assert!(!app.notices.has(NoticeKey::PaneUnload(card)));
+
+        // An unlogged unload failure still sitting in `status` is withdrawn too.
+        app.status = Some(app.unload_failed_notice(card, "busy".into()));
+        app.fail_runtime(card, "daemon dropped again".into());
+        assert!(app.status.is_none());
+    }
 }

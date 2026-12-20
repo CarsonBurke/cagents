@@ -507,6 +507,7 @@ impl Cagents {
     /// Shows a browser pane as unavailable for `reason`, and remembers it so
     /// that a later check that succeeds loads it.
     pub(super) fn settle_unavailable_browser(&mut self, card: CardId, reason: BrowserUnavailable) {
+        self.resolve_notice(NoticeKey::PaneFailure(card));
         self.fail_runtime(card, reason.to_string());
         if !self.browser_backend.settled.contains(&card) {
             self.browser_backend.settled.push(card);
