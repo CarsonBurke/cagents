@@ -1289,7 +1289,7 @@ fn a_stopped_command_is_a_notice_at_its_place_not_the_conversations_error() {
         killer: Killer::Oomd,
         processes: Some(3),
     };
-    let report = command_stop_report(&[stop.clone()], 0);
+    let report = command_stop_report(std::slice::from_ref(&stop), 0);
     let notice = command_stop_notice(report.clone());
     let again = command_stop_notice(command_stop_report(&[stop], 1));
     assert_ne!(notice.id, again.id, "a repeat is a notice of its own");
