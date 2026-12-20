@@ -711,7 +711,7 @@ fn settings_category_controls<'a>(
                     value: enabled.to_string(),
                 },
             )
-            .keywords("merged_worktrees");
+            .keywords("merged_worktrees delete automation");
             let channel_pane = settings_choice(
                 "Default channel pane",
                 "Open this pane in an empty channel. An unused native chat is removed when you switch channels.",

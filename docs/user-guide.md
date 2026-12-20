@@ -1062,7 +1062,7 @@ turn it on, edit it, run it or remove it like any automation you wrote.
   irreversible actions the task doesn't call for, and leaves a prompt for you
   when it can't tell. It runs on Codex.
 - **Merged worktree check** runs when the pull request of one of your worktrees
-  merges, in any open project, and tells you whether you can delete the
+  merges, in any project in your sidebar, and tells you whether you can delete the
   worktree without losing uncommitted changes, commits the pull request doesn't
   have, or ignored files worth keeping, such as `.env`. It runs read-only on
   Codex and changes nothing; edit its prompt to do more after a merge. Unlike

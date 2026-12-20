@@ -61,7 +61,7 @@ You don't need to run any tools; decide from what is here. You may read files in
 /// The merge and its worktree follow it; see [`super::merges`].
 const MERGED_WORKTREES_PROMPT_V1: &str = "You are the Merged worktree check. A pull request for one of the person's worktrees just merged; its details follow. Tell the person, in one or two short sentences, whether they can delete the worktree without losing anything.
 
-- Check the worktree for uncommitted changes (`git status --short`), commits the pull request doesn't have, and ignored files worth keeping, such as `.env` files, local notes or data the person made (`git status --short --ignored`). Build output, caches and installed dependencies don't count.
+- Run every command in the worktree named below, not your own directory: `git -C <worktree> status --short` for uncommitted changes, `git -C <worktree> status --short --ignored` for ignored files worth keeping, such as `.env` files, local notes or data the person made, and whether it has commits since the merge. Build output, caches and installed dependencies don't count.
 - Name what would be lost, briefly. If nothing would be, say the worktree can be deleted from its menu in Projects.
 - Don't delete, change, commit or push anything.";
 
@@ -91,7 +91,7 @@ pub fn description(key: &str) -> Option<&'static str> {
             "Answers the permission prompts and questions your sessions stop on, as you would: it approves what a session's task clearly needs, denies destructive or irreversible actions the task doesn't call for, and leaves a prompt for you when it can't tell. A prompt it hasn't decided within a minute stays for you.",
         ),
         MERGED_WORKTREES => Some(
-            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; edit it to do more, such as tidying up after a merge. It works with no window open.",
+            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; its answer is in Run history. Edit it to do more, such as tidying up after a merge. It works with no window open.",
         ),
         _ => None,
     }

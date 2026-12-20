@@ -3623,6 +3623,17 @@ impl State {
             let when = &confirmation.automation.definition.when;
             let answers = when.answers_prompts();
             let merges = matches!(when, When::PullRequestMerged { .. });
+            let agent = &confirmation.automation.definition.agent;
+            // What its permissions let it do, as the launch settings above
+            // show them.
+            let permissions = if agent.permission_mode.is_some()
+                && agent.permission_mode.as_deref()
+                    == crate::automations::prompts::read_only_mode(agent.provider)
+            {
+                "It runs read-only: it can read files and run commands that change nothing."
+            } else {
+                "The agent may change files and use tools allowed by these permissions."
+            };
             let confirm = if remove {
                 crate::ui_controls::button::destructive("Remove automation")
             } else {
@@ -3682,11 +3693,11 @@ impl State {
                         )
                     } else if merges {
                         format!(
-                            "{}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. The agent may change files and use tools allowed by these permissions. Confirm only this displayed launch configuration.",
+                            "{}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge. Its answers are in Run history. {permissions} Confirm only this displayed launch configuration.",
                             when.event_summary().unwrap_or_default()
                         )
                     } else {
-                        "The agent may change files and use tools allowed by these permissions. Confirm only this displayed launch configuration.".to_owned()
+                        format!("{permissions} Confirm only this displayed launch configuration.")
                     })
                     .into(),
                     widget::row::with_children(vec![
@@ -4078,7 +4089,7 @@ impl State {
                                         scope.label().to_lowercase()
                                     ),
                                     When::PullRequestMerged { scope } => format!(
-                                        "Starts when a pull request merges {} · Runs in {directory}",
+                                        "Checks merges {} · Its agent starts in {directory}",
                                         scope.label().to_lowercase()
                                     ),
                                 }
@@ -4147,7 +4158,7 @@ impl State {
                             } else if self.selected.as_ref().is_some_and(|selected| {
                                 matches!(selected.definition.when, When::PullRequestMerged { .. })
                             }) {
-                                "Runs appear here when a worktree's pull request merges while it's enabled."
+                                "Runs, and their answers, appear here when a worktree's pull request merges while it's enabled."
                             } else {
                                 "Runs appear here when the schedule fires or you choose Run now."
                             }),

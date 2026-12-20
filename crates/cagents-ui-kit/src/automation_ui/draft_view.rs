@@ -121,7 +121,7 @@ impl Draft {
                     Action::Scope,
                 ))
                 .push(crate::design::caption(
-                    "Runs once for each pull request that merges while it's on, if its branch is checked out in a worktree other than the project's main checkout, still at the commit that merged. Each run is told the pull request and worktree after its instructions.",
+                    "Runs once for each pull request that merges while it's on. Only a worktree other than the main checkout counts, and only while its branch hasn't moved since the merge. Each run is told the pull request and worktree after its instructions. With no window open, a run can start up to about ten minutes after the merge.",
                 ));
         } else if self.answers_prompts() {
             schedule = schedule
