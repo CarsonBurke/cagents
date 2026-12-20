@@ -1250,8 +1250,10 @@ State and full per-commit lane logs live in
 `~/.local/state/cagents-main-sentinel` (`--state` overrides it). A failed check
 creates or updates one issue titled **Main Rust build sentinel: compilation
 failure**, reopens it if closed, and includes the SHA, parents, last passing SHA,
-lane statuses with their warning counts, and diagnostic tails. A later passing commit adds a recovery
-comment; a person closes the issue. Successful commits need no GitHub API call.
+lane statuses with their warning counts, and diagnostic tails. The first passing
+commit after a failure adds a recovery comment, replaces the body with the
+passing SHA and closes the issue, so an open issue means main failed at the
+sentinel's last report. Other successful commits need no GitHub API call.
 Notification failures retain the completed result for retry without rebuilding;
 rate limits defer attempts until the reset from `gh api rate_limit`. Other
 notification attempts wait at least two minutes. A main force-push resets the
