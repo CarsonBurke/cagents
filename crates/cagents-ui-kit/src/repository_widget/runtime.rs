@@ -166,6 +166,7 @@ impl RepositoryRuntime {
             pending_lsp_change: None,
             lsp_edits: Vec::new(),
             lsp_edits_exact: true,
+            buffer_edits: BufferEdits::None,
             markdown_debounce: MarkdownDebounce::default(),
             language_choices: BTreeMap::new(),
         }
@@ -1299,6 +1300,30 @@ impl RepositoryRuntime {
         std::mem::take(&mut self.lsp_edits)
     }
 
+    /// Drains buffer edits made since the last call, independent of whether
+    /// an LSP document is currently attached.
+    ///
+    /// Returns `None` when the buffer was not edited, `Some(edits)` (non-empty)
+    /// when every edit was tracked as exact scalar ranges, and `Some(Vec::new())`
+    /// when an edit could not be described as exact ranges.
+    #[must_use]
+    pub fn take_buffer_edits(&mut self) -> Option<Vec<LspTextEdit>> {
+        match std::mem::take(&mut self.buffer_edits) {
+            BufferEdits::None => None,
+            BufferEdits::Exact(edits) => Some(edits),
+            BufferEdits::Inexact => Some(Vec::new()),
+        }
+    }
+
+    pub(super) fn record_buffer_edit(&mut self, edit: Option<LspTextEdit>) {
+        match (&mut self.buffer_edits, edit) {
+            (BufferEdits::Inexact, _) => {}
+            (slot, None) => *slot = BufferEdits::Inexact,
+            (BufferEdits::None, Some(edit)) => self.buffer_edits = BufferEdits::Exact(vec![edit]),
+            (BufferEdits::Exact(edits), Some(edit)) => edits.push(edit),
+        }
+    }
+
     /// Identity of the open buffer at the LSP boundary, if the application
     /// gave it one.
     #[must_use]
@@ -1326,6 +1351,25 @@ impl RepositoryRuntime {
             return None;
         };
         caret_position(&document.content, document.content.cursor().position)
+    }
+
+    /// The text of 0-based `line` in the open editable buffer, without its
+    /// trailing line ending.
+    #[must_use]
+    pub fn line_text(&self, line: usize) -> Option<String> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        document.content.with_line(line, |text, _| text.to_owned())
+    }
+
+    /// Whether the editor is currently showing a transient language-server
+    /// popup (completions, symbol hover, or diagnostic hover).
+    #[must_use]
+    pub fn has_editor_results(&self) -> bool {
+        !self.language.completions.is_empty()
+            || !self.language.hover_items().is_empty()
+            || self.language.hover_diagnostic.is_some()
     }
 
     pub fn diagnostic_navigation_available(&self) -> bool {
@@ -1486,6 +1530,12 @@ impl RepositoryRuntime {
         self.language
             .retire_completions(&mut self.completion_intent);
         self.language.hide_hover();
+        self.language.context_menu_at = None;
+    }
+
+    /// Clears any recorded right-click anchor for the editor context menu.
+    pub fn clear_context_menu_at(&mut self) {
+        self.language.context_menu_at = None;
     }
 
     /// Moves the caret to a protocol position, for jump-to-location.
@@ -1506,6 +1556,7 @@ impl RepositoryRuntime {
         };
         self.language
             .retire_completions(&mut self.completion_intent);
+        self.language.context_menu_at = None;
         let DocumentState::Editable(document) = &mut self.document else {
             unreachable!("the validated editor remains mounted");
         };
@@ -1764,6 +1815,7 @@ impl RepositoryRuntime {
         }
         self.language
             .retire_completions(&mut self.completion_intent);
+        self.language.context_menu_at = None;
         let DocumentState::Editable(document) = &mut self.document else {
             unreachable!("the validated editor remains mounted");
         };
@@ -2382,6 +2434,7 @@ impl RepositoryRuntime {
         }
         self.language
             .retire_completions(&mut self.completion_intent);
+        self.language.context_menu_at = None;
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
@@ -2565,8 +2618,10 @@ impl RepositoryRuntime {
         let mut protocols = protocols.into_iter();
         let task = if let Some(first) = protocols.next() {
             self.push_lsp_change(first);
-            if self.pending_lsp_change.is_some() {
-                for protocol in protocols {
+            let track_lsp = self.pending_lsp_change.is_some();
+            for protocol in protocols {
+                self.record_buffer_edit(protocol.clone());
+                if track_lsp {
                     self.append_lsp_edit(protocol);
                 }
             }
@@ -2971,6 +3026,12 @@ impl RepositoryRuntime {
                 text: LspChangeText::Snapshot(document.content.text_snapshot()),
             });
         }
+        for (_, new_text, range) in edits.iter().rev() {
+            self.record_buffer_edit(Some(LspTextEdit {
+                range: *range,
+                new_text: (*new_text).to_owned(),
+            }));
+        }
         // The one buffer mutation that does not pass through
         // `push_lsp_change`, because it owns its own version bookkeeping —
         // and therefore the one that has to renew the find count by hand.
@@ -2991,6 +3052,7 @@ impl RepositoryRuntime {
         // address nothing here.
         self.lsp_edits.clear();
         self.lsp_edits_exact = true;
+        self.buffer_edits = BufferEdits::None;
         let DocumentState::Editable(document) = &self.document else {
             return;
         };
@@ -3668,6 +3730,7 @@ impl RepositoryRuntime {
         // bookkeeping early and must not leave the strip counting text that
         // is no longer there.
         self.refresh_find_matches();
+        self.record_buffer_edit(edit.clone());
         let DocumentState::Editable(document) = &mut self.document else {
             return;
         };
@@ -3702,6 +3765,7 @@ impl RepositoryRuntime {
         let Some(edits) = document.step_history(redo) else {
             return Task::none();
         };
+        self.language.context_menu_at = None;
         self.push_lsp_edits(edits);
         // Undo from the context menu leaves the keyboard on the menu; the
         // restored caret is only visible in a focused buffer.
@@ -3755,6 +3819,7 @@ impl RepositoryRuntime {
         self.flush_lsp_change();
         self.lsp_edits.clear();
         self.lsp_edits_exact = true;
+        self.buffer_edits = BufferEdits::None;
         if matches!(&self.document, DocumentState::Editable(_)) {
             self.lsp_intents.push(LspIntent::Close);
         }

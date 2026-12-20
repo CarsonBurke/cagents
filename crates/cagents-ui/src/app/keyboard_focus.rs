@@ -648,6 +648,24 @@ impl Cagents {
             );
         }
         if is_escape_press(&event) && !captured && !self.modal_is_open() {
+            // A hover card or completion popup over the focused repository
+            // editor closes before Find or outer overlays even when focus is
+            // outside the buffer, provided no pane overlay covers it.
+            if let Some(card) = self.workspace.focused()
+                && !self.pane_content_inputs_blocked(card)
+                && matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Repository(runtime)) if runtime.has_editor_results()
+                )
+            {
+                return (
+                    self.dispatch(Message::Repository(RepositoryAction::Language {
+                        card,
+                        action: repository_widget::EditorLspAction::Dismiss,
+                    })),
+                    Projection::Full,
+                );
+            }
             // Ahead of the inspector and the sidebar because the find
             // bar is the innermost thing the user is looking at, and
             // behind any open modal layer above.
@@ -670,6 +688,29 @@ impl Cagents {
                 && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
             {
                 return (self.close_pane_inspector_overlay(card), Projection::Full);
+            }
+            // A pointer-dwell hover card over another visible repository pane
+            // also dismisses on Escape rather than staying orphaned.
+            if let Some(card) = self.durable.cards.iter().find_map(|state| {
+                (state.existence == Existence::Open
+                    && self
+                        .workspace
+                        .visibility(state.id)
+                        .is_some_and(VisibilityClass::is_mounted)
+                    && !self.pane_content_inputs_blocked(state.id)
+                    && matches!(
+                        self.cards.get(&state.id),
+                        Some(CardRuntime::Repository(runtime)) if runtime.has_editor_results()
+                    ))
+                .then_some(state.id)
+            }) {
+                return (
+                    self.dispatch(Message::Repository(RepositoryAction::Language {
+                        card,
+                        action: repository_widget::EditorLspAction::Dismiss,
+                    })),
+                    Projection::Full,
+                );
             }
             // Last, behind everything drawn in front of the pane.
             if let Some(dismiss) = self.pane_escape() {

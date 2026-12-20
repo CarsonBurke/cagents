@@ -402,6 +402,17 @@ impl AttachmentState {
         self.references_request = None;
     }
 
+    /// Dismisses transient editor popups (hover and completion) and cancels
+    /// their in-flight requests without discarding an open locations list or
+    /// navigation request.
+    pub fn dismiss_editor_popups(&mut self, manager: &mut LspManager) {
+        self.cancel_hover(manager);
+        if let Some((request, _)) = self.completion_request.take() {
+            manager.cancel(request);
+        }
+        self.results.completions.clear();
+    }
+
     /// Synchronize the manager before rebasing the standing diagnostics.
     /// Returns the obsolete completion for the shell to cancel if it owns it.
     pub fn synchronize_change(

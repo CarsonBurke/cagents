@@ -2483,6 +2483,91 @@ fn diagnostic_insert_affinity_and_complete_deletion_remain_valid() {
 }
 
 #[test]
+fn shift_range_tracks_edits_and_reports_overlap() {
+    let target = LspRange::new(LspPosition::new(4, 3), LspPosition::new(4, 9));
+
+    // Inserting two lines above shifts without overlap.
+    let (shifted, overlapped) = shift_range(
+        target,
+        &[LspTextEdit {
+            range: LspRange::new(LspPosition::new(1, 0), LspPosition::new(1, 0)),
+            new_text: "a\nb\n".into(),
+        }],
+    );
+    assert_eq!(
+        shifted,
+        LspRange::new(LspPosition::new(6, 3), LspPosition::new(6, 9))
+    );
+    assert!(!overlapped);
+
+    // Deleting a line strictly above shifts upward without overlap.
+    let (shifted, overlapped) = shift_range(
+        shifted,
+        &[LspTextEdit {
+            range: LspRange::new(LspPosition::new(2, 0), LspPosition::new(3, 0)),
+            new_text: String::new(),
+        }],
+    );
+    assert_eq!(
+        shifted,
+        LspRange::new(LspPosition::new(5, 3), LspPosition::new(5, 9))
+    );
+    assert!(!overlapped);
+
+    // Inserting strictly inside the span reports overlap.
+    let (_, overlapped) = shift_range(
+        shifted,
+        &[LspTextEdit {
+            range: LspRange::new(LspPosition::new(5, 5), LspPosition::new(5, 5)),
+            new_text: "_".into(),
+        }],
+    );
+    assert!(overlapped);
+
+    // Deleting across the span reports overlap.
+    let (_, overlapped) = shift_range(
+        shifted,
+        &[LspTextEdit {
+            range: LspRange::new(LspPosition::new(5, 0), LspPosition::new(6, 0)),
+            new_text: String::new(),
+        }],
+    );
+    assert!(overlapped);
+
+    // Editing strictly after the span neither moves nor overlaps it.
+    let (after, overlapped) = shift_range(
+        shifted,
+        &[LspTextEdit {
+            range: LspRange::new(LspPosition::new(5, 9), LspPosition::new(5, 9)),
+            new_text: "()".into(),
+        }],
+    );
+    assert_eq!(after, shifted);
+    assert!(!overlapped);
+
+    // Abutting replacement that merges an identifier char into the start overlaps.
+    let (_, overlapped) = shift_range(
+        shifted,
+        &[LspTextEdit {
+            range: LspRange::new(LspPosition::new(5, 2), LspPosition::new(5, 3)),
+            new_text: "x".into(),
+        }],
+    );
+    assert!(overlapped);
+
+    // Point range detects identifier insertion right at its start.
+    let point = LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 4));
+    let (_, overlapped) = shift_range(
+        point,
+        &[LspTextEdit {
+            range: LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 4)),
+            new_text: "a".into(),
+        }],
+    );
+    assert!(overlapped);
+}
+
+#[test]
 fn scalar_and_utf16_positions_round_trip_for_ascii_bmp_and_astral_text() {
     // "héllo" holds a two-byte BMP scalar; "𝄞" is astral and occupies two
     // UTF-16 code units.

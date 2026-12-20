@@ -953,13 +953,21 @@ impl Cagents {
                 Task::none()
             }
             Action::Definition(at) => {
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                    runtime.clear_context_menu_at();
+                }
+                self.reconcile_completion_intent(card);
                 let Some(doc) = self.lsp_document(card) else {
                     return Task::none();
                 };
-                let at = at.or_else(|| match self.cards.get(&card) {
-                    Some(CardRuntime::Repository(runtime)) => runtime.cursor_position(),
+                let at = match self.cards.get(&card) {
+                    Some(CardRuntime::Repository(runtime))
+                        if runtime.editable_surface_visible() =>
+                    {
+                        at.or_else(|| runtime.cursor_position())
+                    }
                     _ => None,
-                });
+                };
                 if let Some(at) = at {
                     let _ = self
                         .lsp_ui
@@ -975,17 +983,44 @@ impl Cagents {
             Action::Diagnostics => {
                 self.reveal_context_section(card, context_sections::Section::Problems)
             }
-            Action::References => {
+            Action::References(at) => {
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                    runtime.clear_context_menu_at();
+                }
                 let reveal =
                     self.reveal_context_section(card, context_sections::Section::Locations);
-                Task::batch([reveal, self.request_lsp(card, LspRequestKind::References)])
+                let request = if let Some(at) = at {
+                    self.reconcile_completion_intent(card);
+                    if let Some(doc) = self.lsp_document(card)
+                        && matches!(
+                            self.cards.get(&card),
+                            Some(CardRuntime::Repository(runtime)) if runtime.editable_surface_visible()
+                        )
+                    {
+                        let _ = self
+                            .lsp_ui
+                            .contexts
+                            .entry(card)
+                            .or_default()
+                            .context
+                            .attachment
+                            .request_references_for(&mut self.lsp_ui.manager, doc, at);
+                    }
+                    Task::none()
+                } else {
+                    self.request_lsp(card, LspRequestKind::References)
+                };
+                Task::batch([reveal, request])
             }
             Action::Choose { index, target } => self.apply_lsp_completion(card, index, &target),
             Action::Next(_) | Action::Diagnostic(_) | Action::Dismiss => {
                 if matches!(action, Action::Dismiss)
                     && let Some(state) = self.lsp_ui.contexts.get_mut(&card)
                 {
-                    state.context.attachment.invalidate_answers();
+                    state
+                        .context
+                        .attachment
+                        .dismiss_editor_popups(&mut self.lsp_ui.manager);
                 }
                 match self.cards.get_mut(&card) {
                     Some(CardRuntime::Repository(runtime)) => {

@@ -243,11 +243,15 @@ impl LspDiagnostic {
     }
 }
 
-/// Retains standing diagnostics through a sequence of exact editor changes.
-/// Insertions at a diagnostic's beginning move it with the original text;
-/// insertions at its end stay outside the underline. Replaced portions clamp
-/// to the replacement rather than leaving ranges aimed at unrelated lines.
-pub fn shift_diagnostics(items: &mut [LspDiagnostic], edits: &[LspTextEdit]) {
+/// Shifts `range` through a sequence of exact editor changes, returning the
+/// updated range and whether any edit touched or crossed it.
+///
+/// Insertions at a range's beginning move it with the original text;
+/// insertions at its end stay outside the span. Replaced portions clamp to
+/// the replacement rather than leaving ranges aimed at unrelated lines.
+#[must_use]
+pub fn shift_range(mut range: LspRange, edits: &[LspTextEdit]) -> (LspRange, bool) {
+    let mut overlapped = false;
     for edit in edits {
         let mut ending = edit.range.start;
         for character in edit.new_text.chars() {
@@ -260,13 +264,54 @@ pub fn shift_diagnostics(items: &mut [LspDiagnostic], edits: &[LspTextEdit]) {
         }
         // CRLF's carriage return is not counted on its completed line. The
         // final line contains no LF, so only its scalar count is used above.
-        for item in items.iter_mut() {
-            let point = item.range.start == item.range.end;
-            item.range.start =
-                shift_diagnostic_position(item.range.start, edit.range, ending, true);
-            item.range.end = shift_diagnostic_position(item.range.end, edit.range, ending, point);
-            item.range.end = item.range.end.max(item.range.start);
+        if edit_overlaps_range(edit, range) {
+            overlapped = true;
         }
+        let point = range.start == range.end;
+        range.start = shift_diagnostic_position(range.start, edit.range, ending, true);
+        range.end = shift_diagnostic_position(range.end, edit.range, ending, point);
+        range.end = range.end.max(range.start);
+    }
+    (range, overlapped)
+}
+
+fn edit_overlaps_range(edit: &LspTextEdit, target: LspRange) -> bool {
+    let touches_ident_start = edit.range.end == target.start
+        && edit
+            .new_text
+            .chars()
+            .last()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    let touches_ident_end = edit.range.start == target.end
+        && edit
+            .new_text
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    if target.start == target.end {
+        (edit.range.start < edit.range.end
+            && edit.range.start <= target.start
+            && target.start <= edit.range.end)
+            || touches_ident_start
+            || touches_ident_end
+    } else if edit.range.start == edit.range.end {
+        (edit.range.start > target.start && edit.range.start < target.end)
+            || touches_ident_start
+            || touches_ident_end
+    } else {
+        (edit.range.start < target.end && edit.range.end > target.start)
+            || touches_ident_start
+            || touches_ident_end
+    }
+}
+
+/// Retains standing diagnostics through a sequence of exact editor changes.
+/// Insertions at a diagnostic's beginning move it with the original text;
+/// insertions at its end stay outside the underline. Replaced portions clamp
+/// to the replacement rather than leaving ranges aimed at unrelated lines.
+pub fn shift_diagnostics(items: &mut [LspDiagnostic], edits: &[LspTextEdit]) {
+    for item in items.iter_mut() {
+        (item.range, _) = shift_range(item.range, edits);
     }
 }
 

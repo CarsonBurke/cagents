@@ -99,6 +99,8 @@ enum EditorMenuCommand {
     Undo(CardId),
     Redo(CardId),
     Clipboard(CardId, ClipboardOp),
+    Definition(CardId, Option<LspPosition>),
+    References(CardId, Option<LspPosition>),
 }
 
 impl widget::menu::Action for EditorMenuCommand {
@@ -109,26 +111,41 @@ impl widget::menu::Action for EditorMenuCommand {
             Self::Undo(card) => RepositoryAction::Undo { card },
             Self::Redo(card) => RepositoryAction::Redo { card },
             Self::Clipboard(card, op) => RepositoryAction::Clipboard { card, op },
+            Self::Definition(card, at) => RepositoryAction::Language {
+                card,
+                action: EditorLspAction::Definition(at),
+            },
+            Self::References(card, at) => RepositoryAction::Language {
+                card,
+                action: EditorLspAction::References(at),
+            },
         }
     }
 }
 
-/// The editor's context menu: history, then the clipboard, each entry
-/// showing the chord that does the same thing.
+/// The editor's context menu: history, clipboard, and (when a language server
+/// is attached) navigation actions, each showing the chord that does the same
+/// thing.
 /// While a Reload reads the file, `reading` leaves only the commands that
-/// don't edit (Copy and Select all) available.
-fn editor_context_menu(
+/// don't edit or query the reloaded buffer (Copy and Select all) available.
+pub(super) fn editor_context_menu(
     card: CardId,
     document: &EditorDocument,
     reading: bool,
+    has_lsp: bool,
+    lsp_target: Option<LspPosition>,
 ) -> Vec<widget::menu::Tree<RepositoryAction>> {
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
     let chord = |modifiers: &[Modifier], key: &str| KeyBind {
         modifiers: modifiers.to_vec(),
         key: iced::keyboard::Key::Character(key.into()),
     };
+    let named = |modifiers: &[Modifier], key: iced::keyboard::key::Named| KeyBind {
+        modifiers: modifiers.to_vec(),
+        key: iced::keyboard::Key::Named(key),
+    };
     let ctrl = [Modifier::Ctrl];
-    let entries = [
+    let mut entries = vec![
         (
             "Undo",
             EditorMenuCommand::Undo(card),
@@ -166,13 +183,27 @@ fn editor_context_menu(
             true,
         ),
     ];
+    if has_lsp {
+        entries.push((
+            "Go to definition",
+            EditorMenuCommand::Definition(card, lsp_target),
+            named(&[], iced::keyboard::key::Named::F12),
+            !reading,
+        ));
+        entries.push((
+            "Find references",
+            EditorMenuCommand::References(card, lsp_target),
+            named(&[Modifier::Shift], iced::keyboard::key::Named::F12),
+            !reading,
+        ));
+    }
     let key_binds = entries
         .iter()
         .map(|(_, command, chord, _)| (chord.clone(), *command))
         .collect::<HashMap<_, _>>();
-    let mut items = Vec::with_capacity(entries.len() + 1);
+    let mut items = Vec::with_capacity(entries.len() + 2);
     for (index, (label, command, _, enabled)) in entries.into_iter().enumerate() {
-        if index == 2 {
+        if index == 2 || index == 6 {
             items.push(Item::Divider);
         }
         items.push(if enabled {
@@ -724,6 +755,7 @@ pub(super) fn find_strip<'a>(
         )
     };
     let matched = total != 0;
+    let has_editor_results = runtime.has_editor_results();
     let mut row: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if !preview {
         row.push(
@@ -756,7 +788,14 @@ pub(super) fn find_strip<'a>(
                 return None;
             };
             match key {
-                keyboard::key::Named::Escape => Some(RepositoryAction::CloseFind { card }),
+                keyboard::key::Named::Escape => Some(if has_editor_results {
+                    RepositoryAction::Language {
+                        card,
+                        action: EditorLspAction::Dismiss,
+                    }
+                } else {
+                    RepositoryAction::CloseFind { card }
+                }),
                 keyboard::key::Named::Enter
                     if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
                 {
@@ -886,7 +925,7 @@ pub(super) fn find_strip<'a>(
                             query,
                         })
                         .width(Length::Fill),
-                    move |event| replace_field_key(card, event),
+                    move |event| replace_field_key(card, has_editor_results, event),
                 ),
                 {
                     let preserve =
@@ -938,7 +977,11 @@ pub(super) fn find_strip<'a>(
 /// the current match, Ctrl+Enter or Ctrl+Alt+Enter (Cmd on macOS) replaces
 /// every match, Shift+Enter steps back like it does in the Find field, and
 /// Escape closes Find.
-pub(super) fn replace_field_key(card: CardId, event: &keyboard::Event) -> Option<RepositoryAction> {
+pub(super) fn replace_field_key(
+    card: CardId,
+    has_editor_results: bool,
+    event: &keyboard::Event,
+) -> Option<RepositoryAction> {
     let keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(key),
         modifiers,
@@ -948,7 +991,14 @@ pub(super) fn replace_field_key(card: CardId, event: &keyboard::Event) -> Option
         return None;
     };
     match key {
-        keyboard::key::Named::Escape => Some(RepositoryAction::CloseFind { card }),
+        keyboard::key::Named::Escape => Some(if has_editor_results {
+            RepositoryAction::Language {
+                card,
+                action: EditorLspAction::Dismiss,
+            }
+        } else {
+            RepositoryAction::CloseFind { card }
+        }),
         keyboard::key::Named::Enter if modifiers.shift() => {
             (!modifiers.control() && !modifiers.alt() && !modifiers.logo())
                 .then_some(RepositoryAction::FindPrevious { card })
@@ -2094,6 +2144,10 @@ pub(super) fn editable_document_view<'a>(
                 card,
                 action: EditorLspAction::Definition(caret_position(&document.content, at)),
             })
+            .on_context_menu(move |at| RepositoryAction::ContextMenuAt {
+                card,
+                at: at.and_then(|at| caret_position(&document.content, at)),
+            })
             .wrapping(if runtime.wrap.wraps(document.is_prose()) {
                 iced::advanced::text::Wrapping::WordOrGlyph
             } else {
@@ -2145,15 +2199,11 @@ pub(super) fn editable_document_view<'a>(
                         Some(EditorLspAction::Diagnostic(!press.modifiers.shift()))
                     }
                     Key::Named(Named::F12) => Some(if press.modifiers.shift() {
-                        EditorLspAction::References
+                        EditorLspAction::References(None)
                     } else {
                         EditorLspAction::Definition(None)
                     }),
-                    Key::Named(Named::Escape)
-                        if has_completions
-                            || !runtime.language.hover_items().is_empty()
-                            || runtime.language.hover_diagnostic.is_some() =>
-                    {
+                    Key::Named(Named::Escape) if runtime.has_editor_results() => {
                         Some(EditorLspAction::Dismiss)
                     }
                     Key::Named(Named::ArrowDown) if has_completions => {
@@ -2198,7 +2248,16 @@ pub(super) fn editable_document_view<'a>(
             });
         let editor =
             editor.on_action(move |action| RepositoryAction::EditorAction { card, action });
-        crate::interaction::context_menu(editor, editor_context_menu(card, document, reading))
+        crate::interaction::context_menu(
+            editor,
+            editor_context_menu(
+                card,
+                document,
+                reading,
+                runtime.lsp_document.is_some(),
+                runtime.language.context_menu_at,
+            ),
+        )
     };
     // While a Reload reads the file, the buffer stays on screen and takes no
     // typing; a label over its corner says why, without moving the text.

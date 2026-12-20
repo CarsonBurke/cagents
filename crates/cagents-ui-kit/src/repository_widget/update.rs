@@ -157,7 +157,10 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
-            RepositoryAction::Clipboard { card, op } => self.clipboard(card, op),
+            RepositoryAction::Clipboard { card, op } => {
+                self.language.context_menu_at = None;
+                self.clipboard(card, op)
+            }
             RepositoryAction::ClipboardPasteRead { identity, text } => {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
@@ -563,10 +566,13 @@ impl RepositoryRuntime {
                     document.error_from_document_watch = false;
                     // The protocol was closed for the read; it reopens on
                     // the reloaded text, so the edits themselves go unsaid.
-                    drop(document.reload_from_disk(text, content_hash));
+                    let reload_edits = document.reload_from_disk(text, content_hash);
                     self.document = DocumentState::Editable(document);
                     self.pending_editor_focus = Some(identity.clone());
                     self.push_lsp_open(&identity.worktree);
+                    for edit in reload_edits {
+                        self.record_buffer_edit(edit);
+                    }
                     self.dismiss_editor_results();
                     self.refresh_find_matches();
                     // The buffer already shows its place; a place asked for
@@ -1045,6 +1051,7 @@ impl RepositoryRuntime {
                     }
                     // The text is about to change under any edit, so the
                     // buffer reads as read-only until the read lands.
+                    self.language.context_menu_at = None;
                     if matches!(action, text_editor::Action::Edit(_)) {
                         return Task::none();
                     }
@@ -1077,6 +1084,7 @@ impl RepositoryRuntime {
                 ) {
                     self.last_editor_input = EditorInput::Source;
                 }
+                self.language.context_menu_at = None;
                 if !matches!(action, text_editor::Action::Scroll { .. }) {
                     self.dismiss_editor_results();
                 }
@@ -1104,6 +1112,10 @@ impl RepositoryRuntime {
                         Task::none()
                     }
                 }
+            }
+            RepositoryAction::ContextMenuAt { at, .. } => {
+                self.language.context_menu_at = at;
+                Task::none()
             }
             RepositoryAction::Language { card, action } => {
                 let diagnostic = matches!(action, EditorLspAction::Diagnostic(_));
@@ -1539,6 +1551,7 @@ impl RepositoryRuntime {
                 self.initial_load(card)
             }
             RepositoryAction::ApplySourceSurface { card, diff } => {
+                self.language.context_menu_at = None;
                 let surface = if diff {
                     SourceSurface::Diff
                 } else {
@@ -1565,6 +1578,7 @@ impl RepositoryRuntime {
                 ])
             }
             RepositoryAction::ApplyMarkdownMode { card, preview } => {
+                self.language.context_menu_at = None;
                 if !self.can_apply_markdown_mode(preview) {
                     return Task::none();
                 }

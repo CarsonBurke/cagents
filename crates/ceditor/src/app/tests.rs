@@ -1344,6 +1344,9 @@ fn editor() -> Editor {
         lsp: LspManager::new(Vec::new()),
         language_server_assistance: false,
         next_document: 1,
+        next_location_generation: 0,
+        location_edit_epoch: 0,
+        path_edit_epochs: std::collections::BTreeMap::new(),
         operation_recovery: Default::default(),
         restoring_session: false,
         saved_session: crate::preferences::Session::default(),
@@ -2653,7 +2656,7 @@ fn definition_references_and_hover_apply_only_the_current_reply() {
     assert!(app.tab(card).unwrap().locations.is_none());
 
     // Shift+F12 lists every reference under the editor; Escape closes it.
-    drop(app.update(language(card, Action::References)));
+    drop(app.update(language(card, Action::References(None))));
     let references = app.tab(card).unwrap().attachment.pending_requests().1;
     let references = references.expect("Shift+F12 asks for references");
     let items = vec![location_at(&path, 0, 0), location_at(&path, 0, 5)];
@@ -2664,8 +2667,14 @@ fn definition_references_and_hover_apply_only_the_current_reply() {
     )));
     let tab = app.tab(card).unwrap();
     assert_eq!(
-        tab.locations.as_ref().map(|list| (list.kind, &list.items)),
-        Some((LocationKind::References, &items))
+        tab.locations.as_ref().map(|list| (
+            list.kind,
+            list.items
+                .iter()
+                .map(|item| item.location.clone())
+                .collect::<Vec<_>>()
+        )),
+        Some((LocationKind::References, items.clone()))
     );
     assert_eq!(
         language::location_rows(tab).len(),
@@ -2767,9 +2776,9 @@ fn only_real_request_failures_show_and_they_clear_when_the_server_recovers() {
     }
 
     // A real failure of a request the user has moved past is not shown.
-    drop(app.update(language(card, Action::References)));
+    drop(app.update(language(card, Action::References(None))));
     let older = pending(&app).1.unwrap();
-    drop(app.update(language(card, Action::References)));
+    drop(app.update(language(card, Action::References(None))));
     let current = pending(&app).1.unwrap();
     drop(app.update(failed(older, LspError::Protocol("internal error".into()))));
     assert!(app.tab(card).unwrap().lsp_error.is_none());
@@ -2797,7 +2806,7 @@ fn only_real_request_failures_show_and_they_clear_when_the_server_recovers() {
     )));
     assert!(app.tab(card).unwrap().lsp_error.is_none());
 
-    drop(app.update(language(card, Action::References)));
+    drop(app.update(language(card, Action::References(None))));
     let current = pending(&app).1.unwrap();
     drop(app.update(failed(current, LspError::Protocol("internal error".into()))));
     assert!(app.tab(card).unwrap().lsp_error.is_some());
@@ -2983,6 +2992,476 @@ fn a_trigger_character_asks_for_completions_after_a_pause() {
             .completion_request()
             .is_some(),
         "an undisturbed pause asks the server"
+    );
+    app.lsp.shutdown();
+}
+
+/// #8632: context-menu references can target an explicit clicked position,
+/// rows show line previews (from live open buffers and bounded disk reads),
+/// and binary/long/stale-generation replies are handled safely.
+#[test]
+fn references_support_explicit_position_and_line_previews() {
+    use cagents_ui_kit::lsp::{LocationKind, LspCoordinates, LspLocation, LspRange, LspTarget};
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, directory, card, doc) = completion_find_fixture();
+    let path = app.tab(card).unwrap().lsp_path.clone().unwrap();
+    let other_path = directory.path().join("other.rs");
+    std::fs::write(
+        &other_path,
+        "fn header() {}\n    let matched = call_target(42);\nfn footer() {}\n",
+    )
+    .unwrap();
+    let binary_path = directory.path().join("blob.bin");
+    std::fs::write(&binary_path, b"\x00\x01binary\nline two\n").unwrap();
+    let generation = app.lsp.generation();
+
+    // Context-menu Find references passes an explicit position distinct from the caret.
+    assert_eq!(caret(&app, card), Some((1, 1)));
+    drop(app.update(language(
+        card,
+        Action::References(Some(LspPosition::new(0, 5))),
+    )));
+    let request = app
+        .tab(card)
+        .unwrap()
+        .attachment
+        .pending_requests()
+        .1
+        .expect("explicit-position References asks the language server");
+
+    let items = vec![
+        location_at(&path, 0, 0),
+        LspLocation {
+            target: LspTarget::Workspace {
+                path: other_path.clone(),
+            },
+            range: LspRange::new(LspPosition::new(1, 18), LspPosition::new(1, 29)),
+            coordinates: LspCoordinates::Utf16,
+        },
+        LspLocation {
+            target: LspTarget::Workspace {
+                path: binary_path.clone(),
+            },
+            range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 4)),
+            coordinates: LspCoordinates::Utf16,
+        },
+    ];
+    let task = app.update(Message::Lsp(
+        generation,
+        Some(LspEvent::Locations {
+            request,
+            doc,
+            kind: LocationKind::References,
+            items,
+        }),
+    ));
+    // Open-buffer preview is populated synchronously immediately.
+    let list = app.tab(card).unwrap().locations.as_ref().unwrap();
+    assert!(
+        list.items[0].preview.is_some(),
+        "open buffer row gets its preview synchronously"
+    );
+    assert_eq!(
+        list.items[1].preview, None,
+        "closed file waits for async read"
+    );
+
+    // Drive the background preview loader.
+    let preview_messages: Vec<_> = task_messages(&executor, task)
+        .into_iter()
+        .filter(|msg| matches!(msg, Message::LocationPreviews(..)))
+        .collect();
+    assert_eq!(preview_messages.len(), 1);
+    for msg in preview_messages {
+        drop(app.update(msg));
+    }
+    let list = app.tab(card).unwrap().locations.as_ref().unwrap();
+    assert_eq!(
+        list.items[1].preview.as_deref(),
+        Some("let matched = call_target(42);")
+    );
+    assert_eq!(
+        list.items[2].preview, None,
+        "binary files do not produce bogus line previews"
+    );
+
+    // Format helper trims whitespace, strips controls, and bounds huge lines.
+    assert_eq!(
+        language::format_line_preview("   \tlet x = 1;\r\n"),
+        Some("let x = 1;".to_owned())
+    );
+    assert_eq!(language::format_line_preview("   \t  "), None);
+    let long = "a".repeat(300);
+    let formatted = language::format_line_preview(&long).unwrap();
+    assert!(formatted.ends_with('\u{2026}'));
+    assert!(formatted.chars().count() <= 161);
+
+    app.lsp.shutdown();
+}
+
+/// #8632: edits above an open references list shift its line numbers and jump
+/// targets cleanly; overlapping edits, reloads, and same-line UTF-16 edits mark
+/// affected entries stale and refresh live previews.
+#[test]
+fn open_references_list_shifts_on_edits_and_marks_overlaps_and_reloads_stale() {
+    use cagents_ui_kit::lsp::{LocationKind, LspCoordinates, LspLocation, LspRange, LspTarget};
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, directory, card, doc) = completion_find_fixture();
+    let path = app.tab(card).unwrap().lsp_path.clone().unwrap();
+    let generation = app.lsp.generation();
+
+    // Put a multi-line file in the buffer and sync with LSP.
+    let initial = "fn top() {}\nfn target() {}\nfn bottom() {}\n";
+    std::fs::write(&path, initial).unwrap();
+    load_selected(&mut app, card);
+    app.tab_mut(card).unwrap().set_lsp_document(Some(doc));
+
+    // Seed a references list pointing at line 1 ("fn target() {}") and line 2 ("fn bottom() {}").
+    drop(app.update(language(card, Action::References(None))));
+    let request = app
+        .tab(card)
+        .unwrap()
+        .attachment
+        .pending_requests()
+        .1
+        .unwrap();
+    let items = vec![
+        LspLocation {
+            target: LspTarget::Workspace { path: path.clone() },
+            range: LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 9)),
+            coordinates: LspCoordinates::Scalar,
+        },
+        LspLocation {
+            target: LspTarget::Workspace { path: path.clone() },
+            range: LspRange::new(LspPosition::new(2, 3), LspPosition::new(2, 9)),
+            coordinates: LspCoordinates::Utf16,
+        },
+    ];
+    drop(app.update(Message::Lsp(
+        generation,
+        Some(LspEvent::Locations {
+            request,
+            doc,
+            kind: LocationKind::References,
+            items,
+        }),
+    )));
+    let list = app.tab(card).unwrap().locations.as_ref().unwrap();
+    assert_eq!(list.items[0].location.range.start.line, 1);
+    assert_eq!(list.items[0].preview.as_deref(), Some("fn target() {}"));
+    assert!(!list.items[0].stale);
+
+    // Insert a newline at the start of line 0 (strictly above both references).
+    drop(
+        app.update(Message::Repository(RepositoryAction::EditorAction {
+            card,
+            action: EditorAction::Edit(widget::text_editor::Edit::Enter),
+        })),
+    );
+    let list = app.tab(card).unwrap().locations.as_ref().unwrap();
+    assert_eq!(
+        list.items[0].location.range.start.line, 2,
+        "scalar reference shifts down by one line"
+    );
+    assert_eq!(
+        list.items[1].location.range.start.line, 3,
+        "UTF-16 reference also shifts cleanly on above-line insert"
+    );
+    assert!(!list.items[0].stale);
+    assert!(!list.items[1].stale);
+    assert_eq!(list.items[0].preview.as_deref(), Some("fn target() {}"));
+
+    // Clicking the shifted row jumps to the new 1-based line 3, not old line 2.
+    let shifted_location = list.items[0].location.clone();
+    drop(app.update(Message::OpenLocation(card, shifted_location)));
+    assert_eq!(caret(&app, card), Some((3, 4)));
+
+    // Typing inside the reference's span marks that entry stale and refreshes its preview.
+    drop(
+        app.update(Message::Repository(RepositoryAction::EditorAction {
+            card,
+            action: EditorAction::Edit(widget::text_editor::Edit::Insert('X')),
+        })),
+    );
+    let list = app.tab(card).unwrap().locations.as_ref().unwrap();
+    assert!(list.items[0].stale, "overlapping edit marks entry stale");
+    assert!(
+        !list.items[1].stale,
+        "unrelated lower reference stays non-stale"
+    );
+    assert_eq!(
+        list.items[0].preview.as_deref(),
+        Some("fn Xtarget() {}"),
+        "preview updates immediately from the live buffer"
+    );
+
+    // Deleting/renaming under the file's directory marks remaining entries stale.
+    app.mark_locations_stale_under(directory.path());
+    let list = app.tab(card).unwrap().locations.as_ref().unwrap();
+    assert!(list.items[1].stale);
+    assert_eq!(list.items[1].preview, None);
+
+    app.lsp.shutdown();
+}
+
+/// #8632 Pass-2 regressions:
+/// - edits track open references even when language_server_assistance is off;
+/// - edits in tab B reconcile references held in tab A;
+/// - same-line UTF-16 edits never corrupt columns with scalar deltas;
+/// - UTF-8 multi-byte chars at the 4096-byte preview cap never inject U+FFFD;
+/// - stale LocationPreviews generations are dropped.
+#[test]
+fn references_track_without_lsp_across_tabs_and_handle_utf8_preview_boundary() {
+    use cagents_ui_kit::lsp::{LocationKind, LspCoordinates, LspLocation, LspRange, LspTarget};
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, directory, card, doc) = completion_find_fixture();
+    let other_path = directory.path().join("other.rs");
+    std::fs::write(&other_path, "fn first() {}\nfn target() {}\n").unwrap();
+    let other_card = add(
+        &mut app,
+        directory.path().to_str().unwrap(),
+        Some("other.rs"),
+    );
+    load_selected(&mut app, other_card);
+    drop(app.update(Message::Select(card)));
+    let generation = app.lsp.generation();
+
+    // Ask for references in tab A pointing into tab B (other.rs, line 1, UTF-16).
+    drop(app.update(language(card, Action::References(None))));
+    let request = app
+        .tab(card)
+        .unwrap()
+        .attachment
+        .pending_requests()
+        .1
+        .unwrap();
+    let canonical_other = other_path.canonicalize().unwrap();
+    drop(app.update(Message::Lsp(
+        generation,
+        Some(LspEvent::Locations {
+            request,
+            doc,
+            kind: LocationKind::References,
+            items: vec![LspLocation {
+                target: LspTarget::Workspace {
+                    path: canonical_other.clone(),
+                },
+                range: LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 9)),
+                coordinates: LspCoordinates::Utf16,
+            }],
+        }),
+    )));
+    assert_eq!(
+        app.tab(card).unwrap().locations.as_ref().unwrap().items[0]
+            .preview
+            .as_deref(),
+        Some("fn target() {}")
+    );
+
+    // Turn off language-server assistance: edits in tab B still reconcile tab A's list.
+    drop(app.update(Message::LanguageServerAssistance(false)));
+    drop(app.update(Message::Select(other_card)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::EditorAction {
+            card: other_card,
+            action: EditorAction::Edit(widget::text_editor::Edit::Enter),
+        })),
+    );
+    let item = &app.tab(card).unwrap().locations.as_ref().unwrap().items[0];
+    assert_eq!(
+        item.location.range.start.line, 2,
+        "cross-tab edit without LSP shifts tab A's references list"
+    );
+    assert!(!item.stale);
+
+    // Same-line non-BMP edit on a UTF-16 location marks it stale and switches
+    // to Scalar col 0 instead of corrupting UTF-16 code units.
+    // After Edit::Enter above, caret is on line 1 ("fn first() {}"); one Down
+    // lands on line 2 ("fn target() {}").
+    drop(
+        app.update(Message::Repository(RepositoryAction::EditorAction {
+            card: other_card,
+            action: EditorAction::Move(widget::text_editor::Motion::Down),
+        })),
+    );
+    drop(
+        app.update(Message::Repository(RepositoryAction::EditorAction {
+            card: other_card,
+            action: EditorAction::Edit(widget::text_editor::Edit::Insert('🦀')),
+        })),
+    );
+    let item = &app.tab(card).unwrap().locations.as_ref().unwrap().items[0];
+    assert!(item.stale);
+    assert_eq!(item.location.coordinates, LspCoordinates::Scalar);
+    assert_eq!(item.location.range.start.character, 0);
+
+    // UTF-8 boundary test: 4095 ASCII bytes + 4-byte emoji straddling 4096.
+    let utf8_path = directory.path().join("utf8.rs");
+    let mut long_line = String::from("    ");
+    long_line.push_str(&"a".repeat(4095));
+    long_line.push('🦀');
+    long_line.push_str("tail\n");
+    std::fs::write(&utf8_path, &long_line).unwrap();
+    let (_, previews) = language::read_file_line_previews(&utf8_path, &[0]);
+    let preview = previews
+        .get(&0)
+        .and_then(|value| value.as_deref())
+        .expect("long UTF-8 line produces a preview");
+    assert!(
+        !preview.contains('\u{FFFD}'),
+        "UTF-8 truncation must never inject U+FFFD"
+    );
+    assert!(preview.ends_with('\u{2026}'));
+
+    // Stale LocationPreviews generation is ignored.
+    let before = app.tab(card).unwrap().locations.clone();
+    drop(app.update(Message::LocationPreviews(card, 999_999, Vec::new())));
+    assert_eq!(app.tab(card).unwrap().locations, before);
+
+    // Non-symlink closed file opened and edited strictly above a reference
+    // while LocationPreviews is in flight must stay non-stale once previews arrive.
+    let closed_path = directory.path().join("closed.rs");
+    std::fs::write(&closed_path, "fn a() {}\nfn b() {}\n").unwrap();
+    let canonical_closed = closed_path.canonicalize().unwrap();
+    drop(app.update(Message::LanguageServerAssistance(true)));
+    let doc2 = app.tab(card).unwrap().attachment.document.unwrap_or(doc);
+    app.tab_mut(card).unwrap().set_lsp_document(Some(doc2));
+    let generation2 = app.lsp.generation();
+    drop(app.update(Message::Select(card)));
+    drop(app.update(language(card, Action::References(None))));
+    let req2 = app
+        .tab(card)
+        .unwrap()
+        .attachment
+        .pending_requests()
+        .1
+        .unwrap();
+    let preview_task = app.update(Message::Lsp(
+        generation2,
+        Some(LspEvent::Locations {
+            request: req2,
+            doc: doc2,
+            kind: LocationKind::References,
+            items: vec![LspLocation {
+                target: LspTarget::Workspace {
+                    path: canonical_closed.clone(),
+                },
+                range: LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 4)),
+                coordinates: LspCoordinates::Utf16,
+            }],
+        }),
+    ));
+    let preview_msgs: Vec<_> = task_messages(&executor, preview_task)
+        .into_iter()
+        .filter(|msg| matches!(msg, Message::LocationPreviews(..)))
+        .collect();
+    assert_eq!(preview_msgs.len(), 1);
+    let closed_card = add(
+        &mut app,
+        directory.path().to_str().unwrap(),
+        Some("closed.rs"),
+    );
+    load_selected(&mut app, closed_card);
+    drop(
+        app.update(Message::Repository(RepositoryAction::EditorAction {
+            card: closed_card,
+            action: EditorAction::Edit(widget::text_editor::Edit::Enter),
+        })),
+    );
+    for msg in preview_msgs {
+        drop(app.update(msg));
+    }
+    let closed_item = &app.tab(card).unwrap().locations.as_ref().unwrap().items[0];
+    assert_eq!(closed_item.location.range.start.line, 2);
+    assert!(
+        !closed_item.stale,
+        "non-symlink closed file shifted cleanly before LocationPreviews must not be falsely marked stale"
+    );
+    assert_eq!(closed_item.preview.as_deref(), Some("fn b() {}"));
+
+    app.lsp.shutdown();
+}
+
+/// #8632: when the editor is unfocused and both a hover card and a references
+/// list are open, the first Escape closes the hover card and the second closes
+/// the references list.
+#[test]
+fn unfocused_escape_dismisses_hover_before_references_list() {
+    use cagents_ui_kit::lsp::LocationKind;
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, _directory, card, doc) = completion_find_fixture();
+    let path = app.tab(card).unwrap().lsp_path.clone().unwrap();
+    let generation = app.lsp.generation();
+
+    // Open a references list.
+    drop(app.update(language(card, Action::References(None))));
+    let request = app
+        .tab(card)
+        .unwrap()
+        .attachment
+        .pending_requests()
+        .1
+        .unwrap();
+    drop(app.update(Message::Lsp(
+        generation,
+        Some(LspEvent::Locations {
+            request,
+            doc,
+            kind: LocationKind::References,
+            items: vec![location_at(&path, 0, 0)],
+        }),
+    )));
+    assert!(app.tab(card).unwrap().locations.is_some());
+
+    // Show a hover card on the editor.
+    app.tab_mut(card)
+        .unwrap()
+        .runtime
+        .set_editor_hover(Some("`fn alpha()`"), Some(LspPosition::new(0, 3)));
+    assert!(app.tab(card).unwrap().runtime.has_editor_results());
+
+    // First uncaptured Escape (editor unfocused): closes hover, keeps references.
+    drop(app.update(Message::Key(
+        named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        false,
+    )));
+    assert!(
+        !app.tab(card).unwrap().runtime.has_editor_results(),
+        "first Escape dismisses the hover card"
+    );
+    assert!(
+        app.tab(card).unwrap().locations.is_some(),
+        "references list stays open while hover took the first Escape"
+    );
+
+    // Second uncaptured Escape: now closes the references list.
+    drop(app.update(Message::Key(
+        named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        false,
+    )));
+    assert!(
+        app.tab(card).unwrap().locations.is_none(),
+        "second Escape closes the references list"
     );
     app.lsp.shutdown();
 }
