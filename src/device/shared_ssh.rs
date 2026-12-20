@@ -278,11 +278,17 @@ impl Destination {
         leads: impl FnOnce() -> bool,
         now: SystemTime,
     ) -> Admission {
-        if let Some(down) = self.read_down().filter(|down| down.holds(now))
-            && (no_start
-                || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since)))
-        {
-            return Admission::Down(UnreachableReason::Reported(down.reason));
+        let held_back = || {
+            self.read_down()
+                .filter(|down| down.holds(now))
+                .filter(|down| {
+                    no_start
+                        || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since))
+                })
+                .map(|down| Admission::Down(UnreachableReason::Reported(down.reason)))
+        };
+        if let Some(down) = held_back() {
+            return down;
         }
         let plan = |route, dial| {
             Admission::Start(Plan {
@@ -335,7 +341,11 @@ impl Destination {
             Ok(dial) => dial,
             Err(admission) => return admission,
         };
-        // A dial that let go of the lock since may have started one.
+        // A dial that let go of the lock while this session read may have
+        // found the device down, or started a master.
+        if let Some(down) = held_back() {
+            return down;
+        }
         if let Some(master) = listening() {
             return plan(Route::Join(master), None);
         }
@@ -356,9 +366,9 @@ impl Destination {
     /// keeps others that ask at the same time from seeing a dial.
     ///
     /// While one is held, a session that would take the lock to dial sees
-    /// it taken and waits one `DIAL_POLL`, 200 ms. That is kept: a session
-    /// asks only outside doubt, and a connection of its own leaves at once,
-    /// so the overlap is rare and short, and costs at most one poll. Retrying
+    /// it taken and waits one `DIAL_POLL`, 200 ms. That is kept: the probe
+    /// lasts only a system call, so the overlap is rare and short, and costs
+    /// at most one poll. Retrying
     /// the lock instead would need a wait chosen to cover a probe without
     /// holding back a real dial's waiters, for no more than that poll.
     fn dialling(&self) -> bool {
