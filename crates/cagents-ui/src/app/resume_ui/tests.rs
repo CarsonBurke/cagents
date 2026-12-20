@@ -1744,7 +1744,7 @@ fn resume_keeps_the_picker_when_the_existing_checkout_refuses_protection() {
         app.resume_ui
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("Cannot open this worktree"))
+            .is_some_and(|error| error.contains("This worktree is being removed"))
     );
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), before);
     drop(exclusive);

@@ -564,9 +564,12 @@ impl Cagents {
                 Task::none()
             }
             Err(error) => {
-                self.status = Some(TransientNotice::warning(format!(
-                    "Worktree created; {error}"
-                )));
+                self.status = Some(
+                    TransientNotice::warning(
+                        "Created the worktree, but couldn't finish setting it up.",
+                    )
+                    .with_cause(error),
+                );
                 Task::none()
             }
         }

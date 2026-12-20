@@ -862,6 +862,17 @@ impl<'a> ResolveRoot<'a> for &'a WorktreePathIndex {
     }
 }
 
+/// What opening a worktree says when the window can't hold it open. Only
+/// removal holds a worktree exclusively, so a busy hold means it is going.
+pub(super) fn worktree_hold_notice(error: std::io::Error) -> TransientNotice {
+    let message = if error.kind() == std::io::ErrorKind::WouldBlock {
+        "This worktree is being removed, so it can't be opened."
+    } else {
+        "Couldn't open this worktree. Try again."
+    };
+    TransientNotice::warning(message).with_cause(error)
+}
+
 /// Missing directories are not navigable worktrees. A permission or transient
 /// I/O failure is not evidence of deletion, so retain those rows for recovery.
 pub(super) fn worktree_directory_available(path: &Path) -> bool {
@@ -2361,9 +2372,7 @@ impl Cagents {
         protected: bool,
     ) -> (bool, Task<Message>) {
         if !protected && let Err(error) = self.worktree_protections.protect_next(&path) {
-            self.status = Some(TransientNotice::warning(format!(
-                "Cannot open this worktree yet: {error}"
-            )));
+            self.status = Some(worktree_hold_notice(error));
             return (false, Task::none());
         }
         (

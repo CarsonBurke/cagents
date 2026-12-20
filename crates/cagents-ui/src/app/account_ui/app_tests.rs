@@ -845,7 +845,7 @@ fn offstrip_close_requires_original_source_but_allows_its_legitimate_exit() {
     assert!(
         app.notices
             .recent()
-            .any(|entry| entry.notice.message.contains("original unavailable"))
+            .any(|entry| entry.notice.details.as_deref() == Some("original unavailable"))
     );
     // An original close acknowledged after returning to its strip must
     // retain the visible card; normal strip close still owns its surface.
@@ -5034,7 +5034,7 @@ fn only_a_managed_account_can_be_removed_and_only_after_confirming() {
         entry
             .notice
             .message
-            .contains("could not be removed completely")
+            .contains("some of its files were left behind")
     }));
 }
 
@@ -5198,7 +5198,14 @@ fn blocked_code_preparation_belongs_to_one_click_and_one_completion() {
     assert!(app.account_ui.table.add_menu);
     let _ = app.update(failure(first));
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::CallbackBlocked);
-    assert!(notice_messages(&app)[0].contains("fixture preparation error"));
+    assert!(notice_messages(&app)[0].starts_with("Couldn't add a Codex account"));
+    assert!(
+        app.notices
+            .recent()
+            .next()
+            .and_then(|entry| entry.notice.details.as_deref())
+            .is_some_and(|details| details.contains("fixture preparation error"))
+    );
     let second = prepare_blocked_code(&mut app, original);
     assert_ne!(first.request, second.request);
 
@@ -6095,9 +6102,11 @@ fn only_requested_account_save_failures_survive_the_daemon_health_banner() {
         let notice = app.status.take().expect("the save outcome is reported");
         app.report_notice_under(notice, &health);
         assert_eq!(
-            app.notices
-                .recent()
-                .any(|entry| entry.notice.message.contains(reason)),
+            app.notices.recent().any(|entry| entry
+                .notice
+                .details
+                .as_deref()
+                .is_some_and(|d| d.contains(reason))),
             expected
         );
     }
@@ -7172,7 +7181,7 @@ fn device_account_transport_failure_answers_a_queued_manual_refresh() {
         assert!(
             notice
                 .message
-                .starts_with("The device accounts could not be read")
+                .starts_with("Couldn't read the device's accounts")
         );
         assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
         assert!(app.account_ui.discovery_manual.is_empty());
@@ -7192,11 +7201,7 @@ fn offstrip_sign_in_transport_failure_answers_cancel_only() {
             result: Err(DAEMON_OUTAGE_ERROR.into()),
         }));
         let notice = app.status.take().unwrap();
-        assert!(
-            notice
-                .message
-                .starts_with("The sign-in could not be stopped")
-        );
+        assert!(notice.message.starts_with("Couldn't stop the sign-in"));
         assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
         assert!(app.card_state(card).unwrap().existence.is_open());
     }

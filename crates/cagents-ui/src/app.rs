@@ -764,25 +764,37 @@ impl Cagents {
             tracing::warn!(%error, "Stopped update panes could not be indexed at startup");
         }
         let mut settings_warnings = Vec::new();
-        let (settings, settings_path, settings_write_blocked, status) =
-            match settings::default_path() {
-                Ok(path) => match settings::load_detailed(&path) {
-                    Ok(loaded) => {
-                        settings_warnings.extend(loaded.set_aside());
-                        (loaded.settings, Some(path), false, None)
-                    }
-                    Err(error) => (
-                        AppSettings::default(),
-                        Some(path),
-                        true,
-                        Some(error.to_string()),
-                    ),
-                },
-                Err(error) => (AppSettings::default(), None, true, Some(error.to_string())),
-            };
-        if strict && let Some(error) = &status {
-            return Err(error.clone());
+        let (settings, settings_path, settings_write_blocked, status) = match settings::default_path(
+        ) {
+            Ok(path) => match settings::load_detailed(&path) {
+                Ok(loaded) => {
+                    settings_warnings.extend(loaded.set_aside());
+                    (loaded.settings, Some(path), false, None)
+                }
+                Err(error) => (
+                    AppSettings::default(),
+                    Some(path),
+                    true,
+                    Some(StartupFailure {
+                        headline: "Couldn't read your settings, so cagents is using its defaults and won't save changes. Use Reset all settings in Settings to start over.",
+                        cause: error.to_string(),
+                    }),
+                ),
+            },
+            Err(error) => (
+                AppSettings::default(),
+                None,
+                true,
+                Some(StartupFailure {
+                    headline: "Couldn't find where to keep your settings, so changes won't be saved.",
+                    cause: error.to_string(),
+                }),
+            ),
+        };
+        if strict && let Some(failure) = &status {
+            return Err(failure.cause.clone());
         }
+        let status = Vec::from_iter(status);
         if settings.experiment(settings::Experiment::MultiDeviceWindow) {
             crate::device::offer_local_identity();
         }
@@ -891,16 +903,19 @@ impl Cagents {
                     .map_err(|error| error.to_string())?
                     .map(|value| {
                         serde_json::from_str::<WindowView>(&value)
-                            .map_err(|error| format!("could not restore window view: {error}"))
+                            .map_err(|error| error.to_string())
                     })
                     .transpose()
             })
             .transpose();
         let window_view = match view {
             Ok(view) => view.flatten(),
-            Err(error) if strict => return Err(error),
+            Err(error) if strict => return Err(format!("could not restore window view: {error}")),
             Err(error) => {
-                bootstrap.status = Some(error);
+                bootstrap.status.push(StartupFailure {
+                    headline: "Couldn't restore this window's layout, so it opened with the default one.",
+                    cause: error,
+                });
                 None
             }
         };
@@ -1682,7 +1697,7 @@ impl Application for Cagents {
             workspace_cycle_modifiers: keyboard::Modifiers::empty(),
             keyboard_modifiers: keyboard::Modifiers::empty(),
             reopen_utility: None,
-            status: status.map(TransientNotice::error),
+            status: None,
             lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
             navigation_save: None,
             replica_capture: ReplicaCapture::default(),
@@ -1704,6 +1719,13 @@ impl Application for Cagents {
         }
         for warning in settings_warnings {
             app.notices.record(TransientNotice::warning(warning));
+        }
+        // Every startup failure is reported: a layout that couldn't be
+        // restored mustn't hide why settings changes aren't saved.
+        let mut failures = status.into_iter().map(StartupFailure::notice);
+        app.status = failures.next();
+        for notice in failures {
+            app.notices.record(notice);
         }
         let separate_legacy_titles = window_view
             .as_ref()

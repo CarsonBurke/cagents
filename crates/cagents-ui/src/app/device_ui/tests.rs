@@ -2847,7 +2847,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     assert!(!app.device_ui.busy);
     assert_eq!(
         app.status.as_ref().map(|notice| notice.message.as_str()),
-        Some("Couldn't recreate reporting: recreate-test isn't reachable right now.")
+        Some("recreate-test didn't recreate reporting. Try again.")
     );
     assert_eq!(controls(&app), offered);
 
@@ -4056,12 +4056,9 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     }));
     assert_eq!(
         app.device_ui.notice.as_deref(),
-        Some("Couldn't open first in its default app: no application handles it")
+        Some("Couldn't open first in its default app.\nno application handles it")
     );
-    assert!(!in_window(
-        &app,
-        "Couldn't open first in its default app: no application handles it"
-    ));
+    assert!(!in_window(&app, "Couldn't open first in its default app."));
 
     // A press after a save copies the saved file again rather than
     // joining the copy of what was saved before.

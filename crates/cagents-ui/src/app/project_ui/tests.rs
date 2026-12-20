@@ -2301,7 +2301,7 @@ fn worktree_row_thread_opens_in_the_worktrees_channel_and_refuses_before_draft()
                     .as_ref()
                     .unwrap()
                     .message
-                    .contains("Cannot open this worktree")
+                    .contains("This worktree is being removed")
             );
         } else {
             assert_eq!(

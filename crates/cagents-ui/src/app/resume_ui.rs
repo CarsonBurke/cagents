@@ -3714,11 +3714,12 @@ impl Cagents {
     }
 
     pub(super) fn report_conversation_scope_refusal(&mut self) {
-        let error = self.status.as_ref().map_or_else(
-            || "Could not open this conversation's workspace.".into(),
-            |notice| notice.message.clone(),
-        );
-        self.resume_error(&error);
+        match self.status.as_ref().map(|notice| notice.message.clone()) {
+            // The refusal's own notice stands, with its details and severity;
+            // the picker, if open, shows its message too.
+            Some(message) => self.resume_ui.error = Some(message),
+            None => self.resume_error("Could not open this conversation's workspace."),
+        }
     }
 
     /// Closes the picker and stops indexing. Focus is left to whatever the

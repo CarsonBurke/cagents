@@ -1384,10 +1384,13 @@ impl Cagents {
                 return Task::none();
             }
             Err(Unanswered::Unreached(error)) => {
-                self.status = Some(TransientNotice::warning(format!(
-                    "Couldn't recreate {name}: {}",
-                    error.trim()
-                )));
+                self.status = Some(
+                    TransientNotice::warning(format!(
+                        "{} didn't recreate {name}. Try again.",
+                        device.unwrap_or("The device")
+                    ))
+                    .with_cause(error.trim()),
+                );
                 return Task::none();
             }
             Err(Unanswered::Outdated(notice)) => {
@@ -1736,7 +1739,14 @@ impl Cagents {
                     // Another process may have saved or removed one since.
                     self.device_mirrors.relist();
                 }
-                Err(error) => self.status = Some(TransientNotice::warning(error.to_string())),
+                Err(error) => {
+                    self.status = Some(
+                        TransientNotice::warning(
+                            "Couldn't read your saved devices, so the list may be out of date.",
+                        )
+                        .with_cause(error),
+                    )
+                }
             }
             self.device_ui.relay_status_generation =
                 self.device_ui.relay_status_generation.wrapping_add(1);

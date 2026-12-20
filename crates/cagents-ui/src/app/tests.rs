@@ -3586,6 +3586,127 @@ fn successes_expire_and_failures_remain() {
     assert_eq!(log.next_expiry(), None);
 }
 
+/// A failure leads with what the reader can understand and keeps the raw
+/// report beneath it, adding when to retry if the daemon connection broke.
+#[test]
+fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
+    let notice = TransientNotice::failure(
+        "Couldn't save settings. Try again.",
+        "Permission denied (os error 13)",
+    );
+    assert_eq!(notice.severity, NoticeSeverity::Error);
+    assert_eq!(notice.message, "Couldn't save settings. Try again.");
+    assert_eq!(
+        notice.details.as_deref(),
+        Some("Permission denied (os error 13)")
+    );
+
+    let notice = TransientNotice::failure("Couldn't load Work.", DAEMON_OUTAGE_ERROR);
+    assert_eq!(notice.message, "Couldn't load Work.");
+    assert_eq!(
+        notice.details.as_deref(),
+        Some(format!("Try again once cagents reconnects.\n{DAEMON_OUTAGE_ERROR}").as_str())
+    );
+    // The daemon banner still speaks for a transport failure nobody asked for.
+    assert!(notice.replaced_by(&DAEMON_OUTAGE));
+    // A message that already asks for a retry doesn't say it twice.
+    let notice = TransientNotice::failure("Couldn't load Work. Try again.", DAEMON_OUTAGE_ERROR);
+    assert_eq!(notice.details.as_deref(), Some(DAEMON_OUTAGE_ERROR));
+    assert!(notice.replaced_by(&DAEMON_OUTAGE));
+
+    let notice = TransientNotice::warning("Local Git changes are checked once a minute.")
+        .with_cause("inotify watch limit reached");
+    assert_eq!(notice.severity, NoticeSeverity::Warning);
+    assert_eq!(
+        notice.details.as_deref(),
+        Some("inotify watch limit reached")
+    );
+}
+
+/// The newest notice the app raised, whether or not it has been reported yet.
+fn latest_notice(app: &Cagents) -> &TransientNotice {
+    app.status
+        .as_ref()
+        .or_else(|| app.notices.recent().map(|entry| &entry.notice).next())
+        .expect("a notice was raised")
+}
+
+/// Failures reported from the app's own handlers lead with what happened,
+/// never with the component's error text, which stays beneath (#7763).
+#[test]
+fn handler_failures_lead_with_what_happened_not_the_raw_error() {
+    let raw = "Permission denied (os error 13)";
+
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(PathBuf::from("/settings.toml"));
+    app.settings_write_blocked = false;
+    drop(app.update(Message::SettingsSaved {
+        generation: app.settings_persistence.ack_generation,
+        result: Err(raw.to_owned()),
+    }));
+    let notice = latest_notice(&app);
+    assert_eq!(
+        notice.message,
+        "Couldn't save your settings. Change the setting again to retry."
+    );
+    assert_eq!(notice.details.as_deref(), Some(raw));
+    // The settings page still shows its own reason.
+    assert_eq!(app.settings_ui.save_error.as_deref(), Some(raw));
+
+    // Settings that couldn't be read aren't saved until they're reset, so
+    // changing the setting again wouldn't help.
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(PathBuf::from("/settings.toml"));
+    app.settings_write_blocked = true;
+    drop(app.update(Message::SettingsSaved {
+        generation: app.settings_persistence.ack_generation,
+        result: Err(raw.to_owned()),
+    }));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+    );
+
+    // Without a place to keep settings, neither retrying nor a reset helps.
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = None;
+    app.settings_write_blocked = true;
+    drop(app.update(Message::SettingsSaved {
+        generation: app.settings_persistence.ack_generation,
+        result: Err(raw.to_owned()),
+    }));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Couldn't find where to keep your settings, so changes won't be saved."
+    );
+
+    let mut app = context_inspector_test_app(false);
+    drop(app.update(Message::NewWindowOpened {
+        saved: Err(String::new()),
+        result: Err(raw.to_owned()),
+    }));
+    let notice = latest_notice(&app);
+    assert_eq!(notice.message, "Couldn't open a new window. Try again.");
+    assert_eq!(notice.details.as_deref(), Some(raw));
+}
+
+/// Opening a worktree that removal holds says so; any other failure to hold
+/// it says to try again. Neither leads with the I/O error.
+#[test]
+fn a_worktree_that_cannot_be_held_open_says_why_in_plain_words() {
+    let busy =
+        worktree_ui::worktree_hold_notice(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+    assert_eq!(
+        busy.message,
+        "This worktree is being removed, so it can't be opened."
+    );
+    assert!(busy.details.is_some());
+
+    let other = worktree_ui::worktree_hold_notice(std::io::Error::other("lease busy"));
+    assert_eq!(other.message, "Couldn't open this worktree. Try again.");
+    assert_eq!(other.details.as_deref(), Some("lease busy"));
+}
+
 /// A burst of confirmations stays bounded without evicting a failure or a
 /// warning that nothing has resolved.
 #[test]

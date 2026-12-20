@@ -285,9 +285,10 @@ impl Cagents {
         )) {
             Ok(url) => self.open_clicked_link(url),
             Err(error) => {
-                self.status = Some(TransientNotice::error(format!(
-                    "Couldn't open the repository on GitHub: {error}"
-                )));
+                self.status = Some(TransientNotice::failure(
+                    "Couldn't open the repository on GitHub: its address isn't valid.",
+                    error,
+                ));
                 Task::none()
             }
         }

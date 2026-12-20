@@ -518,8 +518,9 @@ impl Cagents {
         let notice = notice.with_key(NoticeKey::DeviceCopy(id));
         if copy.in_dialog && self.device_ui.open {
             if !choice {
-                copy.dialog_said = Some(notice.message.clone());
-                self.device_ui.notice = Some(notice.message);
+                let text = notice.into_text();
+                copy.dialog_said = Some(text.clone());
+                self.device_ui.notice = Some(text);
                 return;
             }
             // The banner says what the copy waits on, which what the dialog
@@ -775,10 +776,7 @@ impl Cagents {
                 // Discarded from the device dialog's banner: it answers there.
                 if self.device_ui.open {
                     self.resolve_notice(NoticeKey::DeviceCopy(id));
-                    self.device_ui.notice = Some(match notice.details {
-                        Some(details) => format!("{} {details}", notice.message),
-                        None => notice.message,
-                    });
+                    self.device_ui.notice = Some(notice.into_text());
                     return Task::none();
                 }
                 self.status = Some(notice.with_key(NoticeKey::DeviceCopy(id)));

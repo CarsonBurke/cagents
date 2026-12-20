@@ -1289,7 +1289,7 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
     drop(app.update_update_ui(Action::Decided {
         job: job.id.clone(),
         nonce: confirmation.nonce.clone(),
-        result: Err(notice.clone()),
+        result: Err(ChoiceFailure::Superseded(notice.clone())),
     }));
     assert_eq!(app.status.as_ref().unwrap().message, notice);
     assert!(app.update_ui.error.is_none());

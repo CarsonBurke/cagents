@@ -509,9 +509,12 @@ impl Cagents {
                 match converted {
                     Ok(at) => at,
                     Err(error) => {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "opened the file, but could not place the caret: {error}"
-                        )));
+                        self.status = Some(
+                            TransientNotice::warning(
+                                "Opened the file, but couldn't move the cursor to the location.",
+                            )
+                            .with_cause(error),
+                        );
                         return Task::none();
                     }
                 }
@@ -771,9 +774,12 @@ impl Cagents {
                     match self.lsp_ui.manager.scalar_position(doc, at) {
                         Ok(at) => return self.move_lsp_caret(card, at),
                         Err(error) => {
-                            self.status = Some(TransientNotice::warning(format!(
-                                "could not place the caret: {error}"
-                            )));
+                            self.status = Some(
+                                TransientNotice::warning(
+                                    "Couldn't move the cursor to the location.",
+                                )
+                                .with_cause(error),
+                            );
                         }
                     }
                     Task::none()

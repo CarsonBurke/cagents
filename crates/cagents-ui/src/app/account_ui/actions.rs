@@ -1408,7 +1408,16 @@ impl Cagents {
                     Task::none()
                 }
                 Err(RequestError::Failed(error)) => {
-                    self.status = Some(TransientNotice::error(error).answering_request());
+                    self.status = Some(
+                        TransientNotice::failure(
+                            format!(
+                                "Couldn't add the {} account on the device. Try again.",
+                                provider.label()
+                            ),
+                            error,
+                        )
+                        .answering_request(),
+                    );
                     Task::none()
                 }
             },
@@ -1423,9 +1432,10 @@ impl Cagents {
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
                         self.status = Some(
-                            TransientNotice::error(format!(
-                                "The device accounts could not be read: {error}"
-                            ))
+                            TransientNotice::failure(
+                                "Couldn't read the device's accounts. Try again.",
+                                error,
+                            )
                             .answering_request_if(requested),
                         );
                         return Task::none();
@@ -1472,7 +1482,13 @@ impl Cagents {
                 let recipe = match result {
                     Ok(recipe) => recipe,
                     Err(error) => {
-                        self.status = Some(TransientNotice::error(error).answering_request());
+                        self.status = Some(
+                            TransientNotice::failure(
+                                "Couldn't prepare the sign-in on the device. Try again.",
+                                error,
+                            )
+                            .answering_request(),
+                        );
                         return Task::none();
                     }
                 };
@@ -1541,9 +1557,12 @@ impl Cagents {
                         self.recover_logins();
                     }
                     Err(error) if current_discovery => {
-                        self.status = Some(TransientNotice::error(format!(
-                            "Your added accounts could not be read: {error}"
-                        )));
+                        let message = if self.account_ui.registry_ready {
+                            "Couldn't read your added accounts, so the list may be out of date."
+                        } else {
+                            "Couldn't read your added accounts, so they aren't listed yet."
+                        };
+                        self.status = Some(TransientNotice::failure(message, error));
                     }
                     Err(_) => {}
                 }
@@ -1882,9 +1901,10 @@ impl Cagents {
                         )));
                     }
                     Err(RequestError::Failed(error)) => {
-                        let notice = TransientNotice::error(format!(
-                            "The change to your accounts could not be saved: {error}"
-                        ));
+                        let notice = TransientNotice::failure(
+                            "Couldn't save the change to your accounts. Try again.",
+                            error,
+                        );
                         self.status = Some(match origin {
                             RegistrySaveOrigin::Requested => notice.answering_request(),
                             RegistrySaveOrigin::Background => notice,
@@ -2084,9 +2104,10 @@ impl Cagents {
                     Ok(()) => Task::batch([self.retire_offstrip_card(card), self.check_logins()]),
                     Err(error) => {
                         self.status = Some(
-                            TransientNotice::error(format!(
-                                "The sign-in could not be stopped: {error}"
-                            ))
+                            TransientNotice::failure(
+                                "Couldn't stop the sign-in. Try again.",
+                                error,
+                            )
                             .answering_request_if(requested),
                         );
                         Task::none()
@@ -2302,9 +2323,10 @@ impl Cagents {
                         // wrong. A clean removal withdraws what an earlier
                         // attempt said.
                         left_behind.map(|error| {
-                            TransientNotice::error(format!(
-                                "The account could not be removed completely: {error}"
-                            ))
+                            TransientNotice::failure(
+                                "The account was removed, but some of its files were left behind.",
+                                error,
+                            )
                         })
                     }
                     // Refused before anything was admitted, so the account
@@ -2316,10 +2338,13 @@ impl Cagents {
                     ))),
                     // Nothing came back to say what changed, so the account
                     // stays as last listed.
-                    Err(RequestError::Failed(error)) => Some(TransientNotice::error(format!(
-                        "{} could not be removed: {error}",
-                        name.as_deref().unwrap_or("The account")
-                    ))),
+                    Err(RequestError::Failed(error)) => Some(TransientNotice::failure(
+                        format!(
+                            "Couldn't remove {}. Try again.",
+                            name.as_deref().unwrap_or("the account")
+                        ),
+                        error,
+                    )),
                 };
                 match notice {
                     Some(notice) => self.status = Some(notice.with_key(key).answering_request()),
@@ -3173,11 +3198,14 @@ impl Cagents {
         let (key, home, program, search_path) = match result {
             Ok(ready) => ready,
             Err(error) => {
-                let notice = TransientNotice::error(format!(
-                    "{} {} account could not be added: {error}",
-                    article(provider, true),
-                    provider.label()
-                ))
+                let notice = TransientNotice::failure(
+                    format!(
+                        "Couldn't add {} {} account. Try again.",
+                        article(provider, false),
+                        provider.label()
+                    ),
+                    error,
+                )
                 .answering_request();
                 self.account_home_failed(source, notice);
                 return Task::none();

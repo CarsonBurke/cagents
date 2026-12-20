@@ -1186,9 +1186,12 @@ impl Cagents {
                         // The updater may have timed out and retained this
                         // usable recovery window while closing its pipe.
                         self.startup_report_failed();
-                        self.status = Some(TransientNotice::warning(format!(
-                            "The updater could not verify this window's recovery: {error}. Your chats and drafts remain available; verify them and save before updating again."
-                        )));
+                        self.status = Some(
+                            TransientNotice::warning(
+                                "The updater couldn't confirm this window recovered. Your chats and drafts are still here: check them and save before updating again.",
+                            )
+                            .with_cause(error),
+                        );
                         return Task::none();
                     }
                     iced::exit()
@@ -1222,9 +1225,10 @@ impl Cagents {
                     self.acknowledge_settings_save(saved);
                 }
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "Could not open a new window: {error}"
-                    )));
+                    self.status = Some(TransientNotice::failure(
+                        "Couldn't open a new window. Try again.",
+                        error,
+                    ));
                 }
                 Task::none()
             }
@@ -1283,9 +1287,15 @@ impl Cagents {
                         self.acknowledge_settings_save(saved);
                     }
                     Err(error) if generation >= self.settings_persistence.ack_generation => {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "Could not save settings: {error}"
-                        )));
+                        let message = if self.settings_path.is_none() {
+                            "Couldn't find where to keep your settings, so changes won't be saved."
+                        } else if self.settings_write_blocked {
+                            // Nothing saves until the unreadable file is replaced.
+                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+                        } else {
+                            "Couldn't save your settings. Change the setting again to retry."
+                        };
+                        self.status = Some(TransientNotice::warning(message).with_cause(&error));
                         self.settings_ui.save_error = Some(error);
                     }
                     Err(_) => {}
@@ -1861,9 +1871,12 @@ impl Cagents {
             Message::WindowViewSaved(result) => {
                 projection = Projection::Unchanged;
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "Could not save the window view: {error}"
-                    )));
+                    self.status = Some(
+                        TransientNotice::warning(
+                            "Couldn't save the window's layout, so it may not reopen as it is now.",
+                        )
+                        .with_cause(error),
+                    );
                 }
                 Task::none()
             }
@@ -2012,9 +2025,10 @@ impl Cagents {
             Message::OpenTerminalOutput(intent) => intent.open(self),
             Message::ExternalLinkOpened(result) => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "could not open link in the system browser: {error}"
-                    )));
+                    self.status = Some(TransientNotice::failure(
+                        "Couldn't open the link in your web browser.",
+                        error,
+                    ));
                 }
                 Task::none()
             }
@@ -2034,9 +2048,10 @@ impl Cagents {
                     ),
                     Err(error) => self.report_file_open(
                         in_dialog,
-                        TransientNotice::error(format!(
-                            "Couldn't open {name} in its default app: {error}"
-                        )),
+                        TransientNotice::failure(
+                            format!("Couldn't open {name} in its default app."),
+                            error,
+                        ),
                     ),
                 }
                 Task::none()

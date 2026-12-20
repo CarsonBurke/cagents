@@ -1375,9 +1375,7 @@ impl Cagents {
             _ => super::worktree_ui::project_main_checkout(project),
         };
         if let Err(error) = self.worktree_protections.protect_next(&directory) {
-            self.status = Some(TransientNotice::warning(format!(
-                "Cannot open this worktree yet: {error}"
-            )));
+            self.status = Some(super::worktree_ui::worktree_hold_notice(error));
             return None;
         }
         Some(())
