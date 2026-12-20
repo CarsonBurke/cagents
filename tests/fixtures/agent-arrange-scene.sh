@@ -1,7 +1,8 @@
 #!/bin/bash
 # A project with three channels, one of them showing three editor panes, which
-# the CLI then arranges: a pane moved to the front of its strip and narrowed
-# to half the strip beside two quarter-width panes, and a channel moved to the top of its project's sidebar list.
+# the CLI then arranges: a pane moved to the front of its strip at half its
+# width beside two quarter-width panes, and a channel moved to the top of its
+# project's sidebar list.
 #
 # Run from a checkout on the build host, with CAGENTS_EVIDENCE_TASK naming a
 # scripts/native-evidence task (see "Native evidence" in docs/development.md),
