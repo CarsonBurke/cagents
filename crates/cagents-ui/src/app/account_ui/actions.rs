@@ -1411,7 +1411,7 @@ impl Cagents {
                     self.status = Some(
                         TransientNotice::failure(
                             format!(
-                                "The device couldn't add the {} account. Try again.",
+                                "Couldn't add the {} account on the device. Try again.",
                                 provider.label()
                             ),
                             error,
@@ -1484,7 +1484,7 @@ impl Cagents {
                     Err(error) => {
                         self.status = Some(
                             TransientNotice::failure(
-                                "The device couldn't prepare the sign-in. Try again.",
+                                "Couldn't prepare the sign-in on the device. Try again.",
                                 error,
                             )
                             .answering_request(),
@@ -1557,10 +1557,12 @@ impl Cagents {
                         self.recover_logins();
                     }
                     Err(error) if current_discovery => {
-                        self.status = Some(TransientNotice::failure(
-                            "Couldn't read your added accounts, so the list may be out of date.",
-                            error,
-                        ));
+                        let message = if self.account_ui.registry_ready {
+                            "Couldn't read your added accounts, so the list may be out of date."
+                        } else {
+                            "Couldn't read your added accounts, so they aren't listed yet."
+                        };
+                        self.status = Some(TransientNotice::failure(message, error));
                     }
                     Err(_) => {}
                 }

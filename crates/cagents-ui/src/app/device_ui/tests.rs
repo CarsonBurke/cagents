@@ -2846,7 +2846,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     assert!(!app.device_ui.busy);
     assert_eq!(
         app.status.as_ref().map(|notice| notice.message.as_str()),
-        Some("Couldn't reach recreate-test to recreate reporting. Try again.")
+        Some("recreate-test didn't recreate reporting. Try again.")
     );
     assert_eq!(controls(&app), offered);
 

@@ -489,14 +489,8 @@ impl Cagents {
             })
             .collect();
         if let Some(report) = report {
-            let notice = TransientNotice::failure(
-                format!(
-                    "Couldn't {} in {}.",
-                    mutation_failure_verb(mutation.kind),
-                    display_path(&key.canonical_path)
-                ),
-                report,
-            );
+            let notice =
+                TransientNotice::error(format!("{}: {report}", display_path(&key.canonical_path)));
             self.status = Some(match notice_key {
                 Some(key) => notice.with_key(key),
                 None => notice,
@@ -984,20 +978,6 @@ pub(super) fn source_control_read(
     SourceControlRead::Changed(Box::new(
         SourceControlModel::build(key, &snapshot, tree).built_from(Arc::clone(&snapshot), digest),
     ))
-}
-
-/// What a failed Git change says it couldn't do, after "Couldn't".
-fn mutation_failure_verb(kind: MutationKind) -> &'static str {
-    match kind {
-        MutationKind::Stage => "stage the changes",
-        MutationKind::Unstage => "unstage the changes",
-        MutationKind::Discard => "discard the changes",
-        MutationKind::Commit => "commit",
-        MutationKind::Push => "push",
-        MutationKind::Abort => "abort the operation in progress",
-        MutationKind::Continue => "continue the operation in progress",
-        MutationKind::Skip => "skip this step",
-    }
 }
 
 #[cfg(test)]

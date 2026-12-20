@@ -3608,6 +3608,10 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     );
     // The daemon banner still speaks for a transport failure nobody asked for.
     assert!(notice.replaced_by(&DAEMON_OUTAGE));
+    // A message that already asks for a retry doesn't say it twice.
+    let notice = TransientNotice::failure("Couldn't load Work. Try again.", DAEMON_OUTAGE_ERROR);
+    assert_eq!(notice.details.as_deref(), Some(DAEMON_OUTAGE_ERROR));
+    assert!(notice.replaced_by(&DAEMON_OUTAGE));
 
     let notice = TransientNotice::warning("Local Git changes are checked once a minute.")
         .with_cause("inotify watch limit reached");
@@ -3633,6 +3637,7 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     let raw = "Permission denied (os error 13)";
 
     let mut app = context_inspector_test_app(false);
+    app.settings_write_blocked = false;
     drop(app.update(Message::SettingsSaved {
         generation: app.settings_persistence.ack_generation,
         result: Err(raw.to_owned()),
@@ -3645,6 +3650,19 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     assert_eq!(notice.details.as_deref(), Some(raw));
     // The settings page still shows its own reason.
     assert_eq!(app.settings_ui.save_error.as_deref(), Some(raw));
+
+    // Settings that couldn't be read aren't saved until they're reset, so
+    // changing the setting again wouldn't help.
+    let mut app = context_inspector_test_app(false);
+    app.settings_write_blocked = true;
+    drop(app.update(Message::SettingsSaved {
+        generation: app.settings_persistence.ack_generation,
+        result: Err(raw.to_owned()),
+    }));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Your settings couldn't be read, so changes aren't saved. Use Reset all settings to start over."
+    );
 
     let mut app = context_inspector_test_app(false);
     drop(app.update(Message::NewWindowOpened {

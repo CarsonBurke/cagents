@@ -171,6 +171,27 @@ async fn refresh_feed_bounded(
 }
 
 /// When the next background check is due after `failures` in a row.
+/// Why an update choice didn't take.
+#[derive(Debug, Clone)]
+pub enum ChoiceFailure {
+    /// The update moved on; its own sentence says how.
+    Superseded(String),
+    /// The choice never reached the update, so it can be made again.
+    Unsent(String),
+}
+
+impl ChoiceFailure {
+    fn notice(self) -> TransientNotice {
+        match self {
+            Self::Superseded(reason) => TransientNotice::warning(reason),
+            Self::Unsent(cause) => {
+                TransientNotice::warning("Couldn't send your update choice. Try again.")
+                    .with_cause(cause)
+            }
+        }
+    }
+}
+
 fn background_check_interval(failures: u32) -> Duration {
     if failures == 0 {
         return CHECK_INTERVAL;
@@ -232,7 +253,7 @@ pub enum Action {
     Decided {
         job: String,
         nonce: String,
-        result: Result<(), String>,
+        result: Result<(), ChoiceFailure>,
     },
     ConfirmApply(String),
     ConfirmInterrupt(String),
@@ -955,13 +976,13 @@ impl Cagents {
                 use crate::update::UpdateError;
                 decide(&id, &nonce).map_err(|error| match error {
                     UpdateError::DecisionExpired | UpdateError::DecisionAlreadySubmitted => {
-                        error.to_string()
+                        ChoiceFailure::Superseded(error.to_string())
                     }
-                    _ => format!("Could not send your update choice. {error}"),
+                    _ => ChoiceFailure::Unsent(error.to_string()),
                 })
             })
             .await
-            .map_err(|error| format!("Could not send your update choice. {error}"))
+            .map_err(|error| ChoiceFailure::Unsent(error.to_string()))
             .and_then(|result| result);
             Message::UpdateUi(Action::Decided {
                 job: expected_job,
@@ -2198,9 +2219,9 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if let Err(error) = result {
+                if let Err(failure) = result {
                     self.update_ui.submitted_confirmation = None;
-                    self.status = Some(TransientNotice::warning(error));
+                    self.status = Some(failure.notice());
                 }
                 self.apply_update_action(Action::Poll)
             }
@@ -2288,7 +2309,10 @@ impl Cagents {
                 match result {
                     Ok(job) => self.update_ui.job = Some(*job),
                     Err(error) => {
-                        self.status = Some(TransientNotice::error(error.clone()));
+                        self.status = Some(TransientNotice::failure(
+                            "Couldn't start the update. Try again.",
+                            &error,
+                        ));
                         self.update_ui.error = Some(error);
                     }
                 }

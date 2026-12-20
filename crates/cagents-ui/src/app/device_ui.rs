@@ -1386,8 +1386,8 @@ impl Cagents {
             Err(Unanswered::Unreached(error)) => {
                 self.status = Some(
                     TransientNotice::warning(format!(
-                        "Couldn't reach {} to recreate {name}. Try again.",
-                        device.unwrap_or("the device")
+                        "{} didn't recreate {name}. Try again.",
+                        device.unwrap_or("The device")
                     ))
                     .with_cause(error.trim()),
                 );

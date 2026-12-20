@@ -1287,12 +1287,13 @@ impl Cagents {
                         self.acknowledge_settings_save(saved);
                     }
                     Err(error) if generation >= self.settings_persistence.ack_generation => {
-                        self.status = Some(
-                            TransientNotice::warning(
-                                "Couldn't save your settings. Change the setting again to retry.",
-                            )
-                            .with_cause(&error),
-                        );
+                        let message = if self.settings_write_blocked {
+                            // Nothing saves until the unreadable file is replaced.
+                            "Your settings couldn't be read, so changes aren't saved. Use Reset all settings to start over."
+                        } else {
+                            "Couldn't save your settings. Change the setting again to retry."
+                        };
+                        self.status = Some(TransientNotice::warning(message).with_cause(&error));
                         self.settings_ui.save_error = Some(error);
                     }
                     Err(_) => {}
