@@ -3254,7 +3254,8 @@ pub(super) fn terminal_close_refusal(result: crate::terminal::ipc::TerminalClose
     match result {
         crate::terminal::ipc::TerminalCloseResult::Active => "it is still running".into(),
         crate::terminal::ipc::TerminalCloseResult::Closed
-        | crate::terminal::ipc::TerminalCloseResult::Unknown(_) => {
+        | crate::terminal::ipc::TerminalCloseResult::Unknown(_)
+        | crate::terminal::ipc::TerminalCloseResult::Unconfirmed { .. } => {
             tracing::warn!(?result, "a terminal close was not confirmed");
             "the app could not confirm that it stopped".into()
         }

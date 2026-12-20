@@ -146,7 +146,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // hold is raised while it runs, is the Close the refusal offers.
         R::ChatClose { chat_id } => Access::Close(Some(*chat_id)),
         R::CloseTerminalChecked { terminal_id, .. } => Access::Close(Some(*terminal_id)),
-        R::CloseTerminalSource { session, .. } => Access::Close(Some(session.id)),
+        R::CloseTerminalSource { session, .. }
+        | R::AbandonExitedTerminal { session, .. } => Access::Close(Some(session.id)),
         R::ChatCloseRetained { session } | R::BeginChatClose { session, .. } => Access::Close(Some(session.id)),
         R::Shutdown | R::ShutdownV1 { .. } => Access::Shutdown,
         R::ChatStart {

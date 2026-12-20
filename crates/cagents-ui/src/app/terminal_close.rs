@@ -78,6 +78,12 @@ pub(super) struct CloseIntent {
     /// Processes the person chose to leave running. Close passes over these
     /// and signals nothing.
     leave: Vec<UnreadableProcess>,
+    /// Lingering processes still occupying an exited root's session whose
+    /// membership Cagents couldn't prove (so it won't stop them).
+    lingering: Vec<crate::terminal::ipc::LostProcess>,
+    /// The terminal's root already exited with unconfirmed lingering processes;
+    /// "Close anyway" explicitly retires it without signalling them.
+    abandon_exited: bool,
     /// The close under way may stop what the terminal runs.
     allow_active: bool,
     /// The daemon couldn't be reached to say whether the terminal still runs,
@@ -95,18 +101,22 @@ impl CloseIntent {
     /// reporting why the pane was kept, or closing beside processes left
     /// running at the person's word.
     fn shows_dialog(&self) -> bool {
-        self.active || self.detail.is_some() || !self.leave.is_empty()
+        self.active || self.detail.is_some() || !self.leave.is_empty() || self.abandon_exited
     }
 
     /// What the dialog's title says it asks or reports.
     fn title(&self) -> String {
         if self.offers_leaving() {
-            leave_running_title(&self.unreadable)
+            if self.abandon_exited {
+                leave_lingering_title(&self.lingering)
+            } else {
+                leave_running_title(&self.unreadable)
+            }
         } else if self.detail.is_some() {
             "Pane kept".into()
         } else if self.unconfirmed {
             "Close a terminal that may be running?".into()
-        } else if self.active || self.leave.is_empty() {
+        } else if self.active || (self.leave.is_empty() && !self.abandon_exited) {
             // Close anyway can meet a terminal the daemon hosts after all,
             // which asks about its active processes as any Close does.
             "Close active processes?".into()
@@ -139,7 +149,7 @@ impl CloseIntent {
 
     /// The report can offer to close beside what it names.
     fn offers_leaving(&self) -> bool {
-        self.detail.is_some() && !self.unreadable.is_empty()
+        self.detail.is_some() && (!self.unreadable.is_empty() || self.abandon_exited)
     }
 
     /// What the dialog asks: whether to close beside processes left running
@@ -150,7 +160,7 @@ impl CloseIntent {
             dialog_ui::Question::LeaveTerminalProcessesRunning
         } else if self.detail.is_some() {
             dialog_ui::Question::TerminalPaneKept
-        } else if !self.active && !self.leave.is_empty() {
+        } else if !self.active && (!self.leave.is_empty() || self.abandon_exited) {
             dialog_ui::Question::LeaveTerminalProcessesRunning
         } else {
             dialog_ui::Question::CloseActiveTerminal
@@ -182,6 +192,12 @@ pub enum CloseOutcome {
     NotHostedWithBasis(super::shared_views::TerminalRemovalReceipt),
     /// Not proven gone, for the reason given. Nothing was sent to the terminal.
     Kept(KeptPane),
+    /// The daemon answered: the root exited, but lingering process membership
+    /// could not be proved, so nothing was signalled.
+    Unconfirmed {
+        reason: String,
+        processes: Vec<crate::terminal::ipc::LostProcess>,
+    },
     Unreachable(String),
 }
 
@@ -194,6 +210,11 @@ pub enum CompletedCloseOutcome {
     Kept {
         proof: HostSessionProof,
         kept: KeptPane,
+    },
+    Unconfirmed {
+        proof: HostSessionProof,
+        reason: String,
+        processes: Vec<crate::terminal::ipc::LostProcess>,
     },
     SourceChanged,
 }
@@ -1001,6 +1022,8 @@ impl Cagents {
                 pending: false,
                 unreadable: Vec::new(),
                 leave: Vec::new(),
+                lingering: Vec::new(),
+                abandon_exited: false,
                 allow_active: false,
                 // Cagents lost contact with its daemon, so it may still be
                 // running: Close asks, then closes the pane and stops it once
@@ -1106,6 +1129,14 @@ impl Cagents {
                 self.bring_back_closing_pane(card);
                 self.ask_completed_terminal_close(card, session, proof, Some(kept))
             }
+            Ok(CompletedCloseOutcome::Unconfirmed {
+                proof,
+                reason,
+                processes,
+            }) => {
+                self.bring_back_closing_pane(card);
+                self.ask_unconfirmed_exited_terminal_close(card, session, proof, reason, processes)
+            }
             // This window can never prove it gone: the pane stays, saying
             // where it can be closed, rather than owe a release it can't make.
             Ok(CompletedCloseOutcome::Kept { kept, .. })
@@ -1159,6 +1190,42 @@ impl Cagents {
             detail,
             unreadable,
             leave: Vec::new(),
+            lingering: Vec::new(),
+            abandon_exited: false,
+            allow_active: false,
+            unconfirmed: false,
+            leaves_running: false,
+        });
+        self.core.set_keyboard_nav(false);
+        self.open_terminal_close_question()
+    }
+
+    fn ask_unconfirmed_exited_terminal_close(
+        &mut self,
+        card: CardId,
+        session: TerminalSession,
+        proof: HostSessionProof,
+        reason: String,
+        processes: Vec<crate::terminal::ipc::LostProcess>,
+    ) -> Task<Message> {
+        let detail = format_unconfirmed_exited_detail(&reason, &processes);
+        self.terminal_close_state.intent = Some(CloseIntent {
+            card,
+            terminal: session.id,
+            proof,
+            completed_source: Some(session),
+            saved_source: None,
+            probe_only: false,
+            generation: 0,
+            restore_card: self.workspace.focused(),
+            restore_keyboard_nav: self.core.keyboard_nav(),
+            pending: false,
+            active: false,
+            detail: Some(detail),
+            unreadable: Vec::new(),
+            leave: Vec::new(),
+            lingering: processes,
+            abandon_exited: true,
             allow_active: false,
             unconfirmed: false,
             leaves_running: false,
@@ -1575,7 +1642,11 @@ impl Cagents {
             return Task::none();
         };
         if !intent.pending && intent.offers_leaving() {
-            return self.close_leaving_unreadable();
+            return if intent.abandon_exited {
+                self.close_abandoning_exited()
+            } else {
+                self.close_leaving_unreadable()
+            };
         }
         if !intent.pending && intent.unconfirmed {
             return self.close_unconfirmed_terminal();
@@ -1611,6 +1682,18 @@ impl Cagents {
         self.start_terminal_close(!self.asks(QUESTION))
     }
 
+    /// "Close anyway" on an exited-root terminal whose lingering processes
+    /// couldn't be proved to belong to it. Retires the hosted terminal record
+    /// without signalling any lingering processes.
+    fn close_abandoning_exited(&mut self) -> Task<Message> {
+        let Some(intent) = self.terminal_close_state.intent.as_mut() else {
+            return Task::none();
+        };
+        intent.detail = None;
+        intent.active = false;
+        self.start_terminal_close(true)
+    }
+
     fn start_terminal_close(&mut self, allow_active: bool) -> Task<Message> {
         let Some(intent) = self.terminal_close_state.intent.as_ref() else {
             return Task::none();
@@ -1621,13 +1704,18 @@ impl Cagents {
         if !target_matches(intent, self.card_state(intent.card))
             && !exited_target_matches(intent, self.card_state(intent.card))
         {
-            self.terminal_close_state.intent.as_mut().unwrap().detail =
-                Some(TERMINAL_CHANGED_NOTHING_CLOSED.into());
+            let intent = self.terminal_close_state.intent.as_mut().unwrap();
+            intent.abandon_exited = false;
+            intent.lingering.clear();
+            intent.detail = Some(TERMINAL_CHANGED_NOTHING_CLOSED.into());
             self.core.set_keyboard_nav(false);
             return self.open_terminal_close_question();
         }
         if !self.terminal_close_state.attempts.insert(intent.terminal) {
-            self.terminal_close_state.intent.as_mut().unwrap().detail = Some(
+            let intent = self.terminal_close_state.intent.as_mut().unwrap();
+            intent.abandon_exited = false;
+            intent.lingering.clear();
+            intent.detail = Some(
                 "A close was already attempted, so the pane was kept until Cagents knows how it ended."
                     .into(),
             );
@@ -1756,24 +1844,36 @@ impl Cagents {
                 && match &outcome {
                     CloseOutcome::SourceChanged => self.source_changed_elsewhere(card),
                     CloseOutcome::Unreachable(_) => {
-                        intent.allow_active && (!intent.probe_only || unasked)
+                        !intent.abandon_exited
+                            && intent.allow_active
+                            && (!intent.probe_only || unasked)
                     }
                     CloseOutcome::Kept(kept) => {
-                        kept.unreadable.is_empty()
+                        !intent.abandon_exited
+                            && kept.unreadable.is_empty()
                             && super::daemon_recovery::never_provable_here(kept).is_none()
                             && intent.allow_active
                             && !intent.probe_only
                     }
-                    CloseOutcome::Stale => intent.allow_active && intent.completed_source.is_some(),
+                    CloseOutcome::Stale => {
+                        !intent.abandon_exited
+                            && intent.allow_active
+                            && intent.completed_source.is_some()
+                    }
                     _ => false,
                 }
         };
         // Unreachable before the person said it may stop what runs, or for
         // a terminal that may only be proved gone, as one whose connection
         // was lost: Close asks whether to close a terminal that may still be
-        // running.
-        let asks_unconfirmed =
-            identity_matches && matches!(outcome, CloseOutcome::Unreachable(_)) && !closes_anyway;
+        // running. A failed explicit abandon_exited reports honestly instead.
+        let asks_unconfirmed = {
+            let intent = self.terminal_close_state.intent.as_ref().unwrap();
+            identity_matches
+                && !intent.abandon_exited
+                && matches!(outcome, CloseOutcome::Unreachable(_))
+                && !closes_anyway
+        };
         // Only a pane that stays is said to have been kept.
         if receipt_refused && !closes_anyway {
             self.shared_removal_refused(card);
@@ -1875,6 +1975,8 @@ impl Cagents {
                 intent.restore_card = self.workspace.focused();
                 intent.restore_keyboard_nav = self.core.keyboard_nav();
                 intent.pending = false;
+                intent.abandon_exited = false;
+                intent.lingering.clear();
                 intent.active = true;
                 self.core.set_keyboard_nav(false);
                 self.open_terminal_close_question()
@@ -1896,6 +1998,16 @@ impl Cagents {
                     CloseOutcome::Kept(kept) => kept.unreadable.clone(),
                     _ => Vec::new(),
                 };
+                match &outcome {
+                    CloseOutcome::Unconfirmed { processes, .. } => {
+                        intent.abandon_exited = true;
+                        intent.lingering = processes.clone();
+                    }
+                    _ => {
+                        intent.abandon_exited = false;
+                        intent.lingering.clear();
+                    }
+                }
                 intent.detail = Some(match outcome {
                     CloseOutcome::NotHosted if starting => {
                         "This terminal is starting, so the pane was kept. Close it again when it finishes.".into()
@@ -1910,6 +2022,9 @@ impl Cagents {
                         TERMINAL_CHANGED.into()
                     }
                     CloseOutcome::Kept(kept) => kept.reason,
+                    CloseOutcome::Unconfirmed { reason, processes } => {
+                        format_unconfirmed_exited_detail(&reason, &processes)
+                    }
                     CloseOutcome::Unreachable(error) => {
                         tracing::warn!(%error, "terminal close was not confirmed");
                         "Cagents couldn't confirm this terminal closed, so it may still be running. The pane was kept and Cagents won't retry on its own. Try Close again in a moment. If this keeps happening, leave the pane in place.".into()
@@ -2049,6 +2164,62 @@ fn leave_running_title(processes: &[UnreadableProcess]) -> String {
     }
 }
 
+fn leave_lingering_title(processes: &[crate::terminal::ipc::LostProcess]) -> String {
+    match processes {
+        [] => "Close pane and leave lingering processes running?".into(),
+        [process] => {
+            let label = if process.name.is_empty() {
+                format!("PID {}", process.process.pid)
+            } else {
+                process.name.clone()
+            };
+            format!("Close pane and leave {label} running?")
+        }
+        _ => format!(
+            "Close pane and leave {} processes running?",
+            processes.len()
+        ),
+    }
+}
+
+fn format_unconfirmed_exited_detail(
+    reason: &str,
+    processes: &[crate::terminal::ipc::LostProcess],
+) -> String {
+    const LISTED_PROCESSES: usize = 5;
+    if processes.is_empty() {
+        tracing::warn!(%reason, "exited terminal cleanup remained unconfirmed with no listed processes");
+        return "This terminal's shell exited, but Cagents couldn't confirm that its background processes ended, so it won't stop them. Try closing again, or close the pane anyway to leave them running.".to_owned();
+    }
+    let mut lines = vec![
+        "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:".to_owned(),
+    ];
+    for process in processes.iter().take(LISTED_PROCESSES) {
+        let name = if process.name.is_empty() {
+            "process"
+        } else {
+            process.name.as_str()
+        };
+        if process.command.is_empty() || process.command == name {
+            lines.push(format!("- {name} (PID {})", process.process.pid));
+        } else {
+            lines.push(format!(
+                "- {name} (PID {}): {}",
+                process.process.pid, process.command
+            ));
+        }
+    }
+    if processes.len() > LISTED_PROCESSES {
+        lines.push(format!("- and {} more", processes.len() - LISTED_PROCESSES));
+    }
+    lines.push(String::new());
+    lines.push(
+        "End them yourself and close again, or close the pane anyway to leave them running."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
 /// Closing a terminal ends its processes, but the pane can be opened again:
 /// a routine question, unlike a report or Close anyway, which keep focus on
 /// keeping the pane.
@@ -2131,6 +2302,9 @@ fn source_close_outcome(
     match result {
         Ok(TerminalCloseResult::Closed) => CloseOutcome::Closed,
         Ok(TerminalCloseResult::Active) => CloseOutcome::Active,
+        Ok(TerminalCloseResult::Unconfirmed { reason, processes }) => {
+            CloseOutcome::Unconfirmed { reason, processes }
+        }
         Ok(TerminalCloseResult::Unknown(reason)) => CloseOutcome::Unreachable(reason),
         Err(error) if is_source_close_refusal(&error) => CloseOutcome::SourceChanged,
         Err(error)
@@ -2152,6 +2326,60 @@ fn revalidate_and_close(
     authority: &super::shared_views::TerminalCleanupAuthority,
     last_worker: Option<&crate::workspace_model::views::TerminalRemovalBasis>,
 ) -> CloseOutcome {
+    if intent.abandon_exited {
+        let run = || -> Result<CloseOutcome, String> {
+            let Some(source) = intent
+                .completed_source
+                .as_ref()
+                .or(intent.saved_source.as_ref())
+            else {
+                return Ok(CloseOutcome::Stale);
+            };
+            let mut client = match connect_for_terminal_close(endpoint) {
+                Ok(client) => client,
+                Err(error) => return Ok(error.outcome()),
+            };
+            if client.proof() != &intent.proof || !intent.proof.is_complete() {
+                return Ok(CloseOutcome::Stale);
+            }
+            let basis = match authority.read_basis(&mut client, source) {
+                Err(error) if is_source_close_refusal(&error) => {
+                    return Ok(CloseOutcome::SourceChanged);
+                }
+                result => result.map_err(|error| error.to_string())?,
+            };
+            if matches!(
+                basis,
+                crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
+            ) {
+                return Ok(
+                    match super::daemon_recovery::prove_not_hosted_for(
+                        endpoint,
+                        source,
+                        &intent.leave,
+                        authority,
+                    ) {
+                        Ok(basis) => CloseOutcome::NotHostedWithBasis(basis),
+                        Err(kept) => CloseOutcome::Kept(kept),
+                    },
+                );
+            }
+            if !authority.permits_resolved(&basis) {
+                return Ok(CloseOutcome::SourceChanged);
+            }
+            let shared = authority.capture().is_some() || authority.worker().is_some();
+            let result = client.abandon_exited_terminal(
+                source.clone(),
+                shared.then(|| basis.clone()),
+                authority.capture().cloned(),
+            );
+            Ok(match source_close_outcome(result) {
+                CloseOutcome::Closed => CloseOutcome::ClosedWithBasis(authority.receipt(basis)),
+                outcome => outcome,
+            })
+        };
+        return run().unwrap_or_else(CloseOutcome::Unreachable);
+    }
     if let Some(source) = &intent.completed_source {
         let run = || -> Result<CloseOutcome, String> {
             let mut client = match connect_for_terminal_close(endpoint) {
@@ -2324,6 +2552,13 @@ fn release_ended_terminal_with(
             authority.receipt(basis),
         )),
         TerminalCloseResult::Active => Ok(CompletedCloseOutcome::Active(client.proof().clone())),
+        TerminalCloseResult::Unconfirmed { reason, processes } => {
+            Ok(CompletedCloseOutcome::Unconfirmed {
+                proof: client.proof().clone(),
+                reason,
+                processes,
+            })
+        }
         TerminalCloseResult::Unknown(error) => Err(error),
     }
 }
@@ -2390,6 +2625,7 @@ pub(super) fn release_owed_terminal(
             Ok(CompletedCloseOutcome::Kept { kept, .. }) => {
                 kept_release_outcome(kept, !release.leave.is_empty())
             }
+            Ok(CompletedCloseOutcome::Unconfirmed { reason, .. }) => ReleaseOutcome::failed(reason),
             Err(error) => unreachable_release_outcome(error, daemon_answers(endpoint)),
         };
     };
@@ -2435,6 +2671,8 @@ pub(super) fn release_owed_terminal(
         detail: None,
         unreadable: Vec::new(),
         leave: release.leave.clone(),
+        lingering: Vec::new(),
+        abandon_exited: false,
         allow_active: release.allow_active,
         unconfirmed: false,
         leaves_running: false,
@@ -2463,6 +2701,7 @@ pub(super) fn release_owed_terminal(
         CloseOutcome::Kept(kept) => {
             kept_release_outcome(kept, release.probe_only || !release.leave.is_empty())
         }
+        CloseOutcome::Unconfirmed { reason, .. } => ReleaseOutcome::failed(reason),
         CloseOutcome::Unreachable(error) => {
             unreachable_release_outcome(error, daemon_answers(endpoint))
         }
@@ -2806,6 +3045,9 @@ pub(super) fn close_hosted_terminal(
                     .map(|outcome| match outcome {
                         TerminalCloseResult::Closed => CloseOutcome::Closed,
                         TerminalCloseResult::Active => CloseOutcome::Active,
+                        TerminalCloseResult::Unconfirmed { reason, processes } => {
+                            CloseOutcome::Unconfirmed { reason, processes }
+                        }
                         TerminalCloseResult::Unknown(error) => CloseOutcome::Unreachable(error),
                     });
             }
@@ -2819,6 +3061,9 @@ pub(super) fn close_hosted_terminal(
             {
                 TerminalCloseResult::Closed => CloseOutcome::Closed,
                 TerminalCloseResult::Active => CloseOutcome::Active,
+                TerminalCloseResult::Unconfirmed { reason, processes } => {
+                    CloseOutcome::Unconfirmed { reason, processes }
+                }
                 TerminalCloseResult::Unknown(detail) => CloseOutcome::Unreachable(detail),
             },
         )

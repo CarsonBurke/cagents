@@ -2566,18 +2566,20 @@ sys.exit(3)
         .unwrap()
         .terminal_removal_basis(&session)
         .unwrap();
-    let request = || ClientRequest::CloseTerminalSource {
+    let request = |allow_active| ClientRequest::CloseTerminalSource {
         session: session.clone(),
         basis: basis.clone(),
         completed_only: true,
-        allow_active: true,
+        allow_active,
         capture: None,
     };
-    let outcome = process_request(&host, 1, request()).unwrap().0;
+    // While the proved redirected job runs, allow_active = false asks and keeps
+    // both the job and its original terminal worker intact.
+    let outcome = process_request(&host, 1, request(false)).unwrap().0;
     assert!(matches!(
         outcome,
         ServerResponse::TerminalCloseChecked {
-            outcome: TerminalCloseResult::Unknown(_),
+            outcome: TerminalCloseResult::Active | TerminalCloseResult::Unconfirmed { .. },
             ..
         }
     ));
@@ -2590,7 +2592,7 @@ sys.exit(3)
 
     std::fs::write(directory.path().join("finish"), "").unwrap();
     crate::test_timing::eventually("the exact redirected job to exit", || job.exited().unwrap());
-    let outcome = retry_retirement_close(&host, request).0;
+    let outcome = retry_retirement_close(&host, || request(true)).0;
     assert!(matches!(
         outcome,
         ServerResponse::TerminalCloseChecked {

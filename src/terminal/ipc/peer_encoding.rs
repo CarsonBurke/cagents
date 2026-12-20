@@ -124,6 +124,11 @@ pub const NOT_RESUMED_NOTICES: u16 = 213;
 /// it is never sent one.
 pub const MERGED_WORKTREE_NOTICES: u16 = 315;
 
+/// The first protocol whose `TerminalCloseResult` carries `Unconfirmed` with
+/// the lingering process list and which accepts `ClientRequest::AbandonExitedTerminal`.
+/// Clients before it receive `TerminalCloseResult::Unknown(reason)` instead.
+pub const UNCONFIRMED_TERMINAL_CLEANUP: u16 = 317;
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;

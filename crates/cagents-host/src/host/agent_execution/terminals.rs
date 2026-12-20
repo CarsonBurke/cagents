@@ -250,6 +250,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // use only for a new terminal.
         R::CompletePendingTerminal { .. }
         | R::SpawnTerminalRetry { .. }
+        | R::AbandonExitedTerminal { .. }
         | R::ChatStart { .. }
         | R::ChatStartInPane { .. }
         | R::ChatResumeDirect { .. }

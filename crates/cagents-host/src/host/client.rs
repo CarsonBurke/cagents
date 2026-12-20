@@ -696,6 +696,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     | ClientRequest::CloseTerminalChecked { .. }
                     | ClientRequest::CloseTerminalSource { .. }
                     | ClientRequest::ReleaseCompletedTerminal { .. }
+                    | ClientRequest::AbandonExitedTerminal { .. }
                     | ClientRequest::ShutdownTerminal { .. }
                     | ClientRequest::ChatClose { .. }
                     | ClientRequest::ChatCloseRetained { .. }
@@ -913,6 +914,7 @@ pub(super) fn ensure_open(
                 | ClientRequest::ShutdownTerminal { .. }
                 | ClientRequest::CloseTerminalChecked { .. }
                 | ClientRequest::CloseTerminalSource { .. }
+                | ClientRequest::AbandonExitedTerminal { .. }
         )
     ) || (lifecycle.ordinary_exit_cleanup_failed() && request.is_some_and(exit_retry_request))
     {

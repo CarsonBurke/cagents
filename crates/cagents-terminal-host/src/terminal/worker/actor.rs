@@ -753,38 +753,48 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
-            if let Some(command) = close
-                && let Command::CloseChecked {
-                    allow_active,
-                    deadline,
-                    reply,
-                } = command
-            {
-                // A panicking observer/inspection cannot unwind this
-                // complete original owner out of its parked frame.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.checked_close(allow_active, deadline)
-                }))
-                .unwrap_or_else(|_| {
-                    super::super::ipc::TerminalCloseResult::Unknown(
-                        "Checked close panicked; original startup custody remains retained".into(),
-                    )
-                });
-                let closed = outcome == super::super::ipc::TerminalCloseResult::Closed;
-                if closed {
-                    // Only an explicit checked destructive close releases
-                    // unresolved replay. Ordinary shutdown/Drop does not.
-                    self.holder.prove_startup_cleanup();
-                    drop(self.reader.as_mut().and_then(|reader| reader.start.take()));
-                    self.published
-                        .startup_unresolved
-                        .store(false, Ordering::Release);
-                    self.published.request_shutdown();
-                    let _ = reply.send(outcome);
-                    self.run();
-                    return;
+            if let Some(command) = close {
+                match command {
+                    Command::CloseChecked {
+                        allow_active,
+                        deadline,
+                        reply,
+                    } => {
+                        // A panicking observer/inspection cannot unwind this
+                        // complete original owner out of its parked frame.
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.checked_close(allow_active, deadline)
+                            }))
+                            .unwrap_or_else(|_| {
+                                super::super::ipc::TerminalCloseResult::Unknown(
+                                "Checked close panicked; original startup custody remains retained"
+                                    .into(),
+                            )
+                            });
+                        let closed = outcome == super::super::ipc::TerminalCloseResult::Closed;
+                        if closed {
+                            // Only an explicit checked destructive close releases
+                            // unresolved replay. Ordinary shutdown/Drop does not.
+                            self.holder.prove_startup_cleanup();
+                            drop(self.reader.as_mut().and_then(|reader| reader.start.take()));
+                            self.published
+                                .startup_unresolved
+                                .store(false, Ordering::Release);
+                            self.published.request_shutdown();
+                            let _ = reply.send(outcome);
+                            self.run();
+                            return;
+                        }
+                        let _ = reply.send(outcome);
+                    }
+                    Command::AbandonExited { reply } => {
+                        let _ = reply.send(super::super::ipc::TerminalCloseResult::Unknown(
+                            "Terminal startup is unresolved".into(),
+                        ));
+                    }
+                    _ => {}
                 }
-                let _ = reply.send(outcome);
             }
             // The original reader remains unactivated. In particular, no raw
             // query can be parsed or answered before ownership is confirmed.
@@ -809,6 +819,11 @@ impl Worker {
         // A panic during teardown skips both publications and retains live
         // inventory rather than certifying unobserved cleanup.
         let completion = self.run_to_completion();
+        let unconfirmed_session = completion
+            .retained_holder
+            .as_ref()
+            .and_then(|retained| retained.natural_cleanup.as_ref())
+            .map(|cleanup| cleanup.child.pid());
         if let Some(retained) = completion.retained_holder {
             *published
                 .retained_holder
@@ -835,7 +850,20 @@ impl Worker {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .handoff = false;
-                TerminalCloseResult::Unknown("Terminal process cleanup remains unconfirmed".into())
+                if let Some(session) = unconfirmed_session {
+                    let processes = close_processes::inspect_session_processes(
+                        session,
+                        Instant::now() + Duration::from_secs(1),
+                    );
+                    TerminalCloseResult::Unconfirmed {
+                        reason: "Terminal process cleanup remains unconfirmed".into(),
+                        processes,
+                    }
+                } else {
+                    TerminalCloseResult::Unknown(
+                        "Terminal process cleanup remains unconfirmed".into(),
+                    )
+                }
             };
             let _ = close.reply.send(result);
         }
@@ -1603,6 +1631,12 @@ impl Worker {
                     self.natural_close = Some(NaturalClose { deadline, reply });
                 }
             },
+            Command::AbandonExited { reply } => {
+                let outcome = self.abandon_exited();
+                let close = outcome == super::super::ipc::TerminalCloseResult::Closed;
+                let _ = reply.send(outcome);
+                return close;
+            }
             Command::PrepareInputHandoff {
                 token,
                 resumed,
@@ -2971,12 +3005,45 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .handoff = false;
+            let processes = close_processes::inspect_session_processes(
+                self.child.pid(),
+                Instant::now() + Duration::from_secs(1),
+            );
             let _ = close
                 .reply
-                .send(super::super::ipc::TerminalCloseResult::Unknown(
-                    "Terminal process cleanup remains unconfirmed".into(),
-                ));
+                .send(super::super::ipc::TerminalCloseResult::Unconfirmed {
+                    reason: "Terminal process cleanup remains unconfirmed".into(),
+                    processes,
+                });
         }
+    }
+
+    /// Explicitly retires a terminal whose root already exited without
+    /// signalling any unproved lingering processes. Refuses (`Active`) if the
+    /// root is still running.
+    fn abandon_exited(&mut self) -> super::super::ipc::TerminalCloseResult {
+        use super::super::ipc::TerminalCloseResult;
+        if !self.child.exited_within(Duration::ZERO).unwrap_or(false) {
+            return TerminalCloseResult::Active;
+        }
+        {
+            let mut order = self
+                .published
+                .input_order
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if order.handoff && !order.cleanup_sealed {
+                return TerminalCloseResult::Unknown(
+                    "Terminal ownership is already changing".into(),
+                );
+            }
+            order.handoff = true;
+            order.cleanup_sealed = true;
+        }
+        self.checked_close_started = true;
+        self.checked_shutdown = true;
+        self.holder.prove_cleanup();
+        TerminalCloseResult::Closed
     }
 
     pub(super) fn begin_checked_close(

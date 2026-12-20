@@ -596,7 +596,12 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 316 appends `ServerMessage::CandidatesChanged`, which tells
 /// notification subscribers showing Candidates (or Worktrees links) to catch up
 /// when candidate records or daemon-refreshed Git/roster/PR observations change.
-pub const PROTOCOL_VERSION: u16 = 316;
+/// Version 317 appends `TerminalCloseResult::Unconfirmed` (naming unproved
+/// lingering processes after a terminal root exits) and
+/// `ClientRequest::AbandonExitedTerminal` (explicitly retiring an exited-root
+/// terminal without signalling unproved processes); see
+/// `UNCONFIRMED_TERMINAL_CLEANUP`.
+pub const PROTOCOL_VERSION: u16 = 317;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -657,14 +662,14 @@ pub use peer_encoding::{
     PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS,
     QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW,
     SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
-    WithoutTrailing, before_acp_reasoning_observations, before_agent_names, before_browser_agents,
-    before_choices_only, before_compaction_status, before_conversation_issues,
-    before_conversation_pull_request_files, before_conversation_taking, before_file_opens,
-    before_history_extents, before_image_refusal, before_kept_schedules, before_owned_schedules,
-    before_plan_turn, before_project_order, before_provider_parking, before_pull_request_reads,
-    before_queue_holds, before_reader_stop_attribution, before_resumed_pane_moves,
-    before_schedules, before_send_queued_now, before_side_questions,
+    UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    WORKTREE_HEAD_COMPARISON, WithoutTrailing, before_acp_reasoning_observations,
+    before_agent_names, before_browser_agents, before_choices_only, before_compaction_status,
+    before_conversation_issues, before_conversation_pull_request_files, before_conversation_taking,
+    before_file_opens, before_history_extents, before_image_refusal, before_kept_schedules,
+    before_owned_schedules, before_plan_turn, before_project_order, before_provider_parking,
+    before_pull_request_reads, before_queue_holds, before_reader_stop_attribution,
+    before_resumed_pane_moves, before_schedules, before_send_queued_now, before_side_questions,
     before_terminal_minimum_contrast, before_terminal_scheduled_runs,
     before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
 };
@@ -1358,6 +1363,17 @@ pub enum ClientRequest {
     /// could rename. Appended in [`FILE_OPENS`]; an older daemon cannot read
     /// it.
     OpenFile(crate::workspace_model::FileOpen),
+    /// Retires a hosted terminal whose root has already exited without
+    /// signalling any unproved lingering processes, after the person chose to
+    /// close the pane and leave them running. Appended in
+    /// [`UNCONFIRMED_TERMINAL_CLEANUP`]; an older daemon cannot read it.
+    AbandonExitedTerminal {
+        session: TerminalSession,
+        #[serde(default)]
+        basis: Option<crate::workspace_model::views::TerminalRemovalBasis>,
+        #[serde(default)]
+        capture: Option<crate::workspace_model::views::CapturedTerminalSource>,
+    },
 }
 
 impl ClientRequest {
@@ -1613,6 +1629,7 @@ pub enum ServerResponse {
     },
     TerminalCloseChecked {
         terminal_id: TerminalId,
+        #[serde(serialize_with = "TerminalCloseResult::serialize_for_peer")]
         outcome: TerminalCloseResult,
     },
     AgentActivity {

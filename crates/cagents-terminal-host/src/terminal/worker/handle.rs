@@ -1519,7 +1519,36 @@ impl TerminalHandle {
         if published.shutdown_requested.load(Ordering::Acquire) {
             return TerminalCloseResult::Unknown(unconfirmed());
         }
-        if wait_for_exited_family(&child, deadline, CleanupWait::StableCensus).is_err() {
+        let unconfirmed_with_processes = |child: &holder::HeldChild, reason: String| {
+            let processes = close_processes::inspect_session_processes(
+                child.pid(),
+                Instant::now() + Duration::from_secs(1),
+            );
+            TerminalCloseResult::Unconfirmed { reason, processes }
+        };
+        let session_status = child
+            .exited_within(Duration::ZERO)
+            .map_err(|error| format!("observe child exit: {error}"))
+            .and_then(|exited| {
+                if exited {
+                    close_processes::session_status(child.pid(), child.reaper(), deadline)
+                } else {
+                    Ok(SessionStatus::Live)
+                }
+            });
+        let live_jobs = match session_status {
+            Ok(SessionStatus::Empty) => false,
+            Ok(SessionStatus::Live) => true,
+            Ok(SessionStatus::Changing) => {
+                match wait_for_exited_family(&child, deadline, CleanupWait::StableCensus) {
+                    Ok(()) => false,
+                    Err(detail) if detail == "Terminal process cleanup remains unconfirmed" => true,
+                    Err(detail) => return TerminalCloseResult::Unknown(detail),
+                }
+            }
+            Err(detail) => return TerminalCloseResult::Unknown(detail),
+        };
+        if live_jobs {
             let fallback;
             let root = match child_identity.as_deref() {
                 Some(root) => root,
@@ -1528,7 +1557,7 @@ impl TerminalHandle {
                         fallback = root;
                         &fallback
                     }
-                    None => return TerminalCloseResult::Unknown(unconfirmed()),
+                    None => return unconfirmed_with_processes(&child, unconfirmed()),
                 },
             };
             let pinned = child.pinned_family_snapshot();
@@ -1539,34 +1568,100 @@ impl TerminalHandle {
                         return TerminalCloseResult::Active;
                     }
                     if let Err(detail) = family.kill(deadline) {
-                        return TerminalCloseResult::Unknown(detail);
+                        return unconfirmed_with_processes(&child, detail);
                     }
                     match family.wait_until(deadline) {
                         Ok(true) => {}
-                        Ok(false) => return TerminalCloseResult::Unknown(unconfirmed()),
-                        Err(detail) => return TerminalCloseResult::Unknown(detail),
+                        Ok(false) => return unconfirmed_with_processes(&child, unconfirmed()),
+                        Err(detail) => return unconfirmed_with_processes(&child, detail),
                     }
                     drop(family);
                     if let Err(detail) =
                         wait_for_exited_family(&child, deadline, CleanupWait::LiveJobs)
                     {
-                        return TerminalCloseResult::Unknown(detail);
+                        return unconfirmed_with_processes(&child, detail);
                     }
                 }
                 Ok(Some(_)) => {
                     if let Err(detail) =
                         wait_for_exited_family(&child, deadline, CleanupWait::LiveJobs)
                     {
-                        return TerminalCloseResult::Unknown(detail);
+                        return unconfirmed_with_processes(&child, detail);
                     }
                 }
-                Ok(None) => return TerminalCloseResult::Unknown(unconfirmed()),
+                Ok(None) => return unconfirmed_with_processes(&child, unconfirmed()),
                 Err(detail) => return TerminalCloseResult::Unknown(detail),
             }
         }
         match self.finalize_retained_cleanup() {
             Ok(()) => TerminalCloseResult::Closed,
             Err(detail) => TerminalCloseResult::Unknown(detail),
+        }
+    }
+
+    /// Explicitly retires an exited-root terminal (either a live-PTY worker
+    /// whose root exited or a retained `NaturalCleanup` holder) without
+    /// signalling any unproved lingering processes.
+    pub fn abandon_exited_terminal(
+        &self,
+        deadline: Instant,
+    ) -> super::super::ipc::TerminalCloseResult {
+        use super::super::ipc::TerminalCloseResult;
+        if self.is_completed() {
+            return match self.shutdown_until(Instant::now() + self.shutdown_join_budget()) {
+                Ok(()) => TerminalCloseResult::Closed,
+                Err(error) => TerminalCloseResult::Unknown(error.to_string()),
+            };
+        }
+        if !self.inner.published.frozen() {
+            let (reply, result) = crossbeam_channel::bounded(1);
+            match self.try_command(Command::AbandonExited { reply }) {
+                Ok(()) => {
+                    let outcome = result
+                        .recv_deadline(deadline + WORKER_REPLY_GUARD)
+                        .unwrap_or_else(|error| TerminalCloseResult::Unknown(error.to_string()));
+                    if outcome == TerminalCloseResult::Closed {
+                        self.request_shutdown();
+                        if !joins::wait_until(
+                            &self.inner.worker,
+                            Some(Instant::now() + self.shutdown_join_budget()),
+                            true,
+                        ) {
+                            return TerminalCloseResult::Unknown(
+                                "Terminal worker join remains unconfirmed; its original owner is retained"
+                                    .into(),
+                            );
+                        }
+                        return if self.is_completed() {
+                            TerminalCloseResult::Closed
+                        } else {
+                            TerminalCloseResult::Unknown(
+                                "Terminal process cleanup remains unconfirmed".into(),
+                            )
+                        };
+                    }
+                    if !matches!(outcome, TerminalCloseResult::Unknown(_))
+                        || !self.inner.published.frozen()
+                    {
+                        return outcome;
+                    }
+                }
+                Err(TerminalSendError::Closed) if self.inner.published.frozen() => {}
+                Err(error) => return TerminalCloseResult::Unknown(error.to_string()),
+            }
+        }
+        // Retained NaturalCleanup path: finalize without signalling lingering jobs.
+        if !joins::wait_until(&self.inner.worker, Some(deadline), false) {
+            return TerminalCloseResult::Unknown(
+                "Terminal worker teardown remains unconfirmed".into(),
+            );
+        }
+        if let Err(detail) = self.finalize_retained_cleanup() {
+            return TerminalCloseResult::Unknown(detail);
+        }
+        match self.shutdown_until(Instant::now() + self.shutdown_join_budget()) {
+            Ok(()) => TerminalCloseResult::Closed,
+            Err(error) => TerminalCloseResult::Unknown(error.to_string()),
         }
     }
 
@@ -1912,7 +2007,7 @@ impl TerminalHandle {
         }
         if matches!(
             command,
-            Command::Interrupt(_) | Command::CloseChecked { .. }
+            Command::Interrupt(_) | Command::CloseChecked { .. } | Command::AbandonExited { .. }
         ) && published.completed.load(Ordering::Acquire)
         {
             return Err(TerminalSendError::Closed);
@@ -1970,7 +2065,10 @@ impl TerminalHandle {
         if order.handoff && !order.cleanup_sealed {
             return Err(TerminalSendError::Closed);
         }
-        if matches!(command, Command::CloseChecked { .. }) {
+        if matches!(
+            command,
+            Command::CloseChecked { .. } | Command::AbandonExited { .. }
+        ) {
             let mut priority = published
                 .priority_close
                 .lock()
