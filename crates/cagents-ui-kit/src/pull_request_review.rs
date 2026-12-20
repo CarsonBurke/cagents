@@ -317,6 +317,9 @@ pub enum Action {
     },
     Refresh,
     RefreshIfDue(Instant),
+    /// Marks the pane owed past monotonic-clock sleep or disconnect recovery
+    /// and refreshes immediately if the host's GitHub budget admits it.
+    CatchUp,
     /// Back to the list, forgetting the target.
     Close,
     SelectFile(RepoPath),
@@ -470,6 +473,10 @@ struct BrowserRequest {
     /// pressed here can hurry; the cadence reads it once that lifts.
     paused: bool,
     last_refresh: Option<Instant>,
+    /// True after wake, reconnect, or a rate-limited read so the pane refreshes
+    /// as soon as the host's GitHub budget permits without waiting a full
+    /// monotonic cadence.
+    catch_up_owed: bool,
     /// The start time of the request that may confirm its returned rows.
     started_at: u64,
     /// What the in-flight request searches for; empty for the open list.
@@ -487,6 +494,7 @@ impl BrowserRequest {
         self.error = None;
         self.paused = false;
         self.last_refresh = Some(Instant::now());
+        self.catch_up_owed = false;
         self.started_at = browser_unix_ms();
         self.query = query;
         self.cancellation.clone()
@@ -496,6 +504,7 @@ impl BrowserRequest {
     fn cancel(&mut self) {
         self.cancellation.cancel();
         self.loading = false;
+        self.catch_up_owed = false;
     }
 
     /// Whether `generation` answers the request in flight.
@@ -505,9 +514,10 @@ impl BrowserRequest {
 
     fn due(&self, now: Instant) -> bool {
         !self.loading
-            && self
-                .last_refresh
-                .is_none_or(|last| now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL)
+            && (self.catch_up_owed
+                || self.last_refresh.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL
+                }))
     }
 }
 
@@ -662,6 +672,9 @@ pub struct State {
     /// before it without invalidating viewed mutations in flight.
     load_generation: u64,
     last_refresh: Option<Instant>,
+    /// True after wake, reconnect, or a rate-limited load so an open review
+    /// resumes as soon as the host's GitHub budget permits.
+    review_catch_up_owed: bool,
     cancellation: CancellationToken,
     viewed_cancellation: CancellationToken,
     // A mutation can settle before an older refresh returns. Keep those
@@ -909,6 +922,7 @@ impl State {
             generation: 0,
             load_generation: 0,
             last_refresh: None,
+            review_catch_up_owed: false,
             cancellation: CancellationToken::new(),
             viewed_cancellation: CancellationToken::new(),
             viewed_after_load: BTreeSet::new(),
@@ -970,6 +984,21 @@ impl State {
 
     pub fn source(&self) -> Option<&ReviewSource> {
         self.source.as_ref()
+    }
+
+    /// Marks the pane's open review and browser lists owed past monotonic
+    /// sleep or disconnect recovery without starting a read while hidden or
+    /// bypassing GitHub rate-limit pacing.
+    pub fn mark_catch_up(&mut self) {
+        if self.source.is_some() {
+            self.list_request.catch_up_owed = true;
+            if !self.browser_query.trim().is_empty() {
+                self.search_request.catch_up_owed = true;
+            }
+        }
+        if self.target.is_some() {
+            self.review_catch_up_owed = true;
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1296,35 +1325,7 @@ impl State {
             }
             Action::Discussion(action) => self.update_discussion(action),
             Action::SetSource(source) => self.set_source(source),
-            Action::BrowserFocused => {
-                if self.target.is_none()
-                    && self.source.as_ref().is_some_and(|source| {
-                        self.api
-                            .polling_ready(&source.repository.authority(), false)
-                    })
-                {
-                    // Only what the cadence would read by now, so leaving the
-                    // window briefly costs no reads.
-                    let now = Instant::now();
-                    let open = if self.list_request.due(now) {
-                        self.load_open_list(false)
-                    } else {
-                        ActionTask::none()
-                    };
-                    let search = if self.search_request.due(now) {
-                        self.load_search(false)
-                    } else {
-                        ActionTask::none()
-                    };
-                    ActionTask::batch([open, search])
-                } else if self.review_refresh_due(Instant::now()) {
-                    // Back to an open review that went stale while the window
-                    // was elsewhere: read it now rather than at the next tick.
-                    self.refresh_mode(false)
-                } else {
-                    ActionTask::none()
-                }
-            }
+            Action::BrowserFocused => self.refresh_if_due(Instant::now()),
             Action::LoadList => self.load_list(),
             Action::LoadMore => {
                 if self.browser_query.trim().is_empty() {
@@ -1481,6 +1482,13 @@ impl State {
                     }
                     Err(message) => {
                         self.pages.hidden_reread = false;
+                        if self.target.as_ref().is_some_and(|target| {
+                            self.api
+                                .polling_rate_limit(&target.repository.authority())
+                                .is_some()
+                        }) {
+                            self.review_catch_up_owed = true;
+                        }
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
                         } else {
@@ -1491,32 +1499,10 @@ impl State {
                 ActionTask::none()
             }
             Action::Refresh => self.refresh(),
-            Action::RefreshIfDue(now) => {
-                if self.target.is_none()
-                    && self.source.as_ref().is_some_and(|source| {
-                        self.api
-                            .polling_ready(&source.repository.authority(), false)
-                    })
-                {
-                    // Both lists refresh, so a row that closed leaves the
-                    // local matches as well as the search results.
-                    let open = if self.list_request.due(now) {
-                        self.load_open_list(false)
-                    } else {
-                        ActionTask::none()
-                    };
-                    let search = if self.search_request.due(now) {
-                        self.load_search(false)
-                    } else {
-                        ActionTask::none()
-                    };
-                    return ActionTask::batch([open, search]);
-                }
-                if self.review_refresh_due(now) {
-                    self.refresh_mode(false)
-                } else {
-                    ActionTask::none()
-                }
+            Action::RefreshIfDue(now) => self.refresh_if_due(now),
+            Action::CatchUp => {
+                self.mark_catch_up();
+                self.refresh_if_due(Instant::now())
             }
             Action::Close => self.close(),
             Action::SelectFile(path) => {
@@ -1770,6 +1756,7 @@ impl State {
         };
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
             self.list_request.paused = true;
+            self.list_request.catch_up_owed = true;
             if matches!(self.list, ListState::Ready(_)) {
                 self.list_request.error = Some(message);
             } else {
@@ -1818,6 +1805,7 @@ impl State {
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
             self.search_request.error = Some(message);
             self.search_request.paused = true;
+            self.search_request.catch_up_owed = true;
             return ActionTask::none();
         }
         let cursor = if append { next } else { None };
@@ -1844,6 +1832,13 @@ impl State {
             Ok(page) => page,
             Err(message) => {
                 self.list_request.paused = false;
+                if self.source.as_ref().is_some_and(|source| {
+                    self.api
+                        .polling_rate_limit(&source.repository.authority())
+                        .is_some()
+                }) {
+                    self.list_request.catch_up_owed = true;
+                }
                 if matches!(self.list, ListState::Ready(_)) {
                     self.list_request.error = Some(message);
                 } else {
@@ -1894,6 +1889,13 @@ impl State {
             Err(message) => {
                 self.search_request.error = Some(message);
                 self.search_request.paused = false;
+                if self.source.as_ref().is_some_and(|source| {
+                    self.api
+                        .polling_rate_limit(&source.repository.authority())
+                        .is_some()
+                }) {
+                    self.search_request.catch_up_owed = true;
+                }
                 return;
             }
         };
@@ -2053,6 +2055,7 @@ impl State {
         self.notice_survives_load = None;
         self.viewed_after_load.clear();
         self.last_refresh = None;
+        self.review_catch_up_owed = false;
         self.target = None;
         self.load = LoadState::Idle;
         self.refreshing = false;
@@ -2080,10 +2083,39 @@ impl State {
         self.refresh_mode(true)
     }
 
+    fn refresh_if_due(&mut self, now: Instant) -> ActionTask {
+        if self.target.is_none()
+            && self.source.as_ref().is_some_and(|source| {
+                self.api
+                    .polling_ready(&source.repository.authority(), false)
+            })
+        {
+            // Both lists refresh, so a row that closed leaves the
+            // local matches as well as the search results.
+            let open = if self.list_request.due(now) {
+                self.load_open_list(false)
+            } else {
+                ActionTask::none()
+            };
+            let search = if self.search_request.due(now) {
+                self.load_search(false)
+            } else {
+                ActionTask::none()
+            };
+            return ActionTask::batch([open, search]);
+        }
+        if self.review_refresh_due(now) {
+            self.refresh_mode(false)
+        } else {
+            ActionTask::none()
+        }
+    }
+
     /// Whether the open review is due its automatic read at `now`: idle,
     /// allowed by the host's shared GitHub pacing, and last read at least
-    /// [`REVIEW_REFRESH_INTERVAL`] ago. The cadence and a return to the
-    /// review both ask, so neither reads it more often than the other would.
+    /// [`REVIEW_REFRESH_INTERVAL`] ago (or owed after wake, reconnect, or a
+    /// rate-limited read). The cadence and a return to the review both ask,
+    /// so neither reads it more often than the other would.
     fn review_refresh_due(&self, now: Instant) -> bool {
         // The previous read's reread of hidden marks goes first.
         let rereading_hidden =
@@ -2093,9 +2125,11 @@ impl State {
                 self.api
                     .polling_ready(&target.repository.authority(), false)
             })
-            && self
-                .last_refresh
-                .is_some_and(|last| now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL)
+            && ((self.review_catch_up_owed
+                && matches!(self.load, LoadState::Ready | LoadState::Failed(_)))
+                || self.last_refresh.is_some_and(|last| {
+                    now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL
+                }))
     }
 
     /// Reads the review again behind a notice saying it changed, so the
@@ -2134,6 +2168,9 @@ impl State {
                 .as_ref()
                 .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
                 .map(|limit| limit.to_string());
+            if notice.is_some() {
+                self.review_catch_up_owed = true;
+            }
             match (&mut self.load, notice) {
                 (LoadState::Failed(message), Some(notice)) => *message = notice,
                 (_, notice) => self.notice = notice,
@@ -2155,6 +2192,7 @@ impl State {
             return ActionTask::none();
         };
         self.last_refresh = Some(Instant::now());
+        self.review_catch_up_owed = false;
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pages.hidden_reread = true;
         self.viewed_after_load.clear();

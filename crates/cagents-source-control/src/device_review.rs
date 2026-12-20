@@ -62,6 +62,13 @@ pub struct DeviceReview {
     transport: Transport,
 }
 
+/// The polling budget scope for a remote device's GitHub calls, shared by
+/// its sidebar reads and its pull-request review panes so a rate limit or
+/// outage met by either pauses only that device.
+pub fn device_polling_scope(device: Option<&str>) -> String {
+    format!("device:{}", device.unwrap_or_default())
+}
+
 impl DeviceReview {
     /// For the checkout at `worktree` on the window's device.
     pub fn new(worktree: PathBuf) -> Self {
@@ -75,7 +82,7 @@ impl DeviceReview {
     /// For `worktree` on `device`, reached through `transport`.
     pub fn with_transport(worktree: PathBuf, device: Option<String>, transport: Transport) -> Self {
         Self {
-            scope: format!("device:{}", device.as_deref().unwrap_or_default()),
+            scope: device_polling_scope(device.as_deref()),
             worktree,
             device,
             transport,
@@ -121,10 +128,14 @@ impl DeviceReview {
             operation,
         };
         let answer = self.answer(request);
-        if let Some((host, resource)) = &budget
-            && let Some(limit) = rate_limit(&answer)
-        {
-            self.paced(|| polling::pause(host, limit.with_resource(resource)));
+        if let Some((host, resource)) = &budget {
+            if let Some(limit) = rate_limit(&answer) {
+                self.paced(|| polling::pause(host, limit.with_resource(resource)));
+            } else if is_transient_failure(&answer) {
+                self.paced(|| polling::failed_scoped(host));
+            } else if answer.is_ok() {
+                self.paced(|| polling::succeeded(host));
+            }
         }
         answer
     }
@@ -196,6 +207,26 @@ impl DeviceReview {
 }
 
 const UNEXPECTED: &str = "The device answered the review with something else";
+
+fn failure_is_transient(failure: &ReviewFailure) -> bool {
+    match failure {
+        ReviewFailure::Failed(_) => true,
+        ReviewFailure::Process(failure) => {
+            failure.kind != cagents::process::ProcessFailureKind::Cancelled
+        }
+        _ => false,
+    }
+}
+
+fn is_transient_failure(answer: &Result<ReviewAnswer, ReviewFailure>) -> bool {
+    match answer {
+        Err(failure) => failure_is_transient(failure),
+        Ok(ReviewAnswer::Viewed(changes)) => changes
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, Err(failure) if failure_is_transient(failure))),
+        _ => false,
+    }
+}
 
 fn rate_limit(answer: &Result<ReviewAnswer, ReviewFailure>) -> Option<RateLimit> {
     match answer {

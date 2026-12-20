@@ -137,7 +137,11 @@ impl Cagents {
             .live_panes
             .take_health_recovery(self.notification_ui.has_bound_host(), Instant::now())
         {
-            self.live_panes_owed()
+            let mut tasks = vec![self.live_panes_owed()];
+            if crate::device::is_remote() {
+                tasks.push(self.device_daemon_returned_pull_requests());
+            }
+            Task::batch(tasks)
         } else {
             Task::none()
         }
@@ -147,7 +151,11 @@ impl Cagents {
     /// host after an outage or disconnect.
     pub(super) fn live_panes_host_bound(&mut self) -> Task<Message> {
         if self.live_panes.take_host_bound_recovery() {
-            self.live_panes_owed()
+            let mut tasks = vec![self.live_panes_owed()];
+            if crate::device::is_remote() {
+                tasks.push(self.device_daemon_returned_pull_requests());
+            }
+            Task::batch(tasks)
         } else {
             Task::none()
         }

@@ -57,6 +57,10 @@ impl Cagents {
             || !self.terminal_close_state.uncertain_proofs.is_empty()
             || self.terminal_releases_owed()
             || self.live_panes_active()
+            || self
+                .cards
+                .values()
+                .any(|runtime| matches!(runtime, CardRuntime::PullRequests(_)))
         {
             Subscription::run(wakes).map(Message::ComputerWoke)
         } else {
@@ -83,6 +87,7 @@ impl Cagents {
             // Their timers stopped with the computer, so a read due a
             // minute after it slept would still be a minute away.
             self.live_panes_owed(),
+            self.catch_up_pull_requests(None),
         ])
     }
 }

@@ -88,10 +88,13 @@ impl Cagents {
                 repository: repository.clone(),
                 worktree: pane.repository.clone(),
             });
-        let reason = pane
-            .project(&self.sidebar_model)
-            .and_then(|id| self.repository_load.github_availability.get(&id))
-            .map(GitHubAvailability::guidance);
+        let reason = pane.project(&self.sidebar_model).and_then(|id| {
+            self.repository_load
+                .github_availability
+                .get(&id)
+                .map(GitHubAvailability::guidance)
+                .or_else(|| self.device_outdated_reason(id))
+        });
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
             pane.review.set_unavailable_reason(reason);
             pane.review.set_unavailable_link(None);

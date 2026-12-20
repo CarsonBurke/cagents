@@ -1068,6 +1068,46 @@ impl Cagents {
         Some(Task::batch(tasks))
     }
 
+    /// Catches up pull request panes after computer sleep or device reconnect:
+    /// visible panes refresh immediately if their host's GitHub budget admits
+    /// it, while hidden or unfocused panes mark themselves owed so they read as
+    /// soon as they return to view (never bypassing active rate-limit pauses).
+    pub(super) fn catch_up_pull_requests(&mut self, project: Option<ProjectId>) -> Task<Message> {
+        let can_read = self.refresh_ui.watching()
+            && !self.modal_is_open()
+            && !self.window_exit.update_prepared;
+        let mut visible = Vec::new();
+        let mut hidden = Vec::new();
+        for (&card, runtime) in &self.cards {
+            let CardRuntime::PullRequests(pane) = runtime else {
+                continue;
+            };
+            if let Some(project_id) = project
+                && pane.project(&self.sidebar_model) != Some(project_id)
+            {
+                continue;
+            }
+            if can_read && self.workspace.visibility(card) == Some(VisibilityClass::Visible) {
+                visible.push(card);
+            } else {
+                hidden.push(card);
+            }
+        }
+        for card in hidden {
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+                pane.review.mark_catch_up();
+            }
+        }
+        Task::batch(
+            visible
+                .into_iter()
+                .map(|card| {
+                    self.apply_pull_request_review(card, pull_request_review::Action::CatchUp)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// Asks each pull request list and review on screen whether it is due a
     /// read: at once on a return to the window, otherwise on their cadence.
     /// Each answers through the host's shared GitHub pacing.

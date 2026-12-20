@@ -410,3 +410,139 @@ fn a_typed_rate_limit_in_a_batch_pauses_the_device() {
     assert!(!device.polling_ready(host, false));
     assert!(polling::ready(host, false));
 }
+
+#[test]
+fn a_transient_device_failure_backs_off_in_its_own_scope_and_recovers_on_success() {
+    let host = "device-transient-backoff-test.invalid";
+    let key = PullRequestKey::new(GitHubRepoKey::new(host, None, "o", "r").unwrap(), 9).unwrap();
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let failing = DeviceReview::with_transport(
+        "/srv/demo".into(),
+        Some("backoff-studio".into()),
+        Arc::new({
+            let mode = Arc::clone(&mode);
+            move |_| match mode.load(std::sync::atomic::Ordering::SeqCst) {
+                // 0: transient transport loss
+                0 => Err("ssh connection dropped".into()),
+                // 1: cancelled process (must not trigger backoff)
+                1 => Ok(RepositoryReply::Review(Err(ReviewFailure::Process(
+                    cagents::process::process_failure(
+                        &cagents::process::CommandSpec::new("gh"),
+                        ProcessFailureKind::Cancelled,
+                        "cancelled",
+                        false,
+                    ),
+                )))),
+                // 2: refusal (must not trigger backoff)
+                2 => Ok(RepositoryReply::Review(Err(ReviewFailure::Refused(
+                    "bad cursor".into(),
+                )))),
+                // 3: non-cancelled process failure (triggers backoff)
+                3 => Ok(RepositoryReply::Review(Err(ReviewFailure::Process(
+                    cagents::process::process_failure(
+                        &cagents::process::CommandSpec::new("gh"),
+                        ProcessFailureKind::Io,
+                        "tls handshake failed",
+                        true,
+                    ),
+                )))),
+                // 4: Viewed batch with a transient item failure (triggers backoff, does not call succeeded)
+                4 => Ok(RepositoryReply::Review(Ok(ReviewAnswer::Viewed(vec![(
+                    "a.rs".into(),
+                    Err(ReviewFailure::Failed("connection reset".into())),
+                )])))),
+                // 5: success (clears transient backoff)
+                _ => Ok(RepositoryReply::Review(Ok(ReviewAnswer::PullRequestPage(
+                    PullRequestPage {
+                        pull_requests: Vec::new(),
+                        next_cursor: None,
+                    },
+                )))),
+            }
+        }),
+    );
+    let other = DeviceReview::with_transport(
+        "/srv/demo".into(),
+        Some("other-backoff-studio".into()),
+        Arc::new(|_| unreachable!()),
+    );
+    let cancellation = CancellationToken::new();
+
+    // Cancelled and refused failures do not trigger host backoff.
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        failing
+            .pull_request_page(&key.repository, None, &cancellation)
+            .is_err()
+    );
+    assert!(failing.polling_ready(host, false));
+
+    mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        failing
+            .pull_request_page(&key.repository, None, &cancellation)
+            .is_err()
+    );
+    assert!(failing.polling_ready(host, false));
+
+    // A transient transport failure backs off automatic polls only in this
+    // device's scope while keeping manual Try again and other scopes ready.
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        failing
+            .pull_request_page(&key.repository, None, &cancellation)
+            .is_err()
+    );
+    assert!(!failing.polling_ready(host, false));
+    assert!(
+        failing.polling_ready(host, true),
+        "manual Try again stays allowed"
+    );
+    assert!(failing.polling_rate_limit(host).is_none());
+    assert!(polling::ready(host, false));
+    assert!(other.polling_ready(host, false));
+
+    // A subsequent successful read clears transient backoff.
+    mode.store(5, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        failing
+            .pull_request_page(&key.repository, None, &cancellation)
+            .is_ok()
+    );
+    assert!(failing.polling_ready(host, false));
+
+    // Non-cancelled Process failure also triggers scoped backoff.
+    mode.store(3, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        failing
+            .pull_request_page(&key.repository, None, &cancellation)
+            .is_err()
+    );
+    assert!(!failing.polling_ready(host, false));
+    assert!(polling::ready(host, false));
+
+    // Clear with success, then verify a Viewed batch containing a transient
+    // failure triggers backoff rather than calling succeeded().
+    mode.store(5, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        failing
+            .pull_request_page(&key.repository, None, &cancellation)
+            .is_ok()
+    );
+    assert!(failing.polling_ready(host, false));
+
+    mode.store(4, std::sync::atomic::Ordering::SeqCst);
+    let outcomes = failing.set_files_viewed(
+        &key.repository,
+        "PR_1",
+        &["a.rs".into()],
+        true,
+        &cancellation,
+    );
+    assert!(outcomes[0].1.is_err());
+    assert!(
+        !failing.polling_ready(host, false),
+        "transient failure inside Viewed batch must back off, not clear backoff"
+    );
+    assert!(polling::ready(host, false));
+}

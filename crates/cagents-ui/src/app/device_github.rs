@@ -60,6 +60,62 @@ impl State {
 }
 
 impl Cagents {
+    /// The polling budget scope shared by this device window's sidebar GitHub
+    /// reads and pull-request review panes.
+    pub(super) fn device_polling_scope() -> String {
+        cagents_source_control::device_polling_scope(
+            crate::device::selected().map(|device| device.name.as_str()),
+        )
+    }
+
+    /// The GitHub host (authority) last established for a device project,
+    /// preserved across transient failures and rate limits via
+    /// `review_repositories`.
+    pub(super) fn device_github_host(&self, project_id: ProjectId) -> Option<String> {
+        self.repository_load
+            .github_availability
+            .get(&project_id)
+            .and_then(GitHubAvailability::repository_key)
+            .or_else(|| self.repository_load.review_repositories.get(&project_id))
+            .map(GitHubRepoKey::authority)
+    }
+
+    /// Outdated-device guidance recorded for `project_id`, if the device
+    /// predates repository GitHub requests.
+    pub(super) fn device_outdated_reason(&self, project_id: ProjectId) -> Option<String> {
+        self.device_github
+            .projects
+            .get(&project_id)
+            .and_then(|state| state.outdated.as_ref())
+            .map(|(reason, _)| reason.clone())
+    }
+
+    /// Lifts transient transport failure backoff on the current device's
+    /// polling scope (preserving active GitHub rate limits) and catches up
+    /// pull-request panes when the remote daemon returns after an outage.
+    pub(super) fn device_daemon_returned_pull_requests(&mut self) -> Task<Message> {
+        let scope = Self::device_polling_scope();
+        let mut hosts = std::collections::HashSet::new();
+        for project in &self.sidebar_model.projects {
+            if let Some(host) = self.device_github_host(project.id) {
+                hosts.insert(host);
+            }
+        }
+        for runtime in self.cards.values() {
+            if let CardRuntime::PullRequests(pane) = runtime
+                && let Some(source) = pane.review.source()
+            {
+                hosts.insert(source.repository.authority());
+            }
+        }
+        crate::github::polling::with_scope(&scope, || {
+            for host in &hosts {
+                crate::github::polling::succeeded(host);
+            }
+        });
+        self.catch_up_pull_requests(None)
+    }
+
     /// Asks the device again for every project it was too old to read
     /// GitHub for, once it has been updated from this window.
     pub(super) fn device_updated_github(&mut self) -> Task<Message> {
@@ -112,6 +168,7 @@ impl Cagents {
             return Task::none();
         }
         let worktree = project.primary_worktree().to_path_buf();
+        let host = self.device_github_host(project_id);
         let state = self.device_github.projects.entry(project_id).or_default();
         if state
             .outdated
@@ -125,6 +182,16 @@ impl Cagents {
             && crate::github::polling::now() < limit.retry_at
         {
             return Task::none();
+        }
+        if let Some(host) = host.as_deref() {
+            let scope = Self::device_polling_scope();
+            if crate::github::polling::with_scope(&scope, || {
+                crate::github::polling::rate_limit(host)
+            })
+            .is_some()
+            {
+                return Task::none();
+            }
         }
         if state.reading {
             state.again |= !revalidate;
@@ -166,6 +233,7 @@ impl Cagents {
         project_id: ProjectId,
         result: Result<GitHubRead, String>,
     ) -> Task<Message> {
+        let prior_host = self.device_github_host(project_id);
         let Some(state) = self.device_github.projects.get_mut(&project_id) else {
             return Task::none();
         };
@@ -185,6 +253,7 @@ impl Cagents {
                 state.outdated = Some((reason.clone(), Instant::now()));
                 state.heads.clear();
                 self.repository_load.github_availability.remove(&project_id);
+                self.repository_load.review_repositories.remove(&project_id);
                 if let Some(row) = self
                     .sidebar_model
                     .projects
@@ -195,10 +264,36 @@ impl Cagents {
                     row.github_status = reason;
                 }
                 self.show_device_github(project_id);
-                return Task::none();
+                return self.open_pending_pull_requests(project_id);
             }
             Err(detail) => GitHubAvailability::Failed { detail },
         };
+        let scope = Self::device_polling_scope();
+        match &availability {
+            GitHubAvailability::Ready { repository_key, .. } => {
+                self.repository_load
+                    .review_repositories
+                    .insert(project_id, repository_key.clone());
+                let host = repository_key.authority();
+                crate::github::polling::with_scope(&scope, || {
+                    crate::github::polling::succeeded(&host);
+                });
+            }
+            GitHubAvailability::RateLimited { limit } => {
+                if let Some(host) = prior_host.as_deref() {
+                    crate::github::polling::with_scope(&scope, || {
+                        crate::github::polling::pause(host, limit.clone().with_resource("graphql"));
+                    });
+                }
+            }
+            GitHubAvailability::MissingCli
+            | GitHubAvailability::UnsupportedCli
+            | GitHubAvailability::Unauthenticated
+            | GitHubAvailability::NotAssociated => {
+                self.repository_load.review_repositories.remove(&project_id);
+            }
+            GitHubAvailability::Loading { .. } | GitHubAvailability::Failed { .. } => {}
+        }
         if let Some(row) = self
             .sidebar_model
             .projects
@@ -236,10 +331,13 @@ impl Cagents {
         self.repository_load
             .github_availability
             .insert(project_id, availability);
+        // Restored or early-opened device pull-request panes wait on this
+        // availability to bind their source and open any saved PR number.
+        let pending = self.open_pending_pull_requests(project_id);
         if again {
-            return self.read_device_github(project_id, false);
+            return Task::batch([pending, self.read_device_github(project_id, false)]);
         }
-        Task::none()
+        pending
     }
 
     /// Gives each of a project's checkout rows the repository its branch

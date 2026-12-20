@@ -700,3 +700,368 @@ fn a_device_pull_request_of_a_closed_project_keeps_the_dialog() {
     assert!(device.app.device_github.created.is_none());
     assert!(device.said(&[PROJECT_CLOSED]));
 }
+
+#[test]
+fn device_github_read_binds_restored_pull_request_pane_and_opens_pending_number() {
+    let mut device = Device::new();
+    let repository = device.project().repository.clone();
+    let card = CardId::new();
+    let view = crate::model::PullRequestView {
+        repository: repository.clone(),
+        selected_number: Some(7),
+        file_panel_width: None,
+        file_panel_collapsed: Some(false),
+    };
+    let pane = device.app.pull_request_pane(&view);
+    assert!(pane.review.source().is_none());
+    assert_eq!(pane.pending_number, Some(7));
+    device
+        .app
+        .cards
+        .insert(card, CardRuntime::PullRequests(Box::new(pane)));
+
+    device.read(ready(vec![pull_request(7, "feat/reporting")]));
+
+    let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get(&card) else {
+        panic!("expected pull request pane");
+    };
+    assert_eq!(
+        pane.review.source().map(|source| &source.repository),
+        Some(&key())
+    );
+    assert_eq!(pane.pending_number, None);
+    assert_eq!(
+        pane.review
+            .target()
+            .map(|target| target.pull_request.number),
+        Some(7)
+    );
+}
+
+#[test]
+fn device_github_and_device_review_share_the_device_rate_limit_budget() {
+    let host = "device-shared-budget-test.invalid";
+    let custom_key = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let scope = Cagents::device_polling_scope();
+
+    let mut device = Device::new();
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::Ready {
+            repository_key: custom_key.clone(),
+            pull_requests: Vec::new(),
+            read: None,
+        },
+        head_repositories: Vec::new(),
+    }));
+    assert_eq!(
+        device.app.device_github_host(device.project_id).as_deref(),
+        Some(host)
+    );
+
+    // A rate limit from device_github pauses the shared device scope without
+    // touching the local host budget.
+    drop(device.app.read_device_github(device.project_id, false));
+    let reset = crate::github::polling::now() + 600;
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::RateLimited {
+            limit: crate::github::polling::RateLimit::primary("graphql", reset),
+        },
+        head_repositories: Vec::new(),
+    }));
+    assert_eq!(
+        crate::github::polling::with_scope(&scope, || {
+            crate::github::polling::rate_limit(host).map(|limit| limit.retry_at)
+        }),
+        Some(reset)
+    );
+    assert!(crate::github::polling::rate_limit(host).is_none());
+
+    // Conversely, a rate limit paused in the device scope (e.g. by DeviceReview)
+    // prevents read_device_github from issuing another request even when the
+    // project's last availability was Ready.
+    let host2 = "device-review-pauses-sidebar-test.invalid";
+    let custom_key2 = GitHubRepoKey::new(host2, None, "o", "r").unwrap();
+    let mut device2 = Device::new();
+    device2.read(Ok(GitHubRead {
+        availability: GitHubAvailability::Ready {
+            repository_key: custom_key2,
+            pull_requests: Vec::new(),
+            read: None,
+        },
+        head_repositories: Vec::new(),
+    }));
+    crate::github::polling::with_scope(&scope, || {
+        crate::github::polling::pause(
+            host2,
+            crate::github::polling::RateLimit::primary("graphql", reset),
+        );
+    });
+    drop(device2.app.read_device_github(device2.project_id, false));
+    assert!(
+        !device2.reading(),
+        "shared device rate limit pauses sidebar GitHub reads too"
+    );
+}
+
+#[test]
+fn device_github_rate_limit_preserves_pending_number_and_outdated_sets_unavailable_reason() {
+    let host = "device-pending-and-outdated-test.invalid";
+    let custom_key = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+
+    // 1. Warm review_repositories + RateLimited preserves pending_number until Ready.
+    let mut device = Device::new();
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::Ready {
+            repository_key: custom_key.clone(),
+            pull_requests: Vec::new(),
+            read: None,
+        },
+        head_repositories: Vec::new(),
+    }));
+    let repository = device.project().repository.clone();
+    let card = CardId::new();
+    let view = crate::model::PullRequestView {
+        repository: repository.clone(),
+        selected_number: Some(7),
+        file_panel_width: None,
+        file_panel_collapsed: Some(false),
+    };
+    let pane = device.app.pull_request_pane(&view);
+    device
+        .app
+        .cards
+        .insert(card, CardRuntime::PullRequests(Box::new(pane)));
+
+    drop(device.app.read_device_github(device.project_id, false));
+    let reset = crate::github::polling::now() + 600;
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::RateLimited {
+            limit: crate::github::polling::RateLimit::primary("unknown", reset),
+        },
+        head_repositories: Vec::new(),
+    }));
+    // Headerless "unknown" resource must bind to "graphql" in the device scope.
+    let scope = Cagents::device_polling_scope();
+    assert_eq!(
+        crate::github::polling::with_scope(&scope, || {
+            crate::github::polling::rate_limit(host).map(|limit| limit.retry_at)
+        }),
+        Some(reset),
+        "unknown resource must bind to graphql in shared device scope"
+    );
+    let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get(&card) else {
+        panic!("expected pull request pane");
+    };
+    assert_eq!(
+        pane.pending_number,
+        Some(7),
+        "RateLimited must keep pending_number instead of firing an uncached OpenNumber"
+    );
+    assert!(pane.review.target().is_none());
+
+    // 2. Outdated device sets outdated guidance on open PR panes instead of clearing it.
+    let mut outdated_device = Device::new();
+    let outdated_repo = outdated_device.project().repository.clone();
+    let outdated_card = CardId::new();
+    let outdated_pane = outdated_device
+        .app
+        .pull_request_pane(&crate::model::PullRequestView {
+            repository: outdated_repo,
+            selected_number: None,
+            file_panel_width: None,
+            file_panel_collapsed: Some(false),
+        });
+    outdated_device.app.cards.insert(
+        outdated_card,
+        CardRuntime::PullRequests(Box::new(outdated_pane)),
+    );
+    outdated_device.read(Err(format!(
+        "{}: unknown variant `GitHub`",
+        cagents_source_control::UNREADABLE_REQUEST
+    )));
+    assert!(
+        outdated_device
+            .app
+            .device_outdated_reason(outdated_device.project_id)
+            .is_some_and(|reason| reason.contains("older cagents"))
+    );
+    let Some(CardRuntime::PullRequests(outdated_pane)) =
+        outdated_device.app.cards.get(&outdated_card)
+    else {
+        panic!("expected pull request pane");
+    };
+    assert!(outdated_pane.review.source().is_none());
+}
+
+#[test]
+fn device_reconnect_and_computer_wake_catch_up_pull_request_panes_respecting_rate_limit() {
+    let host = "device-reconnect-catchup-test.invalid";
+    let custom_key = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let scope = Cagents::device_polling_scope();
+    let device_name = crate::device::selected().map(|d| d.name.clone());
+
+    let mut device = Device::new();
+    device.app.refresh_ui.focused = true;
+    device.app.refresh_ui.occluded = Some(false);
+    let repository = device.project().repository.clone();
+    let (visible_card, _) = device.app.add_pull_requests_card(repository.clone());
+    let (hidden_card, _) = device.app.add_pull_requests_card(repository.clone());
+
+    // Bind both panes to a DeviceReview using this window's device scope so
+    // api.polling_ready reads the real `device:<name>` budget.
+    for card in [visible_card, hidden_card] {
+        let review_api = Arc::new(cagents_source_control::DeviceReview::with_transport(
+            repository.clone(),
+            device_name.clone(),
+            Arc::new(|_| Err("test transport".into())),
+        ));
+        if let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get_mut(&card) {
+            pane.review = pull_request_review::State::with_git(review_api.clone(), review_api);
+        }
+    }
+    // Keep only visible_card on screen; hide hidden_card.
+    device.app.workspace.resize_viewport(600.0);
+    drop(device.app.workspace.focus(visible_card));
+    drop(device.app.workspace.hide_card(hidden_card));
+    assert_eq!(
+        device.app.workspace.visibility(visible_card),
+        Some(VisibilityClass::Visible)
+    );
+    assert_ne!(
+        device.app.workspace.visibility(hidden_card),
+        Some(VisibilityClass::Visible)
+    );
+
+    // Load Ready so both panes bind source, then settle their initial list loads.
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::Ready {
+            repository_key: custom_key.clone(),
+            pull_requests: Vec::new(),
+            read: None,
+        },
+        head_repositories: Vec::new(),
+    }));
+    for card in [visible_card, hidden_card] {
+        let reply = if let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get_mut(&card) {
+            pull_request_review::test_support::browser_reply(
+                &mut pane.review,
+                0,
+                Ok(crate::github::PullRequestPage {
+                    pull_requests: Vec::new(),
+                    next_cursor: None,
+                }),
+            )
+        } else {
+            panic!("expected pull request pane");
+        };
+        let _ = device.app.apply_pull_request_review(card, reply);
+        let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get(&card) else {
+            panic!("expected pull request pane");
+        };
+        assert!(!pane.review.browser_is_refreshing());
+    }
+
+    // Simulate transient transport backoff while the project was disconnected.
+    crate::github::polling::with_scope(&scope, || {
+        crate::github::polling::failed_scoped(host);
+    });
+    assert!(!crate::github::polling::with_scope(&scope, || {
+        crate::github::polling::ready(host, false)
+    }));
+    device.app.device_ui.disconnected.insert(device.project_id);
+
+    // Reconnecting lifts transient transport backoff and immediately starts
+    // refreshing the visible PR pane (even with < 30s monotonic elapsed), while
+    // leaving the hidden pane non-refreshing.
+    device.load(2);
+    assert!(crate::github::polling::with_scope(&scope, || {
+        crate::github::polling::ready(host, false)
+    }));
+    let Some(CardRuntime::PullRequests(vis)) = device.app.cards.get(&visible_card) else {
+        panic!("expected visible pane");
+    };
+    assert!(
+        vis.review.browser_is_refreshing(),
+        "visible PR pane refreshes immediately on device reconnect"
+    );
+    let Some(CardRuntime::PullRequests(hid)) = device.app.cards.get(&hidden_card) else {
+        panic!("expected hidden pane");
+    };
+    assert!(
+        !hid.review.browser_is_refreshing(),
+        "hidden PR pane does not issue a background request on reconnect"
+    );
+
+    // Finish the reconnect refresh, then verify computer_woke() catches up the
+    // visible pane while keeping the hidden pane idle until shown.
+    let reply =
+        if let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get_mut(&visible_card) {
+            pull_request_review::test_support::browser_reply(
+                &mut pane.review,
+                0,
+                Ok(crate::github::PullRequestPage {
+                    pull_requests: Vec::new(),
+                    next_cursor: None,
+                }),
+            )
+        } else {
+            panic!("expected visible pane");
+        };
+    let _ = device.app.apply_pull_request_review(visible_card, reply);
+    drop(device.app.computer_woke(Duration::from_secs(300)));
+    let Some(CardRuntime::PullRequests(vis)) = device.app.cards.get(&visible_card) else {
+        panic!("expected visible pane");
+    };
+    assert!(
+        vis.review.browser_is_refreshing(),
+        "visible PR pane refreshes immediately on computer wake"
+    );
+    let Some(CardRuntime::PullRequests(hid)) = device.app.cards.get(&hidden_card) else {
+        panic!("expected hidden pane");
+    };
+    assert!(
+        !hid.review.browser_is_refreshing(),
+        "hidden PR pane stays idle on computer wake until shown"
+    );
+
+    // Finish the wake refresh, then pause the device scope with a rate limit:
+    // neither reconnect nor computer_woke() may start a request or clear the
+    // active rate limit.
+    let reply =
+        if let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get_mut(&visible_card) {
+            pull_request_review::test_support::browser_reply(
+                &mut pane.review,
+                0,
+                Ok(crate::github::PullRequestPage {
+                    pull_requests: Vec::new(),
+                    next_cursor: None,
+                }),
+            )
+        } else {
+            panic!("expected visible pane");
+        };
+    let _ = device.app.apply_pull_request_review(visible_card, reply);
+    let reset = crate::github::polling::now() + 600;
+    crate::github::polling::with_scope(&scope, || {
+        crate::github::polling::pause(
+            host,
+            crate::github::polling::RateLimit::primary("graphql", reset),
+        );
+    });
+    device.app.device_ui.disconnected.insert(device.project_id);
+    device.load(3);
+    drop(device.app.computer_woke(Duration::from_secs(300)));
+    assert!(
+        crate::github::polling::with_scope(&scope, || {
+            crate::github::polling::rate_limit(host).is_some()
+        }),
+        "reconnect and wake must never clear an active GitHub rate limit"
+    );
+    let Some(CardRuntime::PullRequests(vis)) = device.app.cards.get(&visible_card) else {
+        panic!("expected visible pane");
+    };
+    assert!(
+        !vis.review.browser_is_refreshing(),
+        "visible PR pane must not refresh during an active rate limit"
+    );
+}
