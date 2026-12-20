@@ -865,6 +865,30 @@ impl Journal {
             .collect()
     }
 
+    pub(super) fn merged_worktree_targets(&mut self) -> Result<Vec<Target>, String> {
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT event FROM attention_notices \
+                 WHERE session LIKE 'merged-worktree:%'",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
+            .filter_map(|serialized| match Event::from_journal(&serialized) {
+                Ok(event) if matches!(event.target, Target::MergedWorktree(_)) => {
+                    Some(Ok(event.target))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error.to_string())),
+            })
+            .collect()
+    }
+
     pub fn automation_notice(&mut self, automation: Uuid) -> Result<Option<(Uuid, u64)>, String> {
         let serialized = self
             .0
@@ -1238,8 +1262,8 @@ fn prune_other_targets(db: &Connection, withdraw: bool) -> rusqlite::Result<()> 
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (key, id) in evicted {
-        // Resolved automations can still have a toast in the portal.
-        if withdraw || key.starts_with("automation:") {
+        // Resolved automations and merged worktree alerts can still have a toast in the portal.
+        if withdraw || key.starts_with("automation:") || key.starts_with("merged-worktree:") {
             remember_notice_withdrawal(db, &key, &id)?;
         }
         delete_notice(db, &key, &id)?;

@@ -2501,7 +2501,6 @@ fn periodic_merge_notice_survives_a_late_initial_archive_result() {
         .insert(project.id, key.clone());
 
     archived_remote(&mut app, project.id, &key, vec![archived.clone()]);
-    let completion = project_ui::tests::pending_merged_notice(&app, archived.worktree).unwrap();
     let initial_worktree = archived.worktree;
     archived.pull_request.state.0 = "OPEN".into();
     drop(app.update(Message::AttachedWorktreePrsResolved {
@@ -2518,7 +2517,6 @@ fn periodic_merge_notice_survives_a_late_initial_archive_result() {
         .find(|row| row.id == initial_worktree)
         .unwrap();
     assert!(row.pull_request().unwrap().is_terminal());
-    assert!(project_ui::tests::pending_merged_notice(&app, initial_worktree).is_some());
 
     git(
         &linked,
@@ -2540,12 +2538,6 @@ fn periodic_merge_notice_survives_a_late_initial_archive_result() {
         generation: 1,
         result: Ok(Box::new((advanced, plan).into())),
     }));
-    let before = app.status.as_ref().map(|status| status.message.clone());
-    drop(app.handle_project_action(completion));
-    assert_eq!(
-        app.status.as_ref().map(|status| status.message.clone()),
-        before
-    );
 }
 
 #[test]
@@ -2649,7 +2641,6 @@ fn a_late_archive_preserves_other_merge_notices_and_respects_ambiguity() {
                 }),
             }),
         );
-        assert!(project_ui::tests::pending_merged_notice(&app, merged.worktree).is_some());
         if lose_listing {
             drop(app.update_git(Action::Remote {
                 project: project.id,
@@ -2673,11 +2664,6 @@ fn a_late_archive_preserves_other_merge_notices_and_respects_ambiguity() {
             .unwrap()
             .pull_request();
         assert_eq!(late_badge.map(|pr| pr.number), (!ambiguous).then_some(8));
-        assert_eq!(
-            project_ui::tests::pending_merged_notice(&app, late_id).is_some(),
-            !ambiguous
-        );
-        assert!(project_ui::tests::pending_merged_notice(&app, merged.worktree).is_some());
     }
 }
 

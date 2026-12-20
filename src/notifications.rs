@@ -13,9 +13,85 @@ use crate::{
     model::{RunId, TerminalId},
 };
 
+/// Why a merged worktree alert was raised, without naming any user files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MergedWorktreeReason {
+    Uncommitted,
+    Ignored,
+    UncommittedAndIgnored,
+    Unavailable,
+}
+
+impl MergedWorktreeReason {
+    /// Privacy-safe summary for desktop notifications when message previews are off.
+    pub const fn desktop_summary(self) -> &'static str {
+        match self {
+            Self::Uncommitted => "Merged worktree has uncommitted changes",
+            Self::Ignored => "Merged worktree has ignored files deletion would discard",
+            Self::UncommittedAndIgnored => {
+                "Merged worktree has uncommitted changes and ignored files"
+            }
+            Self::Unavailable => "Merged worktree could not be checked before deletion",
+        }
+    }
+
+    /// Privacy-safe in-app summary when message previews are off.
+    pub const fn in_app_summary(self) -> &'static str {
+        match self {
+            Self::Uncommitted => {
+                "Its worktree has uncommitted changes that deleting it would discard."
+            }
+            Self::Ignored => "Its worktree has ignored files that deleting it would discard.",
+            Self::UncommittedAndIgnored => {
+                "Its worktree has uncommitted changes and ignored files that deleting it would discard."
+            }
+            Self::Unavailable => {
+                "Its worktree could not be checked for uncommitted changes or ignored files; review it before deleting it."
+            }
+        }
+    }
+}
+
+/// A worktree whose pull request merged while local changes or ignored files
+/// remain (or could not be checked).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MergedWorktree {
+    pub repository: PathBuf,
+    pub worktree: PathBuf,
+    pub pull_request_repository: String,
+    pub number: u64,
+    pub branch: String,
+    pub reason: MergedWorktreeReason,
+}
+
+impl MergedWorktree {
+    pub fn validate(&self) -> Result<(), String> {
+        let valid_path = |path: &std::path::Path| {
+            !path.as_os_str().is_empty()
+                && path.as_os_str().len() <= 4096
+                && path
+                    .to_str()
+                    .is_some_and(|text| !text.chars().any(char::is_control))
+        };
+        if !valid_path(&self.repository)
+            || !valid_path(&self.worktree)
+            || self.pull_request_repository.is_empty()
+            || self.pull_request_repository.chars().count() > 256
+            || self.pull_request_repository.chars().any(char::is_control)
+            || self.number == 0
+            || self.branch.is_empty()
+            || self.branch.chars().count() > 256
+            || self.branch.chars().any(char::is_control)
+        {
+            return Err("Merged worktree alert target is invalid".into());
+        }
+        Ok(())
+    }
+}
+
 /// Durable activation and lifecycle identity. Optional source-process metadata
 /// describes focus and window ownership, not the notice's retirement authority.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub enum Target {
     Session(TerminalId),
     PullRequest(review::ReviewRequest),
@@ -27,6 +103,46 @@ pub enum Target {
         id: uuid::Uuid,
         sequence: u64,
     },
+    /// A merged worktree that needs review before deletion; the storage group
+    /// remains the worktree path.
+    MergedWorktree(MergedWorktree),
+}
+
+/// Encoded as the derived implementation would, except to a client from
+/// before `MergedWorktree` existed, which has no encoding for it: there it
+/// refuses to encode, and the daemon refuses or withholds the message holding it.
+impl Serialize for Target {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStructVariant;
+        match self {
+            Self::Session(id) => serializer.serialize_newtype_variant("Target", 0, "Session", id),
+            Self::PullRequest(request) => {
+                serializer.serialize_newtype_variant("Target", 1, "PullRequest", request)
+            }
+            Self::AgentRun(id) => serializer.serialize_newtype_variant("Target", 2, "AgentRun", id),
+            Self::SessionInbox(lineage) => {
+                serializer.serialize_newtype_variant("Target", 3, "SessionInbox", lineage)
+            }
+            Self::Automation { id, sequence } => {
+                let mut variant =
+                    serializer.serialize_struct_variant("Target", 4, "Automation", 2)?;
+                variant.serialize_field("id", id)?;
+                variant.serialize_field("sequence", sequence)?;
+                variant.end()
+            }
+            Self::MergedWorktree(worktree) => {
+                if crate::terminal_ipc::encoding_before(
+                    crate::terminal_ipc::MERGED_WORKTREE_NOTICES,
+                ) {
+                    return Err(serde::ser::Error::custom(format!(
+                        "a client before protocol {} cannot read this notice target",
+                        crate::terminal_ipc::MERGED_WORKTREE_NOTICES
+                    )));
+                }
+                serializer.serialize_newtype_variant("Target", 5, "MergedWorktree", worktree)
+            }
+        }
+    }
 }
 
 impl Target {
@@ -38,6 +154,16 @@ impl Target {
             Self::AgentRun(id) => format!("run:{id}"),
             Self::SessionInbox(lineage) => format!("inbox:{lineage}"),
             Self::Automation { id, .. } => format!("automation:{id}"),
+            Self::MergedWorktree(worktree) => {
+                use sha2::{Digest, Sha256};
+                use std::fmt::Write as _;
+                let digest = Sha256::digest(worktree.worktree.as_os_str().as_encoded_bytes());
+                let mut key = String::from("merged-worktree:");
+                for byte in digest {
+                    let _ = write!(&mut key, "{byte:02x}");
+                }
+                key
+            }
         }
     }
 }
@@ -78,6 +204,9 @@ pub enum Kind {
     /// A stopped session the daemon's own resume, when this computer
     /// started, could not reopen or did not try.
     NotResumed,
+    /// A worktree whose pull request merged while local changes or ignored
+    /// files remain, or whose contents could not be checked.
+    MergedWorktree,
 }
 
 /// Encoded as the derived implementation would, except to a client from
@@ -104,6 +233,17 @@ impl Serialize for Kind {
                 }
                 "NotResumed"
             }
+            Self::MergedWorktree => {
+                if crate::terminal_ipc::encoding_before(
+                    crate::terminal_ipc::MERGED_WORKTREE_NOTICES,
+                ) {
+                    return Err(serde::ser::Error::custom(format!(
+                        "a client before protocol {} cannot read this notice",
+                        crate::terminal_ipc::MERGED_WORKTREE_NOTICES
+                    )));
+                }
+                "MergedWorktree"
+            }
         };
         serializer.serialize_unit_variant("Kind", *self as u32, name)
     }
@@ -121,7 +261,8 @@ impl Kind {
             | Self::Failed
             | Self::Cancelled
             | Self::Interrupted
-            | Self::NotResumed => false,
+            | Self::NotResumed
+            | Self::MergedWorktree => false,
         }
     }
 
@@ -137,6 +278,7 @@ impl Kind {
             Self::AutomationPaused => "Automation pause recorded",
             Self::AutomationBlocked => "Automation block recorded",
             Self::NotResumed => "Did not resume when this computer started",
+            Self::MergedWorktree => "Merged worktree needs review",
         }
     }
 }
@@ -214,6 +356,25 @@ impl Event {
             provider: None,
             directory: None,
             destination: Some(destination),
+        }
+    }
+
+    pub fn merged_worktree(
+        worktree: MergedWorktree,
+        evidence_key: String,
+        content: Option<Content>,
+    ) -> Self {
+        Self {
+            target: Target::MergedWorktree(worktree),
+            source_session: None,
+            provider: None,
+            directory: None,
+            destination: None,
+            evidence: Evidence {
+                key: evidence_key,
+                kind: Kind::MergedWorktree,
+            },
+            content,
         }
     }
 
@@ -315,6 +476,23 @@ impl Event {
             Kind::AutomationPaused | Kind::AutomationBlocked
         ) {
             return Err("Automation attention requires an automation target".into());
+        }
+        if let Target::MergedWorktree(worktree) = &self.target {
+            worktree.validate()?;
+            if self.evidence.kind != Kind::MergedWorktree
+                || self.evidence.key.is_empty()
+                || self.source_session.is_some()
+                || self.provider.is_some()
+                || self.directory.is_some()
+                || self.destination.is_some()
+            {
+                return Err(
+                    "Merged worktree alerts require exact worktree identity without actor metadata"
+                        .into(),
+                );
+            }
+        } else if self.evidence.kind == Kind::MergedWorktree {
+            return Err("Merged worktree alerts require a merged worktree target".into());
         }
         Ok(())
     }
@@ -526,6 +704,10 @@ impl Preferences {
                 | Kind::AutomationPaused
                 | Kind::AutomationBlocked => self.waiting,
                 Kind::ReviewRequested => self.review_requests,
+                // Gated at emission by `AppSettings::notify_merged_worktrees`;
+                // still honors the master notification switch (and `while_focused`
+                // if a window reports a matching focused target).
+                Kind::MergedWorktree => true,
             }
     }
 }
@@ -543,6 +725,9 @@ pub fn context(event: &Event) -> String {
             "{}/{} #{}",
             request.owner, request.repository, request.number
         );
+    }
+    if let Target::MergedWorktree(worktree) = &event.target {
+        return format!("{} #{}", worktree.pull_request_repository, worktree.number);
     }
     let directory = event
         .directory
@@ -947,20 +1132,95 @@ mod tests {
             Kind::AutomationPaused,
             Kind::AutomationBlocked,
             Kind::NotResumed,
+            Kind::MergedWorktree,
         ];
         for (index, kind) in kinds.into_iter().enumerate() {
             assert_eq!(postcard::to_allocvec(&kind).unwrap(), [index as u8]);
             let json = serde_json::to_string(&kind).unwrap();
             assert_eq!(serde_json::from_str::<Kind>(&json).unwrap(), kind);
-            let older = crate::terminal_ipc::encoding_for(
+            let before_not_resumed = crate::terminal_ipc::encoding_for(
                 crate::terminal_ipc::NOT_RESUMED_NOTICES - 1,
                 || postcard::to_allocvec(&kind),
             );
-            assert_eq!(older.is_ok(), kind != Kind::NotResumed, "{kind:?}");
+            assert_eq!(
+                before_not_resumed.is_ok(),
+                !matches!(kind, Kind::NotResumed | Kind::MergedWorktree),
+                "{kind:?}"
+            );
+            let before_merged = crate::terminal_ipc::encoding_for(
+                crate::terminal_ipc::MERGED_WORKTREE_NOTICES - 1,
+                || postcard::to_allocvec(&kind),
+            );
+            assert_eq!(
+                before_merged.is_ok(),
+                kind != Kind::MergedWorktree,
+                "{kind:?}"
+            );
         }
         assert_eq!(
             serde_json::to_string(&Kind::NotResumed).unwrap(),
             "\"NotResumed\""
         );
+        assert_eq!(
+            serde_json::to_string(&Kind::MergedWorktree).unwrap(),
+            "\"MergedWorktree\""
+        );
+    }
+
+    #[test]
+    fn merged_worktree_target_and_event_validate_and_withhold_before_protocol() {
+        let target = Target::MergedWorktree(MergedWorktree {
+            repository: "/repo".into(),
+            worktree: "/repo/.worktrees/fix".into(),
+            pull_request_repository: "acme/repo".into(),
+            number: 42,
+            branch: "fix".into(),
+            reason: MergedWorktreeReason::Uncommitted,
+        });
+        let event = Event::merged_worktree(
+            match &target {
+                Target::MergedWorktree(mw) => mw.clone(),
+                _ => unreachable!(),
+            },
+            "fingerprint-1".into(),
+            Some(Content {
+                conversation: "fix".into(),
+                preview: "Uncommitted changes would be discarded if deleted".into(),
+                request: None,
+            }),
+        );
+        event.validate().unwrap();
+        assert_eq!(context(&event), "acme/repo #42");
+        assert_eq!(
+            Event::from_journal(&serde_json::to_string(&event).unwrap()).unwrap(),
+            event
+        );
+        assert_eq!(
+            postcard::from_bytes::<Event>(&postcard::to_stdvec(&event).unwrap()).unwrap(),
+            event
+        );
+        assert!(
+            crate::terminal_ipc::encoding_for(
+                crate::terminal_ipc::MERGED_WORKTREE_NOTICES - 1,
+                || postcard::to_stdvec(&target),
+            )
+            .is_err()
+        );
+        let policy = Preferences {
+            enabled: true,
+            success: false,
+            failure: false,
+            waiting: false,
+            review_requests: false,
+            while_focused: false,
+            message_previews: false,
+        };
+        assert!(policy.allows(Kind::MergedWorktree, false));
+        assert!(!policy.allows(Kind::MergedWorktree, true));
+        let disabled = Preferences {
+            enabled: false,
+            ..policy
+        };
+        assert!(!disabled.allows(Kind::MergedWorktree, false));
     }
 }

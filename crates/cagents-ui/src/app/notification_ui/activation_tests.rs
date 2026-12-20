@@ -247,3 +247,142 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
     drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(2))));
     no_ack(&app, notice(1).id);
 }
+
+#[test]
+fn merged_worktree_daemon_notice_mirrors_acknowledges_retires_and_activates() {
+    use crate::notifications::{MergedWorktree, MergedWorktreeReason};
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let repo = PathBuf::from("/repo");
+    let wt_path = repo.join(".worktrees/fix");
+    let worktree_id = crate::repository::stable_worktree_id(&wt_path);
+
+    let daemon_id = uuid::Uuid::new_v4();
+    let target = MergedWorktree {
+        repository: repo.clone(),
+        worktree: wt_path.clone(),
+        pull_request_repository: "acme/repo".into(),
+        number: 42,
+        branch: "fix".into(),
+        reason: MergedWorktreeReason::UncommittedAndIgnored,
+    };
+    let merged_notice = crate::notifications::Notice {
+        id: daemon_id,
+        event: crate::notifications::Event::merged_worktree(
+            target.clone(),
+            "fp-1".into(),
+            Some(crate::notifications::Content {
+                conversation: "fix".into(),
+                preview:
+                    "Uncommitted changes and ignored files (.env) would be discarded if deleted"
+                        .into(),
+                request: None,
+            }),
+        ),
+        delivered: true,
+        acknowledged: false,
+        window: None,
+    };
+
+    // Unread daemon notice mirrors into the in-app Notices tray.
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![merged_notice.clone()],
+        diagnostic: None,
+    })));
+    let entry = app
+        .notices
+        .recent()
+        .find(|e| e.notice.key == Some(NoticeKey::MergedWorktree(worktree_id)))
+        .expect("merged worktree notice mirrored into app notices");
+    assert_eq!(entry.notice.daemon_notice_id, Some(daemon_id));
+    assert!(entry.notice.message.contains("fix (#42) is merged."));
+    assert!(entry.notice.message.contains(".env"));
+    let entry_id = entry.id;
+
+    // Dismissing the in-app notice acknowledges it in the daemon too.
+    drop(app.update(Message::DismissNotice(entry_id)));
+    assert!(app.notification_ui.acknowledged_for_test(daemon_id));
+    assert!(!app.notices.has(NoticeKey::MergedWorktree(worktree_id)));
+
+    // Re-receiving the same unread snapshot before daemon ack lands does not revive it.
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![merged_notice],
+        diagnostic: None,
+    })));
+    assert!(!app.notices.has(NoticeKey::MergedWorktree(worktree_id)));
+
+    // A newer daemon notice without previews still explains the category in-app.
+    let updated_id = uuid::Uuid::new_v4();
+    let updated_notice = crate::notifications::Notice {
+        id: updated_id,
+        event: crate::notifications::Event::merged_worktree(target.clone(), "fp-2".into(), None),
+        delivered: true,
+        acknowledged: false,
+        window: None,
+    };
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![updated_notice],
+        diagnostic: None,
+    })));
+    let entry = app
+        .notices
+        .recent()
+        .find(|e| e.notice.key == Some(NoticeKey::MergedWorktree(worktree_id)))
+        .expect("updated notice appears");
+    assert!(entry.notice.message.contains(
+        "Its worktree has uncommitted changes and ignored files that deleting it would discard."
+    ));
+
+    // Cold launch: activation arrives BEFORE sidebar projects load — must NOT prematurely
+    // acknowledge, and must complete once the project/worktree arrives.
+    app.chrome_ui.projects_collapsed = true;
+    drop(app.update_notifications(Action::Activated(Target::MergedWorktree(target.clone()))));
+    assert!(
+        !app.notification_ui.acknowledged_for_test(updated_id),
+        "cold-launch activation must not acknowledge before the worktree loads"
+    );
+
+    let project = crate::sidebar::SidebarProject::new(
+        crate::model::ProjectId::new(),
+        crate::repository::RepositoryId::new(),
+        "repo".into(),
+        repo.clone(),
+        vec![crate::sidebar::SidebarWorktree::from_durable(
+            worktree_id,
+            wt_path.clone(),
+            Some("fix".into()),
+        )],
+        Vec::new(),
+    );
+    app.sidebar_model.projects.push(project);
+    drop(app.retry_notification_activation());
+    assert!(app.notification_ui.acknowledged_for_test(updated_id));
+    assert!(!app.chrome_ui.projects_collapsed);
+    assert_eq!(app.active_workspace.as_deref(), Some(wt_path.as_path()));
+
+    // Expiry for a closed project warns without crashing.
+    let missing_target = MergedWorktree {
+        worktree: PathBuf::from("/closed/.worktrees/gone"),
+        ..target
+    };
+    drop(
+        app.update_notifications(Action::Activated(Target::MergedWorktree(
+            missing_target.clone(),
+        ))),
+    );
+    let generation = app.notification_ui.activation_generation;
+    drop(
+        app.update_notifications(Action::MergedWorktreeActivationExpired {
+            worktree: missing_target.worktree,
+            generation,
+        }),
+    );
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|notice| notice.message.contains("no longer open in Projects"))
+    );
+
+    // Retiring the notice on the daemon withdraws it from the in-app tray.
+    drop(app.update_notifications(Action::Snapshot(Snapshot::default())));
+    assert!(!app.notices.has(NoticeKey::MergedWorktree(worktree_id)));
+}

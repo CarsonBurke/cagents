@@ -267,7 +267,10 @@ impl Pending {
     /// event for its session, and a later event replaces an earlier one.
     fn followed_by(mut self, newer: Pending) -> Pending {
         for target in newer.retired {
-            self.events.remove(&target);
+            let key = target.storage_key();
+            self.events.retain(|queued, _| queued.storage_key() != key);
+            self.committed_events
+                .retain(|(event, _)| event.target().storage_key() != key);
             if matches!(target, Target::Session(_)) || self.retired.len() < MAX_PENDING {
                 self.mark_retained_predecessors_of_retirement(&target);
                 self.retired.insert(target);
@@ -308,13 +311,18 @@ impl Pending {
 
     fn queue_event(&mut self, event: Event) {
         let target = event.target();
+        let key = target.storage_key();
+        let replaces_existing = self.events.keys().any(|queued| queued.storage_key() == key);
         // Native callbacks have already fenced the exact session owner but
         // cannot replay a dropped outcome. Coalesce each session across a
         // journal outage rather than truncating it at the generic queue limit.
         if matches!(target, Target::Session(_))
             || self.events.len() < MAX_PENDING
-            || self.events.contains_key(&target)
+            || replaces_existing
         {
+            if replaces_existing {
+                self.events.retain(|queued, _| queued.storage_key() != key);
+            }
             self.events.insert(target, event);
         }
     }
@@ -408,6 +416,7 @@ struct Shared {
     retained_turn_slots: Arc<Semaphore>,
     presence: Mutex<BTreeMap<ClientId, Presence>>,
     snapshot: Mutex<Snapshot>,
+    restored: std::sync::atomic::AtomicBool,
     wake: mpsc::Sender<()>,
 }
 
@@ -518,6 +527,7 @@ impl Handle {
             retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
             presence: Mutex::default(),
             snapshot: Mutex::default(),
+            restored: std::sync::atomic::AtomicBool::new(true),
             wake,
         });
         let observed = shared.clone();
@@ -716,14 +726,22 @@ impl Handle {
     }
 
     pub fn retire(&self, session: TerminalId) {
-        let session = Target::Session(session);
+        self.retire_target(Target::Session(session));
+    }
+
+    pub fn retire_target(&self, target: Target) {
+        let storage_key = target.storage_key();
         self.change(|pending| {
-            pending.events.remove(&session);
+            pending
+                .events
+                .retain(|queued, _| queued.storage_key() != storage_key);
             pending
                 .committed_events
-                .retain(|(event, _)| event.target() != session);
-            pending.mark_retained_predecessors_of_retirement(&session);
-            pending.retired.insert(session);
+                .retain(|(event, _)| event.target().storage_key() != storage_key);
+            pending.mark_retained_predecessors_of_retirement(&target);
+            if matches!(target, Target::Session(_)) || pending.retired.len() < MAX_PENDING {
+                pending.retired.insert(target);
+            }
         });
     }
 
@@ -785,6 +803,42 @@ impl Handle {
                 _ => None,
             })
             .collect()
+    }
+
+    pub(in crate::host) fn purge_queued_merged_worktrees(&self) {
+        self.change(|pending| {
+            pending
+                .events
+                .retain(|target, _| !matches!(target, Target::MergedWorktree(_)));
+        });
+    }
+
+    pub(in crate::host) fn is_restored(&self) -> bool {
+        self.0.restored.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::host) fn merged_worktree_targets(&self) -> Vec<Target> {
+        let (targets, overflowed) = {
+            let snapshot = self.0.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            let targets = snapshot
+                .notices
+                .iter()
+                .filter(|notice| matches!(notice.event.target, Target::MergedWorktree(_)))
+                .map(|notice| notice.event.target.clone())
+                .collect::<Vec<_>>();
+            (
+                targets,
+                snapshot.notices.len() >= journal::MAX_SESSIONS as usize,
+            )
+        };
+        if overflowed
+            && let Some(path) = journal_path()
+            && let Ok(mut reader) = Journal::open_reader(&path)
+            && let Ok(all) = reader.merged_worktree_targets()
+        {
+            return all;
+        }
+        targets
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -898,6 +952,7 @@ impl Broker {
             retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
             presence: Mutex::default(),
             snapshot: Mutex::default(),
+            restored: std::sync::atomic::AtomicBool::new(false),
             wake,
         }));
         let shared = Arc::downgrade(&handle.0);
@@ -1075,11 +1130,11 @@ fn publish(shared: &Weak<Shared>, host: &Weak<HostLock>, snapshot: Snapshot) {
     }
 }
 
-fn preferences() -> Result<Preferences, String> {
+fn read_settings_toml() -> Result<Option<toml::Value>, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let Some(path) = crate::instance::settings_path() else {
-        return Ok(Preferences::default());
+        return Ok(None);
     };
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -1088,7 +1143,7 @@ fn preferences() -> Result<Preferences, String> {
     {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Preferences::default());
+            return Ok(None);
         }
         Err(error) => return Err(format!("Cannot read notification settings: {error}")),
     };
@@ -1106,8 +1161,15 @@ fn preferences() -> Result<Preferences, String> {
     if text.len() > 1024 * 1024 {
         return Err("Notification settings exceed one MiB".into());
     }
-    let value: toml::Value =
-        toml::from_str(&text).map_err(|error| format!("Invalid notification settings: {error}"))?;
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|error| format!("Invalid notification settings: {error}"))
+}
+
+fn preferences() -> Result<Preferences, String> {
+    let Some(value) = read_settings_toml()? else {
+        return Ok(Preferences::default());
+    };
     value.get("notifications").cloned().map_or_else(
         || Ok(Preferences::default()),
         |value| {
@@ -1116,6 +1178,22 @@ fn preferences() -> Result<Preferences, String> {
                 .map_err(|error| format!("Invalid notification settings: {error}"))
         },
     )
+}
+
+/// Reads `notify_merged_worktrees` from `settings.toml`, honoring the legacy
+/// `auto_delete_merged_worktrees` key until the file is rewritten.
+pub(super) fn notify_merged_worktrees() -> Result<bool, String> {
+    let Some(value) = read_settings_toml()? else {
+        return Ok(false);
+    };
+    let field = value
+        .get("notify_merged_worktrees")
+        .or_else(|| value.get("auto_delete_merged_worktrees"));
+    match field {
+        None => Ok(false),
+        Some(toml::Value::Boolean(enabled)) => Ok(*enabled),
+        Some(_) => Err("Invalid notify_merged_worktrees setting".into()),
+    }
 }
 
 impl Shared {
@@ -1892,6 +1970,7 @@ impl JournalTestBridge {
             retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
             presence: Mutex::default(),
             snapshot: Mutex::default(),
+            restored: std::sync::atomic::AtomicBool::new(false),
             wake,
         }));
         Ok((
@@ -2081,6 +2160,16 @@ async fn run(
         }
     }
     publish(&shared, &host, snapshot.clone());
+    if store.is_open() {
+        if let Some(shared) = shared.upgrade() {
+            shared
+                .restored
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(host) = host.upgrade() {
+            super::work::merged_notices::settings_changed(&host);
+        }
+    }
     'broker: while wait_for_work(
         &mut receiver,
         store.retry_at().or_else(|| {
@@ -2183,6 +2272,15 @@ async fn run(
                 true,
                 &mut automation_retry,
             );
+            publish(&shared, &host, snapshot.clone());
+            if let Some(shared) = shared.upgrade() {
+                shared
+                    .restored
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(host) = host.upgrade() {
+                super::work::merged_notices::settings_changed(&host);
+            }
         }
         let retrying = store.retry_at().is_some();
         let journal = match store.journal() {
@@ -2363,11 +2461,12 @@ async fn run(
                     continue 'broker;
                 }
             };
-            delivery.remove(&target);
+            let retired_key = target.storage_key();
+            delivery.retain(|queued, _| queued.storage_key() != retired_key);
             if let Some(old) = snapshot
                 .notices
                 .iter()
-                .find(|notice| notice.event.target() == target)
+                .find(|notice| notice.event.target.storage_key() == retired_key)
             {
                 withdraw_notice(&mut withdrawals, old);
             }
@@ -2487,10 +2586,13 @@ async fn run(
             };
             match recorded {
                 Ok(Some(notice)) => {
-                    delivery.remove(&notice.event.target());
-                    if let Some(old) = snapshot.notices.iter().find(|old| {
-                        old.event.target.storage_key() == notice.event.target.storage_key()
-                    }) {
+                    let key = notice.event.target.storage_key();
+                    delivery.retain(|queued, _| queued.storage_key() != key);
+                    if let Some(old) = snapshot
+                        .notices
+                        .iter()
+                        .find(|old| old.event.target.storage_key() == key)
+                    {
                         if suppressed || resolved {
                             withdraw_notice(&mut withdrawals, old);
                         } else {

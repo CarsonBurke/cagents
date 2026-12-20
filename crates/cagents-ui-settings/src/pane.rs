@@ -704,7 +704,7 @@ fn settings_category_controls<'a>(
             );
             let cleanup = settings_widgets::toggle(
                 "Notify about merged worktrees",
-                "While a window is open, show a notice when a GitHub worktree's pull request is merged, naming uncommitted changes and ignored files such as .env that deleting it would discard. Worktrees are never deleted automatically. To check merged worktrees with no window open, turn on the Merged worktree check automation.",
+                "Alert you in the background when a GitHub worktree's pull request merges and local uncommitted changes or ignored files such as .env would be discarded if deleted. Clean merges stay quiet, and worktrees are never deleted automatically. Turn on Notification message previews to name the specific ignored files in notifications and the Notices list.",
                 draft.notify_merged_worktrees,
                 |enabled| Action::SettingsChanged {
                     field: SettingsField::NotifyMergedWorktrees,

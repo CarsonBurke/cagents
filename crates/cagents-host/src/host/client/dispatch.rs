@@ -599,6 +599,7 @@ pub(super) fn process_admitted_request(
             if let Some(notifications) = host.services().notifications() {
                 notifications.reload(preferences);
             }
+            super::super::work::merged_notices::settings_changed(host);
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::SendTestNotification => {

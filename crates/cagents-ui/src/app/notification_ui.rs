@@ -40,6 +40,10 @@ pub enum Action {
         session: TerminalId,
         generation: u64,
     },
+    MergedWorktreeActivationExpired {
+        worktree: PathBuf,
+        generation: u64,
+    },
     InboxResolved {
         lineage: crate::agent_execution::Lineage,
         operation: uuid::Uuid,
@@ -215,6 +219,7 @@ pub(super) struct State {
     visible_notices: BTreeSet<uuid::Uuid>,
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
+    shown_merged_worktrees: BTreeSet<uuid::Uuid>,
     /// Whether a test notification is waiting on the desktop's answer.
     pub testing: bool,
     lifecycle_activation: Option<LifecycleActivation>,
@@ -228,6 +233,7 @@ pub(super) struct State {
     snapshot_backend: Option<(String, String, String)>,
     inbox_activation: Option<(crate::agent_execution::Lineage, uuid::Uuid)>,
     session_activation: Option<TerminalId>,
+    merged_worktree_activation: Option<(crate::notifications::MergedWorktree, u64)>,
     activation_generation: u64,
     activation_attempt: Option<(Weak<WorkspaceState>, bool, uuid::Uuid, u64)>,
     #[cfg(test)]
@@ -250,6 +256,7 @@ impl Default for State {
             visible_notices: BTreeSet::new(),
             visible_acknowledged: false,
             acknowledged: BTreeSet::new(),
+            shown_merged_worktrees: BTreeSet::new(),
             testing: false,
             lifecycle_activation: None,
             lifecycle_read: None,
@@ -260,6 +267,7 @@ impl Default for State {
             snapshot_backend: None,
             inbox_activation: None,
             session_activation: None,
+            merged_worktree_activation: None,
             activation_generation: 0,
             activation_attempt: None,
             #[cfg(test)]
@@ -278,6 +286,10 @@ impl State {
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
+    }
+
+    pub(super) fn is_acknowledged(&self, id: uuid::Uuid) -> bool {
+        self.acknowledged.contains(&id)
     }
 
     pub fn preferences(&self, preferences: Preferences) {
@@ -751,6 +763,74 @@ impl Cagents {
         self.automation_ui.set_unseen_pauses(unseen);
     }
 
+    /// Mirrors unread daemon merged-worktree alerts into the in-app Notices
+    /// tray, and withdraws any whose daemon notice has since been retired.
+    fn sync_merged_worktree_notices(&mut self) {
+        let mut live_keys = BTreeSet::new();
+        let mut incoming = Vec::new();
+        for notice in &self.notification_ui.snapshot.notices {
+            let Target::MergedWorktree(mw) = &notice.event.target else {
+                continue;
+            };
+            let worktree_id = crate::repository::stable_worktree_id(&mw.worktree);
+            live_keys.insert(worktree_id);
+            if notice.acknowledged
+                || self.notification_ui.acknowledged.contains(&notice.id)
+                || self
+                    .notification_ui
+                    .shown_merged_worktrees
+                    .contains(&notice.id)
+            {
+                continue;
+            }
+            let message = match notice
+                .event
+                .content
+                .as_ref()
+                .map(|content| content.preview.trim())
+                .filter(|preview| !preview.is_empty())
+            {
+                Some(preview) => format!("{} (#{}) is merged. {preview}.", mw.branch, mw.number),
+                None => format!(
+                    "{} (#{}) is merged. {}",
+                    mw.branch,
+                    mw.number,
+                    mw.reason.in_app_summary()
+                ),
+            };
+            let mut transient =
+                TransientNotice::warning(message).with_key(NoticeKey::MergedWorktree(worktree_id));
+            transient.daemon_notice_id = Some(notice.id);
+            incoming.push((notice.id, transient));
+        }
+        let stale: Vec<crate::model::WorktreeId> = self
+            .notices
+            .recent()
+            .filter_map(|entry| match entry.notice.key {
+                Some(NoticeKey::MergedWorktree(id))
+                    if entry.notice.daemon_notice_id.is_some() && !live_keys.contains(&id) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in stale {
+            self.notices.resolve(NoticeKey::MergedWorktree(id));
+        }
+        self.notification_ui.shown_merged_worktrees.retain(|id| {
+            self.notification_ui
+                .snapshot
+                .notices
+                .iter()
+                .any(|notice| notice.id == *id)
+        });
+        for (id, transient) in incoming {
+            self.notification_ui.shown_merged_worktrees.insert(id);
+            self.report_notice(transient);
+        }
+    }
+
     /// The user opened `automation`, where its paused status and the
     /// control to enable it are shown, so its pauses are seen: they stop
     /// counting, here and in every window, whether or not the user then
@@ -987,6 +1067,7 @@ impl Cagents {
         if matches!(&action, Action::Activated(_)) {
             self.notification_ui.lifecycle_activation = None;
             self.notification_ui.session_activation = None;
+            self.notification_ui.merged_worktree_activation = None;
             self.notification_ui.activation_attempt = None;
             self.notification_ui.activation_generation =
                 self.notification_ui.activation_generation.wrapping_add(1);
@@ -1136,6 +1217,7 @@ impl Cagents {
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
                 self.refresh_automation_attention();
+                self.sync_merged_worktree_notices();
                 let (unread, concerns) =
                     self.notification_attention_updates(&self.notification_ui.snapshot);
                 self.sidebar_state.set_update_concerns(concerns);
@@ -1209,6 +1291,50 @@ impl Cagents {
                     self.notification_ui.acknowledge(id);
                 }
                 self.activate_main_window(None)
+            }
+            Action::Activated(Target::MergedWorktree(worktree)) => {
+                let generation = self.notification_ui.activation_generation;
+                let worktree_path = worktree.worktree.clone();
+                self.notification_ui.merged_worktree_activation = Some((worktree, generation));
+                let navigate = self.try_merged_worktree_activation();
+                let expiry = if self.notification_ui.merged_worktree_activation.is_some() {
+                    cosmic::task::future(async move {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        Message::NotificationUi(Action::MergedWorktreeActivationExpired {
+                            worktree: worktree_path,
+                            generation,
+                        })
+                    })
+                } else {
+                    Task::none()
+                };
+                Task::batch([navigate, expiry, self.activate_main_window(None)])
+            }
+            Action::MergedWorktreeActivationExpired {
+                worktree,
+                generation,
+            } => {
+                if self
+                    .notification_ui
+                    .merged_worktree_activation
+                    .as_ref()
+                    .is_some_and(|(pending, pending_gen)| {
+                        pending.worktree == worktree && *pending_gen == generation
+                    })
+                {
+                    self.notification_ui.merged_worktree_activation = None;
+                    let blocked = self.window_exit.exit.is_some()
+                        || self.workspace_inputs_blocked()
+                        || self.focused_repository_is_saving()
+                        || self.window_exit.update_prepared;
+                    let message = if blocked {
+                        "Finish any open dialog or edit, then find this merged worktree in Projects."
+                    } else {
+                        "That merged worktree is no longer open in Projects."
+                    };
+                    self.status = Some(TransientNotice::warning(message));
+                }
+                Task::none()
             }
             Action::Activated(Target::SessionInbox(lineage)) => {
                 let operation = uuid::Uuid::new_v4();
@@ -1331,7 +1457,66 @@ impl Cagents {
         }
     }
 
+    pub(super) fn try_merged_worktree_activation(&mut self) -> Task<Message> {
+        let Some((worktree, _)) = self.notification_ui.merged_worktree_activation.clone() else {
+            return Task::none();
+        };
+        let blocked = self.window_exit.exit.is_some()
+            || self.workspace_inputs_blocked()
+            || self.focused_repository_is_saving()
+            || self.window_exit.update_prepared;
+        if blocked {
+            return Task::none();
+        }
+        let found = self.sidebar_model.projects.iter().find_map(|project| {
+            project
+                .worktrees
+                .iter()
+                .find(|row| row.path == worktree.worktree)
+                .map(|row| (project.id, row.id, row.created_at_unix_ms))
+        });
+        let Some((project_id, worktree_id, birth)) = found else {
+            return Task::none();
+        };
+        self.notification_ui.merged_worktree_activation = None;
+        let ids = self
+            .notification_ui
+            .snapshot
+            .notices
+            .iter()
+            .filter(|notice| {
+                matches!(
+                    &notice.event.target,
+                    Target::MergedWorktree(mw) if mw.worktree == worktree.worktree
+                )
+            })
+            .map(|notice| notice.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.notification_ui.acknowledge(id);
+        }
+        self.chrome_ui.projects_collapsed = false;
+        if let Some(project) = self.sidebar_model.project(project_id) {
+            self.sidebar_state
+                .reveal_worktree(project, worktree_id, true);
+        }
+        let (opened, task) =
+            self.open_sidebar_checkout(project_id, worktree.worktree.clone(), birth);
+        if opened {
+            task
+        } else if !self.project_ui.deleting_directory(&worktree.worktree)
+            && !self.awaiting_device_checkouts(project_id)
+        {
+            self.select_worktree(worktree.worktree, false)
+        } else {
+            Task::none()
+        }
+    }
+
     pub(super) fn retry_notification_activation(&mut self) -> Task<Message> {
+        if self.notification_ui.merged_worktree_activation.is_some() {
+            return self.try_merged_worktree_activation();
+        }
         let Some(session) = self.notification_ui.session_activation else {
             return Task::none();
         };

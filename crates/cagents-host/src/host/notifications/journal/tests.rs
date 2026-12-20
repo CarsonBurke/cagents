@@ -1710,3 +1710,61 @@ fn automation_lifecycle_replay_keeps_latest_notice_and_actor_retirement_separate
     assert_eq!(final_notice.id, second.id);
     assert!(final_notice.acknowledged);
 }
+
+#[test]
+fn merged_worktree_notices_stay_out_of_legacy_v3_projection_for_rollback_safety() {
+    use crate::notifications::{MergedWorktree, MergedWorktreeReason};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention-rollback.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let session = TerminalId::new();
+    let session_notice = journal
+        .record(event(session, "done"), false)
+        .unwrap()
+        .unwrap();
+    let merged_event = Event::merged_worktree(
+        MergedWorktree {
+            repository: "/repo".into(),
+            worktree: "/repo/.worktrees/fix".into(),
+            pull_request_repository: "acme/repo".into(),
+            number: 42,
+            branch: "fix".into(),
+            reason: MergedWorktreeReason::Uncommitted,
+        },
+        "fp-1".into(),
+        None,
+    );
+    let merged_notice = journal.record(merged_event, false).unwrap().unwrap();
+    assert_eq!(journal.list().unwrap().len(), 2);
+    assert_eq!(
+        journal.merged_worktree_targets().unwrap(),
+        vec![merged_notice.event.target.clone()]
+    );
+
+    // Legacy v3 `notices` projection must hold only the session notice so an
+    // older daemon rolling back never encounters unknown `MergedWorktree` variants.
+    let legacy_sessions: Vec<String> = {
+        let db = Connection::open(&path).unwrap();
+        let mut stmt = db.prepare("SELECT session FROM notices").unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(legacy_sessions, vec![session.to_string()]);
+
+    // Updating (acknowledging) or deleting an unrelated notice must not copy
+    // `merged-worktree:%` into `notices`, nor may reopening/refreshing the projection.
+    journal.acknowledge(merged_notice.id).unwrap();
+    journal.retire(Target::Session(session)).unwrap();
+    drop(journal);
+    let mut reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.list().unwrap().len(), 1);
+    assert_eq!(reopened.list().unwrap()[0].id, merged_notice.id);
+    let legacy_after: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM notices", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(legacy_after, 0);
+    let _ = session_notice;
+}

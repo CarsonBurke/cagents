@@ -17,35 +17,6 @@ use std::{
 
 const AVATAR_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone)]
-struct AutomaticAttempt {
-    project: ProjectId,
-    generation: u64,
-    at: Instant,
-    request: crate::worktree_cleanup::RemovalRequest,
-    created_at_unix_ms: Option<i64>,
-    retained: bool,
-}
-
-/// What only an explicitly confirmed deletion of a merged worktree would discard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergedWorktreeContents {
-    pub uncommitted: bool,
-    /// Ignored user files, excluding disposable build directories.
-    pub ignored: Vec<String>,
-}
-
-/// Result of comparing an inspected checkout against the previously reported state.
-#[derive(Debug, Clone)]
-pub enum MergedWorktreeInspection {
-    Changed,
-    Unavailable,
-    Checked {
-        contents: MergedWorktreeContents,
-        fingerprint: String,
-    },
-}
-
 /// Captured before the effect; an old path result cannot acquire new editor owners.
 #[derive(Debug, Clone)]
 pub struct WorktreeRemovalCapture {
@@ -144,8 +115,6 @@ pub struct State {
     /// failed one stays so its row can say why and offer to run it again.
     deletions: HashMap<WorktreeId, Deletion>,
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
-    automatic_attempts: HashMap<WorktreeId, AutomaticAttempt>,
-    next_automatic_attempt: u64,
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// Numbers each device check a deletion dialog asks, for its answer.
     next_device_check: u64,
@@ -553,13 +522,6 @@ pub enum Action {
     /// Keeps a worktree whose deletion failed; its row stops asking.
     DismissFailedDelete(WorktreeId),
     AwaitSessions(Target, Box<WorktreeRemovalCapture>),
-    /// A merged worktree was inspected for its notice; it is always kept.
-    MergedWorktreeKept {
-        target: Target,
-        generation: u64,
-        request: Box<crate::worktree_cleanup::RemovalRequest>,
-        inspection: Box<MergedWorktreeInspection>,
-    },
     Deleted {
         target: Target,
         capture: Box<WorktreeRemovalCapture>,
@@ -768,164 +730,19 @@ impl Cagents {
         Task::none()
     }
 
-    /// Sidebar discovery may notify about a merged checkout. Automatic checks
-    /// retain all files and never authorize a physical removal.
-    pub(super) fn cleanup_merged_worktree_task<'a>(
-        &mut self,
-        project_id: ProjectId,
-        records: Option<&[(WorktreeRecord, Option<StatusSnapshot>)]>,
-        recent: impl IntoIterator<Item = &'a crate::github::PullRequest>,
-        archived: &'a [ArchivedWorktreePr],
-    ) -> Task<Message> {
-        if !self.settings.notify_merged_worktrees
-            || crate::device::selected().is_some()
-            || self.project_ui.deletion_running()
-        {
-            return Task::none();
-        }
-        if self.session.is_none() {
-            return Task::none();
-        }
-        let Some(repository) = self
-            .repository_load
-            .review_repositories
-            .get(&project_id)
-            .cloned()
-        else {
-            return Task::none();
-        };
-        let inventory = self.refresh_ui.git.worktrees(project_id);
-        let Some(records) = records.or(inventory) else {
-            return Task::none();
-        };
-        // Distinct checkouts can prove the same PR. Prefer the recent page
-        // when the PR is also there.
-        let pull_requests = archived
-            .iter()
-            .map(|association| &association.pull_request)
-            .chain(recent)
-            .map(|pr| (pr.number, pr))
-            .collect::<HashMap<_, _>>();
-        // Initial enrichment can offer only some rows from the project.
-        // Only its full inventory can say which prior attempts are obsolete.
-        if let Some(inventory) = inventory {
-            let current_ids = inventory
-                .iter()
-                .map(|(record, _)| record.id)
-                .collect::<HashSet<_>>();
-            self.project_ui
-                .automatic_attempts
-                .retain(|id, attempt| attempt.project != project_id || current_ids.contains(id));
-        }
-        let candidate = records
-            .iter()
-            .filter_map(|(record, _)| {
-                let source = self
-                    .sidebar_model
-                    .project(project_id)?
-                    .worktrees
-                    .iter()
-                    .find(|row| row.id == record.id && row.path == record.path)?
-                    .head_repository
-                    .as_ref()?;
-                let pr = matching_attached_pr(record, source, pull_requests.values().copied())?;
-                // Nothing is removed, so open chats, terminals and editors in the
-                // worktree need no protection from this notice.
-                if pr.state.0 != "MERGED"
-                    || record.head_oid.as_deref() != Some(pr.head_ref_oid.as_str())
-                    || record.lock.locked
-                    || record.prunable_reason.is_some()
-                {
-                    return None;
-                }
-                let target = self.project_target(project_id, Some(record.id))?;
-                if self.worktree_deletion_blocker(&target).is_some() {
-                    return None;
-                }
-                let branch = record
-                    .branch
-                    .as_deref()?
-                    .strip_prefix("refs/heads/")?
-                    .to_owned();
-                let request = crate::worktree_cleanup::RemovalRequest {
-                    repository: self.sidebar_model.project(project_id)?.repository.clone(),
-                    path: record.path.clone(),
-                    branch,
-                    head_oid: record.head_oid.clone()?,
-                    source_repository: source.clone(),
-                    pull_request: crate::github::PullRequestKey {
-                        repository: repository.clone(),
-                        number: pr.number,
-                    },
-                };
-                if self
-                    .project_ui
-                    .automatic_attempts
-                    .get(&record.id)
-                    .is_some_and(|attempt| {
-                        attempt.project == project_id
-                            && attempt.request == request
-                            && attempt.created_at_unix_ms == record.created_at_unix_ms
-                            && (attempt.retained || attempt.at.elapsed() < Duration::from_secs(30))
-                    })
-                {
-                    return None;
-                }
-                Some((target, request, record.created_at_unix_ms))
-            })
-            // A refused candidate must not monopolize every later refresh. Prefer
-            // unseen candidates, then those whose last attempt is oldest.
-            .min_by_key(|(target, _, _)| {
-                target.worktree.and_then(|id| {
-                    self.project_ui
-                        .automatic_attempts
-                        .get(&id)
-                        .map(|attempt| attempt.at)
-                })
-            });
-        let Some((target, request, created_at_unix_ms)) = candidate else {
-            return Task::none();
-        };
-        let Some(generation) = self.project_ui.next_automatic_attempt.checked_add(1) else {
-            return Task::none();
-        };
-        self.project_ui.next_automatic_attempt = generation;
-        let started_at = Instant::now();
-        let id = target.worktree.unwrap();
-        self.project_ui.automatic_attempts.insert(
-            id,
-            AutomaticAttempt {
-                project: project_id,
-                generation,
-                at: started_at,
-                request: request.clone(),
-                created_at_unix_ms,
-                retained: false,
-            },
-        );
-        cosmic::task::future(async move {
-            let inspected = request.clone();
-            let inspection = tokio::task::spawn_blocking(move || {
-                inspect_merged_worktree_notice(&inspected, created_at_unix_ms)
-            })
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "merged worktree inspection task failed");
-                MergedWorktreeInspection::Unavailable
-            });
-            Message::ProjectUi(Action::MergedWorktreeKept {
-                target,
-                generation,
-                request: Box::new(request),
-                inspection: Box::new(inspection),
-            })
-        })
-    }
-
     pub(super) fn acknowledge_merged_worktree_notices(
         &mut self,
         entry_id: Option<u64>,
     ) -> Task<Message> {
+        let daemon_ids: Vec<uuid::Uuid> = self
+            .notices
+            .recent()
+            .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
+            .filter_map(|entry| entry.notice.daemon_notice_id)
+            .collect();
+        for id in daemon_ids {
+            self.notification_ui.acknowledge(id);
+        }
         let acknowledged = &mut self.project_ui.acknowledged_merged_worktree_notices;
         let mut changed = false;
         for (worktree, fingerprint) in self
@@ -2214,92 +2031,6 @@ impl Cagents {
                 }
                 return self.start_worktree_deletion(target);
             }
-            Action::MergedWorktreeKept {
-                target,
-                generation,
-                request,
-                inspection,
-            } => {
-                let (request, inspection) = (*request, *inspection);
-                let Some(id) = target.worktree else {
-                    return Task::none();
-                };
-                let Some(attempt) = self.project_ui.automatic_attempts.get_mut(&id) else {
-                    return Task::none();
-                };
-                let Some(project) = self.sidebar_model.project(target.project) else {
-                    return Task::none();
-                };
-                let current_row = project.worktrees.iter().any(|row| {
-                    row.id == id
-                        && row.path == request.path
-                        && row.branch.as_deref().is_some_and(|branch| {
-                            branch == request.branch
-                                || branch.strip_prefix("refs/heads/")
-                                    == Some(request.branch.as_str())
-                        })
-                        && row.head_repository.as_ref().is_some_and(|source| {
-                            source.same_repository(&request.source_repository)
-                        })
-                });
-                let current_head =
-                    self.refresh_ui
-                        .git
-                        .worktrees(target.project)
-                        .is_none_or(|records| {
-                            records.iter().any(|(record, _)| {
-                                record.id == id
-                                    && record.path == request.path
-                                    && record.created_at_unix_ms == attempt.created_at_unix_ms
-                                    && record.head_oid.as_deref() == Some(request.head_oid.as_str())
-                                    && !record.lock.locked
-                                    && record.prunable_reason.is_none()
-                            })
-                        });
-                if attempt.generation != generation
-                    || attempt.project != target.project
-                    || attempt.request != request
-                    || attempt.retained
-                    || !current_row
-                    || !current_head
-                    || self.project_ui.deletions.contains_key(&id)
-                    || target.path != request.path
-                    || project.repository != request.repository
-                    || target.repository != request.repository
-                {
-                    return Task::none();
-                }
-                attempt.retained = !matches!(inspection, MergedWorktreeInspection::Changed);
-                // Automatic notices carry no authority to retry deletion.
-                match inspection {
-                    MergedWorktreeInspection::Changed => {}
-                    MergedWorktreeInspection::Unavailable => {
-                        self.status = Some(
-                            merged_worktree_notice(&target.label, None)
-                                .with_key(NoticeKey::MergedWorktree(id)),
-                        );
-                    }
-                    MergedWorktreeInspection::Checked {
-                        contents,
-                        fingerprint,
-                    } => {
-                        if self
-                            .project_ui
-                            .acknowledged_merged_worktree_notices
-                            .get(&id)
-                            != Some(&fingerprint)
-                        {
-                            let notice = merged_worktree_notice(&target.label, Some(&contents))
-                                .with_key(NoticeKey::MergedWorktree(id));
-                            self.status = Some(TransientNotice {
-                                merged_worktree_fingerprint: Some(fingerprint),
-                                ..notice
-                            });
-                        }
-                    }
-                }
-                return Task::none();
-            }
             Action::Deleted {
                 target,
                 capture,
@@ -2528,8 +2259,6 @@ impl Cagents {
             return Task::none();
         }
         let capture = self.capture_worktree_removal(&target);
-        // A user confirmation supersedes any queued automatic notice.
-        self.project_ui.automatic_attempts.remove(&id);
         self.project_ui.deletions.insert(
             id,
             Deletion {
@@ -3231,107 +2960,6 @@ impl Cagents {
     }
 }
 
-/// The fingerprint names what the notice warns about without reading the
-/// contents of any user files.
-fn inspect_merged_worktree_notice(
-    request: &crate::worktree_cleanup::RemovalRequest,
-    created_at_unix_ms: Option<i64>,
-) -> MergedWorktreeInspection {
-    let (status, ignored) = match inspect_merged_worktree(&request.path) {
-        Ok(state) => state,
-        Err(error) => {
-            tracing::warn!(%error, "could not inspect merged worktree");
-            return MergedWorktreeInspection::Unavailable;
-        }
-    };
-    if !matches!(&status.head, crate::repository::HeadState::Branch { name, oid }
-        if name == &request.branch && oid == &request.head_oid)
-    {
-        return MergedWorktreeInspection::Changed;
-    }
-    let mut hasher = blake3::Hasher::new();
-    let basis = (
-        request.repository.as_os_str().as_encoded_bytes(),
-        &request.branch,
-        &request.head_oid,
-        &request.source_repository,
-        &request.pull_request,
-        created_at_unix_ms,
-        &status.entries,
-        &ignored,
-    );
-    if let Err(error) = serde_json::to_writer(&mut hasher, &basis) {
-        tracing::warn!(%error, "could not identify the inspected merged worktree");
-        return MergedWorktreeInspection::Unavailable;
-    }
-    let fingerprint = hasher.finalize().to_hex().to_string();
-    MergedWorktreeInspection::Checked {
-        contents: MergedWorktreeContents {
-            uncommitted: status.dirty.is_dirty(),
-            ignored: ignored.iter().map(ToString::to_string).collect(),
-        },
-        fingerprint,
-    }
-}
-
-fn inspect_merged_worktree(
-    path: &Path,
-) -> Result<(StatusSnapshot, Vec<crate::repository::RepoPath>), crate::repository::RepositoryError>
-{
-    let repository = crate::repository::RepositoryService::system("git");
-    let cancellation = crate::process::CancellationToken::new();
-    let status = repository.status(path, &cancellation)?;
-    let ignored = repository.notable_ignored_files(path, &cancellation)?;
-    Ok((status, ignored))
-}
-
-/// Says what deleting a merged worktree would discard. A few ignored files are
-/// named inline; when more remain, the details list a bounded number of them.
-fn merged_worktree_notice(
-    label: &str,
-    contents: Option<&MergedWorktreeContents>,
-) -> TransientNotice {
-    const INLINE: usize = 3;
-    const DETAILED: usize = 50;
-    let Some(MergedWorktreeContents {
-        uncommitted,
-        ignored: files,
-    }) = contents
-    else {
-        return TransientNotice::warning(format!(
-            "{label} is merged. Its worktree could not be checked for uncommitted changes or ignored files; review it before deleting it."
-        ));
-    };
-    if files.is_empty() && !uncommitted {
-        return TransientNotice::warning(format!(
-            "{label} is merged. You can delete its worktree from its menu in Projects when you no longer need it."
-        ));
-    }
-    let mut held = Vec::new();
-    if *uncommitted {
-        held.push("uncommitted changes".to_owned());
-    }
-    if !files.is_empty() {
-        let mut names = files[..files.len().min(INLINE)].join(", ");
-        if files.len() > INLINE {
-            names.push_str(&format!(" and {} more", files.len() - INLINE));
-        }
-        held.push(format!("ignored files ({names})"));
-    }
-    let notice = TransientNotice::warning(format!(
-        "{label} is merged. Its worktree still has {}, which deleting it would discard.",
-        held.join(" and ")
-    ));
-    if files.len() <= INLINE {
-        return notice;
-    }
-    let mut details = files[..files.len().min(DETAILED)].join("\n");
-    if files.len() > DETAILED {
-        details.push_str(&format!("\n… and {} more", files.len() - DETAILED));
-    }
-    notice.with_details(details)
-}
-
 pub(super) fn launch_task(executable: PathBuf, path: PathBuf, editor: bool) -> Task<Message> {
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
@@ -3667,11 +3295,10 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::Deleted { .. }
         | Action::DeviceRemovalChecked { .. }
         | Action::Dismiss => true,
-        // Opening an editor or file manager and inspecting a merged
-        // worktree use this computer; commands arrive through the sidebar.
+        // Opening an editor or file manager uses this computer; commands arrive
+        // through the sidebar.
         Action::Command { .. }
         | Action::EditorsLoaded(_)
-        | Action::MergedWorktreeKept { .. }
         | Action::AvatarLoaded { .. }
         | Action::Finished(_) => false,
     }

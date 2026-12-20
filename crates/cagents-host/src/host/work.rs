@@ -19,6 +19,7 @@ mod census;
 mod conversations;
 mod forge;
 mod items;
+pub(in crate::host) mod merged_notices;
 mod merges;
 mod removal;
 mod scan;
@@ -216,6 +217,16 @@ impl Jobs {
         }
         state.queue.pop_front()
     }
+}
+
+/// What the merged-worktree notice watcher reads from the Work board:
+/// which projects are open, which have finished both local and forge reads,
+/// and which non-primary unlocked worktrees sit at their merged PR's commit.
+struct MergedWorktreeScan {
+    projects_loaded: bool,
+    open_projects: BTreeSet<PathBuf>,
+    scanned_projects: BTreeSet<PathBuf>,
+    candidates: Vec<merges::Candidate>,
 }
 
 /// One open Git project as the board sees it.
@@ -516,6 +527,8 @@ fn full_change() -> git_watch::Change {
 
 struct Shared {
     projects: BTreeMap<PathBuf, Tracked>,
+    /// True once `refresh_projects` has loaded the open project list at least once.
+    projects_loaded: bool,
     /// GitHub facts shared by every local project that names the same remote.
     listings: forge::Listings,
     pins: BTreeMap<(PathBuf, String), Column>,
@@ -1198,6 +1211,40 @@ impl Handle {
             .collect()
     }
 
+    /// Snapshot of open projects, which have completed both local and forge
+    /// reads, and merged non-primary unlocked worktrees ready for inspection.
+    fn merged_worktree_scan(&self) -> MergedWorktreeScan {
+        let shared = self.shared();
+        let projects_loaded = shared.projects_loaded;
+        let open_projects: BTreeSet<PathBuf> = shared.projects.keys().cloned().collect();
+        let scanned: Vec<_> = shared
+            .projects
+            .iter()
+            .filter_map(|(repository, tracked)| {
+                Some((
+                    repository.clone(),
+                    tracked.local.clone()?,
+                    tracked.snapshot.clone()?,
+                ))
+            })
+            .collect();
+        drop(shared);
+        let scanned_projects: BTreeSet<PathBuf> = scanned
+            .iter()
+            .map(|(repository, _, _)| repository.clone())
+            .collect();
+        let candidates = scanned
+            .iter()
+            .flat_map(|(project, local, snapshot)| merges::candidates(project, local, snapshot))
+            .collect();
+        MergedWorktreeScan {
+            projects_loaded,
+            open_projects,
+            scanned_projects,
+            candidates,
+        }
+    }
+
     fn project_generation(&self) -> u64 {
         self.0.project_generation.load(Ordering::Acquire)
     }
@@ -1205,6 +1252,7 @@ impl Handle {
     fn load(host: Weak<HostLock>, mut store: Option<store::Store>, stale_after_days: u16) -> Self {
         let mut shared = Shared {
             projects: BTreeMap::new(),
+            projects_loaded: false,
             listings: forge::Listings::default(),
             pins: BTreeMap::new(),
             session_activity: HashMap::new(),
@@ -1638,6 +1686,7 @@ impl Handle {
         self.0.publisher.notify();
         if let Some(host) = self.0.host.upgrade() {
             super::automations::merges::wake(&host);
+            merged_notices::wake(&host);
         }
     }
 
@@ -2292,7 +2341,10 @@ impl Scanner {
                 drop(shared);
                 handle.0.publisher.notify();
                 handle.projection_changed();
+            } else {
+                drop(shared);
             }
+            merged_notices::settings_changed(host);
         }
         self.drain(handle);
         if self
@@ -2317,6 +2369,7 @@ impl Scanner {
                     return false;
                 }
             };
+        shared.projects_loaded = true;
         let mut active: BTreeSet<_> = projects
             .into_iter()
             .map(|project| project.repository)

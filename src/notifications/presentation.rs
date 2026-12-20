@@ -16,6 +16,9 @@ pub struct Message {
 pub fn message(event: &super::Event, previews: bool) -> Message {
     use super::{Kind, RequestType, Target};
     let content = previews.then_some(event.content.as_ref()).flatten();
+    let excerpt = content
+        .map(|content| plain_preview(&content.preview))
+        .filter(|value| !value.is_empty());
     let outcome = match event.evidence.kind {
         Kind::Succeeded => "Response ready",
         Kind::Failed => "Run failed",
@@ -36,6 +39,15 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         Kind::AutomationPaused => "Automation pause recorded",
         Kind::AutomationBlocked => "Automation block recorded",
         Kind::NotResumed => "Did not resume when this computer started",
+        Kind::MergedWorktree => {
+            if excerpt.is_some() {
+                "Merged worktree"
+            } else if let Target::MergedWorktree(worktree) = &event.target {
+                worktree.reason.desktop_summary()
+            } else {
+                "Merged worktree needs review before deletion"
+            }
+        }
     };
     let inbox = matches!(event.target, Target::SessionInbox(_));
     let context = if inbox {
@@ -53,9 +65,6 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
             context.clone()
         }
     });
-    let excerpt = content
-        .map(|content| plain_preview(&content.preview))
-        .filter(|value| !value.is_empty());
     // Some desktop servers show only the first body line. Put the useful
     // context beside its event distinction, ahead of secondary attribution.
     let mut body = match &excerpt {
@@ -77,6 +86,7 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
             Target::PullRequest(_) => "Open review",
             Target::SessionInbox(_) => "Open terminal",
             Target::Automation { .. } => "Open history",
+            Target::MergedWorktree(_) => "Open worktree",
             _ => "Open conversation",
         },
         needs_input: event.evidence.kind.asks(),
@@ -486,5 +496,48 @@ mod tests {
             assert_eq!(rich.action, "Open history");
             assert_eq!(event.evidence.kind.label(), caption);
         }
+    }
+
+    #[test]
+    fn merged_worktree_presentation_respects_message_previews() {
+        use crate::notifications::{Content, Event, MergedWorktree, MergedWorktreeReason};
+        let event = Event::merged_worktree(
+            MergedWorktree {
+                repository: "/repo".into(),
+                worktree: "/repo/.worktrees/secret-branch".into(),
+                pull_request_repository: "acme/repo".into(),
+                number: 42,
+                branch: "secret-branch".into(),
+                reason: MergedWorktreeReason::UncommittedAndIgnored,
+            },
+            "fp-1".into(),
+            Some(Content {
+                conversation: "secret-branch".into(),
+                preview:
+                    "Uncommitted changes and ignored files (.env) would be discarded if deleted"
+                        .into(),
+                request: None,
+            }),
+        );
+        event.validate().unwrap();
+        let private = message(&event, false);
+        assert_eq!(private.title, "acme/repo #42");
+        assert_eq!(
+            private.body,
+            "Merged worktree has uncommitted changes and ignored files"
+        );
+        assert_eq!(private.action, "Open worktree");
+        assert!(!private.needs_input);
+        assert!(!private.title.contains("secret-branch"));
+        assert!(!private.body.contains(".env"));
+
+        let rich = message(&event, true);
+        assert_eq!(rich.title, "secret-branch");
+        assert_eq!(
+            rich.body,
+            "Merged worktree: Uncommitted changes and ignored files (.env) would be discarded if deleted\nacme/repo #42"
+        );
+        assert_eq!(rich.action, "Open worktree");
+        assert!(!rich.needs_input);
     }
 }

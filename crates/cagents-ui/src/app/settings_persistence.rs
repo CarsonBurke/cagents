@@ -16,6 +16,7 @@ pub(super) struct State {
     pub(super) save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     pub(super) window_view_save_lane: Arc<std::sync::Mutex<u64>>,
     pub(super) window_view_save_pending: bool,
+    pub(super) merged_worktree_reload_generation: Option<u64>,
 }
 
 impl State {
@@ -29,6 +30,7 @@ impl State {
             save_lane: Arc::new(std::sync::Mutex::new(None)),
             window_view_save_lane: Default::default(),
             window_view_save_pending: false,
+            merged_worktree_reload_generation: None,
         }
     }
 
@@ -914,6 +916,10 @@ impl Cagents {
         if previous.notifications != self.settings.notifications {
             self.notification_ui
                 .preferences(self.settings.notifications);
+        }
+        if previous.notify_merged_worktrees != self.settings.notify_merged_worktrees {
+            self.settings_persistence.merged_worktree_reload_generation =
+                Some(self.settings_persistence.save_generation);
         }
         if previous.hibernation_delay_ms != self.settings.hibernation_delay_ms {
             // Reconciled here rather than through a queued `LifecycleSweep`,

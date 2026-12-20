@@ -1903,6 +1903,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             )
             .ok()
     };
+    let mut merged_worktree_notices = if recovery_only || workspace_reopening(&host) {
+        None
+    } else {
+        work::merged_notices::start(&host)
+            .inspect_err(|error| tracing::warn!(%error, "merged worktree alerts are unavailable"))
+            .ok()
+    };
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2096,6 +2103,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "automations started by merges are unavailable"),
                     )
                     .ok();
+                merged_worktree_notices = work::merged_notices::start(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "merged worktree alerts are unavailable"),
+                    )
+                    .ok();
                 schedule_service = schedules::start(&host)
                     .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
                     .ok();
@@ -2188,6 +2200,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     // Before the broker, which starts its runs.
                     drop(prompt_answering.take());
                     drop(merge_automations.take());
+                    drop(merged_worktree_notices.take());
                     drop(automation_broker.take());
                     drop(schedule_service.take());
                     drop(courier.take());
@@ -2315,6 +2328,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         drop(stall_watch);
         drop(prompt_answering);
         drop(merge_automations);
+        drop(merged_worktree_notices);
         drop(automation_broker);
         drop(schedule_service);
         drop(courier);

@@ -787,6 +787,7 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
             Kind::AutomationPaused => api::NoticeKind::AutomationPaused,
             Kind::AutomationBlocked => api::NoticeKind::AutomationBlocked,
             Kind::NotResumed => api::NoticeKind::NotResumed,
+            Kind::MergedWorktree => api::NoticeKind::MergedWorktree,
         },
         title: event.evidence.kind.label().into(),
         session: match &event.target {
@@ -794,7 +795,8 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
             notifications::Target::PullRequest(_)
             | notifications::Target::AgentRun(_)
             | notifications::Target::SessionInbox(_)
-            | notifications::Target::Automation { .. } => {
+            | notifications::Target::Automation { .. }
+            | notifications::Target::MergedWorktree(_) => {
                 event.source_session.map(|id| id.to_string())
             }
         },

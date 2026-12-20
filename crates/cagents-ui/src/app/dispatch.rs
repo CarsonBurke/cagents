@@ -619,7 +619,7 @@ impl Cagents {
                 project_id,
                 generation,
                 worktrees,
-                recent,
+                recent: _,
                 archived,
                 expected,
             } => {
@@ -656,7 +656,7 @@ impl Cagents {
                     )
                 {
                     let archived = initial.associations;
-                    let mut worktrees = worktrees
+                    let worktrees = worktrees
                         .into_iter()
                         .filter(|(record, _)| {
                             if initial.unanswered_only && !archived.iter().any(|pr| pr.worktree == record.id) {
@@ -683,29 +683,7 @@ impl Cagents {
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
                     project.show_newest_pull_requests(&self.pull_request_observations);
-                    let recent = if initial.unanswered_only {
-                        // The current listing may already make the match
-                        // ambiguous. Only use a proof the row could display.
-                        worktrees.retain(|(record, _)| {
-                            project
-                                .worktrees
-                                .iter()
-                                .find(|row| row.id == record.id)
-                                .and_then(SidebarWorktree::pull_request)
-                                .is_some_and(|shown| archived.iter().any(|proof| {
-                                    proof.worktree == record.id && proof.pull_request.url == shown.url
-                                }))
-                        });
-                        &[]
-                    } else {
-                        recent.as_slice()
-                    };
-                    return Task::batch([
-                        self.cleanup_merged_worktree_task(
-                            project_id, Some(&worktrees), recent, &archived,
-                        ),
-                        self.start_git_reads(),
-                    ]);
+                    return self.start_git_reads();
                 }
                 Task::none()
             }
@@ -1273,6 +1251,7 @@ impl Cagents {
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
+                        into.notify_merged_worktrees = settings.notify_merged_worktrees;
                     };
                     if let Some(saved) = lane.as_mut() {
                         adopt(Arc::make_mut(&mut saved.settings));
@@ -1287,6 +1266,10 @@ impl Cagents {
                     // shortcuts here their defaults too.
                     self.adopt_changed_shortcuts(&previous, |_| false);
                     self.sync_sidebar_checkouts();
+                    if previous.notify_merged_worktrees != self.settings.notify_merged_worktrees {
+                        self.notification_ui
+                            .preferences(self.settings.notifications);
+                    }
                     let candidates = self.sync_candidates_enabled();
                     if self.account_ui.set_turned_off(&self.settings) {
                         return Task::batch([candidates, self.accounts_surface_changed()]);
@@ -1298,10 +1281,20 @@ impl Cagents {
             Message::SettingsSaved { generation, result } => {
                 match result {
                     Ok(saved) => {
-                        if saved.generation >= self.settings_persistence.ack_generation {
+                        let saved_generation = saved.generation;
+                        if saved_generation >= self.settings_persistence.ack_generation {
                             self.settings_ui.save_error = None;
                         }
                         self.acknowledge_settings_save(saved);
+                        if self
+                            .settings_persistence
+                            .merged_worktree_reload_generation
+                            .is_some_and(|target| saved_generation >= target)
+                        {
+                            self.settings_persistence.merged_worktree_reload_generation = None;
+                            self.notification_ui
+                                .preferences(self.settings.notifications);
+                        }
                     }
                     Err(error) if generation >= self.settings_persistence.ack_generation => {
                         let message = if self.settings_path.is_none() {

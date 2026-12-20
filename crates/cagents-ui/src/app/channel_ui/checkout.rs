@@ -318,7 +318,7 @@ impl Cagents {
         }
     }
 
-    fn awaiting_device_checkouts(&self, project_id: ProjectId) -> bool {
+    pub(in crate::app) fn awaiting_device_checkouts(&self, project_id: ProjectId) -> bool {
         crate::device::is_remote()
             && self
                 .sidebar_model

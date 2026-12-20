@@ -44,6 +44,10 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn capture(path: &Path) -> Result<Self, String> {
         if !path.is_absolute() {
             return Err("The worktree path must be absolute".into());

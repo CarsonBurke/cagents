@@ -1707,6 +1707,7 @@ pub enum NoticeKind {
     AutomationPaused,
     AutomationBlocked,
     NotResumed,
+    MergedWorktree,
     #[serde(other)]
     Unknown,
 }

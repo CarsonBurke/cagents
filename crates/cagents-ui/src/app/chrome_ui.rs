@@ -2058,7 +2058,20 @@ impl Cagents {
                     .width(Length::Fill)
                     .into()
             };
-            let body = if let Some((worktree, fingerprint)) =
+            let body = if let Some(daemon_id) = entry.notice.daemon_notice_id {
+                let unread = !self.notification_ui.is_acknowledged(daemon_id)
+                    && self
+                        .notification_ui
+                        .snapshot
+                        .notices
+                        .iter()
+                        .any(|notice| notice.id == daemon_id && !notice.acknowledged);
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused && unread && !self.modal_is_open(),
+                )
+            } else if let Some((worktree, fingerprint)) =
                 entry.notice.merged_worktree_acknowledgement()
             {
                 let unread = self

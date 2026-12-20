@@ -1195,21 +1195,10 @@ impl Cagents {
                 self.observe_pull_requests(|seen| seen.take_listed(archived.seen()));
                 self.show_listed_pull_requests(project, &availability);
                 self.update_review_binding(project, &availability, binding.map(|binding| *binding));
-                let cleanup = match &availability {
-                    GitHubAvailability::Ready { pull_requests, .. } => self
-                        .cleanup_merged_worktree_task(
-                            project,
-                            None,
-                            pull_requests.iter().map(|(pr, _)| pr),
-                            &archived.associations,
-                        ),
-                    _ => Task::none(),
-                };
                 self.repository_load
                     .github_availability
                     .insert(project, availability);
                 return Task::batch([
-                    cleanup,
                     avatar,
                     self.open_pending_pull_requests(project),
                     self.update_review_requests(review_request_ui::Action::Tick),
@@ -1358,7 +1347,11 @@ impl Cagents {
                         );
                     }
                 }
-                return Task::batch([worktree_owners, self.start_git_reads()]);
+                return Task::batch([
+                    worktree_owners,
+                    self.try_merged_worktree_activation(),
+                    self.start_git_reads(),
+                ]);
             }
         }
         self.start_git_reads()
