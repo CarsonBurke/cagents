@@ -1082,7 +1082,7 @@ mod flow_tests {
                 {
                     let state = host.lock().unwrap();
                     assert!(state.chat_spawning.is_empty());
-                    assert!(state.chats[&original.id].handle.is_read_only_history());
+                    assert!(state.chats[&original.id].handle().is_read_only_history());
                 }
                 // After a reboot the old provider cannot survive. Exercise
                 // the same ledger's positive resume with a successor host.
