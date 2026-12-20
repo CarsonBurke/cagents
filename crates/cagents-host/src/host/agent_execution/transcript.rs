@@ -1178,7 +1178,6 @@ mod tests {
         directory::{Entry, Surface},
         transcript::Content,
     };
-    use crate::digest::sha256_hex;
 
     fn codex_source(root: &std::path::Path) -> (Source, PathBuf) {
         let id = "01a1b0ba-e200-7000-8000-000000000002";
@@ -1997,6 +1996,7 @@ mod tests {
     #[test]
     #[ignore = "opt-in transcript measurement"]
     fn measure_rollout_page() {
+        use crate::digest::sha256_hex;
         use std::{fs, io::Write as _, path::Path, time::Instant};
 
         fn metric(path: &str, key: &str) -> u64 {
