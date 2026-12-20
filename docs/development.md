@@ -1251,7 +1251,8 @@ State and full per-commit lane logs live in
 creates or updates one issue titled **Main Rust build sentinel: compilation
 failure**, reopens it if closed, and includes the SHA, parents, last passing SHA,
 lane statuses with their warning counts, and diagnostic tails. A later passing commit adds a recovery
-comment; a person closes the issue. Successful commits need no GitHub API call.
+comment, replaces the body with the passing SHA and closes the issue, so an open
+issue always means main is broken. Successful commits need no GitHub API call.
 Notification failures retain the completed result for retry without rebuilding;
 rate limits defer attempts until the reset from `gh api rate_limit`. Other
 notification attempts wait at least two minutes. A main force-push resets the

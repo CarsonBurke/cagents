@@ -581,10 +581,22 @@ def report(repository, directory, state):
     failed = failed_lanes(pending)
     if not failed:
         if state.get("failing"):
-            gh("issue", "comment", str(state["issue"]), "--body",
-               f"Recovered at `{pending['sha']}`: build checks passed on fw16 in every lane, "
-               "without warnings from the workspace's crates.")
+            # Agents read an open issue as a broken main, so a recovered one
+            # closes, and its body no longer describes the failure. Each step
+            # is kept, so a retry after a failed call repeats no comment.
+            issue = str(state["issue"])
+            if state.get("build_recovery") != pending["sha"]:
+                body_file = directory / "issue.md"
+                body_file.write_text(f"Main builds at `{pending['sha']}` on fw16 in every lane.\n")
+                gh("issue", "edit", issue, "--body-file", str(body_file))
+                gh("issue", "comment", issue, "--body",
+                   f"Recovered at `{pending['sha']}`: build checks passed on fw16 in every lane, "
+                   "without warnings from the workspace's crates.")
+                state["build_recovery"] = pending["sha"]
+                save(directory / "state.json", state)
+            gh("issue", "close", issue)
         state["failing"] = False
+        state.pop("build_recovery", None)
         return
     if not state.get("issue"):
         matches = json.loads(gh("issue", "list", "--state", "all", "--search",
