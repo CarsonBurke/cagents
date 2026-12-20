@@ -28,24 +28,24 @@ cagents-mobile-api = { path = "../mobile-api" }
 cagents-terminal-client = { path = "../cagents-terminal-client" }
 cagents-work-client = { path = "../cagents-work-client" }
 cagents = { path = "../..", default-features = false }
-base64 = "0.22"
-clap = { version = "4.5", features = ["derive"] }
-clap_complete = "=4.5.61"
-crossbeam-channel = "0.5"
-imara-diff = "0.2.0"
-libc = "0.2.189"
-png = "0.18"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
-tempfile = "3.21"
-tracing = "0.1"
-url = { version = "2.5", features = ["serde"] }
+base64.workspace = true
+clap = { workspace = true, features = ["derive"] }
+clap_complete.workspace = true
+crossbeam-channel.workspace = true
+imara-diff.workspace = true
+libc.workspace = true
+png.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+url = { workspace = true, features = ["serde"] }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
-unicode-width = "0.2.2"
-uuid = { version = "1.18", features = ["serde", "v4"] }
+unicode-width.workspace = true
+uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
-postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+ed25519-dalek = { workspace = true, features = ["std"] }
+postcard = { workspace = true, features = ["use-std"] }

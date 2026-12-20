@@ -20,19 +20,19 @@ name = "repair-closed-terminal-owner"
 required-features = ["ui"]
 
 [dependencies]
-async-channel = { version = "2.5", optional = true }
+async-channel = { workspace = true, optional = true }
 cagents = { path = "../..", default-features = false }
-libc = "0.2.189"
-rusqlite = { version = "0.37", features = ["bundled"] }
-serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
-sha2 = "0.10"
-tempfile = "3.21"
-thiserror = "2.0"
-tracing = "0.1"
-url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["serde", "v4"] }
+libc.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }

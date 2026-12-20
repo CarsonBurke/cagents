@@ -15,9 +15,9 @@ test-support = []
 [dependencies]
 # The daemon or ADE selects the shared repository API through its own lane.
 cagents = { path = "../..", default-features = false }
-libc = "0.2.189"
+libc.workspace = true
 notify.workspace = true
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
-tempfile = "3.21"
+tempfile.workspace = true

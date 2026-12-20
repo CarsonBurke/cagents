@@ -61,56 +61,56 @@ cagents-ui-transcript = { path = "../cagents-ui-transcript" }
 # separate executable, so no UI lane links Chromium. Every lane speaks it to
 # draw page snapshots where the host is installed.
 cagents-browser = { path = "../cagents-browser" }
-unicode-segmentation = "1.13.3"
-async-channel = "2.5"
-base64 = "0.22"
-blake3 = "1.8"
-crossbeam-channel = "0.5"
-directories = "6.0"
+unicode-segmentation.workspace = true
+async-channel.workspace = true
+base64.workspace = true
+blake3.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
 # Fast fixed-seed hashing of what the views draw (see `crates/cagents-ui-kit/src/fingerprint.rs`);
 # already in the resolved graph through hashbrown.
-foldhash = "0.2"
+foldhash.workspace = true
 # Follows sshd_config `Include` patterns to find the SSH port a phone uses.
-glob = "0.3.4"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
-iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
+glob.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+iced_accessibility.workspace = true
 # Exact same package/source as libcosmic's iced; only its hot feature is added.
-iced_hot = { package = "iced", git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, optional = true }
-libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
+iced_hot = { workspace = true, optional = true }
+libcosmic = { workspace = true, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
 indexmap = "2.14"
-libc = "0.2.189"
+libc.workspace = true
 # Finds records worth parsing in large provider transcripts for the resume
 # picker; already in the resolved graph through regex.
-memchr = "2.7"
+memchr.workspace = true
 notify.workspace = true
-postcard = { version = "1.1", default-features = false, features = ["use-std"] }
-pulldown-cmark = { version = "0.12.2", default-features = false }
-regex = "1.13"
-rusqlite = { version = "0.37", features = ["bundled"] }
-jiff = "0.2.35"
-serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = "1.0"
-sha2 = "0.10"
-thiserror = "2.0"
-tempfile = "3.21"
-tokio = { version = "1.47", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-toml = { version = "1.1.4", features = ["preserve_order"] }
-url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["serde", "v4"] }
+postcard = { workspace = true, features = ["use-std"] }
+pulldown-cmark.workspace = true
+regex.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
+jiff.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+toml = { workspace = true, features = ["preserve_order"] }
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 # Platform backends are explicit rather than inherited from iced/winit defaults.
 # Match the common package identities so Cargo unifies widget/runtime features.
 [target.'cfg(target_os = "linux")'.dependencies]
 cagents-browser-import = { path = "../browser-import", features = ["desktop-keyring"] }
-libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["wayland", "x11"] }
+libcosmic = { workspace = true, features = ["wayland", "x11"] }
 raw-window-handle = "=0.6.2"
-wayland-client = { version = "=0.31.15", features = ["system"] }
+wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 wayland-server = { version = "=0.31.14", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS has no XDG portal, so libcosmic's file dialogs use the native panels.
-libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["rfd"] }
+libcosmic = { workspace = true, features = ["rfd"] }
 # The main window's AppKit conventions: an application delegate that routes
 # Quit through the window, the Window menu, Control-click as a secondary click
 # and the traffic lights' measured place. winit already links these exact
@@ -134,6 +134,6 @@ cagents-ui-accounts = { path = "../cagents-ui-accounts", features = ["test-suppo
 cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
-tokio = { version = "1.47", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 # Builds imported cookies in the browser's tests.
-zeroize = "1.8"
+zeroize.workspace = true

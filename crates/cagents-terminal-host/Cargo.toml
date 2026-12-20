@@ -27,31 +27,31 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["host"] }
-arc-swap = "1.7"
-base64 = "0.22"
-crossbeam-channel = "0.5"
-libc = "0.2.189"
-memchr = "2.8"
+arc-swap.workspace = true
+base64.workspace = true
+crossbeam-channel.workspace = true
+libc.workspace = true
+memchr.workspace = true
 ghostty-vt = { path = "../ghostty-vt" }
 portable-pty = { version = "0.9", features = ["serde_support"] }
-postcard = { version = "1.1", default-features = false, features = ["use-std"] }
-serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+postcard = { workspace = true, features = ["use-std"] }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 socket2 = "0.6"
-thiserror = "2.0"
-tokio = { version = "1.47", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tracing = "0.1"
-unicode-casefold = "0.2"
-url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["serde", "v4"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+unicode-casefold.workspace = true
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
 cagents-terminal-client = { path = "../cagents-terminal-client" }
 cagents-window-store = { path = "../cagents-window-store", features = ["host"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["host", "test-support"] }
-directories = "6.0"
-tempfile = "3.21"
-tokio = { version = "1.47", features = ["test-util"] }
+directories.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 # The terminal workload example's logging.
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
