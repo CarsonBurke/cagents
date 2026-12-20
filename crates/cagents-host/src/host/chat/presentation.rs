@@ -1006,7 +1006,7 @@ impl SharedChatPresentation {
     /// Broadcasts `message` to either visible subscribers (`visible_only`) or
     /// all subscribers of `stream`, resolving client queues from
     /// `SharedWatchers` without acquiring `HostMutex<HostState>`.
-    pub(super) fn broadcast_stream(
+    pub(in crate::host) fn broadcast_stream(
         &self,
         stream: &ChatStream,
         visible_only: bool,
@@ -1025,6 +1025,11 @@ impl SharedChatPresentation {
             return;
         }
         publish(&self.proof, queues.iter().map(Arc::as_ref), || message);
+    }
+
+    pub(in crate::host) fn is_live_chat(&self, chat_id: TerminalId) -> bool {
+        self.stream(chat_id)
+            .is_some_and(|stream| stream.lock().is_live_chat())
     }
 }
 

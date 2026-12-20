@@ -65,6 +65,15 @@ pub(in crate::host) fn browser(
     origin: ClientId,
     request: Request,
 ) -> Result<Reply, ProtocolError> {
+    browser_with_approval(host, origin, request, None)
+}
+
+pub(in crate::host) fn browser_with_approval(
+    host: &SharedHost,
+    origin: ClientId,
+    request: Request,
+    sandbox_approval: Option<uuid::Uuid>,
+) -> Result<Reply, ProtocolError> {
     let caller = terminals::agent_session(host, origin)?;
     match request {
         Request::Open { url, operation } => {
@@ -120,7 +129,11 @@ pub(in crate::host) fn browser(
                 ));
             }
             let grant = match caller {
-                Some((lineage, session)) => browser_cdp::Grant::Lineage { lineage, session },
+                Some((lineage, session)) => browser_cdp::Grant::Lineage {
+                    lineage,
+                    session,
+                    approval: sandbox_approval,
+                },
                 None => browser_cdp::Grant::Person,
             };
             let authority = caller.and_then(|_| host.client_standing().authority(origin));
@@ -489,6 +502,25 @@ fn closed_before(
         }
     }
     pane.ok_or_else(|| unknown(browser))
+}
+
+/// Validates that `lineage` is authorized to close `browser` right now,
+/// returning its current URL only when authorized (never disclosing another
+/// session's or person's pane URL) so a sandboxed close prompt only appears
+/// for panes the caller actually controls.
+pub(in crate::host) fn preflight_agent_close(
+    host: &SharedHost,
+    lineage: Lineage,
+    browser: BrowserId,
+) -> Result<Option<String>, ProtocolError> {
+    let Some(owner) = with_registry(host, |registry| registry.browser_owner(browser))? else {
+        let pane = closed_before(host, Some(lineage), browser)?;
+        return Ok(Some(pane.url.as_str().to_owned()));
+    };
+    authorize(host, lineage, &owner)?;
+    let model = snapshot(host, None)?;
+    let closing = describe(&model, &owner).ok_or_else(|| unknown(browser))?;
+    Ok(Some(closing.url.as_str().to_owned()))
 }
 
 /// Refuses an agent's close of a pane it does not control now.

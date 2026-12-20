@@ -842,6 +842,7 @@ fn changed_for_instance(
         }
         if let Some(notifications) = host.services().notifications()
             && stream.handle.actor_identity().is_none()
+            && !host.services().sandbox_approvals().has_pending(id)
             && matches!(
                 &update,
                 Update::Activity {
@@ -890,11 +891,20 @@ fn changed_for_instance(
         }
         let presentation = matches!(update, Update::Presentation);
         let message = match &update {
-            &Update::Activity { state, generation } => Some(ServerMessage::ChatActivity {
-                chat_id: id,
-                state,
-                generation,
-            }),
+            &Update::Activity { state, generation } => {
+                let (overlay_gen, has_pending) =
+                    host.services().sandbox_approvals().activity_overlay(id);
+                let state = if has_pending {
+                    crate::agent::ActivityState::Approval
+                } else {
+                    state
+                };
+                Some(ServerMessage::ChatActivity {
+                    chat_id: id,
+                    state,
+                    generation: generation.saturating_add(overlay_gen),
+                })
+            }
             Update::Presentation => Some(ServerMessage::ChatChanged { chat_id: id }),
             Update::AccountUsage {
                 report,
@@ -1117,6 +1127,8 @@ fn changed_for_instance(
     }
 }
 /// Hydration may contact a retained helper and must run outside HostState.
+/// Used for not-yet-installed actors whose `chat_added(id)` will reset any
+/// predecessor's sandbox overlay.
 fn session_snapshot(session: &Session, handle: &Handle) -> Result<ServerResponse, String> {
     if handle.is_close_only() {
         return Err(
@@ -1131,6 +1143,20 @@ fn session_snapshot(session: &Session, handle: &Handle) -> Result<ServerResponse
     session.launch.session_id = snapshot.session_id.clone();
     session.native_continuity = snapshot.native_continuity.clone();
     Ok(ServerResponse::ChatAttached { session, snapshot })
+}
+
+/// Snapshot of an already-installed chat, with any live sandbox approval
+/// overlay applied.
+fn installed_session_snapshot(
+    approvals: &super::sandbox_approvals::SandboxApprovals,
+    session: &Session,
+    handle: &Handle,
+) -> Result<ServerResponse, String> {
+    let mut response = session_snapshot(session, handle)?;
+    if let ServerResponse::ChatAttached { snapshot, .. } = &mut response {
+        approvals.apply_to_snapshot(session.id, snapshot);
+    }
+    Ok(response)
 }
 
 /// What a new subscriber is told of how the provider addresses a chat's
@@ -1161,7 +1187,9 @@ fn current_session_snapshot(
     handle: Handle,
     execution_instance: uuid::Uuid,
 ) -> Result<ServerResponse, ProtocolError> {
-    let response = session_snapshot(&session, &handle).map_err(retryable_unavailable)?;
+    let response =
+        installed_session_snapshot(&host.services().sandbox_approvals(), &session, &handle)
+            .map_err(retryable_unavailable)?;
     if host.shutting_down() {
         return Err(retryable_unavailable(
             "Native attachment changed while its exact snapshot was loading",
@@ -3141,11 +3169,15 @@ pub(super) fn read_presentation(
     // Presentation reads leave daemon custody unchanged. A slow retained
     // reply must let shutdown and upgrade take exclusive admission.
     drop(shared);
+    let approvals = host.services().sandbox_approvals();
+    let plan = approvals.prepare_read(client, chat_id, after_generation);
     // The owner asks for another read after a failure it may recover from;
     // until then the reader shows the failure.
     let response = handle
-        .presentation_wire(chat_id, after_generation)
+        .presentation_wire(chat_id, plan.actor_after())
         .map_err(read_failure)?;
+    let (response, applied) =
+        super::sandbox_approvals::SandboxApprovals::apply_to_response(&plan, response);
     // A close, detach, replacement actor, or visibility change during
     // hydration must not publish data under the old attachment.
     require_current_read_attachment(
@@ -3155,6 +3187,9 @@ pub(super) fn read_presentation(
         &handle,
         "Chat attachment changed while preparing its transcript",
     )?;
+    if applied && let Some(overlay_gen) = plan.overlay_gen() {
+        approvals.record_served(client, chat_id, overlay_gen);
+    }
     Ok(response)
 }
 

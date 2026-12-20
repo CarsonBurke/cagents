@@ -58,6 +58,9 @@ pub enum PromptReview {
     Left,
     /// Answering is turned off for the session.
     Off,
+    /// A daemon-originated sandbox escape prompt that automations cannot
+    /// approve; only the person decides it.
+    PersonOnly,
 }
 
 /// What one prompt says about the automation that answers it.
@@ -71,17 +74,29 @@ pub struct PromptNote {
 }
 
 impl SessionReview {
-    /// What the prompt `request_id` says about the automation.
-    pub fn note(&self, request_id: &str) -> PromptNote {
-        PromptNote {
-            review: self.prompt(request_id),
-            name: self.name.clone(),
-            error: self.error.clone(),
+    /// What the prompt `request_id` says about the automation, or `None` when
+    /// the automation does not apply (for example, a sandbox-escape prompt
+    /// while prompt answering is already off for the session).
+    pub fn note(&self, request_id: &str) -> Option<PromptNote> {
+        let review = self.prompt(request_id);
+        if review == PromptReview::PersonOnly && !self.on {
+            return None;
         }
+        Some(PromptNote {
+            review,
+            name: self.name.clone(),
+            error: if review == PromptReview::PersonOnly {
+                None
+            } else {
+                self.error.clone()
+            },
+        })
     }
 
     pub fn prompt(&self, request_id: &str) -> PromptReview {
-        if !self.on {
+        if crate::chat::is_sandbox_request_id(request_id) {
+            PromptReview::PersonOnly
+        } else if !self.on {
             PromptReview::Off
         } else if self.left.iter().any(|left| left == request_id) {
             PromptReview::Left
@@ -238,9 +253,10 @@ impl State {
         };
         sessions.into_iter().any(|(session, prompts)| {
             status.coverage(session).is_some_and(|coverage| coverage.on)
-                && prompts
-                    .into_iter()
-                    .any(|prompt| !status.left_in(session).any(|left| left == prompt))
+                && prompts.into_iter().any(|prompt| {
+                    !crate::chat::is_sandbox_request_id(prompt)
+                        && !status.left_in(session).any(|left| left == prompt)
+                })
         })
     }
 }
@@ -497,5 +513,35 @@ mod tests {
         assert!(fail(&mut state, &read, "unreachable").is_none());
         assert_eq!(answers(&state, session), Some(PromptReview::Answers));
         assert_eq!(state.reviews(session).unwrap().error, None);
+    }
+
+    #[test]
+    fn sandbox_prompts_are_person_only_and_never_polled_as_automation_deciding() {
+        let (on_session, off_session) = (TerminalId::new(), TerminalId::new());
+        let mut state = State::default();
+        let read = state.update(Action::Refresh).unwrap();
+        receive(
+            &mut state,
+            &read,
+            status(&[on_session, off_session], &[off_session]),
+        );
+
+        let sandbox_id = format!("{}req-1", crate::chat::SANDBOX_REQUEST_ID_PREFIX);
+        let on_review = state.reviews(on_session).unwrap();
+        assert_eq!(on_review.prompt(&sandbox_id), PromptReview::PersonOnly);
+        let on_note = on_review.note(&sandbox_id).expect("note shown when on");
+        assert_eq!(on_note.review, PromptReview::PersonOnly);
+        assert_eq!(on_note.name, "Permission reviewer");
+        assert_eq!(on_note.error, None);
+
+        // When the automation is already off for the session, no note is needed.
+        let off_review = state.reviews(off_session).unwrap();
+        assert_eq!(off_review.prompt(&sandbox_id), PromptReview::PersonOnly);
+        assert_eq!(off_review.note(&sandbox_id), None);
+
+        // Polling stops when only sandbox prompts are waiting, and stays active
+        // if a provider prompt is also waiting.
+        assert!(!state.deciding([(on_session, [sandbox_id.as_str()])]));
+        assert!(state.deciding([(on_session, [sandbox_id.as_str(), "P1"])]));
     }
 }

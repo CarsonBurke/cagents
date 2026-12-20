@@ -2542,7 +2542,7 @@ fn terminal_output(
                 },
             };
             let terminal = client
-                .spawn(session, TerminalSpawnOptions::default())
+                .spawn_awaiting_approval(session, TerminalSpawnOptions::default())
                 .map_err(protocol_error)?;
             let human = descriptor_line(&terminal);
             Ok(CommandOutput {
@@ -2553,7 +2553,9 @@ fn terminal_output(
         }
         TerminalCommand::Write { terminal_id, text } => {
             let bytes = text.into_bytes();
-            client.write(terminal_id, bytes).map_err(protocol_error)?;
+            client
+                .write_awaiting_approval(terminal_id, bytes)
+                .map_err(protocol_error)?;
             Ok(CommandOutput {
                 command: "terminal.write",
                 data: json!({ "terminal_id": terminal_id, "written": true }),

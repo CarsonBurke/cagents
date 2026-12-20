@@ -39,6 +39,10 @@ pub(in crate::host) enum Grant {
     Lineage {
         lineage: Lineage,
         session: Option<crate::model::TerminalId>,
+        /// Present when the person explicitly approved driving browser panes
+        /// outside this session's sandbox. One-use token -> at most one
+        /// connection; revoked when the session ends or the connection closes.
+        approval: Option<uuid::Uuid>,
     },
     /// Every page, for the person's own CLI.
     Person,
@@ -94,10 +98,26 @@ impl Tokens {
     pub(in crate::host) fn mint(&mut self, grant: Grant, now: Instant) -> Result<Token, String> {
         self.unspent
             .retain(|_, (_, minted)| now.duration_since(*minted) < TOKEN_LIFETIME);
+        let same_caller = |a: &Grant, b: &Grant| match (a, b) {
+            (
+                Grant::Lineage {
+                    lineage: la,
+                    session: sa,
+                    ..
+                },
+                Grant::Lineage {
+                    lineage: lb,
+                    session: sb,
+                    ..
+                },
+            ) => la == lb && sa == sb,
+            (Grant::Person, Grant::Person) => true,
+            _ => false,
+        };
         let mut held: Vec<_> = self
             .unspent
             .iter()
-            .filter(|(_, (holder, _))| *holder == grant)
+            .filter(|(_, (holder, _))| same_caller(holder, &grant))
             .map(|(token, (_, minted))| (*minted, *token))
             .collect();
         if held.len() >= UNSPENT_PER_CALLER {
@@ -131,6 +151,15 @@ impl Tokens {
         lineages.sort_unstable();
         lineages.dedup();
         lineages
+    }
+
+    /// Grants currently holding an unexpired unspent token.
+    pub(in crate::host) fn unspent_grants(&self, now: Instant) -> std::collections::HashSet<Grant> {
+        self.unspent
+            .values()
+            .filter(|(_, minted)| now.duration_since(*minted) < TOKEN_LIFETIME)
+            .map(|(grant, _)| *grant)
+            .collect()
     }
 
     /// Expires every unspent token of `lineage`, when it ends.
@@ -241,6 +270,7 @@ mod tests {
         let grant = Grant::Lineage {
             lineage: lineage(),
             session: None,
+            approval: None,
         };
         let token = tokens.mint(grant, start).unwrap();
         assert_eq!(
@@ -260,6 +290,7 @@ mod tests {
         let grant = Grant::Lineage {
             lineage: lineage(),
             session: None,
+            approval: None,
         };
         let minted: Vec<_> = (0..=UNSPENT_PER_CALLER as u64)
             .map(|step| {
@@ -288,6 +319,7 @@ mod tests {
                 Grant::Lineage {
                     lineage: lineage(),
                     session: None,
+                    approval: None,
                 },
                 now,
             )
@@ -298,6 +330,7 @@ mod tests {
                 Grant::Lineage {
                     lineage: other,
                     session: None,
+                    approval: None,
                 },
                 now,
             )
@@ -308,7 +341,8 @@ mod tests {
             tokens.redeem(theirs, now),
             Some(Grant::Lineage {
                 lineage: other,
-                session: None
+                session: None,
+                approval: None,
             })
         );
     }

@@ -587,12 +587,65 @@ pub(in crate::host) fn admit_user(
 const RELAY_REFUSAL: &str =
     "This connection relays a linked computer's mail and may do nothing else";
 
+/// Result of checking a request's authority when sandbox prompts are allowed.
+pub(in crate::host) enum AdmissionOutcome {
+    Admitted,
+    NeedsSandboxApproval(SandboxChallenge),
+}
+
+/// A request whose only admission blocker is the caller's sandbox, routed to
+/// a live native chat pane for the person to approve or deny.
+pub(in crate::host) struct SandboxChallenge {
+    pub(in crate::host) chat_id: TerminalId,
+    pub(in crate::host) lineage: Lineage,
+    pub(in crate::host) prepared: super::super::sandbox_approvals::PreparedPrompt,
+    pub(in crate::host) refusal: String,
+}
+
+#[derive(Clone, Copy)]
+enum OwnWorkMode {
+    Refuse,
+    Prompt,
+    Approved,
+}
+
 /// Refuses requests outside the connection's authority.
 pub(in crate::host) fn admit(
     host: &SharedHost,
     client_id: ClientId,
     request: &ClientRequest,
 ) -> Result<(), ProtocolError> {
+    admit_with_mode(host, client_id, request, OwnWorkMode::Refuse).map(|_| ())
+}
+
+/// Checks authority, returning [`AdmissionOutcome::NeedsSandboxApproval`] when
+/// a local sandboxed session with a live native chat pane asks to start a
+/// terminal, type into one it started, or open/close/drive a browser pane and
+/// every non-sandbox check passes.
+pub(in crate::host) fn admit_or_challenge(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: &ClientRequest,
+) -> Result<AdmissionOutcome, ProtocolError> {
+    admit_with_mode(host, client_id, request, OwnWorkMode::Prompt)
+}
+
+/// Re-verifies every non-sandbox guard after the person approved one sandboxed
+/// request.
+pub(in crate::host) fn admit_after_sandbox_approval(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    admit_with_mode(host, client_id, request, OwnWorkMode::Approved).map(|_| ())
+}
+
+fn admit_with_mode(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: &ClientRequest,
+    mode: OwnWorkMode,
+) -> Result<AdmissionOutcome, ProtocolError> {
     let standing = connection_authority(host, client_id)?;
     if carries_foreign_peer_capability(host, client_id, request) {
         return Err(denied(
@@ -604,6 +657,8 @@ pub(in crate::host) fn admit(
         client_id,
         standing,
         access(request),
+        request,
+        mode,
         || own_peer_request(host, client_id, request),
         || super::super::client::older_clients::variant_name(request).unwrap_or("request"),
         |lineage| keeps_browser_panes(host, lineage, request),
@@ -618,15 +673,19 @@ pub(in crate::host) fn admit_person_only(
     guardrail: Guardrail,
 ) -> Result<(), ProtocolError> {
     let standing = connection_authority(host, client_id)?;
+    let dummy = ClientRequest::DaemonStatus;
     admit_access(
         host,
         client_id,
         standing,
         Access::Person(guardrail),
+        &dummy,
+        OwnWorkMode::Refuse,
         || false,
         || "named request",
         |_| Ok(()),
     )
+    .map(|_| ())
 }
 
 /// The agent lineage the connection acts for, and whether it must
@@ -657,30 +716,35 @@ fn limited_refusal() -> String {
     "This agent can't change other sessions, the shared workspace or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person.".into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_access(
     host: &SharedHost,
     client_id: ClientId,
     (lineage, requires_authority): Standing,
     access: Access<'_>,
+    client_request: &ClientRequest,
+    mode: OwnWorkMode,
     own_peer_request: impl FnOnce() -> bool,
     request: impl FnOnce() -> &'static str,
     shared: impl FnOnce(Lineage) -> Result<(), ProtocolError>,
-) -> Result<(), ProtocolError> {
+) -> Result<AdmissionOutcome, ProtocolError> {
     let Some(lineage) = lineage else {
         return match access {
-            Access::Open => Ok(()),
-            Access::Scoped(authority) if authority.token().is_some() => Ok(()),
-            _ => require_external_peer(requires_authority),
+            Access::Open => Ok(AdmissionOutcome::Admitted),
+            Access::Scoped(authority) if authority.token().is_some() => {
+                Ok(AdmissionOutcome::Admitted)
+            }
+            _ => require_external_peer(requires_authority).map(|()| AdmissionOutcome::Admitted),
         };
     };
     match access {
-        Access::Open => Ok(()),
-        Access::Scoped(_) if own_peer_request() => Ok(()),
+        Access::Open => Ok(AdmissionOutcome::Admitted),
+        Access::Scoped(_) if own_peer_request() => Ok(AdmissionOutcome::Admitted),
         // The service records the request's own authority as its actor, so
         // a Full agent sends its own: it can't act as the person, or as
         // another session, through one.
         Access::Scoped(authority) => match reach(host, client_id)? {
-            Reach::Full if acts_for(host, authority, lineage) => Ok(()),
+            Reach::Full if acts_for(host, authority, lineage) => Ok(AdmissionOutcome::Admitted),
             Reach::Full => Err(denied(
                 "An agent's connection sends only its own session's authority, so the agent is recorded as having done what it asks",
             )),
@@ -691,7 +755,7 @@ fn admit_access(
             Reach::Full => {
                 shared(lineage)?;
                 attribute(lineage, request(), None);
-                Ok(())
+                Ok(AdmissionOutcome::Admitted)
             }
             Reach::Limited => Err(denied(limited_refusal())),
             Reach::Peer => Err(denied(PEER_REFUSAL)),
@@ -700,36 +764,98 @@ fn admit_access(
         Access::Person(guardrail) => Err(denied(guardrail.refusal())),
         Access::Spawn(session) => {
             fresh(host, session)?;
-            require_own_work(host, client_id, |sandbox| {
+            let check = check_own_work(host, client_id, mode, |sandbox| {
                 format!(
                     "This session runs {sandbox}, and a terminal cagents starts would run outside it, so it can't start one. Use `cagents agent spawn` for a task within its permission mode, or ask the person to start the terminal."
                 )
-            })?
+            })?;
             // What the terminal runs, such as a provider CLI, is the caller's
-            // child.
-            .map_or(Ok(()), |ceiling| {
-                ceiling.terminal_child(&session.launch).map_err(denied)
+            // child: enforce this before prompting so disallowed launches never
+            // ask the person for sandbox approval.
+            if let Some(ceiling) = check.ceiling() {
+                ceiling.terminal_child(&session.launch).map_err(denied)?;
+            }
+            check.into_outcome_with(host, lineage, |_| {
+                super::super::state::validate_launch(session)?;
+                if let ClientRequest::Spawn { options, .. } = client_request {
+                    super::super::state::validate_spawn_options(options)?;
+                }
+                Ok(spawn_prompt(session))
             })
         }
-        Access::Place | Access::AccountReset => Ok(()),
-        Access::Browser(request) => {
-            use crate::browser_agent::Request;
-            match request {
-                Request::List => Ok(()),
-                Request::Open { .. } | Request::Close { .. } => {
-                    require_own_work(host, client_id, |sandbox| {
+        Access::Place | Access::AccountReset => Ok(AdmissionOutcome::Admitted),
+        Access::Browser(browser_req) => {
+            use crate::browser_agent::{Request, refusals, refused_opening};
+            match browser_req {
+                Request::List => Ok(AdmissionOutcome::Admitted),
+                Request::Open { url, .. } => {
+                    let check = check_own_work(host, client_id, mode, |sandbox| {
                         format!(
                             "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't open or close browser panes. Ask the person to open the page"
                         )
+                    })?;
+                    check.into_outcome_with(host, lineage, |session| {
+                        if session.is_none() {
+                            return Err(ProtocolError::new(
+                                ProtocolErrorCode::InvalidRequest,
+                                refusals::SESSION_CLOSED,
+                                false,
+                            ));
+                        }
+                        if let Some(url) = url
+                            && let Some(refusal) = refused_opening(url)
+                        {
+                            return Err(ProtocolError::new(
+                                ProtocolErrorCode::InvalidRequest,
+                                refusal,
+                                false,
+                            ));
+                        }
+                        Ok(
+                            super::super::sandbox_approvals::SandboxRequest::BrowserOpen {
+                                url: url
+                                    .as_ref()
+                                    .map(|url| url.as_str().to_owned())
+                                    .unwrap_or_default(),
+                            },
+                        )
                     })
-                    .map(drop)
                 }
-                Request::Endpoint => require_own_work(host, client_id, |sandbox| {
-                    format!(
-                        "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't drive browser panes"
-                    )
-                })
-                .map(drop),
+                Request::Close { browser } => {
+                    let check = check_own_work(host, client_id, mode, |sandbox| {
+                        format!(
+                            "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't open or close browser panes. Ask the person to open the page"
+                        )
+                    })?;
+                    check.into_outcome_with(host, lineage, |_| {
+                        let authorized_url = super::super::workspace::preflight_agent_close(
+                            host, lineage, *browser,
+                        )?;
+                        Ok(
+                            super::super::sandbox_approvals::SandboxRequest::BrowserClose {
+                                browser_id: browser.to_string(),
+                                url: authorized_url,
+                            },
+                        )
+                    })
+                }
+                Request::Endpoint => {
+                    let check = check_own_work(host, client_id, mode, |sandbox| {
+                        format!(
+                            "This session runs {sandbox}, and a browser reaches the network and this computer's files from outside it, so it can't drive browser panes"
+                        )
+                    })?;
+                    check.into_outcome_with(host, lineage, |_| {
+                        if !cfg!(target_os = "linux") {
+                            return Err(ProtocolError::new(
+                                ProtocolErrorCode::InvalidRequest,
+                                "Driving browser panes over CDP isn't available on macOS yet",
+                                false,
+                            ));
+                        }
+                        Ok(super::super::sandbox_approvals::SandboxRequest::BrowserEndpoint)
+                    })
+                }
                 Request::Relay => Err(denied(
                     "Only the person's window relays its browser to the daemon",
                 )),
@@ -744,11 +870,20 @@ fn admit_access(
         Access::Control(terminal) | Access::Input(terminal) => {
             let control = controls(host, lineage, terminal).map_err(internal)?;
             let Some(control) = control else {
-                return beyond_lineage(host, client_id, lineage, &access, terminal, request);
+                return beyond_lineage(host, client_id, lineage, &access, terminal, request)
+                    .map(|()| AdmissionOutcome::Admitted);
             };
             match access {
-                Access::Input(terminal) => typing_into(host, client_id, terminal, control),
-                _ => Ok(()),
+                Access::Input(terminal) => typing_into(
+                    host,
+                    client_id,
+                    lineage,
+                    terminal,
+                    control,
+                    client_request,
+                    mode,
+                ),
+                _ => Ok(AdmissionOutcome::Admitted),
             }
         }
     }
@@ -874,26 +1009,270 @@ fn require_full_terminal_access(
     }
 }
 
+enum OwnWorkCheck {
+    Admitted(Option<Ceiling>),
+    Sandboxed {
+        ceiling: Option<Ceiling>,
+        session: Option<TerminalId>,
+        sandbox: String,
+        refusal: String,
+    },
+}
+
+impl OwnWorkCheck {
+    fn ceiling(&self) -> Option<&Ceiling> {
+        match self {
+            Self::Admitted(ceiling) | Self::Sandboxed { ceiling, .. } => ceiling.as_ref(),
+        }
+    }
+
+    fn into_outcome_with(
+        self,
+        host: &SharedHost,
+        lineage: Lineage,
+        prompt: impl FnOnce(
+            Option<TerminalId>,
+        )
+            -> Result<super::super::sandbox_approvals::SandboxRequest, ProtocolError>,
+    ) -> Result<AdmissionOutcome, ProtocolError> {
+        match self {
+            Self::Admitted(_) => Ok(AdmissionOutcome::Admitted),
+            Self::Sandboxed {
+                session,
+                sandbox,
+                refusal,
+                ..
+            } => {
+                let Some(chat_id) = resolve_approval_chat(host, lineage, session) else {
+                    return Err(denied(refusal));
+                };
+                let request = prompt(session)?;
+                let prepared =
+                    super::super::sandbox_approvals::SandboxApprovals::prepare_prompt(
+                        &request, &sandbox,
+                    )
+                    .map_err(|rendered_chars| {
+                        denied(format!(
+                            "{refusal} This request is too large to inspect in full for approval ({rendered_chars} characters; limit {}).",
+                            super::super::sandbox_approvals::MAX_PROMPT_DETAIL_CHARS
+                        ))
+                    })?;
+                Ok(AdmissionOutcome::NeedsSandboxApproval(SandboxChallenge {
+                    chat_id,
+                    lineage,
+                    prepared,
+                    refusal,
+                }))
+            }
+        }
+    }
+}
+
 /// Admits the caller's own work, which runs outside its provider's sandbox:
 /// starting a terminal, typing into one it started, and opening, closing or
 /// driving its browser panes. Its provider approved the command that asks,
 /// so only a sandbox, which the terminal or browser would escape, refuses
 /// it, with `refusal` naming that sandbox. A linked computer's session needs
 /// Full, as before, since it runs on another computer.
-fn require_own_work(
+fn check_own_work(
     host: &SharedHost,
     client_id: ClientId,
+    mode: OwnWorkMode,
     refusal: impl FnOnce(&str) -> String,
-) -> Result<Option<Ceiling>, ProtocolError> {
+) -> Result<OwnWorkCheck, ProtocolError> {
     let authority = recorded_authority(host, client_id)?;
     if super::super::device_trust::is_peer_capability(&authority) {
         require_full_terminal_access(host, client_id, || PEER_OWN_WORK.into())?;
-        return super::caller_ceiling(host, &authority).map_err(denied);
+        return super::caller_ceiling(host, &authority)
+            .map(OwnWorkCheck::Admitted)
+            .map_err(denied);
     }
-    let ceiling = own_work_ceiling(host, &authority).map_err(denied)?;
+    let (_, session) = super::caller(host, &authority).map_err(denied)?;
+    let ceiling = super::caller_ceiling(host, &authority).map_err(denied)?;
     match ceiling.as_ref().and_then(Ceiling::sandbox) {
-        None => Ok(ceiling),
-        Some(sandbox) => Err(denied(refusal(&sandbox))),
+        None => Ok(OwnWorkCheck::Admitted(ceiling)),
+        Some(_) if matches!(mode, OwnWorkMode::Approved) => Ok(OwnWorkCheck::Admitted(ceiling)),
+        Some(sandbox) => {
+            let message = refusal(&sandbox);
+            match mode {
+                OwnWorkMode::Prompt => Ok(OwnWorkCheck::Sandboxed {
+                    ceiling,
+                    session,
+                    sandbox,
+                    refusal: message,
+                }),
+                OwnWorkMode::Refuse | OwnWorkMode::Approved => Err(denied(message)),
+            }
+        }
+    }
+}
+
+/// Picks the live native chat pane on which to ask the person for approval:
+/// the caller's own chat session if it is a live chat, else the lineage's root
+/// chat session (for a child terminal started from a chat).
+fn resolve_approval_chat(
+    host: &SharedHost,
+    lineage: Lineage,
+    session: Option<TerminalId>,
+) -> Option<TerminalId> {
+    if let Some(session) = session
+        && host.chat_presentation().is_live_chat(session)
+    {
+        return Some(session);
+    }
+    host.chat_presentation()
+        .is_live_chat(lineage.0)
+        .then_some(lineage.0)
+}
+
+/// Whether `client_id`'s authenticated agent session is still live.
+pub(in crate::host) fn caller_still_live(host: &SharedHost, client_id: ClientId) -> bool {
+    let Some(authority) = host.client_standing().authority(client_id) else {
+        return false;
+    };
+    super::caller(host, &authority).is_ok()
+}
+
+fn spawn_prompt(
+    session: &crate::model::TerminalSession,
+) -> super::super::sandbox_approvals::SandboxRequest {
+    let mut environment: Vec<(String, String)> = session
+        .launch
+        .environment
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    environment.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut unset_environment: Vec<String> =
+        session.launch.unset_environment.iter().cloned().collect();
+    unset_environment.sort();
+    super::super::sandbox_approvals::SandboxRequest::Spawn {
+        program: session.launch.program.clone(),
+        arguments: session.launch.arguments.clone(),
+        working_directory: session.launch.working_directory.display().to_string(),
+        environment,
+        unset_environment,
+    }
+}
+
+/// Validates terminal input bounds and client attachment before prompting the
+/// person for a sandbox-escape approval.
+fn validate_terminal_input_before_prompt(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal_id: TerminalId,
+    request: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    use crate::terminal_ipc::MAX_INPUT_BYTES;
+    match request {
+        ClientRequest::Input { bytes, .. } => {
+            if bytes.len() > MAX_INPUT_BYTES {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    format!("terminal input exceeds the {MAX_INPUT_BYTES}-byte limit"),
+                    false,
+                ));
+            }
+            host.presentation().surface_handle(client_id, terminal_id)?;
+        }
+        ClientRequest::Paste { text, .. } => {
+            if text.len() > MAX_INPUT_BYTES {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    format!("terminal paste exceeds the {MAX_INPUT_BYTES}-byte limit"),
+                    false,
+                ));
+            }
+            host.presentation().surface_handle(client_id, terminal_id)?;
+        }
+        ClientRequest::Key { input, .. } => {
+            if input
+                .text
+                .as_ref()
+                .is_some_and(|text| text.len() > MAX_INPUT_BYTES)
+            {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    format!("terminal key text exceeds the {MAX_INPUT_BYTES}-byte limit"),
+                    false,
+                ));
+            }
+            host.presentation().surface_handle(client_id, terminal_id)?;
+        }
+        ClientRequest::Mouse { input, .. } => {
+            if !input.x.is_finite()
+                || !input.y.is_finite()
+                || input.x < 0.0
+                || input.y < 0.0
+                || input.screen_width == 0
+                || input.screen_height == 0
+                || input.cell_width == 0
+                || input.cell_height == 0
+                || input.screen_width > 65_536
+                || input.screen_height > 65_536
+                || input.cell_width > 4096
+                || input.cell_height > 4096
+                || input.x > input.screen_width as f32
+                || input.y > input.screen_height as f32
+            {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "terminal mouse coordinates or dimensions are outside supported bounds",
+                    false,
+                ));
+            }
+            host.presentation().surface_handle(client_id, terminal_id)?;
+        }
+        ClientRequest::Focus { .. } => {
+            host.presentation().history_handle(client_id, terminal_id)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Builds the exact, unclipped terminal input detail for a sandbox approval
+/// prompt, refusing fail-closed before cloning if the raw payload already
+/// exceeds [`super::super::sandbox_approvals::MAX_PROMPT_DETAIL_CHARS`].
+fn terminal_input_detail(
+    request: &ClientRequest,
+    refusal: &str,
+) -> Result<super::super::sandbox_approvals::TerminalInputDetail, ProtocolError> {
+    use super::super::sandbox_approvals::{MAX_PROMPT_DETAIL_CHARS, TerminalInputDetail};
+    let too_large = |len: usize| {
+        denied(format!(
+            "{refusal} This request is too large to inspect in full for approval ({len} bytes; limit {MAX_PROMPT_DETAIL_CHARS})."
+        ))
+    };
+    match request {
+        ClientRequest::Input { bytes, .. } => {
+            if bytes.len() > MAX_PROMPT_DETAIL_CHARS {
+                return Err(too_large(bytes.len()));
+            }
+            Ok(TerminalInputDetail::Bytes(bytes.clone()))
+        }
+        ClientRequest::Paste { text, origin, .. } => {
+            if text.len() > MAX_PROMPT_DETAIL_CHARS {
+                return Err(too_large(text.len()));
+            }
+            Ok(TerminalInputDetail::Paste {
+                text: text.clone(),
+                origin: *origin,
+            })
+        }
+        ClientRequest::Key { input, .. } => {
+            if let Some(text) = &input.text
+                && text.len() > MAX_PROMPT_DETAIL_CHARS
+            {
+                return Err(too_large(text.len()));
+            }
+            Ok(TerminalInputDetail::Key(input.clone()))
+        }
+        ClientRequest::Mouse { input, .. } => Ok(TerminalInputDetail::Mouse(*input)),
+        ClientRequest::Focus { focused, .. } => {
+            Ok(TerminalInputDetail::Focus { focused: *focused })
+        }
+        _ => Err(denied(refusal)),
     }
 }
 
@@ -919,6 +1298,18 @@ pub(in crate::host) fn may_drive_browsers(host: &SharedHost, authority: &Authori
         .is_ok_and(|ceiling| ceiling.and_then(|ceiling| ceiling.sandbox()).is_none())
 }
 
+/// Whether a local session whose DevTools connection was explicitly approved
+/// by the person outside its sandbox may keep driving browser panes.
+pub(in crate::host) fn may_drive_browsers_approved(
+    host: &SharedHost,
+    authority: &Authority,
+) -> bool {
+    if super::super::device_trust::is_peer_capability(authority) {
+        return false;
+    }
+    super::caller(host, authority).is_ok()
+}
+
 fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
     super::caller(host, authority)?;
     Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
@@ -931,9 +1322,12 @@ fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String>
 fn typing_into(
     host: &SharedHost,
     client_id: ClientId,
+    lineage: Lineage,
     terminal: TerminalId,
     control: Control,
-) -> Result<(), ProtocolError> {
+    client_request: &ClientRequest,
+    mode: OwnWorkMode,
+) -> Result<AdmissionOutcome, ProtocolError> {
     // What the person's own shell runs acts as the person, so an agent that
     // typed a command there, even one running in that shell, would act as
     // them.
@@ -965,28 +1359,40 @@ fn typing_into(
             .unwrap_or_else(|| format!("terminal {terminal}"))
     };
     match control {
-        Control::Started => require_own_work(host, client_id, |sandbox| {
-            format!(
-                "This session runs {sandbox}, and {} runs outside it, so it can't type there. A person can type there in cagents.",
-                target()
-            )
-        })
-        .map(drop),
+        Control::Started => {
+            let mut refusal_text = String::new();
+            let check = check_own_work(host, client_id, mode, |sandbox| {
+                let msg = format!(
+                    "This session runs {sandbox}, and {} runs outside it, so it can't type there. A person can type there in cagents.",
+                    target()
+                );
+                refusal_text = msg.clone();
+                msg
+            })?;
+            check.into_outcome_with(host, lineage, |_| {
+                validate_terminal_input_before_prompt(host, client_id, terminal, client_request)?;
+                let input = terminal_input_detail(client_request, &refusal_text)?;
+                Ok(super::super::sandbox_approvals::SandboxRequest::Input {
+                    target_label: target(),
+                    input,
+                })
+            })
+        }
         Control::Own => require_full_terminal_access(host, client_id, || {
             format!(
                 "This agent can't type into {} because its approvals are limited, and that could answer its own permission prompts. A person can type there in cagents.",
                 target()
             )
-        }),
-        Control::Delegated { agent, console } => {
-            require_full_terminal_access(host, client_id, || {
-                let name = agent.name.unwrap_or_else(|| format!("agent {}", agent.id));
-                let surface = if console { "console" } else { "session" };
-                format!(
-                    "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent message` instead."
-                )
-            })
-        }
+        })
+        .map(|()| AdmissionOutcome::Admitted),
+        Control::Delegated { agent, console } => require_full_terminal_access(host, client_id, || {
+            let name = agent.name.unwrap_or_else(|| format!("agent {}", agent.id));
+            let surface = if console { "console" } else { "session" };
+            format!(
+                "This agent can't type into {name}'s {surface} because its approvals are limited. Use `cagents agent message` instead."
+            )
+        })
+        .map(|()| AdmissionOutcome::Admitted),
     }
 }
 

@@ -235,6 +235,8 @@ impl Bridge {
         // Approvals are read again for every connection, since the person
         // may have limited a session's after its endpoint was minted.
         let grants = self.hub().grants();
+        let active_grants: HashSet<Grant> = grants.iter().map(|(_, grant)| *grant).collect();
+        let pending_grants = self.service.pending_grants();
         for (key, grant) in grants {
             if matches!(grant, Grant::Lineage { .. })
                 && !ended.iter().any(|(ended, _)| *ended == key)
@@ -244,7 +246,19 @@ impl Bridge {
             }
         }
         self.authorities().retain(|grant, _| match grant {
-            Grant::Lineage { lineage, .. } => live.get(lineage) != Some(&false),
+            Grant::Lineage {
+                lineage,
+                approval: Some(_),
+                ..
+            } => {
+                live.get(lineage) != Some(&false)
+                    && (active_grants.contains(grant) || pending_grants.contains(grant))
+            }
+            Grant::Lineage {
+                lineage,
+                approval: None,
+                ..
+            } => live.get(lineage) != Some(&false),
             Grant::Person => false,
         });
         let per_client = clients
@@ -285,13 +299,35 @@ impl Bridge {
         self.authorities.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Forgets a one-connection sandbox approval once its connection closes or
+    /// fails to attach.
+    pub(in crate::host) fn forget_approved_grant(&self, grant: Grant) {
+        if matches!(
+            grant,
+            Grant::Lineage {
+                approval: Some(_),
+                ..
+            }
+        ) {
+            self.authorities().remove(&grant);
+        }
+    }
+
     /// Whether `grant`'s session may still drive browser panes, as minting
     /// its endpoint required.
-    fn may_drive(&self, host: &SharedHost, grant: Grant) -> bool {
-        let authority = self.authorities().get(&grant).cloned();
-        authority.is_some_and(|authority| {
-            super::agent_execution::terminals::may_drive_browsers(host, &authority)
-        })
+    pub(in crate::host) fn may_drive(&self, host: &SharedHost, grant: Grant) -> bool {
+        let Some(authority) = self.authorities().get(&grant).cloned() else {
+            return false;
+        };
+        match grant {
+            Grant::Lineage {
+                approval: Some(_), ..
+            } => super::agent_execution::terminals::may_drive_browsers_approved(host, &authority),
+            Grant::Lineage { approval: None, .. } => {
+                super::agent_execution::terminals::may_drive_browsers(host, &authority)
+            }
+            Grant::Person => true,
+        }
     }
 
     /// Which lineages `lineage` controls among those owning panes, read for a
@@ -373,10 +409,14 @@ pub(in crate::host) fn mint(
     authority: Option<Authority>,
 ) -> Result<String, String> {
     let bridge = bridge(host);
+    // Mint the token before recording its authority so `read_owners()` never
+    // observes an authority whose token is not yet in `pending_grants()` (and
+    // a mint failure never leaks an entry).
+    let url = bridge.service.mint(grant)?;
     if let (Grant::Lineage { .. }, Some(authority)) = (grant, authority) {
         bridge.authorities().insert(grant, authority);
     }
-    bridge.service.mint(grant)
+    Ok(url)
 }
 
 /// Relays a window's browser through `socket`, until either side ends it.

@@ -14,7 +14,7 @@ use spawn::*;
 pub(super) use spawn::{
     retry_pending_terminal_save, spawn_codex_view_reserved, spawn_console_replacement,
     spawn_handoff_terminal, spawn_pending_terminal, spawn_recovered_terminal, spawn_terminal_retry,
-    spawn_terminal_view_owned,
+    spawn_terminal_view_owned, validate_launch, validate_spawn_options,
 };
 pub(crate) use spawn::{send_error, spawn_terminal};
 pub(in crate::host) use upgrade::adopt_prepared_terminal;
@@ -1858,6 +1858,7 @@ impl HostState {
     /// Publishes metadata from the chat `id`, just put in `chats`.
     pub(super) fn chat_added(&mut self, id: TerminalId) {
         self.stopped_automation_chats.remove(&id);
+        self.services.sandbox_approvals().remove_chat(id);
         self.sync_claude_settings_watch(id);
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
@@ -2303,6 +2304,7 @@ impl HostState {
 
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
+        self.services.sandbox_approvals().remove_chat(id);
         self.claude_settings.unwatch(id);
         self.chat_work_instances.remove(&id);
         self.execution.remove_console_run_read(id);
@@ -2641,6 +2643,9 @@ impl HostState {
     pub(crate) fn unregister_client(&mut self, client_id: ClientId) -> Vec<TerminalHandle> {
         self.terminal_list_cursors.remove(&client_id);
         self.phone_watch.forget(client_id);
+        self.services
+            .sandbox_approvals()
+            .disconnect_client(client_id);
         let mut recheck_history = self
             .chat_resolutions
             .remove(&client_id)
@@ -3885,6 +3890,7 @@ impl HostState {
         self.claude_settings.clear();
         self.shutdown_signal.send_replace(());
         self.mail_posted.notify();
+        self.services.sandbox_approvals().withdraw_all();
     }
 
     /// Check and subscribe under the same lock. A shutdown between subscribing

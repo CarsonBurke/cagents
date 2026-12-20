@@ -46,7 +46,33 @@ pub(in crate::host) struct Service {
 #[derive(Default)]
 struct State {
     tokens: Tokens,
+    /// Grants redeemed from `tokens` whose connection thread has not yet
+    /// finished. Tracking them under the same mutex as `tokens` keeps
+    /// `pending_grants()` continuous across the redeem -> `add_client` window.
+    in_flight: std::collections::HashMap<Grant, usize>,
     port: Option<u16>,
+}
+
+/// Keeps a redeemed grant in `State::in_flight` until its connection finishes
+/// or its handshake fails.
+struct InFlightGrant {
+    service: Arc<Service>,
+    grant: Grant,
+}
+
+impl Drop for InFlightGrant {
+    fn drop(&mut self) {
+        let mut state = self.service.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            state.in_flight.entry(self.grant)
+        {
+            if *entry.get() <= 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
 }
 
 impl Service {
@@ -93,6 +119,14 @@ impl Service {
             .lineages()
     }
 
+    /// Grants with an unspent token or an in-flight connection thread.
+    pub(in crate::host) fn pending_grants(&self) -> std::collections::HashSet<Grant> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut grants = state.tokens.unspent_grants(Instant::now());
+        grants.extend(state.in_flight.keys().copied());
+        grants
+    }
+
     fn listen(self: &Arc<Self>) -> Result<u16, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| {
             format!("listen on a loopback port for browser connections: {error}")
@@ -109,12 +143,17 @@ impl Service {
         Ok(port)
     }
 
-    fn redeem(&self, token: endpoint::Token) -> Option<Grant> {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .tokens
-            .redeem(token, Instant::now())
+    fn redeem(self: &Arc<Self>, token: endpoint::Token) -> Option<(Grant, InFlightGrant)> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let grant = state.tokens.redeem(token, Instant::now())?;
+        *state.in_flight.entry(grant).or_default() += 1;
+        Some((
+            grant,
+            InFlightGrant {
+                service: Arc::clone(self),
+                grant,
+            },
+        ))
     }
 }
 
@@ -141,7 +180,7 @@ fn accept(listener: TcpListener, port: u16, service: Weak<Service>) {
             move || {
                 let admitted = handshake(&service, stream, port);
                 service.handshaking.fetch_sub(1, Ordering::AcqRel);
-                let Some((grant, mut socket)) = admitted else {
+                let Some((grant, mut socket, _in_flight)) = admitted else {
                     return;
                 };
                 if service.serving.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
@@ -336,10 +375,10 @@ fn config() -> WebSocketConfig {
 
 /// The grant and socket of a connection whose handshake presented a token.
 fn handshake(
-    service: &Service,
+    service: &Arc<Service>,
     stream: TcpStream,
     port: u16,
-) -> Option<(Grant, tungstenite::WebSocket<TcpStream>)> {
+) -> Option<(Grant, tungstenite::WebSocket<TcpStream>, InFlightGrant)> {
     let deadline = Some(HANDSHAKE_DEADLINE);
     if stream.set_read_timeout(deadline).is_err() || stream.set_write_timeout(deadline).is_err() {
         return None;
@@ -358,14 +397,24 @@ fn handshake(
         })
         .ok()?;
     let mut admitted = None;
-    let callback = endpoint::callback(port, |token| service.redeem(token), &mut admitted);
+    let mut in_flight = None;
+    let callback = endpoint::callback(
+        port,
+        |token| {
+            let (grant, guard) = service.redeem(token)?;
+            in_flight = Some(guard);
+            Some(grant)
+        },
+        &mut admitted,
+    );
     let socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config()));
     drop(finished);
     let socket = socket.ok()?;
     let grant = admitted?;
+    let in_flight = in_flight?;
     socket.get_ref().set_read_timeout(None).ok()?;
     socket.get_ref().set_write_timeout(None).ok()?;
-    Some((grant, socket))
+    Some((grant, socket, in_flight))
 }
 
 #[cfg(test)]
@@ -530,5 +579,53 @@ mod tests {
         // SAFETY: geteuid has no preconditions.
         let user = unsafe { libc::geteuid() };
         assert_eq!(socket_owner(client, server).unwrap(), Some(user));
+    }
+
+    #[test]
+    fn pending_grants_stays_continuous_from_mint_through_redeem_until_close() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        let service = Service::new(Arc::new(move |grant, _socket| {
+            entered_tx.lock().unwrap().send(grant).unwrap();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }));
+
+        let grant = Grant::Lineage {
+            lineage: Lineage(crate::model::TerminalId::new()),
+            session: Some(crate::model::TerminalId::new()),
+            approval: Some(uuid::Uuid::new_v4()),
+        };
+        let url = service.mint(grant).unwrap();
+        assert!(
+            service.pending_grants().contains(&grant),
+            "unspent grant must be in pending_grants immediately after mint"
+        );
+
+        let _client = connect(&url).unwrap();
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            grant
+        );
+        // Token was redeemed during handshake, yet pending_grants must STILL
+        // hold the grant while serve() is running (before add_client or close).
+        assert!(
+            service.pending_grants().contains(&grant),
+            "redeemed grant must remain in pending_grants until serve() exits"
+        );
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && service.pending_grants().contains(&grant) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !service.pending_grants().contains(&grant),
+            "grant must leave pending_grants once serve() finishes"
+        );
     }
 }

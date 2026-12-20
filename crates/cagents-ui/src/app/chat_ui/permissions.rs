@@ -252,7 +252,7 @@ impl Runtime {
                 view::RequestSurface::Permissions,
                 prompt_answering
                     .as_ref()
-                    .map(|review| review.note(&request.id)),
+                    .and_then(|review| review.note(&request.id)),
             ));
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {

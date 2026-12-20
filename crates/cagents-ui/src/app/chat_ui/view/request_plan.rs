@@ -147,6 +147,13 @@ pub(super) fn prompt_answering_view<'a>(
 ) -> Element<'a, Message> {
     use crate::prompt_answering_ui::PromptReview;
     let name = &note.name;
+    if note.review == PromptReview::PersonOnly {
+        return design::caption(format!(
+            "{name} does not approve requests outside the sandbox"
+        ))
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .into();
+    }
     let (note_text, switch, enabled) = match note.review {
         PromptReview::Answers => (
             format!("{name} is deciding this; after a minute it stays for you"),
@@ -163,6 +170,7 @@ pub(super) fn prompt_answering_view<'a>(
             "Turn on for this session",
             true,
         ),
+        PromptReview::PersonOnly => unreachable!("handled above"),
     };
     let row = widget::row::with_children(vec![
         design::caption(note_text)

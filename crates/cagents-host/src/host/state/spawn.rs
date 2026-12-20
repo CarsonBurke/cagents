@@ -1335,7 +1335,7 @@ pub(crate) fn send_error(error: TerminalSendError) -> ProtocolError {
     }
 }
 
-pub(super) fn validate_launch(session: &TerminalSession) -> Result<(), ProtocolError> {
+pub(in crate::host) fn validate_launch(session: &TerminalSession) -> Result<(), ProtocolError> {
     if session.launch.program.is_empty() {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
@@ -1353,7 +1353,9 @@ pub(super) fn validate_launch(session: &TerminalSession) -> Result<(), ProtocolE
     Ok(())
 }
 
-pub(super) fn validate_spawn_options(options: &TerminalSpawnOptions) -> Result<(), ProtocolError> {
+pub(in crate::host) fn validate_spawn_options(
+    options: &TerminalSpawnOptions,
+) -> Result<(), ProtocolError> {
     if !(1..=1000).contains(&options.columns)
         || !(1..=500).contains(&options.rows)
         || !(1..=4096).contains(&options.cell_width_px)

@@ -43,6 +43,18 @@ pub(super) fn chat_command(
     // takes effect here at once, whatever the agent is doing, and only the
     // daemon shows a conversation its schedule or runs it.
     match &command {
+        chat::Command::Answer {
+            request_id, action, ..
+        } if super::super::sandbox_approvals::SandboxApprovals::is_sandbox_request_id(
+            request_id,
+        ) =>
+        {
+            host.services()
+                .sandbox_approvals()
+                .answer_by_id(chat_id, request_id, action)?;
+            super::super::sandbox_approvals::notify_chat_changed(host, chat_id, None);
+            return Ok(ServerResponse::Accepted);
+        }
         chat::Command::StopScheduled(stop) => {
             if !handle.stops_schedule() {
                 return Err(error(chat::SCHEDULE_UNOWNED));
@@ -195,6 +207,20 @@ pub(in crate::host) fn answer_pending(
             chat::REVIEW_SUPERSEDED.into(),
         ))
     };
+    if let Some(now_ms) = crate::chat::now_ms()
+        && now_ms > expires_at_ms
+    {
+        return Err(gone());
+    }
+    if host
+        .services()
+        .sandbox_approvals()
+        .try_answer_by_token(chat_id, token, &action)?
+        .is_some()
+    {
+        super::super::sandbox_approvals::notify_chat_changed(host, chat_id, None);
+        return Ok(());
+    }
     let handle = host.chat_presentation().handle(chat_id).ok_or_else(gone)?;
     let expected = handle
         .requests()
@@ -1147,6 +1173,9 @@ pub(super) fn process_inner(
         ClientRequest::ChatDetach { chat_id } => {
             if let Some(result) = host.chat_presentation().detach_attached(client, chat_id) {
                 let outcome = result?;
+                host.services()
+                    .sandbox_approvals()
+                    .detach_client(client, chat_id);
                 if outcome.recheck_history_readers {
                     host.recheck_history_readers();
                 }
@@ -1169,6 +1198,10 @@ pub(super) fn process_inner(
             if record.detach(client) {
                 state.recheck_history_readers();
             }
+            state
+                .services
+                .sandbox_approvals()
+                .detach_client(client, chat_id);
             state.sync_claude_settings_watch(chat_id);
             let released = state.held_followups.set_held(chat_id, client, false);
             drop(state);

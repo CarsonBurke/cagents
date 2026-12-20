@@ -2815,7 +2815,7 @@ impl Runtime {
                                         surface,
                                         prompt_answering
                                             .as_ref()
-                                            .map(|review| review.note(&request.id)),
+                                            .and_then(|review| review.note(&request.id)),
                                     )
                                     .map(move |message| {
                                         capture_document_link(message, target, &document)

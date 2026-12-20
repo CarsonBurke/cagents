@@ -326,6 +326,10 @@ impl ControlError {
 #[derive(Clone, Copy)]
 enum RequestDeadline {
     Request(Instant),
+    /// Waits without a read timeout for the person to answer an approval
+    /// prompt; writing the request still uses normal [`io_timeout`], and
+    /// daemon exit still surfaces immediately on EOF.
+    AwaitApproval,
     TerminalList(Instant),
     TerminalAttachment(Instant),
     WindowObservation(Instant),
@@ -1710,6 +1714,22 @@ impl ControlClient {
         }
     }
 
+    /// Like [`Self::browser`], but waits without the short read timeout when
+    /// a sandboxed session's request asks the person for approval.
+    pub fn browser_awaiting_approval(
+        &mut self,
+        request: crate::browser_agent::Request,
+    ) -> Result<crate::browser_agent::Reply, ControlError> {
+        match self.request_until(
+            ClientRequest::Browser(request),
+            None,
+            RequestDeadline::AwaitApproval,
+        )? {
+            ServerResponse::Browser(reply) => Ok(reply),
+            response => Err(unexpected_response("a browser pane", &response)),
+        }
+    }
+
     /// Hands the daemon `socket`, the window's end of the link its browser
     /// host's DevTools pipe is relayed over: see
     /// [`crate::browser_agent::devtools`].
@@ -2398,11 +2418,34 @@ impl ControlClient {
         session: TerminalSession,
         options: TerminalSpawnOptions,
     ) -> Result<TerminalDescriptor, ControlError> {
+        self.spawn_with_deadline(
+            session,
+            options,
+            RequestDeadline::Request(Instant::now() + TERMINAL_SPAWN_REPLY_TIMEOUT),
+        )
+    }
+
+    /// Like [`Self::spawn`], but waits without the short reply timeout when a
+    /// sandboxed session asks the person to approve starting the terminal.
+    pub fn spawn_awaiting_approval(
+        &mut self,
+        session: TerminalSession,
+        options: TerminalSpawnOptions,
+    ) -> Result<TerminalDescriptor, ControlError> {
+        self.spawn_with_deadline(session, options, RequestDeadline::AwaitApproval)
+    }
+
+    fn spawn_with_deadline(
+        &mut self,
+        session: TerminalSession,
+        options: TerminalSpawnOptions,
+        deadline: RequestDeadline,
+    ) -> Result<TerminalDescriptor, ControlError> {
         let expected = session.id;
-        let response = self.request_attached_with_deadline(
+        let response = self.request_until(
             ClientRequest::Spawn { session, options },
-            expected,
-            Instant::now() + TERMINAL_SPAWN_REPLY_TIMEOUT,
+            Some(expected),
+            deadline,
         )?;
         let terminal = match response {
             ServerResponse::Spawned { terminal } if terminal.session.id == expected => terminal,
@@ -2468,6 +2511,27 @@ impl ControlClient {
     pub fn write(&mut self, terminal_id: TerminalId, bytes: Vec<u8>) -> Result<(), ControlError> {
         self.attach_and_synchronize(terminal_id)?;
         let action = self.expect_accepted(ClientRequest::Input { terminal_id, bytes }, terminal_id);
+        self.finish_attachment(terminal_id, action)
+    }
+
+    /// Like [`Self::write`], but waits without the short read timeout when a
+    /// sandboxed session asks the person to approve typing into the terminal.
+    pub fn write_awaiting_approval(
+        &mut self,
+        terminal_id: TerminalId,
+        bytes: Vec<u8>,
+    ) -> Result<(), ControlError> {
+        self.attach_and_synchronize(terminal_id)?;
+        let action = self
+            .request_until(
+                ClientRequest::Input { terminal_id, bytes },
+                Some(terminal_id),
+                RequestDeadline::AwaitApproval,
+            )
+            .and_then(|response| match response {
+                ServerResponse::Accepted => Ok(()),
+                response => Err(unexpected_response("request acceptance", &response)),
+            });
         self.finish_attachment(terminal_id, action)
     }
 
@@ -3777,8 +3841,9 @@ impl ControlClient {
         let request = self
             .for_device_with(request, sign_here, proof_deadline)
             .map_err(|error| timeout().unwrap_or(error))?;
+        let await_approval = matches!(deadline, Some(RequestDeadline::AwaitApproval));
         let (deadline, list_limited) = match deadline {
-            None => (None, false),
+            None | Some(RequestDeadline::AwaitApproval) => (None, false),
             Some(
                 RequestDeadline::Request(deadline)
                 | RequestDeadline::TerminalAttachment(deadline)
@@ -3794,7 +3859,7 @@ impl ControlClient {
         #[cfg(feature = "ui")]
         let health_request = crate::daemon_health::begin();
         let result = self
-            .request_inner_unobserved(request, streaming_terminal, deadline)
+            .request_inner_unobserved(request, streaming_terminal, deadline, await_approval)
             .map_err(|error| {
                 // An exhausted inventory budget can give a responsive daemon
                 // only a few milliseconds for its last page.
@@ -3834,10 +3899,17 @@ impl ControlClient {
         request: ClientRequest,
         streaming_terminal: Option<TerminalId>,
         deadline: Option<Instant>,
+        await_approval: bool,
     ) -> Result<ServerResponse, ControlError> {
-        let reply_timeout = deadline
-            .map(|end| end.saturating_duration_since(Instant::now()))
-            .unwrap_or(io_timeout());
+        let reply_timeout = if await_approval {
+            None
+        } else {
+            Some(
+                deadline
+                    .map(|end| end.saturating_duration_since(Instant::now()))
+                    .unwrap_or(io_timeout()),
+            )
+        };
         let request_id = self.take_request_id();
         let envelope = ClientEnvelope {
             version: self.protocol,
@@ -3858,6 +3930,15 @@ impl ControlClient {
                 &mut DeadlineWriter::new(&mut self.stream, write_deadline),
                 &envelope,
             )?;
+        } else if await_approval {
+            write_frame_for(
+                self.protocol,
+                &mut DeadlineWriter::new(&mut self.stream, Instant::now() + io_timeout()),
+                &envelope,
+            )?;
+            self.stream
+                .set_read_timeout(None)
+                .map_err(ControlError::Configure)?;
         } else {
             write_frame_for(self.protocol, &mut self.stream, &envelope)?;
         }
@@ -3876,8 +3957,7 @@ impl ControlClient {
         }
 
         loop {
-            let (envelope, frame_bytes) =
-                self.read_requested_envelope(deadline, Some(reply_timeout))?;
+            let (envelope, frame_bytes) = self.read_requested_envelope(deadline, reply_timeout)?;
             self.validate_pinned_envelope(&envelope)?;
             match envelope.request_id {
                 Some(actual) if actual != request_id => {

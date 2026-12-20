@@ -411,8 +411,12 @@ pub(in crate::host) fn attach(
         grant: &grant,
         rollback: newly_subscribed,
     };
-    let response =
-        super::session_snapshot(&grant.record, &grant.handle).map_err(retryable_unavailable)?;
+    let response = super::installed_session_snapshot(
+        &host.services().sandbox_approvals(),
+        &grant.record,
+        &grant.handle,
+    )
+    .map_err(retryable_unavailable)?;
     #[cfg(test)]
     if let Some(action) = AFTER_SNAPSHOT.with(|slot| slot.borrow_mut().take()) {
         // A test-owned cutpoint, outside HostLock and without production state.
