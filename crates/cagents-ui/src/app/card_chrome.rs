@@ -1208,7 +1208,7 @@ impl Cagents {
         let message = self.missing_terminal_notice(card).unwrap_or_else(|| {
             headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card))
         });
-        self.keyed_for_terminal(card, TransientNotice::failure(message, cause))
+        self.keyed_for_pane_failure(card, TransientNotice::failure(message, cause))
     }
 
     /// What a failed pane's controls lead with. The pane draws them from
@@ -1250,8 +1250,8 @@ impl Cagents {
 
     /// A pane that stays loaded because unloading it out of view failed.
     /// Nothing is lost, and the next sweep tries again; its own key keeps it
-    /// apart from what the pane's terminal reports, and a later unload or
-    /// the pane closing withdraws it.
+    /// apart from what the pane's terminal reports, and showing the pane
+    /// again, a later unload, or the pane failing or closing withdraws it.
     pub(super) fn unload_failed_notice(&self, card: CardId, cause: String) -> TransientNotice {
         TransientNotice::warning(format!(
             "Couldn't unload {} while it's out of view, so it keeps using memory.",
@@ -1271,15 +1271,17 @@ impl Cagents {
         }
     }
 
-    /// Files a terminal pane's failure under its terminal's runtime report, so
-    /// it replaces an older one and goes when the terminal starts, reconnects
-    /// or closes. Other panes' notices stay as they are.
-    fn keyed_for_terminal(&self, card: CardId, notice: TransientNotice) -> TransientNotice {
-        if self.is_terminal_card(card) {
-            notice.with_key(NoticeKey::Terminal(card, TerminalTopic::Runtime))
+    /// Files a pane's failure under the key that tracks it: a terminal pane
+    /// under its terminal's runtime report, and any other pane under
+    /// [`NoticeKey::PaneFailure`], so a newer failure replaces it and the
+    /// pane recovering or closing withdraws it.
+    fn keyed_for_pane_failure(&self, card: CardId, notice: TransientNotice) -> TransientNotice {
+        let key = if self.is_terminal_card(card) {
+            NoticeKey::Terminal(card, TerminalTopic::Runtime)
         } else {
-            notice
-        }
+            NoticeKey::PaneFailure(card)
+        };
+        notice.with_key(key)
     }
 
     fn is_terminal_card(&self, card: CardId) -> bool {
@@ -1328,6 +1330,9 @@ impl Cagents {
             | None => {}
         }
         self.mark_runtime_failed(card, message);
+        // The live runtime was just removed, so it is no longer staying loaded
+        // in memory after a failed offscreen unload.
+        self.resolve_notice(NoticeKey::PaneUnload(card));
         failure.enrich_assigned_failure(self.card_state(card).map(|_| self.residency(card)));
         self.cards.insert(card, CardRuntime::Failed(failure));
     }
@@ -1505,6 +1510,7 @@ impl Cagents {
         // A utility pane starts nothing, so a retry only reinstalls its view.
         if state.kind.is_utility() {
             self.cards.insert(card, CardRuntime::utility(&state.kind));
+            self.resolve_notice(NoticeKey::PaneFailure(card));
             return Task::none();
         }
         if self.saved_terminal_current(card).is_some() {

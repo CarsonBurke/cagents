@@ -1142,6 +1142,7 @@ impl Cagents {
             .collect::<Vec<_>>();
         let now = Instant::now();
         for (card, exposure) in pending {
+            self.resolve_notice(NoticeKey::PaneFailure(card));
             self.lifecycle
                 .register(card, exposure, Residency::Hibernated, now);
             self.set_residency(card, Residency::Hibernated);

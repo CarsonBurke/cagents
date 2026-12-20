@@ -17,6 +17,10 @@ pub(super) struct State {
     pub(super) window_view_save_lane: Arc<std::sync::Mutex<u64>>,
     pub(super) window_view_save_pending: bool,
     pub(super) merged_worktree_reload_generation: Option<u64>,
+    /// Terminal cards that refused the last theme pass when several did,
+    /// backing the shared [`NoticeKey::TerminalThemes`] summary until each
+    /// starts, reconnects, or closes.
+    pub(super) refused_terminal_themes: HashSet<CardId>,
 }
 
 impl State {
@@ -31,6 +35,7 @@ impl State {
             window_view_save_lane: Default::default(),
             window_view_save_pending: false,
             merged_worktree_reload_generation: None,
+            refused_terminal_themes: HashSet::new(),
         }
     }
 
@@ -484,23 +489,30 @@ impl Cagents {
         // when only one did. This pass's outcome replaces every earlier
         // report: a pane it reached is fine, and the panes it didn't are
         // named again, or summed up, below.
+        let mut tried = Vec::new();
         let mut refused = Vec::new();
         let mut first_error = None;
         for (card, runtime) in &self.cards {
             if let CardRuntime::Terminal(surface) = runtime {
-                self.notices
-                    .resolve(NoticeKey::Terminal(*card, TerminalTopic::Theme));
+                tried.push(*card);
                 if let Err(error) = surface.set_theme(theme, minimum_contrast) {
                     refused.push(*card);
                     first_error.get_or_insert(error);
                 }
             }
         }
+        for card in tried {
+            self.resolve_notice(NoticeKey::Terminal(card, TerminalTopic::Theme));
+        }
         self.resolve_notice(NoticeKey::TerminalThemes);
         if let Some(error) = first_error {
             let pane = match refused.as_slice() {
                 [card] => Some((*card, self.terminal_notice_pane(*card))),
-                _ => None,
+                _ => {
+                    self.settings_persistence.refused_terminal_themes =
+                        refused.iter().copied().collect();
+                    None
+                }
             };
             self.status = Some(terminal_theme_failure(
                 pane.as_ref().map(|(card, pane)| (*card, pane.as_str())),
@@ -1020,7 +1032,8 @@ impl Cagents {
 /// terminals when it is `None`. The terminal keeps the colors it had. A
 /// single pane's report is filed under it, so the theme reaching it later, or
 /// the pane closing, withdraws it; the summary of several is filed under
-/// [`NoticeKey::TerminalThemes`], which the next theme applied replaces.
+/// [`NoticeKey::TerminalThemes`], which the next theme applied replaces and
+/// which withdraws once each refusing terminal starts or closes.
 pub(super) fn terminal_theme_failure(
     pane: Option<(CardId, &str)>,
     cause: impl std::fmt::Display,
@@ -1115,5 +1128,129 @@ mod tests {
         assert!(!state.mark_window_view_save_pending());
         assert!(state.take_window_view_save_pending());
         assert!(!state.take_window_view_save_pending());
+    }
+
+    fn attach_test_terminal(app: &mut Cagents, dir: &std::path::Path, stopped: bool) -> CardId {
+        let state = super::super::tests::terminal_card_state();
+        let card = state.id;
+        let terminal_id = match &state.kind {
+            CardKind::Terminal(session) => session.id,
+            _ => unreachable!(),
+        };
+        std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
+        let handle = HostedTerminalHandle::connect_at(
+            dir.join(format!("{terminal_id}.sock")),
+            terminal_id,
+            None,
+            |_| {},
+        )
+        .expect("terminal client starts before the socket accepts");
+        let surface = TerminalSurface::from(handle);
+        if stopped {
+            surface.stop_for_test();
+        }
+        app.cards.insert(card, CardRuntime::Terminal(surface));
+        card
+    }
+
+    #[test]
+    fn terminal_theme_summary_withdraws_once_every_refusing_terminal_starts_or_closes() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let dir = tempfile::tempdir().unwrap();
+        let card_a = attach_test_terminal(&mut app, dir.path(), true);
+        let card_b = attach_test_terminal(&mut app, dir.path(), true);
+        let card_c = attach_test_terminal(&mut app, dir.path(), false);
+
+        app.synchronize_terminal_theme();
+        app.report_status_notice();
+        assert!(app.notices.has(NoticeKey::TerminalThemes));
+        assert_eq!(
+            app.settings_persistence.refused_terminal_themes,
+            HashSet::from([card_a, card_b])
+        );
+
+        // An unrelated terminal starting does not clear the summary.
+        app.resolve_terminal_notices(card_c);
+        assert!(app.notices.has(NoticeKey::TerminalThemes));
+
+        // The first refusing terminal reconnecting leaves the summary up until
+        // the remaining refusing terminal also recovers.
+        app.resolve_terminal_notices(card_a);
+        assert!(app.notices.has(NoticeKey::TerminalThemes));
+        assert_eq!(
+            app.settings_persistence.refused_terminal_themes,
+            HashSet::from([card_b])
+        );
+
+        app.resolve_terminal_notices(card_b);
+        assert!(!app.notices.has(NoticeKey::TerminalThemes));
+        assert!(app.settings_persistence.refused_terminal_themes.is_empty());
+
+        // Closing (including tombstoned Existence::Closed) or switching away
+        // from every refusing terminal also withdraws the summary, even while
+        // the notice is still unlogged in `status`.
+        app.synchronize_terminal_theme();
+        assert_eq!(
+            app.status.as_ref().and_then(|notice| notice.key.as_ref()),
+            Some(&NoticeKey::TerminalThemes)
+        );
+        app.card_state_mut(card_a).unwrap().existence = Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: None,
+            },
+        };
+        app.resolve_card_notices();
+        assert!(
+            app.notice_stands(NoticeKey::TerminalThemes),
+            "one refusing terminal is still open"
+        );
+        app.card_state_mut(card_b).unwrap().kind = CardKind::Settings;
+        app.resolve_card_notices();
+        assert!(!app.notice_stands(NoticeKey::TerminalThemes));
+        assert!(app.settings_persistence.refused_terminal_themes.is_empty());
+
+        // Replacing a multi-refusal summary with a single-pane refusal clears
+        // the summary tracking set.
+        app.cards.remove(&card_a);
+        app.cards.remove(&card_b);
+        let card_d = attach_test_terminal(&mut app, dir.path(), true);
+        let card_e = attach_test_terminal(&mut app, dir.path(), true);
+        app.synchronize_terminal_theme();
+        app.report_status_notice();
+        assert_eq!(
+            app.settings_persistence.refused_terminal_themes,
+            HashSet::from([card_d, card_e])
+        );
+        app.cards.remove(&card_e);
+        app.synchronize_terminal_theme();
+        app.report_status_notice();
+        assert!(!app.notices.has(NoticeKey::TerminalThemes));
+        assert!(app.settings_persistence.refused_terminal_themes.is_empty());
+        assert!(
+            app.notices
+                .has(NoticeKey::Terminal(card_d, TerminalTopic::Theme))
+        );
+    }
+
+    #[test]
+    fn apply_terminal_theme_clears_unlogged_per_pane_theme_notice_in_status() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let dir = tempfile::tempdir().unwrap();
+        let card = attach_test_terminal(&mut app, dir.path(), false);
+        let pane = app.terminal_notice_pane(card);
+
+        // Raised earlier in the same update and not yet drained into the log.
+        app.status = Some(terminal_theme_failure(Some((card, &pane)), "stale failure"));
+        app.synchronize_terminal_theme();
+        assert!(
+            app.status.is_none(),
+            "a succeeding theme pass must withdraw an unlogged per-pane failure"
+        );
+        assert!(
+            !app.notices
+                .has(NoticeKey::Terminal(card, TerminalTopic::Theme))
+        );
     }
 }

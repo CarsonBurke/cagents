@@ -684,6 +684,7 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hydration_finished(card, epoch, Ok(()));
                             self.set_residency(card, Residency::Hot);
+                            self.resolve_notice(NoticeKey::PaneFailure(card));
                             self.resolve_notice(NoticeKey::PaneUnload(card));
                             tasks.push(self.resume_lsp_document(card));
                             schedule_sweep |= offscreen_hot(&self.lifecycle, card);
@@ -1225,9 +1226,10 @@ impl Cagents {
             BrowserEvent::Crashed { reason, .. } => {
                 self.fail_runtime(id, reason.clone());
                 durable_changed = true;
-                self.status = Some(TransientNotice::error(
-                    "The browser stopped unexpectedly".to_owned(),
-                ));
+                self.status = Some(
+                    TransientNotice::error("The browser stopped unexpectedly".to_owned())
+                        .with_key(NoticeKey::PaneFailure(id)),
+                );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             BrowserEvent::ClosedByContent => {
@@ -1255,6 +1257,8 @@ impl Cagents {
                 }
             }
             BrowserEvent::Ready { .. } => {
+                self.resolve_notice(NoticeKey::PaneFailure(id));
+                self.resolve_notice(NoticeKey::PaneUnload(id));
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
                     tasks.push(self.request_lifecycle_sweep(delay));

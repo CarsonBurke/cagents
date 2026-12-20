@@ -294,6 +294,7 @@ impl Cagents {
                     | NoticeKey::ChatClose(card)
                     | NoticeKey::CloseKept(card)
                     | NoticeKey::Terminal(card, _)
+                    | NoticeKey::PaneFailure(card)
                     | NoticeKey::PaneUnload(card)
                     | NoticeKey::TerminalStart(card)
                     | NoticeKey::TerminalSave(card, _)),
@@ -308,6 +309,21 @@ impl Cagents {
             .collect::<Vec<_>>();
         for key in closed {
             self.notices.resolve(key);
+        }
+        if !self.settings_persistence.refused_terminal_themes.is_empty() {
+            let cards = &self.durable.cards;
+            self.settings_persistence
+                .refused_terminal_themes
+                .retain(|card| {
+                    cards.iter().any(|state| {
+                        state.id == *card
+                            && state.existence.is_open()
+                            && matches!(state.kind, CardKind::Terminal(_))
+                    })
+                });
+            if self.settings_persistence.refused_terminal_themes.is_empty() {
+                self.resolve_notice(NoticeKey::TerminalThemes);
+            }
         }
         let restored = self
             .notices
@@ -372,6 +388,9 @@ impl Cagents {
     /// holds, including a report raised earlier in this same update that the
     /// log has not drained yet.
     pub(super) fn resolve_notice(&mut self, key: NoticeKey) {
+        if key == NoticeKey::TerminalThemes {
+            self.settings_persistence.refused_terminal_themes.clear();
+        }
         if self
             .status
             .as_ref()
@@ -382,6 +401,20 @@ impl Cagents {
         self.notices.resolve(key);
     }
 
+    /// Records that `card` no longer needs a terminal theme re-applied,
+    /// withdrawing the shared [`NoticeKey::TerminalThemes`] summary once
+    /// every refusing terminal has started, reconnected, or closed.
+    pub(super) fn clear_refused_terminal_theme(&mut self, card: CardId) {
+        if self
+            .settings_persistence
+            .refused_terminal_themes
+            .remove(&card)
+            && self.settings_persistence.refused_terminal_themes.is_empty()
+        {
+            self.resolve_notice(NoticeKey::TerminalThemes);
+        }
+    }
+
     /// Withdraws what `card`'s terminal last reported, and why it last didn't
     /// start, once it has started or reconnected: neither holds any more.
     pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
@@ -390,6 +423,7 @@ impl Cagents {
         for topic in TerminalTopic::ALL {
             self.resolve_notice(NoticeKey::Terminal(card, topic));
         }
+        self.clear_refused_terminal_theme(card);
     }
 
     pub(super) fn set_workspace_surfaces_visible(&mut self, workspace_visible: bool) {
@@ -928,7 +962,7 @@ impl Cagents {
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
         self.window_exit.window_close_save = None;
-        self.notices.resolve(NoticeKey::WindowCloseSave);
+        self.resolve_notice(NoticeKey::WindowCloseSave);
         if let Err(error) = crate::performance::chat_stage::flush() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
                 "Could not flush opt-in chat stage measurements");
@@ -1229,7 +1263,7 @@ impl Cagents {
             // The banner speaks for this outcome now, so an earlier report
             // under the same key would only be giving an outdated reason.
             if let Some(key) = notice.key {
-                self.notices.resolve(key);
+                self.resolve_notice(key);
             }
         } else {
             let details = notice.details.as_deref();

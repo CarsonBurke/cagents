@@ -814,6 +814,7 @@ impl Cagents {
     #[cfg(target_os = "linux")]
     pub(super) fn browser_started(&mut self, card: CardId) {
         self.browser_agents.unloaded.remove(&card);
+        self.resolve_notice(NoticeKey::PaneFailure(card));
     }
 
     /// The session browser pane `card` runs in place of its saved one while
@@ -1024,6 +1025,7 @@ impl Cagents {
                 let _ = browser.handle.set_visible(false);
                 self.begin_browser_teardown(browser.handle);
             }
+            self.resolve_notice(NoticeKey::PaneUnload(*card));
             self.cards.insert(*card, CardRuntime::Loading);
             self.lifecycle.register(
                 *card,

@@ -398,6 +398,7 @@ impl Cagents {
         let load = repository_task(runtime.initial_load(card));
         self.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        self.resolve_notice(NoticeKey::PaneFailure(card));
         self.hold_repository_pane(card);
         let reveal = self.apply_pending_reveal(card);
         Task::batch([load, reveal])
@@ -421,6 +422,7 @@ impl Cagents {
         let pane = self.pull_request_pane(&view);
         self.cards
             .insert(card, CardRuntime::PullRequests(Box::new(pane)));
+        self.resolve_notice(NoticeKey::PaneFailure(card));
         self.open_pending_pull_request(card)
     }
 
