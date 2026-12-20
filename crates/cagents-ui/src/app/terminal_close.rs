@@ -665,8 +665,11 @@ impl Cagents {
                     Message::CloseCard(card)
                 })
             });
-            if self.status.is_none() {
-                self.status = earlier_notice;
+            // Both stand: neither pane's reason may go unsaid.
+            match (earlier_notice, self.status.is_some()) {
+                (Some(earlier), true) => self.report_notice(earlier),
+                (earlier, false) => self.status = earlier,
+                (None, true) => {}
             }
             // Started, it holds the queue until it settles. Otherwise it was
             // turned away, and nothing else would tell the reader.
@@ -1070,7 +1073,11 @@ impl Cagents {
             // Only this window shows it, so there is no one to leave it to.
             Ok(CompletedCloseOutcome::SourceChanged) => {
                 self.bring_back_closing_pane(card);
-                self.report_close_kept(card, TransientNotice::warning(TERMINAL_CHANGED));
+                let notice = TransientNotice::warning(format!(
+                    "{} changed before it could close, so it was kept open. Try closing it again.",
+                    self.pane_name(card)
+                ));
+                self.report_close_kept(card, notice);
                 Task::batch([
                     self.readmit_shared_terminal_after_source_refusal(card),
                     self.next_queued_card_close(),

@@ -1045,10 +1045,12 @@ fn a_source_refusal_of_a_pane_only_this_window_shows_keeps_it() {
     assert!(!app.closes_here_only(card));
     assert!(owed(&app, card).is_none());
     assert!(
-        app.notices
-            .entries
-            .iter()
-            .any(|entry| entry.notice.message == super::TERMINAL_CHANGED),
+        app.notices.entries.iter().any(|entry| entry.notice.key
+            == Some(NoticeKey::CloseKept(card))
+            && entry
+                .notice
+                .message
+                .contains("changed before it could close")),
         "it says why"
     );
 }

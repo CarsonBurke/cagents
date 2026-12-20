@@ -598,11 +598,11 @@ mod tests {
         for (refusal, notice) in [
             (
                 TerminalCommandRefusal::Busy,
-                "Couldn't clear scrollback because the terminal is busy. Try again.",
+                "because it's busy. Try again in a moment.",
             ),
             (
                 TerminalCommandRefusal::Stopped,
-                "Couldn't clear scrollback because the terminal has stopped.",
+                "because its terminal has stopped.",
             ),
         ] {
             let mut app = super::super::tests::context_inspector_test_app(true);
@@ -652,12 +652,13 @@ mod tests {
             assert_eq!(find.request, 7);
             assert_eq!(find.refresh_pending, Some(4));
             assert_eq!(find.matches, matches);
-            assert!(
-                app.notices
-                    .entries
-                    .iter()
-                    .any(|entry| entry.notice.message == notice)
-            );
+            assert!(app.notices.entries.iter().any(|entry| {
+                entry
+                    .notice
+                    .message
+                    .starts_with("Couldn't clear the scrollback of ")
+                    && entry.notice.message.ends_with(notice)
+            }));
             drop(keep_receiver);
         }
     }
@@ -774,7 +775,7 @@ mod tests {
                 );
                 // Named for its pane, with the refusal itself as details.
                 assert!(app.notices.entries.iter().any(|entry| {
-                    entry.notice.key == Some(NoticeKey::Terminal(card))
+                    entry.notice.key == Some(NoticeKey::Terminal(card, TerminalTopic::Input))
                         && entry.notice.message.starts_with("Couldn't paste into ")
                         && entry.notice.details == Some(expected.to_string())
                 }));
@@ -1300,7 +1301,7 @@ impl Cagents {
                     && let Err(error) =
                         handle.search(find.request, find.query.clone(), find.case_sensitive)
                 {
-                    self.status = Some(TransientNotice::error(error.to_string()));
+                    self.report_terminal_request_failure(card, TerminalRequest::Search, error);
                 }
                 return Task::none();
             }
@@ -1357,7 +1358,7 @@ impl Cagents {
             Action::Clear(_) => {
                 self.terminal_ui.context = None;
                 if let Err(error) = handle.clear_scrollback() {
-                    self.report_scrollback_clear_refusal(error);
+                    self.report_scrollback_clear_refusal(card, error);
                 }
                 return Task::none();
             }
@@ -1424,16 +1425,14 @@ impl Cagents {
         focus
     }
 
-    pub(super) fn report_scrollback_clear_refusal(&mut self, refusal: TerminalCommandRefusal) {
-        let message = match refusal {
-            TerminalCommandRefusal::Busy => {
-                "Couldn't clear scrollback because the terminal is busy. Try again."
-            }
-            TerminalCommandRefusal::Stopped => {
-                "Couldn't clear scrollback because the terminal has stopped."
-            }
-        };
-        self.report_notice(TransientNotice::error(message));
+    pub(super) fn report_scrollback_clear_refusal(
+        &mut self,
+        card: CardId,
+        refusal: TerminalCommandRefusal,
+    ) {
+        let pane = self.terminal_notice_pane(card);
+        let notice = terminal_notices::scrollback_clear_notice(card, &pane, refusal);
+        self.report_notice(notice);
     }
 
     pub(super) fn terminal_scrollback_clear_accepted(&mut self, card: CardId) {

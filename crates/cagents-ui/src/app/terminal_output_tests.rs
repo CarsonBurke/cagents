@@ -2135,9 +2135,9 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
     // the details.
     assert!(app.notices.entries.iter().any(|entry| {
         entry.notice.severity == NoticeSeverity::Warning
-            && entry.notice.message.starts_with("Ctrl+C discarded input ")
-            && entry.notice.details.as_deref() == Some(MESSAGE)
-            && entry.notice.key == Some(NoticeKey::Terminal(card))
+            && entry.notice.message.starts_with("Interrupting ")
+            && entry.notice.message.contains("discarded input")
+            && entry.notice.key == Some(NoticeKey::Terminal(card, TerminalTopic::Input))
     }));
     // A different output generation and a new user interrupt still use the
     // original open connection; the accepted prefix must never be replayed.
@@ -2262,7 +2262,7 @@ fn late_input_notice_cannot_replace_a_fatal_or_completed_original() {
                 .details
                 .as_deref()
                 .is_some_and(|details| details.contains("late notice must not replace"))
-                || entry.notice.message.starts_with("Ctrl+C discarded")
+                || entry.notice.message.starts_with("Interrupting ")
         }));
     }
 }
