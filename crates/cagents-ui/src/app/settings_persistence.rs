@@ -491,7 +491,7 @@ impl Cagents {
             }
         }
         if let Some((card, error)) = refused {
-            let pane = (count == 1).then(|| self.notice_pane_or(card));
+            let pane = (count == 1).then(|| self.terminal_notice_pane(card));
             self.status = Some(terminal_theme_failure(pane.as_deref(), error));
         }
     }

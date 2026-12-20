@@ -511,7 +511,7 @@ impl Cagents {
                     self.settings.terminal_minimum_contrast,
                 ) {
                     self.status = Some(super::settings_persistence::terminal_theme_failure(
-                        Some(&self.notice_pane_or(card)),
+                        Some(&self.terminal_notice_pane(card)),
                         error,
                     ));
                 }

@@ -272,7 +272,10 @@ mod tests {
     fn a_failed_copy_names_the_pane_and_keeps_the_terminal_report() {
         let card = CardId::new();
         let notice = copy_failed_notice(card, PANE, "selection is gone".into());
-        assert_eq!(notice.message, "Couldn't copy from “zsh 1”. Try copying again.");
+        assert_eq!(
+            notice.message,
+            "Couldn't copy from “zsh 1”. Try copying again."
+        );
         assert_eq!(notice.details.as_deref(), Some("selection is gone"));
         assert_eq!(notice.key, Some(key(card, TerminalTopic::Input)));
         assert!(notice.answers_gesture);
