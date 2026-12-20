@@ -1,7 +1,7 @@
 #!/bin/bash
 # A project with three channels, one of them showing three editor panes, which
 # the CLI then arranges: a pane moved to the front of its strip and narrowed
-# to a third, and a channel moved to the top of its project's sidebar list.
+# to half the strip beside two quarter-width panes, and a channel moved to the top of its project's sidebar list.
 #
 # Run from a checkout on the build host, with CAGENTS_EVIDENCE_TASK naming a
 # scripts/native-evidence task (see "Native evidence" in docs/development.md),
@@ -21,9 +21,10 @@
 #               release.md left to right, and the sidebar listing Release,
 #               Review and Notes newest first
 #   arranged    after `pane order`, `pane width` and `channel order`: with
-#               this change, release.md first and a third of the strip, and
-#               Notes at the top of the sidebar list; before it, the CLI
-#               refuses the commands and nothing moves
+#               this change, release.md first and half the strip, plan.md
+#               and notes.md a quarter each, and Notes at the top of the
+#               sidebar list; before it, the CLI refuses the commands and
+#               nothing moves
 set -u
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -90,7 +91,10 @@ done
 shot unarranged
 
 cli pane order "${pane[release]}" --first || log "pane order refused"
-cli pane width "${pane[release]}" 1/3 || log "pane width refused"
+# Halves and quarters fill the strip, so all three show at once.
+cli pane width "${pane[release]}" 1/2 || log "pane width refused"
+cli pane width "${pane[plan]}" 25% || log "pane width refused"
+cli pane width "${pane[notes]}" 0.25 || log "pane width refused"
 cli channel order "${channel[Notes]}" --first || log "channel order refused"
 sleep 3
 shot arranged
