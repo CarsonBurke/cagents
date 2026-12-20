@@ -127,7 +127,7 @@ fn try_keys(
 }
 
 fn open(key: &Key, ciphertext: &[u8], host: &str, version: i64) -> Option<Zeroizing<String>> {
-    let cipher = cbc::Decryptor::<aes::Aes128>::new(&(**key).into(), &IV.into());
+    let cipher = cbc::Decryptor::<aes::Aes128>::new((&**key).into(), &IV.into());
     let mut plain = Zeroizing::new(ciphertext.to_vec());
     let decrypted = cipher.decrypt_padded::<Pkcs7>(&mut plain).ok()?;
     let payload = if version >= 24 {
