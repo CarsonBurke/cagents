@@ -259,6 +259,27 @@ pub enum TerminalCloseResult {
     Closed,
     Active,
     Unknown(String),
+    /// The terminal's root exited, but cleanup of lingering processes could not
+    /// be proved so Cagents signalled nothing. The caller may keep the pane or
+    /// explicitly retire the exited terminal while leaving them running.
+    Unconfirmed {
+        reason: String,
+        processes: Vec<LostProcess>,
+    },
+}
+
+impl TerminalCloseResult {
+    pub(crate) fn serialize_for_peer<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if let Self::Unconfirmed { reason, .. } = self
+            && super::encoding_before(super::UNCONFIRMED_TERMINAL_CLEANUP)
+        {
+            return Self::Unknown(reason.clone()).serialize(serializer);
+        }
+        self.serialize(serializer)
+    }
 }
 
 pub const SHUTDOWN_VERSION: u16 = 1;

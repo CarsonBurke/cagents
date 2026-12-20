@@ -14553,6 +14553,35 @@
               "Container": "cagents::workspace_model::FileOpen"
             }
           }
+        ],
+        [
+          "AbandonExitedTerminal",
+          {
+            "Struct": [
+              [
+                "session",
+                {
+                  "Container": "cagents::model::TerminalSession"
+                }
+              ],
+              [
+                "basis",
+                {
+                  "Option": {
+                    "Container": "cagents::workspace_model::views::TerminalRemovalBasis"
+                  }
+                }
+              ],
+              [
+                "capture",
+                {
+                  "Option": {
+                    "Container": "cagents::workspace_model::views::CapturedTerminalSource"
+                  }
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -17135,6 +17164,25 @@
           "Unknown",
           {
             "Newtype": "Str"
+          }
+        ],
+        [
+          "Unconfirmed",
+          {
+            "Struct": [
+              [
+                "reason",
+                "Str"
+              ],
+              [
+                "processes",
+                {
+                  "Seq": {
+                    "Container": "cagents::terminal::ipc::lifecycle::LostProcess"
+                  }
+                }
+              ]
+            ]
           }
         ]
       ]

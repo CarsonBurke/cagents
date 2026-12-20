@@ -272,6 +272,11 @@ enum Command {
         deadline: std::time::Instant,
         reply: Sender<super::ipc::TerminalCloseResult>,
     },
+    /// Explicitly retire a terminal whose root already exited without
+    /// signalling any unproved lingering processes.
+    AbandonExited {
+        reply: Sender<super::ipc::TerminalCloseResult>,
+    },
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     Shutdown,

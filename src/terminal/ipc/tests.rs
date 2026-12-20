@@ -249,6 +249,59 @@ fn clipboard_replies_keep_their_request_on_the_matched_wire() {
 }
 
 #[test]
+fn unconfirmed_terminal_close_result_downgrades_for_older_clients() {
+    let terminal_id = TerminalId::new();
+    let outcome = TerminalCloseResult::Unconfirmed {
+        reason: "Terminal process cleanup remains unconfirmed".into(),
+        processes: vec![crate::terminal::ipc::LostProcess {
+            process: crate::terminal::ipc::ProcessStart {
+                pid: 4242,
+                start: 100,
+            },
+            name: "sleep".into(),
+            command: "sleep 60".into(),
+            proved: false,
+        }],
+    };
+    for version in [CANDIDATE_LINE_PROTOCOL, PROTOCOL_VERSION] {
+        let envelope = ServerEnvelope {
+            version,
+            request_id: Some(1),
+            proof: proof("host", "boot", "incarnation"),
+            message: ServerMessage::Response {
+                response: ServerResponse::TerminalCloseChecked {
+                    terminal_id,
+                    outcome: outcome.clone(),
+                },
+            },
+        };
+        let mut bytes = Vec::new();
+        encoding_for(version, || write_frame(&mut bytes, &envelope)).unwrap();
+        let decoded = read_frame::<ServerEnvelope>(&mut Cursor::new(bytes))
+            .unwrap()
+            .unwrap();
+        let ServerMessage::Response {
+            response:
+                ServerResponse::TerminalCloseChecked {
+                    outcome: decoded_outcome,
+                    ..
+                },
+        } = decoded.message
+        else {
+            panic!("expected TerminalCloseChecked");
+        };
+        if version < UNCONFIRMED_TERMINAL_CLEANUP {
+            assert_eq!(
+                decoded_outcome,
+                TerminalCloseResult::Unknown("Terminal process cleanup remains unconfirmed".into())
+            );
+        } else {
+            assert_eq!(decoded_outcome, outcome);
+        }
+    }
+}
+
+#[test]
 fn worker_history_errors_keep_their_operation() {
     // The UI reports these as notices; "remote terminal" fails the pane.
     for operation in [

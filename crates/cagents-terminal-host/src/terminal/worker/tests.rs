@@ -2633,7 +2633,7 @@ fn deferred_close_requires_the_actual_exit_report_and_pty_eof() {
         let events: Vec<_> = handle.events().try_iter().collect();
         drop(handle);
         assert!(
-            matches!(refusal, Ok(TerminalCloseResult::Unknown(_))),
+            matches!(refusal, Ok(TerminalCloseResult::Unconfirmed { .. })),
             "{refusal:?}"
         );
         assert!(!was_completed, "neither missing fact permits completion");
@@ -2856,7 +2856,7 @@ os._exit(0)
         let refusal = outcome.recv_timeout(Duration::from_secs(1));
         assert!(matches!(
             refusal,
-            Ok(super::super::ipc::TerminalCloseResult::Unknown(_))
+            Ok(super::super::ipc::TerminalCloseResult::Unconfirmed { .. })
         ));
         assert!(
             prefix_preserved && !writer_failed,

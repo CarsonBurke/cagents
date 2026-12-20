@@ -444,6 +444,128 @@ exit 4
     }
 }
 
+/// #8660: `AbandonExitedTerminal` refuses while the root is still running, and
+/// once the root has exited retires the hosted terminal without signalling a
+/// lingering background process.
+#[cfg(target_os = "linux")]
+#[test]
+fn abandon_exited_terminal_refuses_live_root_and_retires_exited_root_leaving_job_running() {
+    struct KillJob(libc::pid_t);
+    impl Drop for KillJob {
+        fn drop(&mut self) {
+            // SAFETY: only kills the job spawned by this test.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let (_daemon, mut control, socket) = start_private_daemon(directory.path());
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec![
+            "-c".into(),
+            r#"
+printf 'READY\n'
+IFS= read -r line
+trap '' HUP
+sh -c 'exec sleep 60' </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > job.pid.tmp && mv job.pid.tmp job.pid
+exit 5
+"#
+            .into(),
+        ],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::from([("HOME".into(), home.to_string_lossy().into_owned())]),
+        unset_environment: Default::default(),
+    };
+    let session = TerminalSession {
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    };
+    let id = session.id;
+    control.spawn(session.clone(), Default::default()).unwrap();
+    let hosted = HostedTerminalHandle::attach_or_spawn_at(
+        &socket,
+        session.clone(),
+        TerminalConfig::default(),
+        Some(control.proof().clone()),
+        |_| {},
+    )
+    .unwrap();
+    hosted.wait_until_attached(DEADLINE).unwrap();
+    control.wait_for_text(id, "READY", DEADLINE).unwrap();
+
+    // While the root is still running, abandoning must be refused.
+    assert!(
+        control
+            .abandon_exited_terminal(session.clone(), None, None)
+            .is_err(),
+        "AbandonExitedTerminal must refuse a terminal whose root is still running"
+    );
+
+    let events = hosted.events();
+    control.write(id, b"go\n".to_vec()).unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        hosted.acknowledge_redraw(hosted.generation());
+        match events.recv_timeout(Duration::from_millis(50)) {
+            Ok(TerminalEvent::Exited { exit_code, .. }) => {
+                assert_eq!(exit_code, 5);
+                break;
+            }
+            Ok(TerminalEvent::Completed { .. }) => panic!("redirected job should block completion"),
+            Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("hosted connection closed before root exited: {error}"),
+        }
+        assert!(Instant::now() < deadline, "the root never exited");
+    }
+    let job: libc::pid_t = fs::read_to_string(directory.path().join("job.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _guard = KillJob(job);
+    // SAFETY: probing with signal 0 sends nothing.
+    let running = || unsafe { libc::kill(job, 0) } == 0;
+    assert!(running(), "the redirected job outlives its root");
+
+    assert_eq!(
+        control
+            .abandon_exited_terminal(session, None, None)
+            .unwrap(),
+        cagents::terminal_ipc::TerminalCloseResult::Closed
+    );
+    let deadline = Instant::now() + DEADLINE;
+    while control
+        .list()
+        .unwrap()
+        .iter()
+        .any(|terminal| terminal.session.id == id)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "abandoned exited terminal stayed hosted"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        running(),
+        "AbandonExitedTerminal must leave lingering unproved processes running without signalling them"
+    );
+}
+
 /// This covers the complete production observer -> daemon descriptor -> built
 /// CLI path. The pure CLI peer and in-process Host tests cover other failures.
 #[cfg(target_os = "linux")]

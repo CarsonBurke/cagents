@@ -2581,6 +2581,36 @@ impl ControlClient {
         }
     }
 
+    pub fn abandon_exited_terminal(
+        &mut self,
+        session: crate::model::TerminalSession,
+        basis: Option<crate::workspace_model::views::TerminalRemovalBasis>,
+        capture: Option<crate::workspace_model::views::CapturedTerminalSource>,
+    ) -> Result<terminal::ipc::TerminalCloseResult, ControlError> {
+        if self.protocol() < terminal::ipc::UNCONFIRMED_TERMINAL_CLEANUP {
+            return Err(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: "This daemon predates leaving exited terminal processes running; restart the daemon after updating".into(),
+                retryable: false,
+            });
+        }
+        let id = session.id;
+        match self.request_with_deadline(
+            ClientRequest::AbandonExitedTerminal {
+                session,
+                basis,
+                capture,
+            },
+            Instant::now() + CHAT_CLOSE_TIMEOUT,
+        )? {
+            ServerResponse::TerminalCloseChecked {
+                terminal_id,
+                outcome,
+            } if terminal_id == id => Ok(outcome),
+            response => Err(unexpected_response("abandon exited terminal", &response)),
+        }
+    }
+
     pub fn terminal_removal_basis(
         &mut self,
         source: crate::model::TerminalSession,

@@ -1443,7 +1443,10 @@ pub(super) fn process_admitted_request(
                         true,
                     ));
                 }
-                crate::terminal_ipc::TerminalCloseResult::Unknown(detail) => {
+                crate::terminal_ipc::TerminalCloseResult::Unknown(detail)
+                | crate::terminal_ipc::TerminalCloseResult::Unconfirmed {
+                    reason: detail, ..
+                } => {
                     return Err(ProtocolError::new(
                         ProtocolErrorCode::TerminalUnavailable,
                         detail,
@@ -1581,7 +1584,8 @@ pub(super) fn process_admitted_request(
                     crate::terminal_ipc::TerminalCloseResult::Active => {
                         withdraw_terminal_close(host, close);
                     }
-                    crate::terminal_ipc::TerminalCloseResult::Unknown(_) => {}
+                    crate::terminal_ipc::TerminalCloseResult::Unknown(_)
+                    | crate::terminal_ipc::TerminalCloseResult::Unconfirmed { .. } => {}
                 }
                 return Ok((
                     ServerResponse::TerminalCloseChecked {
@@ -1617,7 +1621,112 @@ pub(super) fn process_admitted_request(
                 crate::terminal_ipc::TerminalCloseResult::Active => {
                     withdraw_terminal_close(host, close);
                 }
-                crate::terminal_ipc::TerminalCloseResult::Unknown(_) => {}
+                crate::terminal_ipc::TerminalCloseResult::Unknown(_)
+                | crate::terminal_ipc::TerminalCloseResult::Unconfirmed { .. } => {}
+            }
+            Ok((
+                ServerResponse::TerminalCloseChecked {
+                    terminal_id: session.id,
+                    outcome,
+                },
+                Vec::new(),
+                false,
+            ))
+        }
+        ClientRequest::AbandonExitedTerminal {
+            session,
+            basis,
+            capture,
+        } => {
+            let cleanup_source = basis.map(|basis| (session.clone(), basis));
+            let (handle, paired, source) = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                validate_cleanup_source(&state, cleanup_source.as_ref())?;
+                state.ensure_retention_available(&[session.id])?;
+                let handle = match state.terminals.get(&session.id) {
+                    None => {
+                        return Err(ProtocolError::new(
+                            ProtocolErrorCode::TerminalUnavailable,
+                            "The exited terminal is no longer hosted",
+                            true,
+                        ));
+                    }
+                    Some(record)
+                        if record.session.same_terminal(&session)
+                            && (record.handle.root_exited()
+                                || record.handle.awaiting_natural_cleanup()
+                                || record.handle.is_completed()) =>
+                    {
+                        record.handle.clone()
+                    }
+                    Some(_) => {
+                        return Err(ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            "Only a terminal whose root process has already exited may be closed leaving lingering processes running",
+                            false,
+                        ));
+                    }
+                };
+                let paired = state
+                    .chats
+                    .get(&session.id)
+                    .map(|record| {
+                        if !record
+                            .paired_terminal
+                            .as_ref()
+                            .is_some_and(|expected| handle.same_worker(expected))
+                            || (record.session().launch.provider != crate::agent::Provider::Codex
+                                && !record.owns_execution_console())
+                            || !record.session().terminal.as_ref().is_some_and(|terminal| {
+                                terminal.id == session.id && terminal.launch == session.launch
+                            })
+                        {
+                            return Err(ProtocolError::new(
+                                ProtocolErrorCode::InvalidRequest,
+                                "The exited terminal no longer identifies its native conversation",
+                                false,
+                            ));
+                        }
+                        Ok(record.handle())
+                    })
+                    .transpose()?;
+                (handle, paired, state.terminals[&session.id].session.clone())
+            };
+            let pin = retention_pin_generation(host, session.id);
+            if paired.as_ref().is_some_and(|handle| handle.owns_work()) {
+                return Ok((
+                    ServerResponse::TerminalCloseChecked {
+                        terminal_id: session.id,
+                        outcome: crate::terminal_ipc::TerminalCloseResult::Active,
+                    },
+                    Vec::new(),
+                    false,
+                ));
+            }
+            drop(shared);
+            let close = reserve_terminal_close(
+                host,
+                session.id,
+                &handle,
+                &source,
+                paired.as_ref(),
+                pin,
+                capture.as_ref(),
+            )?;
+            let outcome = handle.abandon_exited_terminal(close.deadline);
+            match &outcome {
+                crate::terminal_ipc::TerminalCloseResult::Closed => {
+                    host.close_terminal_attention(session.id, Some(&handle));
+                    if let Some(paired) = paired {
+                        super::super::chat::close_terminal_actor(host, session.id, &paired)?;
+                    }
+                    finish_terminal_close(host, close)?;
+                }
+                crate::terminal_ipc::TerminalCloseResult::Active => {
+                    withdraw_terminal_close(host, close);
+                }
+                crate::terminal_ipc::TerminalCloseResult::Unknown(_)
+                | crate::terminal_ipc::TerminalCloseResult::Unconfirmed { .. } => {}
             }
             Ok((
                 ServerResponse::TerminalCloseChecked {

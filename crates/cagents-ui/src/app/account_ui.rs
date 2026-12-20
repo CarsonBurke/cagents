@@ -3516,7 +3516,8 @@ fn stop_hosted(terminal: TerminalId, proof: &HostSessionProof) -> Result<(), Str
         CloseOutcome::Active
         | CloseOutcome::Stale
         | CloseOutcome::SourceChanged
-        | CloseOutcome::Kept(_) => {
+        | CloseOutcome::Kept(_)
+        | CloseOutcome::Unconfirmed { .. } => {
             Err("its terminal is still running and could not be closed".to_owned())
         }
         CloseOutcome::Unreachable(error) => Err(error),

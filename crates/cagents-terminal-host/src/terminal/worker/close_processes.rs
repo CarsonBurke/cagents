@@ -1349,6 +1349,121 @@ pub(super) fn session_status(
     session_status_from_census(session, deadline, &census)
 }
 
+const MAX_UNCONFIRMED_PROCESSES: usize = 16;
+
+/// Read-only snapshot of live non-daemon processes currently occupying
+/// `session`, returned to the UI when exited-root cleanup cannot be proved so
+/// the person can see what is still running without Cagents signalling them.
+pub(super) fn inspect_session_processes(
+    session: libc::pid_t,
+    deadline: Instant,
+) -> Vec<crate::terminal::ipc::LostProcess> {
+    #[cfg(target_os = "linux")]
+    let Ok(census) = census(deadline) else {
+        return Vec::new();
+    };
+    #[cfg(target_os = "macos")]
+    let Ok(Some(census)) = session_members(session, deadline) else {
+        return Vec::new();
+    };
+    let daemon = daemon_subtree(this_daemon(), &census.processes);
+    let mut matching: Vec<&CloseProcess> = census
+        .processes
+        .iter()
+        .filter(|process| {
+            process.session == session && !daemon.contains(&process.pid) && process_is_live(process)
+        })
+        .collect();
+    matching.sort_by_key(|process| process.pid);
+    matching
+        .into_iter()
+        .take(MAX_UNCONFIRMED_PROCESSES)
+        .map(|process| {
+            let (name, command) = read_process_display(process);
+            crate::terminal::ipc::LostProcess {
+                process: crate::terminal::ipc::ProcessStart {
+                    pid: process.pid,
+                    start: process.start,
+                },
+                name,
+                command,
+                proved: false,
+            }
+        })
+        .collect()
+}
+
+fn sanitize_display_text(text: &str, max_chars: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}\u{2026}", &trimmed[..end]),
+        None => trimmed.to_owned(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_display(process: &CloseProcess) -> (String, String) {
+    let pid = process.pid;
+    let name = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|comm| sanitize_display_text(&comm, 64))
+        .unwrap_or_default();
+    let command = fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|bytes| {
+            let trimmed = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+            let joined = String::from_utf8_lossy(trimmed).replace('\0', " ");
+            sanitize_display_text(&joined, 160)
+        })
+        .unwrap_or_default();
+    (name, command)
+}
+
+#[cfg(target_os = "macos")]
+fn read_process_display(process: &CloseProcess) -> (String, String) {
+    let name = crate::process::table::record(process.pid)
+        .ok()
+        .filter(|record| record.start == Some(process.start))
+        .map(|record| {
+            let bytes: Vec<u8> = record
+                .bsd
+                .pbsi_comm
+                .iter()
+                .map(|&ch| ch as u8)
+                .take_while(|&b| b != 0)
+                .collect();
+            sanitize_display_text(&String::from_utf8_lossy(&bytes), 64)
+        })
+        .unwrap_or_default();
+    let command = u32::try_from(process.pid)
+        .ok()
+        .and_then(|pid| PinnedProcess::open_live_started(pid, process.start).ok())
+        .and_then(|pin| pin.command_line().ok())
+        .map(|bytes| {
+            let joined = bytes
+                .split(|&b| b == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            sanitize_display_text(&joined, 160)
+        })
+        .unwrap_or_default();
+    (name, command)
+}
+
 fn session_status_from_census(
     session: libc::pid_t,
     deadline: Instant,
@@ -3197,5 +3312,39 @@ mod tests {
         );
         assert_eq!(admitted.len(), 1);
         assert_eq!(admitted[0].pid, 501);
+    }
+
+    #[test]
+    fn inspect_session_processes_lists_live_members_unproved_and_skips_zombies() {
+        let child = isolated_child("exec sleep 60");
+        let pid = child.0.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let listed = loop {
+            assert!(Instant::now() < deadline, "sleep child never appeared");
+            let found = inspect_session_processes(pid, Instant::now() + Duration::from_secs(2));
+            if found
+                .iter()
+                .any(|item| item.process.pid == pid && item.name.contains("sleep"))
+            {
+                break found;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let entry = listed
+            .iter()
+            .find(|item| item.process.pid == pid)
+            .expect("live child must be listed");
+        assert!(!entry.proved);
+        assert!(entry.command.contains("sleep"));
+        drop(child);
+
+        let zombie = isolated_child("exit 0");
+        let zpid = zombie.0.id() as libc::pid_t;
+        wait_child_state(&zombie, libc::WEXITED | libc::WNOWAIT);
+        let listed = inspect_session_processes(zpid, Instant::now() + Duration::from_secs(2));
+        assert!(
+            !listed.iter().any(|item| item.process.pid == zpid),
+            "single-threaded exited zombie must not be reported as lingering work"
+        );
     }
 }

@@ -34,6 +34,8 @@ fn routing_intent(probe_only: bool, saved: Option<TerminalSession>) -> CloseInte
         detail: None,
         unreadable: Vec::new(),
         leave: Vec::new(),
+        lingering: Vec::new(),
+        abandon_exited: false,
         allow_active: false,
         unconfirmed: false,
         leaves_running: false,
@@ -3369,4 +3371,274 @@ fn close_kept_notices_retire_when_transfer_or_terminal_start_settles() {
         kept_elsewhere.contains("“Build shell”"),
         "expected pane title in {kept_elsewhere}"
     );
+}
+
+#[test]
+fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave_running() {
+    use crate::terminal::ipc::{LostProcess, ProcessStart};
+
+    let lingering = vec![
+        LostProcess {
+            process: ProcessStart {
+                pid: 4242,
+                start: 100,
+            },
+            name: "sleep".into(),
+            command: "sleep 60".into(),
+            proved: false,
+        },
+        LostProcess {
+            process: ProcessStart {
+                pid: 4243,
+                start: 101,
+            },
+            name: "worker".into(),
+            command: "python3 worker.py".into(),
+            proved: false,
+        },
+    ];
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("incarnation"),
+    };
+
+    // 1. Ended pane path: CompletedCloseOutcome::Unconfirmed brings the pane
+    // back (does NOT silently close into releasing_terminals) and opens
+    // LeaveTerminalProcessesRunning naming the lingering processes.
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut ended_state = super::super::tests::terminal_card_state();
+    let ended_card = ended_state.id;
+    let ended_session = match &mut ended_state.kind {
+        CardKind::Terminal(session) => {
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 0,
+                },
+            };
+            session.clone()
+        }
+        _ => unreachable!(),
+    };
+    Arc::make_mut(&mut app.durable).cards.push(ended_state);
+    app.terminal_close_state.hidden.insert(ended_card);
+    drop(app.completed_terminal_closed(
+        ended_card,
+        ended_session,
+        false,
+        Ok(CompletedCloseOutcome::Unconfirmed {
+            proof: proof.clone(),
+            reason: "Terminal process cleanup remains unconfirmed".into(),
+            processes: lingering.clone(),
+        }),
+    ));
+    assert!(
+        !app.terminal_close_state.hidden.contains(&ended_card),
+        "ended pane with unconfirmed lingering processes must come back"
+    );
+    assert!(
+        app.durable.releasing_terminals.is_empty(),
+        "must not silently close into infinite background releasing_terminals"
+    );
+    let intent = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("close dialog must open");
+    assert!(intent.offers_leaving());
+    assert!(intent.abandon_exited);
+    assert_eq!(
+        intent.question(),
+        dialog_ui::Question::LeaveTerminalProcessesRunning
+    );
+    assert_eq!(intent.title(), "Close pane and leave 2 processes running?");
+    assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
+    assert!(
+        intent
+            .body()
+            .contains("worker (PID 4243): python3 worker.py")
+    );
+    assert!(
+        !intent.body().contains("can't reach this terminal"),
+        "daemon answered; must not misreport unreachable"
+    );
+
+    // Clicking "Close anyway" transitions to an abandon_exited close attempt.
+    drop(app.confirm_terminal_close());
+    let pending = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("intent stays active while abandoning");
+    assert!(pending.pending);
+    assert!(pending.abandon_exited);
+    assert!(pending.detail.is_none());
+
+    // 2. Live pane path: CloseOutcome::Unconfirmed (even when allow_active was
+    // true) brings the pane back with LeaveTerminalProcessesRunning instead of
+    // conflating with Unreachable or silently closing.
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut live_state = super::super::tests::terminal_card_state();
+    let live_card = live_state.id;
+    let live_session = match &mut live_state.kind {
+        CardKind::Terminal(session) => {
+            session.continuity = TerminalContinuity::Live {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: proof.boot_id.clone(),
+                host_incarnation: proof.host_incarnation.clone(),
+            };
+            session.clone()
+        }
+        _ => unreachable!(),
+    };
+    Arc::make_mut(&mut app.durable).cards.push(live_state);
+    app.terminal_close_state.intent = Some(CloseIntent {
+        card: live_card,
+        terminal: live_session.id,
+        proof: proof.clone(),
+        completed_source: None,
+        saved_source: Some(live_session.clone()),
+        probe_only: false,
+        generation: 7,
+        restore_card: None,
+        pending: true,
+        active: false,
+        detail: None,
+        unreadable: Vec::new(),
+        leave: Vec::new(),
+        lingering: Vec::new(),
+        abandon_exited: false,
+        allow_active: true,
+        unconfirmed: false,
+        leaves_running: false,
+        restore_keyboard_nav: false,
+    });
+    app.terminal_close_state.hidden.insert(live_card);
+    drop(app.terminal_close_finished(
+        live_card,
+        live_session.id,
+        proof.clone(),
+        7,
+        CloseOutcome::Unconfirmed {
+            reason: "Terminal process cleanup remains unconfirmed".into(),
+            processes: vec![lingering[0].clone()],
+        },
+    ));
+    assert!(!app.terminal_close_state.hidden.contains(&live_card));
+    assert!(app.durable.releasing_terminals.is_empty());
+    let intent = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("live unconfirmed close must open dialog");
+    assert!(intent.offers_leaving());
+    assert!(intent.abandon_exited);
+    assert!(!intent.unconfirmed);
+    assert_eq!(intent.title(), "Close pane and leave sleep running?");
+    assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
+
+    // 3. Failure paths after clicking "Close anyway" (Active, Unreachable,
+    // Stale) must reset abandon_exited and keep the pane honestly instead of
+    // looping or queuing releasing_terminals.
+    let make_abandoning =
+        |app: &mut Cagents, card: CardId, session: &TerminalSession, generation: u64| {
+            app.terminal_close_state.intent = Some(CloseIntent {
+                card,
+                terminal: session.id,
+                proof: proof.clone(),
+                completed_source: Some(session.clone()),
+                saved_source: None,
+                probe_only: false,
+                generation,
+                restore_card: None,
+                pending: true,
+                active: false,
+                detail: None,
+                unreadable: Vec::new(),
+                leave: Vec::new(),
+                lingering: lingering.clone(),
+                abandon_exited: true,
+                allow_active: true,
+                unconfirmed: false,
+                leaves_running: false,
+                restore_keyboard_nav: false,
+            });
+            app.terminal_close_state.hidden.insert(card);
+        };
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut state = super::super::tests::terminal_card_state();
+    let card = state.id;
+    let session = match &mut state.kind {
+        CardKind::Terminal(s) => {
+            s.continuity = TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 0,
+                },
+            };
+            s.clone()
+        }
+        _ => unreachable!(),
+    };
+    Arc::make_mut(&mut app.durable).cards.push(state);
+    // 3a. Active resets abandon_exited so confirming "Close" won't loop back to AbandonExitedTerminal.
+    make_abandoning(&mut app, card, &session, 1);
+    drop(app.terminal_close_finished(card, session.id, proof.clone(), 1, CloseOutcome::Active));
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
+    assert!(!intent.abandon_exited);
+    assert!(intent.lingering.is_empty());
+    assert!(intent.active);
+    assert_eq!(intent.question(), dialog_ui::Question::CloseActiveTerminal);
+
+    // 3b. Unreachable on abandon_exited keeps the pane with "Pane kept" (no releasing_terminals, no false "can't reach").
+    make_abandoning(&mut app, card, &session, 2);
+    drop(app.terminal_close_finished(
+        card,
+        session.id,
+        proof.clone(),
+        2,
+        CloseOutcome::Unreachable("daemon predates abandon".into()),
+    ));
+    assert!(!app.terminal_close_state.hidden.contains(&card));
+    assert!(app.durable.releasing_terminals.is_empty());
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
+    assert!(!intent.abandon_exited);
+    assert!(!intent.unconfirmed);
+    assert_eq!(intent.title(), "Pane kept");
+    assert_eq!(intent.question(), dialog_ui::Question::TerminalPaneKept);
+
+    // 3c. Stale on abandon_exited also keeps the pane cleanly (no releasing_terminals).
+    make_abandoning(&mut app, card, &session, 3);
+    drop(app.terminal_close_finished(card, session.id, proof.clone(), 3, CloseOutcome::Stale));
+    assert!(!app.terminal_close_state.hidden.contains(&card));
+    assert!(app.durable.releasing_terminals.is_empty());
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
+    assert!(!intent.abandon_exited);
+    assert_eq!(intent.title(), "Pane kept");
+
+    // 3d. "Keep pane" (CancelTerminalClose) clears intent and allows re-closing,
+    // and dont_ask_again for CloseActiveTerminal still asks LeaveTerminalProcessesRunning.
+    drop(app.apply_setting_input(SettingsField::Confirm(QUESTION), "false".into()));
+    assert!(!app.asks(QUESTION));
+    drop(app.completed_terminal_closed(
+        card,
+        session.clone(),
+        true,
+        Ok(CompletedCloseOutcome::Unconfirmed {
+            proof: proof.clone(),
+            reason: "unconfirmed".into(),
+            processes: Vec::new(),
+        }),
+    ));
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
+    assert!(intent.offers_leaving());
+    assert!(intent.abandon_exited);
+    assert!(!intent.body().contains("(unconfirmed)"));
+    drop(app.cancel_terminal_close());
+    assert!(app.terminal_close_state.intent.is_none());
+    assert!(!app.terminal_close_state.attempts.contains(&session.id));
 }

@@ -788,12 +788,12 @@ while time.monotonic() < deadline and not pathlib.Path("finish").exists():
     });
     shell.wait_for_text("FINAL_SCREEN");
     assert!(shell.terminal.viewport_snapshot(None, None, true).is_ok());
-    for allow_active in [false, true] {
-        assert!(matches!(
-            shell.terminal.close_checked(allow_active),
-            TerminalCloseResult::Unknown(_)
-        ));
-    }
+    // With allow_active = false, the proved redirected job asks instead of
+    // closing, leaving both the job and the original holder intact.
+    assert!(matches!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Active | TerminalCloseResult::Unconfirmed { .. }
+    ));
     assert!(!shell.terminal.is_completed());
     assert!(!child.0.exited().unwrap());
     assert!(!unrelated.0.exited().unwrap());
@@ -1424,4 +1424,33 @@ fn retained_natural_cleanup_with_redirected_job_asks_then_stops_it() {
         "confirmed close must stop the retained redirected job"
     );
     assert!(shell.terminal.is_completed());
+}
+
+#[test]
+fn abandoning_retained_natural_cleanup_retires_terminal_and_leaves_job_running() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell.terminal.set_shutdown_budget_for_test(ShutdownBudget {
+        deadline: Duration::from_millis(150),
+        ..ShutdownBudget::PATIENT
+    });
+    let job = shutdown_job(
+        &shell,
+        b"trap '' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
+        "sleep",
+    );
+    shell.terminal.input(b"exit 0\n").unwrap();
+    shell.wait_for("natural cleanup retention after PTY EOF", || {
+        shell.terminal.awaiting_natural_cleanup()
+    });
+    assert_eq!(
+        shell
+            .terminal
+            .abandon_exited_terminal(Instant::now() + Duration::from_secs(5)),
+        TerminalCloseResult::Closed
+    );
+    assert!(shell.terminal.is_completed());
+    assert!(
+        !job.0.wait_for_exit(Duration::ZERO).unwrap(),
+        "abandoning an exited terminal must leave lingering jobs running"
+    );
 }
