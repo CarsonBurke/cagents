@@ -961,27 +961,26 @@ fn update_checkpoints_the_published_conversation_when_a_retained_helper_cannot_r
 
         let directory = tempfile::tempdir().unwrap();
         let started = Instant::now();
-        let prepared = thread::scope(|scope| {
+        thread::scope(|scope| {
             let preparing = scope.spawn(|| prepare_retained_update(&host, directory.path()));
             let reply = held
                 .recv_timeout(crate::test_timing::EVENTUALLY)
                 .expect("preparation asks the helper for its state");
             // Without its reply the helper refuses; holding it never answers.
             let unanswered = (!refuses).then_some(reply);
-            let prepared = preparing.join().unwrap();
-            drop(unanswered);
-            prepared
+            preparing
+                .join()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("refuses {refuses}: {error:?}"));
+            if let Some(reply) = unanswered {
+                assert!(started.elapsed() >= Duration::from_secs(1));
+                // The helper is still waiting: preparation stopped at its own
+                // deadline, not at the helper's.
+                reply
+                    .send(Value::Null)
+                    .expect("the helper still holds the state request");
+            }
         });
-        let elapsed = started.elapsed();
-        prepared.unwrap_or_else(|error| panic!("refuses {refuses}: {error:?}"));
-        if !refuses {
-            assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
-        }
-        // Well inside the 5 s a helper request otherwise waits.
-        assert!(
-            elapsed < Duration::from_secs(4),
-            "refuses {refuses}: {elapsed:?}"
-        );
         assert_checkpointed_conversation(directory.path(), &published);
     }
 }

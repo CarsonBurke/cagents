@@ -140,11 +140,13 @@ fn serve_connection(stream: UnixStream, template: &Resident, script: &Mutex<Scri
     }
 }
 
+/// Waits for the test's reply as long as a test waits for anything, so a
+/// held request outlasts every deadline the daemon puts on it.
 fn held_reply<T>(pending: PendingReply<T>) -> Result<T, String> {
     let (reply, response) = mpsc::channel();
     pending.send(reply).map_err(|error| error.to_string())?;
     response
-        .recv_timeout(TIMEOUT)
+        .recv_timeout(crate::test_timing::EVENTUALLY)
         .map_err(|error| error.to_string())
 }
 

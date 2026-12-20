@@ -244,7 +244,7 @@ fn refresh_retained_chats(
             .iter()
             .filter_map(|(&id, record)| {
                 let handle = record.handle();
-                (handle.is_retained_actor() && handle.owns_work()).then_some((id, handle))
+                (handle.is_remote() && handle.owns_work()).then_some((id, handle))
             })
             .collect::<Vec<_>>()
     };

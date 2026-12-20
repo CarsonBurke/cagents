@@ -258,7 +258,7 @@ impl Handle {
     }
     /// Whether a retained helper in another process keeps this conversation,
     /// so its state here is a cache [`Self::refresh_retained_state`] renews.
-    pub fn is_retained_actor(&self) -> bool {
+    pub fn is_remote(&self) -> bool {
         matches!(&self.0, Owner::Remote(_))
     }
     pub fn is_close_only(&self) -> bool {
