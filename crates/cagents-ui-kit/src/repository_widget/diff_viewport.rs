@@ -887,8 +887,12 @@ impl RepositoryRuntime {
 
     /// Maps the top visible editor source line to the corresponding rendered
     /// Markdown preview block and fraction within it, returning a scroll task
-    /// when a matching block exists (#7819).
-    pub(super) fn align_preview_to_editor(&self, card: CardId) -> Option<Task<RepositoryAction>> {
+    /// and whether the target is at the top of the preview (`index == 0` and
+    /// `fraction == 0.0`) when a matching block exists (#7819).
+    pub(super) fn align_preview_to_editor(
+        &self,
+        card: CardId,
+    ) -> Option<(Task<RepositoryAction>, bool)> {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
@@ -898,10 +902,14 @@ impl RepositoryRuntime {
         let source_line = self.source_for_editor_line(self.viewports.editor.line);
         let (index, fraction) =
             preview_block_for_source_line(&document.markdown_item_lines, source_line)?;
-        Some(crate::markdown_links::scroll_to_item_fraction(
-            self.preview_scroll_id.clone(),
-            crate::markdown_links::heading_id(card, index),
-            fraction,
+        let at_top = index == 0 && fraction == 0.0;
+        Some((
+            crate::markdown_links::scroll_to_item_fraction(
+                self.preview_scroll_id.clone(),
+                crate::markdown_links::heading_id(card, index),
+                fraction,
+            ),
+            at_top,
         ))
     }
 
