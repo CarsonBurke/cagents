@@ -472,28 +472,53 @@ impl Record {
 }
 
 fn read(path: &Path) -> io::Result<Record> {
-    read_current(|| {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-    })
-    .map_err(|error| {
-        if error.kind() != io::ErrorKind::PermissionDenied {
-            return error;
-        }
-        // Name the holder kind and terminal: a close can read several records.
-        let name = |path: Option<&Path>| {
-            path.and_then(Path::file_name)
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        };
-        io::Error::new(
-            error.kind(),
-            format!("{error} at {}/{}", name(path.parent()), name(Some(path))),
-        )
-    })
+    read_current(|| open_record(path)).map_err(|error| refusal_at(path, error))
+}
+
+fn open_record(path: &Path) -> io::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Names the holder kind and terminal in a refusal, since a close can read
+/// several records. The original error stays its source.
+fn refusal_at(path: &Path, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return error;
+    }
+    let name = |path: Option<&Path>| {
+        path.and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    io::Error::new(
+        error.kind(),
+        RecordRefusal {
+            record: format!("{}/{}", name(path.parent()), name(Some(path))),
+            source: error,
+        },
+    )
+}
+
+#[derive(Debug)]
+struct RecordRefusal {
+    record: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for RecordRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at {}", self.source, self.record)
+    }
+}
+
+impl std::error::Error for RecordRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// How many opens [`read_current`] tries before refusing a path that names a
@@ -690,16 +715,14 @@ pub fn retirement_pending(expected: &Record) -> io::Result<bool> {
 #[cfg(feature = "host")]
 pub fn retirement_pending_in(directory: &Path, expected: &Record) -> io::Result<bool> {
     let path = expected.path(directory);
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-    {
+    let file = match open_record(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+        Err(error) => return Err(refusal_at(&path, error)),
     };
-    read_file(file, true).map(|actual| actual == *expected)
+    read_file(file, true)
+        .map(|actual| actual == *expected)
+        .map_err(|error| refusal_at(&path, error))
 }
 
 #[cfg(feature = "host")]
@@ -1748,8 +1771,7 @@ mod tests {
         crate::secure_file::prepare_private_directory(&directory).unwrap();
         let record = record();
         let path = record.path(&directory);
-        let refusal = |expected: &str| {
-            let error = read(&path).unwrap_err();
+        let named = |error: io::Error, expected: &str| {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(
                 error.to_string(),
@@ -1758,7 +1780,13 @@ mod tests {
                     record.terminal
                 )
             );
+            let source = std::error::Error::source(error.get_ref().unwrap()).unwrap();
+            assert_eq!(
+                source.to_string(),
+                format!("unsafe holder discovery record: {expected}")
+            );
         };
+        let refusal = |expected: &str| named(read(&path).unwrap_err(), expected);
 
         record.create(&directory).unwrap();
         let alias = directory.join("alias");
@@ -1768,6 +1796,12 @@ mod tests {
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         refusal("mode 640 grants group or other access");
+        // A final close checks its own record through this path instead.
+        #[cfg(feature = "host")]
+        named(
+            retirement_pending_in(&directory, &record).unwrap_err(),
+            "mode 640 grants group or other access",
+        );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
         fs::write(&path, vec![b' '; 4097]).unwrap();
