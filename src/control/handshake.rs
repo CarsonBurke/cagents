@@ -528,10 +528,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("silent.sock");
         let listener = UnixListener::bind(&socket).unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let accept = std::thread::spawn(move || {
-            // Accept and hold the connection silent until the client times out.
+            // Accept and hold the connection open and silent until the client
+            // returns, so EOF can never race with the caller's deadline.
             let _held = listener.accept().ok();
-            std::thread::sleep(Duration::from_millis(600));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let delivered = Arc::new(AtomicBool::new(false));
@@ -557,11 +559,8 @@ mod tests {
             "deadline was ignored: waited {elapsed:?} (err: {err})"
         );
         assert!(
-            matches!(
-                err,
-                ControlError::ReplyTimeout { .. } | ControlError::Frame(_)
-            ),
-            "unexpected error: {err:?}"
+            super::super::is_timeout_error(&err),
+            "expected a timeout error, got: {err:?}"
         );
 
         // An already-expired deadline fails promptly without blocking.
@@ -570,10 +569,19 @@ mod tests {
             &socket,
             expired_start - Duration::from_millis(10),
             |_| Ok(()),
+        )
+        .expect_err("already-expired deadline must fail");
+        assert!(
+            super::super::is_timeout_error(&expired)
+                || matches!(
+                    expired,
+                    ControlError::Connect(ref io) if io.kind() == io::ErrorKind::TimedOut
+                ),
+            "expected a timeout error for already-expired deadline, got: {expired:?}"
         );
-        assert!(expired.is_err());
         assert!(expired_start.elapsed() < Duration::from_secs(1));
 
+        let _ = release_tx.send(());
         let _ = accept.join();
     }
 }
