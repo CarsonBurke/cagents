@@ -146,25 +146,11 @@ impl Runtime {
 
 /// How long the work under a fold took, as its line starts: "Worked for
 /// 14m 2s", or "Worked" where that is unknown.
-fn worked(line: &turn::FoldLine) -> String {
+pub(super) fn worked(line: &turn::FoldLine) -> String {
     match line.worked.and_then(worked_for) {
         Some(duration) => format!("Worked for {duration}"),
         None => "Worked".to_owned(),
     }
-}
-
-/// What a fold's line says, as one line of plain text: "Worked for 14m 2s
-/// · Edited 2 files, ran 9 commands · 1 failed".
-pub(super) fn worked_line(line: &turn::FoldLine) -> String {
-    [
-        Some(worked(line)),
-        Some(line.summary.clone()).filter(|summary| !summary.is_empty()),
-        line.state(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ")
 }
 
 /// An exchange's time as its line tells it: whole seconds, then minutes and

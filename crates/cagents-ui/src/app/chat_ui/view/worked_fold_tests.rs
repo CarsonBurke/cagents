@@ -4,7 +4,7 @@
 
 use super::figure_tests::texts;
 use super::*;
-use crate::app::chat_ui::worked::{worked_for, worked_line};
+use crate::app::chat_ui::worked::{worked, worked_for};
 
 fn stamped(id: &str, role: chat::Role, content: ItemContent, at: u64) -> chat::Item {
     chat::Item {
@@ -83,6 +83,20 @@ fn followed() -> Vec<chat::Item> {
     items.push(asked("p2", "Thanks, now update the changelog", 70_000));
     items.push(says("a2", "Updated.", 75_000));
     items
+}
+
+/// What a fold's line says, as one line of plain text: "Worked for 14m 2s
+/// · Edited 2 files, ran 9 commands · 1 failed".
+fn worked_line(line: &turn::FoldLine) -> String {
+    [
+        Some(worked(line)),
+        Some(line.summary.clone()).filter(|summary| !summary.is_empty()),
+        line.state(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 fn shows(drawn: &[String], words: &str) -> bool {
