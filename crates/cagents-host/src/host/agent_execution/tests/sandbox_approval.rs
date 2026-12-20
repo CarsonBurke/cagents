@@ -15,7 +15,7 @@ use crate::{
         TerminalSpawnOptions,
     },
 };
-// Only Linux mints a browser endpoint for a sandboxed agent.
+// Only Linux serves `Browser::Endpoint`; elsewhere it is refused.
 #[cfg(target_os = "linux")]
 use crate::browser_agent::Reply as BrowserReply;
 use std::path::PathBuf;
