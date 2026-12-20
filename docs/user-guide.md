@@ -225,7 +225,7 @@ determine which models and permission modes are available.
 Each pane's inspector stacks collapsible sections; the toggle at its top right,
 or **Alt+I**, shows or hides it. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
-Point at a header, or tab to it, to show its grip: drag the grip, or press
+Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
@@ -237,12 +237,12 @@ remembers the order and which sections are expanded.
 - **Work** lists what the focused conversation worked on (see
   [A conversation's work](#a-conversations-work)). It appears once there is
   something to list.
-- **Source control** and **Files** share one section, titled for the view
-  shown, behind a switch in its header. In a chat it sits beneath the Work
-  row it belongs to. In a pane with no Work section, such as a terminal or an
-  editor, it opens by default, and folding it there folds it in that pane
-  until cagents restarts. A folder that is not a Git worktree has only
-  **Files**.
+- **Source control** and **Files** share one section, titled for the view shown,
+  behind a switch in its header. In a chat it sits beneath the Work row it
+  belongs to, and folding it folds it in every chat in the window. In a terminal
+  or an editor, which follows no conversation, it opens by default, and folding
+  it there folds it in that pane until cagents restarts. A folder that is not a
+  Git worktree has only **Files**.
 - With an editor focused, **Problems** lists its language server's
   diagnostics, and a references or definitions request lists its results.
   Neither appears while there is nothing to show. When the server can't be

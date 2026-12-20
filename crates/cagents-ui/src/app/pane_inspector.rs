@@ -110,9 +110,9 @@ struct PaneState {
     /// Per-pane Files/Source control view override; `None` follows the
     /// window's saved `context_sections.workspace_view`.
     workspace_view: Option<context_sections::WorkspaceView>,
-    /// Whether the workspace section, where it is alone beneath
-    /// Environment, is folded in this pane, which the window's fold doesn't
-    /// decide; see `Cagents::workspace_alone`.
+    /// Whether the workspace section is folded in this pane, where the pane
+    /// follows no conversation and so the window's fold doesn't decide it;
+    /// see `Cagents::workspace_folds_in_pane`.
     workspace_folded: bool,
 }
 
@@ -603,14 +603,14 @@ impl PaneInspectors {
         self.panes.entry(card).or_default().workspace_view = Some(view);
     }
 
-    /// Whether the pane folded its workspace section where it is alone.
+    /// Whether the pane folded its workspace section in that pane alone.
     pub(super) fn workspace_folded(&self, card: CardId) -> bool {
         self.panes
             .get(&card)
             .is_some_and(|pane| pane.workspace_folded)
     }
 
-    /// Folds or unfolds the pane's workspace section where it is alone.
+    /// Folds or unfolds the pane's workspace section in that pane alone.
     pub(super) fn set_workspace_folded(&mut self, card: CardId, folded: bool) {
         // Only a drawn inspector's header folds it, so its pane is known.
         if let Some(pane) = self.panes.get_mut(&card) {

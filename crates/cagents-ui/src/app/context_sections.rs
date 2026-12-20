@@ -330,9 +330,10 @@ pub enum Action {
     },
     /// Show or hide the file list beneath a chat's changes summary.
     ToggleChangesList,
-    /// Fold or unfold `card`'s workspace section where it is alone beneath
-    /// Environment, in that pane only.
-    ToggleAlone(CardId),
+    /// Fold or unfold `card`'s workspace section in that pane only, where
+    /// its pane follows no conversation; see
+    /// [`Cagents::workspace_folds_in_pane`].
+    ToggleInPane(CardId),
 }
 
 /// The space between an expanded section and the header after it, in place
@@ -379,14 +380,16 @@ pub(super) fn section_grip_id(card: CardId, section: Section) -> widget::Id {
 }
 
 impl Cagents {
-    /// Whether the workspace section is all `card`'s inspector can have
-    /// beneath Environment: it follows no conversation's pull requests or
-    /// worktrees. The window's fold, which a chat's changes beneath its work
-    /// set, doesn't apply to it then: it opens unless folded in this pane,
-    /// so an editor or terminal shows its files and changes at once. This
-    /// depends on the pane and the settings, never on what has loaded, so
-    /// the section does not fold away when a list arrives.
-    fn workspace_alone(&self, card: CardId) -> bool {
+    /// Whether `card`'s workspace section folds in its pane alone: the pane
+    /// follows no conversation's pull requests or worktrees, as a terminal
+    /// or editor doesn't. The window's fold, which a chat's changes beneath
+    /// its work set, doesn't apply to it then: it opens unless folded in
+    /// this pane, so an editor or terminal shows its files and changes at
+    /// once, even beside an editor's Problems or Locations, whose folds stay
+    /// the window's. This depends on the pane and the settings, never on
+    /// what has loaded, so the section does not fold away when a list
+    /// arrives.
+    fn workspace_folds_in_pane(&self, card: CardId) -> bool {
         !self.tracks_work(card) && !self.tracks_mentions(card)
     }
 
@@ -403,7 +406,7 @@ impl Cagents {
     }
 
     pub(super) fn workspace_open(&self, card: CardId) -> bool {
-        if self.workspace_alone(card) {
+        if self.workspace_folds_in_pane(card) {
             !self.pane_inspectors.workspace_folded(card)
         } else {
             self.context_sections
@@ -542,9 +545,9 @@ impl Cagents {
             Action::ToggleChangesList => {
                 self.context_sections.changes_shown = !self.context_sections.changes_shown;
             }
-            Action::ToggleAlone(card) => {
+            Action::ToggleInPane(card) => {
                 // A pane that has since gained Work folds with the window.
-                if !self.workspace_alone(card) {
+                if !self.workspace_folds_in_pane(card) {
                     return Task::none();
                 }
                 let folded = self.workspace_open(card);
@@ -581,7 +584,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.pane_inspectors.set_workspace_view(card, view);
-                if self.workspace_alone(card) {
+                if self.workspace_folds_in_pane(card) {
                     self.pane_inspectors.set_workspace_folded(card, false);
                     save_settings = false;
                 } else if !self.workspace_open(card) {
@@ -620,7 +623,7 @@ impl Cagents {
         card: CardId,
         section: Section,
     ) -> Task<Message> {
-        if section == Section::Workspace && self.workspace_alone(card) {
+        if section == Section::Workspace && self.workspace_folds_in_pane(card) {
             // The window's fold doesn't decide this pane's: unfold it here.
             self.pane_inspectors.set_workspace_folded(card, false);
         } else if !self.section_open(section) {
@@ -1029,9 +1032,9 @@ impl Cagents {
         movable: bool,
         inline: bool,
     ) -> Element<'a, Message> {
-        // Every section keeps its disclosure, expanded or not. The
-        // workspace section alone beneath Environment folds in this pane
-        // only; see `workspace_alone`.
+        // Every section keeps its disclosure, expanded or not. A workspace
+        // section in a pane that follows no conversation folds in that pane
+        // only; see `workspace_folds_in_pane`.
         let spoken = spoken.unwrap_or_else(|| title.to_string());
         let mut name = format!(
             "{spoken} section, {}",
@@ -1073,8 +1076,8 @@ impl Cagents {
                     .into(),
             );
         }
-        let toggle = if section == Section::Workspace && self.workspace_alone(card) {
-            Action::ToggleAlone(card)
+        let toggle = if section == Section::Workspace && self.workspace_folds_in_pane(card) {
+            Action::ToggleInPane(card)
         } else {
             Action::Toggle(section)
         };
@@ -1105,8 +1108,8 @@ impl Cagents {
         let mut row = Vec::with_capacity(controls.len() + 3);
         row.push(toggle.into());
         // The grip names the section, not the branch a workspace's title
-        // adds, and leads the hover cluster. A section alone beneath
-        // Environment has nowhere to move, so it has none.
+        // adds, and leads the hover cluster. A section with no other beneath
+        // Environment to move past has none.
         if movable && !inline {
             let named = match section {
                 Section::Workspace => self.workspace_view_for(card).label(),
@@ -1998,7 +2001,7 @@ fn upstream_label(target: &crate::repository::PushTarget) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2268,14 +2271,14 @@ mod tests {
         );
         // Its chevron folds it here, as every section's does, and leaves
         // the window's fold as it was.
-        let _ = app.update(Message::ContextSection(Action::ToggleAlone(card)));
+        let _ = app.update(Message::ContextSection(Action::ToggleInPane(card)));
         assert!(!app.workspace_open(card));
         assert_eq!(app.workspace_view_shown(), None);
         assert!(!app.context_sections.is_open(Section::Workspace));
-        let _ = app.update(Message::ContextSection(Action::ToggleAlone(card)));
+        let _ = app.update(Message::ContextSection(Action::ToggleInPane(card)));
         assert!(app.workspace_open(card));
         // Folded, choosing a view shows it again.
-        let _ = app.update(Message::ContextSection(Action::ToggleAlone(card)));
+        let _ = app.update(Message::ContextSection(Action::ToggleInPane(card)));
         let _ = app.update(Message::ContextSection(Action::ShowIn {
             card,
             view: WorkspaceView::Files,
@@ -2283,7 +2286,7 @@ mod tests {
         assert_eq!(app.workspace_view_shown(), Some(WorkspaceView::Files));
         assert!(!app.context_sections.is_open(Section::Workspace));
         // Folded, a command that shows its result there unfolds it.
-        let _ = app.update(Message::ContextSection(Action::ToggleAlone(card)));
+        let _ = app.update(Message::ContextSection(Action::ToggleInPane(card)));
         assert!(!app.workspace_open(card));
         drop(app.reveal_context_section(card, Section::Workspace));
         assert!(app.workspace_open(card));
@@ -2300,7 +2303,7 @@ mod tests {
     }
 
     /// The accessible names `card`'s inspector card draws.
-    fn card_names(app: &Cagents, card: CardId) -> Vec<String> {
+    pub(in crate::app) fn card_names(app: &Cagents, card: CardId) -> Vec<String> {
         use crate::ui_controls::accessibility_probe::headless_renderer;
         use iced::{
             Size,
