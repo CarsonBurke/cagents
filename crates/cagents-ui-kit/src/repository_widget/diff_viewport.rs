@@ -1096,7 +1096,11 @@ impl RepositoryRuntime {
             && identity.generation == self.file_list_generation
     }
 
-    pub(super) fn accepts_selected(&self, identity: &AsyncIdentity) -> bool {
+    pub fn file_list_loading(&self) -> bool {
+        self.file_list_loading
+    }
+
+    pub fn accepts_selected(&self, identity: &AsyncIdentity) -> bool {
         self.accepts(identity)
             && self
                 .selected
