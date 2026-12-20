@@ -3528,17 +3528,17 @@ impl Worker {
                 && encoded[0] == attributes.c_cc[libc::VINTR];
         if can_flush_kernel {
             self.cancel_kernel_input();
-        } else if !self.kernel_preservation_warned {
+        } else if discarded_unsent && !self.kernel_preservation_warned {
             self.kernel_preservation_warned = true;
             // A started protocol frame is deliberately preserved, not a
             // failed transport. Keep activity and the attachment live while
             // the original endings/releases remain ordered before new input.
-            let message = if discarded_unsent {
-                "Unsent input was canceled. Previously sent input was preserved."
-            } else {
-                "Previously sent input was preserved."
-            };
-            self.input_notice("cancel terminal input", message.into());
+            // Only canceled input is worth saying: with nothing discarded,
+            // the interrupt did what the reader asked and nothing was lost.
+            self.input_notice(
+                "cancel terminal input",
+                "Unsent input was canceled. Previously sent input was preserved.".into(),
+            );
         }
         // The flush above may discard only the old cancelable kernel input.
         // Retry original blocked replies AFTER that flush, before a newer

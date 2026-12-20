@@ -1,0 +1,419 @@
+//! What a terminal pane's notices say. The notice log is shared by every pane
+//! and read away from them, so each notice names its pane, says in plain words
+//! what happened and what the reader can do, and keeps the terminal's own
+//! report as its details. Every one is filed under the pane's
+//! [`NoticeKey::Terminal`] for its [`TerminalTopic`], so a newer report on the
+//! same topic replaces the older one, and the pane closing, or its terminal
+//! starting or reconnecting, withdraws it.
+
+use super::*;
+use crate::terminal::TerminalSendError;
+use cagents_terminal_client::TerminalCommandRefusal;
+
+/// What the reader asked of a terminal that it refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalRequest {
+    /// Keys, clicks, scrolling or a resize the terminal widget sends itself.
+    Input,
+    Paste,
+    /// Files or text dropped on the pane.
+    Drop,
+    CopySelection,
+    Search,
+}
+
+impl TerminalRequest {
+    fn failed(self, pane: &str) -> String {
+        match self {
+            Self::Input => format!("Couldn't send input to {pane}"),
+            Self::Paste => format!("Couldn't paste into {pane}"),
+            Self::Drop => format!("Couldn't drop that into {pane}"),
+            Self::CopySelection => format!("Couldn't copy from {pane}"),
+            Self::Search => format!("Couldn't search {pane}"),
+        }
+    }
+}
+
+fn key(card: CardId, topic: TerminalTopic) -> NoticeKey {
+    NoticeKey::Terminal(card, topic)
+}
+
+/// A command for `card`'s terminal that was refused before it took effect. It
+/// answers what the reader just did, so it goes as a confirmation does.
+pub(super) fn request_notice(
+    card: CardId,
+    pane: &str,
+    request: TerminalRequest,
+    error: TerminalSendError,
+) -> TransientNotice {
+    let failed = request.failed(pane);
+    let message = match error {
+        TerminalSendError::Full => format!("{failed} because it's busy. Try again in a moment."),
+        TerminalSendError::Closed => format!("{failed} because its terminal has stopped."),
+        TerminalSendError::PasteTooLarge(_) => {
+            format!("{failed}: the text is too long to paste at once. Paste it in smaller parts.")
+        }
+    };
+    TransientNotice::warning(message)
+        .with_details(error.to_string())
+        .with_key(key(card, TerminalTopic::Input))
+        .answering_gesture()
+}
+
+/// Clearing the scrollback, which the terminal refused.
+pub(super) fn scrollback_clear_notice(
+    card: CardId,
+    pane: &str,
+    refusal: TerminalCommandRefusal,
+) -> TransientNotice {
+    let reason = match refusal {
+        TerminalCommandRefusal::Busy => "because it's busy. Try again in a moment.",
+        TerminalCommandRefusal::Stopped => "because its terminal has stopped.",
+    };
+    TransientNotice::warning(format!("Couldn't clear the scrollback of {pane} {reason}"))
+        .with_key(key(card, TerminalTopic::Input))
+        .answering_gesture()
+}
+
+/// The terminal refused input before it took effect.
+pub(super) fn input_rejected_notice(card: CardId, pane: &str, message: String) -> TransientNotice {
+    TransientNotice::warning(format!(
+        "{pane} couldn't take that input yet. Wait a moment, then try again."
+    ))
+    .with_details(message)
+    .with_key(key(card, TerminalTopic::Input))
+    .answering_gesture()
+}
+
+/// A condition the terminal reported about input it has taken, some of which
+/// may already have reached the program.
+pub(super) fn input_notice(
+    card: CardId,
+    pane: &str,
+    operation: &str,
+    message: String,
+) -> TransientNotice {
+    let notice = match operation {
+        // The terminal's own words only repeat this.
+        "cancel terminal input" => TransientNotice::warning(format!(
+            "Interrupting {pane} discarded input that hadn't reached its program. What the program had already received was kept."
+        )),
+        "interrupt terminal" => TransientNotice::warning(format!(
+            "Couldn't interrupt the program in {pane}. Try again."
+        ))
+        .with_details(message),
+        // How much is waiting.
+        _ => TransientNotice::warning(format!(
+            "{pane} isn't reading input, so what was sent to it is waiting. Interrupting it discards what hasn't been sent."
+        ))
+        .with_details(message),
+    };
+    notice
+        .with_key(key(card, TerminalTopic::Input))
+        .answering_gesture()
+}
+
+/// Something a terminal still running failed to do for its pane, which leaves
+/// the terminal itself working.
+pub(super) fn operation_notice(
+    card: CardId,
+    pane: &str,
+    operation: &str,
+    message: &str,
+) -> Option<TransientNotice> {
+    let notice = match operation {
+        "search terminal" => {
+            TransientNotice::warning(format!("Couldn't search {pane}. Try again."))
+                .with_key(key(card, TerminalTopic::Input))
+                .answering_gesture()
+        }
+        // Also how the terminal says it kept only the newest rows of a long
+        // output, which is the usual case.
+        "retain completed terminal history" | "retain completed terminal screen" => {
+            TransientNotice::warning(format!(
+                "{pane} finished, but some of its earlier output couldn't be kept."
+            ))
+            .with_key(key(card, TerminalTopic::Output))
+        }
+        "review completed terminal" => {
+            TransientNotice::error(format!("Couldn't show the final output of {pane}."))
+                .with_key(key(card, TerminalTopic::Output))
+        }
+        _ => return None,
+    };
+    Some(notice.with_details(details(operation, message)))
+}
+
+/// The terminal stopped working for its pane, which now shows the failure and
+/// offers Retry.
+pub(super) fn failure_notice(
+    card: CardId,
+    pane: &str,
+    operation: &str,
+    message: &str,
+) -> TransientNotice {
+    let headline = match operation {
+        "wait for child" => {
+            format!("The program in {pane} ended without reporting how. Retry it from its pane.")
+        }
+        "connect to cagents daemon" => {
+            format!("{pane} lost its connection to its terminal. Retry it from its pane.")
+        }
+        _ => format!("{pane} stopped working. Retry it from its pane."),
+    };
+    TransientNotice::error(headline)
+        .with_details(details(operation, message))
+        .with_key(key(card, TerminalTopic::Runtime))
+}
+
+/// The program in the pane ended by failing or being stopped, unasked. The
+/// pane keeps its output and offers to restart it.
+pub(super) fn exit_notice(
+    card: CardId,
+    pane: &str,
+    exit_code: u32,
+    signal: Option<&str>,
+) -> TransientNotice {
+    let notice = match signal {
+        Some(signal) => TransientNotice::error(format!(
+            "The program in {pane} was stopped by a signal. Restart it from its pane."
+        ))
+        .with_details(format!("Signal: {signal}")),
+        None => TransientNotice::error(format!(
+            "The program in {pane} exited with an error (status {exit_code}). Restart it from its pane."
+        )),
+    };
+    notice.with_key(key(card, TerminalTopic::Runtime))
+}
+
+fn details(operation: &str, message: &str) -> String {
+    format!("{operation}: {message}")
+}
+
+impl Cagents {
+    /// How a terminal notice names `card`: its tab's title, quoted.
+    pub(super) fn terminal_notice_pane(&self, card: CardId) -> String {
+        self.notice_pane_name(card)
+            .unwrap_or_else(|| "“Terminal”".to_owned())
+    }
+
+    pub(super) fn report_terminal_request_failure(
+        &mut self,
+        card: CardId,
+        request: TerminalRequest,
+        error: TerminalSendError,
+    ) {
+        let pane = self.terminal_notice_pane(card);
+        self.status = Some(request_notice(card, &pane, request, error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PANE: &str = "“zsh 1”";
+
+    #[test]
+    fn refused_requests_name_the_pane_and_keep_the_error_as_details() {
+        let card = CardId::new();
+        let busy = request_notice(card, PANE, TerminalRequest::Paste, TerminalSendError::Full);
+        assert_eq!(
+            busy.message,
+            "Couldn't paste into “zsh 1” because it's busy. Try again in a moment."
+        );
+        assert_eq!(
+            busy.details.as_deref(),
+            Some("terminal command queue is full")
+        );
+        assert_eq!(busy.key, Some(key(card, TerminalTopic::Input)));
+        assert!(busy.answers_gesture);
+
+        let stopped = request_notice(
+            card,
+            PANE,
+            TerminalRequest::Search,
+            TerminalSendError::Closed,
+        );
+        assert_eq!(
+            stopped.message,
+            "Couldn't search “zsh 1” because its terminal has stopped."
+        );
+
+        let large = request_notice(
+            card,
+            PANE,
+            TerminalRequest::Paste,
+            TerminalSendError::PasteTooLarge(1 << 30),
+        );
+        assert!(large.message.ends_with("Paste it in smaller parts."));
+        assert!(large.details.as_deref().unwrap().contains("bytes"));
+    }
+
+    #[test]
+    fn worker_failures_lead_with_plain_words_not_the_operation() {
+        let card = CardId::new();
+        let ended = failure_notice(
+            card,
+            PANE,
+            "wait for child",
+            "the terminal's holder ended before it reported the exit status",
+        );
+        assert_eq!(
+            ended.message,
+            "The program in “zsh 1” ended without reporting how. Retry it from its pane."
+        );
+        assert_eq!(
+            ended.details.as_deref(),
+            Some("wait for child: the terminal's holder ended before it reported the exit status")
+        );
+        assert_eq!(ended.severity, NoticeSeverity::Error);
+        assert_eq!(ended.key, Some(key(card, TerminalTopic::Runtime)));
+
+        let other = failure_notice(card, PANE, "read PTY", "Input/output error (os error 5)");
+        assert_eq!(
+            other.message,
+            "“zsh 1” stopped working. Retry it from its pane."
+        );
+    }
+
+    #[test]
+    fn nonfatal_operations_say_what_the_reader_lost() {
+        let card = CardId::new();
+        let search = operation_notice(card, PANE, "search terminal", "query too long").unwrap();
+        assert_eq!(search.message, "Couldn't search “zsh 1”. Try again.");
+        assert_eq!(search.key, Some(key(card, TerminalTopic::Input)));
+        // Keeping only the newest rows of a long output is a warning, not a
+        // failure.
+        let trimmed = operation_notice(
+            card,
+            PANE,
+            "retain completed terminal history",
+            "The completed terminal retains its newest rows within 8 MiB; 12 older rows are unavailable.",
+        )
+        .unwrap();
+        assert_eq!(trimmed.severity, NoticeSeverity::Warning);
+        assert_eq!(trimmed.key, Some(key(card, TerminalTopic::Output)));
+        assert!(operation_notice(card, PANE, "read PTY", "eof").is_none());
+    }
+
+    #[test]
+    fn input_notices_answer_the_gesture_and_name_the_pane() {
+        let card = CardId::new();
+        let canceled = input_notice(
+            card,
+            PANE,
+            "cancel terminal input",
+            "Unsent input was canceled. Previously sent input was preserved.".into(),
+        );
+        assert_eq!(
+            canceled.message,
+            "Interrupting “zsh 1” discarded input that hadn't reached its program. What the program had already received was kept."
+        );
+        assert_eq!(canceled.details, None, "the worker's words only repeat it");
+        assert!(canceled.answers_gesture);
+        assert_eq!(canceled.key, Some(key(card, TerminalTopic::Input)));
+
+        let waiting = input_notice(
+            card,
+            PANE,
+            "write terminal input",
+            "Terminal is not reading input; 64 KiB pending.".into(),
+        );
+        assert!(waiting.message.starts_with("“zsh 1” isn't reading input"));
+        assert_eq!(
+            waiting.details.as_deref(),
+            Some("Terminal is not reading input; 64 KiB pending.")
+        );
+    }
+
+    #[test]
+    fn an_unasked_exit_names_the_pane_and_how_it_ended() {
+        let card = CardId::new();
+        assert_eq!(
+            exit_notice(card, PANE, 7, None).message,
+            "The program in “zsh 1” exited with an error (status 7). Restart it from its pane."
+        );
+        let killed = exit_notice(card, PANE, 0, Some("Killed"));
+        assert_eq!(
+            killed.message,
+            "The program in “zsh 1” was stopped by a signal. Restart it from its pane."
+        );
+        assert_eq!(killed.details.as_deref(), Some("Signal: Killed"));
+        assert_eq!(killed.key, Some(key(card, TerminalTopic::Runtime)));
+    }
+
+    #[test]
+    fn an_answer_to_input_leaves_the_report_that_the_program_ended() {
+        let card = CardId::new();
+        let mut log = NoticeLog::default();
+        let now = Instant::now();
+        log.record_at(exit_notice(card, PANE, 7, None), now);
+        log.record_at(
+            operation_notice(card, PANE, "retain completed terminal history", "trimmed").unwrap(),
+            now,
+        );
+        log.record_at(
+            request_notice(
+                card,
+                PANE,
+                TerminalRequest::Search,
+                TerminalSendError::Closed,
+            ),
+            now,
+        );
+        assert_eq!(log.len(), 3, "each topic keeps its own report");
+        // The answer to the search goes as a confirmation does; the exit stays.
+        log.expire(now + NOTICE_SUCCESS_LIFETIME);
+        assert!(log.has(key(card, TerminalTopic::Runtime)));
+        assert!(log.has(key(card, TerminalTopic::Output)));
+        assert!(!log.has(key(card, TerminalTopic::Input)));
+    }
+
+    #[test]
+    fn a_newer_report_on_a_topic_replaces_the_older_one() {
+        let card = CardId::new();
+        let mut log = NoticeLog::default();
+        log.record(failure_notice(card, PANE, "read PTY", "eof"));
+        log.record(failure_notice(card, PANE, "wait for child", "lost"));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.recent().next().unwrap().repeats, 1);
+    }
+
+    #[test]
+    fn a_terminal_report_goes_when_its_pane_closes_or_its_terminal_recovers() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let state = super::super::tests::terminal_card_state();
+        let card = state.id;
+        std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
+        let pane = app.terminal_notice_pane(card);
+        let reports = |app: &Cagents| {
+            TerminalTopic::ALL
+                .iter()
+                .filter(|topic| app.notices.has(key(card, **topic)))
+                .count()
+        };
+        let raise = |app: &mut Cagents| {
+            app.notices
+                .record(failure_notice(card, &pane, "read PTY", "eof"));
+            app.notices.record(
+                operation_notice(card, &pane, "review completed terminal", "gone").unwrap(),
+            );
+            app.notices
+                .record(input_rejected_notice(card, &pane, "busy".into()));
+        };
+
+        raise(&mut app);
+        app.resolve_card_notices();
+        assert_eq!(reports(&app), 3, "the pane is open");
+        app.resolve_terminal_notices(card);
+        assert_eq!(reports(&app), 0, "it recovered");
+
+        raise(&mut app);
+        std::sync::Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|state| state.id != card);
+        app.resolve_card_notices();
+        assert_eq!(reports(&app), 0, "it closed");
+    }
+}

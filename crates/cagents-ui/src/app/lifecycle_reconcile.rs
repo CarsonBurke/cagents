@@ -754,7 +754,7 @@ impl Cagents {
             self.terminal_scrollback_clear_accepted(card);
         }
         if let Some(reason) = clear.refusal {
-            self.report_scrollback_clear_refusal(reason);
+            self.report_scrollback_clear_refusal(card, reason);
         }
         if let Some((instance, owner)) = worker.zip(proof.clone())
             && let Some(CardKind::Terminal(source)) = self.card_state(card).map(|s| &s.kind)
@@ -905,12 +905,14 @@ impl Cagents {
                         && self.ended_terminal(card).is_none()
                         && !self.terminal_close_pending(card)
                     {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "Terminal input rejected ({operation}): {message}. Wait briefly, then try again."
-                        )));
+                        tracing::debug!(%card, operation, "terminal refused input");
+                        let pane = self.terminal_notice_pane(card);
+                        self.status = Some(terminal_notices::input_rejected_notice(
+                            card, &pane, message,
+                        ));
                     }
                 }
-                TerminalEvent::InputNotice { message, .. } => {
+                TerminalEvent::InputNotice { operation, message } => {
                     // This typed worker notice may follow partial delivery.
                     // Preserve the live attachment without replaying input or
                     // treating an acknowledged nonfatal condition as failure.
@@ -918,19 +920,19 @@ impl Cagents {
                         && self.ended_terminal(card).is_none()
                         && !self.terminal_close_pending(card)
                     {
-                        self.status = Some(TransientNotice::warning(message));
+                        let pane = self.terminal_notice_pane(card);
+                        self.status = Some(terminal_notices::input_notice(
+                            card, &pane, operation, message,
+                        ));
                     }
                 }
                 TerminalEvent::Error { operation, message } => {
                     metadata_changed = true;
-                    if matches!(
-                        operation,
-                        "retain completed terminal history"
-                            | "retain completed terminal screen"
-                            | "review completed terminal"
-                            | "search terminal"
-                    ) {
-                        self.status = Some(TransientNotice::error(message));
+                    let pane = self.terminal_notice_pane(card);
+                    if let Some(notice) =
+                        terminal_notices::operation_notice(card, &pane, operation, &message)
+                    {
+                        self.status = Some(notice);
                         continue;
                     }
                     // Commands already in flight can lose the race with the
@@ -938,6 +940,8 @@ impl Cagents {
                     if self.ended_terminal(card).is_some() {
                         continue;
                     }
+                    let notice =
+                        terminal_notices::failure_notice(card, &pane, operation, &message);
                     let message = format!("terminal {operation}: {message}");
                     if operation == "connect to cagents daemon"
                         && let Some(proof) = terminal_continuity(self.card_state(card))
@@ -965,10 +969,10 @@ impl Cagents {
                             recovery = Some((session, visible, hibernated));
                         }
                     }
-                    self.fail_runtime(card, message.clone());
+                    self.fail_runtime(card, message);
                     durable_changed = true;
                     if recovery.is_none() {
-                        self.status = Some(TransientNotice::error(message));
+                        self.status = Some(notice);
                     }
                 }
             }

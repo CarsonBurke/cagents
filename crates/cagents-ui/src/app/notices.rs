@@ -95,6 +95,13 @@ pub(super) enum NoticeKey {
     ChatReturn(CardId),
     /// Closing this chat, which the daemon refused.
     ChatClose(CardId),
+    /// Closing this pane, which kept it open. A later Close replaces the
+    /// report, and the pane closing withdraws it.
+    CloseKept(CardId),
+    /// What the terminal running in this pane reported about `TerminalTopic`.
+    /// The pane closing, or its terminal starting or reconnecting, withdraws
+    /// it.
+    Terminal(CardId, TerminalTopic),
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]
     BrowserUnavailable,
@@ -150,6 +157,23 @@ pub(super) enum NoticeKey {
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+}
+
+/// What a pane's terminal notice is about. Each holds its own report, so an
+/// answer to the reader's typing can't replace, or expire in place of, the
+/// report that the program ended or the terminal failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalTopic {
+    /// The terminal failed, or its program ended unasked.
+    Runtime,
+    /// What the pane could keep or show of a finished program's output.
+    Output,
+    /// Input, pastes, drops, copies and searches it refused or held back.
+    Input,
+}
+
+impl TerminalTopic {
+    pub(super) const ALL: [Self; 3] = [Self::Runtime, Self::Output, Self::Input];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

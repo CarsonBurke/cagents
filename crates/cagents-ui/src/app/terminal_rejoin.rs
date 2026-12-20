@@ -695,7 +695,7 @@ impl Cagents {
                     Instant::now(),
                 );
                 self.cards.insert(card, CardRuntime::Loading);
-                self.resolve_notice(NoticeKey::TerminalStart(card));
+                self.resolve_terminal_notices(card);
                 self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started))
             }
             Ok(started) => {

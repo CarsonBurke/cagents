@@ -190,6 +190,8 @@ impl Cagents {
                     key @ (NoticeKey::ChatAttach(card)
                     | NoticeKey::ChatReturn(card)
                     | NoticeKey::ChatClose(card)
+                    | NoticeKey::CloseKept(card)
+                    | NoticeKey::Terminal(card, _)
                     | NoticeKey::TerminalStart(card)
                     | NoticeKey::TerminalSave(card, _)),
                 ) if self
@@ -245,6 +247,15 @@ impl Cagents {
             self.status = None;
         }
         self.notices.resolve(key);
+    }
+
+    /// Withdraws what `card`'s terminal last reported, and why it last didn't
+    /// start, once it has started or reconnected: neither holds any more.
+    pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
+        self.resolve_notice(NoticeKey::TerminalStart(card));
+        for topic in TerminalTopic::ALL {
+            self.resolve_notice(NoticeKey::Terminal(card, topic));
+        }
     }
 
     pub(super) fn set_workspace_surfaces_visible(&mut self, workspace_visible: bool) {

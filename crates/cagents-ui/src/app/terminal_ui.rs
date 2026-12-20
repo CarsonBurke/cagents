@@ -598,11 +598,11 @@ mod tests {
         for (refusal, notice) in [
             (
                 TerminalCommandRefusal::Busy,
-                "Couldn't clear scrollback because the terminal is busy. Try again.",
+                "because it's busy. Try again in a moment.",
             ),
             (
                 TerminalCommandRefusal::Stopped,
-                "Couldn't clear scrollback because the terminal has stopped.",
+                "because its terminal has stopped.",
             ),
         ] {
             let mut app = super::super::tests::context_inspector_test_app(true);
@@ -652,12 +652,13 @@ mod tests {
             assert_eq!(find.request, 7);
             assert_eq!(find.refresh_pending, Some(4));
             assert_eq!(find.matches, matches);
-            assert!(
-                app.notices
-                    .entries
-                    .iter()
-                    .any(|entry| entry.notice.message == notice)
-            );
+            assert!(app.notices.entries.iter().any(|entry| {
+                entry
+                    .notice
+                    .message
+                    .starts_with("Couldn't clear the scrollback of ")
+                    && entry.notice.message.ends_with(notice)
+            }));
             drop(keep_receiver);
         }
     }
@@ -707,9 +708,9 @@ mod tests {
                     "x".repeat(crate::terminal_ipc::MAX_INPUT_BYTES) + "\n"
                 };
                 let expected = if full {
-                    crate::terminal::TerminalSendError::Full.to_string()
+                    crate::terminal::TerminalSendError::Full
                 } else {
-                    crate::terminal::TerminalSendError::PasteTooLarge(text.len()).to_string()
+                    crate::terminal::TerminalSendError::PasteTooLarge(text.len())
                 };
                 let task = app.handle_terminal_find(Action::Paste(card, text));
                 let task = if confirmed {
@@ -729,15 +730,18 @@ mod tests {
                             iced::runtime::Action::Output(cosmic::Action::App(
                                 Message::TerminalError {
                                     card: target,
-                                    message,
+                                    request,
+                                    error,
                                 },
                             )) => {
                                 assert_eq!(target, card);
-                                assert_eq!(message, expected);
+                                assert_eq!(request, TerminalRequest::Paste);
+                                assert_eq!(error, expected);
                                 notices += 1;
                                 drop(app.update(Message::TerminalError {
                                     card: target,
-                                    message,
+                                    request,
+                                    error,
                                 }));
                             }
                             iced::runtime::Action::Widget(operation) => {
@@ -769,12 +773,12 @@ mod tests {
                     matches!(app.cards.get(&card), Some(CardRuntime::Terminal(current))
                     if current.terminal_id() == terminal)
                 );
-                assert!(
-                    app.notices
-                        .entries
-                        .iter()
-                        .any(|entry| entry.notice.message == expected)
-                );
+                // Named for its pane, with the refusal itself as details.
+                assert!(app.notices.entries.iter().any(|entry| {
+                    entry.notice.key == Some(NoticeKey::Terminal(card, TerminalTopic::Input))
+                        && entry.notice.message.starts_with("Couldn't paste into ")
+                        && entry.notice.details == Some(expected.to_string())
+                }));
                 assert!(app.ended_terminal(card).is_none());
                 surface.stop_for_test();
             }
@@ -1185,7 +1189,8 @@ impl Cagents {
             Ok(()) => Task::none(),
             Err(error) => cosmic::task::message(Message::TerminalError {
                 card,
-                message: error.to_string(),
+                request: TerminalRequest::Paste,
+                error,
             }),
         }
     }
@@ -1226,7 +1231,8 @@ impl Cagents {
                 if let Err(error) = result {
                     error_notice = cosmic::task::message(Message::TerminalError {
                         card: *card,
-                        message: error.to_string(),
+                        request: TerminalRequest::Paste,
+                        error,
                     });
                 }
             }
@@ -1295,7 +1301,7 @@ impl Cagents {
                     && let Err(error) =
                         handle.search(find.request, find.query.clone(), find.case_sensitive)
                 {
-                    self.status = Some(TransientNotice::error(error.to_string()));
+                    self.report_terminal_request_failure(card, TerminalRequest::Search, error);
                 }
                 return Task::none();
             }
@@ -1326,7 +1332,8 @@ impl Cagents {
                     find.pending_copy = None;
                     return cosmic::task::message(Message::TerminalError {
                         card,
-                        message: error.to_string(),
+                        request: TerminalRequest::CopySelection,
+                        error,
                     });
                 }
                 find.pending_copy = Some(PendingCopy { request, intent });
@@ -1351,7 +1358,7 @@ impl Cagents {
             Action::Clear(_) => {
                 self.terminal_ui.context = None;
                 if let Err(error) = handle.clear_scrollback() {
-                    self.report_scrollback_clear_refusal(error);
+                    self.report_scrollback_clear_refusal(card, error);
                 }
                 return Task::none();
             }
@@ -1410,23 +1417,22 @@ impl Cagents {
                 focus,
                 cosmic::task::message(Message::TerminalError {
                     card,
-                    message: error.to_string(),
+                    request: TerminalRequest::Search,
+                    error,
                 }),
             ]);
         }
         focus
     }
 
-    pub(super) fn report_scrollback_clear_refusal(&mut self, refusal: TerminalCommandRefusal) {
-        let message = match refusal {
-            TerminalCommandRefusal::Busy => {
-                "Couldn't clear scrollback because the terminal is busy. Try again."
-            }
-            TerminalCommandRefusal::Stopped => {
-                "Couldn't clear scrollback because the terminal has stopped."
-            }
-        };
-        self.report_notice(TransientNotice::error(message));
+    pub(super) fn report_scrollback_clear_refusal(
+        &mut self,
+        card: CardId,
+        refusal: TerminalCommandRefusal,
+    ) {
+        let pane = self.terminal_notice_pane(card);
+        let notice = terminal_notices::scrollback_clear_notice(card, &pane, refusal);
+        self.report_notice(notice);
     }
 
     pub(super) fn terminal_scrollback_clear_accepted(&mut self, card: CardId) {

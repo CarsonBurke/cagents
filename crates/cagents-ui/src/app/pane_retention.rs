@@ -263,7 +263,8 @@ pub(super) fn build_terminal_content(
             .on_open_link(move |url, gesture| Message::OpenLink(id, url, gesture))
             .on_command_error(move |error| Message::TerminalError {
                 card: id,
-                message: error.to_string(),
+                request: TerminalRequest::Input,
+                error,
             }),
         ("terminal", id),
         // A dialog over the workspace owns the pointer as well as the
@@ -280,7 +281,8 @@ pub(super) fn build_terminal_content(
             },
             Err(error) => Message::TerminalError {
                 card: id,
-                message: error.to_string(),
+                request: TerminalRequest::Drop,
+                error,
             },
         },
     );

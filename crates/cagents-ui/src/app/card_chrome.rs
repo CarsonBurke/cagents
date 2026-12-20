@@ -1271,10 +1271,10 @@ impl Cagents {
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
         if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
-            self.status = Some(TransientNotice::error(match signal {
-                Some(signal) => format!("terminal exited with {signal}"),
-                None => format!("terminal exited with status {exit_code}"),
-            }));
+            let pane = self.terminal_notice_pane(card);
+            self.status = Some(terminal_notices::exit_notice(
+                card, &pane, exit_code, signal,
+            ));
         }
     }
 

@@ -1045,10 +1045,12 @@ fn a_source_refusal_of_a_pane_only_this_window_shows_keeps_it() {
     assert!(!app.closes_here_only(card));
     assert!(owed(&app, card).is_none());
     assert!(
-        app.notices
-            .entries
-            .iter()
-            .any(|entry| entry.notice.message == super::TERMINAL_CHANGED),
+        app.notices.entries.iter().any(|entry| entry.notice.key
+            == Some(NoticeKey::CloseKept(card))
+            && entry
+                .notice
+                .message
+                .contains("changed before it could close")),
         "it says why"
     );
 }
@@ -1086,11 +1088,22 @@ fn a_pane_that_refuses_its_turn_does_not_strand_the_queue() {
     assert!(!app.pane_close_owned(moving));
     assert!(app.pane_close_owned(next), "the next pane got its turn");
     assert!(app.terminal_close_state.queued.is_empty());
-    assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message.starts_with("A pane was kept"))
-    );
+    // Its own reason stands, under its key, in place of a generic report.
+    let reasons = app
+        .status
+        .iter()
+        .chain(app.notices.entries.iter().map(|entry| &entry.notice))
+        .filter(|notice| notice.key == Some(NoticeKey::CloseKept(moving)))
+        .collect::<Vec<_>>();
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].message.contains("is moving to a channel"));
+    // Closing it withdraws the report.
+    app.report_status_notice();
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .retain(|state| state.id != moving);
+    app.resolve_card_notices();
+    assert!(!app.notice_stands(NoticeKey::CloseKept(moving)));
 }
 
 /// Not every owner reports back: a retained chat's close can fail, or find
@@ -2173,12 +2186,19 @@ fn panes_turned_away_together_are_reported_together() {
             .iter()
             .all(|card| !app.terminal_close_in_progress(*card))
     );
-    assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message.starts_with("Some panes")),
-        "the rest would go without a word about them"
-    );
+    assert_kept_reported(&mut app, &moving);
+}
+
+/// Every pane turned away says why under its own key, so none goes without a
+/// word, and each report goes with its pane.
+fn assert_kept_reported(app: &mut Cagents, cards: &[CardId]) {
+    app.report_status_notice();
+    for card in cards {
+        assert!(
+            app.notice_stands(NoticeKey::CloseKept(*card)),
+            "the rest would go without a word about them"
+        );
+    }
 }
 
 #[test]
@@ -2196,11 +2216,7 @@ fn panes_turned_away_before_one_that_closes_are_still_reported() {
     app.queue_card_close(next, true);
     drop(app.next_queued_card_close());
     assert!(app.pane_close_owned(next));
-    assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message.starts_with("Some panes"))
-    );
+    assert_kept_reported(&mut app, &moving);
 }
 
 /// Another pane settling behind a refusal mustn't use up the group: the

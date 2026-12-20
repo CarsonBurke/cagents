@@ -581,26 +581,24 @@ os.write(1, b'NEXT_INPUT_OBSERVED\n')
             b"NEXT_INPUT\n"
         );
         let notices = events.try_iter().collect::<Vec<_>>();
-        let expected = if queued.is_some() {
-            "Unsent input was canceled. Previously sent input was preserved."
-        } else {
-            "Previously sent input was preserved."
-        };
+        // Only discarded input is reported: an interrupt that lost nothing
+        // did exactly what was asked, and says nothing (#7758).
+        let expected = usize::from(queued.is_some());
         assert_eq!(
             notices
                 .iter()
                 .filter(|event| matches!(event,
                 TerminalEvent::InputNotice { operation: "cancel terminal input", message }
-                    if message == expected))
+                    if message == "Unsent input was canceled. Previously sent input was preserved."))
                 .count(),
-            1
+            expected
         );
         assert_eq!(
             notices
                 .iter()
                 .filter(|event| matches!(event, TerminalEvent::InputNotice { .. }))
                 .count(),
-            1
+            expected
         );
         assert!(
             !notices

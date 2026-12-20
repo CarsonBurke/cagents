@@ -556,6 +556,12 @@ impl Cagents {
             Some(TransientNotice::warning(message).with_key(NoticeKey::CloseWaiting(card)));
     }
 
+    /// Says why Close kept `card` open, under the pane's own key: a later
+    /// Close replaces the report, and the pane closing withdraws it.
+    pub(super) fn report_close_kept(&mut self, card: CardId, notice: TransientNotice) {
+        self.status = Some(notice.with_key(NoticeKey::CloseKept(card)));
+    }
+
     /// A pane's title in quotes for a notice, which is read away from the
     /// pane, or "another pane" when it has none.
     pub(super) fn pane_name(&self, card: CardId) -> String {
@@ -612,7 +618,7 @@ impl Cagents {
             return Task::none();
         }
         let mut tasks = Vec::new();
-        let mut kept = 0;
+        let mut kept = Vec::new();
         while !self.close_queue_held() {
             let Effect::ClosePane(QueuedCardClose {
                 card,
@@ -659,25 +665,33 @@ impl Cagents {
                     Message::CloseCard(card)
                 })
             });
-            if self.status.is_none() {
-                self.status = earlier_notice;
+            // Both stand: neither pane's reason may go unsaid.
+            match (earlier_notice, self.status.is_some()) {
+                (Some(earlier), true) => self.report_notice(earlier),
+                (earlier, false) => self.status = earlier,
+                (None, true) => {}
             }
             // Started, it holds the queue until it settles. Otherwise it was
             // turned away, and nothing else would tell the reader.
             if !self.close_queue_held() && open(self) && !self.pane_close_owned(card) {
-                kept += 1;
+                kept.push(card);
             }
         }
         self.terminal_close_state
             .queued
             .update(Transition::EndDrain);
-        // Each turned-away pane's own reason, if it has one, is already a notice.
-        if kept > 0 {
-            let notice = TransientNotice::warning(if kept == 1 {
-                "A pane was kept. Close it again."
-            } else {
-                "Some panes were kept. Close them again."
-            });
+        // Each turned-away pane's own reason, if it has one, is already a
+        // notice under its key. A pane without one is named, so the reader
+        // knows which to close again.
+        for card in kept {
+            if self.notice_stands(NoticeKey::CloseKept(card)) {
+                continue;
+            }
+            let notice = TransientNotice::warning(format!(
+                "{} was kept open. Close it again.",
+                self.pane_name(card)
+            ))
+            .with_key(NoticeKey::CloseKept(card));
             if let Some(earlier) = self.status.replace(notice) {
                 self.report_notice(earlier);
             }
@@ -852,13 +866,15 @@ impl Cagents {
             return closed;
         }
         if self.pane_transfer_pending(card) {
-            self.status = Some(TransientNotice::warning(
-                "This pane is moving to a channel. Wait for the move to finish before closing it.",
+            let notice = TransientNotice::warning(format!(
+                "{} is moving to a channel. Wait for the move to finish before closing it.",
+                self.pane_name(card)
             ));
+            self.report_close_kept(card, notice);
             return Task::none();
         }
         if let Some(reason) = self.review_checkout_blocker(card) {
-            self.status = Some(TransientNotice::warning(reason));
+            self.report_close_kept(card, TransientNotice::warning(reason));
             return Task::none();
         }
         // Wait for the close under way, rather than have it refuse this pane at
@@ -934,9 +950,11 @@ impl Cagents {
             return Task::batch([out_of_sight, release]);
         }
         if self.pending_terminal_spawn(card) {
-            self.status = Some(TransientNotice::warning(
-                "This terminal is still starting, so the pane was kept. Close it again once it has started.",
+            let notice = TransientNotice::warning(format!(
+                "{} is still starting, so it was kept open. Close it again once it has started.",
+                self.pane_name(card)
             ));
+            self.report_close_kept(card, notice);
             return Task::none();
         }
         if let Some(CardState {
@@ -1055,7 +1073,11 @@ impl Cagents {
             // Only this window shows it, so there is no one to leave it to.
             Ok(CompletedCloseOutcome::SourceChanged) => {
                 self.bring_back_closing_pane(card);
-                self.status = Some(TransientNotice::warning(TERMINAL_CHANGED));
+                let notice = TransientNotice::warning(format!(
+                    "{} changed before it could close, so it was kept open. Try closing it again.",
+                    self.pane_name(card)
+                ));
+                self.report_close_kept(card, notice);
                 Task::batch([
                     self.readmit_shared_terminal_after_source_refusal(card),
                     self.next_queued_card_close(),
@@ -1075,7 +1097,7 @@ impl Cagents {
                 if super::daemon_recovery::never_provable_here(&kept).is_some() =>
             {
                 self.bring_back_closing_pane(card);
-                self.status = Some(TransientNotice::warning(kept.reason));
+                self.report_close_kept(card, TransientNotice::warning(kept.reason));
                 self.next_queued_card_close()
             }
             // The daemon couldn't release it now. The pane closes anyway, and
@@ -1276,7 +1298,10 @@ impl Cagents {
             Err(error) => {
                 self.abandon_removal(card);
                 tracing::warn!(%error, "pane removal was refused");
-                self.status = Some(TransientNotice::error(super::shared_views::PANE_KEPT));
+                self.report_close_kept(
+                    card,
+                    TransientNotice::error(super::shared_views::PANE_KEPT),
+                );
                 // Nothing will settle this close, so the queue moves on now. It
                 // waits by itself for a removal still on its way.
                 self.next_queued_card_close()
@@ -1324,7 +1349,7 @@ impl Cagents {
                 let _ = self.workspace.cancel_close(id);
             }
             self.bring_back_closing_pane(id);
-            self.status = Some(TransientNotice::warning(reason));
+            self.report_close_kept(id, TransientNotice::warning(reason));
             return None;
         }
         let handoff = self.workspace.pending_close();
@@ -1345,7 +1370,12 @@ impl Cagents {
                 update
             }
             Err(error) => {
-                self.status = Some(TransientNotice::error(error.to_string()));
+                let notice = TransientNotice::error(format!(
+                    "{} couldn't be closed, so it was kept open. Close it again.",
+                    self.pane_name(id)
+                ))
+                .with_workspace_error(error.to_string());
+                self.report_close_kept(id, notice);
                 return None;
             }
         };
