@@ -712,10 +712,10 @@ pub(super) fn next_after(
         .transpose()
 }
 
-/// Why an agent can't ask for an automation that answers permission
-/// prompts, or for a built-in: they answer for the person, who sets them up.
-const ANSWERING_IS_PERSONS: &str =
-    "Only you can set up an automation that answers permission prompts or a built-in one";
+/// Why an agent can't ask for an automation an event starts, such as one
+/// that answers permission prompts for the person, or for a built-in: the
+/// person sets them up.
+const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
 
 fn prepare(
     host: &SharedHost,

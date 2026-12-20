@@ -498,9 +498,9 @@ unchanged.
 
 ## Merged worktree notices and ignored files
 
-Settings → General → **Merged worktrees** shows a notice when a GitHub
-worktree's exact current commit is merged, including while chats, terminals or
-editors are open in it. The notice names what deleting the worktree would
+Settings → General → **Notify about merged worktrees** shows a notice, while a
+window is open, when a GitHub worktree's exact current commit is merged,
+including while chats, terminals or editors are open in it. The notice names what deleting the worktree would
 discard: uncommitted changes and ignored user files such as `.env`. When the
 ignored-file check cannot finish, the notice says so instead of reporting
 nothing. Each merged worktree is noticed once per app launch.
@@ -508,8 +508,12 @@ nothing. Each merged worktree is noticed once per app launch.
 Merged worktrees are never deleted automatically, including when they contain
 only build files: another program could write new user data after any
 inventory. To remove one, choose **Delete worktree** from its menu in Projects
-and confirm; the branch is retained. The saved option keeps its existing
-`auto_delete_merged_worktrees` key for compatibility.
+and confirm; the branch is retained. The option is saved as
+`notify_merged_worktrees`; a value saved under its earlier name,
+`auto_delete_merged_worktrees`, carries over.
+
+For a check that runs with no window open, turn on the **Merged worktree
+check** built-in automation; see [Built-in automations](user-guide.md#built-in-automations).
 
 The notice's ignored-file inventory skips the default disposable-directory names
 `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__`,

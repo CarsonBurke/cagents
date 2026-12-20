@@ -99,7 +99,7 @@ pub enum SettingsField {
     EditorFontSize,
     TerminalScrollbackMib,
     ManagedWorktreeDirectory,
-    AutoDeleteMergedWorktrees,
+    NotifyMergedWorktrees,
     WorktreeSort,
     SidebarWorktrees,
     DefaultWorktreePane,
@@ -399,7 +399,7 @@ impl SettingsField {
             Self::InspectorOpenByDefault => "Show inspectors by default",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Inspector width",
-            Self::AutoDeleteMergedWorktrees => "Notify about merged worktrees",
+            Self::NotifyMergedWorktrees => "Notify about merged worktrees",
             Self::RelaunchAgentsOnUpgrade => "Unresumable agents",
             Self::ResumeSessionsAfterReboot => "Resume sessions when this computer starts",
             Self::CreditCagentsInCommits => "Credit cagents in agents' commits",
@@ -444,7 +444,7 @@ impl SettingsField {
             | Self::UiScale
             | Self::ShowStatusBar
             | Self::ShowWorktreeChangesIcons
-            | Self::AutoDeleteMergedWorktrees
+            | Self::NotifyMergedWorktrees
             | Self::DefaultColumnFraction => SettingsCategory::Appearance,
             Self::TerminalLineHeight
             | Self::TerminalPadding
@@ -728,7 +728,7 @@ pub struct SettingsDraft {
     pub(crate) browser_search_url: String,
     pub(crate) terminal_scrollback_mib: String,
     pub(crate) managed_worktree_directory: String,
-    pub(crate) auto_delete_merged_worktrees: bool,
+    pub(crate) notify_merged_worktrees: bool,
     pub(crate) worktree_sort: String,
     pub(crate) sidebar_worktrees: settings::SidebarWorktrees,
     pub(crate) default_worktree_pane: settings::DefaultPane,
@@ -873,7 +873,7 @@ impl SettingsDraft {
                 .unwrap_or_default(),
             terminal_scrollback_mib: settings.terminal_scrollback_mib.to_string(),
             managed_worktree_directory: settings.managed_worktree_directory.clone(),
-            auto_delete_merged_worktrees: settings.auto_delete_merged_worktrees,
+            notify_merged_worktrees: settings.notify_merged_worktrees,
             worktree_sort: match settings.worktree_sort {
                 settings::WorktreeSort::Newest => "newest",
                 settings::WorktreeSort::Oldest => "oldest",
@@ -952,9 +952,7 @@ impl SettingsDraft {
             SettingsField::EditorFontSize => self.editor_font_size = value,
             SettingsField::TerminalScrollbackMib => self.terminal_scrollback_mib = value,
             SettingsField::ManagedWorktreeDirectory => self.managed_worktree_directory = value,
-            SettingsField::AutoDeleteMergedWorktrees => {
-                self.auto_delete_merged_worktrees = value == "true"
-            }
+            SettingsField::NotifyMergedWorktrees => self.notify_merged_worktrees = value == "true",
             SettingsField::WorktreeSort => self.worktree_sort = value,
             SettingsField::SidebarWorktrees => {
                 if let Some(mode) = settings::SidebarWorktrees::from_key(&value) {
@@ -1461,10 +1459,10 @@ pub fn settings_update(
                     width.clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH)
             })
             .map_err(|_| "Inspector width must be a number.".to_owned()),
-        SettingsField::AutoDeleteMergedWorktrees => value
+        SettingsField::NotifyMergedWorktrees => value
             .parse::<bool>()
-            .map(|enabled| next.auto_delete_merged_worktrees = enabled)
-            .map_err(|_| "Choose whether merged worktrees are deleted automatically.".to_owned()),
+            .map(|enabled| next.notify_merged_worktrees = enabled)
+            .map_err(|_| "Choose whether to be notified about merged worktrees.".to_owned()),
         SettingsField::RelaunchAgentsOnUpgrade => value
             .parse::<bool>()
             .map(|enabled| next.relaunch_agents_on_upgrade = enabled)

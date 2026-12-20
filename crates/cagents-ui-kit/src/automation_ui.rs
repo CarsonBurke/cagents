@@ -50,9 +50,15 @@ const LIST_WIDTH: f32 = 240.0;
 const STACKED_LIST_SHARE: f32 = 0.4;
 const SCHEDULES: [&str; 5] = ["Hourly", "Daily", "Weekdays", "Weekly", "Cron"];
 /// What can start an automation's runs, as the editor offers it.
-const TRIGGERS: [&str; 2] = ["On a schedule", "When an agent asks for permission"];
+const TRIGGERS: [&str; 3] = [
+    "On a schedule",
+    "When an agent asks for permission",
+    "When a pull request merges",
+];
 /// The editor's index of a run started by a permission prompt.
 const PERMISSION_PROMPT: usize = 1;
+/// The editor's index of a run started by a worktree's pull request merging.
+const PULL_REQUEST_MERGED: usize = 2;
 const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
@@ -520,7 +526,8 @@ pub struct Draft {
     target: Option<usize>,
     /// What starts its runs: an index into [`TRIGGERS`].
     trigger: usize,
-    /// Whose prompts it answers, when a permission prompt starts it.
+    /// Where the event that starts it may happen, when one does: whose
+    /// prompts it answers, or whose merges start it.
     scope: PromptScope,
     schedule: usize,
     weekday: usize,
@@ -602,7 +609,7 @@ impl Draft {
             definition.agent.reasoning_effort.as_deref(),
         );
         self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
-        self.advanced = (!self.permission.is_empty() && !definition.when.is_event())
+        self.advanced = (!self.permission.is_empty() && !definition.when.answers_prompts())
             || definition.precheck.is_some();
         self.provider = provider_index(definition.agent.provider).unwrap_or_default();
         self.account = self
@@ -643,6 +650,11 @@ impl Draft {
             When::Schedule(schedule) => schedule,
             When::PermissionPrompt { scope } => {
                 self.trigger = PERMISSION_PROMPT;
+                self.scope = *scope;
+                return;
+            }
+            When::PullRequestMerged { scope } => {
+                self.trigger = PULL_REQUEST_MERGED;
                 self.scope = *scope;
                 return;
             }
@@ -761,6 +773,11 @@ impl Draft {
     /// Whether a permission prompt starts its runs, rather than a schedule.
     fn answers_prompts(&self) -> bool {
         self.trigger == PERMISSION_PROMPT
+    }
+
+    /// Whether a worktree's pull request merging starts its runs.
+    fn runs_on_merges(&self) -> bool {
+        self.trigger == PULL_REQUEST_MERGED
     }
 
     /// A new automation from the built-in `key`'s current default, in the
@@ -913,10 +930,10 @@ impl Draft {
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
         self.launch.check(provider(self.provider), models)?;
-        let when = if self.answers_prompts() {
-            When::PermissionPrompt { scope: self.scope }
-        } else {
-            When::Schedule(self.schedule()?)
+        let when = match self.trigger {
+            PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
+            PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
+            _ => When::Schedule(self.schedule()?),
         };
         let account = self
             .account
@@ -2084,7 +2101,7 @@ impl State {
         let id = self
             .selected
             .as_ref()
-            .filter(|selected| selected.definition.when.is_event())?
+            .filter(|selected| selected.definition.when.answers_prompts())?
             .id;
         let decisions = match &mut self.decisions {
             Some(decisions) if decisions.automation == id => decisions,
@@ -3603,7 +3620,20 @@ impl State {
         if let Some(confirmation) = &self.confirmation {
             let question = confirmation.question;
             let remove = question == Question::RemoveAutomation;
-            let answers = confirmation.automation.definition.when.is_event();
+            let when = &confirmation.automation.definition.when;
+            let answers = when.answers_prompts();
+            let merges = matches!(when, When::PullRequestMerged { .. });
+            let agent = &confirmation.automation.definition.agent;
+            // What its permissions let it do, as the launch settings above
+            // show them.
+            let permissions = if agent.permission_mode.is_some()
+                && agent.permission_mode.as_deref()
+                    == crate::automations::prompts::read_only_mode(agent.provider)
+            {
+                "It runs read-only: it can read files and run commands that change nothing."
+            } else {
+                "The agent may change files and use tools allowed by these permissions."
+            };
             let confirm = if remove {
                 crate::ui_controls::button::destructive("Remove automation")
             } else {
@@ -3615,6 +3645,9 @@ impl State {
                     crate::design::title(match question {
                         Question::EnableAutomation if answers => {
                             "Let this automation answer permission prompts?"
+                        }
+                        Question::EnableAutomation if merges => {
+                            "Run this automation when pull requests merge?"
                         }
                         Question::EnableAutomation => "Enable scheduled execution?",
                         Question::RunAutomationNow => "Run this automation now?",
@@ -3641,6 +3674,8 @@ impl State {
                             "{} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
                             if answers {
                                 "It stops answering permission prompts."
+                            } else if merges {
+                                "It stops running when pull requests merge."
                             } else {
                                 "It stops running on its schedule."
                             },
@@ -3656,8 +3691,13 @@ impl State {
                                 .event_summary()
                                 .unwrap_or_default()
                         )
+                    } else if merges {
+                        format!(
+                            "{}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge. Its answers are in Run history. {permissions} Confirm only this displayed launch configuration.",
+                            when.event_summary().unwrap_or_default()
+                        )
                     } else {
-                        "The agent may change files and use tools allowed by these permissions. Confirm only this displayed launch configuration.".to_owned()
+                        format!("{permissions} Confirm only this displayed launch configuration.")
                     })
                     .into(),
                     widget::row::with_children(vec![
@@ -3938,7 +3978,7 @@ impl State {
                                     |reason| format!("Paused · {reason}"),
                                 )
                         };
-                        let answers = selected.definition.when.is_event();
+                        let evented = selected.definition.when.is_event();
                         content =
                             content.push(crate::design::title(selected.definition.name.as_str()));
                         if let Some(reference) = &selected.definition.builtin {
@@ -3987,9 +4027,8 @@ impl State {
                                 })
                                 .into(),
                         ];
-                        // A permission prompt starts it; nothing runs it by
-                        // hand.
-                        if !answers {
+                        // An event starts it; nothing runs it by hand.
+                        if !evented {
                             actions.push(
                                 crate::ui_controls::button::secondary("Run now…")
                                     .id(question_opener_id(Question::RunAutomationNow))
@@ -4047,6 +4086,10 @@ impl State {
                                     // runs are different places.
                                     When::PermissionPrompt { scope } => format!(
                                         "Answers prompts {} · Runs in {directory}",
+                                        scope.label().to_lowercase()
+                                    ),
+                                    When::PullRequestMerged { scope } => format!(
+                                        "Checks merges {} · Its agent starts in {directory}",
                                         scope.label().to_lowercase()
                                     ),
                                 }
@@ -4109,9 +4152,13 @@ impl State {
                             } else if self
                                 .selected
                                 .as_ref()
-                                .is_some_and(|selected| selected.definition.when.is_event())
+                                .is_some_and(|selected| selected.definition.when.answers_prompts())
                             {
                                 "Runs appear here when an agent asks for permission while it's enabled."
+                            } else if self.selected.as_ref().is_some_and(|selected| {
+                                matches!(selected.definition.when, When::PullRequestMerged { .. })
+                            }) {
+                                "Runs, and their answers, appear here when a worktree's pull request merges while it's enabled."
                             } else {
                                 "Runs appear here when the schedule fires or you choose Run now."
                             }),
@@ -4160,6 +4207,14 @@ impl State {
                                     if *prompts == 1 { "" } else { "s" }
                                 )
                             }
+                            crate::automations::Trigger::PullRequestMerged {
+                                repository,
+                                number,
+                                ..
+                            } => format!(
+                                "{} · {repository}#{number} merged",
+                                ago(calendar, firing.created_ms)
+                            ),
                         };
                         content = content.push(crate::ui_controls::owned(
                             firing.id,

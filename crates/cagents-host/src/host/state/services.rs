@@ -1,6 +1,6 @@
 //! Lock-independent handles for daemon background services and runtime
 //! subsystems (`work`, `candidates`, `schedules`, `automations`,
-//! `prompt_answering`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
+//! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
 //! `mailbox_seal`, and `notifications`).
@@ -26,6 +26,7 @@ struct Inner {
     schedules_failed: Option<String>,
     automations: Option<super::super::automations::Handle>,
     prompt_answering: Option<super::super::automations::prompts::Handle>,
+    merge_automations: Option<super::super::automations::merges::Handle>,
     browser_cdp: Option<Arc<super::super::browser_cdp::Bridge>>,
     mobile_relay: Option<super::super::notifications::mobile_relay::Handle>,
     prompt_cache: Arc<super::super::agent_execution::prompt_cache::Calibration>,
@@ -50,6 +51,7 @@ impl Default for Inner {
             schedules_failed: None,
             automations: None,
             prompt_answering: None,
+            merge_automations: None,
             browser_cdp: None,
             mobile_relay: None,
             prompt_cache: Arc::new(
@@ -195,6 +197,36 @@ impl ServiceHandles {
         let mut inner = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if inner.prompt_answering.as_ref().is_some_and(matches) {
             inner.prompt_answering = None;
+        }
+    }
+
+    pub(in crate::host) fn merge_automations(
+        &self,
+    ) -> Option<super::super::automations::merges::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merge_automations
+            .clone()
+    }
+
+    pub(in crate::host) fn set_merge_automations(
+        &self,
+        handle: Option<super::super::automations::merges::Handle>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merge_automations = handle;
+    }
+
+    pub(in crate::host) fn clear_merge_automations_if(
+        &self,
+        matches: impl FnOnce(&super::super::automations::merges::Handle) -> bool,
+    ) {
+        let mut inner = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if inner.merge_automations.as_ref().is_some_and(matches) {
+            inner.merge_automations = None;
         }
     }
 

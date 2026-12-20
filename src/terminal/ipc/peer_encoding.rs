@@ -265,6 +265,13 @@ pub fn before_agent_names<T>(_: &T) -> bool {
 /// such a firing as one started by hand, as the registry's downgrade keeps it.
 pub const AUTOMATION_TRIGGERS: u16 = 305;
 
+/// An automation may start when the pull request of one of a project's
+/// worktrees merges (`When::PullRequestMerged`), and its firing says so as
+/// `Trigger::PullRequestMerged`. A client from before it is sent such a
+/// firing as one started by hand, and is refused, or not listed, an
+/// automation a merge starts, as the registry's downgrade removes it.
+pub const AUTOMATION_MERGES: u16 = 313;
+
 /// `TerminalSpawnOptions` and `ClientRequest::SetTheme` carry the user's
 /// `minimum_contrast` setting so the terminal host enforces Off, 3:1, or 4.5:1.
 pub const TERMINAL_MINIMUM_CONTRAST: u16 = 310;

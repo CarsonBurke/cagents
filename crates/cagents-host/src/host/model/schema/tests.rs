@@ -838,6 +838,11 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "automation_prompt_settled",
             "automation_prompt_opt_outs",
             "automation_builtins_added",
+            "automation_merge_arms",
+            "automation_merge_starts",
+            "automation_merge_arm_added",
+            "automation_merge_arm",
+            "automation_merge_disarm",
         ];
         for name in retention_names {
             let index = inventory
@@ -886,6 +891,8 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "automation_prompt_settled",
             "automation_prompt_opt_outs",
             "automation_builtins_added",
+            "automation_merge_arms",
+            "automation_merge_starts",
         ]
         .into_iter()
         .chain(command_tables)

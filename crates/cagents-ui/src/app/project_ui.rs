@@ -777,7 +777,7 @@ impl Cagents {
         recent: impl IntoIterator<Item = &'a crate::github::PullRequest>,
         archived: &'a [ArchivedWorktreePr],
     ) -> Task<Message> {
-        if !self.settings.auto_delete_merged_worktrees
+        if !self.settings.notify_merged_worktrees
             || crate::device::selected().is_some()
             || self.project_ui.deletion_running()
         {

@@ -1894,7 +1894,7 @@ fn automatic_retention_keeps_the_row_catalog_and_confirmation_boundary() {
     let primary =
         SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-    app.settings.auto_delete_merged_worktrees = true;
+    app.settings.notify_merged_worktrees = true;
     app.repository_load
         .review_repositories
         .insert(project, source);

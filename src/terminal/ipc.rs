@@ -584,7 +584,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 312 appends the `OpenFile` request and its `FileOpened` reply,
 /// which open a file in an editor pane beside the caller's, and the line an
 /// editor pane is asked to show; see `FILE_OPENS`.
-pub const PROTOCOL_VERSION: u16 = 312;
+/// Version 313 appends `automations::When::PullRequestMerged` and
+/// `automations::Trigger::PullRequestMerged`: an automation may start when a
+/// worktree's pull request merges; see `AUTOMATION_MERGES`.
+pub const PROTOCOL_VERSION: u16 = 313;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -636,16 +639,16 @@ mod failure;
 pub use failure::{Admission, FailureClass, RetryAdvice};
 mod peer_encoding;
 pub use peer_encoding::{
-    ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_TRIGGERS,
-    BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
-    CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS,
-    IMAGE_REFUSAL, INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES,
-    PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN,
-    PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
-    READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
-    TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT,
-    WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
-    before_acp_reasoning_observations, before_agent_names, before_browser_agents,
+    ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,
+    AUTOMATION_TRIGGERS, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS,
+    CONVERSATION_ISSUES, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS,
+    HISTORY_EXTENTS, IMAGE_REFUSAL, INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES,
+    OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS,
+    PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS,
+    QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW,
+    SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS,
+    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
+    WithoutTrailing, before_acp_reasoning_observations, before_agent_names, before_browser_agents,
     before_choices_only, before_compaction_status, before_conversation_issues,
     before_conversation_taking, before_file_opens, before_history_extents, before_image_refusal,
     before_kept_schedules, before_owned_schedules, before_plan_turn, before_project_order,

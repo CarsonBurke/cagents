@@ -1022,10 +1022,11 @@ pub struct AppSettings {
     /// Absolute, or resolved relative to the repository root.
     #[serde(default = "default_managed_worktree_directory")]
     pub managed_worktree_directory: String,
-    /// Opt-in merged-worktree notices retain files until explicit deletion.
-    /// The legacy storage key remains compatible with existing settings.
+    /// Whether a window notices a worktree whose pull request merged and
+    /// says what deleting it would discard. It never deletes anything; it
+    /// was once saved as `auto_delete_merged_worktrees`.
     #[serde(default)]
-    pub auto_delete_merged_worktrees: bool,
+    pub notify_merged_worktrees: bool,
     #[serde(default)]
     pub worktree_sort: WorktreeSort,
     #[serde(default = "default_sidebar_worktrees")]
@@ -1352,7 +1353,7 @@ impl Default for AppSettings {
             link_open_gesture: LinkOpenGesture::default(),
             pull_request_open_target: PullRequestOpenTarget::default(),
             managed_worktree_directory: default_managed_worktree_directory(),
-            auto_delete_merged_worktrees: false,
+            notify_merged_worktrees: false,
             worktree_sort: WorktreeSort::default(),
             sidebar_worktrees: default_sidebar_worktrees(),
             sidebar_worktree_overrides: BTreeMap::new(),
@@ -3107,7 +3108,14 @@ fn parse_toml(bytes: &[u8]) -> Result<Loaded, SettingsError> {
 /// short-lived scroll-speed key from the first implementation of that
 /// preference. Its value represented lines per wheel notch, so it is the same
 /// setting; the old default of one is promoted to the new default of two.
+/// The merged-worktree notice's option, saved as
+/// `auto_delete_merged_worktrees` though it never deleted anything, takes
+/// the name of what it does.
 fn normalize_current(table: &mut toml::Table) {
+    if let Some(legacy) = table.remove("auto_delete_merged_worktrees") {
+        // A value saved under the current name wins.
+        table.entry("notify_merged_worktrees").or_insert(legacy);
+    }
     if let Some(legacy) = table.remove("terminal_scrollback_lines") {
         // An explicit current value wins, even when it is unreadable. Retain
         // invalid legacy input under the current key so normal per-setting

@@ -840,6 +840,8 @@ mod tests {
                 "automation_prompt_settled",
                 "automation_prompt_opt_outs",
                 "automation_builtins_added",
+                "automation_merge_arms",
+                "automation_merge_starts",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)
