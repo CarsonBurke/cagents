@@ -335,4 +335,157 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
         assert_eq!(view.repository, checkout.repository);
         assert_eq!(view.selected_file.as_deref(), Some(Path::new(relative)));
     }
+
+    // Stale window updates and concurrent closes around OpenFile reveals:
+    // 1. A stale Change::Update carrying an older reveal (or None) on the same
+    //    file keeps the daemon's newer reveal without bumping sequence.
+    // 2. A window switching files from a pre-reveal base succeeds without
+    //    SourceConflict and drops the old file's reveal.
+    // 3. A RemoveSource captured before a concurrent reveal still succeeds.
+    let target_channel = other;
+    let scope = Scope::Channel(target_channel);
+    use crate::workspace_model::views::Change;
+    use std::path::PathBuf;
+    let current_view = || {
+        model()
+            .views
+            .into_iter()
+            .find(|view| view.scope == scope)
+            .unwrap()
+    };
+    let pane_id = elsewhere.pane.id;
+    let before_r1 = current_view()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == pane_id)
+        .unwrap();
+    let r2 = open_as(
+        AGENT,
+        &project.join("src/lib.rs"),
+        Some(9),
+        Some(target_channel),
+    )
+    .unwrap();
+    let r2_reveal = editor(&r2.pane).reveal.unwrap();
+    let seq_after_r2 = model().sequence;
+
+    let mut stale_clear = before_r1.clone();
+    if let CardKind::Repository(view) = &mut stale_clear.kind {
+        view.reveal = None;
+    }
+    let stale_rev = current_view().revision;
+    edit_as(
+        USER,
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: stale_rev,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: before_r1.clone(),
+                pane: stale_clear,
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(model().sequence, seq_after_r2);
+    let after_stale = current_view()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == pane_id)
+        .unwrap();
+    assert_eq!(editor(&after_stale).reveal, Some(r2_reveal));
+
+    // A window that hadn't seen r2 switches the pane to src/main.rs cleanly.
+    let mut switched = before_r1.clone();
+    if let CardKind::Repository(view) = &mut switched.kind {
+        view.selected_file = Some(PathBuf::from("src/main.rs"));
+        view.reveal = None;
+    }
+    edit_as(
+        USER,
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: current_view().revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: before_r1,
+                pane: switched,
+            },
+        },
+    )
+    .unwrap();
+    let after_switch = current_view()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == pane_id)
+        .unwrap();
+    assert_eq!(
+        editor(&after_switch).selected_file.as_deref(),
+        Some(Path::new("src/main.rs"))
+    );
+    assert_eq!(editor(&after_switch).reveal, None);
+
+    // A concurrent reveal on `opened` does not refuse a RemoveSource captured
+    // right before the reveal.
+    let snapshot_before_reveal = model();
+    let close_pane = current_view()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == opened.pane.id)
+        .unwrap();
+    let _ = open_as(
+        AGENT,
+        &project.join("src/main.rs"),
+        Some(5),
+        Some(target_channel),
+    )
+    .unwrap();
+    edit_as(
+        USER,
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: current_view().revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::RemoveSource {
+                registry: snapshot_before_reveal.identity,
+                repository: project.clone(),
+                before: close_pane,
+                terminal: None,
+                capture: None,
+            },
+        },
+    )
+    .unwrap();
+    assert!(!strip(target_channel).contains(&opened.pane.id));
+
+    // A Limited agent cannot forge a reveal-only Change::Update via
+    // EditWorkspaceModel on a channel it does not control.
+    let target_pane = current_view()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == pane_id)
+        .unwrap();
+    let mut forged = target_pane.clone();
+    if let CardKind::Repository(view) = &mut forged.kind {
+        view.reveal = Some(crate::model::LineReveal {
+            line: 2,
+            request: uuid::Uuid::new_v4(),
+        });
+    }
+    let denied = edit_as(
+        LIMITED,
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: current_view().revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: target_pane,
+                pane: forged,
+            },
+        },
+    );
+    assert_eq!(
+        denied.unwrap_err().code,
+        ProtocolErrorCode::PermissionDenied
+    );
 }

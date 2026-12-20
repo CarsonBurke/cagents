@@ -1162,6 +1162,7 @@ impl Cagents {
         self.card_chrome.remove(&card);
         self.presence.remove(&card);
         self.released_repository_navigation.remove(&card);
+        self.shared_views.pending_reveals.remove(&card);
         self.held_workspace_resizes.remove(&card);
         self.terminal_adoption.crash_notices.remove(&card);
         self.terminal_close_state.uncertain_proofs.remove(&card);

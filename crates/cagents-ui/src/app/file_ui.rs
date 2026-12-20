@@ -710,6 +710,7 @@ impl Cagents {
             .map(|card| (card, true))
             .or_else(|| beside.map(|card| (card, false)));
         if let Some((card, true)) = candidate {
+            self.shared_views.pending_reveals.remove(&card);
             let jump = match (self.cards.get_mut(&card), fragment) {
                 (Some(CardRuntime::Repository(runtime)), Some(fragment)) => {
                     repository_task(runtime.preview_fragment(card, &fragment))
@@ -730,6 +731,7 @@ impl Cagents {
             reveal: None,
         };
         let card = candidate.map_or_else(CardId::new, |(card, _)| card);
+        self.shared_views.pending_reveals.remove(&card);
         let title = normalize_card_name(&name.to_string_lossy()).unwrap_or_else(|| "File".into());
         self.retire_lsp_card(card);
         if candidate.is_none() {

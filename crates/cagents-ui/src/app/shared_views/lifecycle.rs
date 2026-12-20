@@ -44,6 +44,51 @@ impl Cagents {
         repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)))
     }
 
+    fn observe_shared_reveal(
+        &mut self,
+        view: &crate::model::RepositoryView,
+    ) -> Option<crate::model::LineReveal> {
+        view.selected_file.as_ref()?;
+        let reveal = view.reveal?;
+        self.shared_views
+            .seen_reveals
+            .insert(reveal.request)
+            .then_some(reveal)
+    }
+
+    fn queue_pending_reveal(
+        &mut self,
+        card: CardId,
+        view: &crate::model::RepositoryView,
+        reveal: crate::model::LineReveal,
+    ) {
+        let Some(selected_file) = view.selected_file.clone() else {
+            return;
+        };
+        self.shared_views.pending_reveals.insert(
+            card,
+            super::PendingReveal {
+                repository: view.repository.clone(),
+                worktree: view.worktree.clone(),
+                selected_file,
+                reveal,
+            },
+        );
+    }
+
+    pub(in crate::app) fn apply_pending_reveal(&mut self, card: CardId) -> Task<Message> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let Some(pending) = self.shared_views.pending_reveals.remove(&card) else {
+            return Task::none();
+        };
+        if !pending.matches(&runtime.descriptor) {
+            return Task::none();
+        }
+        self.reveal_line(card, pending.reveal)
+    }
+
     pub(super) fn prepare_terminal_restoration(&mut self, pane: &Pane) {
         let CardKind::Terminal(terminal) = &pane.kind else {
             return;
@@ -189,7 +234,9 @@ impl Cagents {
                     else {
                         continue;
                     };
-                    if views::is_shared_kind(original, &incoming.kind) {
+                    if views::is_shared_kind(original, &incoming.kind)
+                        || views::same_editor_file(original, &incoming.kind)
+                    {
                         continue;
                     }
                     let local = self.local_scopes_listing_with_topology(incoming.id, topology);
@@ -605,7 +652,7 @@ impl Cagents {
                         CardKind::Repository(local)
                             if views::shared_kind(&card.kind)
                                 == views::shared_kind(&shared.kind)
-                                || views::new_reveal(&card.kind, &shared.kind).is_some() =>
+                                || views::same_editor_file(&card.kind, &shared.kind) =>
                         {
                             Some(local.project)
                         }
@@ -767,27 +814,31 @@ impl Cagents {
                 let exposure = self.exposure(pane.id);
                 self.readmit_held_terminal(pane.id, exposure);
             }
-            // A line asked of a file this window already shows moves its
-            // editor there, which keeps what it holds, unsaved edits too.
-            let existing =
-                existing.map(
-                    |(open, saved)| match views::new_reveal(&saved, &pane.kind) {
-                        Some(reveal) if open => {
-                            tasks.push(self.reveal_line(pane.id, reveal));
-                            let mut kind = saved.into_owned();
-                            if let CardKind::Repository(view) = &mut kind {
-                                view.reveal = Some(reveal);
-                            }
-                            let kind = if kind == pane.kind {
-                                Cow::Borrowed(&pane.kind)
-                            } else {
-                                Cow::Owned(kind)
-                            };
-                            (open, kind)
-                        }
-                        _ => (open, saved),
-                    },
-                );
+            // A one-shot line reveal change on a file this window already shows
+            // keeps the live editor runtime and any unsaved edits; the reveal
+            // itself is queued and applied once after attachment below.
+            let existing = existing.map(|(open, saved)| {
+                if open
+                    && views::same_editor_file(&saved, &pane.kind)
+                    && let CardKind::Repository(incoming) = &pane.kind
+                {
+                    if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&pane.id) {
+                        runtime.descriptor.reveal = incoming.reveal;
+                    }
+                    let mut kind = saved.into_owned();
+                    if let CardKind::Repository(view) = &mut kind {
+                        view.reveal = incoming.reveal;
+                    }
+                    let kind = if kind == pane.kind {
+                        Cow::Borrowed(&pane.kind)
+                    } else {
+                        Cow::Owned(kind)
+                    };
+                    (open, kind)
+                } else {
+                    (open, saved)
+                }
+            });
             if let Some((true, saved)) = &existing
                 && **saved != pane.kind
                 && self.editor_holds_unsaved_work(pane.id)
@@ -959,16 +1010,26 @@ impl Cagents {
                     // and unstarted, whatever this window last held for it.
                     self.set_presence(pane.id, Exposure::Offscreen, Residency::Cold);
                     tasks.push(self.attach_shared_pane(pane));
-                    // An editor opened for a line, as `cagents pane open`
-                    // opens one, shows it once its file loads.
-                    if let CardKind::Repository(crate::model::RepositoryView {
-                        reveal: Some(reveal),
-                        ..
-                    }) = &pane.kind
-                    {
-                        tasks.push(self.reveal_line(pane.id, *reveal));
-                    }
                 }
+            }
+            // Apply any unseen line reveal once after attachment (or keep it
+            // queued until `attach_repository_pane` attaches a parked or
+            // retried editor). Drop any queued reveal if the pane moved away.
+            if let CardKind::Repository(view) = &pane.kind {
+                if self
+                    .shared_views
+                    .pending_reveals
+                    .get(&pane.id)
+                    .is_some_and(|pending| !pending.matches(view))
+                {
+                    self.shared_views.pending_reveals.remove(&pane.id);
+                }
+                if let Some(reveal) = self.observe_shared_reveal(view) {
+                    self.queue_pending_reveal(pane.id, view, reveal);
+                }
+                tasks.push(self.apply_pending_reveal(pane.id));
+            } else {
+                self.shared_views.pending_reveals.remove(&pane.id);
             }
             if self.durable.card_scopes.get(&pane.id) != pane.scope.as_ref() {
                 let durable = Arc::make_mut(&mut self.durable);
@@ -1602,6 +1663,7 @@ impl Cagents {
     /// projection changes there: see `SharedViews::strip_detached`.
     pub(super) fn detach_shared_pane(&mut self, id: CardId) {
         self.clear_retained_editor_change(id);
+        self.shared_views.pending_reveals.remove(&id);
         self.shared_views.defaults.remove(&id);
         Arc::make_mut(&mut self.durable)
             .pending_terminal_creations

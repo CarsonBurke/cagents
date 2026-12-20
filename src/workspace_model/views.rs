@@ -94,6 +94,16 @@ impl Pane {
         if self.scope.as_ref().is_some_and(|path| !path.is_absolute()) {
             return Err("pane scope must be an absolute device path".into());
         }
+        if let CardKind::Repository(view) = &self.kind
+            && let Some(reveal) = view.reveal
+        {
+            if view.selected_file.is_none() {
+                return Err("line reveal requires a selected file".into());
+            }
+            if reveal.line == 0 {
+                return Err("line reveal line numbers count from 1".into());
+            }
+        }
         Ok(())
     }
 }
@@ -786,12 +796,49 @@ pub fn updates_source(before: &Pane, pane: &Pane) -> bool {
 }
 
 /// Whether `a` and `b` are the same source, apart from a chat draft's chosen
-/// model and effort.
+/// model and effort or an editor pane's one-shot line reveal request.
 pub fn same_source_kind(a: &CardKind, b: &CardKind) -> bool {
     match (a, b) {
         (CardKind::Chat(a), CardKind::Chat(b)) => same_chat_source(a, b),
+        (CardKind::Repository(a), CardKind::Repository(b)) => same_repository_source(a, b),
         (a, b) => a == b,
     }
+}
+
+/// Whether `a` and `b` are the same repository/editor source apart from a
+/// one-shot line reveal request. Destructured so a new field must choose a side.
+fn same_repository_source(
+    a: &crate::model::RepositoryView,
+    b: &crate::model::RepositoryView,
+) -> bool {
+    let crate::model::RepositoryView {
+        project,
+        repository,
+        worktree,
+        selected_file,
+        reveal: _,
+    } = a;
+    *project == b.project
+        && *repository == b.repository
+        && *worktree == b.worktree
+        && *selected_file == b.selected_file
+}
+
+/// Whether `a` and `b` are repository/editor panes showing the same file in the
+/// same repository and worktree, ignoring per-window `project` identity and any
+/// one-shot `reveal` request.
+pub fn same_editor_file(a: &CardKind, b: &CardKind) -> bool {
+    let (CardKind::Repository(a), CardKind::Repository(b)) = (a, b) else {
+        return false;
+    };
+    let crate::model::RepositoryView {
+        project: _,
+        repository,
+        worktree,
+        selected_file,
+        reveal: _,
+    } = a;
+    *repository == b.repository && *worktree == b.worktree && *selected_file == b.selected_file
 }
 
 /// Whether `a` and `b` are the same chat apart from the model and effort
@@ -833,6 +880,39 @@ fn same_chat_source(a: &crate::chat::Session, b: &crate::chat::Session) -> bool 
 /// without having seen another window's choice yet keeps that choice, and a
 /// choice made meanwhile keeps the other window's permissions.
 fn merged_kind(before: &CardKind, pane: &CardKind, current: &CardKind) -> CardKind {
+    if let (CardKind::Repository(before), CardKind::Repository(pane)) = (before, pane) {
+        if same_repository_source(before, pane) {
+            // Only the one-shot line reveal changed. It applies only while the
+            // pane still shows the same file and has not already moved to a
+            // newer reveal; stale reveal-clearing or superseded updates never
+            // erase a newer reveal or revert navigation to another file.
+            let CardKind::Repository(current) = current else {
+                return current.clone();
+            };
+            if !same_repository_source(pane, current) {
+                return CardKind::Repository(current.clone());
+            }
+            let mut merged = current.clone();
+            if pane.reveal.is_some() && before.reveal == current.reveal {
+                merged.reveal = pane.reveal;
+            }
+            return CardKind::Repository(merged);
+        }
+        let mut merged = pane.clone();
+        // Moving to another file never carries the previous file's reveal.
+        if before.reveal == pane.reveal {
+            merged.reveal = None;
+        }
+        // A writer converging on the file the pane already shows with no reveal
+        // keeps any reveal already asked for that file.
+        if let CardKind::Repository(current) = current
+            && same_repository_source(&merged, current)
+            && merged.reveal.is_none()
+        {
+            merged.reveal = current.reveal;
+        }
+        return CardKind::Repository(merged);
+    }
     let (CardKind::Chat(before), CardKind::Chat(pane)) = (before, pane) else {
         return pane.clone();
     };
@@ -908,6 +988,10 @@ pub fn same_removal_source(before: &Pane, current: &Pane) -> bool {
                 // A model chosen for the draft meanwhile is not a new source.
                 comparable.launch.draft_model = before.launch.draft_model.clone();
                 comparable == *before
+            }
+            (CardKind::Repository(_), CardKind::Repository(_)) => {
+                // A one-shot line reveal asked meanwhile is not a new source.
+                same_editor_file(&before.kind, &current.kind)
             }
             (before, current) => shared_kind(before) == shared_kind(current),
         }
@@ -1063,25 +1147,6 @@ pub fn shared_kind(kind: &CardKind) -> CardKind {
         _ => {}
     }
     kind
-}
-
-/// The line an editor pane showing `current` is newly asked to show by
-/// `incoming`, when the line is all that differs between them, as when
-/// `cagents pane open` shows a line of a file already open. The pane then
-/// keeps its editor, unsaved edits included, and only moves to the line.
-pub fn new_reveal(current: &CardKind, incoming: &CardKind) -> Option<crate::model::LineReveal> {
-    let (CardKind::Repository(current), CardKind::Repository(incoming)) = (current, incoming)
-    else {
-        return None;
-    };
-    let reveal = incoming
-        .reveal
-        .filter(|reveal| current.reveal != Some(*reveal))?;
-    (current.repository == incoming.repository
-        && current.worktree == incoming.worktree
-        && current.selected_file == incoming.selected_file
-        && current.selected_file.is_some())
-    .then_some(reveal)
 }
 
 /// Whether `shared_kind(local) == *shared`, without copying `local`.
@@ -2267,5 +2332,203 @@ mod draft_choice_merge_tests {
         let draft = draft_pane();
         assert!(same_removal_source(&draft, &chosen(&draft, "haiku")));
         assert!(!same_removal_source(&draft, &permitted(&draft, "plan")));
+    }
+
+    fn editor_pane(file: &str, reveal: Option<crate::model::LineReveal>) -> Pane {
+        Pane {
+            id: CardId::from_uuid(uuid::Uuid::from_u128(0xE001)),
+            title: file.into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            scope: None,
+            kind: CardKind::Repository(RepositoryView {
+                project: ProjectId::from_uuid(uuid::Uuid::nil()),
+                repository: PathBuf::from("/repo"),
+                worktree: PathBuf::from("/repo"),
+                selected_file: Some(PathBuf::from(file)),
+                reveal,
+            }),
+        }
+    }
+
+    fn line_reveal(line: u32, id: u128) -> crate::model::LineReveal {
+        crate::model::LineReveal {
+            line,
+            request: uuid::Uuid::from_u128(id),
+        }
+    }
+
+    #[test]
+    fn stale_editor_reveal_never_reverts_file_or_overwrites_newer_reveal() {
+        let r1 = line_reveal(10, 1);
+        let r2 = line_reveal(25, 2);
+        let a_none = editor_pane("a.rs", None);
+        let a_r1 = editor_pane("a.rs", Some(r1));
+        let a_r2 = editor_pane("a.rs", Some(r2));
+        let b_none = editor_pane("b.rs", None);
+
+        // Stale reveal on a.rs landing after the person switched to b.rs keeps b.rs.
+        let mut view = View {
+            panes: vec![b_none.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!view.source_update_conflicts(&a_none, &a_r1));
+        assert!(
+            !view
+                .apply(&Change::Update {
+                    before: a_none.clone(),
+                    pane: a_r1.clone(),
+                })
+                .unwrap()
+        );
+        assert_eq!(view.panes[0], b_none);
+
+        // Stale reveal R1 landing after R2 keeps R2.
+        let mut view = View {
+            panes: vec![a_r2.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(
+            !view
+                .apply(&Change::Update {
+                    before: a_none.clone(),
+                    pane: a_r1.clone(),
+                })
+                .unwrap()
+        );
+        assert_eq!(view.panes[0], a_r2);
+
+        // Stale reveal-clearing update on the same file keeps current reveal.
+        let mut view = View {
+            panes: vec![a_r1.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(
+            !view
+                .apply(&Change::Update {
+                    before: a_r1.clone(),
+                    pane: a_none.clone(),
+                })
+                .unwrap()
+        );
+        assert_eq!(view.panes[0], a_r1);
+
+        // Fresh reveal R2 based on R1 advances cleanly.
+        assert!(
+            view.apply(&Change::Update {
+                before: a_r1,
+                pane: a_r2.clone(),
+            })
+            .unwrap()
+        );
+        assert_eq!(view.panes[0], a_r2);
+    }
+
+    #[test]
+    fn editor_file_switch_and_close_ignore_concurrent_reveal_but_preserve_target_reveal() {
+        let r1 = line_reveal(12, 1);
+        let a_none = editor_pane("a.rs", None);
+        let a_r1 = editor_pane("a.rs", Some(r1));
+        let b_none = editor_pane("b.rs", None);
+        let b_r1 = editor_pane("b.rs", Some(r1));
+        let c_none = editor_pane("c.rs", None);
+
+        // Person switching a.rs -> b.rs does not conflict with a concurrent reveal on a.rs,
+        // and clears the old file's reveal.
+        let mut view = View {
+            panes: vec![a_r1.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!view.source_update_conflicts(&a_none, &b_none));
+        assert!(
+            view.apply(&Change::Update {
+                before: a_none.clone(),
+                pane: b_none.clone(),
+            })
+            .unwrap()
+        );
+        assert_eq!(view.panes[0], b_none);
+
+        // Switching a.rs (with r1) -> b.rs (carrying stale r1) also drops r1.
+        let mut view = View {
+            panes: vec![a_r1.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(
+            view.apply(&Change::Update {
+                before: a_r1.clone(),
+                pane: b_r1.clone(),
+            })
+            .unwrap()
+        );
+        assert_eq!(view.panes[0], b_none);
+
+        // Converging on b.rs (with reveal: None) after b.rs already has r1 preserves r1.
+        let mut view = View {
+            panes: vec![b_r1.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!view.source_update_conflicts(&a_none, &b_none));
+        assert!(
+            !view
+                .apply(&Change::Update {
+                    before: a_none.clone(),
+                    pane: b_none.clone(),
+                })
+                .unwrap()
+        );
+        assert_eq!(view.panes[0], b_r1);
+
+        // Two different file switches (a.rs -> b.rs vs a.rs -> c.rs) still conflict.
+        let view = View {
+            panes: vec![b_none.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(view.source_update_conflicts(&a_none, &c_none));
+
+        // Presentation edit from a window that hasn't seen R1 preserves R1.
+        let mut widened = a_none.clone();
+        widened.width_fraction = 0.7;
+        let mut view = View {
+            panes: vec![a_r1.clone()],
+            ..View::empty(Scope::Channel(ChannelId::new()))
+        };
+        assert!(!view.source_update_conflicts(&a_none, &widened));
+        assert!(
+            view.apply(&Change::Update {
+                before: a_none.clone(),
+                pane: widened,
+            })
+            .unwrap()
+        );
+        assert_eq!(view.panes[0].width_fraction, 0.7);
+        assert_eq!(view.panes[0].kind, a_r1.kind);
+
+        // Concurrent reveal does not refuse Close; switching files does.
+        assert!(same_removal_source(&a_none, &a_r1));
+        assert!(!same_removal_source(&a_none, &b_none));
+
+        // Directory/repository panes (selected_file: None) match themselves and
+        // never match a file pane.
+        let mut dir_pane = a_none.clone();
+        if let CardKind::Repository(view) = &mut dir_pane.kind {
+            view.selected_file = None;
+        }
+        assert!(same_removal_source(&dir_pane, &dir_pane));
+        assert!(!same_removal_source(&dir_pane, &a_none));
+
+        // Validation refuses malformed reveals (missing selected_file or line 0).
+        let mut invalid_dir = dir_pane;
+        if let CardKind::Repository(view) = &mut invalid_dir.kind {
+            view.reveal = Some(r1);
+        }
+        assert!(invalid_dir.validate().is_err());
+        let mut invalid_line = a_none;
+        if let CardKind::Repository(view) = &mut invalid_line.kind {
+            view.reveal = Some(line_reveal(0, 99));
+        }
+        assert!(invalid_line.validate().is_err());
     }
 }

@@ -177,7 +177,7 @@ impl Cagents {
         // Only a session update qualifies: a refused name or width edit can be lost.
         let session_already_applied = matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } if {
             let same_source = |a: &Pane, b: &Pane| {
-                a.kind == b.kind
+                views::same_source_kind(&a.kind, &b.kind)
                     && a.pending_terminal_start == b.pending_terminal_start
                     && a.scope == b.scope
             };
@@ -3234,6 +3234,21 @@ impl Cagents {
             };
             let mut unqueued = Vec::new();
             for change in changes {
+                // A window never originates or clears a one-shot editor line
+                // reveal on its own; skip reveal-only diffs rather than sending
+                // a no-op round-trip to the daemon.
+                if let Change::Update { before, pane } = &change
+                    && before.id == pane.id
+                    && before.title == pane.title
+                    && before.user_title == pane.user_title
+                    && before.agent_title == pane.agent_title
+                    && before.pending_terminal_start == pane.pending_terminal_start
+                    && before.width_fraction == pane.width_fraction
+                    && before.scope == pane.scope
+                    && views::same_editor_file(&before.kind, &pane.kind)
+                {
+                    continue;
+                }
                 if let Some(layout) = self.shared_views.seeded_alias_layouts.get_mut(&scope)
                     && layout.defers(&change)
                 {
@@ -3953,7 +3968,7 @@ impl Cagents {
             };
             listed.iter().zip(&view.panes).all(|(card, pane)| {
                 self.local_pane(scope, card, |id| pending.contains(&id))
-                    .is_some_and(|local| local.matches(pane))
+                    .is_some_and(|local| local.matches_for_admission(pane))
             })
         });
         let admitted = candidates.len();

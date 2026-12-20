@@ -7284,6 +7284,261 @@ fn a_new_line_for_an_open_editor_keeps_its_unsaved_document() {
 }
 
 #[test]
+fn later_window_skips_old_saved_reveal_while_reconnecting_window_applies_new_reveal_once() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "fn lib() {}\n".repeat(40)).unwrap();
+    let old_reveal = crate::model::LineReveal {
+        line: 15,
+        request: uuid::Uuid::new_v4(),
+    };
+    let new_reveal = crate::model::LineReveal {
+        line: 27,
+        request: uuid::Uuid::new_v4(),
+    };
+
+    let (mut app, channel, _, first) = fixture();
+    let scope = Scope::Channel(channel);
+    let repo_root = root.path().to_path_buf();
+    let mut editor = first.clone();
+    editor.id = CardId::new();
+    editor.title = "lib.rs".into();
+    editor.kind = CardKind::Repository(RepositoryView {
+        project: ProjectId::from_uuid(uuid::Uuid::nil()),
+        repository: repo_root.clone(),
+        worktree: repo_root.clone(),
+        selected_file: Some("lib.rs".into()),
+        reveal: Some(old_reveal),
+    });
+
+    // Simulate a window opening later against a registry whose view already
+    // holds an old saved reveal (workspace_model.identity starts as NO_REGISTRY).
+    let registry_id = uuid::Uuid::new_v4();
+    let mut initial = app.workspace_model.clone();
+    initial.identity = registry_id;
+    initial.sequence = 10;
+    let mut view = View::empty(scope.clone());
+    view.revision = 1;
+    view.panes = vec![first.clone(), editor.clone()];
+    initial.views = vec![view];
+
+    app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(registry_id);
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::ConnectedClosed {
+            model: initial.clone(),
+            closed: Vec::new(),
+            proof: None,
+        },
+    ))));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&editor.id) else {
+        panic!("editor pane should attach on initial connect");
+    };
+    assert_eq!(
+        runtime.pending_fragment(),
+        None,
+        "a window opened later must not replay an old saved reveal"
+    );
+
+    // Reconnecting the same running window (same_registry == true) after an
+    // agent asked for `new_reveal` while disconnected applies `new_reveal` once.
+    let mut reconnected = initial.clone();
+    reconnected.sequence = 11;
+    reconnected.views[0].revision = 2;
+    if let CardKind::Repository(view) = &mut reconnected.views[0].panes[1].kind {
+        view.reveal = Some(new_reveal);
+    }
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::ConnectedClosed {
+            model: reconnected.clone(),
+            closed: Vec::new(),
+            proof: None,
+        },
+    ))));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&editor.id) else {
+        panic!("editor pane should remain attached across reconnect");
+    };
+    assert_eq!(
+        runtime.pending_fragment(),
+        Some("L27"),
+        "a reconnecting window must apply a reveal requested while disconnected"
+    );
+
+    // Re-projecting or receiving a reveal clear / stale bounce of old_reveal
+    // never tears down the runtime or reverts navigation.
+    let viewer_ptr = std::ptr::from_ref::<RepositoryRuntime>(&**runtime);
+    let mut cleared = reconnected.views[0].clone();
+    if let CardKind::Repository(view) = &mut cleared.panes[1].kind {
+        view.reveal = None;
+    }
+    drop(app.project_shared_view(&cleared, &HashSet::from([editor.id])));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&editor.id) else {
+        panic!("clearing reveal must not tear down the editor runtime");
+    };
+    assert!(std::ptr::eq(viewer_ptr, &**runtime));
+
+    // A stale bounce back to old_reveal is ignored because old_reveal was seen.
+    let mut bounced = cleared;
+    if let CardKind::Repository(view) = &mut bounced.panes[1].kind {
+        view.reveal = Some(old_reveal);
+    }
+    drop(app.project_shared_view(&bounced, &HashSet::from([editor.id])));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&editor.id) else {
+        panic!("bounced reveal must keep runtime");
+    };
+    assert!(std::ptr::eq(viewer_ptr, &**runtime));
+    assert_ne!(runtime.pending_fragment(), Some("L15"));
+
+    // A window joining via ConnectedReopening also records existing reveals as
+    // historical without replaying them.
+    let (mut fresh_app, _, _, _) = fixture();
+    fresh_app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+    Arc::make_mut(&mut fresh_app.durable).workspace_model_identity = Some(registry_id);
+    Arc::make_mut(&mut fresh_app.durable).active_channel = Some(channel);
+    drop(fresh_app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::ConnectedReopening {
+            model: initial,
+            closed: Vec::new(),
+            proof: crate::model::HostSessionProof {
+                host_session_id: "h".into(),
+                boot_id: "b".into(),
+                host_incarnation: "i".into(),
+            },
+        },
+    ))));
+    assert!(
+        fresh_app
+            .shared_views
+            .seen_reveals
+            .contains(&old_reveal.request)
+    );
+    assert!(fresh_app.shared_views.pending_reveals.is_empty());
+    if let Some(CardRuntime::Repository(runtime)) = fresh_app.cards.get(&editor.id) {
+        assert_eq!(runtime.pending_fragment(), None);
+    }
+}
+
+#[test]
+fn unattached_or_retried_editor_keeps_pending_reveal_until_attached_and_clone_clears_reveal() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "fn lib() {}\n".repeat(40)).unwrap();
+    let reveal = crate::model::LineReveal {
+        line: 19,
+        request: uuid::Uuid::new_v4(),
+    };
+    let (mut app, channel, other_channel, first) = fixture();
+    let scope = Scope::Channel(channel);
+    let mut editor = first.clone();
+    editor.id = CardId::new();
+    editor.title = "lib.rs".into();
+    let base_view = RepositoryView {
+        project: ProjectId::from_uuid(uuid::Uuid::nil()),
+        repository: root.path().to_path_buf(),
+        worktree: root.path().to_path_buf(),
+        selected_file: Some("lib.rs".into()),
+        reveal: None,
+    };
+    editor.kind = CardKind::Repository(base_view.clone());
+    let mut view = View::empty(scope);
+    view.panes = vec![first.clone(), editor.clone()];
+    app.workspace_model.views = vec![view.clone()];
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+    drop(app.reconcile_shared_views());
+    drop(app.reconcile_shared_views());
+
+    // Simulate an open editor card whose runtime is currently Failed (unattached)
+    // when the agent's reveal arrives.
+    app.cards
+        .insert(editor.id, CardRuntime::Failed("transient".into()));
+    let mut revealed_view = base_view;
+    revealed_view.reveal = Some(reveal);
+    view.panes[1].kind = CardKind::Repository(revealed_view.clone());
+    drop(app.project_shared_view(&view, &HashSet::from([editor.id])));
+    assert!(
+        app.shared_views.pending_reveals.contains_key(&editor.id),
+        "reveal must remain queued while the editor runtime is not attached"
+    );
+
+    // Once attach_repository_pane attaches the editor (as on unpark or retry),
+    // the queued reveal is applied once and cleared from pending_reveals.
+    drop(app.attach_repository_pane(editor.id, revealed_view.clone()));
+    assert!(!app.shared_views.pending_reveals.contains_key(&editor.id));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&editor.id) else {
+        panic!("editor must be attached");
+    };
+    assert_eq!(runtime.pending_fragment(), Some("L19"));
+
+    // Attaching again does not replay the reveal a second time.
+    drop(app.attach_repository_pane(editor.id, revealed_view.clone()));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&editor.id) else {
+        panic!("editor must be attached");
+    };
+    assert_eq!(runtime.pending_fragment(), None);
+
+    // A dirty editor keeps its unsaved buffer and raises no replacement warning
+    // when reveal clears (`Some(R) -> None`) or changes across a channel move.
+    let mut dirty = RepositoryRuntime::dirty_fixture(editor.id);
+    dirty.descriptor = revealed_view.clone();
+    let dirty = Box::new(dirty);
+    let viewer_ptr = std::ptr::from_ref::<RepositoryRuntime>(&dirty);
+    app.cards.insert(editor.id, CardRuntime::Repository(dirty));
+    let mut cleared = revealed_view;
+    cleared.reveal = None;
+    view.panes[1].kind = CardKind::Repository(cleared.clone());
+    let moved_view = View {
+        scope: Scope::Channel(other_channel),
+        panes: vec![view.panes[1].clone()],
+        ..View::empty(Scope::Channel(other_channel))
+    };
+    let kept_topology = app.kept_view_topology();
+    let topology = kept_topology.scope_topology();
+    app.refresh_held_editor_placements(std::slice::from_ref(&moved_view), &topology);
+    assert!(
+        !app.shared_views.held_editor_placements.contains(&editor.id),
+        "reveal-only difference across a move must not hold a dirty editor as a replacement"
+    );
+    drop(app.project_shared_view(&view, &HashSet::from([editor.id])));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&editor.id) else {
+        panic!("dirty editor must stay attached when reveal clears");
+    };
+    assert!(std::ptr::eq(viewer_ptr, &**runtime));
+    assert!(runtime.is_dirty());
+    assert!(app.notices.recent().next().is_none());
+
+    // Detaching a card with a queued pending reveal clears pending_reveals.
+    app.cards
+        .insert(editor.id, CardRuntime::Failed("transient".into()));
+    let mut later = cleared;
+    later.reveal = Some(crate::model::LineReveal {
+        line: 30,
+        request: uuid::Uuid::new_v4(),
+    });
+    view.panes[1].kind = CardKind::Repository(later);
+    drop(app.project_shared_view(&view, &HashSet::from([editor.id])));
+    assert!(app.shared_views.pending_reveals.contains_key(&editor.id));
+    app.detach_shared_pane(editor.id);
+    assert!(!app.shared_views.pending_reveals.contains_key(&editor.id));
+
+    // Cloning an editor pane clears any saved reveal so the clone does not jump.
+    let before_cards: HashSet<CardId> = app.durable.cards.iter().map(|card| card.id).collect();
+    if let Some(card) = app.card_state_mut(editor.id) {
+        card.existence = Existence::Open;
+    }
+    let source_card = app.card_state(editor.id).unwrap().clone();
+    drop(app.duplicate_pane(source_card));
+    let cloned = app
+        .durable
+        .cards
+        .iter()
+        .find(|card| !before_cards.contains(&card.id))
+        .expect("cloned editor card");
+    let CardKind::Repository(cloned_view) = &cloned.kind else {
+        panic!("cloned card should be a repository view");
+    };
+    assert_eq!(cloned_view.reveal, None);
+}
+
+#[test]
 fn a_retained_editor_notice_stays_dismissed_until_the_shared_change_changes() {
     let (mut app, channel, _, mut pane) = fixture();
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);

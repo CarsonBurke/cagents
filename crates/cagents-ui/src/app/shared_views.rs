@@ -156,6 +156,48 @@ impl<'p> LocalPane<'p> {
             }
         }
     }
+
+    /// Like [`Self::matches`], but ignores a one-shot editor `reveal` when
+    /// admitting a window's saved panes against an existing registry view.
+    fn matches_for_admission(&self, pane: &Pane) -> bool {
+        if self.matches(pane) {
+            return true;
+        }
+        let Self::Card {
+            card,
+            kind,
+            title,
+            user_title,
+            agent_title: _,
+            pending_terminal_start,
+            scope,
+        } = *self
+        else {
+            return false;
+        };
+        let Pane {
+            id: shared_id,
+            title: shared_title,
+            user_title: shared_user_title,
+            agent_title: _,
+            pending_terminal_start: shared_pending,
+            width_fraction: shared_width,
+            kind: shared_kind,
+            scope: shared_scope,
+        } = pane;
+        *shared_id == card.id
+            && shared_title == title
+            && shared_user_title.as_ref() == user_title
+            && *shared_pending == pending_terminal_start
+            && *shared_width == card.width_fraction
+            && shared_scope.as_deref() == scope
+            && matches!(
+                shared_kind,
+                CardKind::Repository(shared)
+                    if shared.project == crate::model::ProjectId::from_uuid(uuid::Uuid::nil())
+            )
+            && views::same_editor_file(kind, shared_kind)
+    }
 }
 
 /// Whether a new chat's first message may start its provider.
@@ -401,7 +443,7 @@ pub(super) fn moved_presentation(before: &Pane, wanted: &Pane, current: &Pane) -
 /// same process. Retry only while the complete base is still authoritative;
 /// the daemon must also enforce this fence when it applies the operation.
 fn can_retry_source_fields(before: &Pane, current: &Pane) -> bool {
-    before.kind == current.kind
+    views::same_source_kind(&before.kind, &current.kind)
         && before.pending_terminal_start == current.pending_terminal_start
         && before.scope == current.scope
         && match &before.kind {
@@ -599,6 +641,24 @@ impl RetainedEditorBlocker {
     }
 }
 
+/// An unseen line reveal request waiting until its editor runtime is attached
+/// for the same file, so re-attaching or unparking never loses the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingReveal {
+    pub(super) repository: PathBuf,
+    pub(super) worktree: PathBuf,
+    pub(super) selected_file: PathBuf,
+    pub(super) reveal: crate::model::LineReveal,
+}
+
+impl PendingReveal {
+    pub(super) fn matches(&self, view: &crate::model::RepositoryView) -> bool {
+        view.repository == self.repository
+            && view.worktree == self.worktree
+            && view.selected_file.as_deref() == Some(self.selected_file.as_path())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) automation_interaction: super::automation_pane::State,
@@ -626,6 +686,13 @@ pub(super) struct State {
     withdrawn_automation_agents: HashMap<CardId, crate::agent_execution::Agent>,
     /// Exact closed pane identities, retained across reconnects to this registry.
     pub(super) closed: HashSet<CardId>,
+    /// Line reveal request IDs already seen by this window (including baseline
+    /// reveals saved in the registry before this window connected), so a reveal
+    /// is applied at most once per window and never replayed by later windows
+    /// or stale updates.
+    pub(super) seen_reveals: HashSet<uuid::Uuid>,
+    /// Unapplied reveal requests queued for editor panes not yet attached.
+    pub(super) pending_reveals: HashMap<CardId, PendingReveal>,
     #[cfg(test)]
     local_projection_count: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -921,7 +988,8 @@ impl State {
              requested transfers: {}\ndefaults: {}\nstrip detached: {}\n\
              closed chats: {}\nobserved chats: {}\nobserved terminals: {}\n\
              adoptions: {:?}\nchat adoptions: {}\nrestorations: {:?}\n\
-             restoration requests: {}\ndeferred default: {:?}\ndetached closes: {}",
+             restoration requests: {}\ndeferred default: {:?}\ndetached closes: {}\n\
+             seen reveals: {}\npending reveals: {}",
             self.pending,
             set(&mut self.blocked.iter().map(|scope| format!("{scope:?}"))),
             set(&mut self.quarantined.iter().map(|id| format!("{id:?}"))),
@@ -946,6 +1014,8 @@ impl State {
             sorted_entries(&self.restoration_requests),
             self.deferred_default,
             set(&mut self.detached_closes.keys().map(|id| format!("{id:?}"))),
+            set(&mut self.seen_reveals.iter().map(|id| format!("{id:?}"))),
+            sorted_entries(&self.pending_reveals),
         )
     }
 
@@ -1057,6 +1127,8 @@ impl State {
             automation_agent_floor,
             withdrawn_automation_agents,
             closed,
+            seen_reveals,
+            pending_reveals,
             local_projection_count: _,
             topology_build_count: _,
             structural_pass_count: _,
@@ -1144,6 +1216,8 @@ impl State {
             automation_agent_floor: *automation_agent_floor,
             withdrawn_automation_agents: withdrawn_automation_agents.clone(),
             closed: closed.clone(),
+            seen_reveals: seen_reveals.clone(),
+            pending_reveals: pending_reveals.clone(),
             registry_unavailable: *registry_unavailable,
             reopening: reopening.clone(),
             reopening_chats: reopening_chats.clone(),
@@ -1237,12 +1311,21 @@ impl State {
             })
             .map(|card| card.id)
             .collect();
+        let seen_reveals: HashSet<uuid::Uuid> = workspace
+            .cards
+            .iter()
+            .filter_map(|card| match &card.kind {
+                CardKind::Repository(view) => view.reveal.map(|reveal| reveal.request),
+                _ => None,
+            })
+            .collect();
         Self {
             retained: workspace.local_only_cards.clone().into(),
             detached_closes: workspace.pending_pane_closes.clone(),
             attached: attached.into(),
             held_ended,
             held_chats,
+            seen_reveals,
             ..Self::default()
         }
     }
