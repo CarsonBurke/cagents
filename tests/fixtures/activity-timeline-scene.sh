@@ -197,6 +197,11 @@ if [ -n "$at" ]; then
     evidence drive scroll --at 400,400 v -- 4 >/dev/null
     sleep 1
     shot failed-open
+    # Close it again, so what follows shows the turn as it was left.
+    evidence drive scroll --at 400,400 v -- -4 >/dev/null
+    sleep 1
+    evidence drive click "$at" >/dev/null
+    sleep 1
 else
     printf '%s\n' 'activity-timeline-scene: no group says it failed' >&2
 fi
