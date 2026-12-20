@@ -105,6 +105,15 @@ impl Operation for RemoveAgentName {
     type Reply = RemoveAgentNameReply;
 }
 
+/// Arranges the shared workspace as a window's drag would: a pane's place or
+/// width in its strip, a channel's place in its project's sidebar list, or a
+/// project's place among the projects. An agent arranges what it could
+/// rename; see [`crate::workspace_model::arrange`].
+impl Operation for crate::workspace_model::arrange::Arrangement {
+    const CAPABILITY: Capability = Capability::Arrange;
+    type Reply = crate::workspace_model::arrange::Arranged;
+}
+
 /// Recheck one reviewed conversation immediately before an update stops work.
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInterruptionImpact {
@@ -1025,6 +1034,78 @@ mod tests {
             reply
         );
         for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            frames.insert(name.into(), hex.into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn arrange_frames_match_the_recording() {
+        use crate::workspace_model::arrange::{Arranged, ArrangedItem, Arrangement, Place};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/workspace.arrange.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Arrangement::CAPABILITY;
+        let pane = CardId::from_uuid(uuid::Uuid::from_u128(1));
+        let request = Arrangement::PaneOrder {
+            pane: None,
+            place: Place::After(pane),
+        };
+        // Every other arrangement round-trips through the same framing.
+        for other in [
+            Arrangement::PaneWidth {
+                pane: Some(pane),
+                fraction: 0.5,
+            },
+            Arrangement::ChannelOrder {
+                channel: None,
+                place: Place::First,
+            },
+            Arrangement::ProjectOrder {
+                repository: "/work/project".into(),
+                place: Place::Before("/work/other".into()),
+            },
+        ] {
+            let framed = NamedEnvelope::new(312, 45, proof.clone(), feature, &other).unwrap();
+            assert_eq!(framed.decode_payload::<Arrangement>().unwrap(), other);
+        }
+        let framed = NamedEnvelope::new(312, 45, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<Arrangement>().unwrap(), request);
+        let reply = Arranged {
+            target: pane.to_string(),
+            order: vec![ArrangedItem {
+                id: pane.to_string(),
+                name: "Review".into(),
+            }],
+            width: None,
+            changed: true,
+            sequence: 9,
+        };
+        let response = NamedEnvelope::new(312, 45, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<Arranged>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             let mut hex = String::new();

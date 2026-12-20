@@ -4,6 +4,7 @@ use cagents::{
     terminal_ipc::named::RemoveAgentName,
     workspace_model::{
         PaneDestination, PaneMove,
+        arrange::{Arranged, Arrangement, Place},
         views::{Pane, Scope, View},
     },
 };
@@ -221,6 +222,50 @@ pub(super) fn execute_pane(
                 (_, pane) => rename_pane(&mut client, pane.as_deref(), &name.unwrap_or_default()),
             }
         }
+        PaneCommand::Order {
+            pane,
+            before,
+            after,
+            first,
+            ..
+        } => {
+            let mut client = context.connect(true)?;
+            let model = client.read_workspace_model().map_err(protocol_error)?;
+            let id = |handle: &str| find_pane(&model, handle).map(|(_, pane)| pane.id);
+            let own = pane.is_none();
+            let pane = pane.as_deref().map(id).transpose()?;
+            let place = place(before, after, first)
+                .map(|anchor| id(&anchor))
+                .transpose()?;
+            arrange(&mut client, Arrangement::PaneOrder { pane, place }, own)
+        }
+        PaneCommand::Width { arguments } => {
+            let (pane, width) = match arguments.as_slice() {
+                [width] => (None, width),
+                [pane, width] => (Some(pane.as_str()), width),
+                _ => {
+                    return Err(AppError::new(
+                        "invalid_target",
+                        "Give the width, after the pane when it isn't yours: `cagents pane width [PANE] WIDTH`",
+                    ));
+                }
+            };
+            let fraction = cagents::workspace_model::arrange::parse_width(width)
+                .map_err(|message| AppError::new("invalid_target", message))?;
+            let mut client = context.connect(true)?;
+            let pane = match pane {
+                Some(handle) => {
+                    let model = client.read_workspace_model().map_err(protocol_error)?;
+                    Some(find_pane(&model, handle)?.1.id)
+                }
+                None => None,
+            };
+            arrange(
+                &mut client,
+                Arrangement::PaneWidth { pane, fraction },
+                pane.is_none(),
+            )
+        }
         PaneCommand::Open { target, channel } => {
             // The daemon reads the path as this directory reads it.
             let here = std::env::current_dir().map_err(|error| {
@@ -233,6 +278,103 @@ pub(super) fn execute_pane(
             open_file(&mut client, &here, target, channel)
         }
     }
+}
+
+/// The place `--before`, `--after`, `--first` or `--last` names; clap
+/// requires exactly one, and `--last` is the one left.
+pub(super) fn place<T>(before: Option<T>, after: Option<T>, first: bool) -> Place<T> {
+    match (before, after) {
+        (Some(anchor), _) => Place::Before(anchor),
+        (None, Some(anchor)) => Place::After(anchor),
+        (None, None) if first => Place::First,
+        (None, None) => Place::Last,
+    }
+}
+
+/// Arranges a pane, channel or project through the daemon and says how its
+/// strip, project or sidebar now reads. `own` is the caller's own pane or
+/// channel, named by leaving it out.
+pub(super) fn arrange(
+    client: &mut ControlClient,
+    arrangement: Arrangement,
+    own: bool,
+) -> Result<CommandOutput, AppError> {
+    let (command, kind) = match &arrangement {
+        Arrangement::PaneOrder { .. } => ("pane.order", "pane"),
+        Arrangement::PaneWidth { .. } => ("pane.width", "pane"),
+        Arrangement::ChannelOrder { .. } => ("channel.order", "channel"),
+        Arrangement::ProjectOrder { .. } => ("project.order", "project"),
+    };
+    let width = matches!(arrangement, Arrangement::PaneWidth { .. });
+    let arranged = client
+        .arrange(arrangement)
+        .map_err(refusal)?
+        .ok_or_else(|| {
+            AppError::new(
+                "unsupported",
+                "The running daemon is older than this command. Restart cagents to update it",
+            )
+        })?;
+    let human = arranged_line(&arranged, kind, own, width);
+    Ok(CommandOutput {
+        command,
+        data: json!({
+            "target": arranged.target,
+            "order": arranged.order,
+            "width": arranged.width,
+            "changed": arranged.changed,
+            "sequence": arranged.sequence,
+        }),
+        human,
+    })
+}
+
+fn arranged_line(arranged: &Arranged, kind: &str, own: bool, width: bool) -> String {
+    let name = arranged
+        .order
+        .iter()
+        .find(|item| item.id == arranged.target)
+        .map_or(arranged.target.as_str(), |item| item.name.as_str());
+    let which = if own {
+        format!("Your {kind} \"{name}\"")
+    } else {
+        format!("The {kind} \"{name}\"")
+    };
+    if width {
+        let percent = arranged.width.map_or_else(String::new, |width| {
+            format!("{}% of the strip", (width * 100.0).round())
+        });
+        return if arranged.changed {
+            format!("{which} is now {percent}.")
+        } else {
+            format!("{which} is already {percent}.")
+        };
+    }
+    let order = arranged
+        .order
+        .iter()
+        .map(|item| format!("\"{}\"", item.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (list, verb) = match kind {
+        "pane" => ("The strip", "reads"),
+        "channel" => ("Its project", "lists"),
+        _ => ("The sidebar", "lists"),
+    };
+    if arranged.changed {
+        format!(
+            "Moved {}. {list} now {verb}: {order}.",
+            lowercase_first(&which)
+        )
+    } else {
+        format!("{which} is already there. {list} {verb}: {order}.")
+    }
+}
+
+fn lowercase_first(text: &str) -> String {
+    let mut text = text.to_owned();
+    text[..1].make_ascii_lowercase();
+    text
 }
 
 /// Removes the name an agent gave a pane or channel, as the person: the
@@ -1663,6 +1805,124 @@ mod tests {
             error
                 .message
                 .contains("isn't a file of this channel's project")
+        );
+    }
+
+    #[test]
+    fn arranging_commands_parse_one_place_and_a_width_after_an_optional_pane() {
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(std::iter::once("cagents").chain(arguments.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&["pane", "order", "--last"]).unwrap().command,
+            TopCommand::Pane {
+                command: PaneCommand::Order {
+                    pane: None,
+                    last: true,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["pane", "order", "lead", "--after", "docs"]).unwrap().command,
+            TopCommand::Pane { command: PaneCommand::Order { pane: Some(pane), after: Some(after), .. } }
+                if pane == "lead" && after == "docs"
+        ));
+        // Exactly one place.
+        assert!(parse(&["pane", "order", "lead"]).is_err());
+        assert!(parse(&["pane", "order", "--first", "--last"]).is_err());
+        assert!(matches!(
+            parse(&["pane", "width", "50%"]).unwrap().command,
+            TopCommand::Pane { command: PaneCommand::Width { arguments } } if arguments == ["50%"]
+        ));
+        assert!(matches!(
+            parse(&["pane", "width", "lead", "1/3"]).unwrap().command,
+            TopCommand::Pane { command: PaneCommand::Width { arguments } } if arguments == ["lead", "1/3"]
+        ));
+        assert!(parse(&["pane", "width"]).is_err());
+        assert!(parse(&["pane", "width", "a", "b", "c"]).is_err());
+        let channel = ChannelId::new();
+        let cli = parse(&["channel", "order", "--before", &channel.to_string()]).unwrap();
+        assert!(matches!(
+            cli.command,
+            TopCommand::Channel { command: ChannelCommand::Order { channel: None, before: Some(before), .. } }
+                if before == channel
+        ));
+        assert!(parse(&["channel", "order", &channel.to_string()]).is_err());
+        assert!(matches!(
+            parse(&["project", "order", "/work/a", "--first"])
+                .unwrap()
+                .command,
+            TopCommand::Project {
+                command: ProjectCommand::Order { first: true, .. }
+            }
+        ));
+        assert!(parse(&["project", "order", "--first"]).is_err());
+        assert_eq!(place(Some(1), None, false), Place::Before(1));
+        assert_eq!(place(None, Some(1), false), Place::After(1));
+        assert_eq!(place::<u8>(None, None, true), Place::First);
+        assert_eq!(place::<u8>(None, None, false), Place::Last);
+    }
+
+    #[test]
+    fn a_daemon_without_arranging_is_told_to_restart_and_sent_nothing() {
+        let (mut client, server) = serve(|request| panic!("unexpected {request:?}"), 0);
+        let Err(error) = arrange(
+            &mut client,
+            Arrangement::PaneOrder {
+                pane: None,
+                place: Place::First,
+            },
+            true,
+        ) else {
+            panic!("an older daemon arranged a pane");
+        };
+        assert_eq!(error.kind, "unsupported");
+        assert!(
+            error.message.contains("Restart cagents"),
+            "{}",
+            error.message
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn arranging_says_how_the_strip_channels_or_projects_now_read() {
+        use cagents::workspace_model::arrange::ArrangedItem;
+        let item = |id: &str, name: &str| ArrangedItem {
+            id: id.into(),
+            name: name.into(),
+        };
+        let mut arranged = Arranged {
+            target: "b".into(),
+            order: vec![item("a", "Docs"), item("b", "Lead")],
+            width: None,
+            changed: true,
+            sequence: 3,
+        };
+        assert_eq!(
+            arranged_line(&arranged, "pane", true, false),
+            "Moved your pane \"Lead\". The strip now reads: \"Docs\", \"Lead\"."
+        );
+        assert_eq!(
+            arranged_line(&arranged, "channel", false, false),
+            "Moved the channel \"Lead\". Its project now lists: \"Docs\", \"Lead\"."
+        );
+        arranged.changed = false;
+        assert_eq!(
+            arranged_line(&arranged, "project", false, false),
+            "The project \"Lead\" is already there. The sidebar lists: \"Docs\", \"Lead\"."
+        );
+        arranged.width = Some(1.0 / 3.0);
+        assert_eq!(
+            arranged_line(&arranged, "pane", true, true),
+            "Your pane \"Lead\" is already 33% of the strip."
+        );
+        arranged.changed = true;
+        assert_eq!(
+            arranged_line(&arranged, "pane", false, true),
+            "The pane \"Lead\" is now 33% of the strip."
         );
     }
 }

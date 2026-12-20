@@ -9,6 +9,7 @@
 //! resolve it in every build lane; moving the id types into this module or
 //! re-exporting them would give one identity two spellings for no gain.
 
+pub mod arrange;
 pub mod delta;
 pub mod metadata;
 pub mod registry_copy;
@@ -711,6 +712,50 @@ impl WorkspaceModel {
 
     pub fn channel(&self, id: ChannelId) -> Option<&ModelChannel> {
         self.channels.iter().find(|channel| channel.id == id)
+    }
+
+    /// A project's sidebar list as the registry orders it: its saved
+    /// navigation order, completed as a window completes it, with the
+    /// channels the order doesn't hold yet first, newest first. The
+    /// worktrees in it are only those the order saved; a window adds the
+    /// others it finds after them.
+    pub fn sidebar_navigation(&self, repository: &Path) -> Vec<NavigationItem> {
+        let mut newest_first = self
+            .project_channels(repository)
+            // An automation's own channel isn't the person's to open.
+            .filter(|channel| !channel.internal)
+            .collect::<Vec<_>>();
+        newest_first.sort_by_key(|channel| std::cmp::Reverse(channel.ordinal));
+        let fallback = newest_first
+            .iter()
+            .map(|channel| NavigationItem::Channel(channel.id))
+            .collect::<Vec<_>>();
+        let mut order = self
+            .navigation_orders
+            .iter()
+            .find(|order| order.repository == repository)
+            .map(|order| order.items.clone())
+            .unwrap_or_default();
+        // A saved channel that was deleted or became internal since shows
+        // nowhere.
+        order.retain(|item| match item {
+            NavigationItem::Channel(_) => fallback.contains(item),
+            NavigationItem::Worktree(_) => true,
+        });
+        merge_navigation_fallback(&mut order, &fallback);
+        order
+    }
+
+    /// A project's channels in the order its sidebar lists them; see
+    /// [`Self::sidebar_navigation`].
+    pub fn sidebar_channels(&self, repository: &Path) -> Vec<&ModelChannel> {
+        self.sidebar_navigation(repository)
+            .into_iter()
+            .filter_map(|item| match item {
+                NavigationItem::Channel(id) => self.channel(id),
+                NavigationItem::Worktree(_) => None,
+            })
+            .collect()
     }
 
     /// The view currently displaying this exact agent, independent of its

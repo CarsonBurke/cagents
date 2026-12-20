@@ -1,4 +1,5 @@
 mod acp_mode;
+mod arrange;
 mod automation_removal;
 mod browser_panes;
 mod file_opens;

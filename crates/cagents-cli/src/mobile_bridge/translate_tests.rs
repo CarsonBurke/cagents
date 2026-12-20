@@ -4,7 +4,7 @@ use super::*;
 use cagents::{
     agent_execution::{Lineage, Origin},
     model::{AgentId, ChannelId, TerminalId},
-    workspace_model::{ModelChannel, ModelProject, NavigationOrder},
+    workspace_model::{ModelChannel, ModelProject, NavigationItem, NavigationOrder},
 };
 
 fn unnamed(_: &Path, checkout: &Path) -> String {

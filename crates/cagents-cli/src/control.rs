@@ -2844,7 +2844,9 @@ fn terminal_command_mutates(command: &TerminalCommand) -> bool {
 
 fn project_command_mutates(command: &ProjectCommand) -> bool {
     match command {
-        ProjectCommand::Open { .. } | ProjectCommand::Close { .. } => true,
+        ProjectCommand::Open { .. }
+        | ProjectCommand::Close { .. }
+        | ProjectCommand::Order { .. } => true,
         ProjectCommand::List => false,
     }
 }
@@ -2854,6 +2856,7 @@ fn channel_command_mutates(command: &ChannelCommand) -> bool {
         ChannelCommand::Spawn { .. }
         | ChannelCommand::Move { .. }
         | ChannelCommand::Rename { .. }
+        | ChannelCommand::Order { .. }
         | ChannelCommand::Close { .. } => true,
         ChannelCommand::List { .. } => false,
     }
@@ -2891,6 +2894,7 @@ fn execute_project_with(
     let selected = match &command {
         ProjectCommand::Open { path } => Some(project_directory(path.clone())?),
         ProjectCommand::Close { path, .. } => Some(registered_project_path(path.clone())?),
+        ProjectCommand::Order { path, .. } => Some(registered_project_path(Some(path.clone()))?),
         ProjectCommand::List => None,
     };
     let mut client = connect(mutation)?;
@@ -2913,6 +2917,10 @@ enum ResolvedProject {
     Close {
         repository: PathBuf,
         confirmed: bool,
+    },
+    Order {
+        repository: PathBuf,
+        place: cagents::workspace_model::arrange::Place<PathBuf>,
     },
 }
 
@@ -2948,6 +2956,18 @@ impl ResolveProject for ProjectCommand {
             Self::Close { path, yes } => ResolvedProject::Close {
                 repository: resolve_registered_repository(path, model)?,
                 confirmed: yes,
+            },
+            Self::Order {
+                path,
+                before,
+                after,
+                first,
+                ..
+            } => ResolvedProject::Order {
+                repository: resolve_registered_repository(Some(path), model)?,
+                place: channels::place(before, after, first)
+                    .map(|anchor| resolve_registered_repository(Some(anchor), model))
+                    .transpose()?,
             },
         })
     }
@@ -3002,6 +3022,11 @@ fn project_output(
             repository,
             confirmed,
         } => close_project(client, repository, confirmed),
+        ResolvedProject::Order { repository, place } => channels::arrange(
+            client,
+            cagents::workspace_model::arrange::Arrangement::ProjectOrder { repository, place },
+            false,
+        ),
     }
 }
 
@@ -3197,6 +3222,10 @@ enum ResolvedChannel {
     RemoveAgentName {
         channel: ChannelId,
     },
+    Order {
+        channel: Option<ChannelId>,
+        place: cagents::workspace_model::arrange::Place<ChannelId>,
+    },
 }
 
 trait ResolveChannel {
@@ -3294,6 +3323,16 @@ impl ResolveChannel for ChannelCommand {
                 channel,
                 name: name.unwrap_or_default(),
             },
+            Self::Order {
+                channel,
+                before,
+                after,
+                first,
+                ..
+            } => ResolvedChannel::Order {
+                channel,
+                place: channels::place(before, after, first),
+            },
         })
     }
 }
@@ -3307,6 +3346,11 @@ fn channel_output(
         ResolvedChannel::Rename { channel, name } => {
             channels::rename_channel(client, channel, &name)
         }
+        ResolvedChannel::Order { channel, place } => channels::arrange(
+            client,
+            cagents::workspace_model::arrange::Arrangement::ChannelOrder { channel, place },
+            channel.is_none(),
+        ),
         ResolvedChannel::RemoveAgentName { channel } => channels::remove_agent_name(
             client,
             cagents::terminal_ipc::named::RemoveAgentName::Channel(channel),

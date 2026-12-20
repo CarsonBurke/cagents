@@ -27,7 +27,7 @@ use cagents::{
     },
     model::AgentId,
     notifications,
-    workspace_model::{self, NavigationItem, WorkspaceModel},
+    workspace_model::{self, WorkspaceModel},
 };
 
 /// Tool output is clipped to its last this many bytes: the end of a build or
@@ -70,32 +70,9 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
         .into_iter()
         .filter(|project| !model.closed_projects.contains(&project.repository))
         .map(|project| {
-            let mut newest_first = model
-                .channels
-                .iter()
-                // An automation's own channel isn't the person's to open.
-                .filter(|channel| channel.repository == project.repository && !channel.internal)
-                .collect::<Vec<_>>();
-            newest_first.sort_by_key(|channel| std::cmp::Reverse(channel.ordinal));
-            let mut order = model
-                .navigation_orders
-                .iter()
-                .find(|order| order.repository == project.repository)
-                .map(|order| order.items.clone())
-                .unwrap_or_default();
-            let fallback = newest_first
-                .iter()
-                .map(|channel| NavigationItem::Channel(channel.id))
-                .collect::<Vec<_>>();
-            workspace_model::merge_navigation_fallback(&mut order, &fallback);
-            let channels = order
-                .iter()
-                .filter_map(|item| match item {
-                    NavigationItem::Channel(id) => {
-                        newest_first.iter().find(|channel| channel.id == *id)
-                    }
-                    NavigationItem::Worktree(_) => None,
-                })
+            let channels = model
+                .sidebar_channels(&project.repository)
+                .into_iter()
                 .map(|channel| api::Channel {
                     id: channel.id.to_string(),
                     title: channel.title.clone(),
