@@ -17737,12 +17737,13 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
 
     // A read's answer still lists nothing.
     let _ = app.update(Message::CandidatesUi(Action::Listed(
-        1,
-        Ok(Listed {
+        crate::live_read::Ticket::outdated(),
+        Ok(Some(Listed {
             candidates: vec![dismissed],
             sessions: Vec::new(),
             truncated: false,
-        }),
+            revision: None,
+        })),
     )));
     assert!(app.candidates_ui.candidates().is_empty());
 
@@ -18149,11 +18150,12 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
             .expect("a read in flight");
         drop(app.update(Message::CandidatesUi(Action::Listed(
             ticket,
-            Ok(Listed {
+            Ok(Some(Listed {
                 candidates: Vec::new(),
                 sessions: Vec::new(),
                 truncated: false,
-            }),
+                revision: None,
+            })),
         ))));
         assert!(!app.candidates_ui.reading());
     };
@@ -18166,9 +18168,38 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
 
     // Away for longer than the poll: it is read on return.
     focus(&mut app, false);
-    app.candidates_ui.age_list(Duration::from_secs(16));
+    app.candidates_ui.age_list(crate::candidates_ui::LIST_POLL);
     focus(&mut app, true);
     assert!(app.candidates_ui.reading());
+    answer(&mut app);
+
+    // A read that fails keeps the list and backs off: the window returning
+    // right after doesn't read it again, but the daemon answering again
+    // after an outage does, at once.
+    focus(&mut app, false);
+    app.candidates_ui.age_list(crate::candidates_ui::LIST_POLL);
+    focus(&mut app, true);
+    let ticket = app.candidates_ui.reading_ticket().expect("a read");
+    drop(app.update(Message::CandidatesUi(Action::Listed(
+        ticket,
+        Err("The daemon isn't running.".into()),
+    ))));
+    focus(&mut app, false);
+    focus(&mut app, true);
+    assert!(!app.candidates_ui.reading(), "backing off");
+    app.daemon_health_ui.health = crate::daemon_health::State::Unreachable {
+        since: std::time::SystemTime::now(),
+    };
+    drop(app.update(Message::DaemonHealth(
+        crate::daemon_health::State::Responsive,
+    )));
+    assert!(app.candidates_ui.reading(), "the daemon is back");
+    answer(&mut app);
+
+    // The computer woke: the timers stopped while it slept, so the list is
+    // read now rather than a cadence later.
+    drop(app.update(Message::ComputerWoke(Duration::from_secs(3600))));
+    assert!(app.candidates_ui.reading(), "woke");
     answer(&mut app);
 }
 

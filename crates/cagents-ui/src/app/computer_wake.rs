@@ -9,8 +9,8 @@
 //!
 //! The tick only runs while something could be waiting on a wake: in a
 //! window on another device, whose link a sleep cuts, or while a
-//! conversation or a terminal waits to rejoin, or the daemon can't be
-//! reached.
+//! conversation or a terminal waits to rejoin, the daemon can't be
+//! reached, or a live pane is on screen.
 use super::*;
 use std::time::{Duration, SystemTime};
 
@@ -56,6 +56,7 @@ impl Cagents {
             || self.chat_reattach_follows_any()
             || !self.terminal_close_state.uncertain_proofs.is_empty()
             || self.terminal_releases_owed()
+            || self.live_panes_watched()
         {
             Subscription::run(wakes).map(Message::ComputerWoke)
         } else {
@@ -79,6 +80,9 @@ impl Cagents {
             chats,
             self.rejoin_lost_terminals_after_wake(),
             self.release_owed_terminals(),
+            // Their timers stopped with the computer, so a read due a
+            // minute after it slept would still be a minute away.
+            self.live_panes_owed(),
         ])
     }
 }

@@ -87,6 +87,7 @@ mod keyboard_focus;
 #[cfg(feature = "latency-harness")]
 mod latency_ui;
 mod lifecycle_reconcile;
+mod live_panes;
 mod lsp_ui;
 mod message;
 mod notices;

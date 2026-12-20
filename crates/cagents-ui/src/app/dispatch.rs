@@ -2988,7 +2988,14 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach, rejoin])
+                // The panes that keep what it holds on screen read it now,
+                // rather than when their wait after failed reads ends.
+                let panes = if answered_again {
+                    self.live_panes_owed()
+                } else {
+                    Task::none()
+                };
+                Task::batch([inspection, confirmation, reattach, rejoin, panes])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {

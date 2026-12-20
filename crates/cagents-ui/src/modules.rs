@@ -28,7 +28,7 @@ pub use cagents_ui_kit::{
     agents_ui, automation_ui, candidates_ui, capability, code_fence, command_ui, context_tree,
     design, device_folders, dialog_ui, dictation, diff_view, document_render, editor,
     editor_search, external_editor, file_drop, file_icon, file_manager, input_trace, inspector,
-    interaction, lifecycle, lsp, operation_recovery, pdf_viewer, prompt_answering_ui,
+    interaction, lifecycle, live_read, lsp, operation_recovery, pdf_viewer, prompt_answering_ui,
     pull_request_observations, pull_request_review, question, reorder, repository_widget,
     section_reorder, separator, settings_widgets, shortcut_hints, sidebar, splitter,
     startup_window, tab_history, tab_strip, text_selection, theme, ui_controls, ui_memory,

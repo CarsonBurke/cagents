@@ -1,6 +1,6 @@
 //! The Work pane's Agents view: reads live multi-agent sessions from the daemon
 //! off the UI thread and focuses any clicked session or pending approval.
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::work_ui::transport;
 use super::*;
@@ -10,22 +10,36 @@ use crate::agent_execution::{
 };
 use crate::agents_ui::{Action, Effect, SessionUsage};
 
-/// How often the live agent directory is refreshed while on screen.
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
-
 impl Cagents {
-    /// Polls the daemon's session directory while the Agents view is visible in
-    /// the focused window. Hidden or unfocused windows pay zero overhead.
+    /// Reads the daemon's session directory again when it falls due, while
+    /// the Agents view is on screen in a window someone can see: every few
+    /// seconds while reads succeed, and less often while they fail. Hidden
+    /// views and windows pay nothing.
     pub(super) fn agents_subscription(&self) -> Subscription<Message> {
-        let visible = self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Work
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        });
-        if !self.refresh_ui.watching() || !visible || !self.work_ui.shows_agents() {
+        if !self.agents_watched() {
             return Subscription::none();
         }
-        cosmic::iced::time::every(POLL_INTERVAL).map(|_| Message::AgentsUi(Action::Refresh))
+        super::live_panes::deadline(super::live_panes::LivePane::Agents, self.agents_ui.due_at())
+    }
+
+    /// Whether the Agents view is on screen in a window someone can see,
+    /// with nothing over it.
+    pub(super) fn agents_watched(&self) -> bool {
+        self.refresh_ui.watching()
+            && !self.modal_is_open()
+            && self.work_ui.shows_agents()
+            && self.work_pane_visible()
+    }
+
+    /// Reads the directory when a read is due, as the view comes back in
+    /// front of the reader or its schedule falls due.
+    pub(super) fn agents_caught_up(&mut self) -> Task<Message> {
+        if !self.agents_watched() {
+            return Task::none();
+        }
+        self.agents_ui
+            .freshen()
+            .map_or_else(Task::none, fetch_agents)
     }
 
     /// Snapshots live token and spend figures from open chat panes so the
@@ -61,10 +75,9 @@ impl Cagents {
         self.agents_ui
             .offer_candidates(self.work_ui.offers_candidates());
         self.sync_agents_session_usage();
-        match self.agents_ui.begin_fetch() {
-            Some(ticket) => fetch_agents(ticket),
-            None => Task::none(),
-        }
+        self.agents_ui
+            .begin_fetch()
+            .map_or_else(Task::none, fetch_agents)
     }
 
     /// Opens the Work pane directly on the Agents topology & rollups view.
@@ -78,6 +91,9 @@ impl Cagents {
     }
 
     pub(super) fn update_agents_ui(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::Due) {
+            return self.agents_caught_up();
+        }
         if matches!(action, Action::Loaded { .. } | Action::Refresh) {
             self.sync_agents_session_usage();
         }
@@ -98,12 +114,14 @@ impl Cagents {
     }
 }
 
-fn fetch_agents(ticket: u64) -> Task<Message> {
+fn fetch_agents(ticket: crate::live_read::Ticket) -> Task<Message> {
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
-            let mut client = context.connect(true, transport::Purpose::Read)?;
+            // A read never starts a daemon: with none, there are no agents
+            // to show, and the view says so until one answers again.
+            let mut client = context.connect(false, transport::Purpose::Read)?;
             let sessions = read_sessions(&mut client, context.authority()).map_err(|error| {
                 super::request_failure::message(
                     error,
