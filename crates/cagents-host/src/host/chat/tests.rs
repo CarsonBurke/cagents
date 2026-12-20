@@ -851,13 +851,21 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
 }
 
 fn retained_read_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHelper) {
+    retained_fixture(LaunchRecipe::shell("/".into()).unwrap())
+}
+
+/// A retained Claude conversation launched by `recipe`, which two clients
+/// watch, whose helper is a script.
+fn retained_fixture(
+    recipe: LaunchRecipe,
+) -> (SharedHost, TerminalId, chat::runtime::ScriptedHelper) {
     let host = completion_wake_host();
     let chat_id = TerminalId::new();
     let source = Session {
         id: chat_id,
         launch: chat::Launch {
             provider: Provider::Claude,
-            recipe: LaunchRecipe::shell("/".into()).unwrap(),
+            recipe,
             session_id: None,
             draft_model: None,
         },
@@ -892,6 +900,63 @@ fn retained_read_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHe
         });
     }
     (host, chat_id, helper)
+}
+
+// The helper confirms a new conversation's identity before the proxy thread
+// publishes it to the daemon. Preparing in that gap checkpointed no identity,
+// and the publication that followed refused the update after preservation
+// (#8715).
+#[test]
+fn update_checkpoints_the_conversation_a_retained_helper_confirmed_before_publishing_it() {
+    use crate::upgrade::handoff::Store;
+
+    // Preparation also checks the process-global child reaper.
+    if isolated_chat_case("CAGENTS_RETAINED_PREPARE_REFRESH_CASE") {
+        return;
+    }
+    let mut recipe = LaunchRecipe::shell("/".into()).unwrap();
+    recipe.program = "claude".into();
+    recipe.arguments.clear();
+    let (host, chat_id, helper) = retained_fixture(recipe);
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
+    let confirmed = uuid::Uuid::new_v4().to_string();
+    helper.script.lock().unwrap().confirmed_session = Some(confirmed.clone());
+    assert_eq!(handle.confirmed_session_id(), None, "not yet published");
+
+    let directory = tempfile::tempdir().unwrap();
+    let capability = host
+        .lock()
+        .unwrap()
+        .shutdown_preflight(Instant::now())
+        .unwrap()
+        .capability;
+    crate::host::state::prepare_upgrade_with(&host, capability, || Store::open(directory.path()))
+        .unwrap();
+    let prepared = Store::open(directory.path())
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    let [chat] = prepared.chats.as_slice() else {
+        panic!("one retained conversation is checkpointed");
+    };
+    assert_eq!(chat.source.launch.session_id.as_deref(), Some(&*confirmed));
+    assert_eq!(chat.launch.session_id.as_deref(), Some(&*confirmed));
+
+    // The proxy thread's own publication can still land before preservation.
+    handle.refresh_retained_state().unwrap();
+    crate::host::state::finish_upgrade(&host).unwrap();
+    let ready = Store::open(directory.path())
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    ready.require_ready().unwrap();
+    assert_eq!(
+        ready.chats[0].launch.session_id.as_deref(),
+        Some(&*confirmed)
+    );
+    assert_eq!(helper.script.lock().unwrap().calls_of("preserve"), 1);
 }
 
 fn assert_shutdown_preflight_admitted(host: &SharedHost) {

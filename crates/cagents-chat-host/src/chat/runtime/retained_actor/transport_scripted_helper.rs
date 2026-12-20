@@ -164,7 +164,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 .map_or(script.outbox_ack, |entry| entry.sequence);
             Ok(serde_json::to_value(Some(resident)).unwrap())
         }
-        "recognize_sources" => Ok(Value::Null),
+        "recognize_sources" | "preserve" => Ok(Value::Null),
         "outbox_unacked" => Ok(serde_json::to_value(&script.outbox).unwrap()),
         "ack_outbox" => {
             let (through,): (u64,) = serde_json::from_value(request.args).unwrap();

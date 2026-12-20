@@ -208,6 +208,68 @@ pub(super) fn prepare_upgrade_with_policy(
     prepare_upgrade_with_carry_policy(host, capability, relaunch_agents, holders, false, discover)
 }
 
+/// The most preparation waits for retained helpers to report their state
+/// before it checkpoints them. A responsive helper answers in milliseconds;
+/// the legacy `PrepareUpgrade` caller waits only seconds for the whole reply.
+const RETAINED_REFRESH_BUDGET: Duration = Duration::from_secs(1);
+
+/// Brings each retained provider's cached state up to its helper's before
+/// preparation checkpoints the conversation it confirmed.
+///
+/// The `cagents-actor-proxy` thread publishes that state on its own schedule,
+/// so a conversation the helper confirmed moments ago may not be cached yet.
+/// Preparation then checkpointed the older identity, the proxy published the
+/// newer one, and the comparison after preservation refused the update
+/// (#8715). Refreshing makes the checkpoint the helper's own report as of now.
+///
+/// A refresh is a helper round trip whose publication runs callbacks that
+/// take the host lock, so this runs before preparation takes that lock. The
+/// helpers answer concurrently under one deadline, so a stuck helper neither
+/// delays preparation past the budget nor keeps the others from refreshing.
+/// It never refuses the update: a helper that cannot answer keeps its last
+/// published state, which is what preparation used before, and the
+/// comparison after preservation still checks it.
+fn refresh_retained_chats(
+    host: &SharedHost,
+    capability: &ShutdownCapability,
+) -> Result<(), ProtocolError> {
+    let handles = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // Refused requests do not reach a helper.
+        state
+            .validate_upgrade_capability(capability, Instant::now())
+            .map_err(upgrade_error)?;
+        state
+            .chats
+            .iter()
+            .filter(|(_, record)| {
+                record.handle().owns_work()
+                    && record.handle().native_continuity().retains_provider()
+            })
+            .map(|(&id, record)| (id, record.handle()))
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + RETAINED_REFRESH_BUDGET;
+    let refresh = |id: TerminalId, handle: &crate::chat::runtime::Handle| {
+        if let Err(error) = handle.refresh_retained_state_until(deadline) {
+            tracing::warn!(chat = %id, %error,
+                "could not refresh a retained provider before checkpointing it; the update uses its last published state");
+        }
+    };
+    std::thread::scope(|scope| {
+        for (id, handle) in &handles {
+            let spawned = std::thread::Builder::new()
+                .name("cagents-update-refresh".into())
+                .spawn_scoped(scope, move || refresh(*id, handle));
+            if let Err(error) = spawned {
+                tracing::warn!(chat = %id, %error, "refreshing a retained provider on the preparing thread");
+                refresh(*id, handle);
+            }
+        }
+    });
+    Ok(())
+}
+
 pub(super) fn prepare_upgrade_with_carry_policy(
     host: &SharedHost,
     capability: ShutdownCapability,
@@ -242,6 +304,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
                 .is_ok()
         })
     };
+    refresh_retained_chats(host, &capability)?;
     #[cfg(target_os = "macos")]
     let mut native_releases = Vec::new();
     let (proof, terminals, carried, mut chats, paired_codex) = {
@@ -821,7 +884,11 @@ pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
             if durable {
                 // The retained server and every issued alias refer to this exact
                 // launch. A terminal resume recipe describes a new server, not
-                // the live owner the successor must authenticate.
+                // the live owner the successor must authenticate. Preservation
+                // stops the proxy publishing, so this reads the last identity
+                // it accepted. Preparation refreshed the checkpoint's from the
+                // helper, so a mismatch is a conversation confirmed since then,
+                // or one that helper could not report within its budget.
                 if chat.launch.session_id != handle.confirmed_session_id() {
                     return Err("Retained provider changed its confirmed conversation during upgrade; checkpoint retained".into());
                 }

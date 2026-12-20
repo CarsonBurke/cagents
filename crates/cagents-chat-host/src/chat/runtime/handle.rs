@@ -849,6 +849,13 @@ impl Handle {
             Owner::Remote(remote) => remote.refresh_state(),
         }
     }
+    /// [`Self::refresh_retained_state`], bounded by `deadline`.
+    pub fn refresh_retained_state_until(&self, deadline: std::time::Instant) -> Result<(), String> {
+        match &self.0 {
+            Owner::Local(_) => Ok(()),
+            Owner::Remote(remote) => remote.refresh_state_until(deadline),
+        }
+    }
     pub fn continuity_loss(&self) -> Option<super::retained_actor::journal::ContinuityLoss> {
         match &self.0 {
             Owner::Local(_) => None,
