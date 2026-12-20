@@ -1433,8 +1433,11 @@ impl Editor {
 
     /// Closes `id`, or asks what to do with edits or work that keep it open.
     pub(super) fn close_or_prompt(&mut self, id: CardId) -> Task<Message> {
-        if self.block_close_if_review_busy(id) || self.block_close_if_carrying_edits(Some(id)) {
+        if self.block_close_if_review_busy(id) {
             return Task::none();
+        }
+        if let Some(task) = self.block_close_if_carrying_edits(Some(id)) {
+            return task;
         }
         if let Some(focus) = self.close_prompt_focus(id) {
             self.activate(id);
@@ -1466,26 +1469,40 @@ impl Editor {
 
     /// Keeps tab `id` (or, for `None`, the window) open while a renamed
     /// file it shows is still opening with the unsaved edits it carries,
-    /// which closing would leave in a note nobody is shown.
-    fn block_close_if_carrying_edits(&mut self, id: Option<CardId>) -> bool {
-        let carrying = self
+    /// which closing would leave in a note nobody is shown. Edits whose
+    /// file is no longer on its way open in a note instead, so the close
+    /// is never held for good.
+    fn block_close_if_carrying_edits(&mut self, id: Option<CardId>) -> Option<Task<Message>> {
+        let carrying: Vec<(CardId, bool)> = self
             .tabs
             .iter()
-            .filter(|tab| id.is_none_or(|id| tab.id == id))
-            .any(|tab| tab.carried_text.is_some());
-        if carrying {
-            self.exiting = false;
+            .filter(|tab| id.is_none_or(|id| tab.id == id) && tab.carried_text.is_some())
+            .map(|tab| (tab.id, tab.pending_file.is_some()))
+            .collect();
+        if carrying.is_empty() {
+            return None;
+        }
+        self.exiting = false;
+        if id.is_none() || self.closing == id {
             self.closing = None;
             self.close_confirmed = false;
+        }
+        let mut tasks = Vec::new();
+        for (tab, opening) in carrying {
+            if !opening && let Some(opened) = self.keep_carried_text(tab) {
+                tasks.push(self.add(opened, false));
+            }
+        }
+        if tasks.is_empty() {
             self.notice =
                 Some("Wait for the renamed file to open: it carries your unsaved edits.".into());
         }
-        carrying
+        Some(Task::batch(tasks))
     }
 
     pub(super) fn continue_exit(&mut self) -> Task<Message> {
-        if self.block_close_if_carrying_edits(None) {
-            return Task::none();
+        if let Some(task) = self.block_close_if_carrying_edits(None) {
+            return task;
         }
         if self.note_operation_recovery_close_blocked() {
             self.exiting = false;

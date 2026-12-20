@@ -5767,7 +5767,17 @@ fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
     let mut app = configured(&configuration);
     let id = open_real_folder(&mut app, &root, Some("a.txt"));
     // A rename finished during shutdown: its edits wait for the file to open.
-    app.tab_mut(id).unwrap().carried_text = Some(("renamed.txt".into(), "unsaved\n".into()));
+    let tab = app.tab_mut(id).unwrap();
+    tab.carried_text = Some(("renamed.txt".into(), "unsaved\n".into()));
+    tab.pending_file = Some(PendingFile {
+        origin: OpenOrigin::Initial(None),
+        path: "renamed.txt".into(),
+        canonical: Some(root.join("renamed.txt")),
+        request: tab.next_open,
+        line: None,
+        change: None,
+        awaits_save: false,
+    });
 
     drop(app.update(Message::CloseTab(id)));
     assert!(app.tab(id).is_some(), "closing the tab waits for its edits");
@@ -5784,6 +5794,20 @@ fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
             .as_deref()
             .is_some_and(|notice| notice.contains("unsaved edits"))
     );
+
+    // Edits whose file is no longer on its way open in a note rather than
+    // holding the close for good.
+    app.tab_mut(id).unwrap().pending_file = None;
+    let task = app.update(Message::CloseTab(id));
+    run_tasks(&mut app, task);
+    assert!(app.tab(id).unwrap().carried_text.is_none());
+    let note = app
+        .tabs
+        .iter()
+        .find(|tab| app.tab_is_untitled(tab))
+        .expect("the edits open in a note");
+    let scratch = note.owned_file.clone().unwrap();
+    assert_eq!(std::fs::read_to_string(scratch).unwrap(), "unsaved\n");
 }
 
 #[test]
