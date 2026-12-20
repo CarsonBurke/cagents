@@ -237,6 +237,35 @@ impl Host {
         }
         let _ = self.child.wait();
     }
+
+    #[cfg(test)]
+    pub(super) fn fixture() -> (Self, Channel) {
+        let (ui, peer) = Channel::pair().expect("socketpair for fixture host");
+        let child = Command::new("true")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        (
+            Self {
+                channel: ui,
+                child,
+                outbox: VecDeque::new(),
+                ready: true,
+            },
+            peer,
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Where the host keeps its profile: cookies, storage and caches, one per

@@ -163,15 +163,17 @@ pub fn before(
         }
         Action::Ask => {}
     }
+    let url = text(&item.url());
+    let original_url = text(&item.original_url());
     report(
         pane,
         id,
         DownloadState::Started {
             name: suggested,
-            url: text(&item.url()),
+            unasked: host::download_unasked(pane, &original_url, &url),
+            url,
             mime: text(&item.mime_type()),
             total: total(item),
-            unasked: host::download_unasked(pane),
         },
     );
     true
