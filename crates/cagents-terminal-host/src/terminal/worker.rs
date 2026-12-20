@@ -628,6 +628,7 @@ impl Drop for RetainedHolder {
 
 struct NaturalCleanup {
     child: Arc<holder::HeldChild>,
+    child_identity: Option<Arc<RootIdentity>>,
     completion: TerminalEvent,
     events: Arc<Sender<TerminalEvent>>,
 }
@@ -1349,6 +1350,14 @@ impl PublishedState {
         *self.archive.lock().unwrap_or_else(|p| p.into_inner()) =
             ArchivePhase::Frozen { history, events };
         self.archive_ready.notify_all();
+        // Wake any `CloseChecked` parked while the worker drained PTY EOF so it
+        // immediately sees `ArchivePhase::Frozen` and delegates to retained close.
+        drop(
+            self.priority_close
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take(),
+        );
     }
 
     fn frozen(&self) -> bool {

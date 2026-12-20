@@ -1382,3 +1382,46 @@ fn an_upgrade_preview_leaves_out_a_daemon_in_its_own_session() {
     drop(snapshot);
     shell.assert_idle_shell_close_policy();
 }
+
+#[test]
+fn retained_natural_cleanup_with_redirected_job_asks_then_stops_it() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell.terminal.set_shutdown_budget_for_test(ShutdownBudget {
+        deadline: Duration::from_millis(150),
+        ..ShutdownBudget::PATIENT
+    });
+    let job = shutdown_job(
+        &shell,
+        b"trap '' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
+        "sleep",
+    );
+    shell.terminal.input(b"exit 0\n").unwrap();
+    shell.wait_for("natural cleanup retention after PTY EOF", || {
+        shell.terminal.awaiting_natural_cleanup()
+    });
+    assert!(
+        !job.0.wait_for_exit(Duration::ZERO).unwrap(),
+        "the redirected job must still run once NaturalCleanup is parked"
+    );
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Active
+    );
+    assert!(
+        !job.0.wait_for_exit(Duration::ZERO).unwrap(),
+        "asking must leave the redirected job running"
+    );
+    assert!(
+        shell.terminal.awaiting_natural_cleanup(),
+        "declining active close must keep NaturalCleanup parked"
+    );
+    assert_eq!(
+        shell.terminal.close_checked(true),
+        TerminalCloseResult::Closed
+    );
+    assert!(
+        job.0.wait_for_exit(Duration::from_secs(5)).unwrap(),
+        "confirmed close must stop the retained redirected job"
+    );
+    assert!(shell.terminal.is_completed());
+}

@@ -32,6 +32,7 @@ impl Stream {
             released,
             exits,
             acknowledge,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
             false,
         )
         .unwrap();
@@ -298,6 +299,7 @@ fn actual_framed_exit_is_published_once_before_detach_ack() {
     let mut stream = Stream::start();
     stream.send(Report::Exited {
         wait_status: 7 << 8,
+        survivors: Vec::new(),
     });
     assert_eq!(
         stream
@@ -311,6 +313,7 @@ fn actual_framed_exit_is_published_once_before_detach_ack() {
     );
     stream.send(Report::Exited {
         wait_status: 7 << 8,
+        survivors: Vec::new(),
     });
     stream.send(Report::Detached);
     assert_eq!(

@@ -1593,27 +1593,36 @@ pub(super) fn process_admitted_request(
                 ));
             }
             // A pane can record its root's exit before terminal cleanup is
-            // confirmed. Recheck that exact result before touching its actor.
-            if let Err(detail) = handle.confirm_retained_cleanup(close.deadline) {
-                return Ok((
-                    ServerResponse::TerminalCloseChecked {
-                        terminal_id: session.id,
-                        outcome: crate::terminal_ipc::TerminalCloseResult::Unknown(detail),
-                    },
-                    Vec::new(),
-                    false,
-                ));
+            // confirmed (for example, redirected-I/O jobs outliving PTY EOF).
+            // Recheck or actively stop proved lingering jobs before touching
+            // its paired actor; a status-less exit (`!reported_end`) stays
+            // strictly read-only per `observed_exit_without_status`.
+            let outcome = if reported_end {
+                handle.close_retained_cleanup(allow_active, close.deadline)
+            } else {
+                match handle.confirm_retained_cleanup(close.deadline) {
+                    Ok(()) => crate::terminal_ipc::TerminalCloseResult::Closed,
+                    Err(detail) => crate::terminal_ipc::TerminalCloseResult::Unknown(detail),
+                }
+            };
+            match &outcome {
+                crate::terminal_ipc::TerminalCloseResult::Closed => {
+                    if let Some(paired) = paired {
+                        super::super::chat::close_terminal_actor(host, session.id, &paired)?;
+                    }
+                    handle.shutdown().map_err(send_error)?;
+                    host.close_terminal_attention(session.id, Some(&handle));
+                    finish_terminal_close(host, close)?;
+                }
+                crate::terminal_ipc::TerminalCloseResult::Active => {
+                    withdraw_terminal_close(host, close);
+                }
+                crate::terminal_ipc::TerminalCloseResult::Unknown(_) => {}
             }
-            if let Some(paired) = paired {
-                super::super::chat::close_terminal_actor(host, session.id, &paired)?;
-            }
-            handle.shutdown().map_err(send_error)?;
-            host.close_terminal_attention(session.id, Some(&handle));
-            finish_terminal_close(host, close)?;
             Ok((
                 ServerResponse::TerminalCloseChecked {
                     terminal_id: session.id,
-                    outcome: crate::terminal_ipc::TerminalCloseResult::Closed,
+                    outcome,
                 },
                 Vec::new(),
                 false,
