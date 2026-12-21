@@ -415,7 +415,7 @@ async fn open_system_url_tracked(url: Url) -> Result<Opened, OpenFailure> {
     }
     let portal_result = async {
         let request = ashpd::desktop::open_uri::OpenFileRequest::default()
-            .send_uri(&url)
+            .send_uri(&ashpd::Uri::parse(url.as_str())?)
             .await?;
         request.response()
     }
@@ -554,7 +554,8 @@ async fn fallback_from_portal(
     let may_have_opened = match error {
         ashpd::Error::Response(_)
         | ashpd::Error::PortalNotFound(_)
-        | ashpd::Error::RequiresVersion(..) => false,
+        | ashpd::Error::RequiresVersion(..)
+        | ashpd::Error::Uri(_) => false,
         ashpd::Error::Zbus(error) | ashpd::Error::Portal(ashpd::PortalError::ZBus(error)) => {
             match error {
                 BusError::Address(_) | BusError::Connection(..) | BusError::Handshake(_) => false,
@@ -662,7 +663,13 @@ mod tests {
             .build(&("no portal",))
             .unwrap();
         let unavailable = ashpd::Error::Portal(ashpd::PortalError::ZBus(reply.into()));
-        for (portal, may_have_opened) in [(unavailable, false), (ashpd::Error::NoResponse, true)] {
+        // A link the portal's URI type rejects is never sent.
+        let unsent: ashpd::Error = ashpd::Uri::parse("").unwrap_err().into();
+        for (portal, may_have_opened) in [
+            (unavailable, false),
+            (unsent, false),
+            (ashpd::Error::NoResponse, true),
+        ] {
             let opener = tokio::process::Command::new(root.path().join("missing-opener"));
             let failure = fallback_from_portal(&url, portal, opener)
                 .await

@@ -90,7 +90,7 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libcosmic = { workspace = true, features = ["wayland", "x11"] }
 # Only Linux enables the portal's Wayland handle integration.
-ashpd = { workspace = true, features = ["tokio", "wayland"] }
+ashpd = { workspace = true, features = ["tokio", "wayland", "open_uri", "settings", "trash"] }
 
 [dev-dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }

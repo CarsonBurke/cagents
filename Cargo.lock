@@ -385,18 +385,17 @@ dependencies = [
 
 [[package]]
 name = "ashpd"
-version = "0.12.3"
+version = "0.13.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33a3c86f3fd70c0ffa500ed189abfa90b5a52398a45d5dc372fcc38ebeb7a645"
+checksum = "fb8421aaa9644a5faf26735f258b669b15f063313ef8f8e2bdb28912a1a6f111"
 dependencies = [
  "enumflags2",
  "futures-channel",
  "futures-util",
- "rand 0.9.5",
+ "getrandom 0.4.3",
  "serde",
  "serde_repr",
  "tokio",
- "url",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -1156,7 +1155,7 @@ name = "cagents-host"
 version = "0.2.19"
 dependencies = [
  "aes-gcm",
- "ashpd 0.12.3",
+ "ashpd 0.13.13",
  "base64 0.22.1",
  "blake3",
  "cagents",
@@ -1404,7 +1403,7 @@ name = "cagents-ui-kit"
 version = "0.0.0"
 dependencies = [
  "accesskit_unix",
- "ashpd 0.12.3",
+ "ashpd 0.13.13",
  "async-channel",
  "async-lsp",
  "blake3",
@@ -4616,7 +4615,7 @@ name = "libcosmic"
 version = "1.0.0"
 dependencies = [
  "apply",
- "ashpd 0.12.3",
+ "ashpd 0.13.13",
  "auto_enums",
  "build_helpers",
  "cosmic-client-toolkit",
