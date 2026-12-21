@@ -82,6 +82,34 @@ impl Binding {
         self.id.get().copied()
     }
 
+    /// The saved device ID, consulting configuration if this process has not
+    /// yet observed a binding for `profile`.
+    pub(super) fn refresh_expected(&self, profile: &Device) -> Result<Option<DeviceId>, io::Error> {
+        if let Some(expected) = self.expected() {
+            return Ok(Some(expected));
+        }
+        let config = read_configuration(&self.configuration)?;
+        let saved = config
+            .document
+            .devices
+            .into_iter()
+            .find(|saved| saved.device == *profile)
+            .ok_or_else(|| {
+                io::Error::other(
+                    "the profile changed while connecting. Reopen the device from its current profile.",
+                )
+            })?;
+        if let Some(expected) = saved.device_id {
+            let mirrored = config.bindings.bindings.get(&profile.name).copied() == Some(expected);
+            let actual = *self.id.get_or_init(|| expected);
+            if actual == expected && mirrored {
+                self.mirrored.store(true, Ordering::Release);
+            }
+            return Ok(Some(actual));
+        }
+        Ok(None)
+    }
+
     pub(super) fn check(
         &self,
         profile: &Device,
@@ -1015,6 +1043,56 @@ pub(super) mod tests {
                 assert_eq!(resolve_local_device_id().unwrap(), Some(id));
             },
         );
+    }
+
+    #[test]
+    fn refresh_expected_observes_bindings_written_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let configuration = dir.path().join("devices.json");
+        let saved = profile("fw16");
+        super::super::save_to_path(&configuration, saved.clone()).unwrap();
+
+        let binding = Binding::new(configuration.clone(), None);
+        assert_eq!(binding.refresh_expected(&saved).unwrap(), None);
+        assert_eq!(binding.expected(), None);
+
+        let bound_id = DeviceId(Uuid::new_v4());
+        let mut devices = read_devices(&configuration).unwrap();
+        devices[0].device_id = Some(bound_id);
+        super::super::write_devices(&configuration, devices).unwrap();
+
+        assert_eq!(binding.refresh_expected(&saved).unwrap(), Some(bound_id));
+        assert_eq!(binding.expected(), Some(bound_id));
+
+        // Once cached in memory, refresh returns the bound ID without needing disk.
+        fs::remove_file(&configuration).unwrap();
+        assert_eq!(binding.refresh_expected(&saved).unwrap(), Some(bound_id));
+
+        // An unbound profile whose configuration is unreadable or changed fails refresh.
+        let missing = Binding::new(configuration, None);
+        assert!(missing.refresh_expected(&saved).is_err());
+
+        // A binding mirrored only in device-bindings.json (when devices.json
+        // omits device_id) is also observed on refresh.
+        let sidecar_dir = tempfile::tempdir().unwrap();
+        let sidecar_config = sidecar_dir.path().join("devices.json");
+        let sidecar_profile = profile("sidecar");
+        super::super::save_to_path(&sidecar_config, sidecar_profile.clone()).unwrap();
+        let sidecar_id = DeviceId(Uuid::new_v4());
+        fs::write(
+            sidecar_dir.path().join("device-bindings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "bindings": { "sidecar": sidecar_id }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sidecar_binding = Binding::new(sidecar_config, None);
+        assert_eq!(
+            sidecar_binding.refresh_expected(&sidecar_profile).unwrap(),
+            Some(sidecar_id)
+        );
+        assert_eq!(sidecar_binding.expected(), Some(sidecar_id));
     }
 
     #[cfg(feature = "host")]
