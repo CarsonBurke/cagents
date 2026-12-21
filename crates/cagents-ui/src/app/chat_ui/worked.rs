@@ -21,23 +21,6 @@ impl Runtime {
         turn.fold.as_ref().filter(|fold| !self.fold_open(fold))
     }
 
-    /// Whether the item at `index` of `turn` is out of view under its closed
-    /// fold: anything but its prompt and its answer.
-    pub(super) fn folded_away(&self, turn: &turn::Turn, index: usize) -> bool {
-        let Some(fold) = self.closed_fold(turn) else {
-            return false;
-        };
-        // The exchange's prompt stays, and what other agents sent folds.
-        if turn.prompt.contains(&index) {
-            return fold.line.is_none();
-        }
-        !fold.answer.is_some_and(|answer| {
-            turn.prose
-                .get(answer..)
-                .is_some_and(|shown| shown.iter().any(|placed| placed.index == index))
-        })
-    }
-
     /// Whether `turn` draws its prompt: it has one, and it is not another
     /// agent's message folded with the work.
     pub(super) fn prompt_shown(&self, turn: &turn::Turn) -> bool {
@@ -52,16 +35,9 @@ impl Runtime {
         &'t self,
         turn: &'t turn::Turn,
     ) -> impl Iterator<Item = usize> + 't {
-        turn.prompt
-            .iter()
-            .copied()
-            .chain(
-                turn.steps
-                    .iter()
-                    .chain(&turn.prose)
-                    .map(|placed| placed.index),
-            )
-            .filter(|&index| self.folded_away(turn, index))
+        self.closed_fold(turn)
+            .into_iter()
+            .flat_map(move |fold| foldable_items(fold, turn))
     }
 
     /// Opens or closes the fold keyed `key`, as the reader chose.
@@ -142,6 +118,38 @@ impl Runtime {
             Some(Action::ToggleFold(self.target, fold.key.clone())),
         )
     }
+}
+
+/// Whether the item at `index` of `turn` goes out of view while `fold`, the
+/// fold `turn` belongs to, is closed: anything but its prompt and its answer.
+fn hidden_by(fold: &turn::Fold, turn: &turn::Turn, index: usize) -> bool {
+    // The exchange's prompt stays, and what other agents sent folds.
+    if turn.prompt.contains(&index) {
+        return fold.line.is_none();
+    }
+    !fold.answer.is_some_and(|answer| {
+        turn.prose
+            .get(answer..)
+            .is_some_and(|shown| shown.iter().any(|placed| placed.index == index))
+    })
+}
+
+/// The items of `turn` that `fold`, the fold it belongs to, holds out of
+/// view while closed, whether or not it is closed now.
+pub(super) fn foldable_items<'t>(
+    fold: &'t turn::Fold,
+    turn: &'t turn::Turn,
+) -> impl Iterator<Item = usize> + 't {
+    turn.prompt
+        .iter()
+        .copied()
+        .chain(
+            turn.steps
+                .iter()
+                .chain(&turn.prose)
+                .map(|placed| placed.index),
+        )
+        .filter(move |&index| hidden_by(fold, turn, index))
 }
 
 /// How long the work under a fold took, as its line starts: "Worked for

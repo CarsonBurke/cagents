@@ -1933,6 +1933,7 @@ impl Cagents {
             }
             Action::CloseFind(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.keep_find_place();
                     runtime.find_navigation.cancel_all();
                     runtime.restore_find_disclosures();
                     runtime.find = None;

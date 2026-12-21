@@ -1093,19 +1093,18 @@ impl Runtime {
             .any(|(plan, &in_group)| in_group && steps.contains(plan.id.as_str()))
     }
 
-    /// The key of the closed fold a match among `plans` lies under, in the
-    /// group `key` names.
-    fn fold_holding_match(
+    /// The fold a match among `plans` lies under, in the group `key` names:
+    /// one that holds it out of view while closed, open or not.
+    fn fold_over_match(
         &self,
         key: &str,
         plans: &[ItemPlan],
         in_group: &[bool],
-    ) -> Option<String> {
+    ) -> Option<&turn::Fold> {
         let turn = self.turns.iter().find(|turn| turn.key == key)?;
-        let fold = self.closed_fold(turn)?;
+        let fold = turn.fold.as_ref()?;
         let items = &self.snapshot.items;
-        let folded = self
-            .folded_items(turn)
+        let folded = worked::foldable_items(fold, turn)
             .filter_map(|index| items.get(index))
             .map(|item| item.id.as_str())
             .collect::<HashSet<_>>();
@@ -1113,10 +1112,11 @@ impl Runtime {
             .iter()
             .zip(in_group)
             .any(|(plan, &in_group)| in_group && folded.contains(plan.id.as_str()))
-            .then(|| fold.key.clone())
+            .then_some(fold)
     }
 
-    pub(super) fn apply_find_plan(&mut self, key: &str) {
+    /// The current match's plans, and which of them lie in its group.
+    fn current_plans(&self, key: &str) -> (Arc<[ItemPlan]>, Vec<bool>) {
         let plans = self
             .find_navigation
             .raw
@@ -1125,12 +1125,47 @@ impl Runtime {
             .and_then(|result| result.groups.iter().find(|(group, _)| group == key))
             .map(|(_, plans)| plans.clone())
             .unwrap_or_default();
-        let child = self.selected_subagent.clone();
         let stamped = stamped_group(self, key);
-        let in_group: Vec<bool> = plans
+        let in_group = plans
             .iter()
             .map(|plan| plan_in_group(stamped, plan))
             .collect();
+        (plans, in_group)
+    }
+
+    /// Keeps the reader where they landed as the search ends: the strip and
+    /// the fold this search opened on the current match stay open, now as
+    /// the reader's own choice, so closing them neither takes the match out
+    /// of view nor moves its place to the line standing for them. What the
+    /// search opened elsewhere, and what it opened within that match's own
+    /// row, closes again with the rest; the row stays where it was.
+    pub(super) fn keep_find_place(&mut self) {
+        if self.selected_subagent.is_some() {
+            return;
+        }
+        let Some(key) = self
+            .find_matches
+            .get_index(self.find_index)
+            .filter(|&key| self.turns.iter().any(|turn| &turn.key == key))
+            .cloned()
+        else {
+            return;
+        };
+        let (plans, in_group) = self.current_plans(&key);
+        if self.strip_holds_match(&key, &plans, &in_group) {
+            self.find_disclosure.manual_turn(&key);
+        }
+        if let Some(fold) = self
+            .fold_over_match(&key, &plans, &in_group)
+            .map(|fold| fold.key.clone())
+        {
+            self.find_disclosure.manual_turn(&fold);
+        }
+    }
+
+    pub(super) fn apply_find_plan(&mut self, key: &str) {
+        let (plans, in_group) = self.current_plans(key);
+        let child = self.selected_subagent.clone();
         // The group's strip opens on a match among its steps, not on one in
         // the prose or the agents' rows drawn outside it.
         if child.is_none() && self.strip_holds_match(key, &plans, &in_group) {
@@ -1139,7 +1174,10 @@ impl Runtime {
         // A match under a finished exchange's closed fold opens it, for this
         // search only, as a closed strip opens.
         if child.is_none()
-            && let Some(fold) = self.fold_holding_match(key, &plans, &in_group)
+            && let Some(fold) = self
+                .fold_over_match(key, &plans, &in_group)
+                .filter(|fold| !self.fold_open(fold))
+                .map(|fold| fold.key.clone())
         {
             self.find_disclosure.turn(&fold, &mut self.opened);
         }
