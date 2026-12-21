@@ -1080,10 +1080,19 @@ The `transcript` lane checks the chat pane's rendering leaves with
 uses that same narrow check after running the selected tests.
 
 The sentinel also runs the
-`check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks with
-`--lib --bins`. These cross-check the Apple Silicon libraries and executables
-using the same persistent worktree cache. A compile failure or workspace
-warning in any of those lanes is reported on the same issue.
+`check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks twice.
+The `macos-cli`, `macos-host` and `macos-ui` lanes pass `--lib --bins`, which
+cross-checks the Apple Silicon libraries and executables as they ship. The
+`macos-cli-tests`, `macos-host-tests` and `macos-ui-tests` lanes pass
+`--all-targets`. Nothing here can link or run those tests, but type-checking
+them is the only build of their `cfg(target_os = "macos")` code, which every
+Linux lane leaves out (#8729). Test targets turn on their dev-dependencies'
+features, such as the shared library's `test-support`, for the whole
+invocation, so the first check is still needed: it catches a warning in code
+that only those features use. All six use the same persistent worktree cache,
+and a compile failure or workspace warning in any of them is reported on the
+same issue. A Darwin lane is bisected only from a passing commit that ran it,
+so a lane the sentinel adds is not bisected until a commit passes it.
 After them an `isolation` lane runs the
 commit's `scripts/check-lane-isolation`, which compiles nothing; it fails like a lane and is bisected like one,
 but a commit that fails only it still compiled, so it is built for evidence and

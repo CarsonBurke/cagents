@@ -252,18 +252,20 @@ with open({str(self.prunes)!r}, 'a') as out:
     def recorded(self):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
-    def test_macos_checks_report_a_compile_failure_and_bisect_from_a_verified_baseline(self):
+    def test_macos_checks_report_a_test_compile_failure_and_bisect_from_a_verified_baseline(self):
         self.tick()
-        # The saved baseline comes from before macOS checks were enabled.
+        # A state from before the sentinel named its Darwin lanes says only
+        # that all of them ran: the three shipped lanes, not the test lanes.
         state_path = self.state / "state.json"
         state = json.loads(state_path.read_text())
         self.assertEqual(state["last_good"], self.first)
         self.assertFalse(state.get("last_good_macos"))
-        state.pop("last_good_macos", None)
+        state["last_good_macos"] = True
         state_path.write_text(json.dumps(state))
 
         (self.origin / "scripts/check-macos").touch()
         self.commit("macOS tasks available")
+        (self.origin / "broken-macos-ui-tests").touch()
         broken = self.commit("Apple Silicon compile failure", broken="macos-ui")
         mise = self.bin / "mise"
         mise.write_text('''#!/usr/bin/python3
@@ -274,10 +276,12 @@ task = sys.argv[4]
 assert task in (
     'check:macos:cli', 'check:macos:host', 'check:macos:ui'
 ), sys.argv
-assert sys.argv[5:] == ['--', '--lib', '--bins', '--message-format', 'json'], sys.argv
+targets = sys.argv[5:]
+assert targets in (['--', '--lib', '--bins', '--message-format', 'json'],
+                   ['--', '--all-targets', '--message-format', 'json']), sys.argv
 assert Path.cwd() == Path(os.environ['SENTINEL_WORKTREE'])
 sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-lane = task.removeprefix('check:').replace(':', '-')
+lane = task.removeprefix('check:').replace(':', '-') + ('-tests' if '--all-targets' in targets else '')
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps([sha, lane, sys.argv[1:], os.environ.get('CAGENTS_BUILD_REMOTE')]) + '\\n')
 if Path('broken-' + lane).exists():
@@ -300,30 +304,37 @@ if Path('warning-' + lane).exists():
         tick()
         macos = [entry for entry in self.recorded() if entry[0] == broken and entry[1].startswith("macos-")]
         self.assertEqual([(lane, remote) for _, lane, _, remote in macos],
-                         [("macos-cli", "fw16"), ("macos-host", "fw16"), ("macos-ui", "fw16")])
+                         [(lane, "fw16") for lane in ("macos-cli", "macos-host", "macos-ui", "macos-cli-tests",
+                                                      "macos-host-tests", "macos-ui-tests")])
         body = (self.state / "issue.md").read_text()
         self.assertIn("macos-ui: exit 101", body)
+        self.assertIn("macos-ui-tests: exit 101", body)
         self.assertIn("Apple Silicon type error", body)
         self.assertTrue(any(entry[:4] == ["issue", "create", "--title", sentinel.TITLE]
                             for entry in self.recorded()))
-        self.assertFalse(any(entry[:2] == ["issue", "comment"] for entry in self.recorded()))
+        # Only the lane the baseline passed is bisected.
+        comments = [entry[4] for entry in self.recorded() if entry[:2] == ["issue", "comment"]]
+        self.assertEqual(len(comments), 1)
+        self.assertIn(f"- `{broken}` (Apple Silicon compile failure): macos-ui\n", comments[0])
+        self.assertNotIn("macos-ui-tests", comments[0])
         self.assertEqual(json.loads(state_path.read_text())["compiled"], self.first)
 
         (self.origin / "broken-macos-ui").unlink()
+        (self.origin / "broken-macos-ui-tests").unlink()
         fixed = self.commit("restore macOS compatibility")
         tick()
         state = json.loads(state_path.read_text())
         self.assertEqual(state["last_good"], fixed)
-        self.assertTrue(state["last_good_macos"])
+        self.assertEqual(state["last_good_macos"], list(sentinel.MACOS_CHECKS))
         self.commit("compatible merge")
-        regression = self.commit("warn on macOS", warning="macos-ui")
+        regression = self.commit("warn on macOS", warning="macos-ui-tests")
         self.commit("later merge")
         tick()
         body = (self.state / "issue.md").read_text()
-        self.assertIn("macos-ui: exit 0, 1 warning", body)
+        self.assertIn("macos-ui-tests: exit 0, 1 warning", body)
         self.assertIn("unused on Apple Silicon", body)
         self.assertTrue(any(entry[:3] == ["issue", "comment", "42"]
-                            and f"- `{regression}` (warn on macOS): macos-ui" in entry[4]
+                            and f"- `{regression}` (warn on macOS): macos-ui-tests" in entry[4]
                             for entry in self.recorded()))
 
     def test_every_lane_of_the_newest_commit_without_noop_rebuilds(self):
