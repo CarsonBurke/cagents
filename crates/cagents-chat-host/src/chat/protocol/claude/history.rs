@@ -928,6 +928,10 @@ impl History {
     /// and later `TaskUpdate` calls still find them. Uses `result_calls` for
     /// branch-local, rewrite-safe correlation without injecting unsettled
     /// calls from abandoned branches.
+    ///
+    /// The plan comes back with the tasks only when it changed after the
+    /// person's latest prompt, the turn the conversation ended in: an older
+    /// one was put away when a turn ended without touching it.
     pub(super) fn seed_plan_before(
         &mut self,
         limit: usize,
@@ -970,6 +974,7 @@ impl History {
         }
         let mut tasks = PlanTasks::default();
         let mut latest_plan = None;
+        let mut changed_at = 0;
         let mut call_cache: HashMap<u64, Value> = HashMap::new();
         for (offset, len, base) in matching.into_iter().skip(start) {
             let Some(deps) = self.result_calls.get(&offset) else {
@@ -1035,10 +1040,12 @@ impl History {
                     tasks.apply(plan_call, structured, &content_text(&block["content"]))
                 {
                     latest_plan = Some(steps);
+                    changed_at = offset;
                 }
             }
         }
-        Ok((tasks, latest_plan))
+        let current = self.latest_prompt.is_none_or(|prompt| changed_at > prompt);
+        Ok((tasks, latest_plan.filter(|_| current)))
     }
     /// A transcript records what ran, not proof of a process still running.
     /// Keep confirmed terminal outcomes; unresolved runs have ended for the

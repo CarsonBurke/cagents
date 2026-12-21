@@ -365,7 +365,7 @@ pub(super) fn create_history_for_start(
         has_earlier: false,
         unfetched: None,
     }];
-    if let Some(steps) = rollout::latest_plan_at(&path, Some(id))
+    if let Some(steps) = rollout::last_turn_plan_at(&path, Some(id))
         && !steps.is_empty()
     {
         events.push(Event::Plan { steps });

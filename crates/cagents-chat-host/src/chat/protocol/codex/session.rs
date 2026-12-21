@@ -1803,7 +1803,7 @@ impl Codex {
             && !self.is_child
             && !self.received_live_plan
             && let Some(id) = &self.thread
-            && let Some(steps) = rollout::latest_plan(&self.expected_home, id)
+            && let Some(steps) = rollout::last_turn_plan(&self.expected_home, id)
             && !steps.is_empty()
         {
             step.events.push(Event::Plan { steps });

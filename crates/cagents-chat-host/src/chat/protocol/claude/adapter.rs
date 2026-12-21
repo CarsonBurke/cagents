@@ -278,8 +278,8 @@ impl Adapter for Claude {
             let frames = history.page_for_start()?;
             let (prior_tasks, prior_plan) = history.seed_plan_before(history.offset)?;
             self.plan_tasks = prior_tasks;
-            let mut history_step = self
-                .replay_history_page(&frames)
+            let (mut history_step, last_turn) = self
+                .replay_history_turns(&frames)
                 .map_err(super::super::SetupError::Invalid)?;
             let mut calls = history.agent_addresses.iter().collect::<Vec<_>>();
             calls.sort_by_key(|(tool, _)| history.agent_tools.get(*tool));
@@ -416,17 +416,19 @@ impl Adapter for Claude {
                     background: Some(false),
                 });
             }
-            // The plan the conversation last published is the one it works
-            // to when it opens again: each to-do list replaces the last.
-            let plan = history_step
-                .events
+            // The plan pinned when the conversation opens again is the one
+            // the agent changed since the person last wrote, as each to-do
+            // list replaces the last. Live, a turn that ends without touching
+            // the plan puts it away, and every saved turn has ended; the
+            // tasks themselves are still kept for the calls that follow.
+            let plan = history_step.events[last_turn.unwrap_or(0)..]
                 .iter()
                 .rev()
                 .find_map(|event| match event {
                     Event::Plan { steps } => Some(steps.clone()),
                     _ => None,
                 })
-                .or(prior_plan);
+                .or_else(|| prior_plan.filter(|_| last_turn.is_none()));
             let (rows, mut children): (Vec<_>, Vec<_>) =
                 history_step.events.into_iter().partition(|event| {
                     matches!(

@@ -6,7 +6,7 @@
 //! fit the bounds, and published as one `History` event once the load is
 //! answered. A long conversation therefore costs a bounded buffer rather
 //! than one transcript event per chunk.
-use crate::chat::{Event, Item, ItemContent, OpeningTitle, Phase, Role};
+use crate::chat::{Event, Item, ItemContent, OpeningTitle, Phase, PlanStep, Role};
 use std::collections::{HashMap, VecDeque};
 
 /// The most replayed items kept; older ones are left out, with a note.
@@ -32,6 +32,10 @@ pub(super) struct Replay {
     /// The user's message being replayed and the images it carried, so the
     /// image list cagents appended when sending it can be read back.
     user: Option<(u64, Vec<u64>)>,
+    /// The plan the agent published since the person last wrote, which the
+    /// conversation opens with. Live, a turn that ends without touching the
+    /// plan puts it away, and every replayed turn has ended.
+    plan: Option<Vec<PlanStep>>,
 }
 
 impl Replay {
@@ -52,6 +56,9 @@ impl Replay {
                         .as_ref()
                         .is_some_and(|(ordinal, _)| self.ordinals.get(&id) == Some(ordinal));
                 self.close_user_unless(continues);
+                if role == Role::User && !continues {
+                    self.plan = None;
+                }
                 if let Some(item) = self.get_mut(&id)
                     && let ItemContent::Text { text, .. } = &mut item.content
                 {
@@ -84,6 +91,9 @@ impl Replay {
                 if !user_image {
                     self.close_user_unless(false);
                 }
+                if item.role == Role::User {
+                    self.plan = None;
+                }
                 let replaced = self.ordinals.get(&item.id).copied();
                 match replaced {
                     Some(ordinal) if ordinal >= self.first => {
@@ -108,12 +118,17 @@ impl Replay {
                 self.trim();
                 None
             }
+            Event::Plan { steps } => {
+                self.plan = Some(steps);
+                None
+            }
             other => Some(other),
         }
     }
 
-    /// The retained history, oldest first, and any title from its omitted start.
-    pub fn finish(mut self) -> (Vec<Item>, Option<OpeningTitle>) {
+    /// The retained history, oldest first, any title from its omitted
+    /// start, and the plan the conversation's last turn left.
+    pub fn finish(mut self) -> (Vec<Item>, Option<OpeningTitle>, Option<Vec<PlanStep>>) {
         self.close_user_unless(false);
         let mut items = Vec::from(self.items);
         if self.dropped {
@@ -132,7 +147,11 @@ impl Replay {
                 },
             );
         }
-        (items, self.opening_title)
+        (
+            items,
+            self.opening_title,
+            self.plan.filter(|plan| !plan.is_empty()),
+        )
     }
 
     fn get_mut(&mut self, id: &str) -> Option<&mut Item> {

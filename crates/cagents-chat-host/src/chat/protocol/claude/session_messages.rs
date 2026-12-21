@@ -229,6 +229,16 @@ impl Claude {
         &mut self,
         records: &[HistoryRecord],
     ) -> Result<Step, String> {
+        self.replay_history_turns(records).map(|(step, _)| step)
+    }
+    /// Replays `records` as [`Self::replay_history_page`] does, and says
+    /// where in its events the person's last prompt on the page begins:
+    /// the events from there on are that prompt's turn. `None` when the
+    /// page holds no prompt of theirs.
+    pub(super) fn replay_history_turns(
+        &mut self,
+        records: &[HistoryRecord],
+    ) -> Result<(Step, Option<usize>), String> {
         // An indexed page already accounts for superseded records and strips
         // `supersedes` from its frames. Validate every message before replay
         // can update correlation or overwrite cached tool bodies.
@@ -254,12 +264,16 @@ impl Claude {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mut step = Step::default();
+        let mut last_turn = None;
         for (record, message) in records.iter().zip(messages) {
             if let Some(gap) = record.gap {
                 step.events.push(Event::Item(gap_item(gap)));
                 continue;
             }
             if let Some(message) = message {
+                if actual_user_prompt(&record.frame) {
+                    last_turn = Some(step.events.len());
+                }
                 self.apply_message(message, &mut step, true, false);
             }
             step.events.extend(
@@ -269,7 +283,7 @@ impl Claude {
                     .map(|id| Event::Item(chat::stopped_notice(id.clone()))),
             );
         }
-        Ok(step)
+        Ok((step, last_turn))
     }
     pub(super) fn message_with_tools(
         &mut self,
