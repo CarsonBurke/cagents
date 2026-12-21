@@ -52,6 +52,40 @@ impl Cagents {
         })
     }
 
+    /// Collects all open, non-ended, not-yet-attached terminal sources on the
+    /// same device as `card` so one read-only inventory and lineage pass covers
+    /// every saved terminal pane in the window.
+    pub(super) fn recovery_sources_for_card(
+        &self,
+        card: CardId,
+        primary: &TerminalSession,
+    ) -> Vec<TerminalSession> {
+        let device = self.card_device(card);
+        let mut sources = vec![primary.clone()];
+        let mut seen: HashMap<TerminalId, Vec<usize>> = HashMap::new();
+        seen.insert(primary.id, vec![0]);
+        for state in &self.durable.cards {
+            if state.id == card || !state.existence.is_open() {
+                continue;
+            }
+            let CardKind::Terminal(session) = &state.kind else {
+                continue;
+            };
+            if terminal_ended(session)
+                || matches!(self.cards.get(&state.id), Some(CardRuntime::Terminal(_)))
+                || self.card_device(state.id) != device
+            {
+                continue;
+            }
+            let entry = seen.entry(session.id).or_default();
+            if !entry.iter().any(|&index| sources[index] == *session) {
+                entry.push(sources.len());
+                sources.push(session.clone());
+            }
+        }
+        sources
+    }
+
     pub(super) fn start_terminal(
         &self,
         card: CardId,
@@ -83,12 +117,22 @@ impl Cagents {
             // A recovered pane can still attach to its exact issued owner.
             _ => None,
         };
+        // Explicit user open/retry must never reuse an earlier cached inventory.
+        if intent != TerminalStartIntent::Background {
+            self.recovery_inventory.invalidate();
+        }
         // Recovery can replace the identity this start ends up with, so
         // adoption has to know a start is outstanding before the task runs.
         self.begin_terminal_start(card);
         tracing::debug!(target: "cagents::pane_open", stage = "start_dispatched", ?card);
         let config = self.terminal_config(visible);
         let sender = self.terminal_adoption.wake_tx.clone();
+        let inventory = self.recovery_inventory.clone();
+        let window_sources = if intent == TerminalStartIntent::Background {
+            self.recovery_sources_for_card(card, &session)
+        } else {
+            Vec::new()
+        };
         // The card's own device, resolved here where the card is known. One
         // that isn't connected fails the start rather than reaching another.
         let endpoint = match self.card_endpoint(card) {
@@ -126,19 +170,30 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let Some(admission) = admission else {
-                    return attach_initial_terminal(endpoint, card, session, sender)
-                        .map_err(RestoredAttachError::into_reason);
+                    return if intent == TerminalStartIntent::Background {
+                        attach_initial_terminal_batched(
+                            endpoint,
+                            card,
+                            session,
+                            sender,
+                            &inventory,
+                            &window_sources,
+                        )
+                    } else {
+                        attach_initial_terminal(endpoint, card, session, sender)
+                    }
+                    .map_err(RestoredAttachError::into_reason);
                 };
                 let mut created = false;
                 let mut save_failure = None;
                 let (recovered, mode) = if route == TerminalStartRoute::Shared {
-                    let crate::terminal::ReadyDaemon { socket, mut client } =
-                        crate::terminal::connect_ready_daemon_at(
-                            endpoint,
-                            crate::notifications::Application::Cagents,
-                        )
-                        .map_err(|error| error.to_string())?;
-                    let hosted = if let Some(reservation) = reservation {
+                    if let Some(reservation) = reservation {
+                        let crate::terminal::ReadyDaemon { socket, mut client } =
+                            crate::terminal::connect_ready_daemon_at(
+                                endpoint,
+                                crate::notifications::Application::Cagents,
+                            )
+                            .map_err(|error| error.to_string())?;
                         let (hosted, failure) = terminal_save::complete(
                             &admission,
                             endpoint,
@@ -149,17 +204,28 @@ impl Cagents {
                         )?;
                         save_failure = failure;
                         created = save_failure.is_none();
-                        Some(hosted)
+                        shared_terminal_attachment(hosted.session, client.proof().clone(), socket)
+                    } else if intent == TerminalStartIntent::Background {
+                        hosted_shared_terminal_batched(
+                            endpoint,
+                            &session,
+                            &inventory,
+                            &window_sources,
+                        )
+                        .map_err(RestoredAttachError::into_reason)?
                     } else {
+                        let crate::terminal::ReadyDaemon { socket, mut client } =
+                            crate::terminal::connect_ready_daemon_at(
+                                endpoint,
+                                crate::notifications::Application::Cagents,
+                            )
+                            .map_err(|error| error.to_string())?;
                         // Name what the daemon shows about a terminal it no
                         // longer lists, rather than a reconnect it can't make.
-                        Some(daemon_recovery::hosted_proving_absence(
-                            &session,
-                            &mut client,
-                        )?)
-                    };
-                    let hosted = hosted.ok_or(SHARED_TERMINAL_DISCONNECTED)?;
-                    shared_terminal_attachment(hosted.session, client.proof().clone(), socket)
+                        let hosted =
+                            daemon_recovery::hosted_proving_absence(&session, &mut client)?;
+                        shared_terminal_attachment(hosted.session, client.proof().clone(), socket)
+                    }
                 } else if route == TerminalStartRoute::Device {
                     let requested = intent != TerminalStartIntent::Background;
                     recover_device_terminal(
@@ -227,22 +293,29 @@ impl Cagents {
             .initial_panes
             .existing_only(card, session.id);
         let endpoint = self.card_endpoint(card);
+        let inventory = self.recovery_inventory.clone();
+        let window_sources = self.recovery_sources_for_card(card, &session);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let endpoint = endpoint.map_err(|error| error.to_string())?;
                 if existing_only {
-                    return attach_initial_terminal(endpoint, card, session, sender)
-                        .map(RestoredAgentAttachment::attached);
-                }
-                let connect = || {
-                    crate::terminal::connect_ready_daemon_at(
+                    return attach_initial_terminal_batched(
                         endpoint,
-                        crate::notifications::Application::Cagents,
+                        card,
+                        session,
+                        sender,
+                        &inventory,
+                        &window_sources,
                     )
-                    .map_err(|error| error.to_string())
-                };
-                let Some((recovered, mode)) =
-                    restored_attachment(endpoint, shared, session.clone(), connect)?
+                    .map(RestoredAgentAttachment::attached);
+                }
+                let Some((recovered, mode)) = restored_attachment_batched(
+                    endpoint,
+                    shared,
+                    session.clone(),
+                    &inventory,
+                    &window_sources,
+                )?
                 else {
                     return Ok(RestoredAgentAttachment::Absent(Box::new(session)));
                 };

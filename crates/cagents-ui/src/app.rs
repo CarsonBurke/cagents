@@ -459,6 +459,8 @@ pub struct Cagents {
     workspace_resize: Option<(CardId, uuid::Uuid, CardKind, f32)>,
     held_workspace_resizes: HashMap<CardId, (uuid::Uuid, CardKind, f32)>,
     saved_terminals: saved_terminal::State,
+    /// Shared read-only inventory and control connection for window recovery.
+    recovery_inventory: daemon_recovery::RecoveryInventory,
     /// The shared sidebar model as this window last saw it.
     shared_views: shared_views::State,
     workspace_model: workspace_model_sync::WindowModel,
@@ -1539,6 +1541,7 @@ impl Application for Cagents {
             workspace_resize: None,
             held_workspace_resizes: HashMap::new(),
             saved_terminals: saved_terminal::State::default(),
+            recovery_inventory: daemon_recovery::RecoveryInventory::default(),
             shared_views,
             workspace_model: Default::default(),
             browser_agents,

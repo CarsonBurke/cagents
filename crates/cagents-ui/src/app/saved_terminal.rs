@@ -10,6 +10,12 @@ pub(super) struct State {
     active: Option<uuid::Uuid>,
 }
 
+impl State {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
 struct Waiting {
     card: CardId,
     request: uuid::Uuid,
@@ -456,6 +462,12 @@ impl Cagents {
         // Capture caller scope and selected local endpoint before deferring.
         // A scoped caller cannot fall through to the ordinary User attachment.
         let sender = self.terminal_adoption.wake_tx.clone();
+        let inventory = self.recovery_inventory.clone();
+        let window_sources = if authority.token().is_none() {
+            self.recovery_sources_for_card(card, &source)
+        } else {
+            Vec::new()
+        };
         self.begin_terminal_start(card);
         self.saved_terminals.outstanding.insert(request, card);
         cosmic::task::future(async move {
@@ -485,17 +497,44 @@ impl Cagents {
                     }
                     let socket =
                         socket?.ok_or("Reconnect this saved terminal on its original device")?;
+                    if relaunch {
+                        inventory.invalidate();
+                    }
                     // No ensure_daemon_ready, recovery-plan execution, attach_or_spawn,
                     // or creation fallback. An unavailable inventory stays uncertain.
-                    let mut client = crate::control::ControlClient::connect(&socket)
-                        .map_err(|error| error.to_string())?;
-                    let proof = client.proof().clone();
-                    let terminals = client.list().map_err(|error| error.to_string())?;
+                    let connect = || {
+                        crate::control::ControlClient::connect(&socket)
+                            .map(|client| crate::terminal::ReadyDaemon {
+                                socket: socket.clone(),
+                                client,
+                            })
+                            .map_err(|error| error.to_string())
+                    };
+                    let snapshot = inventory.snapshot_for_sources(
+                        &socket,
+                        false,
+                        &window_sources,
+                        true,
+                        connect,
+                    )?;
+                    let proof = snapshot.proof;
+                    let terminals = snapshot.terminals;
+                    let post_gate = || {
+                        inventory
+                            .admitted_snapshot(
+                                &socket,
+                                Some(&proof),
+                                false,
+                                daemon_recovery::AdmissionGate::BuildInfo,
+                                &window_sources,
+                                true,
+                                connect,
+                            )
+                            .map(|refreshed| refreshed.terminals)
+                    };
                     if let Some(session) = current_host_attachment(&source, &terminals, &proof)? {
                         if surface_attachment_allowed(&session).is_err() {
-                            client.daemon_version().map_err(|error| error.to_string())?;
-                            let refreshed =
-                                daemon_recovery::list_terminals_for_source(&mut client, &source)?;
+                            let refreshed = post_gate()?;
                             confirm_disconnected(&source, Some(&session), &refreshed, &proof)?;
                             return Ok(None);
                         }
@@ -515,10 +554,11 @@ impl Cagents {
                         .map(Some);
                     }
                     if source.continuity.live_proof().is_some() {
-                        let recovered = daemon_recovery::inspect_saved_at(
+                        let recovered = daemon_recovery::inspect_saved_with(
                             source.clone(),
                             &socket,
-                            &mut client,
+                            &inventory,
+                            &window_sources,
                         )?;
                         if recovered.expected_host.as_ref() != Some(&proof) {
                             return Err("The terminal service changed during recovery".into());
@@ -530,11 +570,7 @@ impl Cagents {
                         ) || recovered.attach_completed
                         {
                             if surface_attachment_allowed(&recovered.session).is_err() {
-                                client.daemon_version().map_err(|error| error.to_string())?;
-                                let refreshed = daemon_recovery::list_terminals_for_source(
-                                    &mut client,
-                                    &source,
-                                )?;
+                                let refreshed = post_gate()?;
                                 confirm_disconnected(
                                     &source,
                                     Some(&recovered.session),
@@ -551,9 +587,7 @@ impl Cagents {
                         // support exact Attach, but must not prove absence.
                         // Confirm admission readiness on the same proof-pinned
                         // client while the existing recovery lease is held.
-                        client.daemon_version().map_err(|error| error.to_string())?;
-                        let refreshed =
-                            daemon_recovery::list_terminals_for_source(&mut client, &source)?;
+                        let refreshed = post_gate()?;
                         confirm_disconnected(&source, None, &refreshed, &proof)?;
                         // This is an unused, normally authorized replay plan.
                         // Retain the ORIGINAL descriptor, never its derived ID,
@@ -562,10 +596,7 @@ impl Cagents {
                         drop(recovered);
                         return Ok(None);
                     }
-                    let selected = inspect_inventory(&source, &terminals, &proof, || {
-                        client.daemon_version().map_err(|error| error.to_string())?;
-                        daemon_recovery::list_terminals_for_source(&mut client, &source)
-                    })?;
+                    let selected = inspect_inventory(&source, &terminals, &proof, post_gate)?;
                     let Some(session) = selected else {
                         return Ok(None);
                     };
@@ -656,7 +687,10 @@ impl Cagents {
                 return Task::none();
             }
             return match command {
-                Command::Reconnect if !pending => self.inspect_saved_terminal(card),
+                Command::Reconnect if !pending => {
+                    self.recovery_inventory.invalidate();
+                    self.inspect_saved_terminal(card)
+                }
                 // As its disabled button says, a relaunch recovery refuses
                 // starts nothing, even from a click queued before it was.
                 Command::Relaunch
@@ -665,6 +699,7 @@ impl Cagents {
                         && relaunch_available
                         && super::terminal_relaunch_plan(&source).is_ok() =>
                 {
+                    self.recovery_inventory.invalidate();
                     self.inspect_saved_terminal_for(card, true)
                 }
                 Command::CopyDetails => {
@@ -798,6 +833,9 @@ impl Cagents {
             })
             .map(|(card, _)| *card)
             .collect::<Vec<_>>();
+        if !cards.is_empty() {
+            self.recovery_inventory.invalidate();
+        }
         cards
             .into_iter()
             .map(|card| self.inspect_saved_terminal(card))

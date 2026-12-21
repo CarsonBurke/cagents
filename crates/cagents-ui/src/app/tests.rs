@@ -14335,6 +14335,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         workspace_resize: None,
         held_workspace_resizes: HashMap::new(),
         saved_terminals: saved_terminal::State::default(),
+        recovery_inventory: daemon_recovery::RecoveryInventory::default(),
         shared_views: shared_views::State::default(),
         workspace_model: Default::default(),
         // A fixture's model is complete as it stands: its browser panes are
