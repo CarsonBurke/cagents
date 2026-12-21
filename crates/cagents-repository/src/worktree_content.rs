@@ -18,7 +18,7 @@
 //! them, with ignored directories collapsed. Its token binds the content it
 //! judged, so the daemon can refuse a removal when anything changed after the
 //! user saw the plan; changes inside a collapsed ignored directory are not
-//! bound, nor are the contents of nested repositories. Removal also drops the
+//! bound. Removal also drops the
 //! worktree's admin directory: its HEAD reflog, so commits reachable only from
 //! it, such as those a `reset --hard` left behind, are not judged; and its
 //! `config.worktree` and sparse-checkout patterns.
@@ -103,7 +103,7 @@ pub enum Verdict {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum Blocker {
-    #[error("Git {version} is older than 2.40")]
+    #[error("{version} is older than Git 2.36")]
     GitTooOld { version: String },
     #[error("the repository's reference storage is unsupported")]
     RefStorage,

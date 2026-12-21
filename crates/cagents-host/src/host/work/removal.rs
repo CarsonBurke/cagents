@@ -4,10 +4,11 @@
 //! content is still what the accepted plan judged.
 mod analysis;
 mod branch;
+pub(in crate::host) mod deletion;
 
 use std::path::{Path, PathBuf};
 
-use analysis::SNAPSHOT_REFS;
+use analysis::{ContentError, SNAPSHOT_REFS};
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
@@ -86,26 +87,23 @@ impl Handle {
             WindowPolicy::AllowNone,
             |_| reservation.ensure_unoccupied(host),
             || {
-                match keep {
-                    Keep::Snapshot => {
-                        snapshot = Some(
-                            analysis::snapshot(request, &removal.token, cancellation)
-                                .map_err(|error| error.to_string())?,
-                        );
-                    }
-                    Keep::Nothing | Keep::Discard => {
-                        let again = analysis::inspect(request, cancellation)
-                            .map_err(|error| error.to_string())?;
-                        if again.token.as_deref() != Some(removal.token.as_str()) {
-                            return Err(CHANGED.into());
-                        }
-                    }
-                }
-                // A process that opened a file while the content was read
-                // could write after it; none may remain once Git starts. The
-                // reservation, not control admission, keeps sessions out, and
-                // holds off a daemon upgrade or shutdown until Git is done.
-                reservation.ensure_no_processes()
+                // The reservation, not control admission, keeps sessions out,
+                // and holds off a daemon upgrade or shutdown until Git is done.
+                reservation.read_undisturbed(|| {
+                    let save = keep == Keep::Snapshot;
+                    snapshot = confirm_content(
+                        request,
+                        &removal.token,
+                        save,
+                        snapshot.take(),
+                        cancellation,
+                    )
+                    .map_err(|error| match error {
+                        ContentError::Changed => CHANGED.into(),
+                        error => error.to_string(),
+                    })?;
+                    Ok(())
+                })
             },
             true,
             GIT_REMOVE_TIMEOUT,
@@ -113,7 +111,8 @@ impl Handle {
         if let Err(error) = removed {
             return Err(match snapshot {
                 Some(snapshot) => format!(
-                    "{error}. The worktree stays; its unsaved work is also kept in {}",
+                    "{}. Its unsaved work is also saved in {}",
+                    error.trim_end_matches('.'),
                     snapshot.refname
                 ),
                 None => error,
@@ -202,42 +201,58 @@ impl Handle {
             crate::work::ItemKey::Branch(identity) => Some(crate::work::branch_name(identity)),
             crate::work::ItemKey::Worktree(_) => item.branch.as_deref().map(Into::into),
         };
-        let merged = branch
-            .as_deref()
-            .and_then(|branch| branch.to_str())
-            .and_then(|branch| {
-                let shared = self.shared();
-                let snapshot = shared.projects.get(&item.project)?.snapshot.clone()?;
-                let head = item.head.as_ref().map(|head| head.oid.as_str());
-                snapshot
-                    .for_branch(branch, head)
-                    .filter(|pull_request| {
-                        pull_request.state.0 == "MERGED"
-                            && Some(pull_request.head_ref_oid.as_str()) == head
-                    })
-                    .map(|pull_request| {
-                        (
-                            pull_request.number,
-                            pull_request.base_ref_name.clone(),
-                            pull_request.head_ref_oid.clone(),
-                        )
-                    })
-            });
+        let (request, merged_pull_request) = self.judged_against(
+            &item.project,
+            path,
+            branch.as_deref().and_then(|branch| branch.to_str()),
+            item.head.as_ref().map(|head| head.oid.as_str()),
+        )?;
+        Ok(Subject {
+            item,
+            request,
+            merged_pull_request,
+        })
+    }
+
+    /// What the worktree at `path` is judged against, and the merged pull
+    /// request whose head is exactly `head`, whose base counts too.
+    fn judged_against(
+        &self,
+        project: &Path,
+        path: PathBuf,
+        branch: Option<&str>,
+        head: Option<&str>,
+    ) -> Result<(worktree_content::Request, Option<u64>), String> {
+        let merged = branch.and_then(|branch| {
+            let snapshot = self.shared().projects.get(project)?.snapshot.clone()?;
+            snapshot
+                .for_branch(branch, head)
+                .filter(|pull_request| {
+                    pull_request.state.0 == "MERGED"
+                        && Some(pull_request.head_ref_oid.as_str()) == head
+                })
+                .map(|pull_request| {
+                    (
+                        pull_request.number,
+                        pull_request.base_ref_name.clone(),
+                        pull_request.head_ref_oid.clone(),
+                    )
+                })
+        });
         let (merged_pull_request, targets, merged_head) = match merged {
             Some((number, base, head)) => {
                 (Some(number), remote_branches(&path, &base)?, Some(head))
             }
             None => (None, Vec::new(), None),
         };
-        Ok(Subject {
-            item,
-            request: worktree_content::Request {
+        Ok((
+            worktree_content::Request {
                 path,
                 targets,
                 merged_head,
             },
             merged_pull_request,
-        })
+        ))
     }
 
     fn fetch(&self, worktree: &Path) -> Result<(), String> {
@@ -252,6 +267,26 @@ impl Handle {
             .map(drop)
             .map_err(|error| format!("Fetching failed: {}", error.reported_detail()))
     }
+}
+
+/// Confirms under the removal's locks that the worktree still matches
+/// `token`, saving its unsaved content as it does when `save` asks, unless
+/// this removal already `taken` it: a snapshot holds what `token` binds.
+fn confirm_content(
+    request: &worktree_content::Request,
+    token: &str,
+    save: bool,
+    taken: Option<worktree_content::Snapshot>,
+    cancellation: &CancellationToken,
+) -> Result<Option<worktree_content::Snapshot>, ContentError> {
+    if save && taken.is_none() {
+        return analysis::snapshot(request, token, cancellation).map(Some);
+    }
+    let inspection = analysis::inspect_again(request, taken.as_ref(), cancellation)?;
+    if inspection.token.as_deref() != Some(token) {
+        return Err(ContentError::Changed);
+    }
+    Ok(taken)
 }
 
 fn compact_removed_view(host: &SharedHost, repository: &Path, path: &Path) -> Result<(), String> {

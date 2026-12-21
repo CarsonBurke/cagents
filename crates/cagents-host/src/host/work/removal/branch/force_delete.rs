@@ -51,12 +51,15 @@ pub(super) fn delete(
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
-            "hooks/reference-transaction",
+            "hooks",
         ]))?,
         cancel,
     )?;
     let previous = String::from_utf8(previous.stdout).map_err(|error| error.to_string())?;
-    let previous = previous.strip_suffix('\n').unwrap_or(&previous);
+    // Git won't resolve a path below a `core.hooksPath` that is no directory,
+    // such as the `/dev/null` that turns hooks off.
+    let previous =
+        Path::new(previous.strip_suffix('\n').unwrap_or(&previous)).join("reference-transaction");
     let temporary = tempfile::Builder::new()
         .prefix("cagents-branch-delete-")
         .tempdir()
