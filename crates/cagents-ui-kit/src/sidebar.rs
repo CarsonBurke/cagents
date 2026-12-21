@@ -67,7 +67,7 @@ mod project_list;
 mod rail;
 mod source_control;
 pub use source_control::{
-    MutationOperation, MutationReport, MutationReportOutcome, commit_report,
+    IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
     join_mutation_failures, mutation_report, push_report,
 };
 mod state;
@@ -2702,6 +2702,12 @@ impl MutationKind {
 }
 
 impl MutationKind {
+    /// Whether stage and unstage clicks can wait behind it: it leaves the
+    /// rows they were made on as they are.
+    pub fn queues_index_changes(self) -> bool {
+        matches!(self, Self::Stage | Self::Unstage | Self::Push)
+    }
+
     /// Whether it runs the repository's hooks or waits on a remote, so that
     /// it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
@@ -3001,6 +3007,18 @@ struct CommitDraft {
     /// draft adopted it, with the revision it was adopted at. A draft still
     /// at that revision is Git's text rather than the user's.
     adopted: Option<(String, u64)>,
+    /// The last commit's message, read for this draft to amend it.
+    amended: Option<AmendedMessage>,
+}
+
+/// The message of the commit an amending draft replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AmendedMessage {
+    /// The commit it was asked of.
+    head: String,
+    /// The revision the draft took it at: a draft still there holds Git's
+    /// text rather than the user's. `None` until the message has been read.
+    revision: Option<u64>,
 }
 
 /// The exact ordered roots the projection owns, borrowed on a cache hit.
@@ -4061,6 +4079,13 @@ pub enum SidebarAction {
     CommitEditorAction {
         key: ActiveWorktreeKey,
         action: cosmic::iced::widget::text_editor::Action,
+    },
+    /// The message of `head`, the last commit, read for a draft that amends
+    /// it.
+    AmendedMessageRead {
+        key: ActiveWorktreeKey,
+        head: String,
+        message: String,
     },
     AmendChanged {
         key: ActiveWorktreeKey,

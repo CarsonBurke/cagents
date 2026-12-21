@@ -64,7 +64,10 @@ impl Cagents {
         }
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
-                promoted.resume_mutation(self.running_mutation(&key.canonical_path));
+                show_mutation_in(
+                    self.source_control_mutations.get(&key.canonical_path),
+                    &mut promoted,
+                );
                 self.sidebar_model.source_control = Some(promoted);
                 if needs_reload {
                     self.source_control_snapshot_task(key)
@@ -77,7 +80,10 @@ impl Cagents {
                 } else {
                     SourceControlModel::loading(key.clone())
                 };
-                source.resume_mutation(self.running_mutation(&key.canonical_path));
+                show_mutation_in(
+                    self.source_control_mutations.get(&key.canonical_path),
+                    &mut source,
+                );
                 self.sidebar_model.source_control = Some(source);
                 self.source_control_snapshot_task(key)
             };
@@ -729,6 +735,60 @@ impl Cagents {
         })
     }
 
+    /// Reads the last commit's message for a draft that is to amend it and
+    /// has none of its own.
+    pub(super) fn load_amended_message(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
+        let source = match self.sidebar_model.source_control.as_ref() {
+            Some(source) if source.key == *key => source,
+            _ => match self.inspector_sources.entries.get(key) {
+                Some(entry) => &entry.model,
+                None => return Task::none(),
+            },
+        };
+        let Some(head) = self.sidebar_state.wants_amended_message(source) else {
+            return Task::none();
+        };
+        let Ok(oid) = crate::repository::Oid::parse_object(&head) else {
+            return Task::none();
+        };
+        let key = key.clone();
+        let request = HistoryRequest {
+            worktree: key.canonical_path.clone(),
+            revision: HistoryRevision::Object { oid },
+            page: 0,
+            path: None,
+        };
+        cosmic::task::future(async move {
+            let commits = tokio::task::spawn_blocking(move || {
+                cagents_source_control::answer_repository(
+                    RepositoryRequest::History(request),
+                    &CancellationToken::default(),
+                )?
+                .into_history()
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the message of the commit to amend");
+                Vec::new()
+            });
+            // Without it the box stays empty, for the user to write in.
+            let message = commits.into_iter().next().map(|commit| {
+                if commit.body.is_empty() {
+                    commit.subject
+                } else {
+                    format!("{}\n\n{}", commit.subject, commit.body)
+                }
+            });
+            Message::Sidebar(SidebarAction::AmendedMessageRead {
+                key,
+                head,
+                message: message.unwrap_or_default(),
+            })
+        })
+    }
+
     /// Starts one mutation against the bound worktree.
     ///
     /// Refused outright when the panel has moved on or a command is already
@@ -764,12 +824,13 @@ impl Cagents {
                 commit_revision,
                 cancellation: CancellationToken::default(),
                 wait: sidebar::MutationWait::Brief,
+                queue: IndexQueue::default(),
             },
         );
         if let Some(source) = self.source_control_model_mut(key) {
             source.set_error(None);
-            source.set_mutation(Some(kind));
         }
+        self.show_mutation(&key.canonical_path);
         // Their comparisons are stale until the completion refreshes them.
         for runtime in self.cards.values_mut() {
             if let CardRuntime::Repository(runtime) = runtime
@@ -833,23 +894,10 @@ impl Cagents {
         })
     }
 
-    /// The mutation running in `worktree`, as its panels show it.
-    pub(super) fn running_mutation(
-        &self,
-        worktree: &Path,
-    ) -> Option<(MutationKind, sidebar::MutationWait)> {
-        self.source_control_mutations
-            .get(worktree)
-            .map(|mutation| (mutation.kind, mutation.wait))
-    }
-
-    /// Shows how the mutation in `key`'s worktree keeps the user waiting, in
-    /// every panel on that worktree.
-    fn set_mutation_wait(&mut self, key: &ActiveWorktreeKey, wait: sidebar::MutationWait) {
-        let Some(mutation) = self.source_control_mutations.get_mut(&key.canonical_path) else {
-            return;
-        };
-        mutation.wait = wait;
+    /// Shows the mutation running in `worktree`, or that none is, in every
+    /// panel on it.
+    pub(super) fn show_mutation(&mut self, worktree: &Path) {
+        let running = self.source_control_mutations.get(worktree);
         for source in self
             .sidebar_model
             .source_control
@@ -860,10 +908,17 @@ impl Cagents {
                     .values_mut()
                     .map(|entry| &mut entry.model),
             )
-            .filter(|source| source.key.canonical_path == key.canonical_path)
+            .filter(|source| source.key.canonical_path == worktree)
         {
-            source.set_mutation_wait(wait);
+            show_mutation_in(running, source);
         }
+    }
+
+    fn set_mutation_wait(&mut self, key: &ActiveWorktreeKey, wait: sidebar::MutationWait) {
+        if let Some(mutation) = self.source_control_mutations.get_mut(&key.canonical_path) {
+            mutation.wait = wait;
+        }
+        self.show_mutation(&key.canonical_path);
     }
 
     /// Spells out a mutation that has run for [`MUTATION_BRIEF`], and offers
@@ -978,5 +1033,17 @@ impl Cagents {
             }
         });
         Task::batch([run, slow])
+    }
+}
+
+/// Shows `running` in one panel's `source`.
+pub(super) fn show_mutation_in(
+    running: Option<&SourceControlMutation>,
+    source: &mut SourceControlModel,
+) {
+    source.set_mutation(running.map(|running| running.kind));
+    if let Some(running) = running {
+        source.set_mutation_wait(running.wait);
+        source.set_index_clicks(Some(Arc::clone(&running.queue.clicks)));
     }
 }

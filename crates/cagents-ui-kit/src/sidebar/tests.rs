@@ -6172,6 +6172,162 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
 }
 
 #[test]
+fn rows_take_clicks_behind_a_running_stage_and_show_the_ones_already_made() {
+    let mut snapshot = panel_snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .into_iter()
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                None,
+            )
+        })
+        .collect();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let enabled = |source: &SourceControlModel, row: usize| {
+        let group = source.group(ChangeArea::Unstaged).unwrap();
+        row_commands(source, ChangeArea::Unstaged, &group.rows()[row], false)
+            .into_iter()
+            .map(|command| command.action.is_some())
+            .collect::<Vec<_>>()
+    };
+    source.set_mutation(Some(MutationKind::Stage));
+    assert_eq!(
+        enabled(&source, 1),
+        [false, false],
+        "an owner that queues nothing would lose the click"
+    );
+
+    let mut clicks = IndexClicks::default();
+    clicks.extend(false, [repo_path("a.rs")]);
+    source.set_index_clicks(Some(Arc::new(clicks)));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    assert_eq!(
+        enabled(&source, 1),
+        [true, false],
+        "a discard still waits for the index"
+    );
+    source.set_mutation(Some(MutationKind::Commit));
+    assert_eq!(enabled(&source, 1), [false, false]);
+
+    // Settled, the click stays marked until a read shows what it did.
+    source.set_mutation(None);
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    let mut read = SourceControlModel::ready(main_key(), &snapshot);
+    source.carry_mutation_into(&mut read);
+    assert_eq!(enabled(&read, 0), [true, true]);
+    source.set_reloading(false);
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), [true, true]);
+}
+
+#[test]
+fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
+    let key = main_key();
+    let model = panel_model();
+    let source = |head: &str| {
+        let mut source = SourceControlModel::ready(key.clone(), &panel_snapshot());
+        source.head_oid = Some(head.into());
+        source
+    };
+    let amend = |amend| SidebarAction::AmendChanged {
+        key: main_key(),
+        amend,
+    };
+    let read = |head: &str, message: &str| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: head.into(),
+        message: message.into(),
+    };
+    let first = source("1111111111111111111111111111111111111111");
+    let second = source("2222222222222222222222222222222222222222");
+    let first_head = first.head_oid.as_deref().unwrap();
+    let second_head = second.head_oid.as_deref().unwrap();
+
+    let mut state = panel_state(&model);
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(true));
+    assert_eq!(
+        state.wants_amended_message(&first).as_deref(),
+        Some(first_head)
+    );
+    assert_eq!(state.wants_amended_message(&first), None, "asked once");
+    state.apply(&read(first_head, "Subject\n\nBody\n\nmore"));
+    assert_eq!(state.commit_message(), "Subject\n\nBody\n\nmore");
+    assert_eq!(state.commit_draft_for(&key).subject, "Subject");
+
+    // A new last commit brings its own message; the old one would be
+    // written over it.
+    assert_eq!(
+        state.wants_amended_message(&second).as_deref(),
+        Some(second_head)
+    );
+    assert_eq!(state.commit_message(), "");
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "", "a late answer is dropped");
+    state.apply(&read(second_head, "Second"));
+    assert_eq!(state.commit_message(), "Second");
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "", "unticking takes it back");
+
+    // An edited message is the user's.
+    state.apply(&amend(true));
+    state.wants_amended_message(&second).unwrap();
+    state.apply(&read(second_head, "Second"));
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: "Second, better".into(),
+    });
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "Second, better");
+
+    // So is one typed before Amend was ticked, or while the read ran.
+    state.apply(&amend(true));
+    assert_eq!(state.wants_amended_message(&first), None);
+    assert_eq!(state.commit_message(), "Second, better");
+    let mut state = panel_state(&model);
+    state.apply(&amend(true));
+    state.wants_amended_message(&first).unwrap();
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key,
+        message: "mine".into(),
+    });
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "mine");
+}
+
+#[test]
+fn amending_a_pushed_commit_says_so() {
+    let renderer = headless_renderer();
+    let warning = |ahead, amend| {
+        let mut snapshot = panel_snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead,
+            behind: 0,
+        };
+        let mut model = panel_model();
+        model.source_control = Some(SourceControlModel::ready(main_key(), &snapshot));
+        let mut state = panel_state(&model);
+        state.changes_tab = ChangesTab::Changes;
+        state.apply(&SidebarAction::AmendChanged {
+            key: main_key(),
+            amend,
+        });
+        accessible_names(&renderer, git_panel(&model, &state, 380.0, false))
+            .iter()
+            .any(|name| name.contains("already pushed"))
+    };
+    assert!(warning(0, true));
+    assert!(!warning(0, false));
+    assert!(!warning(1, true));
+}
+
+#[test]
 fn project_reorder_preserves_new_projects_and_handles_forward_moves() {
     let projects = (1..=4)
         .map(|id| {

@@ -54,6 +54,7 @@ mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
 mod github_avatar;
+mod index_changes;
 mod ingress;
 mod inspector_place;
 mod inspector_toolbar;
@@ -108,6 +109,7 @@ mod worktree_pr_refresh;
 use card_chrome::{FailedPaneLead, PaneFailure};
 use card_helpers::*;
 use card_runtime::*;
+use index_changes::{IndexChangeKind, IndexQueue};
 use lsp_ui::lsp_event_stream;
 #[cfg(test)]
 use lsp_ui::{LspInspectorState, PendingLspJump};

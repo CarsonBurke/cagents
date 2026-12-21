@@ -2318,11 +2318,9 @@ fn changes_section<'a>(
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
         // upstream so that a plain push could no longer send it.
-        let pushed = source.upstream.is_some()
-            && matches!(source.tracking, TrackingState::Compared { ahead: 0, .. });
         if source.head_oid.is_some()
             && source.operation.is_none()
-            && !pushed
+            && !source.head_is_pushed()
             && !offers_commit(state, source)
         {
             column = column.push(
@@ -2657,41 +2655,54 @@ fn change_row_view<'a>(
     let mut status = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .spacing(space::XS);
-    status = status.push(
-        if row.entry.conflict.is_none()
-            && matches!(row.entry.kind, ChangeKind::Added | ChangeKind::Untracked)
-        {
-            status_icon(Icon::AddedFile, "Added file", tone)
-        } else {
-            semantic_caption(
-                if row.entry.conflict.is_some() {
-                    "U"
-                } else {
-                    &chrome.status
-                },
-                tone,
-            )
-        },
-    );
-    if let Some(split) = chrome.counts_split {
-        status = status
-            .push(semantic_caption(
-                &chrome.counts[..split],
-                BadgeTone::Success,
-            ))
-            .push(semantic_caption(
-                &chrome.counts[split + 1..],
-                BadgeTone::Danger,
-            ));
-    } else if !chrome.counts.is_empty() {
+    if source.index_change_pending(area, &row.entry.path) {
+        // It stays where it is until Git has settled every click, so the
+        // next row to press doesn't move from under the pointer.
         status = status.push(semantic_caption(
-            &*chrome.counts,
-            if chrome.counts.starts_with('+') {
-                BadgeTone::Success
+            if area == ChangeArea::Staged {
+                "Unstaging…"
             } else {
-                BadgeTone::Danger
+                "Staging…"
             },
+            BadgeTone::Neutral,
         ));
+    } else {
+        status = status.push(
+            if row.entry.conflict.is_none()
+                && matches!(row.entry.kind, ChangeKind::Added | ChangeKind::Untracked)
+            {
+                status_icon(Icon::AddedFile, "Added file", tone)
+            } else {
+                semantic_caption(
+                    if row.entry.conflict.is_some() {
+                        "U"
+                    } else {
+                        &chrome.status
+                    },
+                    tone,
+                )
+            },
+        );
+        if let Some(split) = chrome.counts_split {
+            status = status
+                .push(semantic_caption(
+                    &chrome.counts[..split],
+                    BadgeTone::Success,
+                ))
+                .push(semantic_caption(
+                    &chrome.counts[split + 1..],
+                    BadgeTone::Danger,
+                ));
+        } else if !chrome.counts.is_empty() {
+            status = status.push(semantic_caption(
+                &*chrome.counts,
+                if chrome.counts.starts_with('+') {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Danger
+                },
+            ));
+        }
     }
     let identity = panel_row(
         &*chrome.accessible_name,
@@ -2840,7 +2851,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Unstage,
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.unstage_all_id, "panel.group.unstage", &suffix),
         });
@@ -2854,7 +2865,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Stage,
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.stage_all_id, "panel.group.stage", &suffix),
         });
@@ -2886,7 +2897,11 @@ pub fn resolve_group_command(
     let SidebarAction::ChangeGroup { key, area, command } = action else {
         return None;
     };
-    if key != &source.key || source.busy() {
+    let refused = match command {
+        ChangeGroupCommand::Discard => source.busy(),
+        _ => !source.accepts_index_changes(),
+    };
+    if key != &source.key || refused {
         return None;
     }
     let group = source.group(*area)?;
@@ -2943,6 +2958,9 @@ fn row_commands_scoped<'a>(
         area,
         row.entry.path.as_path().display()
     );
+    if source.index_change_pending(area, &row.entry.path) {
+        return Vec::new();
+    }
     let mut commands = Vec::with_capacity(2);
     if area == ChangeArea::Staged {
         commands.push(IconCommand {
@@ -2953,7 +2971,7 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.unstage_id, "panel.change.unstage", &suffix),
         });
@@ -2966,7 +2984,7 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.stage_id, "panel.change.stage", &suffix),
         });
@@ -3463,6 +3481,16 @@ fn changes_footer<'a>(
 
     if has_subject {
         column = column.push(commit_input);
+    }
+    if amending && source.head_is_pushed() {
+        column = column.push(
+            design::caption(
+                "The last commit is already pushed. After amending it, a normal push will be refused.",
+            )
+            .class(theme::Text::Custom(design::warning_text))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .width(Length::Fill),
+        );
     }
     // Amending needs a commit; an unborn branch has none to offer, and Git
     // will not amend while an operation is stopped.

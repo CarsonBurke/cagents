@@ -1,0 +1,118 @@
+use super::super::tests::{context_inspector_test_app, install_panel};
+use super::*;
+use crate::repository::RepoPath;
+
+fn selection(path: &str) -> Vec<PathSelection> {
+    vec![PathSelection::new(RepoPath::parse(path).unwrap())]
+}
+
+fn click(app: &mut Cagents, key: &ActiveWorktreeKey, path: &str, stage: bool) {
+    let (key, selection) = (key.clone(), selection(path));
+    drop(app.update(Message::Sidebar(if stage {
+        SidebarAction::Stage { key, selection }
+    } else {
+        SidebarAction::Unstage { key, selection }
+    })));
+}
+
+fn settle(app: &mut Cagents, key: &ActiveWorktreeKey, report: Option<MutationReport>) {
+    let operation = app.source_control_mutations[&key.canonical_path].id;
+    drop(app.update(Message::SourceControlMutated {
+        key: key.clone(),
+        operation,
+        report,
+        committed: false,
+    }));
+}
+
+/// The commands waiting behind the running one, each with its paths.
+fn waiting(app: &Cagents, key: &ActiveWorktreeKey) -> Vec<(IndexChangeKind, Vec<String>)> {
+    app.source_control_mutations[&key.canonical_path]
+        .queue
+        .waiting
+        .iter()
+        .map(|change| {
+            let paths = change
+                .selection
+                .iter()
+                .map(|selection| selection.path.display().to_string())
+                .collect();
+            (change.kind, paths)
+        })
+        .collect()
+}
+
+fn panel() -> (Cagents, ActiveWorktreeKey) {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    (app, key)
+}
+
+#[test]
+fn clicks_made_while_one_stages_run_together_and_are_read_back_once() {
+    let (mut app, key) = panel();
+    for path in ["a", "b", "c", "b"] {
+        click(&mut app, &key, path, true);
+    }
+    click(&mut app, &key, "d", false);
+    click(&mut app, &key, "e", true);
+    assert_eq!(
+        waiting(&app, &key),
+        [
+            (IndexChangeKind::Stage, vec!["b".into(), "c".into()]),
+            (IndexChangeKind::Unstage, vec!["d".into()]),
+            (IndexChangeKind::Stage, vec!["e".into()]),
+        ]
+    );
+
+    let reads = app.refresh_ui.source_generation;
+    for left in [2, 1, 0] {
+        settle(&mut app, &key, None);
+        assert_eq!(waiting(&app, &key).len(), left);
+        assert_eq!(app.refresh_ui.source_generation, reads);
+    }
+    settle(&mut app, &key, None);
+    assert!(app.source_control_mutations.is_empty());
+    assert_eq!(
+        app.refresh_ui.source_generation,
+        reads + 1,
+        "one read shows all of it"
+    );
+}
+
+#[test]
+fn a_failed_stage_is_reported_after_the_rest_of_the_queue_ran() {
+    let (mut app, key) = panel();
+    click(&mut app, &key, "a", true);
+    click(&mut app, &key, "b", true);
+    let report = MutationReport::worker_failed(MutationOperation::Stage, "index.lock exists");
+    settle(&mut app, &key, Some(report));
+    let source = app.sidebar_model.source_control.as_ref().unwrap();
+    assert!(source.busy() && source.error.is_none());
+    settle(&mut app, &key, None);
+    let source = app.sidebar_model.source_control.as_ref().unwrap();
+    let problem = source.error.as_ref().unwrap();
+    assert!(problem.cause.contains("index.lock exists"), "{problem:?}");
+    assert!(!source.busy());
+    assert_eq!(app.notices.len(), 1);
+}
+
+#[test]
+fn a_push_keeps_stage_clicks_and_a_commit_refuses_them() {
+    let (mut app, key) = panel();
+    let push = app.begin_mutation(&key, MutationKind::Push, None).unwrap();
+    click(&mut app, &key, "a", true);
+    assert_eq!(waiting(&app, &key).len(), 1);
+    assert_eq!(
+        app.source_control_mutations[&key.canonical_path].id, push,
+        "the push goes on"
+    );
+    settle(&mut app, &key, None);
+    settle(&mut app, &key, None);
+
+    app.begin_mutation(&key, MutationKind::Commit, None)
+        .unwrap();
+    click(&mut app, &key, "a", true);
+    assert!(waiting(&app, &key).is_empty());
+}

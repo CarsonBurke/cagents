@@ -130,6 +130,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CommitSubjectEditorAction { .. }
         | SidebarAction::CommitEditorAction { .. }
         | SidebarAction::AmendChanged { .. }
+        | SidebarAction::AmendedMessageRead { .. }
         | SidebarAction::Commit { .. }
         | SidebarAction::Push { .. }
         | SidebarAction::CancelMutation { .. }

@@ -121,6 +121,7 @@ impl SourceControlModel {
             remotes: Vec::new(),
             mutation: None,
             mutation_wait: MutationWait::Brief,
+            index_clicks: None,
             error: None,
             staged_count: 0,
             operation: None,
@@ -235,6 +236,7 @@ impl SourceControlModel {
             remotes,
             mutation: None,
             mutation_wait: MutationWait::Brief,
+            index_clicks: None,
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
@@ -417,6 +419,10 @@ impl SourceControlModel {
 
     pub fn set_reloading(&mut self, reloading: bool) {
         self.reloading = reloading;
+        // The read a settled click was waiting to show in has landed.
+        if !reloading && !self.busy() {
+            self.index_clicks = None;
+        }
     }
 
     pub fn set_mutation(&mut self, mutation: Option<MutationKind>) {
@@ -428,11 +434,40 @@ impl SourceControlModel {
         self.mutation_wait = wait;
     }
 
-    /// Shows a mutation this model did not start, as the panel that started
-    /// it does.
-    pub fn resume_mutation(&mut self, running: Option<(MutationKind, MutationWait)>) {
-        self.mutation = running.map(|(kind, _)| kind);
-        self.mutation_wait = running.map(|(_, wait)| wait).unwrap_or_default();
+    pub fn set_index_clicks(&mut self, clicks: Option<Arc<IndexClicks>>) {
+        self.index_clicks = clicks;
+    }
+
+    /// Whether Git lists `path` as an unresolved conflict.
+    pub fn is_conflicted(&self, path: &RepoPath) -> bool {
+        self.group(ChangeArea::Conflict)
+            .is_some_and(|conflicts| conflicts.visible_path(path).is_some())
+    }
+
+    /// Whether the upstream already has the last commit, so that amending it
+    /// splits the branch from its upstream.
+    pub fn head_is_pushed(&self) -> bool {
+        self.upstream.is_some() && self.up_to_date
+    }
+
+    /// Whether another stage or unstage would be taken now: with nothing
+    /// running, or queued behind a mutation that leaves the working tree's
+    /// changes as the user sees them.
+    pub fn accepts_index_changes(&self) -> bool {
+        match self.mutation {
+            None => true,
+            Some(kind) => kind.queues_index_changes() && self.index_clicks.is_some(),
+        }
+    }
+
+    /// Whether `path` in `area` was staged or unstaged and doesn't show it
+    /// yet.
+    pub(super) fn index_change_pending(&self, area: ChangeArea, path: &RepoPath) -> bool {
+        (self.busy() || self.reloading)
+            && self
+                .index_clicks
+                .as_ref()
+                .is_some_and(|clicks| clicks.contains(area, path))
     }
 
     pub fn set_error(&mut self, error: Option<MutationProblem>) {
@@ -475,6 +510,8 @@ impl SourceControlModel {
         }
         next.mutation = self.mutation;
         next.mutation_wait = self.mutation_wait;
+        // Once nothing runs, the rows just read show every click.
+        next.index_clicks = self.index_clicks.clone().filter(|_| self.busy());
         next.error = self.error.clone();
         next.commit_changes = self.commit_changes.clone();
         // The loading placeholder between two snapshots has not read `HEAD`
@@ -796,6 +833,31 @@ impl MutationOperation {
     }
 }
 
+/// The paths whose stage or unstage was clicked and is not on screen yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexClicks {
+    staging: HashSet<RepoPath>,
+    unstaging: HashSet<RepoPath>,
+}
+
+impl IndexClicks {
+    pub fn extend(&mut self, unstage: bool, paths: impl IntoIterator<Item = RepoPath>) {
+        if unstage {
+            &mut self.unstaging
+        } else {
+            &mut self.staging
+        }
+        .extend(paths);
+    }
+
+    fn contains(&self, area: ChangeArea, path: &RepoPath) -> bool {
+        match area {
+            ChangeArea::Staged => self.unstaging.contains(path),
+            _ => self.staging.contains(path),
+        }
+    }
+}
+
 /// How far a source-control mutation got when it did not succeed cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutationReportOutcome {
@@ -988,6 +1050,27 @@ impl MutationReport {
         self.outcome = outcome;
         self.cause.clear();
         self.output = None;
+        self
+    }
+
+    /// This report with a later one's failure beside it, for a queue that
+    /// reports once: the headline stays the first's.
+    #[must_use]
+    pub fn and(mut self, later: Self) -> Self {
+        let cause = later.cause.trim();
+        if later.is_error() && !self.is_error() {
+            return later.and(self);
+        }
+        if !cause.is_empty() && !self.cause.contains(cause) {
+            if !self.cause.is_empty() {
+                self.cause.push('\n');
+            }
+            self.cause.push_str(cause);
+        }
+        self.output = match (self.output, later.output) {
+            (Some(first), Some(second)) if first != second => Some(format!("{first}\n{second}")),
+            (first, second) => first.or(second),
+        };
         self
     }
 

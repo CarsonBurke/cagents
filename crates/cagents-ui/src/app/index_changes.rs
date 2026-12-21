@@ -1,0 +1,193 @@
+//! Stage and unstage clicks, queued behind the worktree's running mutation.
+//!
+//! Clicks of one kind that wait together run as one Git command, and the
+//! worktree is read again once, after the last of them.
+
+use super::*;
+use crate::repository::PathSelection;
+use cosmic::app::Task;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexChangeKind {
+    Stage,
+    Unstage,
+    /// Staging conflicted paths although conflict markers remain in them,
+    /// which the user confirmed.
+    MarkResolved,
+}
+
+impl IndexChangeKind {
+    fn mutation(self) -> MutationKind {
+        match self {
+            Self::Stage | Self::MarkResolved => MutationKind::Stage,
+            Self::Unstage => MutationKind::Unstage,
+        }
+    }
+}
+
+/// One Git command's worth of clicks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct IndexChange {
+    pub(super) kind: IndexChangeKind,
+    pub(super) selection: Vec<PathSelection>,
+    /// It has a conflicted path, which Git may refuse. It runs on its own, so
+    /// that the refusal doesn't take other files' clicks with it.
+    conflicted: bool,
+}
+
+impl IndexChange {
+    fn joins(&self, next: &Self) -> bool {
+        self.kind == next.kind
+            && self.kind != IndexChangeKind::MarkResolved
+            && !self.conflicted
+            && !next.conflicted
+    }
+}
+
+/// The index changes waiting for a worktree's running mutation.
+#[derive(Debug, Clone, Default)]
+pub(super) struct IndexQueue {
+    waiting: VecDeque<IndexChange>,
+    /// Everything clicked since the worktree was last idle.
+    pub(super) clicks: Arc<sidebar::IndexClicks>,
+    /// What went wrong with those that already ran.
+    failed: Option<MutationReport>,
+}
+
+impl IndexQueue {
+    fn click(&mut self, change: &IndexChange) {
+        Arc::make_mut(&mut self.clicks).extend(
+            change.kind == IndexChangeKind::Unstage,
+            change
+                .selection
+                .iter()
+                .map(|selection| selection.path.clone()),
+        );
+    }
+
+    fn push(&mut self, change: IndexChange) {
+        match self.waiting.back_mut() {
+            Some(last) if last.joins(&change) => {
+                let known: HashSet<_> = last
+                    .selection
+                    .iter()
+                    .map(|selection| selection.path.clone())
+                    .collect();
+                last.selection.extend(
+                    change
+                        .selection
+                        .into_iter()
+                        .filter(|selection| !known.contains(&selection.path)),
+                );
+            }
+            _ => self.waiting.push_back(change),
+        }
+    }
+}
+
+impl Cagents {
+    /// Stages or unstages `selection`, now or behind the mutation that is
+    /// running.
+    pub(super) fn change_index(
+        &mut self,
+        key: ActiveWorktreeKey,
+        kind: IndexChangeKind,
+        selection: Vec<PathSelection>,
+    ) -> Task<Message> {
+        let conflicted = self.source_control_model(&key).is_some_and(|source| {
+            selection
+                .iter()
+                .any(|selection| source.is_conflicted(&selection.path))
+        });
+        let change = IndexChange {
+            kind,
+            selection,
+            conflicted,
+        };
+        let queues = self.source_control_is_active(&key) && !self.folder_scope(&key);
+        if let Some(running) = self
+            .source_control_mutations
+            .get_mut(&key.canonical_path)
+            .filter(|running| queues && running.kind.queues_index_changes())
+        {
+            running.queue.click(&change);
+            running.queue.push(change);
+            self.show_mutation(&key.canonical_path);
+            return Task::none();
+        }
+        let Some(operation) = self.begin_mutation(&key, kind.mutation(), None) else {
+            return Task::none();
+        };
+        if let Some(running) = self.source_control_mutations.get_mut(&key.canonical_path) {
+            running.queue.click(&change);
+        }
+        self.show_mutation(&key.canonical_path);
+        self.run_index_change(key, operation, change)
+    }
+
+    fn run_index_change(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        IndexChange {
+            kind, selection, ..
+        }: IndexChange,
+    ) -> Task<Message> {
+        let worktree = key.canonical_path.clone();
+        let (action, request) = match kind {
+            IndexChangeKind::Stage => return Self::stage_task(key, operation, selection),
+            IndexChangeKind::MarkResolved => (
+                MutationOperation::MarkResolved,
+                RepositoryRequest::StageWithConflictMarkers(StageRequest {
+                    worktree,
+                    selection,
+                }),
+            ),
+            IndexChangeKind::Unstage => (
+                MutationOperation::Unstage,
+                RepositoryRequest::Unstage(UnstageRequest {
+                    worktree,
+                    selection,
+                }),
+            ),
+        };
+        self.mutation_task(key, operation, action, request, move |reply| {
+            (
+                mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
+                false,
+            )
+        })
+    }
+
+    /// Hands the worktree from the mutation that ended with `report` to the
+    /// next queued index change, if there is one. Otherwise gives the report
+    /// of everything that ran.
+    pub(super) fn next_index_change(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        report: Option<MutationReport>,
+    ) -> Result<Task<Message>, Option<MutationReport>> {
+        let Some(running) = self.source_control_mutations.get_mut(&key.canonical_path) else {
+            return Err(report);
+        };
+        let report = match (running.queue.failed.take(), report) {
+            (Some(earlier), Some(later)) => Some(earlier.and(later)),
+            (earlier, later) => earlier.or(later),
+        };
+        let Some(next) = running.queue.waiting.pop_front() else {
+            return Err(report);
+        };
+        running.queue.failed = report;
+        running.id = uuid::Uuid::new_v4();
+        running.kind = next.kind.mutation();
+        running.wait = sidebar::MutationWait::Brief;
+        running.cancellation = CancellationToken::default();
+        let operation = running.id;
+        self.show_mutation(&key.canonical_path);
+        Ok(self.run_index_change(key.clone(), operation, next))
+    }
+}
+
+#[cfg(test)]
+#[path = "index_changes/tests.rs"]
+mod tests;
