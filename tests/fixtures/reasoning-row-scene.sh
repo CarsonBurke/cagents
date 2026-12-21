@@ -235,9 +235,9 @@ spawn_scene() {
     local opened=false
     for _ in 1 2 3; do
         evidence drive key ctrl+shift+p >/dev/null
-        # The palette's field now offers to search everything; older
-        # builds offered commands.
-        if evidence drive wait 'Search everything' --timeout 5 >/dev/null 2>&1 ||
+        # The palette's field no longer names commands, and its placeholder
+        # is no accessible name; its commands are listed beneath it.
+        if evidence drive wait 'Open settings' --timeout 5 >/dev/null 2>&1 ||
             evidence drive wait 'Search commands' --timeout 1 >/dev/null 2>&1; then
             opened=true
             break
