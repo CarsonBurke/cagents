@@ -556,9 +556,9 @@ impl Worker {
         drop(startup);
         let worker = Self {
             terminal_id: session.id,
-            // An adopted terminal may have left its launch's conversation. The
-            // host still has the last one observed, so say nothing until this
-            // worker observes one itself.
+            // An adopted terminal may have left its launch's conversation, and
+            // after an update the host has the last one observed. Say nothing
+            // until this worker observes one itself.
             resume_hint: if config.adoption.is_none() {
                 crate::model::agent_recovery::observed_hint_from_launch(&execution)
             } else {
