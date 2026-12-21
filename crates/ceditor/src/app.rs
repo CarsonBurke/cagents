@@ -111,6 +111,23 @@ pub struct ResolvedFile {
     pub symlinks: Vec<PathBuf>,
 }
 
+/// Completed sidebar file operation result, including any post-rename symlink
+/// resolutions computed off the UI thread alongside the rename.
+#[derive(Debug, Clone)]
+pub struct FileOperationOutcome {
+    pub destination: PathBuf,
+    pub resolved_links: HashMap<PathBuf, (Option<PathBuf>, Vec<PathBuf>)>,
+}
+
+impl FileOperationOutcome {
+    pub fn new(destination: PathBuf) -> Self {
+        Self {
+            destination,
+            resolved_links: HashMap::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 impl From<PathBuf> for ResolvedFile {
     fn from(canonical: PathBuf) -> Self {
@@ -610,7 +627,7 @@ pub enum Message {
     FileNameChanged(String),
     SubmitFileOperation,
     CancelFileOperation,
-    FileOperationFinished(Result<PathBuf, String>),
+    FileOperationFinished(Result<FileOperationOutcome, String>),
     Settings,
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),

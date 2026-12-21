@@ -6898,6 +6898,20 @@ fn traversed_symlinks_handles_chains_directory_links_and_parent_dir_traversal() 
         traversed_symlinks(&root.join("dirlink/../a.txt")),
         vec![root.join("dirlink")]
     );
+
+    // Symlink loops terminate cleanly under the hop bound, and broken links
+    // record the traversed link without failing.
+    std::os::unix::fs::symlink("loop_b", root.join("loop_a")).unwrap();
+    std::os::unix::fs::symlink("loop_a", root.join("loop_b")).unwrap();
+    assert_eq!(
+        traversed_symlinks(&root.join("loop_a")),
+        vec![root.join("loop_a"), root.join("loop_b")]
+    );
+    std::os::unix::fs::symlink("does-not-exist.txt", root.join("dangling.txt")).unwrap();
+    assert_eq!(
+        traversed_symlinks(&root.join("dangling.txt")),
+        vec![root.join("dangling.txt")]
+    );
 }
 
 #[test]
@@ -7290,6 +7304,47 @@ fn renaming_a_folder_containing_an_open_symlink_updates_the_tab_and_keeps_edits(
     assert!(tab.opened_symlinks.is_empty());
     assert!(tab.runtime.is_dirty());
     assert_eq!(tab.runtime.editor_text().as_deref(), Some("kept saved\n"));
+
+    // While a rename or delete dialog is busy on a symlink (or its parent
+    // folder), saves on a dirty tab mounted on that symlink are held.
+    std::fs::create_dir(root.join("busy_dir")).unwrap();
+    std::os::unix::fs::symlink("../a.txt", root.join("busy_dir/link.txt")).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, id, "busy_dir/link.txt");
+    paste(&mut app, id, "held ");
+    file_command(&mut app, id, "busy_dir", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().busy = true;
+    assert!(
+        app.saves_held(id),
+        "busy delete on parent folder must hold saves for dirty symlink-mounted tab"
+    );
+
+    // Renaming a folder that breaks an escaping symlink inside it clears the
+    // stale mount and returns the active tab to its folder (and closes an
+    // inactive tab).
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("secret.txt");
+    std::fs::write(&external, "outside\n").unwrap();
+    std::fs::create_dir(root.join("esc_dir")).unwrap();
+    std::os::unix::fs::symlink(&external, root.join("esc_dir/mid.txt")).unwrap();
+    std::os::unix::fs::symlink(
+        root.join("esc_dir/mid.txt"),
+        root.join("esc_dir/escape.txt"),
+    )
+    .unwrap();
+    let mut app = editor();
+    let active_id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, active_id, "esc_dir/escape.txt");
+    assert_eq!(
+        app.tab(active_id).unwrap().runtime.selected_path(),
+        Some(Path::new("esc_dir/escape.txt"))
+    );
+    file_command(&mut app, active_id, "esc_dir", FileCommand::Rename);
+    submit_file_dialog(&mut app, Some("esc_dir2"));
+    let tab = app.tab(active_id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), None);
+    assert!(tab.opened_symlinks.is_empty());
 }
 
 #[test]
@@ -7341,7 +7396,7 @@ fn renamed_file_reopens_under_its_new_path_and_releases_the_old_owner() {
         file_operations::FileDialogOpener::Row(RepoPath::parse("old.txt").unwrap()),
     ));
     app.file_dialog.as_mut().unwrap().busy = true;
-    drop(app.finish_file_operation(Ok("new.txt".into())));
+    drop(app.finish_file_operation(Ok(FileOperationOutcome::new("new.txt".into()))));
     assert_eq!(app.active, Some(folder));
     assert_eq!(app.file_owner(Path::new("/workspace/src/old.txt")), None);
     assert_eq!(

@@ -429,6 +429,42 @@ impl Editor {
         let root = dialog.root.clone();
         let source = dialog.source.clone();
         let permanent = dialog.permanent;
+        let moved_links = if matches!(kind, FileOperationKind::Rename { .. }) {
+            let abs_source = root.join(&source);
+            let abs_destination = root.join(&destination);
+            let rewrite = |path: &Path| {
+                let rest = path.strip_prefix(&abs_source).ok()?;
+                Some(if rest.as_os_str().is_empty() {
+                    abs_destination.clone()
+                } else {
+                    abs_destination.join(rest)
+                })
+            };
+            let mut candidates = Vec::new();
+            let mut push = |path: PathBuf| {
+                if !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            };
+            for tab in &self.tabs {
+                let tab_root = &tab.runtime.descriptor.worktree;
+                if let Some(pending) = tab.pending_file.as_ref()
+                    && let Some(moved) = rewrite(&tab_root.join(&pending.path))
+                {
+                    push(moved);
+                }
+                if let Some(canonical) = tab.shown_file()
+                    && let Some(selected_abs) = tab.selected_absolute()
+                    && selected_abs != canonical
+                    && let Some(moved) = rewrite(&selected_abs)
+                {
+                    push(moved);
+                }
+            }
+            candidates
+        } else {
+            Vec::new()
+        };
         cosmic::task::future(async move {
             use cagents_ui_kit::editor;
             let result = if matches!(kind, FileOperationKind::Delete { .. }) && !permanent {
@@ -440,34 +476,51 @@ impl Editor {
                             "the desktop's trash didn't answer".into(),
                         ))
                     })
+                    .map(|()| FileOperationOutcome::new(destination))
             } else {
                 let destination = destination.clone();
-                tokio::task::spawn_blocking(move || match kind {
-                    FileOperationKind::Rename { directory: false } => {
-                        editor::rename_file(&root, &source, &destination)
-                    }
-                    FileOperationKind::Rename { directory: true } => {
-                        editor::rename_directory(&root, &source, &destination)
-                    }
-                    FileOperationKind::Duplicate => editor::copy_file(&root, &source, &destination),
-                    FileOperationKind::NewFile => editor::create_file(&root, &destination),
-                    FileOperationKind::NewFolder => editor::create_directory(&root, &destination),
-                    FileOperationKind::Delete { .. } => editor::delete_entry(&root, &source),
+                tokio::task::spawn_blocking(move || {
+                    let op = match kind {
+                        FileOperationKind::Rename { directory: false } => {
+                            editor::rename_file(&root, &source, &destination)
+                        }
+                        FileOperationKind::Rename { directory: true } => {
+                            editor::rename_directory(&root, &source, &destination)
+                        }
+                        FileOperationKind::Duplicate => {
+                            editor::copy_file(&root, &source, &destination)
+                        }
+                        FileOperationKind::NewFile => editor::create_file(&root, &destination),
+                        FileOperationKind::NewFolder => {
+                            editor::create_directory(&root, &destination)
+                        }
+                        FileOperationKind::Delete { .. } => editor::delete_entry(&root, &source),
+                    };
+                    op.map(|()| {
+                        let resolved_links = moved_links
+                            .into_iter()
+                            .map(|link| {
+                                let resolved =
+                                    (link.canonicalize().ok(), traversed_symlinks(&link));
+                                (link, resolved)
+                            })
+                            .collect();
+                        FileOperationOutcome {
+                            destination,
+                            resolved_links,
+                        }
+                    })
                 })
                 .await
                 .unwrap_or_else(|error| Err(editor::FileIoError::Io(error.to_string())))
             };
-            Message::FileOperationFinished(
-                result
-                    .map(|()| destination)
-                    .map_err(|error| error.to_string()),
-            )
+            Message::FileOperationFinished(result.map_err(|error| error.to_string()))
         })
     }
 
     pub(super) fn finish_file_operation(
         &mut self,
-        result: Result<PathBuf, String>,
+        result: Result<FileOperationOutcome, String>,
     ) -> Task<Message> {
         if !self.file_dialog.as_ref().is_some_and(|dialog| dialog.busy) {
             return Task::none();
@@ -475,8 +528,11 @@ impl Editor {
         let Some(mut dialog) = self.file_dialog.take() else {
             return Task::none();
         };
-        let destination = match result {
-            Ok(destination) => destination,
+        let FileOperationOutcome {
+            destination,
+            resolved_links,
+        } = match result {
+            Ok(outcome) => outcome,
             Err(error) => {
                 dialog.busy = false;
                 let untrashed =
@@ -505,7 +561,7 @@ impl Editor {
         };
         let mut tasks = match dialog.kind {
             FileOperationKind::Rename { .. } | FileOperationKind::Duplicate => {
-                self.finish_move(&dialog, &destination)
+                self.finish_move(&dialog, &destination, &resolved_links)
             }
             FileOperationKind::NewFile | FileOperationKind::NewFolder => {
                 self.finish_new_entry(&dialog, &destination)
@@ -574,6 +630,7 @@ impl Editor {
         &mut self,
         dialog: &FileOperationDialog,
         destination: &Path,
+        resolved_links: &HashMap<PathBuf, (Option<PathBuf>, Vec<PathBuf>)>,
     ) -> Vec<Task<Message>> {
         let duplicate = dialog.kind == FileOperationKind::Duplicate;
         let focus_target = RepoPath::parse(destination).ok();
@@ -603,6 +660,7 @@ impl Editor {
         let mut tasks = Vec::new();
         let mut refresh = Vec::new();
         let mut drain_only = Vec::new();
+        let mut close = Vec::new();
         for tab in &mut self.tabs {
             let root = tab.runtime.descriptor.worktree.clone();
             let opened_symlinks_moved = !duplicate && rewrite_paths(&mut tab.opened_symlinks);
@@ -698,30 +756,46 @@ impl Editor {
             }
             // Case 2: a pending open through a symlink whose path moved (e.g.
             // a parent folder holding the symlink was renamed).
+            let mut clear_pending = false;
             if let Some(pending) = tab.pending_file.as_mut() {
                 if let Some(moved_link) = moved(&root.join(&pending.path))
                     && let Ok(relative) = moved_link.strip_prefix(&root).map(Path::to_path_buf)
                 {
-                    let still_resolves = pending.canonical.as_deref().is_none_or(|canonical| {
-                        moved_link.canonicalize().ok().as_deref() == Some(canonical)
-                    });
+                    let resolved = resolved_links.get(&moved_link);
+                    let still_resolves =
+                        resolved.is_some_and(|(canon, _)| match pending.canonical.as_deref() {
+                            Some(canonical) => canon.as_deref() == Some(canonical),
+                            None => canon.is_some(),
+                        });
                     if still_resolves {
                         pending.path = relative;
-                        pending.symlinks = traversed_symlinks(&moved_link);
-                    } else if let Some(canonical) = pending.canonical.as_deref()
-                        && let Ok(target) = canonical.strip_prefix(&root).map(Path::to_path_buf)
-                    {
-                        pending.path = target;
-                        pending.symlinks.clear();
+                        pending.symlinks =
+                            resolved.map(|(_, links)| links.clone()).unwrap_or_default();
+                    } else if let Some(canonical) = pending.canonical.as_deref() {
+                        if let Ok(target) = canonical.strip_prefix(&root).map(Path::to_path_buf) {
+                            pending.path = target;
+                            pending.symlinks.clear();
+                        } else {
+                            clear_pending = true;
+                        }
+                    } else {
+                        clear_pending = true;
                     }
                 } else if pending_symlinks_moved
                     && let Some(canonical) = pending.canonical.as_deref()
                     && root.join(&pending.path) != canonical
-                    && let Ok(relative) = canonical.strip_prefix(&root).map(Path::to_path_buf)
                 {
-                    pending.path = relative;
-                    pending.symlinks.clear();
+                    if let Ok(relative) = canonical.strip_prefix(&root).map(Path::to_path_buf) {
+                        pending.path = relative;
+                        pending.symlinks.clear();
+                    } else {
+                        clear_pending = true;
+                    }
                 }
+            }
+            if clear_pending {
+                tab.pending_file = None;
+                tab.clear_pending_view();
             }
             // Case 3: an open tab mounted on a symlink whose path moved (or
             // whose intermediate symlink moved, breaking the link).
@@ -732,17 +806,17 @@ impl Editor {
                 let moved_link = moved(&selected_abs);
                 if let Some(moved_link) = moved_link.as_ref()
                     && let Ok(path) = moved_link.strip_prefix(&root).map(Path::to_path_buf)
-                    && moved_link.canonicalize().ok().as_deref() == Some(canonical.as_path())
+                    && let Some((Some(resolved_canon), symlinks)) = resolved_links.get(moved_link)
+                    && resolved_canon == &canonical
                 {
                     if let Some(old) = tab.runtime.selected_path().map(Path::to_path_buf) {
                         tab.runtime.invalidate_file_history(&old);
                     }
-                    let symlinks = traversed_symlinks(moved_link);
                     tasks.push(Self::reopen_tab_at(
                         tab,
                         path,
                         canonical,
-                        symlinks,
+                        symlinks.clone(),
                         tab.id != dialog.card,
                     ));
                     if in_worktree.is_some() {
@@ -752,23 +826,47 @@ impl Editor {
                     }
                     continue;
                 }
-                if (moved_link.is_some() || opened_symlinks_moved)
-                    && let Ok(path) = canonical.strip_prefix(&root).map(Path::to_path_buf)
-                {
-                    if let Some(old) = tab.runtime.selected_path().map(Path::to_path_buf) {
-                        tab.runtime.invalidate_file_history(&old);
-                    }
-                    tasks.push(Self::reopen_tab_at(
-                        tab,
-                        path,
-                        canonical,
-                        Vec::new(),
-                        tab.id != dialog.card,
-                    ));
-                    if in_worktree.is_some() {
-                        refresh.push((tab.id, true));
+                if moved_link.is_some() || opened_symlinks_moved {
+                    if let Ok(path) = canonical.strip_prefix(&root).map(Path::to_path_buf) {
+                        if let Some(old) = tab.runtime.selected_path().map(Path::to_path_buf) {
+                            tab.runtime.invalidate_file_history(&old);
+                        }
+                        tasks.push(Self::reopen_tab_at(
+                            tab,
+                            path,
+                            canonical,
+                            Vec::new(),
+                            tab.id != dialog.card,
+                        ));
+                        if in_worktree.is_some() {
+                            refresh.push((tab.id, true));
+                        } else {
+                            drain_only.push(tab.id);
+                        }
                     } else {
-                        drain_only.push(tab.id);
+                        // The renamed folder broke a refused link whose target
+                        // lies outside this folder, so it can no longer stay
+                        // mounted on the pre-rename path.
+                        tab.opened_symlinks.clear();
+                        if tab.runtime.blocks_navigation() {
+                            tab.deleted = true;
+                            if in_worktree.is_some() {
+                                refresh.push((tab.id, false));
+                            }
+                        } else if self.active == Some(tab.id) {
+                            tasks.push(repository_task(
+                                tab.runtime
+                                    .update(RepositoryAction::BackToFiles { card: tab.id }),
+                            ));
+                            tab.show_folder();
+                            if in_worktree.is_some() {
+                                refresh.push((tab.id, true));
+                            } else {
+                                drain_only.push(tab.id);
+                            }
+                        } else {
+                            close.push(tab.id);
+                        }
                     }
                     continue;
                 }
@@ -776,6 +874,11 @@ impl Editor {
             if in_worktree.is_some() {
                 refresh.push((tab.id, false));
             }
+        }
+        for id in close {
+            self.close_and_remember(id);
+            refresh.retain(|&(tab, _)| tab != id);
+            drain_only.retain(|&tab| tab != id);
         }
         if !self.exiting
             && let Some(target) = focus_target
