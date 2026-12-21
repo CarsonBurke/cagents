@@ -11,7 +11,10 @@ pass), so the running turn can be captured.
     frames.py --follow-up FRAMES PROJECT
 
 With --follow-up it writes the short turn that answers the reader's next
-message instead, so the first exchange has a later one beneath it.
+message instead, so the first exchange has a later one beneath it. With
+--hold-answer the turn also waits, once its last step has finished, for
+`fixture-release.activity-answer` before it answers, so a scene can show
+the live group after a newer step has joined it.
 
 PROJECT is the conversation's directory, written into the commands the way
 an agent writes them. Nothing is run; every result is canned text.
@@ -87,6 +90,7 @@ def frame(**fields):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--follow-up", action="store_true")
+    parser.add_argument("--hold-answer", action="store_true")
     parser.add_argument("frames")
     parser.add_argument("project")
     arguments = parser.parse_args()
@@ -148,6 +152,8 @@ def main():
             result(uid, call, "Finished `dev` profile in 41.2s")
         # A moment between steps, so each one has a time of its own.
         lines.append(frame(_sleep=0.2))
+    if arguments.hold_answer:
+        lines.append(frame(_await="activity-answer"))
     assistant(f"{turn}answer", [{"type": "text", "text": answer}])
     # The answer ends the turn: the fixture adds no reply of its own.
     lines.append(frame(type="result", uuid=f"activity-{turn}result-@TURN@", subtype="success",

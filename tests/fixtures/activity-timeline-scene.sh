@@ -34,6 +34,17 @@
 #   activity-dark-finished-read    the same place once the turn is answered
 #
 # and prints where the row's line was in each.
+#
+# With FOCUS_PREVIEW=1 the reader instead walks the keyboard back from the
+# composer to the oldest row of the live preview; a newer step then joins the
+# group, taking that row out of the preview, and then the agent answers
+# (#8722). It shoots only:
+#
+#   activity-dark-live-focus        the keyboard on the running preview
+#   activity-dark-step-focus        once a newer step has joined it
+#   activity-dark-finished-focus    once the turn is answered
+#
+# and prints what the keyboard was on in each.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -173,9 +184,14 @@ relaunch() {
 }
 relaunched=
 
+[ -z "${READ_PREVIEW:-}" ] || [ -z "${FOCUS_PREVIEW:-}" ] || {
+    printf '%s\n' 'activity-timeline-scene: READ_PREVIEW runs alone' >&2
+    exit 2
+}
 relaunch dark
-rm -f "$config/fixture-release.activity-hold"
-/usr/bin/python3 "$here/activity-timeline-scene/frames.py" "$config/fixture-frames.jsonl.next" "$fixture/home/project"
+rm -f "$config/fixture-release.activity-hold" "$config/fixture-release.activity-answer"
+/usr/bin/python3 "$here/activity-timeline-scene/frames.py" ${FOCUS_PREVIEW:+--hold-answer} \
+    "$config/fixture-frames.jsonl.next" "$fixture/home/project"
 mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
 evidence cli project open "$fixture/home/project" >/dev/null
 channel=$(evidence cli --json channel spawn --repository "$fixture/home/project" --title "$title" |
@@ -209,6 +225,46 @@ if [ -n "${READ_PREVIEW:-}" ]; then
     printf 'activity-timeline-scene: the row read was at %s, and at %s once the turn was answered\n' \
         "$before" "${after:-nowhere on screen}"
     rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
+    exit 0
+fi
+if [ -n "${FOCUS_PREVIEW:-}" ]; then
+    # The control the keyboard is on, read from the app's accessibility tree.
+    focused() {
+        evidence nested /usr/bin/python3 "$HOME/.local/lib/niri-harness/share/a11y_probe.py" 4 |
+            /usr/bin/python3 -c '
+import json, sys
+names = [node.get("text", "") for node in json.load(sys.stdin)["nodes"] if node.get("focused")]
+print(" | ".join(names) or "(nothing)")'
+    }
+    report() {
+        sleep 2
+        printf 'activity-timeline-scene: %s: the keyboard is on %s\n' "$1" "$(focused)"
+        evidence shot "activity-$label-$1-focus"
+    }
+    # From the composer, which has the keyboard, back to the line counting
+    # the steps the preview leaves out, then on to the preview's oldest row,
+    # which the next step takes out of it.
+    evidence drive hover 1,1 >/dev/null
+    reached=false
+    for _ in $(seq 40); do
+        evidence drive key shift+Tab >/dev/null
+        sleep 0.3
+        case $(focused) in
+            *'earlier step'*) reached=true; break ;;
+        esac
+    done
+    [ "$reached" = true ] || { printf '%s\n' 'activity-timeline-scene: the keyboard never reached the preview' >&2; exit 1; }
+    evidence drive key Tab >/dev/null
+    sleep 0.3
+    report live
+    touch "$config/fixture-release.activity-hold"
+    wait_recorded 'activity-33-' 120
+    report step
+    touch "$config/fixture-release.activity-answer"
+    wait_recorded 'activity-answer-' 120
+    report finished
+    rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold" \
+        "$config/fixture-release.activity-answer"
     exit 0
 fi
 touch "$config/fixture-release.activity-hold"
