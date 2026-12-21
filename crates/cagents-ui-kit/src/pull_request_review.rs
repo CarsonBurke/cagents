@@ -448,7 +448,7 @@ impl ListedPullRequest {
     }
 
     #[cfg(test)]
-    fn new(pull_request: PullRequest, read_at: u64, reader: Option<u64>) -> Self {
+    pub(crate) fn new(pull_request: PullRequest, read_at: u64, reader: Option<u64>) -> Self {
         Self::from_arc(Arc::new(pull_request), read_at, reader)
     }
 
@@ -470,6 +470,10 @@ impl ListedPullRequest {
 
     pub(crate) fn updated_at(&self) -> Option<jiff::Timestamp> {
         self.updated_at
+    }
+
+    pub(crate) fn read_at(&self) -> u64 {
+        self.read_at
     }
 
     pub(crate) fn extend_confirmed_at(&mut self, confirmed_at: u64) -> bool {

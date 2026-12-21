@@ -173,11 +173,6 @@ impl Observations {
         }))
     }
 
-    /// When GitHub last confirmed the pull request at `url` under `reader`.
-    pub fn confirmed_at_for(&self, reader: Option<u64>, url: &str) -> Option<u64> {
-        Some(self.seen(reader?, url)?.read.at_unix_ms)
-    }
-
     /// `row` as the newest read of its pull request has it, when that is
     /// otherwise.
     fn pull_request(&self, row: &PullRequest) -> Option<PullRequest> {
@@ -269,6 +264,11 @@ impl Observations {
         let own_evidence_at = row
             .observed_at_unix_ms
             .or_else(|| own.read.map(|read| read.at_unix_ms));
+        let carries_evidence = |checks: &[crate::work::Check], pr: &PullRequest| {
+            !checks.is_empty()
+                || pr.checks.is_some_and(|summary| summary.outcome().is_some())
+                || pr.review.is_some()
+        };
         if let Some(shown) = self.pull_request(own) {
             let checks = if shown.checks == own.checks {
                 row.checks.clone()
@@ -276,8 +276,8 @@ impl Observations {
                 Vec::new()
             };
             // The row says how old its checks and review are while it has any.
-            let observed_at_unix_ms = if checks.is_empty() && shown.review.is_none() {
-                shown.read.map(|read| read.at_unix_ms)
+            let observed_at_unix_ms = if !carries_evidence(&checks, &shown) {
+                own_evidence_at.max(shown.read.map(|read| read.at_unix_ms))
             } else {
                 own_evidence_at
             };
@@ -299,8 +299,8 @@ impl Observations {
         if seen.read.at_unix_ms <= own_at {
             return None;
         }
-        let observed_at_unix_ms = if row.checks.is_empty() && own.review.is_none() {
-            Some(seen.read.at_unix_ms)
+        let observed_at_unix_ms = if !carries_evidence(&row.checks, own) {
+            own_evidence_at.max(Some(seen.read.at_unix_ms))
         } else {
             own_evidence_at
         };
@@ -322,13 +322,14 @@ impl Observations {
         else {
             return false;
         };
-        // Never overwrite a newer GitHub lifecycle with an older observation.
-        if let (Some(row_ms), Some(seen_updated)) = (row.updated_at_unix_ms, seen.updated)
-            && i64::try_from(row_ms)
-                .ok()
-                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                .is_some_and(|row_updated| row_updated > seen_updated)
-        {
+        // Never overwrite a newer read or GitHub lifecycle with an older
+        // observation (matching `Observations::take` ordering, including
+        // same-second `updated_at` ties).
+        let row_updated = row
+            .updated_at_unix_ms
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
+        if (row_updated, row.read_at.unwrap_or(0)) > (seen.updated, seen.read.at_unix_ms) {
             return false;
         }
         let newest = &seen.newest;
@@ -380,7 +381,7 @@ impl Observations {
         else {
             return false;
         };
-        if row.updated_at() > seen.updated {
+        if (row.updated_at(), row.read_at()) > (seen.updated, seen.read.at_unix_ms) {
             return false;
         }
         let newest = &seen.newest;
@@ -727,5 +728,103 @@ mod tests {
             seen.seen(reader, "https://github.com/acme/widgets/pull/1")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn conversation_row_preserves_newer_sync_time_and_summary_check_evidence_time() {
+        let mut seen = Observations::default();
+        // Another surface confirmed the PR at T2 = 2_000.
+        seen.take_row(&row(URL, PullRequestState::Open, 1, 2_000));
+
+        // Bug 1a: a daemon 304 Not Modified sync observed the PR at T3 = 3_000
+        // while its underlying listing read was T1 = 1_000. Updating from T2
+        // must not downgrade observed_at_unix_ms from T3 to T2.
+        let mut synced_row =
+            conversation_row(row(URL, PullRequestState::Open, 1, 1_000), Vec::new());
+        synced_row.observed_at_unix_ms = Some(3_000);
+        let shown = seen.conversation_row(&synced_row).unwrap();
+        assert_eq!(shown.observed_at_unix_ms, Some(3_000));
+        assert_eq!(
+            shown
+                .pull_request
+                .as_ref()
+                .and_then(|pr| pr.read)
+                .map(|r| r.at_unix_ms),
+            Some(2_000)
+        );
+
+        // Bug 1b: a row with empty detailed `row.checks` but non-empty summary
+        // `pull_request.checks` keeps its original evidence time (1_000) so
+        // expired summary counts are not extended by a lifecycle-only read at T2.
+        let mut with_summary = row(URL, PullRequestState::Open, 1, 1_000);
+        with_summary.checks = Some(Checks {
+            passed: 2,
+            ..Default::default()
+        });
+        let compacted = conversation_row(with_summary, Vec::new());
+        let shown = seen.conversation_row(&compacted).unwrap();
+        assert_eq!(shown.observed_at_unix_ms, Some(1_000));
+        assert_eq!(
+            shown
+                .pull_request
+                .as_ref()
+                .and_then(|pr| pr.read)
+                .map(|r| r.at_unix_ms),
+            Some(2_000)
+        );
+    }
+
+    #[test]
+    fn show_browser_and_sidebar_do_not_overwrite_newer_same_second_reads() {
+        let mut seen = Observations::default();
+        // Earlier read at updated_at = 2026-12-01T00:00:01Z, read_at = 1_000ms (Open, head "a1").
+        seen.take_row(&row(URL, PullRequestState::Open, 1, 1_000));
+        let reader = Read::new("me", 0).reader;
+
+        // Newer browser read in the same updated_at second (read_at = 2_000ms)
+        // with head "b2" and statusCheckRollup must not be overwritten by the
+        // older observation (which would clear its status_check_rollup).
+        let newer_pr: crate::github::PullRequest = serde_json::from_value(serde_json::json!({
+            "number": 20,
+            "title": "Retry",
+            "url": URL,
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "retry",
+            "headRefOid": "b2",
+            "baseRefName": "main",
+            "updatedAt": "2026-12-01T00:00:01Z",
+            "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        }))
+        .unwrap();
+        let mut listed =
+            crate::pull_request_review::ListedPullRequest::new(newer_pr, 2_000, Some(reader));
+        assert!(!seen.show_browser(&mut listed));
+        assert_eq!(listed.pull_request().head_ref_oid, "b2");
+        assert!(listed.pull_request().status_check_rollup.is_some());
+
+        // Same for a newer sidebar read in the same updated_at second.
+        let mut sidebar = SidebarPullRequest::new(
+            crate::model::ProjectId::new(),
+            20,
+            "Retry".into(),
+            URL.parse().unwrap(),
+            "retry".into(),
+            None,
+            false,
+            CheckStatus::Passing,
+        )
+        .read_by(Some(Read::new("me", 2_000)));
+        sidebar.state = Some(WorktreePullRequestState::Open);
+        sidebar.head_oid = Some("b2".into());
+        sidebar.updated_at_unix_ms = Some(
+            "2026-12-01T00:00:01Z"
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .as_millisecond() as u64,
+        );
+        assert!(!seen.show_sidebar(&mut sidebar));
+        assert_eq!(sidebar.head_oid.as_deref(), Some("b2"));
+        assert_eq!(sidebar.checks, CheckStatus::Passing);
     }
 }
