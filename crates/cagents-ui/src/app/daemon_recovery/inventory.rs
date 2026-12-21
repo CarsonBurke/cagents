@@ -250,9 +250,8 @@ impl RecoveryInventory {
             }
             if let Some(session) = session_guard.as_ref() {
                 let snapshot = session.snapshot();
-                if performed_io
-                    && (slot.generation.load(Ordering::Acquire) != generation
-                        || !session.client.is_quiet())
+                if slot.generation.load(Ordering::Acquire) != generation
+                    || (performed_io && !session.client.is_quiet())
                 {
                     *session_guard = None;
                     slot.clear_cached_meta();
@@ -372,9 +371,8 @@ impl RecoveryInventory {
                 }
                 if let Some(session) = session_guard.as_ref() {
                     let snapshot = session.snapshot();
-                    if performed_io
-                        && (slot.generation.load(Ordering::Acquire) != generation
-                            || !session.client.is_quiet())
+                    if slot.generation.load(Ordering::Acquire) != generation
+                        || (performed_io && !session.client.is_quiet())
                     {
                         *session_guard = None;
                         slot.clear_cached_meta();

@@ -243,11 +243,11 @@ fn serve_connection(
                             true,
                         ))
                     } else {
-                        let valid_token = guard.terminals.iter().any(|row| {
+                        let lineage_matches = guard.terminals.iter().any(|row| {
                             row.session.id == source.id
                                 && row.lineage.is_some_and(|item| item.token == lineage)
                         });
-                        if !valid_token {
+                        if !lineage_matches {
                             ServerMessage::Error(ProtocolError::new(
                                 ProtocolErrorCode::NotAdmitted,
                                 TERMINAL_INVENTORY_CHANGED,
