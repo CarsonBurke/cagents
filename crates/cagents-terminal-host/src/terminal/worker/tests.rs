@@ -1628,6 +1628,22 @@ fn unpublished_holder_timeout_leaves_the_id_available() {
                 PinnedProcess::open(root.parse().unwrap()).unwrap(),
             ))
         });
+    let report_sockets = || -> Vec<PathBuf> {
+        fs::read_dir(&paths.directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("report-"))
+            })
+            .collect()
+    };
+    assert!(
+        !report_sockets().is_empty(),
+        "the unpublished terminal should have bound a conversation report socket"
+    );
     let Err(error) = attempt.join().unwrap() else {
         panic!("the stopped holder must time out");
     };
@@ -1639,6 +1655,11 @@ fn unpublished_holder_timeout_leaves_the_id_available() {
         "the parked root survived"
     );
     assert!(!crate::daemon::child_reaper::has_outstanding_ownership());
+    assert!(
+        report_sockets().is_empty(),
+        "forced pre-grant kill left report sockets behind: {:?}",
+        report_sockets()
+    );
     let holders = paths.directory.join("holders");
     assert!(!crate::terminal::holder::socket(&holders, source.id).exists());
 
@@ -1657,7 +1678,6 @@ fn transcript_failure_after_the_root_is_reaped_leaves_the_id_available() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn transcript_failure_retains_a_job_that_left_the_reaped_roots_session() {
     if !isolated_retirement_worker_case() {
@@ -1680,9 +1700,14 @@ fn fail_transcript_after_root_reap(detached_job: bool) {
     let job_pid = fixture.path().join("job");
     let transcript = fixture.path().join("transcript");
     fs::create_dir(&transcript).unwrap();
+    #[cfg(target_os = "linux")]
+    let detached_script = r#"setsid /bin/sh -c 'echo "$$" > "$JOB_PID.tmp"; mv "$JOB_PID.tmp" "$JOB_PID"; exec sleep 60' </dev/null >/dev/null 2>&1 &
+           until test -e "$EXIT_ROOT"; do sleep .02; done"#;
+    #[cfg(target_os = "macos")]
+    let detached_script = r#"/usr/bin/perl -MPOSIX -e 'my $p = fork(); die unless defined $p; if ($p == 0) { POSIX::setsid() > 0 or die; open my $fh, ">", "$ENV{JOB_PID}.tmp" or die; print $fh "$$\n"; close $fh; rename "$ENV{JOB_PID}.tmp", $ENV{JOB_PID} or die; exec "/bin/sleep", "60"; }' </dev/null >/dev/null 2>&1 &
+           until test -e "$EXIT_ROOT"; do sleep .02; done"#;
     let mut source = shell_session(if detached_job {
-        r#"setsid /bin/sh -c 'echo "$$" > "$JOB_PID.tmp"; mv "$JOB_PID.tmp" "$JOB_PID"; exec sleep 60' </dev/null >/dev/null 2>&1 &
-           until test -e "$EXIT_ROOT"; do sleep .02; done"#
+        detached_script
     } else {
         r#"until test -e "$EXIT_ROOT"; do sleep .02; done"#
     });
@@ -6660,6 +6685,7 @@ fn every_inherited_marker_is_dropped_from_the_child_environment() {
     for name in sessions {
         command.env(name, "planted");
     }
+    command.env(holder::CUSTODY_MARKER_ENV, "planted");
     command.env("CLAUDE_CONFIG_DIR", "/home/a/.claude");
 
     scrub_inherited_markers(&mut command);
@@ -6667,6 +6693,12 @@ fn every_inherited_marker_is_dropped_from_the_child_environment() {
     for name in INHERITED_TERMINAL_MARKERS.iter().chain(&sessions) {
         assert_eq!(command.get_env(name), None, "{name} survived the scrub");
     }
+    assert_eq!(
+        command.get_env(holder::CUSTODY_MARKER_ENV),
+        None,
+        "{} survived the scrub",
+        holder::CUSTODY_MARKER_ENV
+    );
     assert_eq!(
         command.get_env("CLAUDE_CONFIG_DIR"),
         Some(OsStr::new("/home/a/.claude"))
