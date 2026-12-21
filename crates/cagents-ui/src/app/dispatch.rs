@@ -541,17 +541,30 @@ impl Cagents {
                 Task::none()
             }
             Message::ExternalUrlOpened(result) => {
-                self.status = Some(match result {
-                    Ok(()) => TransientNotice::success("Opened in the system browser"),
-                    Err(error) => TransientNotice::error(error),
-                });
+                match result {
+                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                        self.status = Some(TransientNotice::success("Opened in the system browser"));
+                    }
+                    // The person closed the desktop's chooser: nothing to report.
+                    Ok(file_manager::Opened::Dismissed) => {}
+                    Err(error) => self.status = Some(TransientNotice::error(error)),
+                }
                 Task::none()
             }
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 self.status = Some(match result {
-                    Ok(()) => TransientNotice::warning(
-                        "Opened in your system browser because the integrated browser wasn't available",
+                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                        TransientNotice::warning(
+                            "Opened in your system browser because the integrated browser wasn't available",
+                        )
+                        .with_details(reason.to_string())
+                    }
+                    // The chooser the person closed came from the fallback,
+                    // so the notice still says why it appeared, without
+                    // claiming the page opened.
+                    Ok(file_manager::Opened::Dismissed) => TransientNotice::warning(
+                        "The integrated browser wasn't available, so the page was offered to your system browser",
                     )
                     .with_details(reason.to_string()),
                     Err(error) => TransientNotice::error(error).with_details(reason.to_string()),
@@ -2085,7 +2098,7 @@ impl Cagents {
                 result,
             } => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication) => {}
+                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
                     Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
                         in_dialog,
                         TransientNotice::warning(format!(

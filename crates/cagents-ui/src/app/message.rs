@@ -440,7 +440,9 @@ pub enum Message {
     BrowserSystemOpened {
         card: CardId,
         browser: crate::model::BrowserId,
-        opened: bool,
+        /// What the desktop did, without the opener's error, which could
+        /// name the URL.
+        opened: Result<file_manager::Opened, ()>,
     },
     OpenLink(CardId, Url, LinkOpenGesture),
     OpenDocumentLink(CardId, String),
@@ -472,12 +474,12 @@ pub enum Message {
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
-    ExternalUrlOpened(Result<(), String>),
+    ExternalUrlOpened(Result<file_manager::Opened, String>),
     /// A page meant for a browser pane went to the system browser instead,
     /// because the integrated browser wasn't available for `reason`.
     #[cfg(target_os = "linux")]
     BrowserFallbackOpened {
-        result: Result<(), String>,
+        result: Result<file_manager::Opened, String>,
         reason: crate::capability::BrowserUnavailable,
     },
     #[cfg(target_os = "linux")]
