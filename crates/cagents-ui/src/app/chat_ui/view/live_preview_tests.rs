@@ -689,3 +689,293 @@ fn a_preview_nobody_opened_folds_to_its_line_when_the_work_ends() {
         "no choice is made for the reader"
     );
 }
+
+/// The actual pane, built as the runtime builds it each frame, kept across
+/// frames so focus lives on in it as it does in the window.
+mod focus {
+    use super::*;
+    use crate::app::chat_ui::step::{earlier_line_id, group_line_id};
+    use iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    type Ui<'a> = UserInterface<'a, Message, cosmic::Theme, cosmic::Renderer>;
+
+    const SIZE: iced::Size = iced::Size::new(620.0, 720.0);
+
+    pub(super) struct Pane {
+        pub(super) app: crate::app::Cagents,
+        pub(super) target: Target,
+        pub(super) key: String,
+        renderer: cosmic::Renderer,
+        cache: Option<Cache>,
+    }
+
+    impl Pane {
+        /// A pane on `runtime`, which shows one group.
+        pub(super) fn new(runtime: Runtime) -> Self {
+            let target = runtime.target;
+            let key = runtime.turns[0].key.clone();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.cards
+                .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+            Self {
+                app,
+                target,
+                key,
+                renderer: crate::app::tests::headless_renderer(),
+                cache: Some(Cache::new()),
+            }
+        }
+
+        pub(super) fn group_line(&self) -> iced::widget::Id {
+            group_line_id(self.target, &self.key)
+        }
+
+        pub(super) fn earlier_line(&self) -> iced::widget::Id {
+            earlier_line_id(self.target, &self.key)
+        }
+
+        /// One frame: the pane as it now stands, drawn, then `events`
+        /// delivered to it and `operations` run on it, with what it
+        /// published handled as the window handles it. Returns what the
+        /// events published.
+        pub(super) fn frame(
+            &mut self,
+            events: &[iced::Event],
+            cursor: iced::mouse::Cursor,
+            operations: Vec<Box<dyn Operation>>,
+        ) -> Vec<Message> {
+            let mut ui: Ui<'_> = UserInterface::build(
+                super::super::tests::card_view(&self.app, self.target, SIZE.width),
+                SIZE,
+                self.cache.take().unwrap_or_default(),
+                &mut self.renderer,
+            );
+            let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            ));
+            let mut drawn = Vec::new();
+            ui.update(
+                &[redraw],
+                cursor,
+                &mut self.renderer,
+                &mut clipboard::Null,
+                &mut drawn,
+            );
+            let mut messages = Vec::new();
+            for event in events {
+                ui.update(
+                    std::slice::from_ref(event),
+                    cursor,
+                    &mut self.renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+            }
+            for mut operation in operations {
+                loop {
+                    ui.operate(&self.renderer, operation.as_mut());
+                    match operation.finish() {
+                        operation::Outcome::Chain(next) => operation = next,
+                        _ => break,
+                    }
+                }
+            }
+            self.cache = Some(ui.into_cache());
+            for message in drawn.iter().chain(&messages) {
+                if let Message::ChatUi(action) = message {
+                    drop(self.app.handle_chat_ui(action.clone()));
+                }
+            }
+            messages
+        }
+
+        /// The control the keyboard is on, in the pane as it now stands.
+        pub(super) fn focused(&mut self) -> Option<iced::widget::Id> {
+            let mut ui: Ui<'_> = UserInterface::build(
+                super::super::tests::card_view(&self.app, self.target, SIZE.width),
+                SIZE,
+                self.cache.take().unwrap_or_default(),
+                &mut self.renderer,
+            );
+            let mut find = operation::focusable::find_focused();
+            ui.operate(&self.renderer, &mut operation::black_box(&mut find));
+            self.cache = Some(ui.into_cache());
+            match find.finish() {
+                operation::Outcome::Some(id) => Some(id),
+                _ => None,
+            }
+        }
+
+        /// Where the control `id` is drawn.
+        pub(super) fn bounds(&mut self, id: iced::widget::Id) -> iced::Rectangle {
+            struct Find(iced::widget::Id, Option<iced::Rectangle>);
+            impl Operation for Find {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn focusable(
+                    &mut self,
+                    id: Option<&iced::widget::Id>,
+                    bounds: iced::Rectangle,
+                    _: &mut dyn operation::Focusable,
+                ) {
+                    if id == Some(&self.0) {
+                        self.1 = Some(bounds);
+                    }
+                }
+            }
+            let mut ui: Ui<'_> = UserInterface::build(
+                super::super::tests::card_view(&self.app, self.target, SIZE.width),
+                SIZE,
+                self.cache.take().unwrap_or_default(),
+                &mut self.renderer,
+            );
+            let mut find = Find(id, None);
+            ui.operate(&self.renderer, &mut find);
+            self.cache = Some(ui.into_cache());
+            find.1.expect("the control is drawn")
+        }
+    }
+
+    pub(super) fn focus(id: iced::widget::Id) -> Box<dyn Operation> {
+        Box::new(operation::focusable::focus::<()>(id))
+    }
+
+    pub(super) fn tab() -> Box<dyn Operation> {
+        Box::new(operation::focusable::focus_next::<()>())
+    }
+
+    /// Enter going down, or one of the repeats of an Enter held down.
+    pub(super) fn enter(repeat: bool) -> iced::Event {
+        let key = iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter);
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    }
+
+    /// A pane on a live group whose earlier line the keyboard opened it
+    /// from, Tab having reached that line from the group's own line.
+    pub(super) fn opened_from_the_earlier_line() -> Pane {
+        let (runtime, _handle) = working(&work(7, true));
+        let mut pane = Pane::new(runtime);
+        let none = iced::mouse::Cursor::Unavailable;
+        drop(pane.frame(&[], none, vec![focus(pane.group_line()), tab()]));
+        assert_eq!(pane.focused(), Some(pane.earlier_line()));
+        let opened = pane.frame(&[enter(false)], none, Vec::new());
+        assert!(
+            matches!(&opened[..], [Message::ChatUi(Action::OpenTurn(target, key))]
+                if *target == pane.target && *key == pane.key),
+            "{opened:?}"
+        );
+        let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+        assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
+        pane
+    }
+}
+
+/// A keyboard reader who opens the group from the line counting what its
+/// preview leaves out keeps their place: that line goes, and the keyboard
+/// moves to the group's line, which now reads as open and closes it
+/// (#8721).
+#[test]
+fn opening_the_group_from_the_earlier_line_hands_the_keyboard_to_its_line() {
+    let mut pane = focus::opened_from_the_earlier_line();
+    let none = iced::mouse::Cursor::Unavailable;
+    // The next frame draws the open group, without the line that opened
+    // it. Drawing it is all that hands the keyboard on, as in the window:
+    // nothing else operates on the pane before the next key arrives.
+    drop(pane.frame(&[], none, Vec::new()));
+    let closed = pane.frame(&[focus::enter(false)], none, Vec::new());
+    assert!(
+        matches!(&closed[..], [Message::ChatUi(Action::ToggleTurn(target, key))]
+            if *target == pane.target && *key == pane.key),
+        "Enter reaches the group's line, which closes the group: {closed:?}"
+    );
+    let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+}
+
+/// The Enter that opened the group, held down, goes on repeating at the
+/// group's line once the keyboard is there; its repeats leave the group
+/// open rather than closing it again.
+#[test]
+fn a_held_enter_does_not_close_the_group_it_opened() {
+    let mut pane = focus::opened_from_the_earlier_line();
+    let none = iced::mouse::Cursor::Unavailable;
+    drop(pane.frame(&[], none, Vec::new()));
+    let repeated = pane.frame(&[focus::enter(true), focus::enter(true)], none, Vec::new());
+    assert!(
+        !repeated.iter().any(|message| matches!(
+            message,
+            Message::ChatUi(Action::OpenTurn(..) | Action::ToggleTurn(..))
+        )),
+        "{repeated:?}"
+    );
+    let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+}
+
+/// A pointer press opens the group as Enter does, but hands no keyboard
+/// focus on: a ring on the group's line would mark a place the pointer
+/// never chose.
+#[test]
+fn opening_the_group_with_the_pointer_leaves_the_keyboard_where_it_was() {
+    let (runtime, _handle) = working(&work(7, true));
+    let mut pane = focus::Pane::new(runtime);
+    drop(pane.frame(&[], iced::mouse::Cursor::Unavailable, Vec::new()));
+    let at = iced::mouse::Cursor::Available(pane.bounds(pane.earlier_line()).center());
+    let button = iced::mouse::Button::Left;
+    let opened = pane.frame(
+        &[
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(button)),
+        ],
+        at,
+        Vec::new(),
+    );
+    assert!(
+        opened
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::OpenTurn(..)))),
+        "{opened:?}"
+    );
+    drop(pane.frame(&[], at, Vec::new()));
+    assert_eq!(pane.focused(), None);
+}
+
+/// The line also goes when the agent answers and its preview folds; a
+/// keyboard reader on it is left on the group's line then too.
+#[test]
+fn a_preview_folding_under_the_keyboard_leaves_it_on_the_groups_line() {
+    let (runtime, handle) = prepared_runtime_for_test(&work(7, true));
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.busy = true;
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let mut pane = focus::Pane::new(runtime);
+    let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    let none = iced::mouse::Cursor::Unavailable;
+    drop(pane.frame(&[], none, vec![focus::focus(pane.earlier_line())]));
+    assert_eq!(pane.focused(), Some(pane.earlier_line()));
+
+    let target = pane.target;
+    answer(&handle, &mut pane.app, target);
+    let runtime = pane.app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+    drop(pane.frame(&[], none, Vec::new()));
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+}

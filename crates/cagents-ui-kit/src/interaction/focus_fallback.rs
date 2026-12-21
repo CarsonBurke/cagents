@@ -442,6 +442,21 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
             .as_widget()
             .a11y_nodes(layout, &state.children[0], p)
     }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
+    }
 }
 
 #[cfg(test)]
