@@ -2694,10 +2694,19 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
     // once the turn it steered has ended.
     transcript.apply(Event::TurnSettled);
     transcript.apply(text("steer", Role::User));
-    // Nor does the repeat open the next turn: what the agent reports ahead
-    // of that turn's own message is not work its message steers.
+    // What the harness does ahead of a turn's own message, such as adding a
+    // hook's context, is not work that message steers.
     transcript.apply(Event::TurnStarted);
-    transcript.apply(text("answer", Role::Assistant));
+    transcript.apply(Event::Item(Item {
+        role: Role::Assistant,
+        content: ItemContent::Tool {
+            name: crate::chat::protocol::HOOK_CONTEXT.into(),
+            input: String::new(),
+            output: "Mind the style guide.".into(),
+            status: ToolStatus::Succeeded,
+        },
+        ..crate::chat::stopped_notice("hook".into())
+    }));
     transcript.apply(text("next", Role::User));
     // A delivery is not the reader's message.
     transcript.apply(Event::Item(Item {
