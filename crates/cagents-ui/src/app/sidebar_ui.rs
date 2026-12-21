@@ -637,7 +637,7 @@ impl Cagents {
                 self.retry_shared_checkout(&repository)
             }
             SidebarAction::RemoveUnavailableProject(repository) => {
-                self.ask_unavailable_project_removal(&repository, None)
+                self.remove_unavailable_project(&repository)
             }
             SidebarAction::CreatePullRequest {
                 project_id,

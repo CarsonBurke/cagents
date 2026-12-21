@@ -502,18 +502,10 @@ impl Cagents {
                     sidebar::git_confirmation_confirm_id(),
                 ))
             }
-            ModalLayer::SidebarSelection => self
-                .sidebar_selection_ui
-                .dialog
-                .as_ref()
-                .map(|dialog| dialog.focus_target()),
-            ModalLayer::CandidatesSelection => self
-                .candidates_selection_ui
-                .dialog
-                .as_ref()
-                .map(|dialog| dialog.focus_target()),
-            ModalLayer::Project => Some(self.project_ui.focus_target()),
-            ModalLayer::Channel => Some(channel_ui::State::focus_target()),
+            ModalLayer::SidebarSelection => self.sidebar_selection_focus(),
+            ModalLayer::CandidatesSelection => self.candidates_dismissal_focus(),
+            ModalLayer::Project => Some(self.project_dialog_focus()),
+            ModalLayer::Channel => Some(self.channel_dialog_focus()),
             ModalLayer::Worktree => Some(worktree_dialog_focus_id()),
             ModalLayer::Resume => Some(resume_ui::focus_id()),
             ModalLayer::PullRequest => Some(pull_request_dialog_focus_id()),

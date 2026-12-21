@@ -1007,7 +1007,7 @@ fn project_cleanup_transport_failure_answers_only_a_local_removal() {
 
             // A peer's failed cleanup can be retried in this window.
             if !confirmed {
-                drop(app.ask_project_removal(project, BTreeSet::new()));
+                drop(app.ask_project_removal(project, BTreeSet::new(), false));
                 drop(app.handle_project_action(Action::ConfirmRemove));
                 drop(app.handle_project_action(Action::ProjectSessionsClosed(
                     project,
@@ -1504,7 +1504,7 @@ fn shared_project_removal_wait_leaves_the_confirmation_intact() {
     let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
     let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-    drop(app.ask_project_removal(project, BTreeSet::new()));
+    drop(app.ask_project_removal(project, BTreeSet::new(), false));
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
 
     assert_eq!(app.handle_project_action(Action::ConfirmRemove).units(), 0);
@@ -1722,7 +1722,7 @@ fn worktree_deletion_answers_stay_in_reach_beside_a_long_failure() {
 }
 
 #[test]
-fn project_and_worktree_deletion_start_on_cancel_and_enter_keeps_them() {
+fn project_and_worktree_deletion_start_on_the_deletion_and_cancel_keeps_them() {
     for remove in [false, true] {
         let repository = PathBuf::from("/repo");
         let primary = SidebarWorktree::from_durable(
@@ -1745,14 +1745,18 @@ fn project_and_worktree_deletion_start_on_cancel_and_enter_keeps_them() {
                 ProjectCommand::Delete
             },
         });
-        let cancel = widget::Id::new(if remove {
-            "dialog.project.remove.cancel"
+        let [cancel, confirm] = if remove {
+            [
+                "dialog.project.remove.cancel",
+                "dialog.project.remove.confirm",
+            ]
         } else {
-            "dialog.project.close"
-        });
+            ["dialog.project.close", "dialog.project.confirm"]
+        }
+        .map(widget::Id::new);
         assert_eq!(
             super::super::tests::focused_element(app.project_dialog_view().unwrap(), opening),
-            Some(cancel.clone())
+            Some(confirm)
         );
         let message = super::super::dialog_ui::tests::enter_control(
             app.project_dialog_view().unwrap(),
@@ -1765,6 +1769,33 @@ fn project_and_worktree_deletion_start_on_cancel_and_enter_keeps_them() {
         assert!(row(&app, linked.id).is_some());
         assert!(app.project_ui.removing.is_empty());
         assert!(app.project_ui.deletions.is_empty());
+    }
+}
+
+/// Not being asked about projects removes one at once, but a worktree's files
+/// are always asked about.
+#[test]
+fn a_skipped_project_removal_goes_at_once_and_a_worktree_still_asks() {
+    for remove in [true, false] {
+        let repository = PathBuf::from("/repo/.git");
+        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+        let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        app.settings.set_asks(REMOVAL, false);
+        let running = app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: (!remove).then_some(linked.id),
+            command: if remove {
+                ProjectCommand::Remove
+            } else {
+                ProjectCommand::Delete
+            },
+        });
+        assert_eq!(app.project_ui.modal_open(), !remove);
+        assert_eq!(app.project_ui.removing.contains_key(&repository), remove);
+        if remove {
+            assert!(running.units() > 0, "the removal itself runs");
+        }
     }
 }
 
@@ -2037,6 +2068,7 @@ fn pending_pr_checkout_survives_local_and_inflight_shared_project_removal() {
         let ticket = pane.review.fixture_existing_checkout_pending();
         let review_generation = pane.review.selection_generation();
         app.project_ui.remove_dialog = Some(ProjectRemoval {
+            changed: false,
             project: Some(project),
             repository: repository.clone(),
             kind: Default::default(),
@@ -2105,6 +2137,7 @@ fn a_device_refusal_blocks_the_deletion_dialog() {
     };
     let open = |app: &mut Cagents, check: u64| {
         app.project_ui.dialog = Some(Dialog {
+            changed: false,
             target: target.clone(),
             blocker: None,
             failure: None,
@@ -2230,6 +2263,7 @@ fn device_worktree_confirmation_binds_checkout_through_confirm_retry_and_reconfi
     let identity = fixture_checkout_identity(&linked.path, 42);
 
     app.project_ui.dialog = Some(Dialog {
+        changed: false,
         target: target.clone(),
         blocker: None,
         failure: None,

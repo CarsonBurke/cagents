@@ -929,6 +929,17 @@ impl Consent {
     }
 }
 
+const QUESTION: super::dialog_ui::Question = super::dialog_ui::Question::DeleteChannel;
+const CONFIRMATION: settings::Confirmation = settings::Confirmation::DeleteChannel;
+
+fn cancel_id() -> widget::Id {
+    widget::Id::new("dialog.channel.close")
+}
+
+fn confirm_id() -> widget::Id {
+    widget::Id::new("dialog.channel.confirm")
+}
+
 #[derive(Debug, Clone)]
 struct Deletion {
     channel: ChannelId,
@@ -1011,13 +1022,6 @@ impl State {
 
     pub(super) fn was_deleted(&self, id: ChannelId) -> bool {
         self.deleted.contains(&id)
-    }
-
-    pub(super) fn focus_target() -> widget::Id {
-        super::dialog_ui::Question::DeleteChannel.initial_focus(
-            widget::Id::new("dialog.channel.close"),
-            widget::Id::new("dialog.channel.confirm"),
-        )
     }
 }
 
@@ -1286,6 +1290,7 @@ impl Cagents {
                 self.delete_consented_channel(deletion.channel, &deletion.consent)
             }
             Action::Dismiss => {
+                self.dismiss_confirmation(CONFIRMATION);
                 // Declining to delete a channel whose deletion failed is the
                 // answer to that failure, so its row stops asking.
                 if let Some(dismissed) = self.channel_ui.dialog.take()
@@ -2319,8 +2324,10 @@ impl Cagents {
             .is_none_or(|state| !state.kind.is_utility())
     }
 
-    /// Opens a channel's delete confirmation, or deletes an empty channel at
-    /// once unless `always_confirm`.
+    /// Opens a channel's delete confirmation. An empty channel goes at once
+    /// unless `always_confirm`, and any does once the person chose not to be
+    /// asked, though unsaved editors still ask to be saved and a deletion
+    /// that failed still says why.
     fn begin_channel_deletion(&mut self, id: ChannelId, always_confirm: bool) -> Task<Message> {
         if self.channel_ui.is_deleting(id) || self.refuse_workspace_write() {
             return Task::none();
@@ -2337,10 +2344,26 @@ impl Cagents {
         if consent.conversations == 0 && consent.unsaved.is_empty() && !always_confirm {
             return self.delete_channel(id);
         }
+        if !self.asks(CONFIRMATION) && !self.channel_ui.failed.contains_key(&id) {
+            return self.delete_consented_channel(id, &consent);
+        }
         self.open_channel_deletion_dialog(id, consent, false)
     }
 
-    /// Shows the delete confirmation for `consent`, opening on Cancel.
+    /// Where the delete confirmation takes the keyboard: Delete, or Cancel
+    /// when the channel changed under an answer already given, so that the
+    /// same key pressed again doesn't agree to what it now says.
+    pub(super) fn channel_dialog_focus(&self) -> widget::Id {
+        let ready = !self.workspace_write_held()
+            && self
+                .channel_ui
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.changed);
+        QUESTION.initial_focus_if(ready, cancel_id(), confirm_id())
+    }
+
+    /// Shows the delete confirmation for `consent`.
     fn open_channel_deletion_dialog(
         &mut self,
         id: ChannelId,
@@ -2376,7 +2399,8 @@ impl Cagents {
             failure: self.channel_ui.failed.get(&id).cloned(),
             kept,
         });
-        iced::widget::operation::focus(State::focus_target()).map(cosmic::Action::App)
+        self.dismiss_confirmation(CONFIRMATION);
+        iced::widget::operation::focus(self.channel_dialog_focus()).map(cosmic::Action::App)
     }
 
     /// Whether this editor holds work that closing it would lose: unsaved
@@ -2452,7 +2476,8 @@ impl Cagents {
             return self.open_channel_deletion_dialog(id, current, true);
         }
         if current.unsaved.is_empty() {
-            return self.delete_channel(id);
+            let remember = self.commit_confirmation(CONFIRMATION);
+            return Task::batch([remember, self.delete_channel(id)]);
         }
         // Each unsaved editor is offered Save first, as closing it alone
         // would; the deletion continues once every one is resolved.
@@ -3394,13 +3419,14 @@ impl Cagents {
         if let Some(reason) = self.workspace_write_hold_reason() {
             rows.push(design::caption(reason).into());
         }
+        rows.push(self.dont_ask_again_control(CONFIRMATION, true));
         let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
-                .id(widget::Id::new("dialog.channel.close"))
+                .id(cancel_id())
                 .on_press(Message::ChannelUi(Action::Dismiss)),
             crate::ui_controls::button::destructive("Delete channel")
                 .instead("Retry delete", dialog.failure.is_some())
-                .id(widget::Id::new("dialog.channel.confirm"))
+                .id(confirm_id())
                 .on_press_maybe(
                     (!self.workspace_write_held())
                         .then_some(Message::ChannelUi(Action::ConfirmDelete)),
@@ -3409,7 +3435,7 @@ impl Cagents {
         // A long failure or list of unsaved editors scrolls; the answers stay
         // in reach.
         Some(super::dialog_ui::confirmation_surface(
-            super::dialog_ui::Question::DeleteChannel,
+            QUESTION,
             widget::column::with_children(rows).spacing(space::M),
             actions,
             480.0,

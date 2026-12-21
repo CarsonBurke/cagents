@@ -32,6 +32,10 @@ pub(super) fn phone_popover_width() -> f32 {
     crate::ui_controls::scrolling_width(WIDTH) + 2.0 * space::S
 }
 
+fn remove_confirm_id() -> widget::Id {
+    widget::Id::new("phone.remove.confirm")
+}
+
 fn scroll_id() -> widget::Id {
     widget::Id::new("phone-popover-scroll")
 }
@@ -463,7 +467,7 @@ impl Cagents {
             Action::Remove(fingerprint) => {
                 self.phone_ui.removing = Some(fingerprint);
                 self.phone_ui.notice = None;
-                Task::none()
+                iced::widget::operation::focus(remove_confirm_id()).map(cosmic::Action::App)
             }
             Action::Details(shown) => {
                 self.phone_ui.details = Some(shown);
@@ -939,6 +943,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                                     .on_press(Message::Phone(Action::CancelRemove))
                                     .into(),
                                 crate::ui_controls::button::destructive("Remove")
+                                    .id(remove_confirm_id())
                                     .on_press_maybe(
                                         (!state.busy)
                                             .then_some(Message::Phone(Action::ConfirmRemove)),

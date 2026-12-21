@@ -10,14 +10,20 @@ use crate::settings;
 /// keyboard starts and whether the person may stop being asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consequence {
-    /// Common and recoverable: the committing action takes focus, so Enter
-    /// answers the question the person meant to ask, and the dialog offers
-    /// "Don't ask again".
+    /// Common, and what it ends can be opened again: the committing action
+    /// takes focus, so Enter answers the question the person meant to ask,
+    /// and the dialog offers "Don't ask again".
     Routine(settings::Confirmation),
-    /// Can't be undone: the dismissal takes focus, so a reflexive Enter
-    /// keeps everything as it is. The committing action is one Tab, Shift+Tab
-    /// or arrow away, and the question is always asked.
-    Irreversible,
+    /// Exactly what the person just asked for, by a control that names it,
+    /// but which can't be undone or shows outside the app: the committing
+    /// action takes focus, and the question is always asked.
+    Requested,
+    /// A cost of something else the person asked for, such as the draft a
+    /// closing tab would lose, or a question that arrives in its own time:
+    /// the dismissal takes focus, so a reflexive Enter keeps everything as it
+    /// is. The committing action is one Tab, Shift+Tab or arrow away, and the
+    /// question is always asked.
+    Unexpected,
     /// Lets an agent act with the permissions shown: the person reads what
     /// they agree to before agreeing, so the dismissal takes focus, and the
     /// question is always asked.
@@ -31,8 +37,8 @@ impl Consequence {
     /// The control a confirmation opens with keyboard focus on.
     pub fn initial_focus(self, dismiss: widget::Id, confirm: widget::Id) -> widget::Id {
         match self {
-            Self::Routine(_) => confirm,
-            Self::Irreversible | Self::Authorization | Self::Report => dismiss,
+            Self::Routine(_) | Self::Requested => confirm,
+            Self::Unexpected | Self::Authorization | Self::Report => dismiss,
         }
     }
 }
@@ -44,12 +50,10 @@ macro_rules! questions {
         /// Every question the application asks, in a [`confirmation_surface`] or
         /// in place in an [`inline_question`]. Each names what its committing
         /// action costs, so where the keyboard starts is decided here, once,
-        /// rather than by whichever code opens it: a question that loses work
-        /// can't open with Enter on its destructive button because its opener
-        /// reused a routine question's focus, or forgot to place focus at all.
-        ///
-        /// Only questions whose action is common and recoverable, and which the
-        /// person may choose not to be asked again, are routine (#2711).
+        /// rather than by whichever code opens it: a question the person
+        /// didn't expect can't open with Enter on its destructive button
+        /// because its opener reused another question's focus, or forgot to
+        /// place focus at all.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Question {
             $($(#[$doc])* $question,)*
@@ -87,17 +91,19 @@ questions! {
     /// Marking conflicted files resolved while they still hold conflict
     /// markers, or abandoning a merge, rebase, cherry-pick or revert.
     ConfirmGitCommand,
-    /// Deleting several sidebar rows at once.
+    /// Deleting a channel and its panes.
+    DeleteChannel,
+    /// Removing a project, its channels and their sessions.
+    RemoveProject,
+    /// Deleting several channels, or removing several projects, at once.
     DeleteSidebarSelection,
+    /// Deleting several worktrees from disk at once.
+    DeleteSelectedWorktrees,
+    /// Deleting a worktree from disk.
+    DeleteWorktree,
     /// Dismissing the selected candidates, and deleting their worktrees
     /// when asked.
     DismissCandidates,
-    /// Removing a project, its channels and their sessions.
-    RemoveProject,
-    /// Deleting a worktree from disk.
-    DeleteWorktree,
-    /// Deleting a channel and its panes.
-    DeleteChannel,
     /// Closing the window with unsaved work.
     CloseWithUnsavedWork,
     /// Discarding an automation's unsaved changes.
@@ -153,29 +159,32 @@ impl Question {
             Self::CloseActiveTerminal => {
                 Consequence::Routine(settings::Confirmation::CloseActiveTerminal)
             }
+            Self::DeleteChannel => Consequence::Routine(settings::Confirmation::DeleteChannel),
+            Self::RemoveProject => Consequence::Routine(settings::Confirmation::RemoveProject),
+            Self::DeleteSidebarSelection => {
+                Consequence::Routine(settings::Confirmation::DeleteSidebarSelection)
+            }
             Self::TerminalPaneKept => Consequence::Report,
+            Self::ResetSettings
+            | Self::DiscardChanges
+            | Self::ConfirmGitCommand
+            | Self::DeleteSelectedWorktrees
+            | Self::DeleteWorktree
+            | Self::DismissCandidates
+            | Self::RemoveAutomation
+            | Self::ForgetHome
+            | Self::DiscardPendingReview
+            | Self::SubmitReview
+            | Self::UseUsageReset => Consequence::Requested,
             Self::StopSendingFirstMessage
             | Self::DiscardUnsentMessage
             | Self::LeaveTerminalProcessesRunning
-            | Self::ResetSettings
-            | Self::DiscardChanges
-            | Self::ConfirmGitCommand
-            | Self::DeleteSidebarSelection
-            | Self::DismissCandidates
-            | Self::RemoveProject
-            | Self::DeleteWorktree
-            | Self::DeleteChannel
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
             | Self::PasteMultipleLines
-            | Self::RemoveAutomation
-            | Self::ForgetHome
             | Self::EndCloseHolders
-            | Self::DiscardPendingReview
-            | Self::SubmitReview
-            | Self::UseUsageReset
             | Self::InstallUpdate
-            | Self::UseExistingCheckout => Consequence::Irreversible,
+            | Self::UseExistingCheckout => Consequence::Unexpected,
             Self::EnableAutomation | Self::RunAutomationNow => Consequence::Authorization,
         }
     }
@@ -200,11 +209,12 @@ impl Question {
             | Self::ResetSettings
             | Self::DiscardChanges
             | Self::ConfirmGitCommand
-            | Self::DeleteSidebarSelection
-            | Self::DismissCandidates
-            | Self::RemoveProject
-            | Self::DeleteWorktree
             | Self::DeleteChannel
+            | Self::RemoveProject
+            | Self::DeleteSidebarSelection
+            | Self::DeleteSelectedWorktrees
+            | Self::DeleteWorktree
+            | Self::DismissCandidates
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
             | Self::PasteMultipleLines
@@ -216,13 +226,32 @@ impl Question {
     pub const fn skippable(self) -> Option<settings::Confirmation> {
         match self.consequence() {
             Consequence::Routine(confirmation) => Some(confirmation),
-            Consequence::Irreversible | Consequence::Authorization | Consequence::Report => None,
+            Consequence::Requested
+            | Consequence::Unexpected
+            | Consequence::Authorization
+            | Consequence::Report => None,
         }
     }
 
     /// The control this question opens with keyboard focus on.
     pub fn initial_focus(self, dismiss: widget::Id, confirm: widget::Id) -> widget::Id {
         self.consequence().initial_focus(dismiss, confirm)
+    }
+
+    /// [`Self::initial_focus`], or the dismissal while the committing action
+    /// can't be pressed or asks for a second look: a disabled button takes
+    /// no focus, which would leave the keyboard nowhere.
+    pub fn initial_focus_if(
+        self,
+        ready: bool,
+        dismiss: widget::Id,
+        confirm: widget::Id,
+    ) -> widget::Id {
+        if ready {
+            self.initial_focus(dismiss, confirm)
+        } else {
+            dismiss
+        }
     }
 
     /// Moves keyboard focus to where this question opens.
