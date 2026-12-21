@@ -1300,6 +1300,43 @@ mod action_tests {
         opened
     }
 
+    fn notice_messages(app: &Cagents) -> Vec<&str> {
+        app.notices
+            .recent()
+            .map(|entry| entry.notice.message.as_str())
+            .collect()
+    }
+
+    /// Closing the desktop's application chooser opens nothing, so no
+    /// notice says the page opened, and none reports a failure.
+    #[test]
+    fn a_closed_chooser_is_neither_an_open_nor_a_failure() {
+        let (mut app, card, _) = app();
+        let (browser, _) = app.browser_system_request(card).unwrap();
+        drop(app.update(Message::BrowserSystemOpened {
+            card,
+            browser,
+            opened: Ok(file_manager::Opened::Dismissed),
+        }));
+        drop(app.update(Message::ExternalUrlOpened(Ok(
+            file_manager::Opened::Dismissed,
+        ))));
+        assert_eq!(notice_messages(&app), Vec::<&str>::new());
+
+        // The chooser came from the fallback, so why it appeared still shows.
+        drop(app.update(Message::BrowserFallbackOpened {
+            result: Ok(file_manager::Opened::Dismissed),
+            reason: BrowserUnavailable::NotWayland,
+        }));
+        let notice = &app.notices.recent().next().unwrap().notice;
+        assert!(!notice.message.contains("Opened"), "{}", notice.message);
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(
+            notice.details.as_deref(),
+            Some(BrowserUnavailable::NotWayland.to_string().as_str())
+        );
+    }
+
     #[tokio::test]
     async fn an_explicit_open_goes_to_the_system_browser_while_unavailable() {
         let (mut app, _, parent) = app();
