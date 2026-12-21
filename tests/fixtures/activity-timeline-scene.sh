@@ -230,7 +230,7 @@ fi
 if [ -n "${FOCUS_PREVIEW:-}" ]; then
     # The control the keyboard is on, read from the app's accessibility tree.
     focused() {
-        evidence nested /usr/bin/python3 "$HOME/.local/lib/niri-harness/share/a11y_probe.py" 4 |
+        evidence nested /usr/bin/python3 "${CAGENTS_EVIDENCE_REAL_HOME:-$HOME}/.local/lib/niri-harness/share/a11y_probe.py" 4 |
             /usr/bin/python3 -c '
 import json, sys
 names = [node.get("text", "") for node in json.load(sys.stdin)["nodes"] if node.get("focused")]

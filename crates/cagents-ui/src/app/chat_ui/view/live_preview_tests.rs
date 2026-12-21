@@ -1019,6 +1019,19 @@ fn a_row_leaving_the_preview_under_the_keyboard_leaves_it_on_the_earlier_line() 
     );
 }
 
+/// Focus the reader sends elsewhere as the row leaves goes where they sent it.
+#[test]
+fn focus_moved_as_a_preview_row_leaves_stays_where_it_was_moved() {
+    let (mut pane, handle) = pane_on_a_preview_row(1);
+    let target = pane.target;
+    next_step(&handle, &mut pane.app, target, "c8");
+    let none = iced::mouse::Cursor::Unavailable;
+    drop(pane.frame(&[], none, vec![focus::focus(pane.group_line())]));
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+    drop(pane.frame(&[], none, Vec::new()));
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+}
+
 /// A row that stays in the preview keeps the keyboard as others come and go.
 #[test]
 fn a_row_staying_in_the_preview_keeps_the_keyboard() {
