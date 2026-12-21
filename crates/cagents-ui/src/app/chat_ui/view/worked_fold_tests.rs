@@ -587,6 +587,21 @@ fn a_message_that_began_a_turn_beside_a_steer_folds_the_work_before_them() {
 }
 
 #[test]
+fn unanswered_work_stays_open_while_the_agent_works_on_the_message_after_it() {
+    // Nothing marks the message as a steer, as when a daemon restarted
+    // since, yet the agent had not answered: it may still be at that work.
+    let mut items = exchange();
+    items.truncate(4);
+    items[1] = narrates("n1", "Looking at how the test schedules its timers.", 1_000);
+    items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(command("c4", chat::ToolStatus::Running, 22_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
 fn a_message_of_images_alone_begins_a_turn() {
     // Only a message's words carry its place, so images read as a request.
     let mut items = exchange();

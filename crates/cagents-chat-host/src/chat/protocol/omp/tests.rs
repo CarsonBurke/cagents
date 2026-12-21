@@ -7596,3 +7596,52 @@ fn omp_places_a_queued_message_it_takes_into_the_run_as_beginning_an_exchange() 
         .map(|(text, steered)| (text.to_owned(), steered))
     );
 }
+
+/// OMP takes its follow-ups in the order they were queued: once it takes
+/// one, any queued before it is no longer coming, and a steer that says the
+/// same is a steer.
+#[test]
+fn omp_forgets_a_follow_up_queued_before_one_it_took_in() {
+    let mut adapter = Omp {
+        ready: true,
+        session_id: Some("session".into()),
+        ..Default::default()
+    };
+    let mut turn = crate::chat::turn_work::TurnWork::default();
+    let mut placed = Vec::new();
+    let mut feed = |step: Step| placed.extend(turn.place_step(&mut { step }));
+    let user = |text: &str| json!({"role":"user","timestamp":1,"content":text});
+    let said = json!({"type":"message_update","message":{"role":"assistant","timestamp":2},
+        "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"On it."}});
+    feed(
+        adapter
+            .receive(json!({"type":"message_start","message":user("begin")}))
+            .unwrap(),
+    );
+    feed(adapter.receive(json!({"type":"agent_start"})).unwrap());
+    feed(adapter.receive(said.clone()).unwrap());
+    for text in ["dropped", "taken"] {
+        feed(
+            adapter
+                .command(Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Queue,
+                })
+                .unwrap(),
+        );
+    }
+    for text in ["taken", "dropped"] {
+        feed(
+            adapter
+                .receive(json!({"type":"message_start","message":user(text)}))
+                .unwrap(),
+        );
+        feed(adapter.receive(said.clone()).unwrap());
+    }
+    assert_eq!(
+        placed,
+        [("begin", false), ("taken", false), ("dropped", true)]
+            .map(|(text, steered)| (text.to_owned(), steered))
+    );
+}

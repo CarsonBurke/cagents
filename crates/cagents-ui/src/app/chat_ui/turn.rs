@@ -1295,7 +1295,8 @@ pub(super) fn group<'c, T: Borrow<Item>>(
 /// it, which is where the reader sees how that helper stands; nor, while the
 /// agent works, work that the messages since were all steers into: the
 /// reader steered the work in progress rather than leaving it behind, and
-/// the agent is still at it. What other agents send, such as a helper's
+/// the agent is still at it; nor, while it works, the newest exchange before
+/// it has answered. What other agents send, such as a helper's
 /// report, opens a group but not an exchange: the agent goes on with the
 /// work it is part of, which folds with it up to the answer; what came after
 /// the answer stays in view.
@@ -1347,6 +1348,13 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         let answer = shown
             .and_then(|shown| exchange[answering].prose.get(shown))
             .filter(|placed| placed.slot == Slot::Prose);
+        // Nor, while the agent works, does the newest exchange fold with no
+        // answer yet: the message after it may have reached that work, as
+        // one sent from a client that could not say so or before the daemon
+        // restarted would, unmarked.
+        if answer.is_none() && under_way.is_some() && opened + 2 == heads.len() {
+            continue;
+        }
         let folded = &exchange[..=answering];
         // Prose of the answering group before what stays in view is work.
         let worked_prose = |at: usize, turn: &Turn| match shown {

@@ -1088,8 +1088,12 @@ impl Adapter for Omp {
                 if text(message, "role") == "user" {
                     let said = content_text(&message["content"]);
                     if let Some(at) = self.follow_ups.iter().position(|queued| *queued == said) {
+                        // OMP takes its follow-ups in the order they were
+                        // queued, so none queued before this one is still
+                        // to come: a stop or a new conversation dropped it.
+                        self.follow_ups.drain(..at);
                         if kind == "message_end" {
-                            self.follow_ups.remove(at);
+                            self.follow_ups.pop_front();
                         }
                         step.follow_ups
                             .extend(items.iter().map(|item| item.id.clone()));

@@ -959,11 +959,8 @@ impl Store {
     }
     fn exists(&self, id: &str) -> Result<bool, StoreError> {
         self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
-                [id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)")?
+            .query_row([id], |row| row.get(0))
             .map_err(StoreError::from)
     }
     /// Every unbounded field becomes a byte-addressed chunk, so the serialized item
