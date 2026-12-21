@@ -525,23 +525,14 @@ impl Handle {
                         }
                     }
                 }
-                Fired::Waits => {}
-                Fired::Stopped => {
-                    if let Some(firing) = work.firing.remove(&due.lineage)
-                        && let Some(held) = work.held.get_mut(&due.lineage)
-                    {
-                        held.release_starting(firing.turn);
-                        if held.is_empty() {
-                            work.held.remove(&due.lineage);
-                        }
-                    }
-                }
-                Fired::Refused(error) => {
+                Fired::Waits | Fired::Stopped => {}
+                Fired::Refused { error, handed_over } => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                    // A Stop meanwhile held the run's turn, which won't come.
-                    if let Some(firing) = work.firing.remove(&due.lineage)
+                    if handed_over
+                        && let Some(firing) = work.firing.remove(&due.lineage)
                         && let Some(held) = work.held.get_mut(&due.lineage)
                     {
+                        // A Stop meanwhile held the run's turn, which won't come.
                         held.release_starting(firing.turn);
                         if held.is_empty() {
                             work.held.remove(&due.lineage);
@@ -802,10 +793,16 @@ impl Handle {
     ) -> Result<Outcome, String> {
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
         let request = without_late_note(request);
-        if self.work().held.contains_key(&lineage) {
+        let mut refreshed = false;
+        let mut work = loop {
+            let work = self.work();
+            if refreshed || !work.held.contains_key(&lineage) {
+                break work;
+            }
+            drop(work);
             refresh_turn_state(handle);
-        }
-        let mut work = self.work();
+            refreshed = true;
+        };
         let turn = handle.turn_state();
         if work
             .held
@@ -904,19 +901,26 @@ impl Handle {
         // Never wait behind shutdown's writer, which may be joining this
         // thread.
         let Some(_control) = control.try_shared() else {
-            return Fired::Refused("cagents is changing control".into());
+            return Fired::Refused {
+                error: "cagents is changing control".into(),
+                handed_over: false,
+            };
         };
         // A confirmed update holds new work until it is installed; the
         // successor runs what came due meanwhile.
         if super::client::ensure_control_open(host).is_err()
             || agent_execution::mailbox::defers_for_update(host)
         {
-            return Fired::Refused("cagents takes no new work now".into());
+            return Fired::Refused {
+                error: "cagents takes no new work now".into(),
+                handed_over: false,
+            };
         }
         let command = chat::Command::RunScheduled {
             prompt: chat::schedule::run_prompt(&due.prompt, due.at, now),
             wakeup: matches!(due.item, Item::Wakeup(_)),
         };
+        let mut handed_over = false;
         let submitted = agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
             {
                 let mut work = self.work();
@@ -929,6 +933,7 @@ impl Handle {
                     return Err(chat::runtime::Rejection::Refused(STOPPED_MEANWHILE.into()));
                 }
                 let turn = chat.handle.turn_generation();
+                handed_over = true;
                 if let Some(previous) = work.firing.insert(due.lineage, Firing { turn, since: now })
                     && let Some(held) = work.held.get_mut(&due.lineage)
                 {
@@ -946,7 +951,7 @@ impl Handle {
             Err(chat::runtime::Rejection::Refused(error)) if error == STOPPED_MEANWHILE => {
                 Fired::Stopped
             }
-            Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused(error),
+            Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused { error, handed_over },
             Err(chat::runtime::Rejection::Unacknowledged(error)) => {
                 tracing::warn!(chat = %chat.id, %error, "a scheduled run may not have started");
                 Fired::Ran
@@ -1134,7 +1139,9 @@ enum Fired {
     /// The reader stopped it after it came due, before it was handed over.
     Stopped,
     /// The conversation or the daemon refused it before it could start.
-    Refused(String),
+    /// `handed_over` is true only when `fire` recorded a new `Work::firing`
+    /// entry for this attempt.
+    Refused { error: String, handed_over: bool },
 }
 
 /// Notes that `item` ran at `now`: a one-time job and the wakeup are done,
