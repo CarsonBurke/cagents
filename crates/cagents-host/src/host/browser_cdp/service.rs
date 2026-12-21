@@ -409,7 +409,9 @@ fn handshake(
     );
     let socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config()));
     drop(finished);
-    let socket = socket.ok()?;
+    let socket = socket
+        .inspect_err(|error| tracing::debug!(%error, "refused a browser connection's handshake"))
+        .ok()?;
     let grant = admitted?;
     let in_flight = in_flight?;
     socket.get_ref().set_read_timeout(None).ok()?;
@@ -527,6 +529,72 @@ mod tests {
         };
         assert!(closed >= HANDSHAKE_DEADLINE - Duration::from_millis(100));
         assert!(connect(&url).is_ok(), "the URL was not spent");
+    }
+
+    /// Sends a handshake for `url` with `key` and answers the response head,
+    /// or `None` when the endpoint closed the connection without one.
+    fn raw_handshake(url: &str, key: &str) -> Option<String> {
+        use std::io::{Read, Write};
+        let request = url.into_client_request().unwrap();
+        let port = request.uri().port_u16().unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            request.uri().path()
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => head.push(byte[0]),
+            }
+        }
+        (!head.is_empty()).then(|| String::from_utf8(head).unwrap())
+    }
+
+    /// RFC 6455's own handshake example (section 1.3) is answered with its
+    /// published accept key, which tungstenite derives with SHA-1.
+    #[test]
+    fn the_rfc_6455_example_handshake_gets_its_published_accept_key() {
+        let (service, grants) = echo();
+        let url = service.mint(Grant::Person).unwrap();
+        let head = raw_handshake(&url, "dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+        let accept = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("sec-websocket-accept")
+                .then(|| value.trim())
+        });
+        assert_eq!(accept, Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        assert_eq!(
+            grants.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Grant::Person
+        );
+    }
+
+    /// A key that isn't 16 base64-encoded bytes breaks RFC 6455, so the
+    /// handshake is refused before its token is looked at.
+    #[test]
+    fn a_handshake_with_a_malformed_key_is_refused_without_spending_its_url() {
+        let (service, grants) = echo();
+        let url = service.mint(Grant::Person).unwrap();
+        for key in ["", "dGhlIHNhbXBsZSBub25jZQ!!", "AAAAAAAAAAAAAAAAAAAAAAAA"] {
+            let head = raw_handshake(&url, key);
+            assert!(
+                head.as_deref().is_none_or(|head| !head.contains(" 101 ")),
+                "{key:?} was accepted: {head:?}"
+            );
+        }
+        assert!(grants.try_recv().is_err());
+        assert!(connect(&url).is_ok(), "a refused handshake spent the URL");
     }
 
     #[test]
