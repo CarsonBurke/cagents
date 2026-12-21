@@ -817,7 +817,7 @@ impl Cagents {
         self.synchronize_lifecycle_budget();
         for runtime in self.cards.values_mut() {
             if let CardRuntime::Chat(runtime) = runtime {
-                runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+                runtime.set_tool_groups_expanded(self.settings.chat_expand_tool_groups);
             }
         }
         let mut tasks = Vec::new();

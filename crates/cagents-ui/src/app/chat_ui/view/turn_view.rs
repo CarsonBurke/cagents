@@ -815,8 +815,10 @@ impl Runtime {
                 (&turn.summary, self.strip_status(turn)).hash(&mut hasher);
                 self.opened.get(&turn.key).hash(&mut hasher);
                 self.tool_groups_expanded.hash(&mut hasher);
-                // The live group previews its newest rows.
+                // The live group previews its newest rows, and a preview the
+                // reader read in stays once the work ends.
                 turn.live.hash(&mut hasher);
+                self.kept_previews.get(&turn.key).hash(&mut hasher);
                 (self.flat_steps(turn), turn.thinking, &turn.pauses).hash(&mut hasher);
                 // A running group's live timer reads the shared clock on redraw
                 // without rebuilding the row; a finished one hashes its settled

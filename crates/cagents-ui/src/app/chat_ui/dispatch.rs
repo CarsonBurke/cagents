@@ -386,9 +386,10 @@ impl Cagents {
     /// whatever it shows where `opens` is set.
     ///
     /// The first toggle inverts what the strip shows, and the choice is then
-    /// remembered across paging; a stale key is ignored. A live group's
-    /// preview of its newest rows reads as open, so its line closes it, and
-    /// the line counting the rows it leaves out opens it on all of them.
+    /// remembered across paging; a stale key is ignored. A preview of a
+    /// group's newest rows, live or kept, reads as open, so its line closes
+    /// it, and the line counting the rows it leaves out opens it on all of
+    /// them.
     fn disclose_turn(&mut self, target: Target, key: String, opens: bool) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -410,6 +411,10 @@ impl Cagents {
         runtime.ensure_disclosure_synced();
         runtime.find_disclosure.manual_turn(&key);
         runtime.opened.edit().insert(key.clone(), open);
+        // The reader's choice ends a preview kept for them.
+        if runtime.kept_previews.contains_key(&key) {
+            runtime.kept_previews.edit().remove(&key);
+        }
         runtime.note_disclosure_turn(key);
         Task::none()
     }

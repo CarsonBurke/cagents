@@ -665,9 +665,11 @@ impl Runtime {
     /// choice about it, shows its newest rows beneath its line: a reader
     /// following the agent sees the step running now and what led to it
     /// without opening anything, as they did before thoughts joined the
-    /// steps, and any of them they opened. Once the agent moves on, by
-    /// speaking or finishing, the group is its line again, unless the reader
-    /// opened one of those rows.
+    /// steps. Once the reader opens one of those rows, the preview keeps
+    /// the rows it showed them, with newer ones beneath, and keeps them once
+    /// the work ends, until the reader opens or closes the group. Otherwise,
+    /// once the agent moves on, by speaking or finishing, the group is its
+    /// line again.
     pub(super) fn strip_body(&self, turn: &turn::Turn) -> StripBody {
         if self.strip_stands_for_step(turn) {
             return StripBody::Closed;
@@ -675,10 +677,32 @@ impl Runtime {
         if self.group_open(turn) {
             return StripBody::Open;
         }
-        if !turn.live || turn.messages || self.opened.contains_key(&turn.key) {
+        if self.opened.contains_key(&turn.key) {
+            return StripBody::Closed;
+        }
+        if let Some(first) = self.kept_previews.get(&turn.key) {
+            return StripBody::Preview {
+                earlier: self.kept_earlier(turn, first),
+            };
+        }
+        if !turn.live || turn.messages {
             return StripBody::Closed;
         }
         let rows = self.strip_rows(turn);
+        StripBody::Preview {
+            earlier: self.preview_earlier(turn, &rows, |item| self.row_expanded(item)),
+        }
+    }
+
+    /// How many of `turn`'s `rows` its live preview leaves out, counted by
+    /// the line above the rows it shows: all but the newest, or fewer where
+    /// a row `open` says is open is older.
+    pub(super) fn preview_earlier(
+        &self,
+        turn: &turn::Turn,
+        rows: &[StripRow],
+        open: impl Fn(&chat::Item) -> bool,
+    ) -> usize {
         let newest = rows.len().saturating_sub(LIVE_PREVIEW_ROWS);
         // A row the reader opened stays as newer rows arrive beneath it,
         // rather than slipping out of the preview while they read it.
@@ -687,16 +711,49 @@ impl Runtime {
                 .steps
                 .get(at)
                 .and_then(|placed| self.step_items().get(placed.index))
-                .is_some_and(|item| self.row_expanded(item)),
+                .is_some_and(|item| open(item)),
             StripRow::Pause(_) => false,
         });
         // One row left out is drawn rather than counted: the line saying so
         // would take its room and tell less.
-        let earlier = match read.unwrap_or(newest) {
+        match read.unwrap_or(newest) {
             0 | 1 => 0,
             earlier => earlier,
+        }
+    }
+
+    /// The item that names `row` of `turn`: its step's, or its pause's first
+    /// thought's.
+    pub(super) fn strip_row_item(turn: &turn::Turn, row: StripRow) -> Option<usize> {
+        match row {
+            StripRow::Step(at) => turn.steps.get(at).map(|placed| placed.index),
+            StripRow::Pause(pause) => turn.pauses.get(pause).map(|pause| pause.index),
+        }
+    }
+
+    /// How many of `turn`'s rows a kept preview leaves out: those before
+    /// the row of item `first`, where it starts. Kept by the row rather
+    /// than by a count, so rows that leave the strip or a page takes, above
+    /// it, don't move it. Where that row has left the strip, it starts at
+    /// the next row after it; where a page took it, so went every row
+    /// before it.
+    fn kept_earlier(&self, turn: &turn::Turn, first: &str) -> usize {
+        let items = self.step_items();
+        let rows = self.strip_rows(turn);
+        let item_of = |row: &StripRow| Self::strip_row_item(turn, *row);
+        if let Some(at) = rows.iter().position(|row| {
+            item_of(row)
+                .and_then(|index| items.get(index))
+                .is_some_and(|item| item.id == first)
+        }) {
+            return at;
+        }
+        let Some(gone) = items.iter().position(|item| item.id == first) else {
+            return 0;
         };
-        StripBody::Preview { earlier }
+        rows.iter()
+            .position(|row| item_of(row).is_some_and(|index| index > gone))
+            .unwrap_or(rows.len())
     }
 
     /// Carries the reader opening or closing a row of a flat turn (at most one
@@ -813,8 +870,8 @@ impl Runtime {
     ///
     /// It is open or closed as [`Self::strip_body`] says: the reader's
     /// choice or the setting, and for the work going on now, its newest
-    /// rows. A row the reader opened there keeps the group open once that
-    /// work ends, rather than springing shut on what they were reading.
+    /// rows. A row the reader opened there keeps those rows in view once
+    /// that work ends, rather than springing shut on what they were reading.
     ///
     /// `steps` draws the given rows of the strip, and is only asked for the
     /// rows the strip shows: all of them when it is open, and the newest of
