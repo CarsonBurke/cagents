@@ -2691,9 +2691,16 @@ impl Runtime {
             .then(|| delivery_report_name(title, &mut heading))
             .flatten()
         {
+            // And then the start of what it reported, as a message's row
+            // goes on to what was said, until it opens beneath the row.
             Some(name) => disclosure::Headline::Line {
-                kept: name.clone(),
-                text: name,
+                text: match cached.message_preview.as_deref() {
+                    Some(preview) if !expanded && stopped.is_none() => {
+                        format!("{name}: {preview}")
+                    }
+                    _ => name.clone(),
+                },
+                kept: name,
             },
             // Open, the message itself is beneath its row.
             None => (stopped.is_none() && remainder.is_empty() && !expanded)

@@ -17772,6 +17772,27 @@ fn a_message_without_a_summary_previews_what_it_says() {
     assert!(
         delivery_message_line(Report, "Agent \"Review\" finished", "", body, preview).is_none()
     );
+    // An agent's report reads as a message does: whom it is from, then
+    // what it reported (#7787).
+    let report = ItemContent::Delivery {
+        kind: Report,
+        from: String::new(),
+        sender: "thread-a".into(),
+        summary: String::new(),
+        body: body.into(),
+    };
+    let reported = super::super::coordination::delivery_preview(&report);
+    assert_eq!(reported.as_deref(), preview);
+    let Some(disclosure::Headline::Line { text, kept }) =
+        delivery_message_line(Report, "Report from Arendt", "", body, reported.as_deref())
+    else {
+        panic!("a report row previews its body");
+    };
+    assert_eq!(kept, "Report from Arendt");
+    assert_eq!(
+        text,
+        "Report from Arendt: Update from the review. Findings: • No implementation bugs. • The gate tracks critic error."
+    );
     assert!(delivery_message_line(Message, "Message from tester", "", "  ", None).is_none());
     let blank = ItemContent::Delivery {
         kind: Message,

@@ -783,6 +783,8 @@ fn a_rows_words_are_one_line_whose_start_its_state_gives_way_to() {
         quoted,
         agent_type: None,
         full: String::new(),
+        details: String::new(),
+        reply: None,
         state: RowStatus::plain("Queued", disclosure::Mark::Pending),
         elapsed: None,
         open: None,
@@ -1432,7 +1434,7 @@ fn launches_describe_only_what_was_reported() {
     spawn.channel = Some(channel);
     assert_eq!(
         spawn_details(&reading, &spawn, None),
-        "cagents agent · codex · gpt-reported · low",
+        "cagents agent · codex · gpt-reported · low effort",
         "a channel's ID is no name to show"
     );
     spawn.placement = Some(crate::agent_execution::Placement::Worktree {
@@ -1442,7 +1444,7 @@ fn launches_describe_only_what_was_reported() {
     spawn.directory = "/repo".into();
     assert_eq!(
         spawn_details(&reading, &spawn, None),
-        "cagents agent · codex · gpt-reported · low · Worktree view /repo/tree · in /repo"
+        "cagents agent · codex · gpt-reported · low effort · Worktree view /repo/tree · in /repo"
     );
 }
 
@@ -1459,6 +1461,8 @@ fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
         quoted: true,
         agent_type: None,
         full: "The repo is now at /srv/repos/t3code.".to_owned(),
+        details: String::new(),
+        reply: None,
         state,
         elapsed: None,
         open,

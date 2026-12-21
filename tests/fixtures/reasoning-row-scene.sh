@@ -28,8 +28,8 @@ require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixtu
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 require_fixture_home CODEX_HOME "$CAGENTS_EVIDENCE_TASK/fixture/home/.codex"
 
-scene=${1:?usage: reasoning-row-scene.sh wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|settled-notices|tool-cards|narration}
-case "$scene" in wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|settled-notices|tool-cards|narration) ;; *) exit 2 ;; esac
+scene=${1:?usage: reasoning-row-scene.sh wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|settled-notices|tool-cards|narration|launch-report}
+case "$scene" in wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|settled-notices|tool-cards|narration|launch-report) ;; *) exit 2 ;; esac
 transcript_right=810
 if [ "$scene" = narrow ]; then transcript_right=535; fi
 here=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -235,7 +235,13 @@ spawn_scene() {
     local opened=false
     for _ in 1 2 3; do
         evidence drive key ctrl+shift+p >/dev/null
-        if evidence drive wait 'Search commands' --timeout 5 >/dev/null 2>&1; then opened=true; break; fi
+        # The palette's field now offers to search everything; older
+        # builds offered commands.
+        if evidence drive wait 'Search everything' --timeout 5 >/dev/null 2>&1 ||
+            evidence drive wait 'Search commands' --timeout 1 >/dev/null 2>&1; then
+            opened=true
+            break
+        fi
         # Close a palette that opened too late to be seen before trying again.
         evidence drive key Escape >/dev/null
         sleep 1
@@ -720,6 +726,44 @@ if [ "$scene" = diagnostics ]; then
     click_row '\bCopy\b'
     copy_contains fixture-original-diagnostic
     printf '%s\n' 'Captured original failure Details and verified private Copy details.'
+    exit 0
+fi
+
+# A background agent's first report, which folds into the row that started
+# it: a Claude agent's task notification, then Codex's second multi-agent
+# version, whose launch rows are activity items with no tool call behind
+# them. Start the session with --codex tool-rows.
+if [ "$scene" = launch-report ]; then
+    [ -x "$fixture/bin/codex" ] && [ -d "$fixture/home/.codex" ] || {
+        printf '%s\n' 'reasoning-row-scene: start with --codex tool-rows for launch-report' >&2
+        exit 2
+    }
+    evidence cli project open "$fixture/home/project" >/dev/null
+    cp "$here/reasoning-row-scene/launch-report.jsonl" "$config/fixture-frames.jsonl.next"
+    mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+    spawn_scene claude haiku 'Fixture: audit the settings page in the background.' \
+        "$fixture/state/reasoning-launch-report-spawn.json" 'Launch report'
+    evidence drive wait 'audit is back' --timeout 30 >/dev/null
+    sleep 2
+    scroll_top
+    shot launch-report-claude
+    click_row 'Started\b.*Settings auditor|Settings auditor'
+    find_row 'LAUNCH[ _]?REPORT[ _]?END\b|Sync interval' >/dev/null
+    shot launch-report-claude-open
+    touch "$fixture/home/.codex/fixture-multi-agent-v2"
+    spawn_scene codex fixture-mini 'Review the tool rows and check the docs links.' \
+        "$fixture/state/reasoning-launch-report-codex.json" 'Codex reports'
+    evidence drive wait 'Both reviews are back' --timeout 30 >/dev/null
+    sleep 2
+    scroll_top
+    shot launch-report-codex
+    click_row 'Started\b.*Arendt'
+    shot launch-report-codex-open
+    if text_visible '^Tool call\b'; then
+        click_row '^Tool call\b'
+        shot launch-report-codex-call
+    fi
+    printf '%s\n' 'Captured Claude and Codex launch rows holding their first report.'
     exit 0
 fi
 

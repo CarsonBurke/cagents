@@ -1945,6 +1945,15 @@ turn. It captures Details closed/open and checks Copy details through the
 nested compositor's private clipboard, leaving Details open for live review.
 Neither mode reaches the host clipboard.
 
+`launch-report` needs a session started with `--codex tool-rows`. It shows a
+background agent's first report folded into the row that started it, for
+Claude Code and then for Codex's second multi-agent version: a Claude chat
+stages
+[`launch-report.jsonl`](../tests/fixtures/reasoning-row-scene/launch-report.jsonl),
+whose agent reports through a task notification, and a Codex chat plays the
+`fixture-multi-agent-v2` turn. It captures each chat closed and with its
+launch row open, and, where the open row still has one, the raw tool call.
+
 The OCR locator joins adjacent spans on the same visual line, so split control
 labels and end markers still identify the intended row. Repeated outer/nested
 rows keep distinct indices, and separate panes are never joined. Run its

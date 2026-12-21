@@ -1379,6 +1379,11 @@ fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
     if let Some(error) = reading.outcome.error.as_deref() {
         return error;
     }
+    // The provider's map of the agents' states, keyed by their IDs, says
+    // nothing a reader could act on.
+    if reading.output_is_agent_states() {
+        return "";
+    }
     match last_line(output) {
         "" if reading
             .sequence
@@ -1439,9 +1444,9 @@ fn last_line(output: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// What a launch reported about the agent it started, for the row's tooltip:
-/// only what was reported, as native children do not inherit the parent's
-/// model merely because they share a provider.
+/// What a launch reported about the agent it started, for the row's tooltip
+/// and its open detail: only what was reported, as native children do not
+/// inherit the parent's model merely because they share a provider.
 fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&str>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if reading.cli {
@@ -1461,8 +1466,8 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
     {
         parts.push(model.to_owned());
     }
-    if !spawn.effort.is_empty() {
-        parts.push(spawn.effort.clone());
+    if !spawn.effort.trim().is_empty() {
+        parts.push(format!("{} effort", spawn.effort.trim()));
     }
     if reading.cli {
         match (&spawn.placement, &spawn.channel) {
@@ -1528,12 +1533,13 @@ pub(super) fn message_preview(markdown: &str) -> String {
     one_line_of(&plain(markdown))
 }
 
-/// What an incoming message's row previews of it, prepared with the item
-/// rather than in each frame: the start of its body, or `None` for any
-/// other item and for a message with nothing to show.
+/// What an incoming message's or an agent's report's row previews of it,
+/// and the launch a report folds into beneath its own, prepared with the
+/// item rather than in each frame: the start of its body, or `None` for any
+/// other item and for one with nothing to show.
 pub(super) fn delivery_preview(content: &chat::ItemContent) -> Option<String> {
     let chat::ItemContent::Delivery {
-        kind: chat::DeliveryKind::Message,
+        kind: chat::DeliveryKind::Message | chat::DeliveryKind::Report,
         body,
         ..
     } = content
@@ -1732,6 +1738,12 @@ struct Row {
     agent_type: Option<AgentType>,
     /// The whole of it, for the tooltip.
     full: String,
+    /// What a launch reported about the agent it started, as its type,
+    /// model and effort, which the open detail gives beside how it went.
+    details: String,
+    /// The start of what came back, which the closed row shows beneath its
+    /// words: see [`Runtime::reply`].
+    reply: Option<Reply>,
     state: RowStatus,
     /// How long the work it started took, where that is not the step's own
     /// time: an agent's, which runs on after the step that started it, and
@@ -1746,6 +1758,16 @@ struct Row {
     copy: &'static str,
     /// The step's place among its item's steps, where it took several.
     place: Option<usize>,
+}
+
+/// The start of what came back to a step, as its closed row shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reply {
+    /// What the step's agent did, for the row's accessible name, which
+    /// says what the line beneath it is.
+    verb: &'static str,
+    /// One line of it, which fades where the row runs short.
+    preview: String,
 }
 
 /// The type of agent a row started. Drawn, it follows the name as
@@ -2092,6 +2114,22 @@ impl widget::menu::Action for RunCommand<'_> {
 /// A glyph in the step rows' muted tone, at `size`: a row's lead at
 /// [`design::LEADING_ICON_SIZE`], as a step row's, and its trailing arrow or a
 /// caption's mark at [`design::COMPACT_ICON_SIZE`].
+/// The line beneath a closed row that tells the start of what came back,
+/// muted under the row's words and marked as the detail's answers are.
+fn reply_line(reply: &Reply) -> Element<'static, Message> {
+    widget::row::with_children(vec![
+        muted_glyph(Icon::Chat, design::COMPACT_ICON_SIZE),
+        crate::ui_controls::FadeText::caption(reply.preview.clone())
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .width(Length::Fill)
+            .into(),
+    ])
+    .spacing(step::GAP_XS)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
 fn muted_glyph(icon: Icon, size: u16) -> Element<'static, Message> {
     crate::ui_controls::passive_icon(icon.handle(), size)
 }
@@ -2524,9 +2562,15 @@ impl Runtime {
                 (Kind::Act(_), _) if several => Some(self.act_row(step, status, output)),
                 (Kind::Act(_), _) => None,
             };
-            let row = row.map(|row| match unreached {
-                Some(state) => Row { state, ..row },
-                None => row,
+            let row = row.map(|row| {
+                let row = Row {
+                    reply: self.reply(item, step),
+                    ..row
+                };
+                match unreached {
+                    Some(state) => Row { state, ..row },
+                    None => row,
+                }
             });
             (step, row)
         })
@@ -2603,6 +2647,8 @@ impl Runtime {
             quoted,
             agent_type: None,
             full: full.join("\n\n").trim().to_owned(),
+            details: String::new(),
+            reply: None,
             state,
             elapsed: None,
             several: open.is_none() && listed.len() > 1,
@@ -2639,6 +2685,8 @@ impl Runtime {
             quoted: false,
             agent_type: None,
             full: said.trim().to_owned(),
+            details: String::new(),
+            reply: None,
             state: plan_state(plan, status, output),
             elapsed: None,
             open: None,
@@ -2681,6 +2729,8 @@ impl Runtime {
             verb: verb.into(),
             shown: Self::short_description(&label, LABEL_CHARS),
             full: String::new(),
+            details: String::new(),
+            reply: None,
             label,
             tag: String::new(),
             preview: String::new(),
@@ -2748,6 +2798,8 @@ impl Runtime {
             quoted: false,
             agent_type: None,
             full: title,
+            details: String::new(),
+            reply: None,
             state,
             elapsed: None,
             open: None,
@@ -3042,7 +3094,7 @@ impl Runtime {
         }
         let details = spawn_details(reading, spawn, observed_model);
         if !details.is_empty() {
-            full.push(details);
+            full.push(details.clone());
         }
         let background = self.background_state(step);
         let run = reading.outcome.run.as_ref();
@@ -3135,6 +3187,8 @@ impl Runtime {
             quoted: false,
             agent_type,
             full: full.join("\n\n"),
+            details,
+            reply: None,
             state,
             // A started agent's time, not its launch's, or none at all.
             elapsed: listed
@@ -3172,8 +3226,14 @@ impl Runtime {
             Some(elapsed) => format!("{name} · {elapsed}"),
             None => name,
         };
+        // Open, the whole of what came back is beneath the row.
+        let reply = row.reply.as_ref().filter(|_| !expanded);
+        let name = match reply {
+            Some(reply) => format!("{name} · {}: {}", reply.verb, reply.preview),
+            None => name,
+        };
         let owner = self.row_target(item);
-        let line = disclosure::row_named(
+        let line = disclosure::row_beneath(
             row.headline(),
             name,
             row.glyph,
@@ -3181,6 +3241,7 @@ impl Runtime {
             trailing,
             Some(expanded),
             Some(self.step_toggle(item, row.place)),
+            reply.map(reply_line),
         );
         let line = crate::interaction::tooltip(line, tip);
         let source = if expanded {
@@ -3221,7 +3282,13 @@ impl Runtime {
     /// What a row's open detail says first: how its step went, in a
     /// sentence, and the way into the agent or session it reached.
     fn outcome_view(&self, row: &Row) -> Option<Element<'static, Message>> {
-        let told = row.state.told();
+        // What the agent it started runs on goes on from how it went, as
+        // "Finished · gpt-5 · low effort".
+        let told = [row.state.told(), row.details.clone()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
         if told.is_empty() && row.open.is_none() {
             return None;
         }
@@ -3525,6 +3592,57 @@ impl Runtime {
         rows
     }
 
+    /// The report the agent `item` started came back with when it ended,
+    /// which came back as a message of its own and folds into the launch,
+    /// where `step` started it and gave no result of its own, and its
+    /// presentation. An agent that ended with nothing to report says how it
+    /// ended on its row.
+    fn step_report(&self, item: &chat::Item, step: &Step) -> Option<(&chat::Item, &CachedItem)> {
+        if !matches!(step.reading.kind, Kind::Spawn(_))
+            || step
+                .reading
+                .outcome
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.result.is_empty())
+        {
+            return None;
+        }
+        self.folded_report(item).filter(|(report, _)| {
+            matches!(
+                &report.content,
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    body,
+                    ..
+                } if !body.trim().is_empty()
+            )
+        })
+    }
+
+    /// The start of what came back to `item`'s `step`, which its closed row
+    /// shows beneath its words, so that a reader sees an agent has answered
+    /// without opening each row: what the agent it started reported, the
+    /// result of the run it waited on, or the last answer it collected. The
+    /// open detail holds each whole.
+    fn reply(&self, item: &chat::Item, step: &Step) -> Option<Reply> {
+        let verb = match step.reading.kind {
+            Kind::Spawn(_) => "reported",
+            Kind::Message(_) => "answered",
+            Kind::Plan(_) | Kind::Artifact(_) | Kind::Act(_) => return None,
+        };
+        let preview = match self.step_report(item, step) {
+            Some((_, reported)) => reported.message_preview.clone()?,
+            None => one_line_of(
+                [&step.plain.result]
+                    .into_iter()
+                    .chain(step.plain.answers.last())
+                    .find(|said| !said.is_empty())?,
+            ),
+        };
+        (!preview.is_empty()).then_some(Reply { verb, preview })
+    }
+
     /// What the agent `item` started reported when it ended, which came
     /// back as a message of its own and folds into the launch's detail,
     /// where `step` gave no result of its own.
@@ -3534,29 +3652,7 @@ impl Runtime {
         step: &Step,
         settings: markdown::Settings,
     ) -> Option<Element<'static, Message>> {
-        if !matches!(step.reading.kind, Kind::Spawn(_)) {
-            return None;
-        }
-        if step
-            .reading
-            .outcome
-            .run
-            .as_ref()
-            .is_some_and(|run| !run.result.is_empty())
-        {
-            return None;
-        }
-        if let Some((report, reported)) = self.folded_report(item)
-            && let ItemContent::Delivery {
-                kind: chat::DeliveryKind::Report,
-                body,
-                ..
-            } = &report.content
-            && !body.trim().is_empty()
-        {
-            // What a background agent reported when it ended, which came
-            // back as a message of its own; an agent that ended with nothing
-            // to report says how it ended on its row.
+        if let Some((_, reported)) = self.step_report(item, step) {
             // Its body is parsed once the row first opens on it.
             let body = if reported.document.is_none() && !reported.placeholder {
                 design::caption("Loading report…").into()

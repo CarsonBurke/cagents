@@ -10602,8 +10602,14 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             assert!(!drawn("ended"), "{:#?}", runtime.turns);
         }
         // The result waits in the row's detail, its body unparsed until
-        // the row first opens on it.
-        assert!(!visible_text(&app, card).contains(&"Result".to_owned()));
+        // the row first opens on it, and the closed row shows its start
+        // beneath its words, so the reader sees it came back (#7787).
+        let shown = visible_text(&app, card);
+        assert!(!shown.contains(&"Result".to_owned()), "{provider:?}");
+        assert!(
+            shown.contains(&RESULT.to_owned()),
+            "{provider:?}: the closed row shows what came back: {shown:?}"
+        );
         let row = chat_runtime(&app, card).row_target(&launch);
         drop(app.handle_chat_ui(Action::Toggle(target, row)));
         preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -10612,6 +10618,13 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             shown.contains(&"Result".to_owned())
                 && !shown.iter().any(|text| text.starts_with("Loading")),
             "{provider:?}: the open detail holds the result: {shown:?}"
+        );
+        // Nor does the provider's record of the agent it started show.
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text.contains("thread-a") || text.contains("agentPath")),
+            "{provider:?}: {shown:?}"
         );
         let reported = &chat_runtime(&app, card).cache["report"];
         assert!(
@@ -10671,7 +10684,9 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
         ItemContent::Tool {
             name: "spawnAgent".into(),
             input: String::new(),
-            output: r#"{"thread-a":{"agentPath":"/root/review"}}"#.into(),
+            output:
+                r#"{"thread-a":{"agentPath":"/root/review","model":"gpt-5.5","reasoningEffort":"low"}}"#
+                    .into(),
             status: chat::ToolStatus::Succeeded,
         },
     );
@@ -10690,7 +10705,7 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
         launch.clone(),
         report("first", "The first pass found nothing."),
         presentation_text("asked", "Check the error paths too."),
-        message,
+        message.clone(),
         report("second", "The error paths drop one status."),
         presentation_text("answer", "Fixing that status."),
     ];
@@ -10728,14 +10743,20 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
         "the later report is what the agent went on from: {:#?}",
         runtime.turns
     );
-    // Under the agent's own name, as its tab has it, never its thread ID.
+    // Under the agent's own name, as its tab has it, never its thread ID,
+    // and then the start of what it reported, as a message's row reads; the
+    // first report's start is beneath the launch's row (#7787).
     let shown = visible_text(&app, card);
     assert_eq!(
         shown
             .iter()
             .filter(|text| text.starts_with("Report from "))
             .collect::<Vec<_>>(),
-        ["Report from fixture"],
+        ["Report from fixture: The error paths drop one status."],
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&"The first pass found nothing.".to_owned()),
         "{shown:?}"
     );
     assert!(
@@ -10746,6 +10767,26 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
     );
     assert!(
         !shown.iter().any(|text| text.contains("thread-a")),
+        "{shown:?}"
+    );
+    // Open, the launch says what its agent runs on beside how it went, and
+    // neither it nor the message has a tool call to show: Codex records
+    // each only as the thread it reached, which is no reader's words.
+    for step in [&launch, &message] {
+        let row = chat_runtime(&app, card).row_target(step);
+        drop(app.handle_chat_ui(Action::Toggle(target, row)));
+    }
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    let shown = visible_text(&app, card);
+    assert!(
+        shown.contains(&"Finished · gpt-5.5 · low effort".to_owned()),
+        "{shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|text| text == "Tool call"
+            || text == "Output"
+            || text.contains("thread-a")
+            || text.contains("agentPath")),
         "{shown:?}"
     );
 }

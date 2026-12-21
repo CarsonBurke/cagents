@@ -3244,11 +3244,11 @@ fn delivery_agent_name(title: &str) -> Option<&str> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-/// A message's row, where its sender gave no summary: whom it is from, then
-/// `preview`, the start of what it says, as a sent message's row reads, so
-/// the conversation can be followed without opening each one. A narrow row
-/// keeps whom it is from, its name shortened as a sent message's row
-/// shortens whom it went to.
+/// A message's or a report's row, where its sender gave no summary: whom it
+/// is from, then `preview`, the start of what it says, as a sent message's
+/// row reads, so the conversation can be followed without opening each one.
+/// A narrow row keeps whom it is from, its name shortened as a sent
+/// message's row shortens whom it went to.
 fn delivery_message_line(
     kind: chat::DeliveryKind,
     title: &str,
@@ -3257,7 +3257,10 @@ fn delivery_message_line(
     preview: Option<&str>,
 ) -> Option<disclosure::Headline> {
     let summarized = !summary.trim().is_empty() && summary.trim() != body.trim();
-    if kind != chat::DeliveryKind::Message || summarized {
+    // A report the provider headed with how its agent ended, as `Agent
+    // "Review" finished`, is told by its outcome instead.
+    let headed = kind == chat::DeliveryKind::Report && !title.starts_with(kind.verb());
+    if kind == chat::DeliveryKind::Notice || summarized || headed {
         return None;
     }
     let preview = preview?;
