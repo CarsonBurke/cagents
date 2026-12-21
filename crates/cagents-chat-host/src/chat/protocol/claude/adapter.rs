@@ -276,11 +276,30 @@ impl Adapter for Claude {
             );
             let from = history.offset;
             let frames = history.page_for_start()?;
-            let (prior_tasks, prior_plan) = history.seed_plan_before(history.offset)?;
+            let last_turn = history.last_turn_since(history.offset);
+            let (prior_tasks, mut plan) = history.seed_plan_before(history.offset)?;
             self.plan_tasks = prior_tasks;
-            let mut history_step = self
-                .replay_history_page(&frames)
+            let (mut history_step, turn_events) = self
+                .replay_history_from(&frames, last_turn.unwrap_or(0))
                 .map_err(super::super::SetupError::Invalid)?;
+            // The tasks are kept for the calls that follow whether or not
+            // the plan they make is pinned.
+            let (before, turn) = history_step.events.split_at(turn_events);
+            let published = |event: &Event| match event {
+                Event::Plan { steps } => Some(steps.clone()),
+                _ => None,
+            };
+            before
+                .iter()
+                .filter_map(published)
+                .for_each(|steps| plan.publish(steps));
+            if last_turn.is_some() {
+                plan.turn_started();
+            }
+            turn.iter()
+                .filter_map(published)
+                .for_each(|steps| plan.publish(steps));
+            let plan = plan.pinned();
             let mut calls = history.agent_addresses.iter().collect::<Vec<_>>();
             calls.sort_by_key(|(tool, _)| history.agent_tools.get(*tool));
             for (tool, agent) in calls {
@@ -416,17 +435,6 @@ impl Adapter for Claude {
                     background: Some(false),
                 });
             }
-            // The plan the conversation last published is the one it works
-            // to when it opens again: each to-do list replaces the last.
-            let plan = history_step
-                .events
-                .iter()
-                .rev()
-                .find_map(|event| match event {
-                    Event::Plan { steps } => Some(steps.clone()),
-                    _ => None,
-                })
-                .or(prior_plan);
             let (rows, mut children): (Vec<_>, Vec<_>) =
                 history_step.events.into_iter().partition(|event| {
                     matches!(

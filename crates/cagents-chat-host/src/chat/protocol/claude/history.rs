@@ -175,6 +175,7 @@ impl History {
         let mut queued_peer_sources = HashMap::<String, String>::new();
         let mut task_notices = Vec::new();
         let mut user_prompts = HashSet::new();
+        let mut turn_starts = HashMap::new();
         let mut node_plan_calls: HashMap<String, Vec<usize>> = HashMap::new();
         let mut provider_stops = HashMap::new();
         let mut refused_results = HashSet::new();
@@ -296,6 +297,9 @@ impl History {
             let Some(uuid) = value["uuid"].as_str() else {
                 continue;
             };
+            if main && opens_turn(&value) {
+                turn_starts.insert(uuid.to_owned(), record_offset);
+            }
             let mut tool_result_carrier = false;
             let mut turn_boundary = top_level && user_prompt;
             if top_level && value["type"] == "user" {
@@ -825,6 +829,13 @@ impl History {
             .filter_map(Link::offset)
             .filter(|offset| user_prompts.contains(offset))
             .max();
+        // Some turns start on a record that is never shown, as a scheduled
+        // one's prompt, so the branch is searched rather than its chain.
+        let latest_turn = turn_starts
+            .iter()
+            .filter(|(uuid, _)| seen.contains(uuid.as_str()))
+            .map(|(_, offset)| *offset)
+            .max();
         let stop_markers =
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
         let stopped_tools =
@@ -876,6 +887,7 @@ impl History {
             agent_labels: HashMap::new(),
             agent_status: HashMap::new(),
             latest_prompt,
+            latest_turn,
             opening_title: None,
             plan_call_sites,
             plan_result_records,
@@ -931,14 +943,14 @@ impl History {
     pub(super) fn seed_plan_before(
         &mut self,
         limit: usize,
-    ) -> Result<(PlanTasks, Option<Vec<chat::PlanStep>>), super::super::SetupError> {
+    ) -> Result<(PlanTasks, SavedPlan), super::super::SetupError> {
         const PLAN_SCAN_BYTES: u64 = 16 * 1024 * 1024;
         const PLAN_RECORD_CHARGE_CAP: u64 = 256 * 1024;
         const MAX_PLAN_RESULT_RECORDS: usize = 1024;
         let plan_call_sites = std::mem::take(&mut self.plan_call_sites);
         let plan_result_records = std::mem::take(&mut self.plan_result_records);
         if plan_result_records.is_empty() || limit == 0 {
-            return Ok((PlanTasks::default(), None));
+            return Ok((PlanTasks::default(), SavedPlan::default()));
         }
         let matching: Vec<(u64, u64, usize)> = self.chain[..limit.min(self.chain.len())]
             .iter()
@@ -950,7 +962,7 @@ impl History {
             })
             .collect();
         if matching.is_empty() {
-            return Ok((PlanTasks::default(), None));
+            return Ok((PlanTasks::default(), SavedPlan::default()));
         }
         // Keep the newest bounded window of plan results; cap per-record byte
         // charge so one large unrelated multi-block record cannot starve
@@ -969,9 +981,13 @@ impl History {
             start -= 1;
         }
         let mut tasks = PlanTasks::default();
-        let mut latest_plan = None;
+        let mut plan = SavedPlan::default();
+        let mut last_turn = self.latest_turn;
         let mut call_cache: HashMap<u64, Value> = HashMap::new();
         for (offset, len, base) in matching.into_iter().skip(start) {
+            if last_turn.take_if(|turn| offset > *turn).is_some() {
+                plan.turn_started();
+            }
             let Some(deps) = self.result_calls.get(&offset) else {
                 continue;
             };
@@ -1034,11 +1050,26 @@ impl History {
                 if let Some(steps) =
                     tasks.apply(plan_call, structured, &content_text(&block["content"]))
                 {
-                    latest_plan = Some(steps);
+                    plan.publish(steps);
                 }
             }
         }
-        Ok((tasks, latest_plan))
+        if last_turn.is_some() {
+            plan.turn_started();
+        }
+        Ok((tasks, plan))
+    }
+
+    /// Which of the records shown from the chain's place `from` on is the
+    /// first of the last turn, `None` where that turn started before them.
+    pub(super) fn last_turn_since(&self, from: usize) -> Option<usize> {
+        let turn = self.latest_turn?;
+        let mut offsets = self.chain[from..].iter().map(Link::offset);
+        let first = offsets
+            .clone()
+            .position(|offset| offset.is_some_and(|offset| offset >= turn));
+        (offsets.find_map(|offset| offset)? <= turn)
+            .then(|| first.unwrap_or(self.chain.len() - from))
     }
     /// A transcript records what ran, not proof of a process still running.
     /// Keep confirmed terminal outcomes; unresolved runs have ended for the

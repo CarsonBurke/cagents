@@ -1151,7 +1151,7 @@ fn antigravity_thoughts_are_narration_between_its_steps_live_and_replayed() {
                 .is_empty()
         );
     }
-    let (replayed, _) = resumed.replay.take().unwrap().finish();
+    let (replayed, _, _) = resumed.replay.take().unwrap().finish();
     assert_eq!(texts(&replayed), expected);
     let ids = |items: &[Item]| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
     assert_eq!(
@@ -3801,7 +3801,8 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
         "status": "completed"}),
     ))
     .unwrap();
-    // State, rather than history, is published as it arrives.
+    // The plan waits for the end of the replay, which says whether the
+    // conversation's last turn left it.
     let step = acp
         .receive(update(
             session,
@@ -3809,11 +3810,7 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
             {"content": "Step", "priority": "high", "status": "completed"}]}),
         ))
         .unwrap();
-    assert!(
-        step.events
-            .iter()
-            .any(|event| matches!(event, Event::Plan { .. }))
-    );
+    assert!(step.events.is_empty(), "{:?}", step.events);
     let step = acp.receive(reply(&load, muse_new())).unwrap();
     let [
         Event::OpeningTitle(title),
@@ -3822,12 +3819,14 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
             has_earlier,
             unfetched,
         },
+        Event::Plan { steps },
         Event::HistoryLoading(false),
         ..,
     ] = step.events.as_slice()
     else {
         panic!("{:?}", step.events);
     };
+    assert_eq!(steps.len(), 1);
     assert_eq!(title.text(), "Investigate ACP history");
     assert!(!has_earlier);
     assert_eq!(*unfetched, None, "a replay holds nothing back");
@@ -3881,7 +3880,7 @@ fn a_replayed_message_keeps_its_attached_file_and_image() {
         acp.receive(update("s", frame)).unwrap();
     }
     replay = acp.replay.take().unwrap();
-    let (items, opening_title) = replay.finish();
+    let (items, opening_title, _) = replay.finish();
     assert!(opening_title.is_none(), "the full history fits");
     assert_eq!(items.len(), 4);
     assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Look"));
@@ -3895,6 +3894,55 @@ fn a_replayed_message_keeps_its_attached_file_and_image() {
         matches!(&items[2].content, ItemContent::Image { description, .. } if description == "a b.txt")
     );
     assert_eq!(items[3].role, Role::Assistant);
+}
+
+#[test]
+fn a_replayed_conversation_opens_with_the_plan_its_last_turn_left() {
+    let replayed_plan = |frames: &[Value]| {
+        let mut acp = adapter(&[], Some("s"));
+        acp.session = Some("s".into());
+        acp.replay = Some(history::Replay::default());
+        for frame in frames {
+            assert!(
+                !acp.receive(update("s", frame.clone()))
+                    .unwrap()
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Plan { .. })),
+                "a replayed plan waits for the replay to end"
+            );
+        }
+        acp.replay.take().unwrap().finish().2
+    };
+    let ask = |text: &str| json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}});
+    let plan = |status: &str| {
+        json!({"sessionUpdate": "plan", "entries": [
+            {"content": "Fix the build", "priority": "high", "status": status}]})
+    };
+    let answer = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done"}});
+    assert_eq!(
+        replayed_plan(&[
+            ask("Fix it"),
+            plan("pending"),
+            plan("in_progress"),
+            answer.clone()
+        ]),
+        Some(vec![PlanStep {
+            text: "Fix the build".into(),
+            status: PlanState::Active,
+        }])
+    );
+    // A later turn that ended without touching the plan put it away.
+    assert_eq!(
+        replayed_plan(&[
+            ask("Fix it"),
+            plan("completed"),
+            answer.clone(),
+            ask("Thanks"),
+            answer
+        ]),
+        None
+    );
 }
 
 #[test]
