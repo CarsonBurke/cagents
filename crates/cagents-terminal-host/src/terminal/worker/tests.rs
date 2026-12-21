@@ -3281,6 +3281,32 @@ fn an_exited_root_keeps_the_conversation_last_observed() {
     worker.run();
 }
 
+/// A dying root can hold its terminal's foreground after its command line is
+/// gone. This one is never recognized as an agent, and only whether it is
+/// exiting changes.
+#[test]
+fn a_foreground_root_keeps_its_conversation_only_once_it_is_exiting() {
+    let directory = tempdir().unwrap();
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sleep".into(),
+        arguments: vec!["5".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    });
+    assert!(worker.foreground_group().is_some());
+    let start = worker.child_identity.as_ref().unwrap().process.start;
+
+    worker.resume_hint = Some("observed".into());
+    worker.child_identity.as_mut().unwrap().process.start = start + 1;
+    worker.refresh_resume_hint(true);
+    assert_eq!(worker.resume_hint.as_deref(), Some("observed"));
+
+    worker.child_identity.as_mut().unwrap().process.start = start;
+    worker.refresh_resume_hint(true);
+    assert_eq!(worker.resume_hint, None);
+}
+
 #[test]
 fn activity_application_rejects_replaced_processes_and_expired_results() {
     use crate::agent::{Activity, ActivityState, Provider};
