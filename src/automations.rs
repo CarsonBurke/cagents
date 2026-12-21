@@ -476,20 +476,30 @@ pub enum When {
     PullRequestMerged {
         scope: PromptScope,
     },
+    /// Candidates queued by the person for stewarding (Soft or Merge). Each
+    /// run executes in the candidate's verified checkout in FIFO queue order
+    /// with a fresh session.
+    CandidateSteward {
+        scope: PromptScope,
+    },
 }
 
 impl When {
     pub fn schedule(&self) -> Option<&Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. }
+            | Self::PullRequestMerged { .. }
+            | Self::CandidateSteward { .. } => None,
         }
     }
 
     pub fn schedule_mut(&mut self) -> Option<&mut Schedule> {
         match self {
             Self::Schedule(schedule) => Some(schedule),
-            Self::PermissionPrompt { .. } | Self::PullRequestMerged { .. } => None,
+            Self::PermissionPrompt { .. }
+            | Self::PullRequestMerged { .. }
+            | Self::CandidateSteward { .. } => None,
         }
     }
 
@@ -497,13 +507,20 @@ impl When {
     pub fn scope(&self) -> Option<PromptScope> {
         match self {
             Self::Schedule(_) => None,
-            Self::PermissionPrompt { scope } | Self::PullRequestMerged { scope } => Some(*scope),
+            Self::PermissionPrompt { scope }
+            | Self::PullRequestMerged { scope }
+            | Self::CandidateSteward { scope } => Some(*scope),
         }
     }
 
     /// Whether it answers agents' permission prompts.
     pub fn answers_prompts(&self) -> bool {
         matches!(self, Self::PermissionPrompt { .. })
+    }
+
+    /// Whether it stewards queued candidates.
+    pub fn stewards_candidates(&self) -> bool {
+        matches!(self, Self::CandidateSteward { .. })
     }
 
     /// Whether an event starts it, rather than a schedule. One an event
@@ -529,6 +546,12 @@ impl When {
             Self::PullRequestMerged {
                 scope: PromptScope::Project,
             } => Some("When a pull request of a worktree in this project merges"),
+            Self::CandidateSteward {
+                scope: PromptScope::Everywhere,
+            } => Some("When candidates are queued for stewarding"),
+            Self::CandidateSteward {
+                scope: PromptScope::Project,
+            } => Some("When candidates in this project are queued for stewarding"),
         }
     }
 }
@@ -691,6 +714,20 @@ impl Definition {
                 prompts::check_answerer(&self.agent)?;
             }
             When::PullRequestMerged { .. } => {}
+            When::CandidateSteward { .. } => {
+                if self.session_mode != SessionMode::Fresh {
+                    return Err(
+                        "A candidate steward automation must start a fresh session for each candidate checkout"
+                            .into(),
+                    );
+                }
+                if self.precheck.is_some() {
+                    return Err(
+                        "A candidate steward automation runs without a precheck; Git verification runs directly"
+                            .into(),
+                    );
+                }
+            }
         }
         if let Some(precheck) = &self.precheck {
             if precheck.command.trim().is_empty()
@@ -843,14 +880,24 @@ pub enum Trigger {
         repository: String,
         number: u64,
     },
+    /// Candidate `candidate` was queued for stewarding (`Soft` or `Merge`)
+    /// under durable attempt ID `attempt`.
+    CandidateSteward {
+        attempt: Uuid,
+        candidate: crate::candidates::CandidateId,
+        mode: crate::candidates::StewardMode,
+    },
 }
 
 /// A client from before [`AUTOMATION_TRIGGERS`] is sent a firing permission
-/// prompts started as one started by hand, the trigger it knows, and one
-/// from before [`AUTOMATION_MERGES`] a firing a merge started the same way.
+/// prompts started as one started by hand, the trigger it knows; one from
+/// before [`AUTOMATION_MERGES`] receives a merge firing the same way; and one
+/// from before [`AUTOMATION_STEWARD`] receives a candidate-steward firing the
+/// same way.
 ///
 /// [`AUTOMATION_TRIGGERS`]: crate::terminal_ipc::AUTOMATION_TRIGGERS
 /// [`AUTOMATION_MERGES`]: crate::terminal_ipc::AUTOMATION_MERGES
+/// [`AUTOMATION_STEWARD`]: crate::terminal_ipc::AUTOMATION_STEWARD
 impl Serialize for Trigger {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -865,6 +912,13 @@ impl Serialize for Trigger {
                 if crate::terminal_ipc::encoding_before(crate::terminal_ipc::AUTOMATION_MERGES) =>
             {
                 Trigger::serialize(&Self::Manual { request: *request }, serializer)
+            }
+            Self::CandidateSteward { attempt, .. }
+                if crate::terminal_ipc::encoding_before(
+                    crate::terminal_ipc::AUTOMATION_STEWARD,
+                ) =>
+            {
+                Trigger::serialize(&Self::Manual { request: *attempt }, serializer)
             }
             trigger => Trigger::serialize(trigger, serializer),
         }
@@ -890,6 +944,7 @@ impl Trigger {
             Self::Manual { .. } => "Run manually",
             Self::PermissionPrompts { .. } => "Permission prompt",
             Self::PullRequestMerged { .. } => "Pull request merged",
+            Self::CandidateSteward { .. } => "Candidate steward",
         }
     }
 }

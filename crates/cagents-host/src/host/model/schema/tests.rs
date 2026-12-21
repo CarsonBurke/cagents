@@ -843,6 +843,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "automation_merge_arm_added",
             "automation_merge_arm",
             "automation_merge_disarm",
+            "automation_steward_receipts",
         ];
         for name in retention_names {
             let index = inventory
@@ -893,6 +894,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "automation_builtins_added",
             "automation_merge_arms",
             "automation_merge_starts",
+            "automation_steward_receipts",
         ]
         .into_iter()
         .chain(command_tables)
@@ -923,6 +925,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
                 "automation_firings",
                 ", auto_open INTEGER CHECK(auto_open IN (0,1))",
             ),
+            ("automation_firings", ", target_override TEXT"),
             ("channels", ", checkout TEXT"),
             ("channels", ", internal INTEGER NOT NULL DEFAULT 0"),
             ("channels", ", agent_title TEXT"),

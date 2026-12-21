@@ -4721,6 +4721,27 @@
               ]
             ]
           }
+        ],
+        [
+          "candidate_steward",
+          {
+            "Struct": [
+              [
+                "attempt",
+                "Bytes"
+              ],
+              [
+                "candidate",
+                "Bytes"
+              ],
+              [
+                "mode",
+                {
+                  "Container": "cagents::candidates::StewardMode"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },

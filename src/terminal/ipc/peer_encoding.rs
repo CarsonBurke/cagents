@@ -283,6 +283,12 @@ pub const AUTOMATION_TRIGGERS: u16 = 305;
 /// automation a merge starts, as the registry's downgrade removes it.
 pub const AUTOMATION_MERGES: u16 = 313;
 
+/// An automation may steward queued candidates (`When::CandidateSteward`), and
+/// its firing says so as `Trigger::CandidateSteward`. A client from before it
+/// is sent such a firing as one started by hand, as the registry's downgrade
+/// keeps it.
+pub const AUTOMATION_STEWARD: u16 = 318;
+
 /// `TerminalSpawnOptions` and `ClientRequest::SetTheme` carry the user's
 /// `minimum_contrast` setting so the terminal host enforces Off, 3:1, or 4.5:1.
 pub const TERMINAL_MINIMUM_CONTRAST: u16 = 310;

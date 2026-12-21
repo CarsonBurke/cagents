@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, String>;
 
 pub(super) struct Store(Connection, u64);
 
-fn commit_change(tx: Transaction<'_>, revision: &mut u64) -> Result<()> {
+pub(super) fn commit_change(tx: Transaction<'_>, revision: &mut u64) -> Result<()> {
     tx.commit().map_err(database)?;
     *revision += 1;
     Ok(())
@@ -43,7 +43,7 @@ pub(super) struct RowMetadata {
     pub(super) diff_stat: Option<DiffStat>,
 }
 
-fn database(error: impl std::fmt::Display) -> String {
+pub(super) fn database(error: impl std::fmt::Display) -> String {
     format!("Candidate store: {error}")
 }
 
@@ -54,7 +54,7 @@ fn decode<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<
     })
 }
 
-fn encode(value: &impl Serialize) -> Result<String> {
+pub(super) fn encode(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(database)
 }
 
@@ -133,6 +133,7 @@ impl Store {
              );",
         )
         .map_err(database)?;
+        super::steward_store::migrate(&tx)?;
         tx.commit().map_err(database)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(database)?;
@@ -141,6 +142,15 @@ impl Store {
 
     pub(super) fn revision(&self) -> u64 {
         self.1
+    }
+
+    pub(super) fn begin_tx(&mut self) -> Result<(Transaction<'_>, &mut u64)> {
+        let tx = self.0.transaction().map_err(database)?;
+        Ok((tx, &mut self.1))
+    }
+
+    pub(super) fn connection(&self) -> &Connection {
+        &self.0
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -370,6 +380,13 @@ impl Store {
             }
         }
         save(&tx, &candidate)?;
+        super::steward_store::reconcile_candidate_transition(
+            &tx,
+            candidate.id,
+            &original.state,
+            &candidate.state,
+            candidate.updated_ms,
+        )?;
         commit_change(tx, &mut self.1)?;
         Ok(candidate)
     }
@@ -668,6 +685,28 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
         at_ms: row.get(1)?,
         kind: decode(row, 2)?,
     })
+}
+
+pub(super) fn candidate_in_tx(db: &Connection, id: CandidateId) -> Result<Candidate> {
+    candidate(db, id)
+}
+
+pub(super) fn save_candidate(tx: &Transaction<'_>, candidate: &Candidate) -> Result<()> {
+    save(tx, candidate)
+}
+
+pub(super) fn touch_candidate(candidate: &mut Candidate) {
+    touch(candidate)
+}
+
+pub(super) fn record_event(
+    tx: &Transaction<'_>,
+    candidate: &Candidate,
+    kind: &EventKind,
+    oid: Option<&str>,
+    feedback: Option<Uuid>,
+) -> Result<Option<i64>> {
+    event(tx, candidate, kind, oid, feedback)
 }
 
 fn candidate(db: &Connection, id: CandidateId) -> Result<Candidate> {

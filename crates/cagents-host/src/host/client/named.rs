@@ -5,13 +5,14 @@ use crate::terminal_ipc::named::{
     AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow, AttachCheckedTerminal,
     AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateList, CandidateRevision, ChatAccountRoute,
-    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    AutomationWithVisibilityReply, CandidateList, CandidateRevision, CandidateSteward,
+    CandidateStewardReply, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
+    ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
+    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -480,6 +481,28 @@ fn dispatch(
             let page =
                 candidates.list_filtered(host, request.filter, request.before, request.limit)?;
             reply::<CandidateList>(frame, proof, page, Vec::new())
+        }
+        Some(CandidateSteward::CAPABILITY) => {
+            let mut request = payload::<CandidateSteward>(frame)?;
+            if request.authority.presenter().is_none()
+                && let Some(presenter) = host.client_standing().presenter(client_id)
+            {
+                request.authority.presented_by(presenter);
+            }
+            let candidates = match &request.request {
+                crate::candidates::StewardRequest::Status { .. }
+                | crate::candidates::StewardRequest::History { .. } => {
+                    candidate_reader(host, client_id)?
+                }
+                crate::candidates::StewardRequest::Queue { .. }
+                | crate::candidates::StewardRequest::Cancel { .. }
+                | crate::candidates::StewardRequest::Retry { .. }
+                | crate::candidates::StewardRequest::ApplyToBacklog { .. } => {
+                    candidate_steward_writer(host, client_id, &request.authority)?
+                }
+            };
+            let response = candidates.process_steward(host, request.authority, request.request)?;
+            reply::<CandidateSteward>(frame, proof, CandidateStewardReply(response), Vec::new())
         }
         Some(TerminalHookActivity::CAPABILITY) => {
             use crate::agent_execution::{Operation, mailbox::Hook};
@@ -1067,6 +1090,31 @@ fn candidate_reader(
                 project: None,
                 before: None,
                 limit: crate::candidates::DEFAULT_LIMIT,
+            },
+        },
+    )?;
+    host.services()
+        .candidates()
+        .ok_or_else(|| super::super::candidates::invalid("Candidates are unavailable"))
+}
+
+fn candidate_steward_writer(
+    host: &SharedHost,
+    client: ClientId,
+    authority: &crate::agent_execution::Authority,
+) -> Result<super::super::candidates::Handle, ProtocolError> {
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Enforce the same user-only connection admission as Request::Queue.
+    admit_shared_request(
+        host,
+        client,
+        &ClientRequest::Candidates {
+            authority: authority.clone(),
+            request: crate::candidates::Request::Queue {
+                id: uuid::Uuid::nil(),
+                mode: crate::candidates::StewardMode::Soft,
+                attempt: uuid::Uuid::nil(),
             },
         },
     )?;
