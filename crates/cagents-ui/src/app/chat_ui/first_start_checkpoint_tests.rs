@@ -3268,10 +3268,15 @@ fn giving_up_a_first_send_before_admission_restores_the_authoritative_draft() {
 
 /// A first send in a pane on a device that isn't connected asks no daemon:
 /// its start fails as unreached, however it would have started, and the
-/// message and its images go back to the composer.
+/// message goes back to the composer.
 #[test]
 fn a_first_send_on_an_unconnected_device_reaches_nothing_and_keeps_the_draft() {
     let (mut app, _directory, card, target) = fixture();
+    // Drafts carrying primary-staged attachments off the primary are refused
+    // before starting (#7725), so this exercises a text-only first send.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_attachments(Vec::new());
     let images = runtime(&app, card).attachments.clone();
     let channel = crate::model::ChannelId::new();
     Arc::make_mut(&mut app.durable)
@@ -3334,4 +3339,76 @@ fn a_first_send_on_an_unconnected_device_reaches_nothing_and_keeps_the_draft() {
     );
     assert_eq!(runtime(&app, card).attachments, images);
     assert!(runtime(&app, card).queued.is_none());
+}
+
+/// An unstarted draft holding primary-staged attachments is refused before
+/// starting, during its checkpoint save, and before dispatching its queued
+/// first message if its pane is on another device.
+#[test]
+fn draft_with_attachments_off_primary_is_refused_before_and_during_first_start() {
+    let studio = crate::app::device_keys::studio();
+    let expected = crate::app::device_refusals::send_attachments_elsewhere_notice(studio);
+
+    // 1. Already off the primary before Send: refused immediately without checkpointing.
+    let (mut app, _directory, card, target) = fixture();
+    let images = runtime(&app, card).attachments.clone();
+    assert!(!images.is_empty());
+    crate::app::device_keys::place_card_on(&mut app, card, studio);
+    assert_send_refusal(
+        target,
+        SendRefusal::AttachmentsElsewhere,
+        "First prompt remains local",
+        || {
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        },
+    );
+    assert!(app.chat_ui.draft_checkpoints.is_empty());
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert_eq!(
+        runtime(&app, card).composer.text(),
+        "First prompt remains local"
+    );
+    assert_eq!(runtime(&app, card).attachments, images);
+    assert_eq!(runtime(&app, card).composer_note(), Some(expected.as_str()));
+
+    // 2. Moves off the primary while the first-start checkpoint is saving:
+    // checkpoint completion releases the save and keeps the draft in the composer.
+    let (mut app, _directory, card, target) = fixture();
+    crate::app::device_keys::place_card_on(&mut app, card, crate::device::DeviceKey::Primary);
+    let images = runtime(&app, card).attachments.clone();
+    let (saved_target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    crate::app::device_keys::place_card_on(&mut app, card, studio);
+    drop(app.draft_start_checkpointed(saved_target, attempt, result));
+    assert!(app.chat_ui.draft_checkpoints.is_empty());
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(runtime(&app, card).queued.is_none());
+    assert_eq!(
+        runtime(&app, card).composer.text(),
+        "First prompt remains local"
+    );
+    assert_eq!(runtime(&app, card).attachments, images);
+    assert_eq!(runtime(&app, card).composer_note(), Some(expected.as_str()));
+
+    // 3. Moves off the primary while the first message is queued awaiting
+    // dispatch: dispatch reverts the draft and returns its attachments.
+    let (mut app, _directory, card, target) = fixture();
+    let images = runtime(&app, card).attachments.clone();
+    let (saved_target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(saved_target, attempt, result));
+    let handle = Arc::new(ClientHandle::fixture(
+        runtime(&app, card).session.clone(),
+        Snapshot {
+            ready: true,
+            ..Snapshot::default()
+        },
+    ));
+    app.chat_runtime_mut(target).unwrap().connection = Connection::Live(handle);
+    crate::app::device_keys::place_card_on(&mut app, card, studio);
+    drop(app.dispatch_queued(target));
+    let draft = runtime(&app, card);
+    assert!(draft.is_draft());
+    assert!(draft.queued.is_none());
+    assert_eq!(draft.composer.text(), "First prompt remains local");
+    assert_eq!(draft.attachments, images);
+    assert_eq!(draft.error.as_deref(), Some(expected.as_str()));
 }

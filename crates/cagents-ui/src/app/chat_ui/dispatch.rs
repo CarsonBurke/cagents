@@ -350,11 +350,22 @@ impl Cagents {
         let mut tasks = Vec::with_capacity(moved.len());
         for (card, elsewhere) in moved {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+                let returned_home = elsewhere.is_none();
                 images::files_moved(runtime, elsewhere);
                 // An `@` word being typed is answered for the pane's
                 // device now.
                 let target = runtime.target;
+                let has_followups = !runtime.followups.is_empty();
+                if returned_home && has_followups {
+                    // Clear any held-elsewhere note even if the pane is busy
+                    // so it does not keep naming the previous device.
+                    let ids: Vec<u64> = runtime.followups.iter().map(|f| f.id).collect();
+                    runtime.end_standing(&composer_note::Standing::Held(ids));
+                }
                 tasks.push(self.refresh_file_suggestions(target, None));
+                if has_followups {
+                    tasks.push(self.dispatch_queued(target));
+                }
             }
         }
         Some(Task::batch(tasks))
@@ -2924,17 +2935,27 @@ impl Cagents {
                 if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
                     return Task::none();
                 }
+                let elsewhere = self.card_elsewhere_device(target.card);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 // Taken out only where it can go. Should it wait and be
                 // withdrawn or abandoned, it comes back as not confirmed.
-                if !runtime
+                let Some(unconfirmed) = runtime
                     .commands
                     .find_unconfirmed(key)
-                    .is_some_and(|unconfirmed| runtime.can_retry(unconfirmed))
-                {
+                    .filter(|unconfirmed| runtime.can_retry(unconfirmed))
+                else {
                     return Task::none();
+                };
+                if !unconfirmed.outgoing.prompt.attachments.is_empty()
+                    && let Some(device) = elsewhere
+                {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::AttachmentsElsewhere,
+                        super::super::device_refusals::attachments_elsewhere_reason(device),
+                    );
                 }
                 let Some((outgoing, command)) = runtime.commands.take_unconfirmed(key) else {
                     return Task::none();

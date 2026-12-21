@@ -562,6 +562,13 @@ pub(super) struct Unconfirmed {
     connection: std::sync::Weak<ClientHandle>,
 }
 
+/// What withdrawing blocked waiting prompts returned or left in place.
+pub(super) struct WithdrawnPrompts {
+    pub(super) outgoing: Vec<Outgoing>,
+    pub(super) unconfirmed: bool,
+    pub(super) followups: bool,
+}
+
 /// A command to send now, and the key its message goes under.
 pub(super) struct Dispatch {
     pub(super) id: u64,
@@ -656,17 +663,30 @@ impl Commands {
         })
     }
 
-    /// Adds a command to the end of the line. Returns it to be sent now when
-    /// nothing is ahead of it and it can go, as [`Self::next`] says.
-    pub(super) fn push(
+    /// Adds a command to the end of the line without dispatching yet. Callers
+    /// dispatch through `next_chat_command` so every waiting command passes the
+    /// same device and ordering gates.
+    pub(super) fn enqueue(
         &mut self,
         mut pending: PendingCommand,
         command: Command,
         snapshot: &Snapshot,
-    ) -> Option<Dispatch> {
+    ) {
         pending.at_once =
             command == Command::Interrupt && snapshot.busy && self.turn_coming(snapshot);
         self.waiting.push_back((pending, command));
+    }
+
+    /// Adds a command to the end of the line. Returns it to be sent now when
+    /// nothing is ahead of it and it can go, as [`Self::next`] says.
+    #[cfg(test)]
+    pub(super) fn push(
+        &mut self,
+        pending: PendingCommand,
+        command: Command,
+        snapshot: &Snapshot,
+    ) -> Option<Dispatch> {
+        self.enqueue(pending, command, snapshot);
         self.next(snapshot)
     }
 
@@ -778,6 +798,67 @@ impl Commands {
     /// [`Outgoing::again`] says.
     pub(super) fn withdraw_messages(&mut self) -> Vec<Outgoing> {
         self.withdraw_messages_matching(|_| true)
+    }
+
+    /// Whether the next waiting command that [`Self::next`] would dispatch
+    /// carries attachments, without advancing the queue.
+    pub(super) fn next_carries_attachments(&self, snapshot: &Snapshot) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        let coming = self.turn_coming(snapshot);
+        for (pending, command) in &self.waiting {
+            if acts_on_turn(command) && !pending.at_once {
+                if coming {
+                    return false;
+                }
+                if !snapshot.busy && !matches!(command, Command::Prompt { .. }) && pending.held {
+                    continue;
+                }
+            }
+            return matches!(
+                command,
+                Command::Prompt { attachments, .. } if !attachments.is_empty()
+            );
+        }
+        false
+    }
+
+    /// Withdraws every waiting prompt when the next one to go can't be sent
+    /// (such as one carrying attachments after the pane moved off the
+    /// primary). Other waiting commands still go. Messages sent again return
+    /// to unconfirmed; held follow-ups stay in `Runtime::followups`.
+    pub(super) fn withdraw_blocked_prompts(&mut self) -> WithdrawnPrompts {
+        let mut outgoing = Vec::new();
+        let mut again = Vec::new();
+        let mut followups = false;
+        self.waiting.retain_mut(|(pending, command)| {
+            if let Some(message) = pending.outgoing.take() {
+                if message.again.is_some() {
+                    again.push((message, command.clone()));
+                } else {
+                    outgoing.push(message);
+                }
+                return false;
+            }
+            if !pending.followups.is_empty() {
+                followups = true;
+                return false;
+            }
+            !matches!(
+                command,
+                Command::Prompt { attachments, .. } if !attachments.is_empty()
+            )
+        });
+        let unconfirmed = !again.is_empty();
+        for (message, command) in again {
+            self.return_unconfirmed(message, command);
+        }
+        WithdrawnPrompts {
+            outgoing,
+            unconfirmed,
+            followups,
+        }
     }
 
     pub(super) fn withdraw_messages_for_source(

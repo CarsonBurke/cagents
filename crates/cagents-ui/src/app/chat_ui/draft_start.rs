@@ -580,6 +580,11 @@ impl Cagents {
         if let Some((reason, note)) = runtime.draft_start_refusal() {
             return self.decline_send(target, reason, note);
         }
+        if let Some((reason, note)) =
+            self.attachments_elsewhere_refusal(target.card, &runtime.attachments)
+        {
+            return self.decline_send(target, reason, note);
+        }
         let source = runtime.session.clone();
         let stored = match self.card_state(target.card).map(|state| &state.kind) {
             Some(CardKind::Chat(stored)) => stored.clone(),
@@ -979,6 +984,11 @@ impl Cagents {
                 "The draft changed during the device's permission check. Review it and send again.",
             );
         }
+        if let Some((reason, note)) =
+            self.attachments_elsewhere_refusal(target.card, &checkpoint.attachments)
+        {
+            return self.decline_send(target, reason, note);
+        }
         // A fresher reading on another account cannot replace the one whose
         // permission mode was checked. Only this candidate must remain valid.
         let can_route = self
@@ -1110,6 +1120,11 @@ impl Cagents {
                 SendRefusal::StaleComposer,
                 "The draft changed while checking permission settings. Review it and send again.",
             );
+        }
+        if let Some((reason, note)) =
+            self.attachments_elsewhere_refusal(target.card, &checkpoint.attachments)
+        {
+            return self.decline_send(target, reason, note);
         }
         if let Some(account) = &account
             && !self.can_start_routed_draft_on(target, account)
@@ -1522,6 +1537,16 @@ impl Cagents {
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
+        if let Some((reason, note)) =
+            self.attachments_elsewhere_refusal(target.card, &pending.attachments)
+        {
+            self.release_draft_start_capture(target.card);
+            let declined = self.decline_send(target, reason, note);
+            return Task::batch([
+                declined,
+                self.restore_failed_draft_start_focus(target, &source),
+            ]);
+        }
         if let Err(error) = result {
             self.release_draft_start_capture(target.card);
             tracing::warn!(card = %target.card, %error, "First conversation checkpoint did not complete");
@@ -1892,6 +1917,7 @@ impl Cagents {
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
         }
+        let elsewhere = self.card_elsewhere_device(target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
@@ -1934,6 +1960,13 @@ impl Cagents {
                 }
             }
             let (text, attachments) = runtime.combined_followups();
+            if !attachments.is_empty()
+                && let Some(device) = elsewhere
+            {
+                let error = super::super::device_refusals::attachments_elsewhere_reason(device);
+                hold_followups_with_note(runtime, &error);
+                return Task::none();
+            }
             // A queued message remains a prompt. Resolving it as an idle
             // slash command could discard everything combined after /compact.
             let command = match submission(&text, &latest, &attachments, PromptMode::Queue) {
@@ -1948,17 +1981,7 @@ impl Cagents {
                 Err(error) => {
                     // The follow-ups stay held until the reader changes
                     // them, and the composer says so for as long.
-                    let ids: Vec<u64> = runtime.followups.iter().map(|f| f.id).collect();
-                    let note = if ids.len() == 1 {
-                        format!(
-                            "Your waiting message can't be sent. {error} Take it back to change it."
-                        )
-                    } else {
-                        format!(
-                            "Your waiting messages can't be sent. {error} Take them back to change them."
-                        )
-                    };
-                    runtime.note_standing(composer_note::Standing::Held(ids), note);
+                    hold_followups_with_note(runtime, error);
                     return Task::none();
                 }
             };
@@ -1997,6 +2020,13 @@ impl Cagents {
         }
         if !snapshot.ready {
             return Task::none();
+        }
+        if !queued.prompt.attachments.is_empty()
+            && let Some(device) = elsewhere
+        {
+            let note = super::super::device_refusals::send_attachments_elsewhere_notice(device);
+            SendRefusal::AttachmentsElsewhere.record(target.card, target.generation);
+            return self.revert_chat_draft(target, Some(note));
         }
         if let Some(shown) = queued.expected_permission.as_deref() {
             let effective = snapshot.permission_mode.as_deref();
@@ -2929,6 +2959,11 @@ impl Cagents {
         if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
             return None;
         }
+        if matches!(&command, Command::Prompt { attachments, .. } if !attachments.is_empty())
+            && self.card_elsewhere(target.card)
+        {
+            return None;
+        }
         let runtime = self.chat_runtime_mut(target)?;
         // The last snapshot can still advertise provider controls after a
         // failed resume. Keep local draft edits and history navigation
@@ -3078,32 +3113,87 @@ impl Cagents {
         }
         runtime.error = None;
         let snapshot = runtime.snapshot.clone();
-        let effect = runtime
-            .commands
-            .push(pending, command, &snapshot)
-            .map_or_else(Task::none, |dispatch| {
-                run_chat_command(target, dispatch, Some(handle))
-            });
-        // The command queue owns `id` as soon as push returns, even when
-        // dispatch waits behind a command already in flight.
-        Some(effect)
+        runtime.commands.enqueue(pending, command, &snapshot);
+        // The command queue owns `id` as soon as enqueue returns, even when
+        // dispatch waits behind a command already in flight. Routing through
+        // `dispatch_next_chat_command` keeps every dispatch behind the same
+        // device gate while preserving immediate enqueue's draft-position anchor.
+        Some(self.dispatch_next_chat_command(target, Some(handle), false))
     }
 
     /// Sends the next command waiting behind one the provider has answered.
     pub(super) fn next_chat_command(&mut self, target: Target) -> Task<Message> {
+        self.dispatch_next_chat_command(target, None, true)
+    }
+
+    fn dispatch_next_chat_command(
+        &mut self,
+        target: Target,
+        provided_handle: Option<Arc<ClientHandle>>,
+        forget_evicted_position: bool,
+    ) -> Task<Message> {
+        let elsewhere = self.card_elsewhere_device(target.card);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
         let snapshot = runtime.snapshot.clone();
+        if let Some(device) = elsewhere
+            && runtime.commands.next_carries_attachments(&snapshot)
+        {
+            let withdrawn = runtime.commands.withdraw_blocked_prompts();
+            if !withdrawn.outgoing.is_empty() {
+                runtime.take_back_lined_up(withdrawn.outgoing);
+                runtime.prepare_local_prompt();
+                let _ = self.decline_send(
+                    target,
+                    SendRefusal::AttachmentsElsewhere,
+                    super::super::device_refusals::send_attachments_elsewhere_notice(device),
+                );
+            } else {
+                if withdrawn.followups && !runtime.followups.is_empty() {
+                    let error = super::super::device_refusals::attachments_elsewhere_reason(device);
+                    hold_followups_with_note(runtime, &error);
+                }
+                if withdrawn.unconfirmed {
+                    runtime.prepare_local_prompt();
+                    let _ = self.decline_send(
+                        target,
+                        SendRefusal::AttachmentsElsewhere,
+                        super::super::device_refusals::attachments_elsewhere_reason(device),
+                    );
+                }
+            }
+            return self.dispatch_next_chat_command(
+                target,
+                provided_handle,
+                forget_evicted_position,
+            );
+        }
         let Some(dispatch) = runtime.commands.next(&snapshot) else {
             return Task::none();
         };
-        let handle = runtime.handle().cloned().filter(|_| !runtime.disconnected);
-        if runtime.presentation_evicted || handle.is_none() {
+        let handle =
+            provided_handle.or_else(|| runtime.handle().cloned().filter(|_| !runtime.disconnected));
+        if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position();
         }
         run_chat_command(target, dispatch, handle)
     }
+}
+
+/// Keeps held follow-ups in the queue with a standing composer note explaining
+/// why they cannot be sent until taken back and changed.
+fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+    let ids: Vec<u64> = runtime.followups.iter().map(|f| f.id).collect();
+    let note = if ids.len() == 1 {
+        format!("Your waiting message can't be sent. {error} Take it back to change it.")
+    } else {
+        format!("Your waiting messages can't be sent. {error} Take them back to change them.")
+    };
+    runtime.note_standing(composer_note::Standing::Held(ids), note);
+}
+
+impl Cagents {
     /// [`Self::handle_chat_ui`] for the update loop, which also answers how
     /// much of the workspace projection the action changed.
     ///

@@ -219,6 +219,17 @@ impl Cagents {
                 ));
                 continue;
             }
+            if let Some((reason, note)) = self
+                .chat_runtime(target)
+                .and_then(|runtime| runtime.queued.as_ref())
+                .and_then(|queued| {
+                    self.attachments_elsewhere_refusal(card, &queued.prompt.attachments)
+                })
+            {
+                reason.record(target.card, target.generation);
+                tasks.push(self.unhold_first_send(target, &note));
+                continue;
+            }
             self.chat_ui.admission_holds.remove(&card);
             let Some((session, mut start)) =
                 self.chat_card_runtime_mut(target).and_then(|runtime| {
