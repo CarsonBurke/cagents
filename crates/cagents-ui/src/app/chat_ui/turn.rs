@@ -1351,8 +1351,9 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         // Nor, while the agent works, does the newest exchange fold with no
         // answer yet: the message after it may have reached that work, as
         // one sent from a client that could not say so or before the daemon
-        // restarted would, unmarked.
-        if answer.is_none() && under_way.is_some() && opened + 2 == heads.len() {
+        // restarted would, unmarked. One the harness said had ended, as with
+        // a stop, is over.
+        if shown.is_none() && under_way.is_some() && opened + 2 == heads.len() {
             continue;
         }
         let folded = &exchange[..=answering];

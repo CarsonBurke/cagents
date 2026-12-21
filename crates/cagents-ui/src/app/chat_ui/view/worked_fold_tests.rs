@@ -602,6 +602,15 @@ fn unanswered_work_stays_open_while_the_agent_works_on_the_message_after_it() {
 }
 
 #[test]
+fn stopped_work_folds_while_the_agent_works_on_the_message_after_it() {
+    let mut items = stopped(false);
+    items.truncate(7);
+    items.push(command("c4", chat::ToolStatus::Running, 31_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
 fn a_message_of_images_alone_begins_a_turn() {
     // Only a message's words carry its place, so images read as a request.
     let mut items = exchange();
