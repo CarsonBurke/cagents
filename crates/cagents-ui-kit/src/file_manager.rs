@@ -34,18 +34,13 @@ pub async fn reveal(path: &Path) -> Result<RevealOutcome, String> {
 pub async fn reveal_transcript(
     transcript: cagents::transcript_location::ValidatedTranscript,
 ) -> Result<(), cagents::transcript_location::Unavailable> {
-    use std::time::Duration;
-
-    use cagents::transcript_location::Unavailable;
-
     let file = transcript.recheck_file()?;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        show_validated_file_in_file_manager(&file),
-    )
-    .await
-    .map_err(|_| Unavailable::DesktopUnavailable)?
+    show_validated_file_in_file_manager(&file).await
 }
+
+/// How long the desktop may take to answer before a reveal gives up on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DESKTOP_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The portal receives the validated descriptor itself, so the folder it
 /// opens is the one this check approved, whatever the path names by then.
@@ -53,10 +48,17 @@ pub async fn reveal_transcript(
 async fn show_validated_file_in_file_manager(
     file: &std::fs::File,
 ) -> Result<(), cagents::transcript_location::Unavailable> {
+    use ashpd::desktop::open_uri::{OpenDirOptions, OpenURIProxy};
     use cagents::transcript_location::Unavailable;
 
-    let request = ashpd::desktop::open_uri::OpenDirectoryRequest::default()
-        .send(file)
+    // Only reaching the portal is timed. Its answer to the request can wait
+    // on the person, who may take any time over the application chooser.
+    let portal = tokio::time::timeout(DESKTOP_ANSWERS_WITHIN, OpenURIProxy::new())
+        .await
+        .map_err(|_| Unavailable::DesktopUnavailable)?
+        .map_err(|_| Unavailable::DesktopUnavailable)?;
+    let request = portal
+        .open_directory(None, file, OpenDirOptions::default())
         .await
         .map_err(|_| Unavailable::DesktopUnavailable)?;
     match request.response() {
@@ -97,16 +99,18 @@ async fn show_validated_file_in_file_manager(
     use cagents::transcript_location::Unavailable;
 
     let path = cagents::descriptor::path_of(file).map_err(|_| Unavailable::DesktopUnavailable)?;
-    let status = tokio::process::Command::new("/usr/bin/open")
+    let mut opener = tokio::process::Command::new("/usr/bin/open");
+    opener
         .arg("-R")
         .arg("--")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(DESKTOP_ANSWERS_WITHIN, opener.status())
         .await
+        .map_err(|_| Unavailable::DesktopUnavailable)?
         .map_err(|_| Unavailable::DesktopUnavailable)?;
     if status.success() {
         Ok(())
