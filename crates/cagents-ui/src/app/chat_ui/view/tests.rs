@@ -14613,11 +14613,17 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
         let narrow = width < 300.0;
         for (text, bounds) in &probe.texts {
             // Wide, every row's words are whole; narrow, a report's name
-            // still is, its outcome having given way.
+            // still is, its outcome and the start of what it said having
+            // given way.
             if text.starts_with("Sidebar direction ")
                 || !narrow && text.starts_with("Started Design agent-")
             {
-                let natural = width_at(design::transcript(text.clone()).into());
+                // Narrow, what a report said gives way after its name.
+                let whole = match text.split_once(": ") {
+                    Some((name, _)) if narrow => name,
+                    _ => text.as_str(),
+                };
+                let natural = width_at(design::transcript(whole.to_owned()).into());
                 assert!(
                     bounds.width + 0.5 >= natural,
                     "{scenario}: {text:?} is cut to {} of {natural}",

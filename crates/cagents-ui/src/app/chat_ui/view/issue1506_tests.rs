@@ -1508,7 +1508,7 @@ fn assert_no_sender_address(surface: &ReportSurface, address: &str) {
 }
 
 #[test]
-fn task_reports_hide_short_and_huge_bodies_without_losing_outcome_or_exact_copy() {
+fn task_reports_preview_short_and_huge_bodies_without_losing_outcome_or_exact_copy() {
     let long_name =
         "Review implementation and ownership with a deliberately long task name ".repeat(8);
     for (outcome, body) in [
@@ -1569,15 +1569,22 @@ fn task_reports_hide_short_and_huge_bodies_without_losing_outcome_or_exact_copy(
             "a closed report reserves no action footer"
         );
         // The row names the agent, without the heading's "Agent" and
-        // quotes, which its tooltip and accessible name keep.
+        // quotes, which its tooltip and accessible name keep, then starts
+        // on what it reported, as a message's row does.
+        let marker = body.split_whitespace().next().unwrap();
+        let lines: Vec<&String> = surface
+            .text
+            .iter()
+            .filter(|text| text.starts_with(&format!("{name}: ")))
+            .collect();
         assert_eq!(
-            surface
-                .text
-                .iter()
-                .filter(|text| text.as_str() == name)
-                .count(),
+            lines.len(),
             1,
-            "the single-line name keeps its source for overflow fading"
+            "the single-line row keeps its source for overflow fading: {lines:?}"
+        );
+        assert!(
+            lines[0].starts_with(&format!("{name}: {marker}")) && !lines[0].contains('\n'),
+            "{lines:?}"
         );
         assert_eq!(
             surface
@@ -1591,14 +1598,15 @@ fn task_reports_hide_short_and_huge_bodies_without_losing_outcome_or_exact_copy(
         );
         assert_no_body_copy_button(&surface);
         assert_no_sender_address(&surface, "task-report-sender");
-        let marker = body.lines().next().unwrap();
+        let end = body.split_whitespace().last().unwrap();
         assert!(
-            !surface
-                .text
-                .iter()
-                .chain(&surface.accessible)
-                .any(|text| text.contains(marker)),
-            "even short report bodies stay behind the disclosure"
+            outcome != " failed"
+                || !surface
+                    .text
+                    .iter()
+                    .chain(&surface.accessible)
+                    .any(|text| text.contains(end)),
+            "only the start of a huge report is read into its row"
         );
         let copy = message_copy_action(&runtime, "task-report");
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -2007,7 +2015,7 @@ fn a_report_without_a_summary_names_its_agent_not_its_id() {
         surface
             .text
             .iter()
-            .any(|text| text == "Report from another agent"),
+            .any(|text| text == "Report from another agent: Done."),
         "{:?}",
         surface.text
     );
@@ -2043,7 +2051,7 @@ fn a_report_without_a_summary_names_its_agent_not_its_id() {
         surface
             .text
             .iter()
-            .any(|text| *text == format!("Report from {named}")),
+            .any(|text| *text == format!("Report from {named}: Done.")),
         "{:?}",
         surface.text
     );
