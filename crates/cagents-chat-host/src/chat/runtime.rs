@@ -571,6 +571,18 @@ pub enum Update {
     },
 }
 
+/// The conversation's current turn generation, whether cagents started it on
+/// schedule, and whether it is still running, sampled atomically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnState {
+    pub generation: u64,
+    /// Whether this turn was started by [`Command::RunScheduled`], or `None`
+    /// from a retained helper that predates reporting it.
+    pub scheduled: Option<bool>,
+    /// Whether a turn is currently running (not idle and not completed).
+    pub running: bool,
+}
+
 pub struct ConversationNaming {
     pub session: Option<String>,
     pub provider: Option<String>,
@@ -1041,6 +1053,9 @@ struct Actor {
     courier_steerable: Arc<AtomicBool>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     tracked_compaction: Option<uuid::Uuid>,
+    /// Set when [`Command::RunScheduled`] is accepted by the adapter, consumed
+    /// when its [`Event::TurnStarted`] projects or cleared if the turn aborts.
+    pending_scheduled_turn: bool,
     messages: Option<Arc<MailboxRecognizer>>,
     receipt_retries: ReceiptRetries,
     store: Arc<Mutex<Store>>,

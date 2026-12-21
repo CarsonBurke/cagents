@@ -382,6 +382,7 @@ impl Server {
         let state = self.actor.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let generation = state.generation;
         let turn_generation = state.turn_generation;
+        let scheduled_turn = state.scheduled_turn;
         let exited = state.exited;
         let session_id = state.session_id.clone();
         let title = state.title.clone();
@@ -501,6 +502,7 @@ impl Server {
             schedule_pending_until,
             schedule,
             stops_schedule,
+            scheduled_turn: Some(scheduled_turn),
             work_hold: Some(work_hold),
             account_reports,
             side_answers,

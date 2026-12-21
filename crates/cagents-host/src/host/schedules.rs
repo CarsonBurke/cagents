@@ -64,6 +64,9 @@ const FIRING_MS: u64 = 60_000;
 /// [missed](Wakeup::missed): a moment between its exit and cagents starting
 /// it again, which nothing else shows, is not.
 const EXITED_MS: u64 = 30_000;
+/// Bounded wait when refreshing a retained helper's cached turn state before
+/// deciding or applying a schedule hold.
+const TURN_REFRESH_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Why a session may not schedule through cagents.
 const NOT_NATIVE: &str =
@@ -169,24 +172,49 @@ struct Firing {
 /// What a turn may not schedule again; see [`Work::held`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Held {
-    /// The last turn it holds, by the conversation's turn count: the one
-    /// running when the reader stopped, or the scheduled run's that was
-    /// starting then.
+    /// What was stopped while a turn was already running, held through that
+    /// turn (`generation <= through`), whoever started it.
+    running: Option<HeldTurn>,
+    /// What was stopped while a scheduled run was being handed over, held
+    /// only for the turn that run starts, never for a turn the person starts.
+    starting: Option<HeldStarting>,
+}
+
+/// Items stopped while a turn was already running, held through `through`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldTurn {
     through: u64,
+    items: StoppedItems,
+}
+
+/// Which scheduled turn a handover hold applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartingScope {
+    /// Waiting for the handed-over scheduled run to start after `after`.
+    After(u64),
+    /// The handed-over scheduled run started this exact turn.
+    Turn(u64),
+}
+
+/// Items stopped while a scheduled run was being handed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldStarting {
+    scope: StartingScope,
+    items: StoppedItems,
+}
+
+/// What the reader stopped: the wakeup, and the stopped jobs by what they ask,
+/// so the turn may still schedule something else the reader asks for meanwhile.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StoppedItems {
     /// Whether the loop's wakeup was stopped.
     wakeup: bool,
     /// What the stopped jobs asked.
     jobs: Vec<String>,
 }
 
-impl Held {
-    const STOPPED: &str = "The user stopped what this conversation had scheduled. Don't schedule it \
-                           again unless they ask you to.";
-
-    /// What stopping `stop` of `schedule` holds through the turn `through`:
-    /// the wakeup, and the stopped jobs by what they ask, so the turn may
-    /// still schedule something else the reader asks for meanwhile.
-    fn of(stop: &Stop, schedule: &Schedule, through: u64) -> Self {
+impl StoppedItems {
+    fn of(stop: &Stop, schedule: &Schedule) -> Self {
         let jobs = schedule
             .jobs
             .iter()
@@ -198,15 +226,16 @@ impl Held {
             .map(|job| job.prompt.clone())
             .collect();
         Self {
-            through,
             wakeup: matches!(stop, Stop::Wakeup | Stop::All),
             jobs,
         }
     }
 
-    /// Adds what `other` holds, through the later of their turns.
+    fn is_empty(&self) -> bool {
+        !self.wakeup && self.jobs.is_empty()
+    }
+
     fn add(&mut self, other: Self) {
-        self.through = self.through.max(other.through);
         self.wakeup |= other.wakeup;
         for prompt in other.jobs {
             if !self.jobs.contains(&prompt) {
@@ -215,16 +244,114 @@ impl Held {
         }
     }
 
-    /// Whether it refuses `request` made during the turn `turn`.
-    fn refuses(&self, request: &Request, turn: u64) -> bool {
-        if turn > self.through {
-            return false;
-        }
+    fn refuses(&self, request: &Request) -> bool {
         match request {
             Request::Wakeup { .. } => self.wakeup,
             Request::Create { prompt, .. } => self.jobs.iter().any(|held| held == prompt.trim()),
             Request::Delete { .. } | Request::List | Request::StopWakeup => false,
         }
+    }
+}
+
+impl Held {
+    const STOPPED: &str = "The user stopped what this conversation had scheduled. Don't schedule it \
+                           again unless they ask you to.";
+
+    fn is_empty(&self) -> bool {
+        self.running.is_none() && self.starting.is_none()
+    }
+
+    /// Holds `items` for a turn that was already running (`through`).
+    fn add_running(&mut self, through: u64, items: StoppedItems) {
+        match &mut self.running {
+            Some(kept) if kept.through < through => {
+                *kept = HeldTurn { through, items };
+            }
+            Some(kept) if kept.through == through => kept.items.add(items),
+            Some(_) => {}
+            None => self.running = Some(HeldTurn { through, items }),
+        }
+    }
+
+    /// Holds `items` for a scheduled run being handed over after turn `after`.
+    fn add_starting(&mut self, after: u64, items: StoppedItems) {
+        match &mut self.starting {
+            Some(kept) if kept.scope == StartingScope::After(after) => kept.items.add(items),
+            slot => {
+                *slot = Some(HeldStarting {
+                    scope: StartingScope::After(after),
+                    items,
+                });
+            }
+        }
+    }
+
+    /// Binds a handover hold started after `after` to the scheduled turn that
+    /// began (`turn.scheduled != Some(false)`).
+    fn confirm_started(&mut self, after: u64, turn: chat::runtime::TurnState) {
+        if let Some(starting) = &mut self.starting
+            && starting.scope == StartingScope::After(after)
+            && turn.scheduled != Some(false)
+        {
+            starting.scope = StartingScope::Turn(turn.generation);
+        }
+    }
+
+    /// Releases a handover hold for a run started after `after` that never ran.
+    fn release_starting(&mut self, after: u64) {
+        if self
+            .starting
+            .as_ref()
+            .is_some_and(|starting| starting.scope == StartingScope::After(after))
+        {
+            self.starting = None;
+        }
+    }
+
+    /// Drops parts of this hold that no longer apply at `turn`.
+    fn prune(&mut self, turn: chat::runtime::TurnState, still_firing: bool) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| turn.generation > running.through)
+        {
+            self.running = None;
+        }
+        let keep_starting = match self.starting.as_ref().map(|starting| starting.scope) {
+            Some(StartingScope::After(_)) => still_firing,
+            Some(StartingScope::Turn(scheduled_turn)) => {
+                turn.generation == scheduled_turn && turn.scheduled != Some(false)
+            }
+            None => false,
+        };
+        if !keep_starting {
+            self.starting = None;
+        }
+    }
+
+    /// Whether it refuses `request` made during `turn`.
+    fn refuses(&self, request: &Request, turn: chat::runtime::TurnState) -> bool {
+        if self.running.as_ref().is_some_and(|running| {
+            turn.generation <= running.through && running.items.refuses(request)
+        }) {
+            return true;
+        }
+        self.starting.as_ref().is_some_and(|starting| {
+            let applies = match starting.scope {
+                StartingScope::After(after) => match turn.scheduled {
+                    Some(true) => turn.generation > after,
+                    Some(false) => false,
+                    // A retained helper predating `scheduled_turn` cannot
+                    // tell its own turn from the person's; limit the hold to
+                    // the next turn only.
+                    None => turn.generation == after.saturating_add(1),
+                },
+                StartingScope::Turn(scheduled_turn) => {
+                    turn.generation == scheduled_turn && turn.scheduled != Some(false)
+                }
+            };
+            applies && starting.items.refuses(request)
+        })
     }
 }
 
@@ -374,6 +501,9 @@ impl Handle {
         for due in due {
             let chat = &live[due.chat];
             let fired = self.fire(host, chat, &due, now);
+            if matches!(fired, Fired::Ran) {
+                refresh_turn_state(&chat.handle);
+            }
             let mut work = self.work();
             match fired {
                 Fired::Ran => {
@@ -382,22 +512,31 @@ impl Handle {
                         ran(&mut schedule, &due.item, now);
                         work.save(due.lineage, schedule);
                     }
+                    if let Some(firing) = work.firing.get(&due.lineage).copied() {
+                        let turn = chat.handle.turn_state();
+                        if turn.generation > firing.turn && turn.scheduled != Some(false) {
+                            work.firing.remove(&due.lineage);
+                            if let Some(held) = work.held.get_mut(&due.lineage) {
+                                held.confirm_started(firing.turn, turn);
+                                if held.is_empty() {
+                                    work.held.remove(&due.lineage);
+                                }
+                            }
+                        }
+                    }
                 }
-                Fired::Waits => {}
-                Fired::Stopped => {
-                    work.firing.remove(&due.lineage);
-                }
-                Fired::Refused(error) => {
+                Fired::Waits | Fired::Stopped => {}
+                Fired::Refused { error, handed_over } => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                    // A Stop meanwhile held the run's turn, which won't come.
-                    if let Some(firing) = work.firing.remove(&due.lineage)
+                    if handed_over
+                        && let Some(firing) = work.firing.remove(&due.lineage)
                         && let Some(held) = work.held.get_mut(&due.lineage)
                     {
-                        let running =
-                            (!chat.handle.is_idle()).then(|| chat.handle.turn_generation());
-                        held.through = held
-                            .through
-                            .min(running.unwrap_or(firing.turn).max(firing.turn));
+                        // A Stop meanwhile held the run's turn, which won't come.
+                        held.release_starting(firing.turn);
+                        if held.is_empty() {
+                            work.held.remove(&due.lineage);
+                        }
                     }
                     work.run_refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
                 }
@@ -508,18 +647,39 @@ impl Handle {
         };
         // A run whose turn started, or that its conversation never started,
         // is no longer starting.
-        work.firing.retain(|lineage, firing| {
-            running(lineage).is_some_and(|chat| {
-                chat.handle.turn_generation() == firing.turn
-                    && now.saturating_sub(firing.since) < FIRING_MS
-            })
+        let mut ended_firing = Vec::new();
+        work.firing.retain(|&lineage, firing| {
+            let Some(chat) = running(&lineage) else {
+                ended_firing.push((lineage, firing.turn, None));
+                return false;
+            };
+            let turn = chat.handle.turn_state();
+            if turn.generation > firing.turn && turn.scheduled != Some(false) {
+                ended_firing.push((lineage, firing.turn, Some(turn)));
+                return false;
+            }
+            if now.saturating_sub(firing.since) >= FIRING_MS {
+                ended_firing.push((lineage, firing.turn, None));
+                return false;
+            }
+            true
         });
+        for (lineage, after, started) in ended_firing {
+            if let Some(held) = work.held.get_mut(&lineage) {
+                match started {
+                    Some(turn) => held.confirm_started(after, turn),
+                    None => held.release_starting(after),
+                }
+            }
+        }
         // A later turn may schedule again.
         let firing = &work.firing;
         work.held.retain(|lineage, held| {
-            firing.contains_key(lineage)
-                || running(lineage)
-                    .is_some_and(|chat| chat.handle.turn_generation() <= held.through)
+            let Some(chat) = running(lineage) else {
+                return false;
+            };
+            held.prune(chat.handle.turn_state(), firing.contains_key(lineage));
+            !held.is_empty()
         });
         // A lineage's agent has exited while it has a live conversation, none
         // runs and cagents starts none.
@@ -624,11 +784,26 @@ impl Handle {
     }
 
     /// Carries out a scheduling tool's call for `lineage`, made during the
-    /// turn `turn` of its conversation.
-    fn carry_out(&self, lineage: Lineage, request: Request, turn: u64) -> Result<Outcome, String> {
+    /// conversation's current turn.
+    fn carry_out(
+        &self,
+        lineage: Lineage,
+        request: Request,
+        handle: &chat::runtime::Handle,
+    ) -> Result<Outcome, String> {
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
         let request = without_late_note(request);
-        let mut work = self.work();
+        let mut refreshed = false;
+        let mut work = loop {
+            let work = self.work();
+            if refreshed || !work.held.contains_key(&lineage) {
+                break work;
+            }
+            drop(work);
+            refresh_turn_state(handle);
+            refreshed = true;
+        };
+        let turn = handle.turn_state();
         if work
             .held
             .get(&lineage)
@@ -645,21 +820,29 @@ impl Handle {
         Ok(outcome)
     }
 
-    /// Stops what `stop` names of `lineage`'s schedule. The turn running
-    /// (`running` names it), or one a scheduled run is starting, may not
-    /// schedule again what was stopped.
-    fn stop(&self, lineage: Lineage, stop: &Stop, running: Option<u64>) {
+    /// Stops what `stop` names of `lineage`'s schedule. The turn running in
+    /// `handle`, or one a scheduled run is starting, may not schedule again
+    /// what was stopped.
+    fn stop(&self, lineage: Lineage, stop: &Stop, handle: Option<&chat::runtime::Handle>) {
+        if let Some(handle) = handle {
+            refresh_turn_state(handle);
+        }
         let mut work = self.work();
         let schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
-        let starting = work.firing.get(&lineage).map(|firing| firing.turn + 1);
-        if let Some(through) = running.max(starting) {
-            let held = Held::of(stop, &schedule, through);
-            if held.wakeup || !held.jobs.is_empty() {
-                match work.held.get_mut(&lineage) {
-                    Some(kept) => kept.add(held),
-                    None => {
-                        work.held.insert(lineage, held);
-                    }
+        let items = StoppedItems::of(stop, &schedule);
+        if !items.is_empty() {
+            let running = handle
+                .map(chat::runtime::Handle::turn_state)
+                .filter(|turn| turn.running)
+                .map(|turn| turn.generation);
+            let firing = work.firing.get(&lineage).map(|firing| firing.turn);
+            if running.is_some() || firing.is_some() {
+                let held = work.held.entry(lineage).or_default();
+                if let Some(through) = running {
+                    held.add_running(through, items.clone());
+                }
+                if let Some(after) = firing {
+                    held.add_starting(after, items);
                 }
             }
         }
@@ -718,19 +901,26 @@ impl Handle {
         // Never wait behind shutdown's writer, which may be joining this
         // thread.
         let Some(_control) = control.try_shared() else {
-            return Fired::Refused("cagents is changing control".into());
+            return Fired::Refused {
+                error: "cagents is changing control".into(),
+                handed_over: false,
+            };
         };
         // A confirmed update holds new work until it is installed; the
         // successor runs what came due meanwhile.
         if super::client::ensure_control_open(host).is_err()
             || agent_execution::mailbox::defers_for_update(host)
         {
-            return Fired::Refused("cagents takes no new work now".into());
+            return Fired::Refused {
+                error: "cagents takes no new work now".into(),
+                handed_over: false,
+            };
         }
         let command = chat::Command::RunScheduled {
             prompt: chat::schedule::run_prompt(&due.prompt, due.at, now),
             wakeup: matches!(due.item, Item::Wakeup(_)),
         };
+        let mut handed_over = false;
         let submitted = agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
             {
                 let mut work = self.work();
@@ -742,13 +932,17 @@ impl Handle {
                 if !scheduled {
                     return Err(chat::runtime::Rejection::Refused(STOPPED_MEANWHILE.into()));
                 }
-                work.firing.insert(
-                    due.lineage,
-                    Firing {
-                        turn: chat.handle.turn_generation(),
-                        since: now,
-                    },
-                );
+                let turn = chat.handle.turn_generation();
+                handed_over = true;
+                if let Some(previous) = work.firing.insert(due.lineage, Firing { turn, since: now })
+                    && let Some(held) = work.held.get_mut(&due.lineage)
+                {
+                    // A fresh handover replaces any stale prior handover hold.
+                    held.release_starting(previous.turn);
+                    if held.is_empty() {
+                        work.held.remove(&due.lineage);
+                    }
+                }
             }
             chat.handle.try_command(command)
         });
@@ -757,7 +951,7 @@ impl Handle {
             Err(chat::runtime::Rejection::Refused(error)) if error == STOPPED_MEANWHILE => {
                 Fired::Stopped
             }
-            Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused(error),
+            Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused { error, handed_over },
             Err(chat::runtime::Rejection::Unacknowledged(error)) => {
                 tracing::warn!(chat = %chat.id, %error, "a scheduled run may not have started");
                 Fired::Ran
@@ -799,7 +993,7 @@ pub(super) fn request(
     let (_, session) =
         agent_execution::checked_caller(host, authority).map_err(|error| error.to_string())?;
     let chat = session.ok_or(NOT_NATIVE)?;
-    let (service, turn) = {
+    let (service, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(handle) = state
             .chats
@@ -809,26 +1003,27 @@ pub(super) fn request(
         else {
             return Err(NOT_NATIVE.into());
         };
-        let turn = handle.turn_generation();
-        (service(host, "Scheduling through cagents")?, turn)
+        (service(host, "Scheduling through cagents")?, handle)
     };
-    service.carry_out(lineage(host, chat)?, request, turn)
+    service.carry_out(lineage(host, chat)?, request, &handle)
 }
 
 /// Stops what the reader chose of `chat`'s schedule.
 pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(), String> {
-    let (service, running) = {
+    let (service, handle) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let running = state
-            .chats
-            .get(&chat)
-            .map(|record| record.handle())
-            .filter(|handle| !handle.is_completed() && !handle.is_idle())
-            .map(|handle| handle.turn_generation());
-        (service(host, "Stopping scheduled runs")?, running)
+        let handle = state.chats.get(&chat).map(|record| record.handle());
+        (service(host, "Stopping scheduled runs")?, handle)
     };
-    service.stop(lineage(host, chat)?, stop, running);
+    service.stop(lineage(host, chat)?, stop, handle.as_ref());
     Ok(())
+}
+
+/// Refreshes a retained helper's cached turn state before reading
+/// [`chat::runtime::Handle::turn_state`], so a turn started or settled in the
+/// helper is seen at once. No-op for local actors.
+fn refresh_turn_state(handle: &chat::runtime::Handle) {
+    let _ = handle.refresh_retained_state_until(std::time::Instant::now() + TURN_REFRESH_TIMEOUT);
 }
 
 /// Runs what the reader chose of what `chat`'s agent missed while it had
@@ -944,7 +1139,9 @@ enum Fired {
     /// The reader stopped it after it came due, before it was handed over.
     Stopped,
     /// The conversation or the daemon refused it before it could start.
-    Refused(String),
+    /// `handed_over` is true only when `fire` recorded a new `Work::firing`
+    /// entry for this attempt.
+    Refused { error: String, handed_over: bool },
 }
 
 /// Notes that `item` ran at `now`: a one-time job and the wakeup are done,
