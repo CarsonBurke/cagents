@@ -6,7 +6,7 @@ import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
 import { renderArrowLinks } from "./links.js";
 import { androidDownload, compareTags, STABLE_TAG } from "./release.js";
-import { pageMetadata } from "./seo.js";
+import { breadcrumbs, jsonLd, pageMetadata, SHARED_IMAGE, webPage, website } from "./seo.js";
 
 const repository = "https://github.com/CarsonBurke/cagents";
 
@@ -16,8 +16,9 @@ export const FEED_FILE = "releases.xml";
 
 const page = {
   path: RELEASES_PATH,
-  title: "Release notes · cagents",
+  title: "cagents release notes: what's new in each version",
   description: "What's new and fixed in each cagents release, in a few lines each, with links to the full notes on GitHub.",
+  image: SHARED_IMAGE,
 };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -166,9 +167,13 @@ function renderRelease(release, index) {
 }
 
 export function renderReleasesPage(html, releases) {
+  const url = new URL(RELEASES_PATH, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], ["Release notes", url]]);
+  // The page is as new as its newest release.
+  const graph = [website, webPage(page, { breadcrumb: { "@id": trail["@id"] }, dateModified: releases[0]?.publishedAt }), trail];
   const feed = `<link rel="alternate" type="application/atom+xml" title="cagents releases" href="${new URL(FEED_FILE, SITE).href}" />`;
   return html
-    .replace("<!--page-metadata-->", () => `${pageMetadata(page)}\n    ${feed}`)
+    .replace("<!--page-metadata-->", () => `${pageMetadata(page)}\n    ${jsonLd(graph)}\n    ${feed}`)
     .replace("<!--release-notes-->", () => releases.map(renderRelease).join("\n      "));
 }
 
