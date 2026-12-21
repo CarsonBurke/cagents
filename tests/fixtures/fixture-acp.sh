@@ -24,7 +24,7 @@
 # how long a stopped turn takes to end, and `acp/AGENT/long-steps` how many
 # rounds a `long` prompt's turn runs. `acp/AGENT/foreground-seconds` holds how
 # long a `foreground` prompt's command runs; `acp/AGENT/release-foreground`
-# ends it at once. `acp/AGENT/status-hold-seconds` holds how long a `status`
+# ends it at once, and is removed by doing so. `acp/AGENT/status-hold-seconds` holds how long a `status`
 # prompt's reply waits mid-reply for a message, and
 # `acp/AGENT/status-chunk-seconds` how long it takes over each 12 characters.
 #

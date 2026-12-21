@@ -34,9 +34,9 @@ word:
               the turn fails the command
   foreground  runs a command in the foreground and waits for it
               (FAKE_ACP_FOREGROUND_SECONDS, default 8, or until
-              `release-foreground` exists under FAKE_ACP_STATE), reading what
-              is sent meanwhile only once it returns; stopping the turn fails
-              the command
+              `release-foreground` exists under FAKE_ACP_STATE, which it then
+              removes), reading what is sent meanwhile only once it returns;
+              stopping the turn fails the command
   status      starts a subagent, then streams a long Markdown status reply;
               the subagent's usage arrives mid-reply, mid-code-span. A
               message sent meanwhile is read after the whole reply
@@ -1468,6 +1468,8 @@ class Agent:
                 session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
                                 "status": "failed"})
                 return "cancelled"
+        # A release ends this command only: the next one waits for another.
+        unlink_fixture_file("FAKE_ACP_STATE", Path(MARKS) / "release-foreground")
         session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
                         "status": "completed",
                         "rawOutput": {"output": "test result: ok. 214 passed\n", "exit_code": 0}})

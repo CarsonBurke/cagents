@@ -2146,7 +2146,7 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | `background-seconds` | in the native-evidence fixture only, how long a `background` prompt's build runs, where `FAKE_ACP_BACKGROUND_SECONDS` cannot reach the app's agent |
 | `long-steps` | in the native-evidence fixture only, how many rounds a `long` prompt runs, in place of `FAKE_ACP_LONG_STEPS` |
 | `foreground-seconds` | in the native-evidence fixture only, how long a `foreground` prompt's command runs, in place of `FAKE_ACP_FOREGROUND_SECONDS` |
-| `release-foreground` | ends a running `foreground` prompt's command at once |
+| `release-foreground` | ends a running `foreground` prompt's command at once, and is removed, so each release ends one command |
 
 Run with `--app-data-dir DIR`, as the Antigravity account probe runs
 `agy acp`, it saves each new session's files under `~/.gemini/DIR` the way
