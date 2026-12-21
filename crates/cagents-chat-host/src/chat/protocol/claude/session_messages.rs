@@ -500,6 +500,11 @@ impl Claude {
         let message = &frame["message"];
         let id = message["id"].as_str().unwrap_or(carrier);
         if let VisibleContent::Deliveries(delivered) = content {
+            if string(&frame["origin"], "kind") == "peer"
+                && let Some(source) = queued_peer_source(frame)
+            {
+                self.remember_delivered_peer_source(source, carrier);
+            }
             let replay = !history
                 && child.is_none()
                 && frame["isReplay"] == true

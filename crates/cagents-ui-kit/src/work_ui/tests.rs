@@ -1268,7 +1268,7 @@ fn a_list_row_leads_with_its_pull_request_and_marks_what_needs_the_user() {
     // Its state and column, which no word on it draws, are in its name.
     assert!(
         names.iter().any(|name| name
-            == "Open Add the Android app, #1089, feat/android, Open pull request, In review"),
+            == "Open Add the Android app, #1089, feat/android, open pull request, In review"),
         "{names:?}"
     );
     // A branch without a pull request is named by the branch, and a
@@ -1430,7 +1430,7 @@ fn a_cards_pull_request_state_lapses_with_its_projects_last_poll() {
     assert_eq!(state.hold_pull_requests(2_000), Some(lapse));
     let holds = state.holds(&card);
     assert!(holds.shows(WorktreePullRequestState::Open));
-    assert!(open_name(&card, holds).contains("Open pull request"));
+    assert!(open_name(&card, holds).contains("open pull request"));
     let (_, marks) = card_words(&state, &card);
     assert!(
         marks.iter().any(|said| said.contains("Checks")),
@@ -1441,12 +1441,106 @@ fn a_cards_pull_request_state_lapses_with_its_projects_last_poll() {
     let holds = state.holds(&card);
     assert!(!holds.shows(WorktreePullRequestState::Open));
     let name = open_name(&card, holds);
-    assert!(name.contains("Open as of "), "{name}");
+    assert!(name.contains("open as of "), "{name}");
     let (_, marks) = card_words(&state, &card);
     assert!(
         !marks.iter().any(|said| said.contains("Checks")),
         "{marks:?}"
     );
+}
+
+#[test]
+fn cached_branch_lookup_is_not_extended_by_project_sync_but_same_credential_observation_extends_state_only()
+ {
+    use crate::pull_request_observations::Observations;
+    use crate::sidebar::WorktreePullRequestState;
+    use crate::work::Read;
+
+    let mut state = State::default();
+    let mut card = item("feat/other", "atlas");
+    let first_read = 1_000;
+    let later_sync = 10_000;
+    let first_lapse = WorktreePullRequestState::Open.holds_until(Some(first_read));
+    let later_lapse = WorktreePullRequestState::Open.holds_until(Some(later_sync));
+    let pr = PullRequest {
+        number: 213,
+        title: "External author PR".into(),
+        url: "https://github.com/o/atlas/pull/213".into(),
+        state: PullRequestState::Open,
+        draft: false,
+        head_oid: "a".into(),
+        contains_local_head: true,
+        checks: Some(crate::work::Checks {
+            failed: 1,
+            ..Default::default()
+        }),
+        review: Some(crate::work::Review::Approved),
+        updated_at: "2026-12-01T00:00:01Z".into(),
+        read: Some(Read::new("me", first_read)),
+    };
+    card.pull_request = Some(pr.clone());
+    let mut synced = (*board(vec![card.clone()])).clone();
+    synced.projects[0].forge = Forge::Synced {
+        at_unix_ms: later_sync,
+        error: None,
+    };
+    connected(&mut state, 1, Arc::new(synced));
+
+    // A later Forge::Synced that reused a cached branch lookup must not extend
+    // this card's hold past its own `Read`.
+    assert_eq!(
+        state.hold_pull_requests(first_read + 500),
+        Some(first_lapse)
+    );
+    assert_eq!(state.hold_pull_requests(first_lapse), None);
+    assert!(!state.holds(&card).shows(WorktreePullRequestState::Open));
+
+    // A newer observation under different credentials must not extend it either.
+    let mut wrong_account = Observations::default();
+    let mut other_pr = pr.clone();
+    other_pr.read = Some(Read::new("other", later_sync));
+    wrong_account.take_board(&Board {
+        generated_at_unix_ms: later_sync,
+        stale_after_days: 7,
+        projects: Vec::new(),
+        items: vec![Item {
+            pull_request: Some(other_pr),
+            ..card.clone()
+        }],
+        linear_unavailable: None,
+    });
+    state.show_pull_requests(&Arc::new(wrong_account));
+    assert_eq!(state.hold_pull_requests(first_lapse), None);
+    assert!(!state.holds(&card).shows(WorktreePullRequestState::Open));
+
+    // A newer read under the same credentials with an unchanged lifecycle
+    // extends the state hold while checks and review remain expired on the
+    // board's own evidence timestamp.
+    let mut same_account = Observations::default();
+    let mut refreshed = pr;
+    refreshed.read = Some(Read::new("me", later_sync));
+    assert!(same_account.take_board(&Board {
+        generated_at_unix_ms: later_sync,
+        stale_after_days: 7,
+        projects: Vec::new(),
+        items: vec![Item {
+            pull_request: Some(refreshed),
+            ..card.clone()
+        }],
+        linear_unavailable: None,
+    }));
+    state.show_pull_requests(&Arc::new(same_account));
+    assert_eq!(state.hold_pull_requests(first_lapse), Some(later_lapse));
+    assert!(state.holds(&card).shows(WorktreePullRequestState::Open));
+    let (_, marks) = card_words(&state, &card);
+    assert!(
+        !marks
+            .iter()
+            .any(|said| said.contains("Checks") || said.contains("Approved")),
+        "checks and review must stay tied to the board's own evidence: {marks:?}"
+    );
+    assert_eq!(state.hold_pull_requests(later_lapse), None);
+    assert!(!state.holds(&card).shows(WorktreePullRequestState::Open));
 }
 
 /// Several agents are one mark with their count, as a channel's are in

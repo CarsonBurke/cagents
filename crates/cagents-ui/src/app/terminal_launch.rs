@@ -315,6 +315,73 @@ pub(super) fn attach_initial_terminal(
     attach_initial_terminal_over(card, source, sender, socket, client)
 }
 
+/// [`attach_initial_terminal`] using the window's batched read-only recovery
+/// inventory so restoring many initial panes shares one control connection and
+/// one paged inventory read.
+pub(super) fn attach_initial_terminal_batched(
+    endpoint: crate::device::DeviceEndpoint,
+    card: CardId,
+    source: TerminalSession,
+    sender: async_channel::Sender<TerminalWakeup>,
+    inventory: &daemon_recovery::RecoveryInventory,
+    window_sources: &[TerminalSession],
+) -> Result<StartedTerminal, RestoredAttachError> {
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| error.to_string())?;
+    let (session, proof) =
+        initial_terminal_from_inventory(&source, &socket, inventory, window_sources)?;
+    saved_terminal::attach_existing(
+        card,
+        daemon_recovery::RecoveredTerminal {
+            session,
+            expected_host: Some(proof.clone()),
+            attach_completed: false,
+            recovery_lease: None,
+            socket: Some(socket.clone()),
+        },
+        socket,
+        proof,
+        sender,
+    )
+    .map_err(RestoredAttachError::from)
+}
+
+/// [`initial_terminal_proving_absence`] backed by the window's batched
+/// [`daemon_recovery::RecoveryInventory`].
+pub(super) fn initial_terminal_from_inventory(
+    source: &TerminalSession,
+    socket: &std::path::Path,
+    inventory: &daemon_recovery::RecoveryInventory,
+    window_sources: &[TerminalSession],
+) -> Result<(TerminalSession, HostSessionProof), RestoredAttachError> {
+    let sources = daemon_recovery::sources_including(window_sources, source);
+    let connect = || {
+        crate::control::ControlClient::connect(socket)
+            .map(|client| crate::terminal::ReadyDaemon {
+                socket: socket.to_owned(),
+                client,
+            })
+            .map_err(|error| error.to_string())
+    };
+    let initial = inventory.snapshot_for_sources(socket, false, &sources, true, connect)?;
+    if let Some(session) = initial_terminal_attachment(source, &initial.terminals, &initial.proof)?
+    {
+        return Ok((session, initial.proof));
+    }
+    let refreshed = inventory.admitted_snapshot(
+        socket,
+        None,
+        false,
+        daemon_recovery::AdmissionGate::StartupState,
+        &sources,
+        true,
+        connect,
+    )?;
+    let session = initial_terminal_or_missing(source, &refreshed.terminals, &refreshed.proof)?;
+    Ok((session, refreshed.proof))
+}
+
 /// [`attach_initial_terminal`], over a daemon it already reached.
 pub(super) fn attach_initial_terminal_over(
     card: CardId,
@@ -441,6 +508,7 @@ pub(super) fn shared_terminal_attachment(
 
 /// What a restored agent row attaches, or `None` when only a launch could
 /// bring it back. `connect` reaches the daemon a shared pane is hosted by.
+#[cfg(test)]
 pub(super) fn restored_attachment(
     endpoint: crate::device::DeviceEndpoint,
     shared: bool,
@@ -457,6 +525,83 @@ pub(super) fn restored_attachment(
     Ok(matches!(mode, TerminalStartMode::Attach(_)).then_some((recovered, mode)))
 }
 
+/// [`restored_attachment`] backed by the window's batched read-only recovery
+/// inventory, reusing one quiet control connection and paged inventory across
+/// restored qualifications on the same daemon.
+pub(super) fn restored_attachment_batched(
+    endpoint: crate::device::DeviceEndpoint,
+    shared: bool,
+    session: TerminalSession,
+    inventory: &daemon_recovery::RecoveryInventory,
+    window_sources: &[TerminalSession],
+) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, RestoredAttachError> {
+    let (recovered, mode) = if shared {
+        hosted_shared_terminal_batched(endpoint, &session, inventory, window_sources)?
+    } else if endpoint.is_remote() && session.continuity.live_proof().is_some() {
+        return recover_device_terminal(endpoint, session, None).map_err(RestoredAttachError::from);
+    } else {
+        recover_terminal_batched(endpoint, session, inventory, window_sources)?
+    };
+    Ok(matches!(mode, TerminalStartMode::Attach(_)).then_some((recovered, mode)))
+}
+
+/// [`hosted_shared_terminal`] backed by the window's batched read-only
+/// recovery inventory.
+pub(super) fn hosted_shared_terminal_batched(
+    endpoint: crate::device::DeviceEndpoint,
+    session: &TerminalSession,
+    inventory: &daemon_recovery::RecoveryInventory,
+    window_sources: &[TerminalSession],
+) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), RestoredAttachError> {
+    let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
+    let connect = || {
+        crate::terminal::connect_ready_daemon_at(
+            endpoint,
+            crate::notifications::Application::Cagents,
+        )
+        .map_err(|error| error.to_string())
+    };
+    hosted_shared_terminal_from_inventory(&socket, session, inventory, window_sources, connect)
+}
+
+pub(super) fn hosted_shared_terminal_from_inventory(
+    socket: &std::path::Path,
+    session: &TerminalSession,
+    inventory: &daemon_recovery::RecoveryInventory,
+    window_sources: &[TerminalSession],
+    connect: impl Fn() -> Result<crate::terminal::ReadyDaemon, String>,
+) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), RestoredAttachError> {
+    let sources = daemon_recovery::sources_including(window_sources, session);
+    let initial = inventory.snapshot_for_sources(socket, true, &sources, false, &connect)?;
+    if let Some(hosted) = initial
+        .terminals
+        .into_iter()
+        .find(|hosted| hosted.session.id == session.id)
+    {
+        return Ok(shared_terminal_attachment(
+            hosted.session,
+            initial.proof,
+            initial.socket,
+        ));
+    }
+    let refreshed = inventory.admitted_snapshot(
+        socket,
+        None,
+        true,
+        daemon_recovery::AdmissionGate::StartupState,
+        &sources,
+        false,
+        &connect,
+    )?;
+    let hosted = daemon_recovery::hosted_or_missing(session, &refreshed.proof, refreshed.terminals)
+        .map_err(|reason| RestoredAttachError::missing(session, reason))?;
+    Ok(shared_terminal_attachment(
+        hosted.session,
+        refreshed.proof,
+        refreshed.socket,
+    ))
+}
+
 /// The exact shared terminal the ready `daemon` hosts, ready to attach.
 ///
 /// A terminal it doesn't list is asked about again once the daemon says it
@@ -466,6 +611,7 @@ pub(super) fn restored_attachment(
 /// work another live terminal claims, may yet be followed by the registry,
 /// and a daemon still restoring or out of reach may yet list it, so those stay
 /// refusals the startup gate retries.
+#[cfg(test)]
 pub(super) fn hosted_shared_terminal(
     daemon: crate::terminal::ReadyDaemon,
     session: &TerminalSession,
@@ -481,6 +627,27 @@ pub(super) fn hosted_shared_terminal(
     let hosted = daemon_recovery::hosted_or_missing(session, &proof, terminals)
         .map_err(|reason| RestoredAttachError::missing(session, reason))?;
     Ok(shared_terminal_attachment(hosted.session, proof, socket))
+}
+
+fn recover_terminal_batched(
+    endpoint: crate::device::DeviceEndpoint,
+    session: TerminalSession,
+    inventory: &daemon_recovery::RecoveryInventory,
+    window_sources: &[TerminalSession],
+) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
+    let recovered =
+        daemon_recovery::reconcile_batched(endpoint, session, inventory, window_sources)?;
+    let mode = if recovered.attach_completed {
+        TerminalStartMode::Attach(
+            recovered
+                .expected_host
+                .clone()
+                .ok_or("completed holder has no owning daemon")?,
+        )
+    } else {
+        terminal_start_mode(&recovered.session)?
+    };
+    Ok((recovered, mode))
 }
 
 /// Finds the terminal a start should attach to, or the launch it should make.

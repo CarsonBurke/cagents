@@ -19,10 +19,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedMember {
+    pub pid: i32,
+    pub group: i32,
+    pub start: u64,
+}
+
 pub struct Tracker {
     queue: OwnedFd,
     root: Process,
     tracked: BTreeMap<i32, Process>,
+    custody_marker: Option<Vec<u8>>,
     reaped_exit_event: bool,
     lost_coverage: bool,
 }
@@ -98,7 +106,20 @@ impl Tracker {
         })
     }
 
-    fn attach(pid: i32) -> io::Result<Self> {
+    /// Attach a fork/exit watch to an unreaped child before it can exec user
+    /// code (such as a parked terminal root waiting on its launch gate).
+    pub fn attach(pid: i32) -> io::Result<Self> {
+        Self::attach_inner(pid, None)
+    }
+
+    /// As [`Self::attach`], also recording a per-launch environment marker
+    /// (`KEY=VALUE`) used during final custody checks to recover descendants
+    /// that changed session and were reparented before a fork wake ran.
+    pub fn attach_with_marker(pid: i32, marker: Vec<u8>) -> io::Result<Self> {
+        Self::attach_inner(pid, Some(marker))
+    }
+
+    fn attach_inner(pid: i32, custody_marker: Option<Vec<u8>>) -> io::Result<Self> {
         if pid <= 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
@@ -115,6 +136,7 @@ impl Tracker {
             queue,
             root,
             tracked: BTreeMap::new(),
+            custody_marker,
             reaped_exit_event: false,
             lost_coverage: false,
         };
@@ -207,48 +229,303 @@ impl Tracker {
     /// service does not scan the process table without an observed fork.
     pub fn observe(&mut self) -> io::Result<()> {
         if self.events()? {
-            self.capture().inspect_err(|_| self.lost_coverage = true)?;
+            self.capture(false, false)
+                .map(|_| ())
+                .inspect_err(|_| self.lost_coverage = true)?;
         }
         Ok(())
+    }
+
+    /// As [`Self::observe`], but coalesces table scans to at most once per
+    /// `min_interval` while always draining pending kqueue events so a busy
+    /// terminal workload cannot stall its holder loop.
+    pub fn observe_throttled(
+        &mut self,
+        last_scan: &mut Option<Instant>,
+        min_interval: Duration,
+    ) -> io::Result<()> {
+        if !self.events()? {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if last_scan.is_some_and(|previous| now.saturating_duration_since(previous) < min_interval)
+        {
+            return Ok(());
+        }
+        *last_scan = Some(now);
+        self.capture(false, false)
+            .map(|_| ())
+            .inspect_err(|_| self.lost_coverage = true)
     }
 
     /// Capture the current descendant, group and session closure while an
     /// exact member can still authenticate each numeric boundary. Keep
     /// observed epochs so later reparenting cannot hide them.
-    pub(super) fn census(&mut self) -> io::Result<()> {
+    pub fn census(&mut self) -> io::Result<()> {
         self.events()?;
         if self.observed_no_fork_exit() {
             return Ok(());
         }
-        self.capture().inspect_err(|_| self.lost_coverage = true)
+        self.capture(false, true)
+            .map(|_| ())
+            .inspect_err(|_| self.lost_coverage = true)
     }
 
-    fn capture(&mut self) -> io::Result<()> {
+    /// Whether any tracked descendant, marker-attributed reparented job, or
+    /// live member of `session` still runs. Fails closed on inspection errors.
+    pub fn has_live_jobs(&mut self, session: i32) -> io::Result<bool> {
+        self.events()?;
+        let records = self
+            .capture(true, true)
+            .inspect_err(|_| self.lost_coverage = true)?;
+        let self_pid = std::process::id() as i32;
+        if self.tracked.values().any(|process| {
+            records
+                .iter()
+                .find(|record| {
+                    record.bsd.pbsi_pid as i32 == process.pid && record.start == Some(process.start)
+                })
+                .map_or_else(
+                    || {
+                        !crate::pinned_process::exited_since(process.pid as u32, process.start)
+                            .unwrap_or(false)
+                    },
+                    |record| record.bsd.pbsi_status != libc::SZOMB,
+                )
+        }) {
+            return Ok(true);
+        }
+        // XNU never reuses a PID while any process still uses it as a PGID or
+        // session ID, so a new process occupying `self.root.pid` proves the
+        // original session is gone.
+        let root_reused = matches!(
+            Process::read(self.root.pid),
+            Ok(current) if current != self.root
+        );
+        if root_reused {
+            return Ok(false);
+        }
+        Ok(records.iter().any(|record| {
+            let pid = record.bsd.pbsi_pid as i32;
+            pid != self.root.pid
+                && pid != self_pid
+                && record.bsd.pbsi_status != libc::SZOMB
+                && record.session == Some(session)
+                && record.start.is_none_or(|start| start >= self.root.start)
+        }))
+    }
+
+    /// Live descendants observed while the root is still unreaped (so raw
+    /// `session` and `ppid == root.pid` are still authentic for same-UID
+    /// processes), combined with tracked and marker-attributed descendants.
+    pub fn live_pre_reap_survivors(&mut self, session: i32, limit: usize) -> Vec<TrackedMember> {
+        self.collect_live_survivors(Some(session), limit)
+    }
+
+    /// Live descendants authenticated either before root reap or via this
+    /// launch's unique custody marker and its transitive closure. Never trusts
+    /// raw numeric `session` or `ppid` after the root has been reaped.
+    pub fn live_tracked_survivors(&mut self, limit: usize) -> Vec<TrackedMember> {
+        self.collect_live_survivors(None, limit)
+    }
+
+    fn collect_live_survivors(
+        &mut self,
+        pre_reap_session: Option<i32>,
+        limit: usize,
+    ) -> Vec<TrackedMember> {
+        let _ = self.events();
+        let (records, _) = self.capture_records(true, true);
+        let owner = super::current_uid();
+        let self_pid = std::process::id() as i32;
+        let mut survivors = Vec::new();
+        fn push_survivor(
+            survivors: &mut Vec<TrackedMember>,
+            limit: usize,
+            pid: i32,
+            group: i32,
+            start: u64,
+        ) {
+            if survivors.len() >= limit
+                || survivors
+                    .iter()
+                    .any(|existing| existing.pid == pid && existing.start == start)
+            {
+                return;
+            }
+            survivors.push(TrackedMember { pid, group, start });
+        }
+        for record in &records {
+            if record.bsd.pbsi_status == libc::SZOMB || record.bsd.pbsi_ruid != owner {
+                continue;
+            }
+            let pid = record.bsd.pbsi_pid as i32;
+            if pid == self.root.pid || pid == self_pid {
+                continue;
+            }
+            let Some(start) = record.start else {
+                continue;
+            };
+            let tracked = self
+                .tracked
+                .get(&pid)
+                .is_some_and(|process| process.start == start);
+            let pre_reap_member = pre_reap_session.is_some_and(|session| {
+                record.session == Some(session)
+                    || (record.bsd.pbsi_ppid as i32 == self.root.pid && start >= self.root.start)
+            });
+            if tracked || pre_reap_member {
+                push_survivor(
+                    &mut survivors,
+                    limit,
+                    pid,
+                    record.bsd.pbsi_pgid as i32,
+                    start,
+                );
+            }
+        }
+        // Keep already-proven tracked descendants even if a partial table read
+        // omitted them on a busy host.
+        for process in self.tracked.values() {
+            if survivors.len() >= limit {
+                break;
+            }
+            if survivors
+                .iter()
+                .any(|existing| existing.pid == process.pid && existing.start == process.start)
+            {
+                continue;
+            }
+            if let Ok(record) = table::record(process.pid)
+                && record.bsd.pbsi_status != libc::SZOMB
+                && record.bsd.pbsi_ruid == owner
+                && record.start == Some(process.start)
+            {
+                push_survivor(
+                    &mut survivors,
+                    limit,
+                    process.pid,
+                    record.bsd.pbsi_pgid as i32,
+                    process.start,
+                );
+            }
+        }
+        survivors
+    }
+
+    fn capture(&mut self, include_marker: bool, settle: bool) -> io::Result<Vec<table::Record>> {
+        let (records, failure) = self.capture_records(include_marker, settle);
+        failure.map_or(Ok(records), Err)
+    }
+
+    fn capture_records(
+        &mut self,
+        include_marker: bool,
+        settle: bool,
+    ) -> (Vec<table::Record>, Option<io::Error>) {
         self.tracked
             .retain(|_, previous| match Process::read(previous.pid) {
                 Ok(current) => current == *previous,
                 Err(error) => error.kind() != io::ErrorKind::NotFound,
             });
         let owner = super::current_uid();
-        let mut records = Vec::new();
+        let self_pid = std::process::id() as i32;
+        let pids = match table::list_all() {
+            Ok(pids) => pids,
+            Err(error) => return (Vec::new(), Some(error)),
+        };
+        let mut records = Vec::with_capacity(pids.len());
+        let mut pending = Vec::new();
         let mut failure = None;
-        for pid in table::list_all()? {
+        for pid in pids {
             match table::record(pid as i32) {
                 Ok(record) => records.push(record),
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    pending.push(pid as i32);
+                }
                 Err(error) => {
                     failure.get_or_insert(error);
                 }
             }
         }
+        if settle && !pending.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            for millis in [5, 10, 20, 40] {
+                if pending.is_empty() {
+                    break;
+                }
+                let pause = Duration::from_millis(millis)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                if pause.is_zero() {
+                    break;
+                }
+                std::thread::sleep(pause);
+                let mut still_pending = Vec::new();
+                for pid in pending {
+                    match table::record(pid) {
+                        Ok(record) => records.push(record),
+                        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            still_pending.push(pid);
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+                pending = still_pending;
+            }
+        }
+        if !pending.is_empty() {
+            failure.get_or_insert_with(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "process changed during census")
+            });
+        }
         let mut boundaries = self.tracked.clone();
         boundaries.insert(self.root.pid, self.root.clone());
         boundaries.retain(|_, process| process.is_current());
+        if include_marker && self.custody_marker.is_some() {
+            for record in &records {
+                let pid = record.bsd.pbsi_pid as i32;
+                if pid == self.root.pid
+                    || pid == self_pid
+                    || record.bsd.pbsi_status == libc::SZOMB
+                    || record.bsd.pbsi_ruid != owner
+                {
+                    continue;
+                }
+                let Some(start) = record.start.filter(|&start| start >= self.root.start) else {
+                    continue;
+                };
+                if self
+                    .tracked
+                    .get(&pid)
+                    .is_some_and(|process| process.start == start)
+                {
+                    continue;
+                }
+                let Ok(arguments) = crate::process::inspect::arguments(pid as u32) else {
+                    continue;
+                };
+                let matches_marker = self.custody_marker.as_deref().is_some_and(|marker| {
+                    arguments
+                        .environment
+                        .iter()
+                        .any(|entry| entry.as_slice() == marker)
+                });
+                if !matches_marker {
+                    continue;
+                }
+                self.record_descendant(Process { pid, start }, &mut boundaries, &mut failure);
+            }
+        }
         loop {
             let before = boundaries.len();
             for record in &records {
                 let pid = record.bsd.pbsi_pid as i32;
                 if pid == self.root.pid
+                    || pid == self_pid
                     || self
                         .tracked
                         .get(&pid)
@@ -278,34 +555,42 @@ impl Tracker {
                     });
                     continue;
                 };
-                let process = Process { pid, start };
-                // If a descendant disappears, keep coverage uncertain and
-                // do not register against a successor PID.
-                self.lost_coverage = true;
-                if self.tracked.len() >= 4096 {
-                    failure.get_or_insert_with(|| {
-                        io::Error::other("provider descendant census exceeded its safety bound")
-                    });
-                    continue;
-                }
-                if process.is_current() {
-                    match self.watch(pid) {
-                        Ok(()) => {}
-                        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-                        Err(error) => {
-                            failure.get_or_insert(error);
-                        }
-                    }
-                    if process.is_current() {
-                        boundaries.insert(pid, process.clone());
-                        self.tracked.insert(pid, process);
-                    } else {
-                        let _ = self.change_watch(pid, libc::EV_DELETE);
-                    }
-                }
+                self.record_descendant(Process { pid, start }, &mut boundaries, &mut failure);
             }
             if boundaries.len() == before {
-                return failure.map_or(Ok(()), Err);
+                return (records, failure);
+            }
+        }
+    }
+
+    fn record_descendant(
+        &mut self,
+        process: Process,
+        boundaries: &mut BTreeMap<i32, Process>,
+        failure: &mut Option<io::Error>,
+    ) {
+        // If a descendant disappears, keep coverage uncertain and
+        // do not register against a successor PID.
+        self.lost_coverage = true;
+        if self.tracked.len() >= 4096 {
+            failure.get_or_insert_with(|| {
+                io::Error::other("provider descendant census exceeded its safety bound")
+            });
+            return;
+        }
+        if process.is_current() {
+            match self.watch(process.pid) {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+            if process.is_current() {
+                boundaries.insert(process.pid, process.clone());
+                self.tracked.insert(process.pid, process);
+            } else {
+                let _ = self.change_watch(process.pid, libc::EV_DELETE);
             }
         }
     }
@@ -462,5 +747,60 @@ mod tests {
         assert_eq!(tracker.tracked.get(&process.pid), Some(&process));
         child.0.wait().unwrap();
         assert!(!tracker.prove_empty());
+    }
+
+    #[test]
+    fn custody_marker_tracks_reparented_setsid_job_after_root_reap() {
+        struct JobGuard(PinnedProcess);
+        impl Drop for JobGuard {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGKILL);
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("job.pid");
+        let token = format!("CAGENTS_TEST_CUSTODY={}", uuid::Uuid::new_v4().simple());
+        let (key, value) = token.split_once('=').unwrap();
+        let mut command = Command::new("/usr/bin/perl");
+        command
+            .args([
+                "-MPOSIX",
+                "-e",
+                r#"my $pid = fork(); die unless defined $pid; if ($pid == 0) { POSIX::setsid() > 0 or die; open my $fh, '>', "$ENV{JOB_PID}.tmp" or die; print $fh "$$\n"; close $fh; rename "$ENV{JOB_PID}.tmp", $ENV{JOB_PID} or die; exec '/bin/sleep', '60'; } exit 0;"#,
+            ])
+            .env(key, value)
+            .env("JOB_PID", &pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut root, mut tracker) = Tracker::spawn(command).unwrap();
+        tracker.custody_marker = Some(token.into_bytes());
+        let root_pid = root.id() as i32;
+        assert!(root.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let job_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse()
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reparented job did not record pid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let job = JobGuard(PinnedProcess::open(job_pid as u32).unwrap());
+        assert!(tracker.has_live_jobs(root_pid).unwrap());
+        assert!(
+            tracker
+                .live_tracked_survivors(16)
+                .iter()
+                .any(|member| member.pid == job_pid)
+        );
+        assert!(job.0.signal(libc::SIGKILL).unwrap());
+        assert!(job.0.wait_for_exit(Duration::from_secs(5)).unwrap());
+        assert!(!tracker.has_live_jobs(root_pid).unwrap());
     }
 }

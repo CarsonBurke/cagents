@@ -81,7 +81,9 @@ pub(super) fn serve(
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
-    let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY) {
+    let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
+        || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
+    {
         match CustodyReply::new(host, client_id) {
             Ok(reply) => Some(reply),
             Err(error) => return push_error(delivery, host, frame.request_id, error).is_ok(),
@@ -838,6 +840,77 @@ fn dispatch(
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
             })?;
             reply::<Request>(frame, proof, saved, Vec::new())
+        }
+        Some(device_service::worktree_removal::Request::CAPABILITY) => {
+            use device_service::worktree_removal::{Reply, Request};
+            let request = payload::<Request>(frame)?;
+            let baseline = match &request {
+                Request::Check { root, name } => ClientRequest::DeviceOperation {
+                    operation: device_service::Operation::Git {
+                        root: root.clone(),
+                        operation: device_service::GitOperation::CheckWorktreeRemoval {
+                            name: name.clone(),
+                        },
+                    },
+                },
+                Request::Remove {
+                    root,
+                    name,
+                    close_sessions,
+                    ..
+                } => ClientRequest::DeviceOperation {
+                    operation: device_service::Operation::Git {
+                        root: root.clone(),
+                        operation: if *close_sessions {
+                            device_service::GitOperation::CloseAndRemoveWorktree {
+                                name: name.clone(),
+                            }
+                        } else {
+                            device_service::GitOperation::RemoveWorktree { name: name.clone() }
+                        },
+                    },
+                },
+            };
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            let gate = control_gate(host);
+            let shared = gate.shared();
+            admit_shared_request(host, client_id, &baseline)?;
+            match request {
+                Request::Check { root, name } => {
+                    // `check_worktree_removal` reads only the filesystem and
+                    // Git; drop shared admission before blocking on Git or
+                    // `mutation_lock` so exclusive control writers do not wait.
+                    drop(shared);
+                    let outcome =
+                        device_service::check_worktree_removal(root, &name).map_err(|error| {
+                            ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+                        })?;
+                    reply::<Request>(frame, proof, Reply::Checked(outcome), Vec::new())
+                }
+                Request::Remove {
+                    root,
+                    name,
+                    expected,
+                    close_sessions,
+                } => {
+                    // Release shared control admission before installing the
+                    // worktree reservation, which takes the exclusive gate.
+                    drop(shared);
+                    let result = project_sessions::remove_worktree(
+                        host,
+                        client_id,
+                        root,
+                        &name,
+                        close_sessions,
+                        Some(&expected),
+                    );
+                    // Wake retention even on partial failure after sessions closed.
+                    crate::daemon::wake();
+                    result?;
+                    reply::<Request>(frame, proof, Reply::Removed, Vec::new())
+                }
+            }
         }
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             use device_service::file_upload::TerminalFilePart;

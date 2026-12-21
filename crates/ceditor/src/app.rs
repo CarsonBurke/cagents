@@ -98,6 +98,126 @@ pub struct Opened {
     /// The language the reader already chose for `file`, in an earlier
     /// session or before saving an untitled note as it.
     language: Option<DocumentLanguage>,
+    /// Symlink entries (with canonical parent directories) traversed while
+    /// resolving the path this tab was opened from.
+    symlinks: Vec<PathBuf>,
+}
+
+/// A resolved in-tab file open: its canonical target path and any symlink
+/// entries traversed to reach it.
+#[derive(Debug, Clone)]
+pub struct ResolvedFile {
+    pub canonical: PathBuf,
+    pub symlinks: Vec<PathBuf>,
+}
+
+/// Completed sidebar file operation result, including any post-rename symlink
+/// resolutions computed off the UI thread alongside the rename.
+#[derive(Debug, Clone)]
+pub struct FileOperationOutcome {
+    pub destination: PathBuf,
+    pub resolved_links: HashMap<PathBuf, (Option<PathBuf>, Vec<PathBuf>)>,
+}
+
+impl FileOperationOutcome {
+    pub fn new(destination: PathBuf) -> Self {
+        Self {
+            destination,
+            resolved_links: HashMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<PathBuf> for ResolvedFile {
+    fn from(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            symlinks: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for ResolvedFile {
+    fn from(canonical: &str) -> Self {
+        Self::from(PathBuf::from(canonical))
+    }
+}
+
+/// Walks `path` in POSIX component order and returns every symbolic link
+/// entry traversed (each with its canonical parent directory), deduplicated
+/// in traversal order.
+pub(super) fn traversed_symlinks(path: &Path) -> Vec<PathBuf> {
+    use std::{collections::VecDeque, ffi::OsString, path::Component};
+
+    enum Step {
+        Prefix(OsString),
+        Root,
+        Parent,
+        Normal(OsString),
+    }
+
+    let push_front = |queue: &mut VecDeque<Step>, target: &Path| {
+        for component in target.components().rev() {
+            let step = match component {
+                Component::Prefix(prefix) => Step::Prefix(prefix.as_os_str().to_os_string()),
+                Component::RootDir => Step::Root,
+                Component::CurDir => continue,
+                Component::ParentDir => Step::Parent,
+                Component::Normal(name) => Step::Normal(name.to_os_string()),
+            };
+            queue.push_front(step);
+        }
+    };
+
+    let start = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return Vec::new();
+    };
+
+    let mut queue = VecDeque::new();
+    push_front(&mut queue, &start);
+    let mut current = PathBuf::new();
+    let mut symlinks = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::Prefix(prefix) => current.push(prefix),
+            Step::Root => current.push(std::path::MAIN_SEPARATOR_STR),
+            Step::Parent => {
+                current.pop();
+            }
+            Step::Normal(name) => {
+                let candidate = current.join(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > 64 {
+                            break;
+                        }
+                        if !symlinks.contains(&candidate) {
+                            symlinks.push(candidate.clone());
+                        }
+                        let Ok(target) = std::fs::read_link(&candidate) else {
+                            break;
+                        };
+                        if target.is_absolute() {
+                            current = PathBuf::new();
+                        }
+                        push_front(&mut queue, &target);
+                    }
+                    Ok(_) => current = candidate,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    symlinks
 }
 
 /// Shares worktree snapshots while opening one batch in durable order.
@@ -115,9 +235,11 @@ impl<E: ProcessExecutor> OpenBatch<E> {
     }
 
     fn resolve(&mut self, path: PathBuf) -> Result<Opened, String> {
+        let original = path.clone();
         let path = path
             .canonicalize()
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        let symlinks = traversed_symlinks(&original);
         let is_directory = path.is_dir();
         let directory = if is_directory {
             path.clone()
@@ -163,6 +285,7 @@ impl<E: ProcessExecutor> OpenBatch<E> {
             file,
             snapshot,
             language: None,
+            symlinks,
         })
     }
 
@@ -253,6 +376,9 @@ struct PendingFile {
     path: PathBuf,
     request: u64,
     canonical: Option<PathBuf>,
+    /// Symlink entries traversed from `path` (or the initial open path) to
+    /// `canonical`, each with its canonical parent directory.
+    symlinks: Vec<PathBuf>,
     /// Where to put the caret once the file opens, as `path:line` names it.
     line: Option<LineTarget>,
     /// The Changes group to open `path` from, as its working diff, rather
@@ -282,6 +408,11 @@ struct Tab {
     /// is shown.
     pending_find: Option<String>,
     owned_file: Option<PathBuf>,
+    /// Symlink entries (with canonical parent directories) traversed when
+    /// opening the file currently shown in this tab.
+    opened_symlinks: Vec<PathBuf>,
+    /// Symlink entries traversed when opening this tab's folder root directly.
+    root_symlinks: Vec<PathBuf>,
     next_open: u64,
     files_loaded: bool,
     git: bool,
@@ -330,6 +461,36 @@ impl Tab {
     /// edits: that path names nothing now, or a new file of the same name.
     fn shown_file(&self) -> Option<&Path> {
         self.owned_file.as_deref().filter(|_| !self.deleted)
+    }
+
+    /// The absolute path of the file currently selected in `runtime`, which
+    /// differs from [`Self::shown_file`] when opened through an in-worktree
+    /// symlink.
+    fn selected_absolute(&self) -> Option<PathBuf> {
+        self.runtime
+            .selected_path()
+            .map(|path| self.runtime.descriptor.worktree.join(path))
+    }
+
+    /// Whether mutating `prefix` requires reopening this tab's runtime because
+    /// it is currently mounted on a symlink path that passes through `prefix`,
+    /// rather than directly on its surviving canonical target.
+    fn reopens_for_path(&self, prefix: &Path) -> bool {
+        let Some(canonical) = self.shown_file() else {
+            return false;
+        };
+        if canonical.starts_with(prefix) {
+            return false;
+        }
+        let Some(selected) = self.selected_absolute() else {
+            return false;
+        };
+        selected != canonical
+            && (selected.starts_with(prefix)
+                || self
+                    .opened_symlinks
+                    .iter()
+                    .any(|link| link.starts_with(prefix)))
     }
 
     /// Clears deferred preview/fragment/Find restoration when the tab navigates
@@ -408,7 +569,7 @@ pub enum Message {
     /// the caret. `Some(id)` identifies an in-flight external handoff; `None`
     /// is this window's own deferred command-line targets.
     LaunchOpened(u64, Vec<(Option<u64>, Launched)>),
-    FileResolved(CardId, u64, Result<PathBuf, String>),
+    FileResolved(CardId, u64, Result<ResolvedFile, String>),
     Select(CardId),
     TabStrip(chrome::TabStripEvent),
     Navigate(Direction),
@@ -466,7 +627,7 @@ pub enum Message {
     FileNameChanged(String),
     SubmitFileOperation,
     CancelFileOperation,
-    FileOperationFinished(Result<PathBuf, String>),
+    FileOperationFinished(Result<FileOperationOutcome, String>),
     Settings,
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
@@ -1291,19 +1452,12 @@ fn chosen_save_path(
     match response {
         Ok(response) => response
             .url()
-            .ok_or_else(|| "No save location was chosen".to_string())?
-            .to_file_path()
-            .map(Some)
+            .map(|url| url.to_file_path())
+            .transpose()
             .map_err(|()| "Only local files are supported".into()),
         Err(cosmic::dialog::file_chooser::Error::Cancelled) => Ok(None),
-        Err(error) if save_chooser_cancelled(&error) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
-}
-
-fn save_chooser_cancelled(error: &cosmic::dialog::file_chooser::Error) -> bool {
-    let text = error.to_string();
-    text.contains("cancel") || text.contains("Cancel")
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
@@ -1986,5 +2140,7 @@ impl Editor {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod portal_dialog_tests;
 #[cfg(test)]
 mod tests;

@@ -1354,7 +1354,13 @@ impl SidebarProject {
     /// Replace the listing. Worktree associations are reconciled with local Git separately.
     pub fn replace_pull_requests(&mut self, mut pull_requests: Vec<SidebarPullRequest>) {
         for row in &mut pull_requests {
-            row.holds = self.pull_request_holds;
+            if row.read_at.is_none() && row.confirmed_at.is_none() {
+                row.set_holds(
+                    self.pull_request_holds,
+                    self.pull_request_holds,
+                    self.pull_request_holds,
+                );
+            }
         }
         if self.display_pull_requests() != pull_requests.as_slice() {
             self.pull_requests_revision = Revision::next();
@@ -1402,12 +1408,12 @@ impl SidebarProject {
             && self
                 .display_pull_requests()
                 .iter()
-                .all(|row| row.holds == holds)
+                .all(|row| row.held_as(holds, holds, holds))
             && self
                 .worktrees
                 .iter()
                 .filter_map(SidebarWorktree::pull_request)
-                .all(|row| row.holds == holds)
+                .all(|row| row.held_as(holds, holds, holds))
     }
 
     /// Stamps every pull request the project shows, in its list and on its
@@ -1419,18 +1425,106 @@ impl SidebarProject {
         let cached = self.cached_display.as_mut().map(|cached| &mut cached.rows);
         let rows = cached.unwrap_or(&mut self.pull_requests);
         let mut changed = false;
-        for row in rows.iter_mut().filter(|row| row.holds != holds) {
-            row.holds = holds;
+        for row in rows
+            .iter_mut()
+            .filter(|row| !row.held_as(holds, holds, holds))
+        {
+            row.set_holds(holds, holds, holds);
             changed = true;
         }
         if changed {
             self.pull_requests_revision = Revision::next();
         }
         for worktree in &mut self.worktrees {
-            if let Some(row) = worktree.pull_request().filter(|row| row.holds != holds) {
+            if let Some(row) = worktree
+                .pull_request()
+                .filter(|row| !row.held_as(holds, holds, holds))
+            {
                 let mut row = row.clone();
-                row.holds = holds;
+                row.set_holds(holds, holds, holds);
                 worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
+            }
+        }
+    }
+
+    /// Inspects whether every pull request the project shows already carries
+    /// the holds determined at `now` by its own credential-scoped confirmation,
+    /// its own checks evidence, the project's `listed_at` fallback, and the
+    /// project's independent `review_confirmed_at`. Returns `(all_current,
+    /// next_lapse_at)`.
+    pub fn pull_requests_hold_plan(
+        &self,
+        now: u64,
+        listed_at: Option<u64>,
+        review_confirmed_at: Option<u64>,
+    ) -> (bool, Option<u64>) {
+        use crate::ui_controls::Holds;
+        let project_holds = Holds::at(now, listed_at);
+        let review_holds = Holds::at(now, review_confirmed_at);
+        let mut lapse_at = Holds::next_lapse(now, listed_at);
+        let mut current = self.pull_request_holds == project_holds;
+        let mut inspect = |row: &SidebarPullRequest, fallback_listed_at: Option<u64>| {
+            let (state_holds, checks_holds, row_review_holds, next) =
+                row.hold_plan(now, fallback_listed_at, review_confirmed_at, review_holds);
+            if let Some(at) = next {
+                lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
+            }
+            if !row.held_as(state_holds, checks_holds, row_review_holds) {
+                current = false;
+            }
+        };
+        for row in self.display_pull_requests() {
+            inspect(row, listed_at);
+        }
+        for worktree in &self.worktrees {
+            if let Some(row) = worktree.pull_request() {
+                let fallback = (!worktree.archived_pull_request)
+                    .then_some(listed_at)
+                    .flatten();
+                inspect(row, fallback);
+            }
+        }
+        (current, lapse_at)
+    }
+
+    /// Stamps each pull request with its per-PR state hold, its own checks
+    /// evidence hold, and the project's independent review-request hold at
+    /// `now`.
+    pub fn hold_pull_requests_at(
+        &mut self,
+        now: u64,
+        listed_at: Option<u64>,
+        review_confirmed_at: Option<u64>,
+    ) {
+        use crate::ui_controls::Holds;
+        self.pull_request_holds = Holds::at(now, listed_at);
+        let review_holds = Holds::at(now, review_confirmed_at);
+        let cached = self.cached_display.as_mut().map(|cached| &mut cached.rows);
+        let rows = cached.unwrap_or(&mut self.pull_requests);
+        let mut changed = false;
+        for row in rows.iter_mut() {
+            let (state_holds, checks_holds, row_review_holds, _) =
+                row.hold_plan(now, listed_at, review_confirmed_at, review_holds);
+            if !row.held_as(state_holds, checks_holds, row_review_holds) {
+                row.set_holds(state_holds, checks_holds, row_review_holds);
+                changed = true;
+            }
+        }
+        if changed {
+            self.pull_requests_revision = Revision::next();
+        }
+        for worktree in &mut self.worktrees {
+            let fallback = (!worktree.archived_pull_request)
+                .then_some(listed_at)
+                .flatten();
+            if let Some(row) = worktree.pull_request() {
+                let (state_holds, checks_holds, row_review_holds, _) =
+                    row.hold_plan(now, fallback, review_confirmed_at, review_holds);
+                if !row.held_as(state_holds, checks_holds, row_review_holds) {
+                    let mut row = row.clone();
+                    row.set_holds(state_holds, checks_holds, row_review_holds);
+                    worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
+                }
             }
         }
     }
@@ -1846,7 +1940,7 @@ impl SidebarWorktree {
                     status,
                     ", pull request #{}, {}",
                     pr.number,
-                    pr.state_words()
+                    pr.state_words_in_sentence()
                 ),
                 None => write!(status, ", pull request #{} unknown state", pr.number),
             };
@@ -1993,6 +2087,28 @@ impl WorktreePullRequestState {
     }
 }
 
+/// Cached formatted status text for an expired pull request, computed once
+/// outside the render path when its hold or state transitions.
+#[derive(Debug, Clone)]
+struct LapsedText {
+    state: Option<WorktreePullRequestState>,
+    holds: crate::ui_controls::Holds,
+    words: Box<str>,
+    in_sentence: Box<str>,
+}
+
+/// Pure cache wrapper ignored by structural equality.
+#[derive(Debug, Clone, Default)]
+struct CachedLapsedText(Option<Arc<LapsedText>>);
+
+impl PartialEq for CachedLapsedText {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedLapsedText {}
+
 /// Pull-request presentation data derived from `gh` JSON DTOs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarPullRequest {
@@ -2010,6 +2126,12 @@ pub struct SidebarPullRequest {
     pub head_oid: Option<String>,
     /// Whose credentials read it, when known.
     pub reader: Option<u64>,
+    /// When this row's own GitHub read occurred (Unix ms), which vouches for
+    /// the checks and review details this row carries.
+    pub read_at: Option<u64>,
+    /// When any credential-scoped read last confirmed this pull request's
+    /// lifecycle state (Unix ms), which may be newer than `read_at`.
+    pub confirmed_at: Option<u64>,
     /// The branch it merges into; empty where the listing did not say.
     pub base_ref: String,
     /// When GitHub last saw it change, as Unix milliseconds.
@@ -2021,10 +2143,15 @@ pub struct SidebarPullRequest {
     pub merges_cleanly: Option<bool>,
     /// The lines it adds and removes, and the files it changes.
     pub size: Option<PullRequestSize>,
-    /// What its project's last read of GitHub still vouches for, so the
-    /// sidebar shows its state only while the chat's links to it do. See
-    /// [`SidebarProject::hold_pull_requests`].
+    /// What the latest credential-scoped read still vouches for of this pull
+    /// request's lifecycle state. See [`SidebarProject::hold_pull_requests_at`].
     pub holds: crate::ui_controls::Holds,
+    /// What this row's own read still vouches for of its checks.
+    pub checks_holds: crate::ui_controls::Holds,
+    /// What the review-request scanner's last successful read still vouches
+    /// for of its review-request indicator.
+    pub review_holds: crate::ui_controls::Holds,
+    lapsed_text: CachedLapsedText,
 }
 
 /// How much a pull request changes.
@@ -2036,10 +2163,13 @@ pub struct PullRequestSize {
 }
 
 impl SidebarPullRequest {
-    /// Read with the credentials of `read`.
+    /// Read with the credentials and timestamp of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
+        let read_at = read.map(|read| read.at_unix_ms);
         Self {
             reader: read.map(|read| read.reader),
+            read_at,
+            confirmed_at: read_at,
             ..self
         }
     }
@@ -2069,12 +2199,17 @@ impl SidebarPullRequest {
             review_requested_again: false,
             head_oid: None,
             reader: None,
+            read_at: None,
+            confirmed_at: None,
             base_ref: String::new(),
             updated_at_unix_ms: None,
             review: None,
             merges_cleanly: None,
             size: None,
             holds: crate::ui_controls::Holds::default(),
+            checks_holds: crate::ui_controls::Holds::default(),
+            review_holds: crate::ui_controls::Holds::default(),
+            lapsed_text: CachedLapsedText::default(),
         }
     }
 
@@ -2139,6 +2274,116 @@ impl SidebarPullRequest {
         )
     }
 
+    /// When this pull request's lifecycle state was last confirmed, falling
+    /// back to `project_listed_at` only when the row has no per-read timestamp.
+    pub fn state_confirmed_at(&self, project_listed_at: Option<u64>) -> Option<u64> {
+        self.confirmed_at.or(self.read_at).or(project_listed_at)
+    }
+
+    /// When this pull request's own checks and review evidence were last read,
+    /// falling back to `project_listed_at` only when the row has no per-read
+    /// timestamp.
+    pub fn checks_confirmed_at(&self, project_listed_at: Option<u64>) -> Option<u64> {
+        self.read_at.or(project_listed_at)
+    }
+
+    fn held_as(
+        &self,
+        holds: crate::ui_controls::Holds,
+        checks_holds: crate::ui_controls::Holds,
+        review_holds: crate::ui_controls::Holds,
+    ) -> bool {
+        self.holds == holds
+            && self.checks_holds == checks_holds
+            && self.review_holds == review_holds
+            && (!self.state_lapsed()
+                || self
+                    .lapsed_text
+                    .0
+                    .as_ref()
+                    .is_some_and(|cached| cached.state == self.state && cached.holds == self.holds))
+    }
+
+    fn set_holds(
+        &mut self,
+        holds: crate::ui_controls::Holds,
+        checks_holds: crate::ui_controls::Holds,
+        review_holds: crate::ui_controls::Holds,
+    ) {
+        self.holds = holds;
+        self.checks_holds = checks_holds;
+        self.review_holds = review_holds;
+        self.refresh_lapsed_text();
+    }
+
+    pub(crate) fn refresh_lapsed_text(&mut self) {
+        if self.state_lapsed() {
+            let current = self
+                .lapsed_text
+                .0
+                .as_ref()
+                .is_some_and(|cached| cached.state == self.state && cached.holds == self.holds);
+            if !current {
+                self.lapsed_text.0 = Some(Arc::new(LapsedText {
+                    state: self.state,
+                    holds: self.holds,
+                    words: self.holds.lapsed_words(self.state).into_boxed_str(),
+                    in_sentence: self
+                        .holds
+                        .lapsed_words_in_sentence(self.state)
+                        .into_boxed_str(),
+                }));
+            }
+        } else {
+            self.lapsed_text.0 = None;
+        }
+    }
+
+    fn hold_plan(
+        &self,
+        now: u64,
+        fallback_listed_at: Option<u64>,
+        review_confirmed_at: Option<u64>,
+        review_holds: crate::ui_controls::Holds,
+    ) -> (
+        crate::ui_controls::Holds,
+        crate::ui_controls::Holds,
+        crate::ui_controls::Holds,
+        Option<u64>,
+    ) {
+        use crate::ui_controls::Holds;
+        let state_at = self.state_confirmed_at(fallback_listed_at);
+        let checks_at = self.checks_confirmed_at(fallback_listed_at);
+        let state_holds = Holds::at(now, state_at);
+        let checks_holds = Holds::at(now, checks_at);
+        let row_review_holds = if self.needs_review {
+            review_holds
+        } else {
+            state_holds
+        };
+        let next_for = |at: Option<u64>| match self.state {
+            Some(state) => {
+                let until = state.holds_until(at);
+                (until > now && until != u64::MAX).then_some(until)
+            }
+            None => Holds::next_lapse(now, at),
+        };
+        let mut next = next_for(state_at);
+        if !self.is_terminal()
+            && self.checks != CheckStatus::Unknown
+            && let Some(at) = next_for(checks_at)
+        {
+            next = Some(next.map_or(at, |soonest| soonest.min(at)));
+        }
+        if self.needs_review
+            && !self.is_terminal()
+            && let Some(at) = next_for(review_confirmed_at)
+        {
+            next = Some(next.map_or(at, |soonest| soonest.min(at)));
+        }
+        (state_holds, checks_holds, row_review_holds, next)
+    }
+
     /// Its state while a recent read of GitHub still confirms it.
     pub fn shown_state(&self) -> Option<WorktreePullRequestState> {
         self.holds.shown(self.state)
@@ -2150,12 +2395,37 @@ impl SidebarPullRequest {
     }
 
     /// What its glyph says on hover: its state, or once that has lapsed,
-    /// what it was and when GitHub last said so.
-    pub fn state_words(&self) -> String {
+    /// what it was and when GitHub last said so. Cached outside the render
+    /// path so expired rows do not format timestamps on every frame.
+    pub fn state_words(&self) -> Cow<'_, str> {
         match self.shown_state() {
-            Some(state) => format!("{} pull request", state.label()),
-            None if self.state_lapsed() => self.holds.lapsed_words(self.state),
-            None => "Pull request status".to_owned(),
+            Some(WorktreePullRequestState::Open) => Cow::Borrowed("Open pull request"),
+            Some(WorktreePullRequestState::Draft) => Cow::Borrowed("Draft pull request"),
+            Some(WorktreePullRequestState::Merged) => Cow::Borrowed("Merged pull request"),
+            Some(WorktreePullRequestState::Closed) => Cow::Borrowed("Closed pull request"),
+            None if self.state_lapsed() => match &self.lapsed_text.0 {
+                Some(cached) if cached.state == self.state && cached.holds == self.holds => {
+                    Cow::Borrowed(&cached.words)
+                }
+                _ => Cow::Owned(self.holds.lapsed_words(self.state)),
+            },
+            None => Cow::Borrowed("Pull request status"),
+        }
+    }
+
+    /// The same status phrased in lowercase for an accessible sentence, such as
+    /// `open as of Dec 9 at 14:05, not confirmed since`. Cached outside the
+    /// render path.
+    pub fn state_words_in_sentence(&self) -> Cow<'_, str> {
+        match self.shown_state() {
+            Some(state) => Cow::Borrowed(state.label_in_sentence()),
+            None if self.state_lapsed() => match &self.lapsed_text.0 {
+                Some(cached) if cached.state == self.state && cached.holds == self.holds => {
+                    Cow::Borrowed(&cached.in_sentence)
+                }
+                _ => Cow::Owned(self.holds.lapsed_words_in_sentence(self.state)),
+            },
+            None => Cow::Borrowed("unknown state"),
         }
     }
 
@@ -2163,11 +2433,17 @@ impl SidebarPullRequest {
     // present them as outstanding work after the pull request has finished,
     // or as current once no recent read confirms them.
     pub(crate) fn review_requested(&self) -> bool {
-        self.needs_review && !self.is_terminal() && !self.state_lapsed()
+        let state = self.state.unwrap_or(WorktreePullRequestState::Open);
+        self.needs_review
+            && !self.is_terminal()
+            && !self.state_lapsed()
+            && self.review_holds.shows(state)
     }
 
     pub(crate) fn active_checks(&self) -> Option<CheckStatus> {
-        (!self.is_terminal() && !self.state_lapsed()).then_some(self.checks)
+        let state = self.state.unwrap_or(WorktreePullRequestState::Open);
+        (!self.is_terminal() && !self.state_lapsed() && self.checks_holds.shows(state))
+            .then_some(self.checks)
     }
 
     fn has_pending_checks(&self) -> bool {

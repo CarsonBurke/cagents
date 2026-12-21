@@ -2,8 +2,13 @@
 //! checkout or provider configuration. This module never changes the process
 //! environment or repairs an unsafe temporary directory.
 pub(crate) mod isolated_case;
+#[cfg(target_os = "linux")]
+mod session_bus;
 #[doc(hidden)]
 pub mod terminal;
+
+#[cfg(target_os = "linux")]
+pub use session_bus::private_session_bus_case;
 
 use std::{
     ffi::{CStr, OsStr},

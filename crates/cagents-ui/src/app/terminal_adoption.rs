@@ -165,6 +165,10 @@ impl Cagents {
         &mut self,
         terminals: Vec<TerminalDescriptor>,
     ) -> Task<Message> {
+        if let Ok(socket) = crate::device::registry().primary().existing_socket_path() {
+            self.recovery_inventory
+                .invalidate_socket_for_snapshot(&socket, &terminals);
+        }
         self.terminal_adoption.pending_lineage.clear();
         self.observe_hosted_descriptors(terminals)
     }
@@ -484,11 +488,15 @@ impl Cagents {
             let pending = std::mem::take(&mut self.terminal_adoption.pending_adoptions);
             self.observe_hosted_terminals(pending)
         };
-        Task::batch([
+        let tasks = Task::batch([
             adopted,
             self.attach_next_restored_agent(),
             self.start_next_saved_terminal(),
-        ])
+        ]);
+        if self.terminal_starts_in_flight() == 0 && !self.saved_terminals.is_active() {
+            self.recovery_inventory.invalidate();
+        }
+        tasks
     }
 
     pub(super) fn terminal_starts_in_flight(&self) -> usize {

@@ -2788,6 +2788,15 @@ impl Cagents {
                     Ok(session) => session,
                     Err(reason) => return Some(Cow::Owned(reason)),
                 };
+                // A stopped Codex terminal reattaches the listener it owns or
+                // opens a new conversation beside it; neither needs a view of
+                // a served thread.
+                if session.launch.provider == Provider::Codex
+                    && terminal.continuity.live_proof().is_some()
+                    && !codex_cli_view(terminal, &session)
+                {
+                    return Some(Cow::Borrowed(CODEX_TERMINAL_KEEPS_CONVERSATION));
+                }
                 if terminal.continuity.live_proof().is_none()
                     && !session.owns_codex_listener()
                     && crate::model::agent_recovery::fresh_recipe(&session.launch.recipe).is_none()

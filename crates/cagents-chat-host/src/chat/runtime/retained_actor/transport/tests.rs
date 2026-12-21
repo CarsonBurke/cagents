@@ -4812,3 +4812,21 @@ fn resident_background_stop_capabilities_default_true_for_legacy_helpers_and_rou
     assert!(!decoded.stop_subagent);
     assert!(!decoded.interrupt_stops_background);
 }
+
+#[test]
+fn resident_scheduled_turn_defaults_to_none_for_older_helpers_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));
+    let mut state = (*actor.state()).clone();
+    assert_eq!(state.scheduled_turn, Some(false));
+
+    let mut older = serde_json::to_value(&state).unwrap();
+    older.as_object_mut().unwrap().remove("scheduled_turn");
+    let decoded_older: Resident = serde_json::from_value(older).unwrap();
+    assert_eq!(decoded_older.scheduled_turn, None);
+
+    state.scheduled_turn = Some(true);
+    let encoded = serde_json::to_value(&state).unwrap();
+    let decoded: Resident = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.scheduled_turn, Some(true));
+}

@@ -164,36 +164,43 @@ impl Cagents {
             .min();
     }
 
-    /// Stamps each project's pull requests, wherever the sidebar, Projects
-    /// and Work show them, with what its last successful read of GitHub
-    /// still vouches for at `now`, by the rule the chat's links follow, and
-    /// returns when time alone next changes any of them. A project whose
-    /// rows already carry their stamp is not borrowed mutably, so an update
-    /// that changes no stamp leaves the projects' revision alone.
+    /// Stamps each project's pull requests, wherever the sidebar, Projects,
+    /// Work and PR browser show them, with what the latest credential-scoped
+    /// read of GitHub still vouches for at `now`, by the rule the chat's links
+    /// follow, and returns when time alone next changes any of them. A project
+    /// whose rows already carry their stamps is not borrowed mutably, so an
+    /// update that changes no stamp leaves the projects' revision alone.
     pub(in crate::app) fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
-        use crate::ui_controls::Holds;
         let projects_rev = crate::sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         let listed_rev = self.refresh_ui.listed_revision();
-        let lapse_at = if let Some((cached_projects, cached_listed, cached_at, cached_lapse)) =
-            self.refresh_ui.projects_hold_cache
+        let review_requests_rev = self.refresh_ui.review_requests.revision();
+        let lapse_at = if let Some((
+            cached_projects,
+            cached_listed,
+            cached_reviews,
+            cached_at,
+            cached_lapse,
+        )) = self.refresh_ui.projects_hold_cache
             && cached_projects == projects_rev
             && cached_listed == listed_rev
+            && cached_reviews == review_requests_rev
             && now >= cached_at
             && cached_lapse.is_none_or(|at| now < at)
         {
             cached_lapse
         } else {
-            let refresh = &self.refresh_ui;
             let mut lapse_at = None::<u64>;
             let mut stale = Vec::new();
             for (index, project) in self.sidebar_model.projects.iter().enumerate() {
-                let listed_at = refresh.listed_at(project.id);
-                if let Some(at) = Holds::next_lapse(now, listed_at) {
+                let listed_at = self.refresh_ui.listed_at(project.id);
+                let review_at = self.review_requests_confirmed_at(project.id);
+                let (current, project_lapse) =
+                    project.pull_requests_hold_plan(now, listed_at, review_at);
+                if let Some(at) = project_lapse {
                     lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
                 }
-                let holds = Holds::at(now, listed_at);
-                if !project.pull_requests_held_as(holds) {
-                    stale.push((index, holds));
+                if !current {
+                    stale.push((index, listed_at, review_at));
                 }
             }
             // Only the projects whose holds changed are borrowed mutably, since
@@ -202,24 +209,38 @@ impl Cagents {
             // they take them again.
             if !stale.is_empty() {
                 let projects = &mut *self.sidebar_model.projects;
-                for (index, holds) in stale {
-                    projects[index].hold_pull_requests(holds);
+                for (index, listed_at, review_at) in stale {
+                    projects[index].hold_pull_requests_at(now, listed_at, review_at);
                 }
                 self.refresh_worktrees_pane();
                 self.refresh_candidates_pane();
             }
             let updated_projects_rev =
                 crate::sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
-            self.refresh_ui.projects_hold_cache =
-                Some((updated_projects_rev, listed_rev, now, lapse_at));
+            self.refresh_ui.projects_hold_cache = Some((
+                updated_projects_rev,
+                listed_rev,
+                review_requests_rev,
+                now,
+                lapse_at,
+            ));
             lapse_at
         };
         let inspected_lapse_at = self.pull_request_inspector.hold_pull_requests(now);
+        let browser_lapse_at = self
+            .cards
+            .values_mut()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::PullRequests(pane) => pane.review.hold_pull_requests(now),
+                _ => None,
+            })
+            .min();
         self.work_ui
             .hold_pull_requests(now)
             .into_iter()
             .chain(lapse_at)
             .chain(inspected_lapse_at)
+            .chain(browser_lapse_at)
             .min()
     }
 

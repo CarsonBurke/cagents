@@ -80,6 +80,31 @@ impl ParkedRetry {
     }
 }
 
+/// Per-device state for sending saved chat-close acknowledgements.
+///
+/// An entry stays in `chat_close_acknowledgements_pending` only while
+/// `in_flight` or `retry_generation.is_some()`.
+#[derive(Debug, Default)]
+pub(super) struct PendingCloseAcknowledgements {
+    /// Whether an acknowledgement request is currently in flight for this device.
+    pub(super) in_flight: bool,
+    /// Generation of the retry timer currently due for this device, if any.
+    pub(super) retry_generation: Option<u64>,
+    /// Whether the device answered again while a previous attempt was in
+    /// flight, so any remaining receipts retry immediately once it finishes.
+    resume_requested: bool,
+    /// How many acknowledgement attempts in a row failed for this device.
+    failures: u32,
+}
+
+impl PendingCloseAcknowledgements {
+    fn next_backoff(&mut self) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let doublings = (self.failures - 1).min(4);
+        (PARKED_RETRY * 2u32.pow(doublings)).min(PARKED_RETRY_CAP)
+    }
+}
+
 #[derive(Debug)]
 struct BackgroundCloseReceipt {
     card: CardId,
@@ -541,18 +566,21 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// Resumes the saved stops of conversations on `device`, which answers
-    /// again: each submits or reads its receipt there. A stop already being
-    /// resumed is left to finish, one whose receipt waited for the device
-    /// is read now, and a refused one, or one already heard to stop, is not
-    /// asked again. Until the window has resumed its saved stops at launch
-    /// (`resume_stopping_chats`), which asks every connected device, a
-    /// device answering asks nothing.
+    /// Resumes the saved stops and pending close acknowledgements of
+    /// conversations on `device`, which answers again: each stop submits or
+    /// reads its receipt there, and each pending acknowledgement is sent
+    /// there. A stop already being resumed is left to finish, one whose
+    /// receipt waited for the device is read now, and a refused one, or one
+    /// already heard to stop, is not asked again. Until the window has
+    /// resumed its saved stops at launch (`resume_stopping_chats`), which
+    /// asks every connected device, a device answering asks nothing.
     pub(in crate::app) fn resume_stopping_chats_on(&mut self, device: DeviceKey) -> Task<Message> {
         if !self.chat_ui.stops_resumed {
             return Task::none();
         }
-        let tasks = self.resume_stops(Some(crate::device::registry().canonical(device)));
+        let device = crate::device::registry().canonical(device);
+        let mut tasks = self.resume_stops(Some(device));
+        tasks.push(self.acknowledge_saved_chat_closes_on(device, true));
         Task::batch(tasks)
     }
 
@@ -960,13 +988,10 @@ impl Cagents {
         };
         // The acknowledgement and the applied outcome must enter the same
         // snapshot, including when applying the outcome removes the stop.
-        // Saved acknowledgements go to the primary, so another device's
-        // receipt is left for that device to keep (#5592).
-        if crate::device::registry().canonical(device) == DeviceKey::Primary {
-            Arc::make_mut(&mut self.durable)
-                .pending_chat_close_acknowledgements
-                .insert(receipt);
-        }
+        let device = crate::device::registry().canonical(device);
+        Arc::make_mut(&mut self.durable)
+            .pending_chat_close_acknowledgements
+            .insert(receipt, device);
         let apply = self.background_close_finished(target, result);
         Task::batch([apply, self.acknowledge_saved_chat_closes()])
     }
@@ -981,19 +1006,84 @@ impl Cagents {
     }
 
     pub(in crate::app) fn acknowledge_saved_chat_closes(&mut self) -> Task<Message> {
-        if self.chat_ui.chat_close_acknowledgements_pending
-            || self.durable.pending_chat_close_acknowledgements.is_empty()
+        if self.durable.pending_chat_close_acknowledgements.is_empty()
             || self.window_exit.exit.is_some()
             || !self.chat_close_acknowledgement_save_ready()
+            || self.session.is_none()
         {
             return Task::none();
         }
+        let registry = crate::device::registry();
+        let mut devices = Vec::new();
+        for (_, device) in self.durable.pending_chat_close_acknowledgements.iter() {
+            let canonical = registry.canonical(device);
+            if !devices.contains(&canonical) {
+                devices.push(canonical);
+            }
+        }
+        devices.sort_by_key(|device| *device != DeviceKey::Primary);
+        let tasks: Vec<_> = devices
+            .into_iter()
+            .map(|device| self.acknowledge_saved_chat_closes_on(device, false))
+            .collect();
+        match tasks.len() {
+            0 => Task::none(),
+            1 => tasks.into_iter().next().unwrap(),
+            _ => Task::batch(tasks),
+        }
+    }
+
+    fn acknowledge_saved_chat_closes_on(
+        &mut self,
+        device: DeviceKey,
+        overtake_retry: bool,
+    ) -> Task<Message> {
+        if self.window_exit.exit.is_some() || !self.chat_close_acknowledgement_save_ready() {
+            return Task::none();
+        }
+        let registry = crate::device::registry();
+        let device = registry.canonical(device);
+        let receipts: BTreeSet<Uuid> = self
+            .durable
+            .pending_chat_close_acknowledgements
+            .iter()
+            .filter_map(|(receipt, recorded)| {
+                (registry.canonical(recorded) == device).then_some(receipt)
+            })
+            .collect();
+        if receipts.is_empty() {
+            return Task::none();
+        }
+        if let Some(state) = self
+            .chat_ui
+            .chat_close_acknowledgements_pending
+            .get_mut(&device)
+        {
+            if state.in_flight {
+                if overtake_retry {
+                    state.resume_requested = true;
+                }
+                return Task::none();
+            }
+            if state.retry_generation.is_some() && !overtake_retry {
+                return Task::none();
+            }
+        }
+        let Some(endpoint) = self.close_endpoint_now(device) else {
+            return Task::none();
+        };
         let Some(writer) = &self.session else {
             return Task::none();
         };
         let flush = writer.request_flush();
-        let receipts = self.durable.pending_chat_close_acknowledgements.clone();
-        self.chat_ui.chat_close_acknowledgements_pending = true;
+        let state = self
+            .chat_ui
+            .chat_close_acknowledgements_pending
+            .entry(device)
+            .or_default();
+        state.in_flight = true;
+        state.retry_generation = None;
+        state.resume_requested = false;
         cosmic::task::future(async move {
             let attempted = receipts.clone();
             let result = close_observer(move || {
@@ -1008,8 +1098,7 @@ impl Cagents {
                     return Ok((Vec::new(), false));
                 }
                 let count = releasable.len();
-                let socket = crate::terminal::ipc::daemon_socket_path()
-                    .map_err(|error| error.to_string())?;
+                let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
                 let mut client =
                     ControlClient::connect(&socket).map_err(|error| error.to_string())?;
                 let mut acknowledged = Vec::new();
@@ -1033,6 +1122,7 @@ impl Cagents {
                 (Vec::new(), true)
             });
             Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                device,
                 attempted,
                 acknowledged,
                 retry,
@@ -1042,10 +1132,13 @@ impl Cagents {
 
     pub(super) fn chat_close_acknowledgements_finished(
         &mut self,
+        device: DeviceKey,
         attempted: BTreeSet<Uuid>,
         acknowledged: Vec<Uuid>,
         retry: bool,
     ) -> Task<Message> {
+        let registry = crate::device::registry();
+        let canonical = registry.canonical(device);
         if !acknowledged.is_empty() {
             let pending = &mut Arc::make_mut(&mut self.durable).pending_chat_close_acknowledgements;
             for receipt in acknowledged {
@@ -1053,22 +1146,132 @@ impl Cagents {
             }
             self.save_snapshot();
         }
-        if retry && self.window_exit.exit.is_none() {
-            return cosmic::task::future(async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                Message::ChatUi(Action::RetryChatCloseAcknowledgements)
-            });
+        let mut state = self
+            .chat_ui
+            .chat_close_acknowledgements_pending
+            .remove(&device)
+            .or_else(|| {
+                self.chat_ui
+                    .chat_close_acknowledgements_pending
+                    .remove(&canonical)
+            })
+            .unwrap_or_default();
+        state.in_flight = false;
+        let resume_requested = std::mem::take(&mut state.resume_requested);
+        if !retry {
+            state.failures = 0;
         }
-        self.chat_ui.chat_close_acknowledgements_pending = false;
-        if self
+        let remaining_for_device: Vec<Uuid> = self
             .durable
             .pending_chat_close_acknowledgements
             .iter()
+            .filter_map(|(receipt, recorded)| {
+                (registry.canonical(recorded) == canonical).then_some(receipt)
+            })
+            .collect();
+        if remaining_for_device.is_empty() || self.window_exit.exit.is_some() {
+            return Task::none();
+        }
+        if retry {
+            if resume_requested {
+                self.chat_ui
+                    .chat_close_acknowledgements_pending
+                    .insert(canonical, state);
+                let task = self.acknowledge_saved_chat_closes_on(canonical, true);
+                self.prune_idle_close_acknowledgement_state(canonical);
+                return task;
+            }
+            // Another device known to be away waits until it answers again
+            // (`resume_stopping_chats_on`) rather than retrying on a timer.
+            if Self::waits_for_device(canonical) && self.close_endpoint_now(canonical).is_none() {
+                return Task::none();
+            }
+            let delay = if Self::waits_for_device(canonical) {
+                state.next_backoff()
+            } else {
+                Duration::from_secs(5)
+            };
+            self.chat_ui.chat_close_acknowledgement_generation = self
+                .chat_ui
+                .chat_close_acknowledgement_generation
+                .wrapping_add(1);
+            let generation = self.chat_ui.chat_close_acknowledgement_generation;
+            state.retry_generation = Some(generation);
+            self.chat_ui
+                .chat_close_acknowledgements_pending
+                .insert(canonical, state);
+            return cosmic::task::future(async move {
+                tokio::time::sleep(delay).await;
+                Message::ChatUi(Action::RetryChatCloseAcknowledgements(
+                    canonical, generation,
+                ))
+            });
+        }
+        if remaining_for_device
+            .iter()
             .any(|receipt| !attempted.contains(receipt))
         {
-            return self.acknowledge_saved_chat_closes();
+            return self.acknowledge_saved_chat_closes_on(canonical, false);
         }
         Task::none()
+    }
+
+    fn prune_idle_close_acknowledgement_state(&mut self, device: DeviceKey) {
+        if self
+            .chat_ui
+            .chat_close_acknowledgements_pending
+            .get(&device)
+            .is_some_and(|state| !state.in_flight && state.retry_generation.is_none())
+        {
+            self.chat_ui
+                .chat_close_acknowledgements_pending
+                .remove(&device);
+        }
+    }
+
+    pub(super) fn retry_chat_close_acknowledgements(
+        &mut self,
+        device: DeviceKey,
+        generation: u64,
+    ) -> Task<Message> {
+        let canonical = crate::device::registry().canonical(device);
+        let key = if self
+            .chat_ui
+            .chat_close_acknowledgements_pending
+            .contains_key(&canonical)
+        {
+            canonical
+        } else {
+            device
+        };
+        let due = self
+            .chat_ui
+            .chat_close_acknowledgements_pending
+            .get_mut(&key)
+            .is_some_and(|state| {
+                if !state.in_flight && state.retry_generation == Some(generation) {
+                    state.retry_generation = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        if !due {
+            return Task::none();
+        }
+        if key != canonical
+            && let Some(state) = self
+                .chat_ui
+                .chat_close_acknowledgements_pending
+                .remove(&key)
+        {
+            self.chat_ui
+                .chat_close_acknowledgements_pending
+                .insert(canonical, state);
+        }
+        let task = self.acknowledge_saved_chat_closes_on(canonical, false);
+        self.prune_idle_close_acknowledgement_state(canonical);
+        task
     }
 
     /// The daemon's answer to a background close.
@@ -3025,34 +3228,580 @@ mod tests {
         assert_eq!(app.close_failure_notice_views().len(), 1);
     }
 
-    /// Only the primary's receipts are acknowledged through the saved list,
-    /// which goes to the primary's daemon: another device's outcome is
-    /// applied without one.
+    /// Every finished receipt is recorded with its own device, and a receipt
+    /// for a device that is away stays pending without scheduling an
+    /// acknowledgement or blocking the primary's.
     #[test]
-    fn only_the_primarys_receipts_are_acknowledged_on_the_primary() {
+    fn close_receipt_acknowledgements_record_each_device_and_wait_while_away() {
         use crate::app::device_keys::away;
-        for device in [DeviceKey::Primary, away()] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let directory = tempfile::tempdir().unwrap();
-            let (card, target, _) = closing_chat(&mut app, directory.path());
-            let closing = app.chat_ui.background_closes.get_mut(&target).unwrap();
-            closing.device = device;
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("window.sqlite3");
+        let (writer, _) =
+            crate::session::SessionRuntime::open(&database, crate::model::BootId::new("ack-away"))
+                .unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.session = Some(writer);
+        let away_device = away();
+
+        // Finish a receipt on an away device: recorded with that device, no
+        // task is spawned while it is away.
+        let (away_card, away_target, _) = closing_chat(&mut app, directory.path());
+        let away_receipt = {
+            let closing = app.chat_ui.background_closes.get_mut(&away_target).unwrap();
+            closing.device = away_device;
             closing.awaiting_acceptance = false;
-            let receipt = closing.receipt.unwrap();
-            drop(app.background_close_outcome(
-                target,
-                receipt,
-                Ok(ChatCloseOutcome::Finished(Ok(()))),
-            ));
-            assert!(app.background_close_for_test(card).is_none());
-            assert_eq!(
-                app.durable
+            closing.receipt.unwrap()
+        };
+        let away_task = app.background_close_outcome(
+            away_target,
+            away_receipt,
+            Ok(ChatCloseOutcome::Finished(Ok(()))),
+        );
+        assert!(app.background_close_for_test(away_card).is_none());
+        assert_eq!(
+            app.durable
+                .pending_chat_close_acknowledgements
+                .device(&away_receipt),
+            Some(away_device)
+        );
+        assert!(
+            !app.chat_ui
+                .chat_close_acknowledgements_pending
+                .contains_key(&away_device)
+        );
+        drop(away_task);
+        assert_eq!(app.acknowledge_saved_chat_closes().units(), 0);
+
+        // Finish a receipt on the primary alongside the away device's receipt:
+        // primary gets its own acknowledgement task while the away receipt
+        // remains untouched.
+        let (primary_card, primary_target, _) = closing_chat(&mut app, directory.path());
+        let primary_receipt = {
+            let closing = app
+                .chat_ui
+                .background_closes
+                .get_mut(&primary_target)
+                .unwrap();
+            closing.device = DeviceKey::Primary;
+            closing.awaiting_acceptance = false;
+            closing.receipt.unwrap()
+        };
+        let primary_task = app.background_close_outcome(
+            primary_target,
+            primary_receipt,
+            Ok(ChatCloseOutcome::Finished(Ok(()))),
+        );
+        assert!(app.background_close_for_test(primary_card).is_none());
+        assert_eq!(
+            app.durable
+                .pending_chat_close_acknowledgements
+                .device(&primary_receipt),
+            Some(DeviceKey::Primary)
+        );
+        assert!(
+            app.chat_ui
+                .chat_close_acknowledgements_pending
+                .get(&DeviceKey::Primary)
+                .is_some_and(|state| state.in_flight)
+        );
+        assert!(
+            !app.chat_ui
+                .chat_close_acknowledgements_pending
+                .contains_key(&away_device)
+        );
+        drop(primary_task);
+
+        // Confirming the primary receipt removes only the primary's receipt.
+        drop(
+            app.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                device: DeviceKey::Primary,
+                attempted: [primary_receipt].into(),
+                acknowledged: vec![primary_receipt],
+                retry: false,
+            })),
+        );
+        assert!(
+            !app.durable
+                .pending_chat_close_acknowledgements
+                .contains(&primary_receipt)
+        );
+        assert_eq!(
+            app.durable
+                .pending_chat_close_acknowledgements
+                .device(&away_receipt),
+            Some(away_device)
+        );
+    }
+
+    /// A receipt read on a device other than the primary stays pending while
+    /// that device is away, never reaches the primary, and is acknowledged on
+    /// its own device's daemon once that device connects and answers again.
+    #[test]
+    fn a_remote_devices_receipt_is_acknowledged_on_its_own_device_once_connected() {
+        in_own_process(
+            "app::chat_ui::background_close::tests::a_remote_devices_receipt_is_acknowledged_on_its_own_device_once_connected",
+            |root| {
+                use crate::{
+                    daemon_health::State,
+                    model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+                    terminal::ipc::{
+                        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope,
+                        ServerMessage, ServerResponse, read_frame, write_frame,
+                    },
+                };
+                use std::os::unix::net::UnixListener;
+
+                fn serve_acks(
+                    listener: UnixListener,
+                    expected_receipts: Vec<Uuid>,
+                ) -> std::thread::JoinHandle<Vec<Uuid>> {
+                    std::thread::spawn(move || {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let proof = HostSessionProof {
+                            host_session_id: HostSessionId::new("ack-fixture"),
+                            boot_id: BootId::new("ack-boot"),
+                            host_incarnation: HostIncarnation::new("ack-host"),
+                        };
+                        let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+                        write_frame(
+                            &mut stream,
+                            &ServerEnvelope {
+                                version: PROTOCOL_VERSION,
+                                request_id: Some(hello.request_id),
+                                proof: proof.clone(),
+                                message: ServerMessage::Response {
+                                    response: ServerResponse::Connected {
+                                        proof: proof.clone(),
+                                        resumed: Vec::new(),
+                                    },
+                                },
+                            },
+                        )
+                        .unwrap();
+                        let mut received = Vec::new();
+                        for _ in 0..expected_receipts.len() {
+                            let frame: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                            match frame.request {
+                                ClientRequest::AcknowledgeChatClose { receipt } => {
+                                    received.push(receipt);
+                                    write_frame(
+                                        &mut stream,
+                                        &ServerEnvelope {
+                                            version: PROTOCOL_VERSION,
+                                            request_id: Some(frame.request_id),
+                                            proof: proof.clone(),
+                                            message: ServerMessage::Response {
+                                                response: ServerResponse::Accepted,
+                                            },
+                                        },
+                                    )
+                                    .unwrap();
+                                }
+                                other => panic!("unexpected request: {other:?}"),
+                            }
+                        }
+                        assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
+                        received
+                    })
+                }
+
+                // Remote primary (bound listeners on both its ordinary and
+                // existing sockets so we prove nothing ever connects to it for
+                // the other device's receipt).
+                let (remote_primary, primary_existing_listener) =
+                    cagents::device::test_support::ExistingOnlyDevice::select(root).unwrap();
+                std::mem::forget(remote_primary);
+                primary_existing_listener.set_nonblocking(true).unwrap();
+                let primary_socket = crate::device::registry().primary().socket_path().unwrap();
+                let primary_ordinary_listener = UnixListener::bind(&primary_socket).unwrap();
+                primary_ordinary_listener.set_nonblocking(true).unwrap();
+
+                // Bind this computer's local daemon socket (our non-primary device).
+                let local_id: crate::device::DeviceId =
+                    "8e1d7f26-3c0a-4f59-b2d4-6a9b0c1e5f73".parse().unwrap();
+                let local_device = DeviceKey::Device(local_id);
+                let local_socket = crate::terminal::ipc::local_daemon_socket_path().unwrap();
+                std::fs::create_dir_all(local_socket.parent().unwrap()).unwrap();
+                let local_listener = UnixListener::bind(&local_socket).unwrap();
+
+                let database = root.join("window.sqlite3");
+                let (writer, _) =
+                    crate::session::SessionRuntime::open(&database, BootId::new("ack-device"))
+                        .unwrap();
+                let mut app = crate::app::tests::context_inspector_test_app(false);
+                app.session = Some(writer);
+                let checkout = root.join("checkout");
+                std::fs::create_dir_all(&checkout).unwrap();
+
+                // Read a finished receipt on the non-primary device while it
+                // is still unconnected (away).
+                let (_, target, _) = closing_chat(&mut app, &checkout);
+                let remote_receipt = {
+                    let closing = app.chat_ui.background_closes.get_mut(&target).unwrap();
+                    closing.device = local_device;
+                    closing.awaiting_acceptance = false;
+                    closing.receipt.unwrap()
+                };
+                let task = app.background_close_outcome(
+                    target,
+                    remote_receipt,
+                    Ok(ChatCloseOutcome::Finished(Ok(()))),
+                );
+                assert!(run_task(task).is_empty());
+                assert_eq!(
+                    app.durable
+                        .pending_chat_close_acknowledgements
+                        .device(&remote_receipt),
+                    Some(local_device)
+                );
+
+                // Launch while that device is still away: stays pending,
+                // nothing connects to the primary.
+                let launch = app.resume_stopping_chats();
+                assert!(run_task(launch).is_empty());
+                assert_eq!(
+                    app.durable
+                        .pending_chat_close_acknowledgements
+                        .device(&remote_receipt),
+                    Some(local_device)
+                );
+                assert_eq!(
+                    primary_ordinary_listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                assert_eq!(
+                    primary_existing_listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+
+                // Also verify that if the device is bound but health says it is
+                // away, it still stays pending and touches neither daemon.
+                cagents::device::test_support::record_local_device_id(local_id);
+                let away_health = Arc::new(
+                    [(
+                        local_device,
+                        State::Unreachable {
+                            since: std::time::SystemTime::now(),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+                let task = app.device_health_changed(away_health);
+                assert!(run_task(task).is_empty());
+                assert_eq!(app.acknowledge_saved_chat_closes().units(), 0);
+                assert_eq!(
+                    app.durable
+                        .pending_chat_close_acknowledgements
+                        .device(&remote_receipt),
+                    Some(local_device)
+                );
+
+                // Once the device answers again, `device_health_changed` ->
+                // `resume_stopping_chats_on` sends the acknowledgement to THAT
+                // device's daemon and clears it once confirmed.
+                let server = serve_acks(local_listener, vec![remote_receipt]);
+                let task = app.device_health_changed(Arc::new(
+                    [(local_device, State::Responsive)].into_iter().collect(),
+                ));
+                let messages = run_task(task);
+                assert_eq!(server.join().unwrap(), vec![remote_receipt]);
+                assert_eq!(messages.len(), 1);
+                for message in messages {
+                    drop(app.update(message));
+                }
+                assert!(app.durable.pending_chat_close_acknowledgements.is_empty());
+
+                // The primary never saw a single connection.
+                assert_eq!(
+                    primary_ordinary_listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                assert_eq!(
+                    primary_existing_listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+
+                // Primary receipts still go to the primary in ascending UUID
+                // order even while another device's receipt stays pending.
+                let primary_a = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+                let primary_b = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+                let still_away = crate::app::device_keys::away();
+                let away_receipt = Uuid::new_v4();
+                let pending =
+                    &mut Arc::make_mut(&mut app.durable).pending_chat_close_acknowledgements;
+                pending.insert(primary_b, DeviceKey::Primary);
+                pending.insert(primary_a, DeviceKey::Primary);
+                pending.insert(away_receipt, still_away);
+                app.save_snapshot();
+
+                primary_ordinary_listener.set_nonblocking(false).unwrap();
+                let primary_server =
+                    serve_acks(primary_ordinary_listener, vec![primary_a, primary_b]);
+                let task = app.acknowledge_saved_chat_closes();
+                let messages = run_task(task);
+                assert_eq!(primary_server.join().unwrap(), vec![primary_a, primary_b]);
+                for message in messages {
+                    drop(app.update(message));
+                }
+                assert_eq!(
+                    app.durable.pending_chat_close_acknowledgements,
+                    [(away_receipt, still_away)].into_iter().collect()
+                );
+
+                // Two connected devices acknowledged in the same batch both
+                // succeed concurrently without contending on the window
+                // snapshot lock, each receiving only its own receipts.
+                let primary_c = Uuid::new_v4();
+                let local_c = Uuid::new_v4();
+                let _ = std::fs::remove_file(&primary_socket);
+                let _ = std::fs::remove_file(&local_socket);
+                let both_primary = serve_acks(
+                    UnixListener::bind(&primary_socket).unwrap(),
+                    vec![primary_c],
+                );
+                let both_local =
+                    serve_acks(UnixListener::bind(&local_socket).unwrap(), vec![local_c]);
+                let pending =
+                    &mut Arc::make_mut(&mut app.durable).pending_chat_close_acknowledgements;
+                pending.insert(primary_c, DeviceKey::Primary);
+                pending.insert(local_c, local_device);
+                app.save_snapshot();
+
+                let task = app.acknowledge_saved_chat_closes();
+                let messages = run_task(task);
+                assert_eq!(both_primary.join().unwrap(), vec![primary_c]);
+                assert_eq!(both_local.join().unwrap(), vec![local_c]);
+                assert_eq!(messages.len(), 2);
+                for message in messages {
+                    drop(app.update(message));
+                }
+                assert_eq!(
+                    app.durable.pending_chat_close_acknowledgements,
+                    [(away_receipt, still_away)].into_iter().collect()
+                );
+            },
+        );
+    }
+
+    /// A non-primary device whose acknowledgement fails while health still says
+    /// it answers backs off with a live retry generation, overtakes stale
+    /// retries when health reports it back, and stops retrying while health
+    /// knows it is away without losing the pending receipt.
+    #[test]
+    fn a_remote_devices_failed_acknowledgement_retries_and_waits_while_away() {
+        in_own_process(
+            "app::chat_ui::background_close::tests::a_remote_devices_failed_acknowledgement_retries_and_waits_while_away",
+            |root| {
+                use crate::daemon_health::State;
+                let health = |state: State, device: DeviceKey| {
+                    Arc::new([(device, state)].into_iter().collect())
+                };
+                let away_state = || State::Unreachable {
+                    since: std::time::SystemTime::now(),
+                };
+                let (remote_primary, listener) =
+                    cagents::device::test_support::ExistingOnlyDevice::select(root).unwrap();
+                std::mem::forget(remote_primary);
+                drop(listener);
+                let local_id: crate::device::DeviceId =
+                    "9f2e8a37-4d1b-4c6a-8e3f-7b0c1d2e3f4a".parse().unwrap();
+                let device = DeviceKey::Device(local_id);
+                cagents::device::test_support::record_local_device_id(local_id);
+
+                let database = root.join("window.sqlite3");
+                let (writer, _) = crate::session::SessionRuntime::open(
+                    &database,
+                    crate::model::BootId::new("ack-retry"),
+                )
+                .unwrap();
+                let mut app = crate::app::tests::context_inspector_test_app(false);
+                app.session = Some(writer);
+                let receipt = Uuid::new_v4();
+                Arc::make_mut(&mut app.durable)
                     .pending_chat_close_acknowledgements
-                    .contains(&receipt),
-                device == DeviceKey::Primary,
-                "{device:?}"
-            );
-        }
+                    .insert(receipt, device);
+
+                // Before launch, health answering leaves acknowledgements to launch.
+                assert_eq!(
+                    app.device_health_changed(health(State::Responsive, device))
+                        .units(),
+                    0
+                );
+                assert!(
+                    !app.chat_ui
+                        .chat_close_acknowledgements_pending
+                        .contains_key(&device)
+                );
+
+                // Launch sends the acknowledgement for the connected device.
+                let launch = app.resume_stopping_chats();
+                assert!(launch.units() > 0);
+                assert!(
+                    app.chat_ui
+                        .chat_close_acknowledgements_pending
+                        .get(&device)
+                        .is_some_and(|state| state.in_flight)
+                );
+                drop(launch);
+
+                // Failing while health still says answering schedules a retry.
+                let retry_timer =
+                    app.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                        device,
+                        attempted: [receipt].into(),
+                        acknowledged: Vec::new(),
+                        retry: true,
+                    }));
+                assert!(retry_timer.units() > 0);
+                drop(retry_timer);
+                let first_gen = app
+                    .chat_ui
+                    .chat_close_acknowledgements_pending
+                    .get(&device)
+                    .filter(|state| !state.in_flight)
+                    .and_then(|state| state.retry_generation)
+                    .expect("a retry is due");
+
+                // Health notices it went away and comes back: sends immediately
+                // and makes the earlier retry generation stale.
+                drop(app.device_health_changed(health(away_state(), device)));
+                let resumed = app.device_health_changed(health(State::Responsive, device));
+                assert!(resumed.units() > 0);
+                assert!(
+                    app.chat_ui
+                        .chat_close_acknowledgements_pending
+                        .get(&device)
+                        .is_some_and(|state| state.in_flight && state.retry_generation.is_none())
+                );
+                drop(resumed);
+
+                // Stale timer does nothing.
+                assert_eq!(
+                    app.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements(
+                        device, first_gen
+                    )))
+                    .units(),
+                    0
+                );
+
+                // If health reports it went away before the in-flight attempt
+                // finishes with failure, no timer is scheduled and the receipt
+                // stays pending until it answers again.
+                drop(app.device_health_changed(health(away_state(), device)));
+                let after_away =
+                    app.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                        device,
+                        attempted: [receipt].into(),
+                        acknowledged: Vec::new(),
+                        retry: true,
+                    }));
+                assert_eq!(after_away.units(), 0);
+                assert!(
+                    !app.chat_ui
+                        .chat_close_acknowledgements_pending
+                        .contains_key(&device)
+                );
+                assert_eq!(
+                    app.durable
+                        .pending_chat_close_acknowledgements
+                        .device(&receipt),
+                    Some(device)
+                );
+
+                // After entry removal and a fresh failure cycle, the new retry
+                // gets a strictly newer generation so `first_gen` stays stale.
+                let resumed = app.device_health_changed(health(State::Responsive, device));
+                assert!(resumed.units() > 0);
+                drop(resumed);
+                let second_timer =
+                    app.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                        device,
+                        attempted: [receipt].into(),
+                        acknowledged: Vec::new(),
+                        retry: true,
+                    }));
+                assert!(second_timer.units() > 0);
+                drop(second_timer);
+                let second_gen = app
+                    .chat_ui
+                    .chat_close_acknowledgements_pending
+                    .get(&device)
+                    .and_then(|state| state.retry_generation)
+                    .expect("a second retry is due");
+                assert_ne!(second_gen, first_gen);
+                assert_eq!(
+                    app.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements(
+                        device, first_gen
+                    )))
+                    .units(),
+                    0
+                );
+
+                // If the device goes away before `second_gen` fires, firing it
+                // sends nothing and prunes the idle map entry.
+                drop(app.device_health_changed(health(away_state(), device)));
+                assert_eq!(
+                    app.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements(
+                        device, second_gen
+                    )))
+                    .units(),
+                    0
+                );
+                assert!(
+                    !app.chat_ui
+                        .chat_close_acknowledgements_pending
+                        .contains_key(&device)
+                );
+
+                // Answering again sends it; if it answers a second time while
+                // in flight and that attempt fails, it retries immediately.
+                let resumed = app.device_health_changed(health(State::Responsive, device));
+                assert!(resumed.units() > 0);
+                drop(resumed);
+                drop(app.device_health_changed(health(away_state(), device)));
+                let while_in_flight = app.device_health_changed(health(State::Responsive, device));
+                assert_eq!(while_in_flight.units(), 0);
+                let immediate_retry =
+                    app.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                        device,
+                        attempted: [receipt].into(),
+                        acknowledged: Vec::new(),
+                        retry: true,
+                    }));
+                assert!(immediate_retry.units() > 0);
+                assert!(
+                    app.chat_ui
+                        .chat_close_acknowledgements_pending
+                        .get(&device)
+                        .is_some_and(|state| state.in_flight)
+                );
+                drop(immediate_retry);
+
+                // Confirming clears the receipt and state.
+                drop(
+                    app.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                        device,
+                        attempted: [receipt].into(),
+                        acknowledged: vec![receipt],
+                        retry: false,
+                    })),
+                );
+                assert!(app.durable.pending_chat_close_acknowledgements.is_empty());
+                assert!(
+                    !app.chat_ui
+                        .chat_close_acknowledgements_pending
+                        .contains_key(&device)
+                );
+            },
+        );
     }
 
     /// Runs `test` in a process of its own, which may record this computer's

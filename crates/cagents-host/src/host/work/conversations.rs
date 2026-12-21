@@ -2503,24 +2503,24 @@ fn assemble(
         row.seen = row.seen.max(edit.seen);
     }
     let mut issues = Vec::new();
-    let mut pull_requests = rows
-        .into_iter()
-        .filter_map(|(key, (aggregate, current_branch))| {
-            let known = newest(project, &key, observed);
-            if known.is_none()
-                && let Some(read) = observed.get(&key)
-            {
-                if let Some(issue) = conversation_issue(&key, read) {
-                    issues.push((aggregate.seen, issue));
+    let mut pull_requests =
+        rows.into_iter()
+            .filter_map(|(key, (aggregate, current_branch))| {
+                let known = newest(project, &key, observed);
+                if known.is_none()
+                    && let Some(read) = observed.get(&key)
+                {
+                    if let Some(issue) = conversation_issue(&key, read) {
+                        issues.push((aggregate.seen, issue));
+                    }
+                    if read.issue.is_some() || read.missing {
+                        return None;
+                    }
                 }
-                if read.issue.is_some() || read.missing {
-                    return None;
-                }
-            }
-            // A bare number, or an issue's address, is shown only once
-            // GitHub says it names a pull request; a pull request's address
-            // or a branch names one already.
-            let named_by_number = watched.references.iter().any(|(reference, _)| {
+                // A bare number, or an issue's address, is shown only once
+                // GitHub says it names a pull request; a pull request's address
+                // or a branch names one already.
+                let named_by_number = watched.references.iter().any(|(reference, _)| {
                 matches!(
                     reference,
                     Reference::Number(number) | Reference::Bare { number, .. }
@@ -2529,79 +2529,92 @@ fn assemble(
             }) && !watched.references.iter().any(|(reference, _)| {
                 matches!(reference, Reference::PullRequest(other) if *other == key)
             });
-            let (pull_request, detail, observed_at_unix_ms) = match known {
-                // The board's listing is as old as its last sync, which a
-                // later pass does not change; one looked up by its branch is
-                // as old as that lookup, which later syncs reuse.
-                Some(Newest::Listed(found)) => (
-                    project
-                        .and_then(|project| project.snapshot.as_deref())
-                        .map(|snapshot| snapshot.to_work(found, false)),
-                    Detail::of(found),
-                    project.and_then(|project| match project.snapshot.as_deref() {
-                        Some(snapshot) if snapshot.is_other(found) => {
-                            snapshot.read_of(found).map(|read| read.at_unix_ms)
-                        }
-                        _ => project.synced_at_unix_ms,
-                    }),
-                ),
-                Some(Newest::Observed(observation, found)) => (
-                    Some(found.clone()),
-                    observation.detail.clone(),
-                    observation.observed_at_unix_ms,
-                ),
-                None => (None, Detail::default(), None),
-            };
-            if pull_request.is_none() && named_by_number && !current_branch {
-                unresolved = true;
-                return None;
-            }
-            // Nothing in the conversation touched the branch's pull request,
-            // so it is listed only while it is still the branch's: open, or
-            // at the checkout's commit. An old merged one is not.
-            if current_branch && aggregate.seen == 0 {
-                let head = facts
-                    .zip(project)
-                    .and_then(|(facts, project)| project.worktree(&facts.directory))
-                    .and_then(|worktree| worktree.head.as_ref())
-                    .map(|head| head.oid.as_str());
-                let still_the_branch_s = pull_request.as_ref().is_some_and(|found| {
-                    found.state == crate::work::PullRequestState::Open
-                        || head.is_some_and(|head| found.head_oid == head)
-                });
-                if !still_the_branch_s {
-                    unresolved |= pull_request.is_none();
+                let (pull_request, detail, observed_at_unix_ms) = match known {
+                    // The board's listing is as old as its last sync, which a
+                    // later pass does not change; one looked up by its branch is
+                    // as old as that lookup, which later syncs reuse.
+                    Some(Newest::Listed(found)) => {
+                        let is_other = project
+                            .and_then(|project| project.snapshot.as_deref())
+                            .is_some_and(|snapshot| snapshot.is_other(found));
+                        let observed_at_unix_ms =
+                            project.and_then(|project| match project.snapshot.as_deref() {
+                                Some(snapshot) if is_other => {
+                                    snapshot.read_of(found).map(|read| read.at_unix_ms)
+                                }
+                                _ => project.synced_at_unix_ms,
+                            });
+                        let pull_request = project
+                            .and_then(|project| project.snapshot.as_deref())
+                            .map(|snapshot| {
+                                let mut work = snapshot.to_work(found, false);
+                                if !is_other
+                                    && let Some(synced) = project.and_then(|p| p.synced_at_unix_ms)
+                                    && let Some(read) = work.read.as_mut()
+                                {
+                                    read.at_unix_ms = read.at_unix_ms.max(synced);
+                                }
+                                work
+                            });
+                        (pull_request, Detail::of(found), observed_at_unix_ms)
+                    }
+                    Some(Newest::Observed(observation, found)) => (
+                        Some(found.clone()),
+                        observation.detail.clone(),
+                        observation.observed_at_unix_ms,
+                    ),
+                    None => (None, Detail::default(), None),
+                };
+                if pull_request.is_none() && named_by_number && !current_branch {
+                    unresolved = true;
                     return None;
                 }
-            }
-            // The key is kept in one case; show the spelling GitHub uses.
-            let spelled = GitHubRepoKey::from(&key.repository);
-            let canonical = match (&repository, &pull_request) {
-                (Some(own), _) if own.same_repository(&spelled) => own.clone(),
-                (_, Some(pull_request)) => PullRequestKey::from_url(&pull_request.url)
-                    .ok()
-                    .map(|found| found.repository)
-                    .filter(|found| found.same_repository(&spelled))
-                    .unwrap_or(spelled),
-                _ => spelled,
-            };
-            Some((
-                aggregate.seen,
-                ConversationPullRequest {
-                    repository: canonical,
-                    number: key.number,
-                    relation: aggregate.relation,
-                    by_subagent: aggregate.by_subagent,
-                    current_branch,
-                    pull_request,
-                    observed_at_unix_ms,
-                    diff: detail.diff,
-                    checks: detail.checks,
-                    changed_files: detail.changed_files,
-                },
-            ))
-        })
-        .collect::<Vec<_>>();
+                // Nothing in the conversation touched the branch's pull request,
+                // so it is listed only while it is still the branch's: open, or
+                // at the checkout's commit. An old merged one is not.
+                if current_branch && aggregate.seen == 0 {
+                    let head = facts
+                        .zip(project)
+                        .and_then(|(facts, project)| project.worktree(&facts.directory))
+                        .and_then(|worktree| worktree.head.as_ref())
+                        .map(|head| head.oid.as_str());
+                    let still_the_branch_s = pull_request.as_ref().is_some_and(|found| {
+                        found.state == crate::work::PullRequestState::Open
+                            || head.is_some_and(|head| found.head_oid == head)
+                    });
+                    if !still_the_branch_s {
+                        unresolved |= pull_request.is_none();
+                        return None;
+                    }
+                }
+                // The key is kept in one case; show the spelling GitHub uses.
+                let spelled = GitHubRepoKey::from(&key.repository);
+                let canonical = match (&repository, &pull_request) {
+                    (Some(own), _) if own.same_repository(&spelled) => own.clone(),
+                    (_, Some(pull_request)) => PullRequestKey::from_url(&pull_request.url)
+                        .ok()
+                        .map(|found| found.repository)
+                        .filter(|found| found.same_repository(&spelled))
+                        .unwrap_or(spelled),
+                    _ => spelled,
+                };
+                Some((
+                    aggregate.seen,
+                    ConversationPullRequest {
+                        repository: canonical,
+                        number: key.number,
+                        relation: aggregate.relation,
+                        by_subagent: aggregate.by_subagent,
+                        current_branch,
+                        pull_request,
+                        observed_at_unix_ms,
+                        diff: detail.diff,
+                        checks: detail.checks,
+                        changed_files: detail.changed_files,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
     pull_requests.sort_by(|(a_seen, a), (b_seen, b)| {
         a.relation
             .cmp(&b.relation)

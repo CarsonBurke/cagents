@@ -2106,7 +2106,7 @@ fn refusals_name_a_waiting_subagent_and_how_to_let_it_go() {
     )];
     assert_eq!(
         idle_close_refusal(UpdateReadiness::Busy, &state),
-        "Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from its tab in the conversation to let it close."
+        "Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from the inspector's Agents section to let it close."
     );
     state.subagents.push(subagent(
         "toolu_audit",
@@ -2117,7 +2117,7 @@ fn refusals_name_a_waiting_subagent_and_how_to_let_it_go() {
     let refused = interrupt_refusal(&hold.subagents());
     assert_eq!(
         refused,
-        "Interrupting would also stop 1 running and 1 waiting background subagent. Background subagent \u{201c}Audit the parser\u{201d} is still running, and \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Use --including-subagents to permit this, or stop them from their tabs in the app first."
+        "Interrupting would also stop 1 running and 1 waiting background subagent. Background subagent \u{201c}Audit the parser\u{201d} is still running, and \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Use --including-subagents to permit this, or stop them from the inspector's Agents section in the app first."
     );
     assert!(!refused.contains("toolu_"));
     // A turn still under way is what holds it; its subagents are not

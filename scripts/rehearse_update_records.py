@@ -719,6 +719,76 @@ def decoded_row(row: sqlite3.Row) -> dict:
     return result
 
 
+def workspace_model_schema(home: Path) -> int | None:
+    """PRAGMA user_version of workspace-model.sqlite3, or None when absent."""
+    path = home / ".local/share/cagents/workspace-model.sqlite3"
+    if not path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.execute("PRAGMA query_only=ON")
+            row = db.execute("PRAGMA user_version").fetchone()
+            return int(row[0]) if row and isinstance(row[0], int) else None
+    except sqlite3.Error:
+        return None
+
+
+def checkout_channel_name(repository: str, kind: str) -> str | None:
+    """The legacy main-checkout channel name schema 61 (#8187) clears.
+
+    Mirrors crates/cagents-host/src/host/model/main_channel_names.rs::checkout_name.
+    """
+    path = Path(repository)
+    checkout = path.parent if path.name == ".git" else path
+    kind = kind.lower()
+    if kind == "git":
+        try:
+            head = (path / "HEAD").read_text(encoding="utf-8", errors="replace").rstrip("\r\n")
+        except OSError:
+            return None
+        if head.startswith("ref: "):
+            reference = head[5:]
+            if not reference.startswith("refs/heads/"):
+                return None
+            branch = reference[len("refs/heads/"):]
+            if not branch:
+                return None
+            name = branch
+        elif head:
+            name = checkout.name
+        else:
+            return None
+    elif kind == "folder":
+        name = checkout.name
+    else:
+        return None
+    if not name:
+        return None
+    normalized = " ".join(name.split())
+    if normalized:
+        if len(normalized) > 80:
+            shortened = normalized[:79]
+            end = shortened.rfind(" ")
+            cut = shortened[:end] if end > len(shortened) // 2 else shortened
+            return cut.rstrip() + "\u2026"
+        return normalized
+    return name
+
+
+def main_checkout_names(projects: dict) -> dict[str, str]:
+    names = {}
+    for project in projects.values():
+        if not isinstance(project, dict):
+            continue
+        repository = project.get("repository")
+        kind = project.get("kind")
+        if isinstance(repository, str) and isinstance(kind, str):
+            name = checkout_channel_name(repository, kind)
+            if name:
+                names[repository] = name
+    return names
+
+
 def stores(home: Path, errors: list[str], *, expect_store: bool = True) -> dict:
     base = home / ".local/share/cagents"
     paths = set(base.glob("windows/*/sessions.sqlite3"))
@@ -920,6 +990,12 @@ def record(root: Path, out: Path, windows: Path | None, *, desktop: bool = True)
     if events.exists():
         snapshot["fixture_events"] = [json.loads(line) for line in events.read_text().splitlines() if line]
     snapshot["stores"] = stores(root / "home", errors, expect_store=desktop)
+    model_schema = workspace_model_schema(root / "home")
+    if model_schema is not None:
+        snapshot["workspace_model_schema"] = model_schema
+    checkout_names = main_checkout_names(snapshot["projects"])
+    if checkout_names:
+        snapshot["main_checkout_names"] = checkout_names
     snapshot["processes"] = processes(root, errors)
     snapshot["windows"] = {}
     if windows:
@@ -1327,6 +1403,8 @@ def queued_runs(snapshot: dict) -> dict[str, set[str]]:
 
 
 RETIRED = "legacy Permission reviewer closed by its built-in automation"
+MAIN_CHANNEL_CLEARED = "legacy main-checkout channel name cleared by schema 61"
+MAIN_CHANNEL_NAMES_SCHEMA = 61
 
 
 def legacy_reviewer(before: dict) -> dict[str, set[str]]:
@@ -1335,6 +1413,33 @@ def legacy_reviewer(before: dict) -> dict[str, set[str]]:
     reviewers = (before.get("permission_reviewer") or {}).get("reviewers") or []
     return {name: {row[field] for row in reviewers if isinstance(row, dict) and row.get(field)}
             for name, field in (("agents", "agent"), ("sessions", "session"), ("channels", "channel"))}
+
+
+def cleared_main_channels(before: dict, after: dict) -> set[str]:
+    """The legacy main-checkout channels whose branch/folder title schema 61
+    (#8187) intentionally clears to "" during an upgrade across schema 61."""
+    before_schema = before.get("workspace_model_schema")
+    after_schema = after.get("workspace_model_schema")
+    if not (isinstance(before_schema, int) and isinstance(after_schema, int)
+            and before_schema < MAIN_CHANNEL_NAMES_SCHEMA <= after_schema):
+        return set()
+    names = before.get("main_checkout_names") or {}
+    cleared = set()
+    for repository, expected_title in names.items():
+        matches = [
+            (row.get("ordinal", 0), channel_id)
+            for channel_id, row in before.get("channels", {}).items()
+            if isinstance(row, dict)
+            and row.get("repository") == repository
+            and row.get("checkout") is None
+            and not row.get("internal")
+            and row.get("title") == expected_title
+            and row.get("title_source") == "Manual"
+        ]
+        if matches:
+            _, oldest = min(matches)
+            cleared.add(oldest)
+    return cleared
 
 
 def compare(before: dict, after: dict) -> list[dict]:
@@ -1346,6 +1451,7 @@ def compare(before: dict, after: dict) -> list[dict]:
         changes.append({"kind": "evidence", "id": "desktop", "change": message, "regression": True})
     paused_chats, paused_terminals = verified_pauses(before, after)
     retired = legacy_reviewer(before)
+    cleared_main = cleared_main_channels(before, after)
     changes.extend(paused_codex_reattachments(before, after, paused_chats))
     for side, snapshot in (("before", before), ("after", after)):
         for error in snapshot["errors"]:
@@ -1399,9 +1505,12 @@ def compare(before: dict, after: dict) -> list[dict]:
                     # The agent went on to the work queued for it, which
                     # records/after/queued-work.json measures.
                     took_queued = name == "agents" and field == "run" and b.get(field) in taken.get(key, set())
+                    cleared_main_channel = (name == "channels" and field == "title"
+                                            and key in cleared_main and b.get(field) == "")
                     changes.append({"kind": name, "id": key, "change": field,
                                     "before": a.get(field), "after": b.get(field),
-                                    "regression": not (healthy_state or resumed_id or retitled or verified_pause or relaunched_console or interrupted or took_queued or closed_reviewer),
+                                    "regression": not (healthy_state or resumed_id or retitled or verified_pause or relaunched_console or interrupted or took_queued or closed_reviewer or cleared_main_channel),
+                                    **({"disposition": MAIN_CHANNEL_CLEARED} if cleared_main_channel else {}),
                                     **({"disposition": RETIRED} if closed_reviewer else {}),
                                     **({"disposition": "queued work the agent took"} if took_queued else {}),
                                     **({"disposition": "confirmed requested interruption"} if interrupted else {}),

@@ -747,7 +747,7 @@ fn row_name(
             name.push_str(&format!(" {}", state.label().to_lowercase()));
         } else if pr.state_lapsed() {
             name.push_str(", ");
-            name.push_str(&pr.state_words());
+            name.push_str(&pr.state_words_in_sentence());
         }
         if pr.review_requested() {
             name.push_str(", review requested");
@@ -1386,7 +1386,7 @@ impl<'a> View<'a> {
                     pr.shown_state(),
                     design::ROW_ICON_SIZE,
                 ),
-                pr.state_words(),
+                pr.state_words().into_owned(),
             )
         } else {
             widget::icon(

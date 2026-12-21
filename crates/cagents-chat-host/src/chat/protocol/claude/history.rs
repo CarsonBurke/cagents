@@ -172,6 +172,7 @@ impl History {
         let mut parents = std::collections::HashSet::new();
         let mut message_offsets = HashMap::<String, usize>::new();
         let mut retracted = std::collections::HashSet::<String>::new();
+        let mut queued_peer_sources = HashMap::<String, String>::new();
         let mut task_notices = Vec::new();
         let mut user_prompts = HashSet::new();
         let mut node_plan_calls: HashMap<String, Vec<usize>> = HashMap::new();
@@ -333,7 +334,9 @@ impl History {
                 parents.insert(parent.clone());
             }
             // A manual compaction's output repeats the summary shown above it.
-            let queued_notice = top_level && recorded_notice && value["type"] == "attachment";
+            let queued_peer = top_level && has_queued_peer_delivery(&value);
+            let queued_notice =
+                top_level && value["type"] == "attachment" && (recorded_notice || queued_peer);
             let visible = queued_notice
                 || (message
                     && (!model_only(&value)
@@ -341,6 +344,11 @@ impl History {
                         || schedule::recorded_run(&value))
                     && main
                     && value["repeatsCompactSummary"].as_bool() != Some(true));
+            if queued_peer && let Some(source) = queued_peer_source(&value) {
+                queued_peer_sources.insert(uuid.into(), source.into());
+            } else {
+                queued_peer_sources.remove(uuid);
+            }
             // A rewritten record keeps what it first said: where it was, the
             // parent it had, and the boundary it was.
             let previous = nodes.get_mut(uuid);
@@ -508,6 +516,31 @@ impl History {
                 node.tool_refs.clear();
                 node.agents.clear();
                 node.result = Default::default();
+            }
+        }
+        // When a transcript also recorded a matching visible `user` frame,
+        // retracted its source, or repeated the same `source_uuid` across
+        // multiple attachments, keep only the first surviving delivery.
+        let mut queued_peer_sources: Vec<(usize, String, String)> = queued_peer_sources
+            .into_iter()
+            .filter_map(|(attachment_uuid, source_uuid)| {
+                let order = nodes.get(&attachment_uuid)?.order;
+                Some((order, attachment_uuid, source_uuid))
+            })
+            .collect();
+        queued_peer_sources.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut seen_peer_sources = HashSet::new();
+        for (_, attachment_uuid, source_uuid) in queued_peer_sources {
+            let duplicate_of_message = retracted.contains(&source_uuid)
+                || nodes
+                    .get(&source_uuid)
+                    .is_some_and(|node| node.visible && node.message);
+            if let Some(node) = nodes.get_mut(&attachment_uuid)
+                && !node.message
+                && node.visible
+                && (duplicate_of_message || !seen_peer_sources.insert(source_uuid))
+            {
+                node.visible = false;
             }
         }
         let mut leaf: Option<&str> = None;
@@ -1157,6 +1190,8 @@ impl History {
             let mut frames = VecDeque::new();
             let mut outcomes = Vec::new();
             let mut retained_bytes = 0;
+            let mut user_uuids = HashSet::new();
+            let mut sidecar_retracted = HashSet::new();
             loop {
                 line.clear();
                 let Ok(count) = reader
@@ -1180,13 +1215,19 @@ impl History {
                 {
                     continue;
                 }
-                let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+                let Ok(mut frame) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
                 if frame["sessionId"].as_str() != Some(&self.session_id)
                     || frame["agentId"].as_str().is_some_and(|id| id != agent_id)
                 {
                     continue;
+                }
+                for field in ["supersedes", "retracted_message_uuids"] {
+                    if let Some(ids) = frame[field].as_array() {
+                        sidecar_retracted
+                            .extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
                 }
                 if let Some(content) = recorded_notification(&frame) {
                     outcomes.extend(
@@ -1198,14 +1239,31 @@ impl History {
                 if large
                     || frame["agentId"].as_str() != Some(agent_id)
                     || frame["isSidechain"].as_bool() != Some(true)
-                    || !matches!(string(&frame, "type"), "user" | "assistant")
                 {
                     continue;
                 }
+                let mut source_uuid = None;
+                match string(&frame, "type") {
+                    "user" => {
+                        if !model_only(&frame)
+                            && let Some(uuid) = frame["uuid"].as_str()
+                        {
+                            user_uuids.insert(uuid.to_owned());
+                        }
+                    }
+                    "assistant" => {}
+                    "attachment" => {
+                        source_uuid = queued_peer_source(&frame).map(str::to_owned);
+                        if !promote_queued_peer_attachment(&mut frame) {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
                 retained_bytes += count;
-                frames.push_back((frame, count));
+                frames.push_back((frame, count, source_uuid));
                 while frames.len() > 64 || retained_bytes > 48 * 1024 {
-                    if let Some((_, bytes)) = frames.pop_front() {
+                    if let Some((_, bytes, _)) = frames.pop_front() {
                         retained_bytes -= bytes;
                     }
                 }
@@ -1215,6 +1273,7 @@ impl History {
                 .filter(|description| !description.trim().is_empty())
                 .or(indexed.map(|label| label.description.as_str()))
                 .unwrap_or_default();
+            let mut seen_peer_sources = HashSet::new();
             children.push((
                 parent.to_owned(),
                 agent_label(
@@ -1224,7 +1283,26 @@ impl History {
                 )
                 .into(),
                 description.into(),
-                frames.into_iter().map(|(frame, _)| frame).collect(),
+                frames
+                    .into_iter()
+                    .filter(|(frame, _, source)| {
+                        let retracted_carrier = frame["uuid"]
+                            .as_str()
+                            .is_some_and(|id| sidecar_retracted.contains(id));
+                        if retracted_carrier {
+                            return false;
+                        }
+                        match source {
+                            Some(id) => {
+                                !user_uuids.contains(id)
+                                    && !sidecar_retracted.contains(id)
+                                    && seen_peer_sources.insert(id.clone())
+                            }
+                            None => true,
+                        }
+                    })
+                    .map(|(frame, _, _)| frame)
+                    .collect(),
                 outcomes,
             ));
         }
@@ -1436,16 +1514,10 @@ impl History {
                 Link::Record(offset, len, base) => {
                     positions.insert(offset, result.len());
                     let mut frame = self.read_record_for_start(offset, len, base)?;
-                    if frame["type"] == "attachment"
-                        && let Some(prompt) = recorded_notification(&frame)
-                    {
-                        // An attached queued command reached the model as a
-                        // user-role notice. Enqueues never enter this page.
-                        frame["type"] = json!("user");
-                        frame["isMeta"] = Value::Null;
-                        frame["origin"] = json!({"kind":"task-notification"});
-                        frame["message"] = json!({"role":"user","content":prompt});
-                    }
+                    // An attached queued command carrying a task notification
+                    // or peer delivery reached the model as a user-role frame.
+                    // Enqueues never enter this page.
+                    promote_queued_attachment(&mut frame);
                     HistoryRecord {
                         frame,
                         stop_markers: self.stop_markers.get(&offset).cloned().unwrap_or_default(),

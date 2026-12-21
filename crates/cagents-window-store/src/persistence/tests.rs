@@ -2430,13 +2430,15 @@ fn a_named_window_snapshot_keeps_a_chat_close_receipt_needed() {
     workspace.stopping_chats.clear();
     workspace
         .pending_chat_close_acknowledgements
-        .insert(receipt);
+        .insert(receipt, crate::device::DeviceKey::Primary);
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
     assert!(restored.stopping_chats.is_empty());
     assert_eq!(
         restored.pending_chat_close_acknowledgements,
-        [receipt].into()
+        [(receipt, crate::device::DeviceKey::Primary)]
+            .into_iter()
+            .collect()
     );
 
     let other = uuid::Uuid::new_v4();
@@ -2455,6 +2457,64 @@ fn a_named_window_snapshot_keeps_a_chat_close_receipt_needed() {
     let mut candidates = [receipt].into();
     exclude_claimed_chat_close_receipts(&copy, &mut candidates).unwrap();
     assert_eq!(candidates, [receipt].into());
+}
+
+#[test]
+fn pending_chat_close_acknowledgements_keep_their_device_and_read_legacy_rows() {
+    use crate::device::{DeviceId, DeviceKey};
+
+    let directory = tempdir().unwrap();
+    let database = directory.path().join("acks.sqlite3");
+    let store = StateStore::open(&database, boot("chat-boot")).unwrap();
+    let (mut workspace, _) = agent_workspace(crate::agent::Provider::Claude);
+    let primary_receipt = uuid::Uuid::new_v4();
+    let remote_receipt = uuid::Uuid::new_v4();
+    let remote_device: DeviceId = "8e1d7f26-3c0a-4f59-b2d4-6a9b0c1e5f73".parse().unwrap();
+
+    workspace
+        .pending_chat_close_acknowledgements
+        .insert(primary_receipt, DeviceKey::Primary);
+    workspace
+        .pending_chat_close_acknowledgements
+        .insert(remote_receipt, DeviceKey::Device(remote_device));
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(
+        restored
+            .pending_chat_close_acknowledgements
+            .device(&primary_receipt),
+        Some(DeviceKey::Primary)
+    );
+    assert_eq!(
+        restored
+            .pending_chat_close_acknowledgements
+            .device(&remote_receipt),
+        Some(DeviceKey::Device(remote_device))
+    );
+
+    // Overwrite the metadata row with the pre-#7729 bare-UUID JSON array and
+    // verify it loads back as Primary receipts.
+    let legacy_receipt = uuid::Uuid::new_v4();
+    let key = format!(
+        "workspace:{}:navigation:pending_chat_close_acknowledgements",
+        workspace.id
+    );
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute(
+            "UPDATE metadata SET value = ?1 WHERE key = ?2",
+            rusqlite::params![serde_json::to_string(&[legacy_receipt]).unwrap(), key],
+        )
+        .unwrap();
+    drop(connection);
+
+    let legacy_restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(
+        legacy_restored.pending_chat_close_acknowledgements,
+        [(legacy_receipt, DeviceKey::Primary)].into_iter().collect()
+    );
 }
 
 #[test]

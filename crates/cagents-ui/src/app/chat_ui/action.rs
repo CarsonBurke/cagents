@@ -131,11 +131,12 @@ pub enum Action {
         Result<crate::terminal::ipc::ChatCloseOutcome, String>,
     ),
     ChatCloseAcknowledgementsFinished {
+        device: crate::device::DeviceKey,
         attempted: BTreeSet<uuid::Uuid>,
         acknowledged: Vec<uuid::Uuid>,
         retry: bool,
     },
-    RetryChatCloseAcknowledgements,
+    RetryChatCloseAcknowledgements(crate::device::DeviceKey, u64),
     /// A chat card with no daemon handoff to take has given up its actor, so
     /// a terminal can take its place.
     ReturnedLocally(Target, Result<(), ReturnRefused>),
@@ -758,7 +759,7 @@ impl Action {
             | Self::FindAvailable
             | Self::RefreshDraftPermissions
             | Self::ChatCloseAcknowledgementsFinished { .. }
-            | Self::RetryChatCloseAcknowledgements
+            | Self::RetryChatCloseAcknowledgements(..)
             | Self::UpdateRecoveryAnswered(..)
             | Self::UpdateRecoveryDue => {
                 Some(LocalScope::Visible)
@@ -824,7 +825,7 @@ impl Action {
             Self::ChatCloseAccepted(..) => "ChatCloseAccepted",
             Self::ChatCloseOutcome(..) => "ChatCloseOutcome",
             Self::ChatCloseAcknowledgementsFinished { .. } => "ChatCloseAcknowledgementsFinished",
-            Self::RetryChatCloseAcknowledgements => "RetryChatCloseAcknowledgements",
+            Self::RetryChatCloseAcknowledgements(..) => "RetryChatCloseAcknowledgements",
             Self::ReturnedLocally(..) => "ReturnedLocally",
             Self::Wake(..) => "Wake",
             Self::OpeningName(..) => "OpeningName",
@@ -1154,7 +1155,7 @@ impl Action {
                 | Self::ChatCloseAccepted(..)
                 | Self::ChatCloseOutcome(..)
                 | Self::ChatCloseAcknowledgementsFinished { .. }
-                | Self::RetryChatCloseAcknowledgements
+                | Self::RetryChatCloseAcknowledgements(..)
                 | Self::DispatchQueued(..)
                 | Self::RestoredPromptHistory(..)
                 | Self::ClearCopied(..)

@@ -2905,3 +2905,52 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
         .count();
     assert!(visible_848 >= 4, "only {visible_848} tabs fit at 848px");
 }
+
+/// The tab's chat switch keeps its name when it can't be used and gives
+/// the reason as its description, which is what its tooltip shows: a
+/// disabled control's plain tooltip never opens.
+#[test]
+fn the_tabs_chat_switch_says_why_it_is_unavailable() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+
+    fn switch(app: &Cagents, card: CardId) -> (bool, Option<String>) {
+        let renderer = super::super::tests::headless_renderer();
+        let mut header = app.column_header(card, true, 320.0);
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(320.0, 40.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let switches: Vec<_> = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|entry| entry.node())
+            .filter(|node| {
+                node.role() == Role::Button && node.label() == Some("Switch to native chat")
+            })
+            .map(|node| (!node.is_disabled(), node.description().map(str::to_owned)))
+            .collect();
+        assert_eq!(switches.len(), 1, "one chat switch in the focused tab");
+        switches.into_iter().next().unwrap()
+    }
+
+    let (app, card, _directory) = super::super::tests::live_agent_app("codex");
+    assert_eq!(
+        switch(&app, card),
+        (
+            false,
+            Some(super::super::chat_ui::CODEX_TERMINAL_KEEPS_CONVERSATION.to_owned())
+        )
+    );
+
+    let (app, card, _directory) = super::super::tests::live_codex_view_app();
+    assert_eq!(switch(&app, card), (true, None));
+}

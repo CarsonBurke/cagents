@@ -658,7 +658,10 @@ impl Application for Editor {
                         return Task::none();
                     }
                     match result {
-                        Ok(canonical) => pending.canonical = Some(canonical),
+                        Ok(resolved) => {
+                            pending.canonical = Some(resolved.canonical);
+                            pending.symlinks = resolved.symlinks;
+                        }
                         Err(error) => {
                             tab.pending_file = None;
                             tab.clear_pending_view();

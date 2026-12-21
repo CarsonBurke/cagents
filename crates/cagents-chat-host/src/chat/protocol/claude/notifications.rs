@@ -658,6 +658,99 @@ pub(super) fn async_launch(frame: &Value) -> bool {
             .any(|key| string(&frame[key], "status") == "async_launched")
 }
 
+pub(super) fn peer_delivery(origin: &Value, content: Option<&str>) -> Option<ItemContent> {
+    let mut peer = content.and_then(peer_envelope).unwrap_or_default();
+    if let Some(body) = origin["body"]
+        .as_str()
+        .filter(|body| !body.trim().is_empty())
+    {
+        peer.body = body.into();
+    }
+    if let Some(name) = origin["name"].as_str().filter(|name| !name.is_empty()) {
+        peer.from = name.into();
+    }
+    if let Some(id) = origin["senderTaskId"].as_str().filter(|id| !id.is_empty()) {
+        peer.sender = id.into();
+    }
+    if peer.from.is_empty() {
+        peer.from = string(origin, "from").into();
+    }
+    let delivery = peer.finish(origin["handback"].as_bool() == Some(true));
+    match &delivery {
+        ItemContent::Delivery { body, .. } if !body.is_empty() => Some(delivery),
+        _ => None,
+    }
+}
+
+/// The queue entry UUID on a peer `queued_command` attachment, if present.
+/// Used to avoid duplicating a delivery that also has a matching `user` frame.
+pub(super) fn queued_peer_source(record: &Value) -> Option<&str> {
+    let attachment = &record["attachment"];
+    (string(attachment, "type") == "queued_command"
+        && string(attachment, "commandMode") != "task-notification"
+        && string(&attachment["origin"], "kind") == "peer")
+        .then(|| attachment["source_uuid"].as_str())
+        .flatten()
+        .filter(|id| !id.is_empty())
+}
+
+fn queued_peer_prompt(record: &Value) -> Option<String> {
+    if string(record, "type") != "attachment" {
+        return None;
+    }
+    let attachment = &record["attachment"];
+    if string(attachment, "type") != "queued_command"
+        || string(attachment, "commandMode") == "task-notification"
+    {
+        return None;
+    }
+    let origin = &attachment["origin"];
+    if string(origin, "kind") != "peer" {
+        return None;
+    }
+    let prompt = message_text(&attachment["prompt"]);
+    peer_delivery(origin, prompt.as_deref())?;
+    Some(prompt.unwrap_or_default())
+}
+
+/// Whether `record` is a `queued_command` attachment carrying a peer message
+/// or subagent hand-back that [`peer_delivery`] can display.
+pub(super) fn has_queued_peer_delivery(record: &Value) -> bool {
+    queued_peer_prompt(record).is_some()
+}
+
+/// Rewrites a `queued_command` attachment carrying a peer message or subagent
+/// hand-back into the user-role frame it reached the model as, keeping
+/// `origin` intact so `delivery()` -> `Peer::finish` produces the Report or
+/// Message.
+pub(super) fn promote_queued_peer_attachment(frame: &mut Value) -> bool {
+    let Some(prompt) = queued_peer_prompt(frame) else {
+        return false;
+    };
+    let origin = frame["attachment"]["origin"].clone();
+    frame["type"] = json!("user");
+    frame["isMeta"] = Value::Null;
+    frame["origin"] = origin;
+    frame["message"] = json!({"role": "user", "content": prompt});
+    true
+}
+
+/// Rewrites a `queued_command` attachment carrying a task notification or peer
+/// delivery into the user-role frame it reached the model as.
+pub(super) fn promote_queued_attachment(frame: &mut Value) -> bool {
+    if string(frame, "type") != "attachment" {
+        return false;
+    }
+    if let Some(prompt) = recorded_notification(frame) {
+        frame["type"] = json!("user");
+        frame["isMeta"] = Value::Null;
+        frame["origin"] = json!({"kind": "task-notification"});
+        frame["message"] = json!({"role": "user", "content": prompt});
+        return true;
+    }
+    promote_queued_peer_attachment(frame)
+}
+
 /// The task notification text a transcript record holds, if any. Claude Code
 /// records one as the queued command that delivered it to the model, as the
 /// queue operation that held it until then, or, in older transcripts, as a

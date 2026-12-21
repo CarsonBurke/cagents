@@ -3682,6 +3682,15 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
+    /// Preflights or removes a device worktree bound to the inspected checkout
+    /// and Git registration. `None` means the daemon predates this operation.
+    pub fn device_worktree_removal(
+        &mut self,
+        request: crate::device_service::worktree_removal::Request,
+    ) -> Result<Option<crate::device_service::worktree_removal::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
+    }
+
     /// Reads recorded usage from the selected daemon. `None` means the daemon
     /// did not negotiate this operation. An empty history is still a reply.
     pub fn device_accounts_history(

@@ -54,6 +54,24 @@ fn install_fixture_scripts(root: &Path) {
     .unwrap();
 }
 
+/// Opportunistic idle retirement returns `Ok(false)` while a trailing control
+/// response (such as a follow-up `thought_level` setter) is still in flight or
+/// advances the resident generation between reading it and `grant_idle_close`.
+/// Retry at the latest generation until the provider settles idle and parks.
+fn retire_idle_provider(handle: &chat::runtime::Handle) {
+    eventually(
+        || {
+            handle
+                .try_retire_idle_provider(
+                    handle.resident_generation(),
+                    crate::daemon::owned_children::DetachedWork::Spare,
+                )
+                .unwrap()
+        },
+        "idle ACP provider did not retire",
+    );
+}
+
 #[test]
 fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
     if isolated("host::agent_execution::tests::acp_mode::delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt").is_some() {
@@ -576,14 +594,7 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     );
     let process = handle.provider_process().unwrap();
     assert!(handle.supports_provider_retirement());
-    assert!(
-        handle
-            .try_retire_idle_provider(
-                handle.resident_generation(),
-                crate::daemon::owned_children::DetachedWork::Spare
-            )
-            .unwrap()
-    );
+    retire_idle_provider(&handle);
     assert!(process.reaped());
     assert!(handle.provider_parked());
 
@@ -1262,14 +1273,7 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
     assert!(retiring_error.retryable, "{retiring_error:?}");
     host.lock().unwrap().retiring_providers.remove(&source.id);
 
-    assert!(
-        handle
-            .try_retire_idle_provider(
-                handle.resident_generation(),
-                crate::daemon::owned_children::DetachedWork::Spare
-            )
-            .unwrap()
-    );
+    retire_idle_provider(&handle);
     assert!(handle.provider_parked());
     let runtime = crate::instance::runtime_directory().unwrap();
     let drain = crate::instance::UpdateDrain::acquire_in(&runtime).unwrap();

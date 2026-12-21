@@ -57,8 +57,14 @@ pub(super) fn process_admitted_request(
                 GitOperation::CloseAndRemoveWorktree { name } => (name, true),
                 _ => unreachable!("only device worktree removal was matched"),
             };
-            let reply =
-                project_sessions::remove_worktree(host, client_id, root, &name, close_sessions)?;
+            let reply = project_sessions::remove_worktree(
+                host,
+                client_id,
+                root,
+                &name,
+                close_sessions,
+                None,
+            )?;
             Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
         }
         ClientRequest::DeviceOperation {

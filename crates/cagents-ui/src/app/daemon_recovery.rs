@@ -13,6 +13,8 @@ pub(super) use crate::terminal::recovery::{
     adoptable_lineage, conversation_hosted_elsewhere, ensure_admitted, list_terminals_for_source,
     same_recovery_content,
 };
+
+mod inventory;
 #[cfg(test)]
 use crate::upgrade::ensure_no_surviving_process;
 use crate::{
@@ -25,6 +27,7 @@ use crate::{
     upgrade::UnreadableProcess,
     workspace_model::views::TerminalRemovalBasis,
 };
+pub(super) use inventory::{AdmissionGate, RecoveryInventory, sources_including};
 
 pub(super) struct RecoveredTerminal {
     /// An authenticated held terminal may have completed while orphaned. Attach
@@ -59,7 +62,7 @@ pub(super) fn reconcile(
         session,
         explicit_retry,
         &socket,
-        || Leased::Fresh(Box::new(client)).or_reconnect(&socket),
+        || Leased(Box::new(client)).or_reconnect(&socket),
         Path::new("/proc"),
         holder_of_kind,
     )
@@ -100,59 +103,175 @@ fn reconcile_without_proof(
     })
 }
 
-/// Resolve saved-pane ownership at its captured endpoint without starting a daemon.
-/// The caller may attach the result, but must not execute a returned replay plan.
-/// `client` is already connected to `socket`, and is asked again rather than
-/// connecting a second time, unless its daemon was replaced meanwhile.
-pub(super) fn inspect_saved_at(
+/// Resolve saved-pane ownership at its captured endpoint without starting a
+/// daemon, reusing the window's batched read-only recovery inventory under the
+/// recovery lease. The caller may attach the result, but must not execute a
+/// returned replay plan.
+pub(super) fn inspect_saved_with(
     session: TerminalSession,
     socket: &Path,
-    client: &mut ControlClient,
+    inventory: &RecoveryInventory,
+    window_sources: &[TerminalSession],
 ) -> Result<RecoveredTerminal, String> {
-    reconcile_on(
+    reconcile_batched_on(
         session,
-        false,
         socket,
-        || Leased::Held(client).or_reconnect(socket),
+        false,
+        false,
+        inventory,
+        window_sources,
+        || {
+            ControlClient::connect(socket)
+                .map(|client| ReadyDaemon {
+                    socket: socket.to_owned(),
+                    client,
+                })
+                .map_err(|error| error.to_string())
+        },
         Path::new("/proc"),
         holder_of_kind,
     )
 }
 
-/// The connection a recovery reads once it holds the recovery lease.
-enum Leased<'a> {
-    /// A connection the caller keeps using after the recovery.
-    Held(&'a mut ControlClient),
-    Fresh(Box<ControlClient>),
+/// Read-only / attach-only reconciliation for restored agent qualification,
+/// sharing the window's batched recovery inventory and control connection.
+/// The caller only accepts `TerminalStartMode::Attach(_)`, never spawning.
+pub(super) fn reconcile_batched(
+    endpoint: crate::device::DeviceEndpoint,
+    session: TerminalSession,
+    inventory: &RecoveryInventory,
+    window_sources: &[TerminalSession],
+) -> Result<RecoveredTerminal, String> {
+    let connect = || {
+        connect_ready_daemon_at(endpoint, crate::notifications::Application::Cagents)
+            .map_err(|error| error.to_string())
+    };
+    if session.continuity.live_proof().is_none() {
+        let agent = session.agent_resume_recipe().is_some();
+        let mut socket = None;
+        if agent {
+            let resolved = endpoint.socket_path().map_err(|error| error.to_string())?;
+            let sources = sources_including(window_sources, &session);
+            let snapshot = inventory.admitted_snapshot(
+                &resolved,
+                None,
+                true,
+                AdmissionGate::StartupState,
+                &sources,
+                false,
+                connect,
+            )?;
+            if conversation_hosted_elsewhere(&session, &snapshot.proof, &snapshot.terminals) {
+                return Err(
+                    "the saved agent conversation is already hosted by another terminal; preserving the live session"
+                        .into(),
+                );
+            }
+            socket = Some(snapshot.socket);
+        }
+        return Ok(RecoveredTerminal {
+            attach_completed: false,
+            session,
+            expected_host: None,
+            recovery_lease: None,
+            socket,
+        });
+    }
+    let socket = endpoint.socket_path().map_err(|error| error.to_string())?;
+    let id = session.id;
+    reconcile_batched_on(
+        session,
+        &socket,
+        true,
+        true,
+        inventory,
+        window_sources,
+        connect,
+        Path::new("/proc"),
+        holder_of_kind,
+    )
+    .inspect_err(|error| {
+        tracing::warn!(terminal = %id, explicit_retry = false, %error, "terminal recovery refused");
+    })
 }
 
-impl Leased<'_> {
+/// Runs read-only recovery discovery under the recovery lease using the
+/// window's batched inventory. When `confirm_absence_on_miss` is true, an
+/// omission (`RecoveryPlan::Relaunch`) is never accepted from a pre-admission
+/// snapshot: it confirms `StartupState::Ready`, refreshes the post-admission
+/// inventory, and re-inspects so a pane omitted while the daemon was still
+/// restoring cannot be marked absent prematurely.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reconcile_batched_on(
+    session: TerminalSession,
+    socket: &Path,
+    require_ready_daemon: bool,
+    confirm_absence_on_miss: bool,
+    inventory: &RecoveryInventory,
+    window_sources: &[TerminalSession],
+    connect: impl Fn() -> Result<ReadyDaemon, String>,
+    proc_root: &Path,
+    holder: impl Fn(
+        crate::model::TerminalId,
+        crate::daemon::holder_registry::Kind,
+    ) -> Result<Option<i32>, String>,
+) -> Result<RecoveredTerminal, String> {
+    let expected = recovery::require_live_proof(&session)?;
+    let sources = sources_including(window_sources, &session);
+    let recovery_lease = Some(
+        crate::daemon::RecoveryLease::acquire(socket, Duration::from_secs(5))
+            .map_err(|error| format!("cannot serialize terminal recovery: {error}"))?,
+    );
+    let mut snapshot =
+        inventory.snapshot_for_sources(socket, require_ready_daemon, &sources, true, &connect)?;
+    if confirm_absence_on_miss
+        && recovery::live_on_original_host(&session, &snapshot.proof, &snapshot.terminals).is_none()
+        && matches!(
+            adoptable_lineage(&session, &expected, &snapshot.proof, &snapshot.terminals),
+            Ok(None)
+        )
+    {
+        snapshot = inventory.admitted_snapshot(
+            socket,
+            Some(&snapshot.proof),
+            require_ready_daemon,
+            AdmissionGate::StartupState,
+            &sources,
+            true,
+            &connect,
+        )?;
+    }
+    let mut adapter = inventory::SnapshotInventory {
+        snapshot,
+        inventory,
+        sources: &sources,
+        require_ready_daemon,
+        connect: &connect,
+    };
+    let plan = recovery::inspect(&session, false, socket, &mut adapter, proc_root, holder)?;
+    Ok(resolve_plan(&session, plan, recovery_lease, socket))
+}
+
+/// The connection a recovery reads once it holds the recovery lease.
+struct Leased(Box<ControlClient>);
+
+impl Leased {
     /// Keeps a connection made before the lease, which can wait out another
     /// recovery for seconds, only while it is quiet: a daemon that shut down
     /// or crashed meanwhile has said so or closed it. A replacement daemon is
     /// read through a new connection, under its own proof, as a recovery
     /// that connected after the lease would read it.
     fn or_reconnect(self, socket: &Path) -> Result<Self, String> {
-        if self.client().is_quiet() {
+        if self.0.is_quiet() {
             return Ok(self);
         }
         ControlClient::connect(socket)
-            .map(|client| Self::Fresh(Box::new(client)))
+            .map(|client| Self(Box::new(client)))
             .map_err(|error| error.to_string())
     }
 
-    fn client(&self) -> &ControlClient {
-        match self {
-            Self::Held(client) => client,
-            Self::Fresh(client) => client,
-        }
-    }
-
     fn client_mut(&mut self) -> &mut ControlClient {
-        match self {
-            Self::Held(client) => client,
-            Self::Fresh(client) => client,
-        }
+        &mut self.0
     }
 }
 
@@ -229,7 +348,7 @@ fn reconcile_with(
         socket,
         || {
             ControlClient::connect(socket)
-                .map(|client| Leased::Fresh(Box::new(client)))
+                .map(|client| Leased(Box::new(client)))
                 .map_err(|error| error.to_string())
         },
         proc_root,
@@ -238,11 +357,11 @@ fn reconcile_with(
 }
 
 /// Hold the daemon’s recovery lease from discovery through attachment.
-fn reconcile_on<'a>(
+fn reconcile_on(
     session: TerminalSession,
     explicit_retry: bool,
     socket: &Path,
-    connect: impl FnOnce() -> Result<Leased<'a>, String>,
+    connect: impl FnOnce() -> Result<Leased, String>,
     proc_root: &Path,
     holder: impl Fn(
         crate::model::TerminalId,

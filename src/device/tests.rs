@@ -1436,6 +1436,392 @@ fn device_configuration_accepts_extensions_and_keeps_the_existing_carrier() {
         r#"{"kind":"ssh","host":"future-host","future_carrier_field":true}"#
     );
     assert!(saved[1].carrier.is_none());
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        written["future_registry_field"],
+        serde_json::json!(["ignored"])
+    );
+    assert_eq!(
+        written["devices"][0]["future_device_field"],
+        serde_json::json!({"nested": 1})
+    );
+}
+
+#[test]
+fn older_client_editing_devices_json_preserves_saved_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let build_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    save_to_path(&path, profile("build", "fw16", "cagents")).unwrap();
+    {
+        let mut config = read_configuration(&path).unwrap();
+        config.document.devices[0].device_id = Some(build_id);
+        persist_binding(&path, &config).unwrap();
+    }
+
+    // Simulate a pre-device-identity build reading devices.json, adding another
+    // profile, and writing back only the fields it knows about.
+    let legacy_rewrite = serde_json::json!({
+        "devices": [
+            {
+                "name": "build",
+                "host": "fw16",
+                "executable": "cagents"
+            },
+            {
+                "name": "other",
+                "host": "other-host",
+                "executable": "cagents"
+            }
+        ]
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&legacy_rewrite).unwrap()).unwrap();
+
+    let saved = read_devices(&path).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].device.name, "build");
+    assert_eq!(saved[0].device_id, Some(build_id));
+    assert_eq!(saved[1].device.name, "other");
+    assert_eq!(saved[1].device_id, None);
+    assert_eq!(saved_name(build_id).as_deref(), Some("build"));
+
+    // A later save from the current build keeps the recovered binding and
+    // restores it into devices.json as well.
+    save_to_path(&path, profile("third", "third-host", "cagents")).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        written["devices"][0]["device_id"],
+        serde_json::json!(build_id.to_string())
+    );
+    assert_eq!(read_devices(&path).unwrap()[0].device_id, Some(build_id));
+}
+
+#[test]
+fn conflicting_saved_device_ids_are_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let registry_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let sidecar_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    fs::write(
+        &path,
+        format!(r#"{{"devices":[{{"name":"build","host":"fw16","device_id":"{registry_id}"}}]}}"#),
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join(DEVICE_BINDINGS_FILE_NAME),
+        format!(r#"{{"bindings":{{"build":"{sidecar_id}"}}}}"#),
+    )
+    .unwrap();
+
+    let error = read_devices(&path).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains("conflicting saved IDs"),
+        "{error}"
+    );
+}
+
+#[test]
+fn device_bindings_store_enforces_safety_bounds_and_keeps_extensions() {
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let bindings = directory.path().join(DEVICE_BINDINGS_FILE_NAME);
+    let build_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    fs::write(
+        &path,
+        r#"{"devices":[{"name":"build","host":"fw16","carrier":null,"device_id":null,"null_meta":null}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        &bindings,
+        format!(r#"{{"future_bindings_field":{{"v":1}},"bindings":{{"build":"{build_id}"}}}}"#),
+    )
+    .unwrap();
+
+    let saved = read_devices(&path).unwrap();
+    assert!(saved[0].carrier.is_none());
+    assert_eq!(saved[0].device_id, Some(build_id));
+    save_to_path(&path, profile("other", "other-host", "cagents")).unwrap();
+    let written_registry: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        written_registry["devices"][0]["null_meta"],
+        serde_json::Value::Null
+    );
+    // Trigger a rewrite of device-bindings.json by binding "other" and verify
+    // both 0o600 permissions and preservation of unknown top-level metadata.
+    let other_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    {
+        let mut config = read_configuration(&path).unwrap();
+        config
+            .document
+            .devices
+            .iter_mut()
+            .find(|saved| saved.device.name == "other")
+            .unwrap()
+            .device_id = Some(other_id);
+        persist_binding(&path, &config).unwrap();
+    }
+    let written_bindings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&bindings).unwrap()).unwrap();
+    assert_eq!(
+        written_bindings["future_bindings_field"],
+        serde_json::json!({"v": 1})
+    );
+    assert_eq!(
+        written_bindings["bindings"]["other"],
+        serde_json::json!(other_id.to_string())
+    );
+
+    // Corrupt, duplicate-key, invalid-name, >64-entry, oversized, directory,
+    // dangling-symlink, and live-symlink bindings files fail closed.
+    let mode = fs::metadata(&bindings).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    fs::write(&bindings, b"{not json").unwrap();
+    assert!(read_devices(&path).is_err());
+
+    fs::write(
+        &bindings,
+        format!(r#"{{"bindings":{{"build":"{build_id}","build":"{other_id}"}}}}"#),
+    )
+    .unwrap();
+    assert!(
+        read_devices(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate device binding")
+    );
+
+    fs::write(
+        &bindings,
+        format!(r#"{{"bindings":{{"local":"{build_id}"}}}}"#),
+    )
+    .unwrap();
+    assert!(read_devices(&path).is_err());
+
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..=MAX_DEVICES)
+        .map(|i| (format!("d{i}"), serde_json::json!(build_id.to_string())))
+        .collect();
+    fs::write(
+        &bindings,
+        serde_json::to_vec(&serde_json::json!({ "bindings": too_many })).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        read_devices(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("64 devices")
+    );
+
+    let mut oversized = format!(r#"{{"bindings":{{"build":"{build_id}"}}}}"#).into_bytes();
+    oversized.resize(MAX_CONFIGURATION_BYTES + 1, b' ');
+    fs::write(&bindings, &oversized).unwrap();
+    assert!(
+        read_devices(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("64 KiB")
+    );
+
+    fs::remove_file(&bindings).unwrap();
+    fs::create_dir(&bindings).unwrap();
+    assert_eq!(
+        read_devices(&path).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    fs::remove_dir(&bindings).unwrap();
+    let missing_target = directory.path().join("missing-target.json");
+    symlink(&missing_target, &bindings).unwrap();
+    assert!(read_devices(&path).is_err());
+
+    fs::remove_file(&bindings).unwrap();
+    let target = directory.path().join("elsewhere.json");
+    fs::write(&target, r#"{"bindings":{}}"#).unwrap();
+    symlink(&target, &bindings).unwrap();
+    assert!(read_devices(&path).is_err());
+}
+
+#[test]
+fn device_save_covers_positional_entries_pruning_mirroring_and_tight_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let bindings = directory.path().join(DEVICE_BINDINGS_FILE_NAME);
+    let build_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+
+    // 4- and 5-element legacy positional entries parse carrier and device_id;
+    // trailing 6th element is rejected.
+    fs::write(
+        &path,
+        format!(
+            r#"{{"devices":[["build","fw16","cagents",{{"kind":"ssh"}},"{build_id}"],["other","h2","cagents",null]]}}"#
+        ),
+    )
+    .unwrap();
+    let saved = read_devices(&path).unwrap();
+    assert_eq!(
+        saved[0].carrier.as_deref().unwrap().get(),
+        r#"{"kind":"ssh"}"#
+    );
+    assert_eq!(saved[0].device_id, Some(build_id));
+    assert!(saved[1].carrier.is_none());
+    assert_eq!(saved[1].device_id, None);
+    fs::write(
+        &path,
+        format!(r#"{{"devices":[["build","fw16","cagents",null,"{build_id}","extra"]]}}"#),
+    )
+    .unwrap();
+    assert!(read_devices(&path).is_err());
+
+    // Re-saving an unchanged #7672-style profile mirrors its binding into
+    // device-bindings.json without modifying devices.json.
+    let raw =
+        format!(r#"{{"devices":[{{"name":"build","host":"fw16","device_id":"{build_id}"}}]}}"#);
+    fs::write(&path, &raw).unwrap();
+    assert!(!bindings.exists());
+    save_to_path(&path, profile("build", "fw16", "cagents")).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    assert!(bindings.exists());
+
+    // Removing a bound device from devices.json and saving another prunes the
+    // stale entry from device-bindings.json.
+    fs::write(&path, r#"{"devices":[]}"#).unwrap();
+    save_to_path(&path, profile("fresh", "h3", "cagents")).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&bindings).unwrap()).unwrap();
+    assert_eq!(stored["bindings"], serde_json::json!({}));
+
+    // Tight 64 KiB boundary: compact JSON at exact 65,536 bytes succeeds, and
+    // adding a device when restoring sidecar-only device_id would overflow 64 KiB
+    // still succeeds while retaining the binding in device-bindings.json.
+    let tight_dir = tempfile::tempdir().unwrap();
+    let tight_path = tight_dir.path().join("devices.json");
+    let tight_bindings = tight_dir.path().join(DEVICE_BINDINGS_FILE_NAME);
+    let tight_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    fs::write(
+        &tight_bindings,
+        format!(r#"{{"bindings":{{"a":"{tight_id}"}}}}"#),
+    )
+    .unwrap();
+    // Choose padding so compact JSON for [a, b] WITHOUT a's device_id is
+    // exactly MAX_CONFIGURATION_BYTES (65,536 bytes), while WITH a's device_id
+    // (or pretty-printed) it would exceed MAX_CONFIGURATION_BYTES.
+    let new_entry = profile("b", "hb", "cagents");
+    let probe = serde_json::json!({
+        "devices": [
+            {"name": "a", "host": "ha", "executable": "cagents", "pad": ""},
+            {"name": "b", "host": "hb", "executable": "cagents"}
+        ]
+    });
+    let base_len = serde_json::to_vec(&probe).unwrap().len();
+    let pad = "p".repeat(MAX_CONFIGURATION_BYTES - base_len);
+    fs::write(
+        &tight_path,
+        serde_json::to_vec(&serde_json::json!({
+            "devices": [
+                {"name": "a", "host": "ha", "executable": "cagents", "pad": pad}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    save_to_path(&tight_path, new_entry).unwrap();
+    let final_bytes = fs::read(&tight_path).unwrap();
+    assert_eq!(final_bytes.len(), MAX_CONFIGURATION_BYTES);
+    let reloaded = read_devices(&tight_path).unwrap();
+    assert_eq!(reloaded.len(), 2);
+    assert_eq!(reloaded[0].device.name, "a");
+    assert_eq!(reloaded[0].device_id, Some(tight_id));
+    assert_eq!(reloaded[1].device.name, "b");
+    assert_eq!(reloaded[1].device_id, None);
+    assert_eq!(saved_name(tight_id).as_deref(), Some("a"));
+}
+
+#[test]
+fn concurrent_saves_and_first_bind_preserve_profiles_bindings_and_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let build_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "top_meta": "keep",
+            "devices": [{
+                "name": "build",
+                "host": "fw16",
+                "executable": "cagents",
+                "profile_meta": {"k": 1}
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    const SAVERS: usize = 8;
+    let start = Arc::new(std::sync::Barrier::new(SAVERS + 1));
+    let mut workers = Vec::with_capacity(SAVERS + 1);
+    {
+        let path = path.clone();
+        let start = start.clone();
+        workers.push(thread::spawn(move || {
+            let binding = identity::Binding::new(path, None);
+            let build = profile("build", "fw16", "cagents");
+            start.wait();
+            binding.check(&build, Some(build_id)).unwrap();
+        }));
+    }
+    for index in 0..SAVERS {
+        let path = path.clone();
+        let start = start.clone();
+        workers.push(thread::spawn(move || {
+            start.wait();
+            save_to_path(&path, profile(&format!("s{index}"), "host", "cagents")).unwrap();
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    let saved = read_devices(&path).unwrap();
+    assert_eq!(saved.len(), SAVERS + 1);
+    let build = saved
+        .iter()
+        .find(|entry| entry.device.name == "build")
+        .unwrap();
+    assert_eq!(build.device_id, Some(build_id));
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["top_meta"], serde_json::json!("keep"));
+    let raw_build = raw["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "build")
+        .unwrap();
+    assert_eq!(raw_build["profile_meta"], serde_json::json!({"k": 1}));
+}
+
+#[test]
+fn symlinked_devices_json_shares_bindings_with_its_target() {
+    use std::os::unix::fs::symlink;
+    let target_dir = tempfile::tempdir().unwrap();
+    let link_dir = tempfile::tempdir().unwrap();
+    let target = target_dir.path().join("devices.json");
+    let link = link_dir.path().join("devices.json");
+    let id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    save_to_path(&target, profile("build", "fw16", "cagents")).unwrap();
+    symlink(&target, &link).unwrap();
+
+    let mut config = read_configuration(&link).unwrap();
+    config.document.devices[0].device_id = Some(id);
+    persist_binding(&configuration_target(&link).unwrap(), &config).unwrap();
+
+    assert!(target_dir.path().join(DEVICE_BINDINGS_FILE_NAME).exists());
+    assert!(!link_dir.path().join(DEVICE_BINDINGS_FILE_NAME).exists());
+    assert_eq!(read_devices(&target).unwrap()[0].device_id, Some(id));
+    assert_eq!(read_devices(&link).unwrap()[0].device_id, Some(id));
 }
 
 #[test]

@@ -96,6 +96,17 @@ fn earlier_rows<'a>(group: &str, steps: usize, open: Action) -> virtualized::Row
     )
 }
 
+/// The keyboard's stop on the line of the group keyed `key`.
+pub(super) fn group_line_id(target: Target, key: &str) -> widget::Id {
+    card_control_id(target.card, &format!("chat-group-{key}"))
+}
+
+/// The keyboard's stop on the line beneath the group keyed `key`'s newest
+/// rows that counts the rows it leaves out; see [`earlier_rows`].
+pub(super) fn earlier_line_id(target: Target, key: &str) -> widget::Id {
+    card_control_id(target.card, &format!("chat-group-earlier-{key}"))
+}
+
 /// `content` set on the timeline's left edge; see [`TIMELINE_EDGE`].
 pub(super) fn on_timeline_edge(content: Element<'static, Message>) -> Element<'static, Message> {
     widget::container(content)
@@ -936,6 +947,7 @@ impl Runtime {
         // Keep the header at the same tree path through repeated keyboard
         // toggles. Only the body is appended when the group opens.
         let mut content = vec![header];
+        let mut earlier_line = None;
         let rows = match body {
             StripBody::Closed => None,
             StripBody::Open => Some(steps(&self.strip_rows(turn))),
@@ -956,6 +968,7 @@ impl Runtime {
                         .count();
                     let open = Action::OpenTurn(target, key.to_owned());
                     rows.push(earlier_rows(key, steps, open));
+                    earlier_line = Some(earlier_line_id(target, key));
                 }
                 rows.extend(steps(shown));
                 Some(rows)
@@ -991,9 +1004,14 @@ impl Runtime {
         // Each nested row brings the air above it, so the strip has none of
         // its own: its rows are as far apart as any two rows of the
         // timeline, and so are its last row and the row after the strip.
-        widget::column::with_children(content)
-            .width(Length::Fill)
-            .into()
+        let strip = widget::column::with_children(content).width(Length::Fill);
+        // The line counting what the preview leaves out goes once the group
+        // opens on every row, or folds as the agent moves on. A reader whose
+        // keyboard was on it keeps their place on the group's line, which
+        // now says whether its rows show, rather than losing focus with it.
+        // A pointer press hands nothing on. The wrapper stays whatever the
+        // strip shows, so the header keeps its tree path.
+        crate::interaction::focus_fallback(strip, earlier_line, group_line_id(target, key))
     }
 
     /// One step: a summary line that discloses its own detail.

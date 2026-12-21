@@ -66,51 +66,295 @@ const DEFAULT_EXECUTABLE: &str = "cagents";
 fn default_executable() -> String {
     DEFAULT_EXECUTABLE.into()
 }
-#[derive(Default, Serialize, Deserialize)]
+
+const DEVICE_BINDINGS_FILE_NAME: &str = "device-bindings.json";
+
+#[derive(Debug, Default)]
 struct Devices {
-    #[serde(default)]
     devices: Vec<SavedDevice>,
+    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(from = "SavedDeviceFields")]
+#[derive(Debug)]
 struct SavedDevice {
-    #[serde(flatten)]
     device: Device,
     // The legacy fields still route the connection over SSH. Preserve any
     // explicit carrier on disk without assigning one to new profiles.
-    #[serde(skip_serializing_if = "Option::is_none")]
     carrier: Option<Box<serde_json::value::RawValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     device_id: Option<DeviceId>,
+    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+}
+
+#[derive(Debug, Default)]
+struct DeviceBindings {
+    bindings: BTreeMap<String, DeviceId>,
+    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+}
+
+impl Serialize for Devices {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1 + self.extra.len()))?;
+        map.serialize_entry("devices", &self.devices)?;
+        for (key, value) in &self.extra {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Devices {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DevicesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DevicesVisitor {
+            type Value = Devices;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a device registry object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut devices = None;
+                let mut extra = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "devices" {
+                        if devices.is_some() {
+                            return Err(serde::de::Error::duplicate_field("devices"));
+                        }
+                        devices = Some(map.next_value()?);
+                    } else {
+                        extra.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(Devices {
+                    devices: devices.unwrap_or_default(),
+                    extra,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DevicesVisitor)
+    }
+}
+
+impl Serialize for SavedDevice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = 3
+            + usize::from(self.carrier.is_some())
+            + usize::from(self.device_id.is_some())
+            + self.extra.len();
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("name", &self.device.name)?;
+        map.serialize_entry("host", &self.device.host)?;
+        map.serialize_entry("executable", &self.device.executable)?;
+        if let Some(carrier) = &self.carrier {
+            map.serialize_entry("carrier", carrier)?;
+        }
+        if let Some(device_id) = &self.device_id {
+            map.serialize_entry("device_id", device_id)?;
+        }
+        for (key, value) in &self.extra {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 // Accept the same field order for legacy positional entries as well as
-// allowing extra keys in object entries.
-#[derive(Deserialize)]
-#[serde(rename = "Device")]
-struct SavedDeviceFields {
-    name: String,
-    host: String,
-    #[serde(default = "default_executable")]
-    executable: String,
-    #[serde(default)]
-    carrier: Option<Box<serde_json::value::RawValue>>,
-    #[serde(default)]
-    device_id: Option<DeviceId>,
+// preserving extra keys in object entries.
+impl<'de> Deserialize<'de> for SavedDevice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SavedDeviceVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SavedDeviceVisitor {
+            type Value = SavedDevice;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a saved device object or legacy positional array")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let name = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let host = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let executable = seq.next_element()?.unwrap_or_else(default_executable);
+                let carrier = seq
+                    .next_element::<Option<Box<serde_json::value::RawValue>>>()?
+                    .flatten();
+                let device_id = seq.next_element::<Option<DeviceId>>()?.flatten();
+                Ok(SavedDevice {
+                    device: Device {
+                        name,
+                        host,
+                        executable,
+                    },
+                    carrier,
+                    device_id,
+                    extra: BTreeMap::new(),
+                })
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                let mut host = None;
+                let mut executable = None;
+                let mut carrier = None;
+                let mut device_id = None;
+                let mut extra = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "host" => {
+                            if host.is_some() {
+                                return Err(serde::de::Error::duplicate_field("host"));
+                            }
+                            host = Some(map.next_value()?);
+                        }
+                        "executable" => {
+                            if executable.is_some() {
+                                return Err(serde::de::Error::duplicate_field("executable"));
+                            }
+                            executable = Some(map.next_value()?);
+                        }
+                        "carrier" => {
+                            if carrier.is_some() {
+                                return Err(serde::de::Error::duplicate_field("carrier"));
+                            }
+                            carrier = Some(map.next_value()?);
+                        }
+                        "device_id" => {
+                            if device_id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("device_id"));
+                            }
+                            device_id = Some(map.next_value()?);
+                        }
+                        _ => {
+                            extra.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                let name = name.ok_or_else(|| serde::de::Error::missing_field("name"))?;
+                let host = host.ok_or_else(|| serde::de::Error::missing_field("host"))?;
+                let executable = executable.unwrap_or_else(default_executable);
+                Ok(SavedDevice {
+                    device: Device {
+                        name,
+                        host,
+                        executable,
+                    },
+                    carrier: carrier.flatten(),
+                    device_id: device_id.flatten(),
+                    extra,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(SavedDeviceVisitor)
+    }
 }
 
-impl From<SavedDeviceFields> for SavedDevice {
-    fn from(fields: SavedDeviceFields) -> Self {
-        Self {
-            device: Device {
-                name: fields.name,
-                host: fields.host,
-                executable: fields.executable,
-            },
-            carrier: fields.carrier,
-            device_id: fields.device_id,
+impl Serialize for DeviceBindings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1 + self.extra.len()))?;
+        map.serialize_entry("bindings", &self.bindings)?;
+        for (key, value) in &self.extra {
+            map.serialize_entry(key, value)?;
         }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceBindings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueBindings(BTreeMap<String, DeviceId>);
+
+        impl<'de> Deserialize<'de> for UniqueBindings {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct BindingsMapVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for BindingsMapVisitor {
+                    type Value = UniqueBindings;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a map of device names to device IDs")
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut bindings = BTreeMap::new();
+                        while let Some((name, id)) = map.next_entry::<String, DeviceId>()? {
+                            if bindings.insert(name.clone(), id).is_some() {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate device binding {name:?}"
+                                )));
+                            }
+                        }
+                        Ok(UniqueBindings(bindings))
+                    }
+                }
+
+                deserializer.deserialize_map(BindingsMapVisitor)
+            }
+        }
+
+        struct DeviceBindingsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DeviceBindingsVisitor {
+            type Value = DeviceBindings;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a device bindings object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut bindings = None;
+                let mut extra = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "bindings" {
+                        if bindings.is_some() {
+                            return Err(serde::de::Error::duplicate_field("bindings"));
+                        }
+                        bindings = Some(map.next_value::<UniqueBindings>()?.0);
+                    } else {
+                        extra.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(DeviceBindings {
+                    bindings: bindings.unwrap_or_default(),
+                    extra,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DeviceBindingsVisitor)
     }
 }
 
@@ -250,11 +494,17 @@ impl DeviceRegistry {
         if let Some(context) = self.remotes().get(name) {
             return Ok(DeviceEndpoint(Some(*context)));
         }
-        let saved = read_devices(&configuration)?
+        let loaded = read_configuration(&configuration)?;
+        let saved = loaded
+            .document
+            .devices
             .into_iter()
             .find(|saved| saved.device.name == name)
             .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
-        let binding = identity::Binding::new(configuration, saved.device_id);
+        let mirrored = saved.device_id.is_some()
+            && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
+        let binding =
+            identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
         let endpoint = self.insert(ConnectionContext::with_binding(saved.device, Some(binding)));
         crate::descriptor_limit::raise();
         Ok(endpoint)
@@ -840,6 +1090,22 @@ impl RemoteHandshake {
         }
     }
 
+    /// The saved device ID, consulting the saved configuration if this process
+    /// started before another process bound the profile.
+    pub fn refresh_expected_id(&self) -> Result<Option<DeviceId>, IdentityError> {
+        match &self.0 {
+            Owner::Entry { context, binding } => {
+                binding.refresh_expected(&context.device).map_err(|source| {
+                    IdentityError::Configuration {
+                        name: context.device.name.clone(),
+                        source,
+                    }
+                })
+            }
+            Owner::Unowned => Err(IdentityError::Unowned),
+        }
+    }
+
     /// Refuse a bridge no registry entry owns before anything is written to
     /// it, so the hello's proof and resume cursors never reach it.
     pub fn admit(&self) -> Result<(), IdentityError> {
@@ -869,6 +1135,24 @@ pub fn remote_handshake(stream: &UnixStream) -> Option<RemoteHandshake> {
     };
     let binding = context.binding.as_ref()?;
     Some(RemoteHandshake(Owner::Entry { context, binding }))
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn register_test_bridge(
+    configuration: PathBuf,
+    name: &str,
+    directory: PathBuf,
+) -> io::Result<DeviceEndpoint> {
+    let endpoint = REGISTRY.connect_saved_from(configuration, name)?;
+    if let Some(context) = endpoint.0 {
+        context
+            .directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(directory);
+    }
+    Ok(endpoint)
 }
 
 /// Whether `stream` connects through a device bridge, whichever device owns
@@ -942,6 +1226,12 @@ pub fn saved_name(id: DeviceId) -> Option<String> {
 const MAX_DEVICES: usize = 64;
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 
+struct LoadedConfiguration {
+    document: Devices,
+    bindings: DeviceBindings,
+    registry_device_ids: BTreeMap<String, DeviceId>,
+}
+
 fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
     Ok(read_devices(path)?
         .into_iter()
@@ -950,14 +1240,66 @@ fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
 }
 
 fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
+    Ok(read_configuration(path)?.document.devices)
+}
+
+fn bindings_path(configuration_target: &Path) -> io::Result<PathBuf> {
+    Ok(configuration_directory(configuration_target)?.join(DEVICE_BINDINGS_FILE_NAME))
+}
+
+fn read_bindings(path: &Path) -> io::Result<DeviceBindings> {
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let bytes = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|file| {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "device-bindings.json must be a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_CONFIGURATION_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+    match bytes {
+        Ok(bytes) => {
+            if bytes.len() > MAX_CONFIGURATION_BYTES {
+                return Err(io::Error::other("device-bindings.json exceeds 64 KiB"));
+            }
+            let bindings: DeviceBindings =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if bindings.bindings.len() > MAX_DEVICES {
+                return Err(io::Error::other(
+                    "device-bindings.json binds at most 64 devices",
+                ));
+            }
+            for name in bindings.bindings.keys() {
+                validate_name(name)?;
+            }
+            Ok(bindings)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DeviceBindings::default()),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_configuration(path: &Path) -> io::Result<LoadedConfiguration> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    // Resolve symlinks once so `devices.json` and `device-bindings.json` are
+    // read from the same target directory. `canonicalize` inspects metadata
+    // without opening FIFOs, preserving nonblocking FIFO rejection below.
+    let target = configuration_target(path)?;
     // A configuration source must be a regular file. Open nonblocking before
     // checking the descriptor so a FIFO cannot wait for a writer; ordinary
     // symlinks to regular configurations retain their existing behavior.
     let bytes = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
+        .open(&target)
         .and_then(|file| {
             if !file.metadata()?.is_file() {
                 return Err(io::Error::new(
@@ -970,32 +1312,62 @@ fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
                 .read_to_end(&mut bytes)?;
             Ok(bytes)
         });
-    match bytes {
+    let mut document = match bytes {
         Ok(bytes) => {
             if bytes.len() > MAX_CONFIGURATION_BYTES {
                 return Err(io::Error::other("devices.json exceeds 64 KiB"));
             }
-            let config: Devices = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if config.devices.len() > MAX_DEVICES {
+            let document: Devices = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if document.devices.len() > MAX_DEVICES {
                 return Err(io::Error::other("configure at most 64 devices"));
             }
-            for saved in &config.devices {
+            for saved in &document.devices {
                 validate(&saved.device)?;
             }
             let mut names = std::collections::HashSet::new();
-            if config
+            if document
                 .devices
                 .iter()
                 .any(|saved| !names.insert(&saved.device.name))
             {
                 return Err(io::Error::other("duplicate device name"));
             }
-            remember_names(&config.devices);
-            Ok(config.devices)
+            document
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Devices::default(),
+        Err(error) => return Err(error),
+    };
+    let bindings = read_bindings(&bindings_path(&target)?)?;
+    let mut registry_device_ids = BTreeMap::new();
+    for saved in &mut document.devices {
+        if let Some(id) = saved.device_id {
+            registry_device_ids.insert(saved.device.name.clone(), id);
+        }
+        match (
+            saved.device_id,
+            bindings.bindings.get(&saved.device.name).copied(),
+        ) {
+            (Some(in_registry), Some(in_bindings)) if in_registry != in_bindings => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "device {:?} has conflicting saved IDs ({in_registry} in devices.json, {in_bindings} in {DEVICE_BINDINGS_FILE_NAME})",
+                        saved.device.name,
+                    ),
+                ));
+            }
+            (None, Some(in_bindings)) => {
+                saved.device_id = Some(in_bindings);
+            }
+            _ => {}
+        }
     }
+    remember_names(&document.devices);
+    Ok(LoadedConfiguration {
+        document,
+        bindings,
+        registry_device_ids,
+    })
 }
 /// Whether `name` can name a saved device.
 pub fn validate_name(name: &str) -> io::Result<()> {
@@ -1035,7 +1407,10 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
         return Ok(());
     };
     let configuration = configuration_path()?;
-    let saved = read_devices(&configuration)?
+    let loaded = read_configuration(&configuration)?;
+    let saved = loaded
+        .document
+        .devices
         .into_iter()
         .find(|saved| saved.device.name == name)
         .ok_or_else(|| {
@@ -1047,7 +1422,9 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
     // Before the selection itself, so nothing that sees it still finds this
     // process acting for the local computer.
     crate::device_selection::select_remote();
-    let binding = identity::Binding::new(configuration, saved.device_id);
+    let mirrored = saved.device_id.is_some()
+        && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
+    let binding = identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
     REGISTRY.select_primary(ConnectionContext::with_binding(saved.device, Some(binding)))?;
     // Every daemon connection is now an SSH stream costing about ten
     // descriptors. At the customary soft limit, a window holding its cards
@@ -2579,19 +2956,135 @@ fn lock_configuration(path: &Path) -> io::Result<crate::instance::OwnedLock> {
     crate::instance::owned_lock(&directory.join("devices.json.lock"), libc::LOCK_EX)
 }
 
+fn synced_bindings(config: &LoadedConfiguration) -> DeviceBindings {
+    let mut bindings = BTreeMap::new();
+    for saved in &config.document.devices {
+        if let Some(id) = saved.device_id {
+            bindings.insert(saved.device.name.clone(), id);
+        }
+    }
+    DeviceBindings {
+        bindings,
+        extra: config.bindings.extra.clone(),
+    }
+}
+
+fn encode_devices_within_limit(document: &Devices) -> io::Result<Option<Vec<u8>>> {
+    let mut pretty = serde_json::to_vec_pretty(document).map_err(io::Error::other)?;
+    pretty.push(b'\n');
+    if pretty.len() <= MAX_CONFIGURATION_BYTES {
+        return Ok(Some(pretty));
+    }
+    let mut compact = serde_json::to_vec(document).map_err(io::Error::other)?;
+    if compact.len() < MAX_CONFIGURATION_BYTES {
+        compact.push(b'\n');
+    }
+    if compact.len() <= MAX_CONFIGURATION_BYTES {
+        return Ok(Some(compact));
+    }
+    Ok(None)
+}
+
+fn encode_bindings_within_limit(bindings: &DeviceBindings) -> io::Result<Vec<u8>> {
+    let mut pretty = serde_json::to_vec_pretty(bindings).map_err(io::Error::other)?;
+    pretty.push(b'\n');
+    if pretty.len() <= MAX_CONFIGURATION_BYTES {
+        return Ok(pretty);
+    }
+    let mut compact = serde_json::to_vec(bindings).map_err(io::Error::other)?;
+    if compact.len() < MAX_CONFIGURATION_BYTES {
+        compact.push(b'\n');
+    }
+    if compact.len() <= MAX_CONFIGURATION_BYTES {
+        return Ok(compact);
+    }
+    Err(io::Error::other("device-bindings.json exceeds 64 KiB"))
+}
+
+fn pending_bindings_bytes(config: &LoadedConfiguration) -> io::Result<Option<Vec<u8>>> {
+    let next_bindings = synced_bindings(config);
+    if next_bindings.bindings == config.bindings.bindings {
+        return Ok(None);
+    }
+    encode_bindings_within_limit(&next_bindings).map(Some)
+}
+
+fn write_atomic(directory: &Path, path: &Path, prefix: &str, bytes: &[u8]) -> io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let temporary = directory.join(format!("{prefix}-{}.json", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::File::open(directory)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+/// Syncs `device-bindings.json` to match `config.document.devices` while the
+/// caller holds the configuration lock. Leaves `devices.json` untouched.
+fn sync_bindings_file(target: &Path, config: &LoadedConfiguration) -> io::Result<()> {
+    let Some(bytes) = pending_bindings_bytes(config)? else {
+        return Ok(());
+    };
+    let directory = configuration_directory(target)?;
+    write_atomic(
+        directory,
+        &bindings_path(target)?,
+        ".device-bindings",
+        &bytes,
+    )
+}
+
+/// Persists a newly bound device ID while the caller holds the configuration
+/// lock. Always records the binding in `device-bindings.json` (which older
+/// builds never overwrite) and also updates `devices.json` when it still fits
+/// within the 64 KiB registry limit.
+fn persist_binding(target: &Path, config: &LoadedConfiguration) -> io::Result<()> {
+    let directory = configuration_directory(target)?;
+    let next_bindings = synced_bindings(config);
+    let binding_bytes = encode_bindings_within_limit(&next_bindings)?;
+    write_atomic(
+        directory,
+        &bindings_path(target)?,
+        ".device-bindings",
+        &binding_bytes,
+    )?;
+    remember_names(&config.document.devices);
+    if let Some(registry_bytes) = encode_devices_within_limit(&config.document)? {
+        write_atomic(directory, target, ".devices", &registry_bytes)?;
+    } else {
+        tracing::info!(
+            path = %target.display(),
+            "kept devices.json unchanged at the 64 KiB limit; saved binding in {DEVICE_BINDINGS_FILE_NAME}"
+        );
+    }
+    Ok(())
+}
+
 fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
     validate(&device)?;
     let target = configuration_target(path)?;
     let path = target.as_path();
     // Other processes can save or bind profiles at the same time.
     let _lock = lock_configuration(path)?;
-    let mut devices = read_devices(path)?;
-    if let Some(existing) = devices
+    let mut config = read_configuration(path)?;
+    if let Some(existing) = config
+        .document
+        .devices
         .iter()
         .find(|saved| saved.device.name == device.name)
     {
         return if existing.device == device {
-            Ok(())
+            sync_bindings_file(path, &config)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -2599,50 +3092,101 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
             ))
         };
     }
-    devices.push(SavedDevice {
+    config.document.devices.push(SavedDevice {
         device,
         carrier: None,
         device_id: None,
+        extra: BTreeMap::new(),
     });
-    devices.sort_by(|a, b| a.device.name.cmp(&b.device.name));
-    if devices.len() > MAX_DEVICES {
+    config
+        .document
+        .devices
+        .sort_by(|a, b| a.device.name.cmp(&b.device.name));
+    if config.document.devices.len() > MAX_DEVICES {
         return Err(io::Error::other(
             "cagents keeps at most 64 devices; remove one from devices.json before adding another.",
         ));
     }
-    write_devices(path, devices)
+    let binding_bytes = pending_bindings_bytes(&config)?;
+    let registry_bytes = match encode_devices_within_limit(&config.document)? {
+        Some(bytes) => bytes,
+        None => {
+            // If every binding is already persisted in `device-bindings.json`,
+            // avoid letting newly restored `device_id` fields push an already
+            // tight `devices.json` over 64 KiB.
+            let mut restored_ids = Vec::new();
+            for (index, saved) in config.document.devices.iter_mut().enumerate() {
+                if let Some(id) = saved.device_id
+                    && !config.registry_device_ids.contains_key(&saved.device.name)
+                {
+                    saved.device_id = None;
+                    restored_ids.push((index, id));
+                }
+            }
+            let compact = if !restored_ids.is_empty() {
+                encode_devices_within_limit(&config.document)?
+            } else {
+                None
+            };
+            for (index, id) in restored_ids {
+                config.document.devices[index].device_id = Some(id);
+            }
+            if let Some(bytes) = compact {
+                bytes
+            } else {
+                return Err(io::Error::other(
+                    "Saving this device would make devices.json larger than 64 KiB. Use a shorter SSH host or executable path.",
+                ));
+            }
+        }
+    };
+    let directory = configuration_directory(path)?;
+    if let Some(bytes) = binding_bytes {
+        write_atomic(directory, &bindings_path(path)?, ".device-bindings", &bytes)?;
+    }
+    write_atomic(directory, path, ".devices", &registry_bytes)?;
+    // Published: what this process names its devices by follows.
+    remember_names(&config.document.devices);
+    Ok(())
 }
 
 /// Publishes a complete profile update while the caller holds the configuration lock.
+#[cfg(test)]
 fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let target = configuration_target(path)?;
+    let path = target.as_path();
     let directory = configuration_directory(path)?;
-    let document = Devices { devices };
-    let mut bytes = serde_json::to_vec_pretty(&document).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_CONFIGURATION_BYTES {
+    let document = Devices {
+        devices,
+        extra: BTreeMap::new(),
+    };
+    let Some(bytes) = encode_devices_within_limit(&document)? else {
         return Err(io::Error::other(
             "Saving this device would make devices.json larger than 64 KiB. Use a shorter SSH host or executable path.",
         ));
+    };
+    let mut bindings = BTreeMap::new();
+    for saved in &document.devices {
+        if let Some(id) = saved.device_id {
+            bindings.insert(saved.device.name.clone(), id);
+        }
     }
-    let temporary = directory.join(format!(".devices-{}.json", uuid::Uuid::new_v4().simple()));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        // Published: what this process names its devices by follows.
-        remember_names(&document.devices);
-        fs::File::open(directory)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
+    if !bindings.is_empty() {
+        let binding_bytes = encode_bindings_within_limit(&DeviceBindings {
+            bindings,
+            extra: BTreeMap::new(),
+        })?;
+        write_atomic(
+            directory,
+            &bindings_path(path)?,
+            ".device-bindings",
+            &binding_bytes,
+        )?;
     }
-    result
+    write_atomic(directory, path, ".devices", &bytes)?;
+    // Published: what this process names its devices by follows.
+    remember_names(&document.devices);
+    Ok(())
 }
 
 #[cfg(test)]

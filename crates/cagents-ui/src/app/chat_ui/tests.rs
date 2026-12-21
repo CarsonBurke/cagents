@@ -8245,7 +8245,7 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     assert_eq!(
         runtime.composer_note(),
         Some(
-            "Sending would move this conversation to another account, but it can't move while background work is still going. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from its tab in the conversation, then send again."
+            "Sending would move this conversation to another account, but it can't move while background work is still going. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from the inspector's Agents section, then send again."
         )
     );
     assert_eq!(runtime.composer.text().trim(), "Keep this message");
@@ -16946,7 +16946,8 @@ fn pull_request_read(account: &str, at_unix_ms: u64) -> Option<crate::work::Read
 #[test]
 fn every_surface_shows_the_newest_read_of_a_pull_request_whoever_made_it() {
     use crate::sidebar::WorktreePullRequestState::{Closed, Merged, Open};
-    let me = |at| pull_request_read("me", at);
+    let base = unix_ms().saturating_sub(10_000);
+    let me = |offset| pull_request_read("me", base + offset);
     let mut window = PullRequestSurfaces::new();
     // The daemon is behind: the window's poll has seen the merge.
     window.poll("OPEN", 1, me(1_000));
@@ -16984,20 +16985,20 @@ fn a_link_drops_a_state_its_polls_stopped_confirming() {
     use crate::sidebar::WorktreePullRequestState::{Merged, Open};
     const HOUR: u64 = 60 * 60 * 1000;
     for (state, shown, kept) in [("OPEN", Open, None), ("MERGED", Merged, Some(Merged))] {
+        let now = unix_ms();
         let mut window = PullRequestSurfaces::new();
-        window.poll(state, 1, pull_request_read("me", 1_000));
+        window.poll(state, 1, pull_request_read("me", now - 1_000));
         assert_eq!(window.shown()[0], Some(shown));
         assert!(window.app.refresh_ui.labels_lapse_at.is_some());
-        // The polls since failed or never ran, and nothing else read it.
-        let project = window.project;
-        window
-            .app
-            .refresh_ui
-            .set_listed(project, unix_ms().saturating_sub(HOUR));
-        assert_eq!(window.shown()[0], kept);
-        // A poll that answers, with nothing new, confirms it again.
-        window.poll(state, 1, pull_request_read("me", 1_000));
-        assert_eq!(window.shown()[0], Some(shown));
+
+        // When the only poll was an hour ago and nothing else confirmed it
+        // since, the link drops an unconfirmed state and recovers once a
+        // newer poll answers with nothing new.
+        let mut lapsed = PullRequestSurfaces::new();
+        lapsed.poll(state, 1, pull_request_read("me", now.saturating_sub(HOUR)));
+        assert_eq!(lapsed.shown()[0], kept);
+        lapsed.poll(state, 1, pull_request_read("me", now));
+        assert_eq!(lapsed.shown()[0], Some(shown));
     }
 }
 
@@ -30165,8 +30166,14 @@ fn a_message_naming_several_skills_is_sent_as_one_message() {
     );
 }
 
-/// A focused terminal whose Codex is running, as Switch finds it.
+/// A focused terminal whose Codex is running as the CLI view of a served
+/// thread, as Switch finds it.
 fn live_codex_terminal_app() -> (Cagents, CardId) {
+    live_codex_app(&["resume", KNOWN_THREAD, "--remote", "unix://"])
+}
+
+/// A focused terminal running Codex with `arguments`.
+fn live_codex_app(arguments: &[&str]) -> (Cagents, CardId) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let mut card = crate::app::tests::terminal_card_state();
     let id = card.id;
@@ -30174,6 +30181,7 @@ fn live_codex_terminal_app() -> (Cagents, CardId) {
         unreachable!()
     };
     terminal.launch.program = "codex".into();
+    terminal.launch.arguments = arguments.iter().map(|&argument| argument.into()).collect();
     terminal.continuity = TerminalContinuity::Live {
         host_session_id: crate::model::HostSessionId::new("host"),
         boot_id: crate::model::BootId::new("boot"),
@@ -30186,6 +30194,54 @@ fn live_codex_terminal_app() -> (Cagents, CardId) {
     });
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     (app, id)
+}
+
+/// #7759: Codex run in a terminal on its own keeps its conversation inside
+/// its process, so the switch can't work. It was offered anyway and failed
+/// in internal terms. Now it stays in view, unavailable, saying in plain
+/// words how to continue the conversation in chat; nothing is asked of the
+/// daemon. A CLI view of a served thread still switches, in either spelling
+/// of `--remote`, and so does a stopped Codex terminal, into a new chat.
+#[test]
+fn a_codex_running_on_its_own_says_how_to_continue_in_chat() {
+    for arguments in [&[][..], &["resume", KNOWN_THREAD], &["--model", "gpt-5"]] {
+        let (mut app, id) = live_codex_app(arguments);
+        assert!(app.chat_switch_available(id), "the switch stays in view");
+        assert!(!app.chat_switch_ready(id));
+        assert_eq!(
+            app.chat_switch_blocker(id).as_deref(),
+            Some(CODEX_TERMINAL_KEEPS_CONVERSATION)
+        );
+        let before = app.card_state(id).unwrap().clone();
+        let _ = app.update(Message::ChatUi(Action::Switch(id)));
+        assert!(
+            !app.chat_start_pending(id),
+            "nothing is asked of the daemon"
+        );
+        assert_eq!(app.card_state(id).unwrap(), &before);
+        assert_eq!(errors(&app), [CODEX_TERMINAL_KEEPS_CONVERSATION]);
+
+        let card = app.card_state_mut(id).unwrap();
+        let CardKind::Terminal(terminal) = &mut card.kind else {
+            unreachable!()
+        };
+        terminal.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: terminal.launch.clone(),
+            last_exit: None,
+        };
+        assert_eq!(
+            app.chat_switch_blocker(id),
+            None,
+            "a stopped Codex opens a new chat"
+        );
+    }
+    for remote in [
+        &["--remote", "unix://"][..],
+        &["--remote=unix:///run/codex.sock"],
+    ] {
+        let (app, id) = live_codex_app(remote);
+        assert_eq!(app.chat_switch_blocker(id), None);
+    }
 }
 
 #[test]
@@ -36582,7 +36638,9 @@ fn an_applied_chat_close_retries_its_acknowledgement_after_window_exit() {
     assert!(app.durable.stopping_chats.is_empty());
     assert_eq!(
         app.durable.pending_chat_close_acknowledgements,
-        [receipt].into()
+        [(receipt, crate::device::DeviceKey::Primary)]
+            .into_iter()
+            .collect()
     );
     app.session
         .as_ref()
@@ -36602,23 +36660,41 @@ fn an_applied_chat_close_retries_its_acknowledgement_after_window_exit() {
     next.session = Some(writer);
     let retry = next.resume_stopping_chats();
     assert!(retry.units() > 0);
-    assert!(next.chat_ui.chat_close_acknowledgements_pending);
+    assert!(
+        next.chat_ui
+            .chat_close_acknowledgements_pending
+            .get(&crate::device::DeviceKey::Primary)
+            .is_some_and(|state| state.in_flight)
+    );
     assert!(!next.chat_ui.closing_in_background());
     assert!(!next.has_close_failure_notices());
 
     let _ = next.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+        device: crate::device::DeviceKey::Primary,
         attempted: [receipt].into(),
         acknowledged: Vec::new(),
         retry: true,
     }));
     assert_eq!(
         next.durable.pending_chat_close_acknowledgements,
-        [receipt].into()
+        [(receipt, crate::device::DeviceKey::Primary)]
+            .into_iter()
+            .collect()
     );
-    let retry = next.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements));
+    let generation = next
+        .chat_ui
+        .chat_close_acknowledgements_pending
+        .get(&crate::device::DeviceKey::Primary)
+        .and_then(|state| state.retry_generation)
+        .expect("a retry timer is due");
+    let retry = next.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements(
+        crate::device::DeviceKey::Primary,
+        generation,
+    )));
     assert!(retry.units() > 0);
 
     let _ = next.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+        device: crate::device::DeviceKey::Primary,
         attempted: [receipt].into(),
         acknowledged: vec![receipt],
         retry: false,
@@ -39285,8 +39361,471 @@ fn a_connected_device_other_than_the_primary_is_refused() {
                 images_elsewhere("this computer"),
                 "This image is on this computer, so this window can't show it yet."
             );
+
+            // A draft carrying attachments on this computer in a device window
+            // also refuses to send them and names this computer.
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.replace_draft(text_editor::Content::with_text("Check this file"));
+            runtime.replace_attachments(vec![Attachment::file("/fixture/local.txt")]);
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle());
+            assert_eq!(runtime.composer.text(), "Check this file");
+            assert_eq!(
+                runtime.attachments,
+                [Attachment::file("/fixture/local.txt")]
+            );
+            assert_eq!(
+                runtime.composer_note(),
+                Some(
+                    "This window can't send attachments to a conversation on this computer yet. Remove them to send. Your message is kept."
+                )
+            );
         },
     );
+}
+
+/// Moving a pane off the primary while its draft holds primary-staged
+/// attachments refuses to send them, keeps the draft, and lets the user send
+/// once the attachments are removed or the pane returns to the primary.
+#[test]
+fn draft_with_attachments_moved_off_primary_is_refused_until_removed_or_returned() {
+    chat::attachment_assets::with_test_image(|image| {
+        let studio = crate::app::device_keys::studio();
+        let expected = crate::app::device_refusals::send_attachments_elsewhere_notice(studio);
+        let file = Attachment::file("/fixture/notes.txt");
+        let (mut app, card, target) = live_app(Some("move-with-draft"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("Review these"));
+        runtime.replace_attachments(vec![file.clone(), image.clone()]);
+        assert_eq!(app.composer_send_refusal(target), None);
+
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        assert_eq!(
+            app.composer_send_refusal(target).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // Sending while idle is refused, keeps draft + attachments, and records
+        // the refusal reason.
+        assert_send_refusal(
+            target,
+            SendRefusal::AttachmentsElsewhere,
+            "Review these",
+            || {
+                drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            },
+        );
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups.is_empty());
+        assert_eq!(runtime.composer.text(), "Review these");
+        assert_eq!(runtime.attachments, [file.clone(), image.clone()]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // Queueing while a turn is busy is refused before holding a follow-up.
+        let handle = runtime.handle().unwrap().clone();
+        republish(&handle, |snapshot| snapshot.busy = true);
+        app.chat_runtime_mut(target).unwrap().refresh();
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups.is_empty());
+        assert_eq!(runtime.composer.text(), "Review these");
+        assert_eq!(runtime.attachments, [file.clone(), image.clone()]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // An attachment-only draft (no text) is refused with the same notice.
+        republish(&handle, |snapshot| snapshot.busy = false);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.refresh();
+        runtime.replace_draft(text_editor::Content::new());
+        runtime.replace_attachments(vec![file.clone()]);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.attachments, [file.clone()]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // Returning to the primary clears the refusal and lets the draft send.
+        crate::app::device_keys::place_card_on(&mut app, card, crate::device::DeviceKey::Primary);
+        assert_eq!(app.composer_send_refusal(target), None);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+        settle(&mut app, card, Ok(()));
+        republish(&handle, |snapshot| snapshot.turn_generation += 1);
+        app.chat_runtime_mut(target).unwrap().refresh();
+
+        // Removing the attachments off the primary also lets the text send.
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("Just the text"));
+        runtime.replace_attachments(vec![file]);
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key)));
+        assert!(chat_runtime(&app, card).attachments.is_empty());
+        assert_eq!(app.composer_send_refusal(target), None);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    });
+}
+
+/// Recalling an earlier message with attachments, a recoverable OMP refusal
+/// with attachments, or borrowing a draft's file during recall all refuse to
+/// send while the pane is off the primary, keeping both the recalled message
+/// and the parked draft intact.
+#[test]
+fn recalling_history_with_attachments_off_primary_is_refused_and_keeps_draft() {
+    chat::attachment_assets::with_test_image(|image| {
+        let studio = crate::app::device_keys::studio();
+        let expected = crate::app::device_refusals::send_attachments_elsewhere_notice(studio);
+        let file = Attachment::file("/fixture/borrowed.txt");
+
+        // 1. Recalling a previously sent message carrying an image.
+        let (mut app, card, target) = live_app(Some("recall-image"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.remember_with_attachments("Earlier with image".into(), vec![image.clone()]);
+        runtime.replace_draft(text_editor::Content::with_text("Parked draft"));
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Earlier with image");
+        assert_eq!(runtime.attachments, [image.clone()]);
+
+        assert_send_refusal(
+            target,
+            SendRefusal::AttachmentsElsewhere,
+            "Earlier with image",
+            || {
+                drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            },
+        );
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer.text(), "Earlier with image");
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert_eq!(runtime.unsent_text(), "Parked draft");
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // Stepping forward restores the parked draft, which sends without attachments.
+        drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Parked draft");
+        assert!(runtime.attachments.is_empty());
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+        settle(&mut app, card, Ok(()));
+
+        // 2. Recalling a text-only prompt while the parked draft holds a file
+        // borrows that file, which is refused on send.
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.remember_with_attachments("Text only prompt".into(), Vec::new());
+        runtime.replace_draft(text_editor::Content::with_text("Draft with file"));
+        runtime.replace_attachments(vec![file.clone()]);
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        assert_eq!(chat_runtime(&app, card).composer.text(), "Text only prompt");
+        assert_eq!(chat_runtime(&app, card).attachments, [file.clone()]);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.attachments, [file]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // 3. Recalling a recoverable OMP refused prompt with attachments.
+        let (mut app, card, target) = live_app_for(Provider::Omp, Some(KNOWN_THREAD));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("Newer draft"));
+        runtime.show_refused_prompt("Refused with image".into(), vec![image.clone()]);
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.history.recalling_recoverable());
+        assert_eq!(runtime.composer.text(), "Refused with image");
+        assert_eq!(runtime.attachments, [image]);
+        assert_eq!(runtime.unsent_text(), "Newer draft");
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+    });
+}
+
+/// Taking back a local follow-up, provider-queued message, or failed sent
+/// message carrying attachments into a pane off the primary refuses to resend
+/// those attachments and keeps the draft.
+#[test]
+fn taking_back_queued_or_sent_message_with_attachments_off_primary_is_refused() {
+    chat::attachment_assets::with_test_image(|image| {
+        let studio = crate::app::device_keys::studio();
+        let expected = crate::app::device_refusals::send_attachments_elsewhere_notice(studio);
+        let file = Attachment::file("/fixture/queued.txt");
+
+        // 1. Local held follow-up taken back into the composer.
+        let (mut app, card, target) = live_app(Some("take-back-local"));
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .followups
+            .push(followup(1, "Queued locally", &["/fixture/queued.txt"]));
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+
+        drop(app.handle_chat_ui(Action::TakeBackQueued(target, Some(QueueEntry::Local(1)))));
+        assert_eq!(chat_runtime(&app, card).composer.text(), "Queued locally");
+        assert_eq!(chat_runtime(&app, card).attachments, [file.clone()]);
+
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer.text(), "Queued locally");
+        assert_eq!(runtime.attachments, [file]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // 2. Provider-queued message taken back into the composer.
+        let (mut app, card, target) = live_app(Some("take-back-provider"));
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.take_back("Queued at provider", vec![image.clone()], PromptMode::Queue);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer.text(), "Queued at provider");
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // 3. Sent message returned to the composer after failure/withdrawal.
+        let (mut app, card, target) = live_app(Some("take-back-sent"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let outgoing = commands::Outgoing::new(
+            "Returned message".into(),
+            vec![image.clone()],
+            PromptMode::Send,
+            &runtime.snapshot,
+        );
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .restore_outgoing(vec![outgoing]);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer.text(), "Returned message");
+        assert_eq!(runtime.attachments, [image]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+    });
+}
+
+/// Undoing a composer edit that removed a file or inline image restores that
+/// attachment; sending it from a pane off the primary is refused until the
+/// removal is redone or the attachment is removed again.
+#[test]
+fn undoing_attachment_removal_off_primary_is_refused_until_redone() {
+    chat::attachment_assets::with_test_image(|image| {
+        let studio = crate::app::device_keys::studio();
+        let expected = crate::app::device_refusals::send_attachments_elsewhere_notice(studio);
+        let token = image.reference.as_ref().unwrap().token();
+        let text = format!("Inspect {token}");
+
+        let (mut app, card, target) = live_app(Some("undo-attachment"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(&text));
+        runtime.replace_attachments(vec![image.clone()]);
+
+        // Remove the inline image as an undoable composer edit, then move off primary.
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key)));
+        assert!(chat_runtime(&app, card).attachments.is_empty());
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        assert_eq!(app.composer_send_refusal(target), None);
+
+        // Undo restores the image and its token; sending is now refused.
+        drop(app.handle_chat_ui(Action::ComposerUndo(target, false)));
+        assert_eq!(chat_runtime(&app, card).attachments, [image.clone()]);
+        assert_eq!(chat_runtime(&app, card).composer.text(), text);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.attachments, [image]);
+        assert_eq!(runtime.composer_note(), Some(expected.as_str()));
+
+        // Redo removes it again and lets the remaining text send.
+        drop(app.handle_chat_ui(Action::ComposerUndo(target, true)));
+        assert!(chat_runtime(&app, card).attachments.is_empty());
+        assert_eq!(app.composer_send_refusal(target), None);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    });
+}
+
+/// Held follow-ups, queued waiting commands, and unconfirmed retries carrying
+/// primary-staged attachments do not send once their pane moves off the primary.
+#[test]
+fn queued_followups_waiting_commands_and_unconfirmed_retries_off_primary_do_not_send() {
+    chat::attachment_assets::with_test_image(|image| {
+        let studio = crate::app::device_keys::studio();
+        let expected_send = crate::app::device_refusals::send_attachments_elsewhere_notice(studio);
+        let expected_reason = crate::app::device_refusals::attachments_elsewhere_reason(studio);
+
+        // 1. Held follow-up carrying attachments stays held with a standing note
+        // off the primary, and dispatches once the pane returns to the primary.
+        let (mut app, card, target) = live_app(Some("held-followup-elsewhere"));
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .followups
+            .push(followup(1, "Waiting followup", &["/fixture/waiting.txt"]));
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+
+        drop(app.dispatch_queued(target));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(
+                "Your waiting message can't be sent. This window can't send attachments to a conversation on studio yet. Take it back to change it."
+            )
+        );
+        // Reconciling back to the primary clears the stale device note even if
+        // a turn is busy, and dispatches once idle.
+        drop(app.reconcile_chat_file_devices());
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        republish(&handle, |snapshot| snapshot.busy = true);
+        app.chat_runtime_mut(target).unwrap().refresh();
+        crate::app::device_keys::place_card_on(&mut app, card, crate::device::DeviceKey::Primary);
+        drop(app.reconcile_chat_file_devices());
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        assert!(chat_runtime(&app, card).commands.is_idle());
+
+        republish(&handle, |snapshot| snapshot.busy = false);
+        app.chat_runtime_mut(target).unwrap().refresh();
+        drop(app.dispatch_queued(target));
+        assert!(
+            chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .is_some_and(|pending| pending.followups == [1])
+        );
+        settle(&mut app, card, Ok(()));
+
+        // 2. A prompt with attachments already waiting behind an in-flight
+        // command is withdrawn back to the composer when the pane moves off
+        // the primary, while non-prompt commands behind it still dispatch.
+        let (mut app, card, target) = live_app(Some("waiting-command-elsewhere"));
+        drop(app.chat_send(
+            target,
+            Command::SetModel {
+                model: "first".into(),
+                reasoning: None,
+            },
+            false,
+        ));
+        let first_id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("Queued behind model"));
+        runtime.replace_attachments(vec![image.clone()]);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        drop(app.chat_send(
+            target,
+            Command::SetModel {
+                model: "second".into(),
+                reasoning: None,
+            },
+            false,
+        ));
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 2);
+
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        drop(app.handle_chat_ui(Action::CommandFinished(target, first_id, Ok(()))));
+
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Queued behind model");
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert_eq!(runtime.composer_note(), Some(expected_send.as_str()));
+        assert!(matches!(
+            runtime.commands.in_flight().and_then(|pending| pending.choice.as_ref()),
+            Some(commands::Choice::Model { model, .. }) if model == "second"
+        ));
+
+        // 3. A prompt with attachments waiting behind a settling turn cannot
+        // be popped and sent when a later non-attachment command is enqueued
+        // after the pane moved off the primary.
+        let (mut app, card, target) = live_app(Some("waiting-behind-turn-elsewhere"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text("First turn"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        settle(&mut app, card, Ok(()));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        republish(&handle, |snapshot| {
+            snapshot.capabilities.queue = true;
+            snapshot.busy = true;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.refresh();
+        assert!(runtime.commands.turn_coming(&runtime.snapshot));
+        runtime.replace_draft(text_editor::Content::with_text(
+            "Queued behind settling turn",
+        ));
+        runtime.replace_attachments(vec![image.clone()]);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+        republish(&handle, |snapshot| {
+            snapshot.turn_generation += 1;
+            snapshot.busy = false;
+        });
+        app.chat_runtime_mut(target).unwrap().refresh();
+        assert!(
+            !chat_runtime(&app, card)
+                .commands
+                .turn_coming(&chat_runtime(&app, card).snapshot)
+        );
+        // Enqueuing a non-attachment command must withdraw the blocked prompt
+        // instead of popping and sending it.
+        drop(app.chat_send(
+            target,
+            Command::SetModel {
+                model: "after-move".into(),
+                reasoning: None,
+            },
+            false,
+        ));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Queued behind settling turn");
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert_eq!(runtime.composer_note(), Some(expected_send.as_str()));
+        assert!(matches!(
+            runtime.commands.in_flight().and_then(|pending| pending.choice.as_ref()),
+            Some(commands::Choice::Model { model, .. }) if model == "after-move"
+        ));
+
+        // 4. Retrying an unconfirmed prompt carrying attachments is refused
+        // off the primary and keeps the unconfirmed entry intact.
+        let (mut app, card, target) = live_app(Some("retry-unconfirmed-elsewhere"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let handle = runtime.handle().unwrap().clone();
+        let outgoing = commands::Outgoing::new(
+            "Unconfirmed with image".into(),
+            vec![image.clone()],
+            PromptMode::Send,
+            &runtime.snapshot,
+        );
+        let key = outgoing.delivery;
+        runtime.commands.hold_unconfirmed(
+            outgoing,
+            Command::Prompt {
+                text: "Unconfirmed with image".into(),
+                attachments: vec![image.clone()],
+                mode: PromptMode::Send,
+            },
+            true,
+            Some(&handle),
+        );
+        crate::app::device_keys::place_card_on(&mut app, card, studio);
+
+        drop(app.handle_chat_ui(Action::RetryUnconfirmed(target, key)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.commands.find_unconfirmed(key).is_some());
+        assert_eq!(runtime.composer_note(), Some(expected_reason.as_str()));
+    });
 }
 
 /// The reopening admission's proof is the primary's observer's, so only a

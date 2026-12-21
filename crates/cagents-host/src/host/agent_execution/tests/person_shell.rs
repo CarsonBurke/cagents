@@ -1021,6 +1021,7 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
         .unwrap()
         .retained_agent_authority(chat_session.id)
         .unwrap();
+    assert!(host.chat_presentation().has_live_chat_source(&chat_session));
     assert_eq!(
         caller_ceiling(&host, &chat_auth)
             .unwrap()
@@ -1029,6 +1030,7 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
             .as_deref(),
         Some("inside Claude Code's sandbox")
     );
+    assert!(caller(&host, &chat_auth).is_ok());
     assert!(!super::terminals::may_drive_browsers(&host, &chat_auth));
 
     std::fs::remove_file(&local_settings).unwrap();
@@ -1041,9 +1043,32 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
     assert!(edited_chat_ceiling.tier() <= Tier::AutoEdit);
     assert!(!edited_chat_ceiling.may_approve());
     assert_eq!(edited_chat_ceiling.stated().mode, None);
+    assert!(
+        caller(&host, &chat_auth).is_ok(),
+        "removing local settings must keep the native Claude chat live"
+    );
     assert!(!super::terminals::may_drive_browsers(&host, &chat_auth));
-    // Verify the native chat is also refused ClientRequest::Spawn through the
-    // real request handler after the local settings file is removed.
+    // Verify the live native chat is still held to its sandbox through the real
+    // request handler after the local settings file is removed: it prompts the
+    // person for sandbox approval instead of running `/bin/sh`, and denying the
+    // prompt returns the sandbox refusal while the chat stays live.
+    process_request(
+        &host,
+        USER,
+        ClientRequest::ChatAttach {
+            session: chat_session.clone(),
+        },
+    )
+    .unwrap();
+    process_request(
+        &host,
+        USER,
+        ClientRequest::ChatVisibility {
+            chat_id: chat_session.id,
+            visible: true,
+        },
+    )
+    .unwrap();
     process_request(
         &host,
         GUEST,
@@ -1052,10 +1077,77 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
         },
     )
     .unwrap();
-    let err = spawn_shell_as(GUEST).unwrap_err();
+    let spawn_host = Arc::clone(&host);
+    let spawn_recipe = shell_recipe.clone();
+    let spawn_thread = std::thread::spawn(move || {
+        process_request(
+            &spawn_host,
+            GUEST,
+            ClientRequest::Spawn {
+                session: TerminalSession {
+                    owned_codex_listener: None,
+                    recovery_origin: None,
+                    predecessor: None,
+                    id: TerminalId::new(),
+                    launch: spawn_recipe.clone(),
+                    transcript_path: None,
+                    resume_hint: None,
+                    continuity: TerminalContinuity::RelaunchAvailable {
+                        recipe: spawn_recipe,
+                        last_exit: None,
+                    },
+                },
+                options: TerminalSpawnOptions::default(),
+            },
+        )
+    });
+    eventually(
+        || {
+            host.services()
+                .sandbox_approvals()
+                .has_pending(chat_session.id)
+        },
+        "sandboxed native chat terminal spawn never prompted for approval",
+    );
+    let requests = match process_request(
+        &host,
+        USER,
+        ClientRequest::ChatRead {
+            chat_id: chat_session.id,
+            after_generation: None,
+        },
+    )
+    .unwrap()
+    .0
+    {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => snapshot.requests,
+        other => panic!("unexpected chat snapshot reply {other:?}"),
+    };
+    assert_eq!(requests.len(), 1, "expected one pending sandbox approval");
+    process_request(
+        &host,
+        USER,
+        ClientRequest::ChatCommand {
+            chat_id: chat_session.id,
+            command: chat::Command::Answer {
+                request_id: requests[0].id.clone(),
+                action: chat::DENY.into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    let err = spawn_thread.join().unwrap().unwrap_err();
     assert!(
         err.message.contains("inside Claude Code's sandbox"),
         "expected native chat terminal spawn refusal, got: {err:?}"
+    );
+    assert!(
+        host.chat_presentation().has_live_chat_source(&chat_session),
+        "native Claude chat should still be live after sandbox refusal"
     );
 
     // Observed Claude CLI running inside a person's shell with user

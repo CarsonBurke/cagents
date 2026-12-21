@@ -66,10 +66,10 @@ impl BackgroundStops {
 /// A subagent as a person knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldSubagent {
-    /// What its tab calls it: its name, which a provider fills with its task
-    /// when it has none, else the first line of its task. Empty when whoever
-    /// reported it knew neither, as a retained helper from before names were
-    /// reported.
+    /// What the inspector's Agents section calls it: its name, which a
+    /// provider fills with its task when it has none, else the first line of
+    /// its task. Empty when whoever reported it knew neither, as a retained
+    /// helper from before names were reported.
     pub name: String,
     /// It finished its own turn and waits on background work it started.
     pub waiting: bool,
@@ -221,12 +221,13 @@ impl Held<'_> {
         names(&self.0)
     }
 
-    /// What to stop, and where: "it from its tab" or "them from their tabs".
+    /// What to stop, and where: "it from the inspector's Agents section" or
+    /// "them from the inspector's Agents section".
     pub fn where_to_stop(&self) -> &'static str {
         if self.0.len() > 1 {
-            "them from their tabs"
+            "them from the inspector's Agents section"
         } else {
-            "it from its tab"
+            "it from the inspector's Agents section"
         }
     }
 }
@@ -283,7 +284,10 @@ mod tests {
             held.detail(),
             "Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own."
         );
-        assert_eq!(held.where_to_stop(), "it from its tab");
+        assert_eq!(
+            held.where_to_stop(),
+            "it from the inspector's Agents section"
+        );
     }
 
     #[test]
@@ -299,7 +303,10 @@ mod tests {
             held.detail(),
             "Background subagent \u{201c}Audit the parser\u{201d} is still running, and \u{201c}Watch the tests\u{201d} and \u{201c}Serve the docs\u{201d} are waiting on their own background work, which may not finish on its own."
         );
-        assert_eq!(held.where_to_stop(), "them from their tabs");
+        assert_eq!(
+            held.where_to_stop(),
+            "them from the inspector's Agents section"
+        );
         let agents = [agent("A", false), agent("B", true)];
         assert_eq!(
             self::held(&agents).count(),

@@ -356,6 +356,21 @@ pub(super) fn files_elsewhere_notice(device: DeviceKey) -> String {
     format!("These files are on {on}. Opening them from this window isn't available yet.")
 }
 
+/// Why this window can't send a message carrying attachments to `device`,
+/// which is not its primary.
+pub(super) fn attachments_elsewhere_reason(device: DeviceKey) -> String {
+    let on = place(device).name();
+    format!("This window can't send attachments to a conversation on {on} yet.")
+}
+
+/// What a refused send says when a composer off the primary holds
+/// attachments: why it wasn't sent, how to send without them, and that the
+/// message is kept.
+pub(super) fn send_attachments_elsewhere_notice(device: DeviceKey) -> String {
+    let reason = attachments_elsewhere_reason(device);
+    format!("{reason} Remove them to send. Your message is kept.")
+}
+
 /// What the window calls `device` in a sentence: "this computer", its
 /// name, or "another computer". Reads no file, so a view may ask.
 pub(super) fn computer_name(device: DeviceKey) -> String {

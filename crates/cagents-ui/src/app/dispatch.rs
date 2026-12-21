@@ -434,6 +434,7 @@ impl Cagents {
                 }
             }
             Message::HostedTerminalsObserved(terminals) => {
+                self.recovery_inventory.invalidate();
                 self.observe_hosted_descriptors(terminals)
             }
             Message::HostedTerminalSnapshot(terminals) => {
@@ -566,24 +567,22 @@ impl Cagents {
             }
             Message::OpenRepository => cosmic::task::future(async {
                 let dialog = file_chooser::open::Dialog::new().title("Open project folder");
-                let result = dialog
-                    .open_folder()
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|response| {
-                        response
-                            .url()
-                            .to_file_path()
-                            .map_err(|()| "selected folder is not a local path".into())
-                    });
+                let result = match dialog.open_folder().await {
+                    Ok(response) => response
+                        .url()
+                        .to_file_path()
+                        .map(Some)
+                        .map_err(|()| "selected folder is not a local path".into()),
+                    Err(file_chooser::Error::Cancelled) => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                };
                 Message::RepositorySelected(result)
             }),
             Message::RepositorySelected(result) => match result {
-                Ok(path) => self.repository_load_task(path, None, true),
+                Ok(Some(path)) => self.repository_load_task(path, None, true),
+                Ok(None) => Task::none(),
                 Err(error) => {
-                    if !error.to_ascii_lowercase().contains("cancel") {
-                        self.status = Some(TransientNotice::error(error));
-                    }
+                    self.status = Some(TransientNotice::error(error));
                     Task::none()
                 }
             },
@@ -682,7 +681,21 @@ impl Cagents {
                         })
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
-                    project.show_newest_pull_requests(&self.pull_request_observations);
+                    self.observe_pull_requests(|seen| {
+                        seen.take_listed(
+                            archived
+                                .iter()
+                                .map(|association| (&association.pull_request, association.read)),
+                        )
+                    });
+                    if let Some(project) = self
+                        .sidebar_model
+                        .projects
+                        .iter_mut()
+                        .find(|project| project.id == project_id)
+                    {
+                        project.show_newest_pull_requests(&self.pull_request_observations);
+                    }
                     return self.start_git_reads();
                 }
                 Task::none()

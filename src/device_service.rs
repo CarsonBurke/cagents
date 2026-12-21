@@ -48,6 +48,7 @@ pub mod file_download;
 pub mod file_upload;
 pub mod image_upload;
 pub mod stored_image;
+pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Home,
@@ -1479,7 +1480,12 @@ fn check_removable_worktree(
 pub struct PreparedWorktreeRemoval {
     root: PathBuf,
     checkout: crate::fs_safety::Root,
+    common: crate::fs_safety::Root,
     admin: crate::fs_safety::Root,
+    identity: worktree_removal::CheckoutIdentity,
+    /// Whether this preparation was bound to an explicit preflight identity,
+    /// requiring full gitfile/gitdir revision checks at every step.
+    bound: bool,
 }
 
 #[cfg(feature = "host")]
@@ -1488,32 +1494,97 @@ impl PreparedWorktreeRemoval {
     /// worktree directory at its path, or at its project's, refuses with
     /// [`WORKTREE_CHANGED`]: what is there now was never confirmed.
     pub fn prepare(root: PathBuf, name: &str) -> Result<Self, String> {
+        Self::prepare_expected(root, name, None)
+    }
+
+    /// Identifies the worktree the user confirmed removing, requiring its
+    /// checkout and Git registration to match `expected` when bound by
+    /// preflight.
+    pub fn prepare_expected(
+        root: PathBuf,
+        name: &str,
+        expected: Option<&worktree_removal::CheckoutIdentity>,
+    ) -> Result<Self, String> {
         let root = root.canonicalize().map_err(worktree_path_error)?;
         let path = managed_worktree_path(&root, name)?;
         let lock = mutation_lock(root.clone());
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prepare_locked(root, &path, expected)
+    }
+
+    fn prepare_locked(
+        root: PathBuf,
+        path: &std::path::Path,
+        expected: Option<&worktree_removal::CheckoutIdentity>,
+    ) -> Result<Self, String> {
         // Its own refusal, carrying no OS error, names a symbolic link.
-        crate::secure_file::reject_symlink_components(&path).map_err(|error| {
+        crate::secure_file::reject_symlink_components(path).map_err(|error| {
             if error.raw_os_error().is_none() {
                 WORKTREE_CHANGED.to_owned()
             } else {
                 worktree_path_error(error)
             }
         })?;
-        let checkout = crate::fs_safety::Root::open(&path).map_err(worktree_path_error)?;
-        let admin = crate::fs_safety::Root::open(&worktree_admin_dir(&path)?)
-            .map_err(worktree_path_error)?;
+        let checkout = crate::fs_safety::Root::open(path).map_err(worktree_path_error)?;
+        let gitfile = regular_file_revision(&checkout, std::path::Path::new(".git"))?;
+        let service = crate::repository::RepositoryService::system("git");
+        let cancellation = crate::process::CancellationToken::new();
+        let common_dir = service.common_dir(&root, &cancellation).map_err(|error| {
+            tracing::debug!(%error, root = %root.display(), "could not verify repository common directory");
+            WORKTREE_CHANGED.to_owned()
+        })?;
+        let checkout_common_dir = service.common_dir(path, &cancellation).map_err(|error| {
+            tracing::debug!(%error, worktree = %path.display(), "could not verify worktree common directory");
+            WORKTREE_CHANGED.to_owned()
+        })?;
+        if checkout_common_dir != common_dir {
+            return Err(WORKTREE_CHANGED.into());
+        }
+        let common = crate::fs_safety::Root::open(&common_dir).map_err(worktree_path_error)?;
+        let admin_dir = worktree_admin_dir(path)?;
+        if admin_dir.parent() != Some(&common_dir.join("worktrees")) {
+            return Err(WORKTREE_CHANGED.into());
+        }
+        let admin = crate::fs_safety::Root::open(&admin_dir).map_err(worktree_path_error)?;
+        let admin_gitdir = verify_admin_gitdir(&admin, &checkout, gitfile)?;
+        let (checkout_device, checkout_inode) = directory_identity(&checkout)?;
+        let (common_device, common_inode) = directory_identity(&common)?;
+        let (admin_device, admin_inode) = directory_identity(&admin)?;
+        let identity = worktree_removal::CheckoutIdentity {
+            checkout_path: checkout.path().to_owned(),
+            checkout_device,
+            checkout_inode,
+            gitfile,
+            common_dir,
+            common_device,
+            common_inode,
+            admin_dir,
+            admin_device,
+            admin_inode,
+            admin_gitdir,
+        };
         let removal = Self {
             root,
             checkout,
+            common,
             admin,
+            identity,
+            bound: expected.is_some(),
         };
         removal.ensure_current()?;
+        removal.ensure_identity_current()?;
+        if expected.is_some_and(|expected| *expected != removal.identity) {
+            return Err(WORKTREE_CHANGED.into());
+        }
         Ok(removal)
     }
 
     pub fn checkout(&self) -> &crate::fs_safety::Root {
         &self.checkout
+    }
+
+    pub fn identity(&self) -> &worktree_removal::CheckoutIdentity {
+        &self.identity
     }
 
     /// Check the content after the daemon reserves the checkout and before
@@ -1528,7 +1599,10 @@ impl PreparedWorktreeRemoval {
 
     /// Cheap identity check before acting on a captured session.
     pub fn ensure_directories_current(&self) -> Result<(), String> {
-        if self.admin.is_current() && self.checkout.is_current() {
+        if self.admin.is_current() && self.checkout.is_current() && self.common.is_current() {
+            if self.bound {
+                self.ensure_identity_current()?;
+            }
             return Ok(());
         }
         Err(WORKTREE_CHANGED.into())
@@ -1536,7 +1610,28 @@ impl PreparedWorktreeRemoval {
 
     fn ensure_current(&self) -> Result<(), String> {
         self.ensure_directories_current()?;
-        if worktree_admin_dir(self.checkout.path())? == self.admin.path() {
+        if worktree_admin_dir(self.checkout.path())? != self.admin.path()
+            || self.admin.path().parent() != Some(&self.common.path().join("worktrees"))
+        {
+            return Err(WORKTREE_CHANGED.into());
+        }
+        let gitfile = regular_file_revision(&self.checkout, std::path::Path::new(".git"))?;
+        let admin_gitdir = verify_admin_gitdir(&self.admin, &self.checkout, gitfile)?;
+        if self.bound
+            && (gitfile != self.identity.gitfile || admin_gitdir != self.identity.admin_gitdir)
+        {
+            return Err(WORKTREE_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn ensure_identity_current(&self) -> Result<(), String> {
+        if !self.common.is_current() {
+            return Err(WORKTREE_CHANGED.into());
+        }
+        let gitfile = regular_file_revision(&self.checkout, std::path::Path::new(".git"))?;
+        let admin_gitdir = verify_admin_gitdir(&self.admin, &self.checkout, gitfile)?;
+        if gitfile == self.identity.gitfile && admin_gitdir == self.identity.admin_gitdir {
             return Ok(());
         }
         Err(WORKTREE_CHANGED.into())
@@ -1623,6 +1718,136 @@ impl PreparedWorktreeRemoval {
             .map(Reply::Text)
             .map_err(|_| "Git output is not UTF-8".into())
     }
+}
+
+#[cfg(feature = "host")]
+fn directory_identity(root: &crate::fs_safety::Root) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = root.metadata().map_err(worktree_path_error)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(feature = "host")]
+fn regular_file_revision(
+    root: &crate::fs_safety::Root,
+    relative: &std::path::Path,
+) -> Result<crate::fs_safety::FileRevision, String> {
+    use crate::fs_safety::{FileRevision, ResolveError, open_beneath};
+
+    let file = open_beneath(root, relative).map_err(|error| match error {
+        ResolveError::Escaped { .. }
+        | ResolveError::Io {
+            not_found: true, ..
+        } => WORKTREE_CHANGED.to_owned(),
+        error => error.to_string(),
+    })?;
+    let metadata = file.metadata().map_err(worktree_path_error)?;
+    if !metadata.is_file() {
+        return Err(WORKTREE_CHANGED.into());
+    }
+    Ok(FileRevision::from_metadata(&metadata))
+}
+
+/// Opens `<admin>/gitdir` without following symlinks, verifies it names
+/// `<checkout>/.git` (supporting both absolute and Git 2.48+ relative paths),
+/// and returns its exact [`crate::fs_safety::FileRevision`].
+#[cfg(feature = "host")]
+fn verify_admin_gitdir(
+    admin: &crate::fs_safety::Root,
+    checkout: &crate::fs_safety::Root,
+    expected_gitfile: crate::fs_safety::FileRevision,
+) -> Result<crate::fs_safety::FileRevision, String> {
+    use crate::fs_safety::{FileRevision, ResolveError, open_beneath};
+    use std::io::Read as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    const MAX_GITDIR_BYTES: u64 = 64 * 1024;
+    let file =
+        open_beneath(admin, std::path::Path::new("gitdir")).map_err(|error| match error {
+            ResolveError::Escaped { .. }
+            | ResolveError::Io {
+                not_found: true, ..
+            } => WORKTREE_CHANGED.to_owned(),
+            error => error.to_string(),
+        })?;
+    let metadata = file.metadata().map_err(worktree_path_error)?;
+    if !metadata.is_file() || metadata.len() > MAX_GITDIR_BYTES {
+        return Err(WORKTREE_CHANGED.into());
+    }
+    let revision = FileRevision::from_metadata(&metadata);
+    let mut bytes = Vec::new();
+    file.take(MAX_GITDIR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(worktree_path_error)?;
+    if bytes.len() as u64 > MAX_GITDIR_BYTES {
+        return Err(WORKTREE_CHANGED.into());
+    }
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(WORKTREE_CHANGED.into());
+    }
+    let recorded = std::path::Path::new(std::ffi::OsStr::from_bytes(&bytes));
+    let resolved = if recorded.is_absolute() {
+        recorded.to_path_buf()
+    } else {
+        admin.path().join(recorded)
+    };
+    let canonical = std::fs::canonicalize(&resolved).map_err(worktree_path_error)?;
+    if canonical != checkout.path().join(".git") {
+        return Err(WORKTREE_CHANGED.into());
+    }
+    let target_meta = std::fs::symlink_metadata(&canonical).map_err(worktree_path_error)?;
+    if !target_meta.is_file() || FileRevision::from_metadata(&target_meta) != expected_gitfile {
+        return Err(WORKTREE_CHANGED.into());
+    }
+    Ok(revision)
+}
+
+/// Inspects whether `name` under `root` can be removed without changing
+/// anything, returning the checkout and Git registration identity to bind to
+/// the user's confirmation.
+#[cfg(feature = "host")]
+pub fn check_worktree_removal(
+    root: PathBuf,
+    name: &str,
+) -> Result<worktree_removal::CheckOutcome, String> {
+    let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
+    let path = match managed_worktree_path(&root, name) {
+        Ok(path) => path,
+        Err(refusal) => return Ok(worktree_removal::CheckOutcome::Refused(refusal)),
+    };
+    let lock = mutation_lock(root.clone());
+    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    let removal = match PreparedWorktreeRemoval::prepare_locked(root.clone(), &path, None) {
+        Ok(removal) => removal,
+        Err(error) => {
+            // Preserve specific Git refusals (such as a missing/prunable
+            // folder) only when nothing exists at `path`; a plain directory
+            // without a `.git` file would otherwise make Git inspect `root`.
+            let refusal = match std::fs::symlink_metadata(&path) {
+                Err(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    check_removable_worktree(&root, &path)
+                        .err()
+                        .unwrap_or(error)
+                }
+                _ => error,
+            };
+            return Ok(worktree_removal::CheckOutcome::Refused(refusal));
+        }
+    };
+    if let Err(refusal) = check_removable_worktree(&removal.root, removal.checkout.path()) {
+        return Ok(worktree_removal::CheckOutcome::Refused(refusal));
+    }
+    if let Err(refusal) = removal
+        .ensure_current()
+        .and_then(|()| removal.ensure_identity_current())
+    {
+        return Ok(worktree_removal::CheckOutcome::Refused(refusal));
+    }
+    Ok(worktree_removal::CheckOutcome::Removable(removal.identity))
 }
 
 #[cfg(feature = "host")]
@@ -1954,6 +2179,114 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
         ready_client,
         reader_message,
     )
+}
+
+/// Asks the selected device whether its worktree `name` under `root` can be
+/// removed without changing anything. Daemons that support bound confirmation
+/// return the inspected checkout and Git registration identity; older daemons
+/// fall back to [`GitOperation::CheckWorktreeRemoval`] with no identity.
+#[cfg(feature = "ui")]
+pub fn request_worktree_removal_check(
+    root: PathBuf,
+    name: String,
+) -> Result<worktree_removal::CheckResult, String> {
+    let mut client = editor_client()?;
+    request_worktree_removal_check_on(&mut client, root, name)
+}
+
+#[cfg(any(feature = "ui", test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn request_worktree_removal_check_on(
+    client: &mut crate::control::ControlClient,
+    root: PathBuf,
+    name: String,
+) -> Result<worktree_removal::CheckResult, String> {
+    use worktree_removal::{CheckOutcome, CheckResult, Reply as RemovalReply, Request};
+
+    match client
+        .device_worktree_removal(Request::Check {
+            root: root.clone(),
+            name: name.clone(),
+        })
+        .map_err(reader_message)?
+    {
+        Some(RemovalReply::Checked(CheckOutcome::Removable(identity))) => {
+            Ok(CheckResult::Removable(Some(identity)))
+        }
+        Some(RemovalReply::Checked(CheckOutcome::Refused(refusal))) => {
+            Ok(CheckResult::Refused(refusal))
+        }
+        Some(RemovalReply::Removed) => Err("the device gave an unexpected answer".into()),
+        None => match client
+            .device_operation(Operation::Git {
+                root,
+                operation: GitOperation::CheckWorktreeRemoval { name },
+            })
+            .map_err(reader_message)?
+        {
+            Reply::Text(refusal) if refusal.is_empty() => Ok(CheckResult::Removable(None)),
+            Reply::Text(refusal) => Ok(CheckResult::Refused(refusal)),
+            _ => Err("the device gave an unexpected answer".into()),
+        },
+    }
+}
+
+/// Removes the selected device's worktree `name` under `root`. When `expected`
+/// was returned by preflight, the removal requires the bound capability and
+/// never falls back to an unbound removal.
+#[cfg(feature = "ui")]
+pub fn request_worktree_removal(
+    root: PathBuf,
+    name: String,
+    expected: Option<worktree_removal::CheckoutIdentity>,
+    close_sessions: bool,
+) -> Result<(), String> {
+    let mut client = editor_client()?;
+    request_worktree_removal_on(&mut client, root, name, expected, close_sessions)
+}
+
+#[cfg(any(feature = "ui", test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn request_worktree_removal_on(
+    client: &mut crate::control::ControlClient,
+    root: PathBuf,
+    name: String,
+    expected: Option<worktree_removal::CheckoutIdentity>,
+    close_sessions: bool,
+) -> Result<(), String> {
+    use worktree_removal::{Reply as RemovalReply, Request};
+
+    match expected {
+        Some(expected) => match client
+            .device_worktree_removal(Request::Remove {
+                root,
+                name,
+                expected,
+                close_sessions,
+            })
+            .map_err(reader_message)?
+        {
+            Some(RemovalReply::Removed) => Ok(()),
+            Some(RemovalReply::Checked(_)) => Err("Unexpected worktree removal reply".into()),
+            // Preflight received a bound checkout identity, so an older or
+            // downgraded daemon cannot verify that the checkout still matches.
+            None => Err(crate::worktree_cleanup::WORKTREE_CHANGED.into()),
+        },
+        None => {
+            let operation = if close_sessions {
+                GitOperation::CloseAndRemoveWorktree { name }
+            } else {
+                GitOperation::RemoveWorktree { name }
+            };
+            match client
+                .device_operation(Operation::Git { root, operation })
+                .map_err(reader_message)?
+            {
+                Reply::Text(_) => Ok(()),
+                _ => Err("Unexpected worktree removal reply".into()),
+            }
+        }
+    }
 }
 
 /// [`request`] for an operation whose refusal is shown to the person who
@@ -2378,7 +2711,7 @@ impl From<String> for ReadyError {
     }
 }
 
-#[cfg(any(feature = "ui", test))]
+#[cfg(any(feature = "ui", test, feature = "test-support"))]
 fn reader_message(error: crate::control::ControlError) -> String {
     match error {
         crate::control::ControlError::Remote { message, .. } => message,

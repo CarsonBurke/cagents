@@ -1,6 +1,6 @@
 [package]
 name = "ceditor"
-version = "0.2.19"
+version = "0.2.20"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -39,6 +39,9 @@ cagents = { path = "../..", default-features = false, features = ["ui", "test-su
 # Writes and reads back the pictures Copy image tests copy; already in the
 # resolved graph through cagents-ui-kit.
 image = { workspace = true, features = ["png"] }
+# Serves a fake portal FileChooser to libcosmic's real dialogs; the same zbus
+# ashpd uses.
+zbus = { workspace = true, features = ["tokio"] }
 
 # Keep the standalone editor's Linux backends aligned with the ADE shell.
 [target.'cfg(target_os = "linux")'.dependencies]

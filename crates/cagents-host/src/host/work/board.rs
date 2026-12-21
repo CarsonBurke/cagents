@@ -291,7 +291,7 @@ fn project_items(
                 ItemKey::Branch(name.clone()),
                 Some(crate::work::branch_display(&crate::work::branch_name(name))),
             );
-            item.pull_request = Some(snapshot.to_work(pull_request, false));
+            item.pull_request = Some(board_pull_request(project, snapshot, pull_request, false));
             item.linear = branch_ticket(name, context.tickets);
             item.last_activity = pull_request_activity(item.pull_request.as_ref());
             let pinned = pin(&item.key);
@@ -316,7 +316,8 @@ fn pull_request_for(
     let name = crate::work::branch_name(branch);
     let branch = name.to_str()?;
     let oid = head.map(|head| head.oid.as_str());
-    let pull_request = project.snapshot?.for_branch(branch, oid)?;
+    let snapshot = project.snapshot?;
+    let pull_request = snapshot.for_branch(branch, oid)?;
     let contains = oid.is_some_and(|oid| {
         oid == pull_request.head_ref_oid
             || local
@@ -325,7 +326,32 @@ fn pull_request_for(
                 .copied()
                 .unwrap_or(false)
     });
-    Some(project.snapshot?.to_work(pull_request, contains))
+    Some(board_pull_request(
+        project,
+        snapshot,
+        pull_request,
+        contains,
+    ))
+}
+
+/// Converts a snapshot pull request for the Work board. A project sync's
+/// `Forge::Synced` confirms the viewer's own listing (including `304 Not
+/// Modified` probes), whereas a cached branch lookup (`others`) keeps only
+/// its own lookup timestamp.
+fn board_pull_request(
+    project: &ProjectView<'_>,
+    snapshot: &forge::Snapshot,
+    pull_request: &crate::github::PullRequest,
+    contains_local_head: bool,
+) -> PullRequest {
+    let mut work = snapshot.to_work(pull_request, contains_local_head);
+    if !snapshot.is_other(pull_request)
+        && let Forge::Synced { at_unix_ms, .. } = project.forge
+        && let Some(read) = &mut work.read
+    {
+        read.at_unix_ms = read.at_unix_ms.max(*at_unix_ms);
+    }
+    work
 }
 
 /// How the card's commit at `head` compares with its open pull request's
@@ -1041,5 +1067,44 @@ mod tests {
         assert_eq!(raw.dirty.as_ref().unwrap().paths, 1);
         assert!(raw.head.is_some());
         assert!(raw.comparison.is_some());
+    }
+
+    #[test]
+    fn project_sync_confirms_listed_pull_requests_but_not_cached_branch_lookups() {
+        let mut fixture = fixture();
+        let listed_read = crate::work::Read::new("me", NOW - 10_000);
+        let other_read = crate::work::Read::new("me", NOW - 20_000);
+        let mut other_pr = pull_request("landed", "landed-oid", "OPEN", false);
+        other_pr.number = 8;
+        other_pr.url = "https://github.com/me/repo/pull/8".parse().unwrap();
+        fixture.snapshot.pull_requests =
+            vec![pull_request("feature", "feature-oid", "OPEN", false)];
+        fixture.snapshot.read = Some(listed_read);
+        fixture.snapshot.others.insert("landed".into(), other_pr);
+        fixture
+            .snapshot
+            .others_read
+            .insert("landed".into(), other_read);
+
+        let board = fixture.board();
+        let listed = board
+            .items
+            .iter()
+            .find(|item| item.branch.as_deref() == Some("feature"))
+            .unwrap()
+            .pull_request
+            .as_ref()
+            .unwrap();
+        let other = board
+            .items
+            .iter()
+            .find(|item| item.branch.as_deref() == Some("landed"))
+            .unwrap()
+            .pull_request
+            .as_ref()
+            .unwrap();
+
+        assert_eq!(listed.read, Some(crate::work::Read::new("me", NOW)));
+        assert_eq!(other.read, Some(other_read));
     }
 }

@@ -1204,3 +1204,357 @@ fn a_device_window_lists_the_devices_conversations_and_an_agent_cannot() {
     assert!(listed.is_none());
     assert_eq!(missing, vec![root.path().join("gone")]);
 }
+
+/// Changing the checkout after a successful device preflight and before
+/// confirmation refuses removal before closing any sessions or touching the
+/// replacement checkout; re-preflighting then authorizes removing it.
+#[test]
+fn bound_device_worktree_removal_leaves_replaced_checkout_and_sessions_untouched() {
+    use crate::{
+        control::ControlClient,
+        device_service::{
+            request_worktree_removal_check_on, request_worktree_removal_on,
+            worktree_removal::{CheckResult, Request},
+        },
+        worktree_cleanup::WORKTREE_CHANGED,
+    };
+
+    use std::os::unix::net::UnixStream;
+
+    let test = std::thread::current();
+    let Some(_git) = crate::repository::isolated_git_test(test.name().unwrap()) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let (host, root, worktree) = worktree_fixture(directory.path());
+    const CONTROL: u64 = 3;
+    const AGENT_CONTROL: u64 = 4;
+    let connect = |id: u64| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let server = std::thread::spawn(move || super::serve_fixture_user(peer, id, host));
+        (ControlClient::from_stream(client).unwrap(), server)
+    };
+    let (mut client, server) = connect(CONTROL);
+
+    let CheckResult::Removable(Some(original)) =
+        request_worktree_removal_check_on(&mut client, root.clone(), "feature".into()).unwrap()
+    else {
+        panic!("expected bound preflight identity for clean worktree");
+    };
+
+    // Replace the checkout at the same path before confirmation and start a
+    // live terminal session inside the replacement.
+    for args in [
+        &["worktree", "move", ".worktrees/feature", ".worktrees/moved"][..],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "replacement",
+            ".worktrees/feature",
+        ][..],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let replacement_terminal = spawn(&host, &worktree).id;
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminals
+            .contains_key(&replacement_terminal)
+    );
+
+    // An agent connection is refused on both Check and Remove.
+    let (mut agent_client, agent_server) = connect(AGENT_CONTROL);
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(AGENT_CONTROL, Lineage(TerminalId::new()));
+    let check_denied = agent_client
+        .device_worktree_removal(Request::Check {
+            root: root.clone(),
+            name: "feature".into(),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            check_denied,
+            crate::control::ControlError::Remote {
+                code: ProtocolErrorCode::PermissionDenied,
+                ..
+            }
+        ),
+        "{check_denied:?}"
+    );
+    let denied = agent_client
+        .device_worktree_removal(Request::Remove {
+            root: root.clone(),
+            name: "feature".into(),
+            expected: original.clone(),
+            close_sessions: true,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            denied,
+            crate::control::ControlError::Remote {
+                code: ProtocolErrorCode::PermissionDenied,
+                ..
+            }
+        ),
+        "{denied:?}"
+    );
+    drop(agent_client);
+    agent_server.join().unwrap();
+
+    // Confirmed removal bound to the earlier preflight refuses without
+    // closing the replacement's session or deleting the replacement checkout.
+    let refusal = request_worktree_removal_on(
+        &mut client,
+        root.clone(),
+        "feature".into(),
+        Some(original.clone()),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(refusal, WORKTREE_CHANGED);
+    assert!(worktree.is_dir(), "replacement checkout must stay in place");
+    assert!(
+        root.join(".worktrees/moved").is_dir(),
+        "original moved checkout must stay in place"
+    );
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminals
+            .contains_key(&replacement_terminal),
+        "sessions inside the replacement checkout must stay running"
+    );
+    assert!(
+        host.lock()
+            .unwrap()
+            .worktree_removals
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-preflighting inspects the replacement and returns a fresh identity
+    // that closes its session and removes it cleanly.
+    let CheckResult::Removable(Some(fresh)) =
+        request_worktree_removal_check_on(&mut client, root.clone(), "feature".into()).unwrap()
+    else {
+        panic!("expected fresh bound preflight identity for replacement worktree");
+    };
+    assert_ne!(fresh, original);
+    request_worktree_removal_on(
+        &mut client,
+        root.clone(),
+        "feature".into(),
+        Some(fresh),
+        true,
+    )
+    .unwrap();
+    assert!(!worktree.exists());
+    assert!(
+        !host
+            .lock()
+            .unwrap()
+            .terminals
+            .contains_key(&replacement_terminal)
+    );
+    assert!(
+        host.lock()
+            .unwrap()
+            .worktree_removals
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(client);
+    server.join().unwrap();
+}
+
+/// An older device daemon without `DeviceWorktreeRemoval` falls back to the
+/// legacy check and close-and-remove operations when unbound, while a
+/// confirmation that already received a bound identity never downgrades to
+/// unbound removal.
+#[test]
+fn older_device_worktree_removal_falls_back_when_unbound_and_refuses_when_bound() {
+    use crate::{
+        control::ControlClient,
+        device_service::{
+            request_worktree_removal_check_on, request_worktree_removal_on,
+            worktree_removal::{CheckResult, CheckoutIdentity},
+        },
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+        },
+        worktree_cleanup::WORKTREE_CHANGED,
+    };
+
+    use std::os::unix::net::UnixStream;
+
+    let (stream, mut daemon) = UnixStream::pair().unwrap();
+    let peer = std::thread::spawn(move || {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        // Reply without a capability trailer, as an older device daemon does.
+        write_frame(
+            &mut daemon,
+            &ServerEnvelope {
+                version: connect.version,
+                request_id: Some(connect.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        // 1. Legacy CheckWorktreeRemoval (removable).
+        let check: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert!(matches!(
+            check.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Git {
+                    operation: GitOperation::CheckWorktreeRemoval { ref name },
+                    ..
+                }
+            } if name == "feature"
+        ));
+        write_frame(
+            &mut daemon,
+            &ServerEnvelope {
+                version: check.version,
+                request_id: Some(check.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::DeviceOperation {
+                        reply: Reply::Text(String::new()),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        // 2. Legacy CheckWorktreeRemoval (refused).
+        let refused: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert!(matches!(
+            refused.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Git {
+                    operation: GitOperation::CheckWorktreeRemoval { ref name },
+                    ..
+                }
+            } if name == "dirty"
+        ));
+        write_frame(
+            &mut daemon,
+            &ServerEnvelope {
+                version: refused.version,
+                request_id: Some(refused.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::DeviceOperation {
+                        reply: Reply::Text("it has uncommitted or untracked changes.".into()),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        // 3. Legacy CloseAndRemoveWorktree when unbound (`expected: None`).
+        let remove: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        assert!(matches!(
+            remove.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Git {
+                    operation: GitOperation::CloseAndRemoveWorktree { ref name },
+                    ..
+                }
+            } if name == "feature"
+        ));
+        write_frame(
+            &mut daemon,
+            &ServerEnvelope {
+                version: remove.version,
+                request_id: Some(remove.request_id),
+                proof,
+                message: ServerMessage::Response {
+                    response: ServerResponse::DeviceOperation {
+                        reply: Reply::Text(String::new()),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        // 4. Bound removal must NOT send any frame to an older daemon.
+        let mut eof = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut daemon, &mut eof).unwrap(), 0);
+    });
+
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    assert_eq!(
+        request_worktree_removal_check_on(&mut client, "/repo".into(), "feature".into()).unwrap(),
+        CheckResult::Removable(None)
+    );
+    assert_eq!(
+        request_worktree_removal_check_on(&mut client, "/repo".into(), "dirty".into()).unwrap(),
+        CheckResult::Refused("it has uncommitted or untracked changes.".into())
+    );
+    request_worktree_removal_on(&mut client, "/repo".into(), "feature".into(), None, true).unwrap();
+
+    let revision = serde_json::from_value(serde_json::json!({
+        "device": 3, "inode": 4, "changed_seconds": 7, "changed_nanoseconds": 9,
+    }))
+    .unwrap();
+    let expected = CheckoutIdentity {
+        checkout_path: "/repo/.worktrees/feature".into(),
+        checkout_device: 3,
+        checkout_inode: 11,
+        gitfile: revision,
+        common_dir: "/repo/.git".into(),
+        common_device: 3,
+        common_inode: 12,
+        admin_dir: "/repo/.git/worktrees/feature".into(),
+        admin_device: 3,
+        admin_inode: 13,
+        admin_gitdir: revision,
+    };
+    assert_eq!(
+        request_worktree_removal_on(
+            &mut client,
+            "/repo".into(),
+            "feature".into(),
+            Some(expected),
+            true,
+        )
+        .unwrap_err(),
+        WORKTREE_CHANGED
+    );
+    drop(client);
+    peer.join().unwrap();
+}

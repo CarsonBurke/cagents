@@ -1527,6 +1527,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
         Deletion {
             target: target.clone(),
             started_at: Instant::now(),
+            device_checkout: None,
             failure: None,
         },
     );
@@ -1560,6 +1561,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
             Deletion {
                 started_at,
                 target: target.clone(),
+                device_checkout: None,
                 failure: None,
             },
         );
@@ -1608,6 +1610,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
         Deletion {
             started_at: Instant::now(),
             target: target.clone(),
+            device_checkout: None,
             failure: None,
         },
     );
@@ -1644,7 +1647,7 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
     let target = app.project_target(project, Some(linked.id)).unwrap();
-    drop(app.start_worktree_deletion(target));
+    drop(app.start_worktree_deletion(target, None));
 
     let pane = CardId::new();
     let url = "https://example.test".parse::<url::Url>().unwrap();
@@ -2106,6 +2109,7 @@ fn a_device_refusal_blocks_the_deletion_dialog() {
             blocker: None,
             failure: None,
             checking: Some(check),
+            device_checkout: None,
             device_refusal: false,
             unchecked: None,
         });
@@ -2164,15 +2168,246 @@ fn a_device_refusal_blocks_the_deletion_dialog() {
     open(&mut app, 4);
     drop(app.handle_project_action(Action::DeviceRemovalChecked {
         check: 4,
-        answer: DeviceRemoval::Removable,
+        answer: DeviceRemoval::Removable(None),
     }));
     let dialog = app.project_ui.dialog.as_ref().unwrap();
     assert!(dialog.checking.is_none() && dialog.blocker.is_none());
     assert!(dialog.unchecked.is_none());
+    assert!(dialog.device_checkout.is_none());
     assert!(runs_in_device_window(&Action::DeviceRemovalChecked {
         check: 0,
-        answer: DeviceRemoval::Removable,
+        answer: DeviceRemoval::Removable(None),
     }));
+}
+
+fn fixture_checkout_identity(
+    path: &Path,
+    inode: u64,
+) -> crate::device_service::worktree_removal::CheckoutIdentity {
+    let revision = serde_json::from_value(serde_json::json!({
+        "device": 3, "inode": inode + 1, "changed_seconds": 7, "changed_nanoseconds": 9,
+    }))
+    .unwrap();
+    crate::device_service::worktree_removal::CheckoutIdentity {
+        checkout_path: path.to_owned(),
+        checkout_device: 3,
+        checkout_inode: inode,
+        gitfile: revision,
+        common_dir: PathBuf::from("/repo/.git"),
+        common_device: 3,
+        common_inode: 100,
+        admin_dir: PathBuf::from("/repo/.git/worktrees/feature"),
+        admin_device: 3,
+        admin_inode: inode + 2,
+        admin_gitdir: revision,
+    }
+}
+
+/// Preflight binds the confirmation dialog, the running deletion, non-identity
+/// retries, and held deletions to the inspected device checkout. When the
+/// device refuses because the checkout changed, panes stay open and Retry
+/// delete clears the old binding and asks the user to confirm again.
+#[test]
+fn device_worktree_confirmation_binds_checkout_through_confirm_retry_and_reconfirm() {
+    let repository = PathBuf::from("/repo/.git");
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        PathBuf::from("/repo/.worktrees/feature"),
+        Some("feature".into()),
+    );
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    let _ = app.add_terminal(linked.path.join("src"));
+    let pane = app.durable.cards.last().unwrap().id;
+    let target = Target {
+        project,
+        worktree: Some(linked.id),
+        repository: repository.clone(),
+        path: linked.path.clone(),
+        label: "feature".into(),
+    };
+    let identity = fixture_checkout_identity(&linked.path, 42);
+
+    app.project_ui.dialog = Some(Dialog {
+        target: target.clone(),
+        blocker: None,
+        failure: None,
+        checking: Some(1),
+        device_checkout: None,
+        device_refusal: false,
+        unchecked: None,
+    });
+    drop(app.handle_project_action(Action::DeviceRemovalChecked {
+        check: 1,
+        answer: DeviceRemoval::Removable(Some(Box::new(identity.clone()))),
+    }));
+    assert_eq!(
+        app.project_ui.dialog.as_ref().unwrap().device_checkout,
+        Some(identity.clone())
+    );
+
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.dialog.is_none());
+    assert_eq!(
+        app.project_ui.deletions[&linked.id].device_checkout,
+        Some(identity.clone())
+    );
+
+    // A non-identity failure keeps the original binding for Retry delete.
+    let capture = app.capture_worktree_removal(&target);
+    drop(app.handle_project_action(Action::Deleted {
+        target: target.clone(),
+        capture: Box::new(capture),
+        result: Err("bash (process 99) is using this worktree; close it and retry".into()),
+    }));
+    assert!(app.card_state(pane).unwrap().existence.is_open());
+    assert_eq!(
+        app.project_ui.deletions[&linked.id].device_checkout,
+        Some(identity.clone())
+    );
+    drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+    assert_eq!(
+        app.project_ui.deletions[&linked.id].device_checkout,
+        Some(identity.clone())
+    );
+
+    // An identity refusal leaves panes open, clears the stale binding, and
+    // forces Retry delete to ask the user to confirm again.
+    let capture = app.capture_worktree_removal(&target);
+    drop(app.handle_project_action(Action::Deleted {
+        target: target.clone(),
+        capture: Box::new(capture),
+        result: Err(WORKTREE_CHANGED.into()),
+    }));
+    assert!(
+        app.card_state(pane).unwrap().existence.is_open(),
+        "a changed checkout must leave its panes in place"
+    );
+    assert!(
+        app.project_ui.deletions[&linked.id]
+            .device_checkout
+            .is_none()
+    );
+    assert!(
+        app.project_ui.deletions[&linked.id]
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.reconfirm)
+    );
+    drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+    let reopened = app.project_ui.dialog.as_ref().unwrap();
+    assert!(reopened.device_checkout.is_none());
+    assert!(
+        reopened
+            .failure
+            .as_deref()
+            .is_some_and(|text| text.contains("Confirm again to delete what is there now."))
+    );
+
+    // Held deletion preserves the bound checkout while waiting and clears it
+    // when a workspace change forces reconfirmation.
+    let held_identity = fixture_checkout_identity(&linked.path, 55);
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    drop(app.start_worktree_deletion(target, Some(held_identity.clone())));
+    assert_eq!(
+        app.project_ui.held_worktree_deletions[&linked.id]
+            .capture
+            .device_checkout,
+        Some(held_identity)
+    );
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.set_workspace_reopening(None);
+    assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
+    assert!(
+        app.project_ui.deletions[&linked.id]
+            .device_checkout
+            .is_none()
+    );
+    assert!(
+        app.project_ui.deletions[&linked.id]
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.reconfirm)
+    );
+}
+
+#[test]
+fn candidates_dismissal_carries_bound_device_checkout_to_deletion() {
+    use crate::app::candidates_selection_ui::Action as SelectionAction;
+    use crate::candidates::{Candidate, CandidateId, State};
+
+    let repository = PathBuf::from("/repo/.git");
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        PathBuf::from("/repo/.worktrees/feature"),
+        Some("feature".into()),
+    );
+    let (mut app, _directory, _project) = deletable_app(&repository, &linked, &primary);
+    let first_id = CandidateId::new_v4();
+    let second_id = CandidateId::new_v4();
+    let make_candidate = |id: CandidateId, title: &str| Candidate {
+        id,
+        title: title.into(),
+        description: String::new(),
+        project: repository.clone(),
+        worktree: linked.path.clone(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let identity = fixture_checkout_identity(&linked.path, 77);
+    drop(app.ask_candidates_dismissal(vec![
+        make_candidate(first_id, "First"),
+        make_candidate(second_id, "Second"),
+    ]));
+    drop(app.update_candidates_selection(SelectionAction::DeleteWorktrees(true)));
+    let check = app
+        .candidates_selection_ui
+        .dialog
+        .as_mut()
+        .unwrap()
+        .seed_device_check(linked.id);
+    drop(
+        app.update_candidates_selection(SelectionAction::DeviceChecked {
+            check,
+            worktree: linked.id,
+            answer: DeviceRemoval::Removable(Some(Box::new(identity.clone()))),
+        }),
+    );
+    drop(app.update_candidates_selection(SelectionAction::Confirm));
+    assert_eq!(
+        app.candidates_selection_ui
+            .confirmed_checkouts
+            .get(&first_id),
+        Some(&identity)
+    );
+    assert_eq!(
+        app.candidates_selection_ui
+            .confirmed_checkouts
+            .get(&second_id),
+        Some(&identity)
+    );
+    drop(app.delete_dismissed_worktrees(
+        vec![first_id, second_id],
+        "Dismissed 2 candidates".into(),
+        None,
+        false,
+    ));
+    assert_eq!(
+        app.project_ui.deletions[&linked.id].device_checkout,
+        Some(identity)
+    );
+    assert!(app.candidates_selection_ui.confirmed_checkouts.is_empty());
 }
 
 #[test]
@@ -2198,6 +2433,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
         Deletion {
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
+            device_checkout: None,
             failure: None,
         },
     );
@@ -2460,8 +2696,6 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
 
 #[test]
 fn a_device_worktree_identity_refusal_is_not_reconciled_as_deleted() {
-    use crate::device_service::{GitOperation, Operation};
-
     let main = Path::new("/repo");
     let target = Target {
         project: ProjectId::new(),
@@ -2470,13 +2704,19 @@ fn a_device_worktree_identity_refusal_is_not_reconciled_as_deleted() {
         path: main.join(".worktrees/feature"),
         label: "feature".into(),
     };
-    let refusal = delete_device_worktree_with(&target, main, |operation| match operation {
-        Operation::Git {
-            operation: GitOperation::CloseAndRemoveWorktree { .. },
-            ..
-        } => Err(WORKTREE_CHANGED.into()),
-        operation => panic!("an explicit refusal needs no navigation request: {operation:?}"),
-    });
+    let expected = fixture_checkout_identity(&target.path, 91);
+    let refusal = delete_device_worktree_with(
+        &target,
+        main,
+        Some(expected.clone()),
+        |root, name, sent| {
+            assert_eq!(root, main);
+            assert_eq!(name, "feature");
+            assert_eq!(sent, Some(expected));
+            Err(WORKTREE_CHANGED.into())
+        },
+        |operation| panic!("an explicit refusal needs no navigation request: {operation:?}"),
+    );
     assert_eq!(refusal, Err(WORKTREE_CHANGED.into()));
 }
 
@@ -2866,7 +3106,7 @@ fn a_picker_reopens_the_common_project_from_its_checkout_or_linked_subdirectory(
         app.workspace_model.closed_projects.push(repository.clone());
 
         let location = super::super::tests::task_app_message(
-            app.update(Message::RepositorySelected(Ok(selection.clone()))),
+            app.update(Message::RepositorySelected(Ok(Some(selection.clone())))),
         );
         let Message::RepositoryLocationResolved { project_id, result } = location else {
             panic!("the picker must resolve its project before loading");
@@ -2936,7 +3176,7 @@ fn a_picker_cannot_lift_another_projects_tombstone_or_interrupt_a_close() {
 
     let resolve = |app: &mut Cagents| {
         super::super::tests::task_app_message(
-            app.update(Message::RepositorySelected(Ok(checkout.clone()))),
+            app.update(Message::RepositorySelected(Ok(Some(checkout.clone())))),
         )
     };
     let resolved = resolve(&mut app);
@@ -2993,7 +3233,7 @@ fn a_later_close_wins_over_an_ordinary_picker_read() {
         }));
         let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
         app.workspace_model_tx = publish;
-        let resolved = poll(app.update(Message::RepositorySelected(Ok(checkout.clone()))));
+        let resolved = poll(app.update(Message::RepositorySelected(Ok(Some(checkout.clone())))));
 
         if close_during_discovery {
             drop(app.close_shared_project(&repository, &[]));
@@ -3042,7 +3282,7 @@ fn a_picker_cannot_reopen_a_later_close_after_observing_a_peer_reopen() {
         };
         drop(app.apply_workspace_model_update(connected(closed.clone())));
         assert!(app.project_ui.closed.contains(&repository));
-        let resolved = poll(app.update(Message::RepositorySelected(Ok(checkout.clone()))));
+        let resolved = poll(app.update(Message::RepositorySelected(Ok(Some(checkout.clone())))));
         let pending = if during_discovery {
             resolved
         } else {

@@ -301,7 +301,7 @@ pub struct WorkspaceManifest {
     /// How many devices' stored layouts this build could not read. Storage
     /// keeps them; see [`save_device_layouts`].
     pub unread_device_layouts: usize,
-    pub pending_chat_close_acknowledgements: BTreeSet<uuid::Uuid>,
+    pub pending_chat_close_acknowledgements: crate::model::PendingChatCloseAcknowledgements,
     pub closed_card_devices: BTreeMap<CardId, crate::device::DeviceId>,
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,

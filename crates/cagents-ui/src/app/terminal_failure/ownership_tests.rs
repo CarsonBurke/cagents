@@ -16,7 +16,7 @@ fn current_retry_success_rejected_after_handoff_preserves_the_native_owner() {
     assert_rejected_success_preserves_owner(true, true);
 }
 fn assert_rejected_success_preserves_owner(native_owner: bool, current_operation: bool) {
-    let (mut app, card, _source_directory) = super::super::tests::live_agent_app("codex");
+    let (mut app, card, _source_directory) = super::super::tests::live_codex_view_app();
     let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
         unreachable!()
     };

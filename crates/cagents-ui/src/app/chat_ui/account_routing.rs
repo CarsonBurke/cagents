@@ -2139,6 +2139,25 @@ impl Cagents {
                     )
                 })
             })
+            .or_else(|| self.attachments_elsewhere_refusal(target.card, &runtime.attachments))
+    }
+
+    /// Refuses sending `attachments` when `card` is on another device than
+    /// this window's primary: their paths belong to the primary's filesystem
+    /// and image store, where that device's daemon can't safely read them.
+    pub(super) fn attachments_elsewhere_refusal(
+        &self,
+        card: CardId,
+        attachments: &[Attachment],
+    ) -> Option<(SendRefusal, String)> {
+        if attachments.is_empty() {
+            return None;
+        }
+        let device = self.card_elsewhere_device(card)?;
+        Some((
+            SendRefusal::AttachmentsElsewhere,
+            super::super::device_refusals::send_attachments_elsewhere_notice(device),
+        ))
     }
 
     /// What Enter or Send says while a removed Antigravity account holds a

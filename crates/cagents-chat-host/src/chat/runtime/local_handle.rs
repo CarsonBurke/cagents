@@ -426,6 +426,7 @@ impl LocalHandle {
                     courier_steerable,
                     compaction_receipts,
                     tracked_compaction: None,
+                    pending_scheduled_turn: false,
                     messages: spec.messages.clone(),
                     receipt_retries,
                     store,
@@ -1950,6 +1951,18 @@ impl LocalHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .turn_generation
+    }
+
+    /// The conversation's current turn generation, whether cagents started
+    /// it on schedule, and whether it is still running, sampled atomically.
+    pub(crate) fn turn_state(&self) -> TurnState {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let idle = accepts_prompt(&state) && self.can_admit_work();
+        TurnState {
+            generation: state.turn_generation,
+            scheduled: Some(state.scheduled_turn),
+            running: !self.is_completed() && !idle,
+        }
     }
 
     /// Whether the conversation would take a prompt now without interrupting

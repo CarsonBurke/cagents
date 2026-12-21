@@ -1399,6 +1399,15 @@ impl Actor {
             // A scheduled run the provider refuses waits for the next idle
             // moment; the conversation has nothing to show for it.
             let scheduled_run = matches!(&command, Command::RunScheduled { .. });
+            let clears_pending_scheduled = starts_turn
+                || matches!(
+                    &command,
+                    Command::Compact
+                        | Command::Slash { .. }
+                        | Command::StartQueued { .. }
+                        | Command::SendQueuedNow
+                        | Command::ResumeAfterLogin { .. }
+                );
             if run.is_some() {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if matches!(&command, Command::Prompt { .. })
@@ -1493,7 +1502,15 @@ impl Actor {
                     if let Some(request) = tracked_compaction {
                         self.tracked_compaction = Some(request);
                     }
+                    if scheduled_run {
+                        self.pending_scheduled_turn = true;
+                    } else if clears_pending_scheduled {
+                        self.pending_scheduled_turn = false;
+                    }
                     let result = self.step(step);
+                    if result.is_err() {
+                        self.pending_scheduled_turn = false;
+                    }
                     // The note says who answered only once the answer went.
                     if result.is_ok()
                         && let Some(note) = review_note.take()
@@ -2056,6 +2073,7 @@ impl Actor {
             let mut name_changed = false;
             for event in events {
                 if matches!(event, Event::TurnStarted) {
+                    self.pending_scheduled_turn = false;
                     self.attention.start();
                 }
                 name_changed |= self.project_resident_event(&mut state, event, true);
@@ -2700,6 +2718,7 @@ impl Actor {
         ) {
             let starting = matches!(event, Event::TurnStarted | Event::TurnAdopted);
             if !starting {
+                self.pending_scheduled_turn = false;
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.parent_turn_active = false;
                 if let Event::TurnFinished { outcome, .. } = &event
@@ -2800,6 +2819,19 @@ impl Actor {
                 answers,
             };
             state.request_readings.insert(request.id.clone(), reading);
+        }
+        match &event {
+            Event::TurnStarted => {
+                state.scheduled_turn = std::mem::take(&mut self.pending_scheduled_turn);
+            }
+            Event::TurnAdopted | Event::Reset { .. } => {
+                self.pending_scheduled_turn = false;
+                state.scheduled_turn = false;
+            }
+            Event::Status { busy: false, .. } => {
+                self.pending_scheduled_turn = false;
+            }
+            _ => {}
         }
         apply_projected_event(
             state,
