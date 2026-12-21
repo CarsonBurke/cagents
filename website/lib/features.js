@@ -44,7 +44,7 @@ export const features = {
     group: "Agents",
     icon: "terminal",
     title: "Terminals for Claude Code, Codex and your shell · cagents",
-    description: "Run Claude Code, Codex and any shell in real terminals. See which are working or waiting, switch to chat, and keep them running after the window closes.",
+    description: "Run Claude Code, Codex and any shell in real terminals. See which agents are working or waiting, and keep them running after the window closes.",
     screenshot: "terminals",
     highlights: [
       "Working and waiting status for each agent",
@@ -127,7 +127,7 @@ export const features = {
     group: "Code",
     icon: "worktrees",
     title: "Git worktrees for parallel coding agents · cagents",
-    description: "Give each coding agent its own Git worktree, from a branch or a Linear issue. The Work board tracks work in progress, and removal stops before it would lose work.",
+    description: "Give each coding agent its own Git worktree, from a branch or a Linear issue. A board tracks them all, and removal stops before it would lose uncommitted work.",
     screenshot: "worktrees",
     highlights: [
       "Create one from a branch name or a Linear issue",

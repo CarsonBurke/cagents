@@ -263,7 +263,9 @@ test("every indexed page's structured data names the site, the app and the page'
 });
 
 test("every page offers the icon files its head names", () => {
-  for (const [, path] of served.home.matchAll(/<link rel="(?:icon|apple-touch-icon)"[^>]* href="\/([^"]+)"/g)) {
+  const icons = [...served.home.matchAll(/<link rel="(?:icon|apple-touch-icon)"[^>]*? href="\/([^"]+)"/g)].map(([, path]) => path);
+  assert.deepEqual(icons, ["favicon.ico", "icon.svg", "apple-touch-icon.png"]);
+  for (const path of icons) {
     assert.ok(readFileSync(new URL(`public/${path}`, site)).length > 0, path);
   }
   assert.deepEqual(pngSize(readFileSync(new URL("public/apple-touch-icon.png", site))), [180, 180]);

@@ -119,7 +119,7 @@ export const DOC_GROUPS = [
         summary: "A Git worktree per task, the branches in progress, and removing a worktree safely.",
         search: {
           title: "Git worktrees and the Work board",
-          description: "Give each agent task its own Git worktree, follow every branch in progress on the Work board, and remove a worktree without losing work.",
+          description: "Give each agent task its own Git worktree, follow every branch in progress on the Work board, and remove a worktree without losing uncommitted changes.",
         },
       },
       review: {
@@ -139,7 +139,7 @@ export const DOC_GROUPS = [
         summary: "Edit files beside your agents, with language servers, or run Ceditor on its own.",
         search: {
           title: "The editor, language servers and Ceditor",
-          description: "Edit files beside your agents, set up language servers for completion and diagnostics, or run Ceditor as a standalone editor on Linux.",
+          description: "Edit files beside your agents, use language servers for completion and diagnostics, or run Ceditor as a standalone editor on Linux.",
         },
       },
       browser: {
@@ -149,7 +149,7 @@ export const DOC_GROUPS = [
         summary: "Web pages beside your work, in the integrated browser or your system's.",
         search: {
           title: "Browser panes beside your agents",
-          description: "Open web pages in a pane beside your agents and terminals, in the integrated browser on Linux or in your system's browser.",
+          description: "Open web pages in a pane beside your agents and terminals, and use the address bar, keyboard shortcuts and search.",
         },
       },
       "browser-logins": {
@@ -207,7 +207,7 @@ export const DOC_GROUPS = [
         summary: "Where cagents keeps its files, the settings file's keys, shortcuts, themes and language servers.",
         search: {
           title: "Configuration files, shortcuts and themes",
-          description: "Where cagents keeps its files on Linux and macOS, every key in the settings file, and how to set shortcuts, themes and language servers.",
+          description: "Where cagents keeps its files, the keys in its settings file, and how to set up shortcuts, themes and language servers.",
         },
       },
       daemon: {
