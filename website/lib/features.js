@@ -16,7 +16,10 @@ import { featureImage, featureMetadata, hubMetadata } from "./seo.js";
 //
 // The page's own source (NAME/index.html) holds its copy; the build adds the
 // breadcrumb, install actions, related pages and structured data.
-export const GROUPS = ["Agents", "Code"];
+export const GROUPS = ["Agents", "Code", "Works with"];
+
+// A group's name as part of an element's id.
+export const groupId = (group) => group.toLowerCase().replaceAll(" ", "-");
 
 const DOCS = "/docs/";
 
@@ -168,6 +171,40 @@ export const features = {
     ],
     docs: { href: `${DOCS}editor/`, label: "Read the editor guide" },
   },
+  // What cagents does with one agent, and what it doesn't: for people who
+  // already use that agent and are looking for an app for it.
+  "claude-code": {
+    path: "claude-code/",
+    name: "Claude Code",
+    summary: "Your Claude Code CLI in chat or a terminal, on every account",
+    group: "Works with",
+    icon: "claude",
+    title: "A desktop app for Claude Code on Linux and macOS · cagents",
+    description: "Use the Claude Code you already have in a free desktop app: chat or terminal, several accounts, plan mode, and a Git worktree per task. For Linux and macOS.",
+    screenshot: "review",
+    highlights: [
+      "Approve plans, permissions and questions in chat",
+      "Move a session to its terminal and back between turns",
+      "Switch accounts when one runs out",
+    ],
+    docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },
+  },
+  codex: {
+    path: "codex/",
+    name: "Codex",
+    summary: "Your Codex CLI in chat or a terminal, switching mid-response",
+    group: "Works with",
+    icon: "codex",
+    title: "A desktop app for the Codex CLI on Linux and macOS · cagents",
+    description: "Run the Codex CLI in a free desktop app for Linux and macOS: switch a live thread between chat and a terminal, branch it, and use several accounts.",
+    screenshot: "codex-terminal",
+    highlights: [
+      "Switch between chat and a terminal mid-response",
+      "Branch a conversation from a finished turn",
+      "Subagents in tabs of their own, nested ones too",
+    ],
+    docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },
+  },
 };
 
 // The features page, which every feature page's breadcrumb leads back to.
@@ -243,7 +280,7 @@ export function renderFeature(html, name, { screens, release, android }) {
 export function renderHub(html) {
   const groups = GROUPS.map((group) => {
     const pages = Object.values(features).filter((page) => page.group === group);
-    const id = `group-${group.toLowerCase()}`;
+    const id = `group-${groupId(group)}`;
     const cards = pages.map((page) => featureCard(page, { highlights: true }));
     return `<section class="section hub-group" aria-labelledby="${id}">
         <header class="section-head"><h2 id="${id}">${escapeHtml(group)}</h2></header>

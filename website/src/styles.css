@@ -482,6 +482,11 @@ kbd + kbd {
   font-weight: 600;
 }
 
+/* The longest group fills the first column, and the shorter ones share the
+   second. */
+.mega .menu-group:first-child {
+  grid-row: span 2;
+}
 .menu-group ul {
   display: grid;
   gap: 0.125rem;
@@ -1177,6 +1182,18 @@ html:has(.screenshot-viewer[open]) {
   white-space: nowrap;
 }
 
+.provider-link {
+  display: inherit;
+  align-items: inherit;
+  gap: inherit;
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 0.3em;
+}
+.provider-link:hover {
+  color: var(--text);
+}
 .providers svg {
   width: 1.125rem;
   height: 1.125rem;
