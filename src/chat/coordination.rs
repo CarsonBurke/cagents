@@ -310,6 +310,11 @@ pub struct Outcome {
     /// it addressed, as Codex's map of thread IDs to their states is, rather
     /// than anything said to a reader.
     pub agent_states: bool,
+    /// What that record says went wrong with an agent the step reached,
+    /// which tells why the step failed where it did. Unlike [`Self::error`],
+    /// it does not make a step that went through a failure: an agent can
+    /// have failed before a message reached it.
+    pub agent_error: Option<String>,
 }
 
 /// The CLI's confirmation that a message was accepted for delivery.
@@ -1621,11 +1626,32 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
                     | Act::Agents
             )
         );
+    // Why an agent the call reached failed, where Codex said, which is the
+    // one thing in the map a reader should see. A wait collects it as the
+    // agent's last words instead.
+    let agent_error = (name != "wait")
+        .then(|| states.as_ref().and_then(Value::as_object))
+        .flatten()
+        .into_iter()
+        .flat_map(|states| states.values())
+        .filter(|state| {
+            matches!(
+                state["status"]
+                    .as_str()
+                    .or_else(|| state["status"]["type"].as_str()),
+                Some("errored" | "failed" | "notFound" | "systemError")
+            )
+        })
+        .filter_map(|state| state["message"].as_str().map(str::trim))
+        .filter(|said| !said.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     Some(Coordination {
         kind,
         outcome: Outcome {
             messages: answers,
             agent_states,
+            agent_error: (!agent_error.is_empty()).then_some(agent_error),
             ..Outcome::default()
         },
         subagents: receivers,
@@ -3011,6 +3037,27 @@ mod tests {
                 "{name}"
             );
         }
+        // What Codex said of an agent that failed is the one thing in the
+        // map for a reader, as why the call failed; a wait collects it as
+        // the agent's last words instead.
+        let errored =
+            r#"{"thread-a":{"status":{"type":"errored"},"message":"Model quota exceeded"}}"#;
+        for (name, said) in [
+            ("spawnAgent", Some("Model quota exceeded")),
+            ("sendMessage", Some("Model quota exceeded")),
+            ("wait", None),
+        ] {
+            let read = native(Provider::Codex, "call", name, "", errored).unwrap();
+            assert_eq!(read.outcome.agent_error.as_deref(), said, "{name}");
+            assert_eq!(read.outcome.error, None, "{name}: no failure of its own");
+        }
+        assert_eq!(
+            native(Provider::Codex, "call", "spawnAgent", "", states)
+                .unwrap()
+                .outcome
+                .agent_error,
+            None
+        );
         // An output that is no such map, as an error's words, is for a
         // reader, and no other provider's output is a state map.
         assert!(
