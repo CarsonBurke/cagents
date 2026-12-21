@@ -14613,11 +14613,17 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
         let narrow = width < 300.0;
         for (text, bounds) in &probe.texts {
             // Wide, every row's words are whole; narrow, a report's name
-            // still is, its outcome having given way.
+            // still is, its outcome and the start of what it said having
+            // given way.
             if text.starts_with("Sidebar direction ")
                 || !narrow && text.starts_with("Started Design agent-")
             {
-                let natural = width_at(design::transcript(text.clone()).into());
+                // Narrow, what a report said gives way after its name.
+                let whole = match text.split_once(": ") {
+                    Some((name, _)) if narrow => name,
+                    _ => text.as_str(),
+                };
+                let natural = width_at(design::transcript(whole.to_owned()).into());
                 assert!(
                     bounds.width + 0.5 >= natural,
                     "{scenario}: {text:?} is cut to {} of {natural}",
@@ -17771,6 +17777,27 @@ fn a_message_without_a_summary_previews_what_it_says() {
     assert!(line("Message from tester: CI is down", "CI is down", body).is_none());
     assert!(
         delivery_message_line(Report, "Agent \"Review\" finished", "", body, preview).is_none()
+    );
+    // An agent's report reads as a message does: whom it is from, then
+    // what it reported (#7787).
+    let report = ItemContent::Delivery {
+        kind: Report,
+        from: String::new(),
+        sender: "thread-a".into(),
+        summary: String::new(),
+        body: body.into(),
+    };
+    let reported = super::super::coordination::delivery_preview(&report);
+    assert_eq!(reported.as_deref(), preview);
+    let Some(disclosure::Headline::Line { text, kept }) =
+        delivery_message_line(Report, "Report from Arendt", "", body, reported.as_deref())
+    else {
+        panic!("a report row previews its body");
+    };
+    assert_eq!(kept, "Report from Arendt");
+    assert_eq!(
+        text,
+        "Report from Arendt: Update from the review. Findings: • No implementation bugs. • The gate tracks critic error."
     );
     assert!(delivery_message_line(Message, "Message from tester", "", "  ", None).is_none());
     let blank = ItemContent::Delivery {
