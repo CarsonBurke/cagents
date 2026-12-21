@@ -6705,6 +6705,7 @@ fn switching_inactive_codex_terminal_reveals_and_focuses_its_card() {
             unreachable!();
         };
         terminal.launch.program = "codex".into();
+        terminal.launch.arguments = vec!["--remote".into(), "unix://".into()];
         terminal.continuity = TerminalContinuity::Live {
             host_session_id: HostSessionId::new("codex-host"),
             boot_id: BootId::new("boot"),
@@ -6755,6 +6756,17 @@ fn switching_inactive_codex_terminal_reveals_and_focuses_its_card() {
         );
         assert!(app.chat_start_pending(target));
     }
+}
+
+/// A focused live terminal running Codex as the CLI view of a thread the
+/// daemon serves, which is how a Codex terminal can switch to native chat.
+pub(super) fn live_codex_view_app() -> (Cagents, CardId, tempfile::TempDir) {
+    let (mut app, card, directory) = live_agent_app("codex");
+    let CardKind::Terminal(terminal) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!();
+    };
+    terminal.launch.arguments = vec!["--remote".into(), "unix://".into()];
+    (app, card, directory)
 }
 
 pub(super) fn live_agent_app(program: &str) -> (Cagents, CardId, tempfile::TempDir) {
@@ -7082,7 +7094,7 @@ fn busy_chat_snapshot() -> crate::chat::Snapshot {
 
 #[test]
 fn switching_a_live_terminal_to_native_chat_draws_the_swap() {
-    let (mut app, card, _socket) = live_agent_app("codex");
+    let (mut app, card, _socket) = live_codex_view_app();
     let focus_id = workspace_widget::card_focus_id(card).to_string();
     let composer_id = card_control_id(card, "chat-composer").to_string();
     assert!(

@@ -1721,8 +1721,13 @@ automatically.
   terminal, choose a permission mode in chat that Muse's terminal also has.
 - **Codex** threads use a cagents-owned local server, so native and CLI views
   attach to the same thread, even mid-response, and switching keeps drafts,
-  attachments, and pending native commands. Existing sessions on a shared Unix
-  socket can also be attached; remote WebSocket endpoints are not supported.
+  attachments, and pending native commands. A Codex terminal can switch to
+  chat when it is such a CLI view: a chat returned to its terminal, or an
+  agent run in one. Codex started any other way in a terminal, such as by
+  typing `codex` in a shell, keeps its conversation inside its own
+  process, so its switch is unavailable and says what to do instead: quit
+  Codex, close its tab, and open the conversation from **Resume
+  conversation**, which continues it in chat.
   cagents never picks a thread by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust

@@ -1327,7 +1327,9 @@ fn resolve_source(
         (provider == Provider::Codex && selection_authorized).then(|| selected.map(str::to_owned)).flatten()
     }).ok_or_else(|| {
         let message = match provider {
-        Provider::Codex => "This terminal is not associated with a managed thread. Open New thread to use native and CLI views of one conversation.",
+        // Only a CLI view of a thread this daemon serves can switch, and the
+        // window doesn't offer it otherwise; this answers one that asks anyway.
+        Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex, close this tab, and open the conversation from Resume conversation.",
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
         // Antigravity holds its conversation from the first message on, which
