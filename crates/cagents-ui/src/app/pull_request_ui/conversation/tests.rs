@@ -1762,3 +1762,85 @@ fn merged_pull_request_shows_changed_files_from_daemon_without_open_project() {
         "Show Change 42, merged, #42, 5 files changed, +18 −7 lines in the pull request"
     );
 }
+
+#[test]
+fn expired_conversation_checks_hide_details_and_accessible_name_uses_single_lowercase_sentence() {
+    use crate::sidebar::WorktreePullRequestState;
+    use crate::work::{Check, CheckState, Read};
+
+    let conversation = TerminalId::new();
+    let mut pr = row(20, Relation::Created);
+    pr.observed_at_unix_ms = Some(1_000);
+    pr.pull_request.as_mut().unwrap().read = Some(Read::new("me", 1_000));
+    pr.checks = vec![Check {
+        name: "build".into(),
+        workflow: "ci".into(),
+        state: CheckState::Failed,
+        url: String::new(),
+    }];
+    let first_lapse = WorktreePullRequestState::Open.holds_until(Some(1_000));
+    let extended_at = 10_000;
+    let extended_lapse = WorktreePullRequestState::Open.holds_until(Some(extended_at));
+
+    let mut state = State::default();
+    assert!(state.retarget(Some(conversation)));
+    state.update(
+        listed(conversation, 1, vec![pr.clone()], true),
+        &Observations::default(),
+    );
+    assert_eq!(state.hold_pull_requests(1_500), Some(first_lapse));
+    let key = WorkKey::PullRequest {
+        repository: pr.repository.clone(),
+        number: 20,
+    };
+    assert!(state.has_details(&key));
+    assert!(chosen_details(&state.rows()[0], 1_500).is_some());
+
+    // Extend only the lifecycle state via a newer credential-scoped read.
+    let mut seen = Observations::default();
+    let mut newer = pr.clone();
+    newer.pull_request.as_mut().unwrap().read = Some(Read::new("me", extended_at));
+    let newer_list = ConversationPullRequests {
+        generated_at_unix_ms: extended_at,
+        repository: Some(repo("me")),
+        pull_requests: vec![newer],
+        issues: Vec::new(),
+        transcript: crate::work::TranscriptCoverage::Complete,
+        forge_error: None,
+        worktrees: Vec::new(),
+    };
+    assert!(seen.take_conversation(&newer_list));
+    assert_eq!(state.show_pull_requests(&seen), Some(conversation));
+
+    // At `first_lapse`, state still holds (until `extended_lapse`), while
+    // checks have expired: marks, details toggle, and unfolded checks all hide.
+    assert_eq!(state.hold_pull_requests(first_lapse), Some(extended_lapse));
+    assert!(!state.has_details(&key));
+    assert!(chosen_details(&state.rows()[0], first_lapse).is_none());
+
+    // At `extended_lapse`, the accessible name uses a single lowercase
+    // lapsed sentence without duplicating a capitalized copy.
+    assert_eq!(state.hold_pull_requests(extended_lapse), None);
+    let work = Work::PullRequest {
+        row: &state.rows()[0],
+        worktree: None,
+    };
+    let parts = row_parts(
+        state.list.as_deref(),
+        extended_lapse,
+        work,
+        &|_| false,
+        &|_| None,
+    );
+    let described = parts.described(work, false, false);
+    assert!(described.contains(", open as of "), "{described}");
+    assert!(
+        !described.contains("Open as of "),
+        "accessible sentence must not duplicate capitalized lapsed status: {described}"
+    );
+    assert_eq!(
+        described.matches("not confirmed since").count(),
+        1,
+        "{described}"
+    );
+}

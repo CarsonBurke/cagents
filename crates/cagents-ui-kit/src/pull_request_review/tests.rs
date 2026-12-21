@@ -3,7 +3,7 @@ use super::*;
 use crate::github::RemoteValue;
 
 fn listed(number: u64) -> ListedPullRequest {
-    ListedPullRequest::new(pull_request(number), browser_unix_ms())
+    ListedPullRequest::new(pull_request(number), browser_unix_ms(), None)
 }
 
 /// A long title takes the summary's three lines and no more, the last
@@ -760,6 +760,7 @@ fn visible_browser_refreshes_on_cadence_and_drops_closed_rows() {
     })));
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(1)],
             next_cursor: None,
@@ -774,6 +775,7 @@ fn visible_browser_refreshes_on_cadence_and_drops_closed_rows() {
     assert!(state.listed_target(1).is_some());
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(2)],
             next_cursor: None,
@@ -901,6 +903,7 @@ fn neither_the_review_nor_the_browser_offers_a_refresh() {
     })));
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(1)],
             next_cursor: None,
@@ -920,6 +923,7 @@ fn neither_the_review_nor_the_browser_offers_a_refresh() {
     drop(state.update(Action::LoadList));
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Err("GitHub is unreachable.".into()),
     }));
     assert!(state.listed_target(1).is_some());
@@ -1189,6 +1193,7 @@ fn repository_search_ignores_obsolete_query_and_old_page() {
     );
     drop(state.update(Action::ListLoaded {
         generation: old_search,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(1)],
             next_cursor: None,
@@ -1200,6 +1205,7 @@ fn repository_search_ignores_obsolete_query_and_old_page() {
     assert!(state.search_request.loading);
     drop(state.update(Action::ListLoaded {
         generation: state.search_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(2)],
             next_cursor: None,
@@ -1210,6 +1216,7 @@ fn repository_search_ignores_obsolete_query_and_old_page() {
     assert_eq!(state.list, ListState::Loading, "the open list is still due");
     drop(state.update(Action::ListLoaded {
         generation: open,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(3)],
             next_cursor: None,
@@ -1230,6 +1237,7 @@ fn a_failed_search_typed_during_the_first_load_leaves_the_list_loading_truthfull
     drop(state.update(Action::BrowserSearch("needle".into())));
     drop(state.update(Action::ListLoaded {
         generation: state.search_request.generation,
+        reader: None,
         result: Err("offline".into()),
     }));
     assert!(
@@ -1243,6 +1251,7 @@ fn a_failed_search_typed_during_the_first_load_leaves_the_list_loading_truthfull
     );
     drop(state.update(Action::ListLoaded {
         generation: open,
+        reader: None,
         result: Err("offline".into()),
     }));
     assert_eq!(state.list, ListState::Failed("offline".into()));
@@ -1266,6 +1275,7 @@ fn cadence_refreshes_open_list_behind_an_active_search() {
     };
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![titled(2, "Flux sensor"), titled(1, "Flux capacitor")],
             next_cursor: None,
@@ -1275,6 +1285,7 @@ fn cadence_refreshes_open_list_behind_an_active_search() {
     drop(state.update(Action::BrowserSearch("flux".into())));
     drop(state.update(Action::ListLoaded {
         generation: state.search_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![titled(2, "Flux sensor"), titled(1, "Flux capacitor")],
             next_cursor: None,
@@ -1291,10 +1302,12 @@ fn cadence_refreshes_open_list_behind_an_active_search() {
     };
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(still_open()),
     }));
     drop(state.update(Action::ListLoaded {
         generation: state.search_request.generation,
+        reader: None,
         result: Ok(still_open()),
     }));
     let visible: Vec<_> = state
@@ -1644,6 +1657,7 @@ fn request_only_rows_count_toward_the_matching_caption() {
             viewer: None,
             requested,
             error: None,
+            confirmed_at_unix_ms: Some(browser_unix_ms()),
         }),
     )]);
 
@@ -1705,6 +1719,7 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
     drop(
         state.update(Action::ListLoaded {
             generation: state.list_request.generation,
+            reader: None,
             result: Ok(PullRequestPage {
                 pull_requests: (51..=150)
                     .rev()
@@ -1734,6 +1749,7 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
     assert_eq!(state.search_request.query, "capac");
     drop(state.update(Action::ListLoaded {
         generation: state.search_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: Vec::new(),
             next_cursor: None,
@@ -1746,6 +1762,7 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
     drop(state.update(Action::BrowserSearch("calibrate".into())));
     drop(state.update(Action::ListLoaded {
         generation: state.search_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![titled(7, "Calibrating sensors")],
             next_cursor: None,
@@ -1782,6 +1799,7 @@ fn browser_pages_are_lazy_deduplicated_and_retryable() {
     })));
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(1)],
             next_cursor: Some("page-2".into()),
@@ -1798,6 +1816,7 @@ fn browser_pages_are_lazy_deduplicated_and_retryable() {
     );
     drop(state.update(Action::ListLoaded {
         generation: page_generation,
+        reader: None,
         result: Err("offline".into()),
     }));
     assert!(
@@ -1808,6 +1827,7 @@ fn browser_pages_are_lazy_deduplicated_and_retryable() {
     drop(state.update(Action::LoadMore));
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(1), pull_request(2)],
             next_cursor: None,
@@ -1848,7 +1868,11 @@ fn browser_append_renews_only_rows_the_page_returned() {
             };
             request.started_at = read_at;
             let generation = request.generation;
-            drop(state.update(Action::ListLoaded { generation, result }));
+            drop(state.update(Action::ListLoaded {
+                generation,
+                reader: None,
+                result,
+            }));
         };
         let first = browser_unix_ms();
         let next = first + 1_000;
@@ -1918,9 +1942,9 @@ fn browser_search_prefers_its_newer_duplicate_with_its_own_evidence() {
     })));
     let mut old = pull_request(1);
     old.title = "Needle".into();
-    state.list = ListState::Ready(vec![ListedPullRequest::new(old, 1_000)]);
+    state.list = ListState::Ready(vec![ListedPullRequest::new(old, 1_000, None)]);
     state.browser_query = "needle".into();
-    let fresh = ListedPullRequest::new(pull_request(1), 2_000);
+    let fresh = ListedPullRequest::new(pull_request(1), 2_000, None);
     state.search = Some(RepositorySearch {
         query: "needle".into(),
         rows: vec![fresh.clone()],
@@ -1943,12 +1967,12 @@ fn browser_search_keeps_the_newer_lifecycle_visible_and_selectable() {
     let mut open = pull_request(1);
     open.title = "Renamed change".into();
     open.updated_at = "2026-01-02T00:00:00Z".into();
-    let open = ListedPullRequest::new(open, 1_000);
+    let open = ListedPullRequest::new(open, 1_000, None);
     state.list = ListState::Ready(vec![open.clone()]);
     state.browser_query = "needle".into();
     state.search = Some(RepositorySearch {
         query: "needle".into(),
-        rows: vec![ListedPullRequest::new(pull_request(1), 2_000)],
+        rows: vec![ListedPullRequest::new(pull_request(1), 2_000, None)],
         cursor: None,
     });
 
@@ -1966,6 +1990,7 @@ async fn browser_deadline_wakes_without_another_github_read() {
     state.list = ListState::Ready(vec![ListedPullRequest::new(
         pull_request(1),
         deadline - OPEN_HOLDS_FOR_MS,
+        None,
     )]);
     let wake = state.hold_browser_pull_requests(deadline - 1);
     let mut stream = iced::runtime::task::into_stream(wake).unwrap();
@@ -2013,9 +2038,12 @@ fn browser_rows_keep_the_destination_when_their_indicators_expire() {
     let read_at = 1_000;
     let at = WorktreePullRequestState::Open.holds_until(Some(read_at));
     let words = |now| {
+        let holds = Holds::at(now, Some(read_at));
         let mut row = browser_row(
             &pr,
-            Holds::at(now, Some(read_at)),
+            holds,
+            holds,
+            holds,
             Some("Needs your review"),
             false,
             false,
@@ -2042,6 +2070,132 @@ fn browser_rows_keep_the_destination_when_their_indicators_expire() {
 }
 
 #[test]
+fn browser_review_request_evidence_expires_independently_of_pr_rows() {
+    use crate::github::review_requests::{
+        Current, Entry,
+        scan::{History, Requested},
+    };
+    let (mut state, _) = state();
+    let key = target(20).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: key.clone(),
+        worktree: "/repo".into(),
+    })));
+    let review_at = 1_000;
+    let pr_at = 10_000;
+    let review_lapse = WorktreePullRequestState::Open.holds_until(Some(review_at));
+    state.list = ListState::Ready(vec![ListedPullRequest::new(pull_request(20), pr_at, None)]);
+    let current = Current {
+        id: "req-20".into(),
+        as_code_owner: false,
+        requested_reviewer: None,
+    };
+    let requested = BTreeMap::from([(
+        20,
+        Requested {
+            entry: Entry {
+                number: 20,
+                title: "Change 20".into(),
+                url: "https://github.com/o/r/pull/20".parse().unwrap(),
+                viewer_latest_review_request: Some(current.clone()),
+            },
+            current,
+            history: History::First,
+        },
+    )]);
+    state.sync_review_requests([(
+        &key,
+        &Arc::new(request_ui::Snapshot {
+            viewer: None,
+            requested,
+            error: None,
+            confirmed_at_unix_ms: Some(review_at),
+        }),
+    )]);
+
+    // Before review-request expiry, the review label shows and next lapse is review_lapse.
+    assert_eq!(state.hold_pull_requests(pr_at + 100), Some(review_lapse));
+    assert!(
+        browser_texts(&state)
+            .iter()
+            .any(|text| text.contains("Needs your review")),
+        "{:?}",
+        browser_texts(&state)
+    );
+
+    // At review_lapse, PR #20 is still fresh (confirmed at pr_at), but the
+    // review-request indicator disappears independently.
+    let pr_lapse = WorktreePullRequestState::Open.holds_until(Some(pr_at));
+    assert_eq!(state.hold_pull_requests(review_lapse), Some(pr_lapse));
+    let texts = browser_texts(&state);
+    assert!(
+        !texts.iter().any(|text| text.contains("Needs your review")),
+        "lapsed review-request evidence must not show on a fresh row: {texts:?}"
+    );
+    state.browser_filter = BrowserFilter::NeedsReview;
+    assert!(state.browser_matches().is_empty());
+    assert!(state.request_only_rows().is_empty());
+}
+
+#[test]
+fn browser_credential_scoped_observation_extends_state_without_extending_checks() {
+    use crate::pull_request_observations::Observations;
+    use crate::work::Read;
+
+    let (mut state, _) = state();
+    let key = target(20).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: key,
+        worktree: "/repo".into(),
+    })));
+    let mut pr = pull_request(20);
+    pr.status_check_rollup = Some(vec![crate::github::PullRequestCheckRollup::StatusContext {
+        context: "CI".into(),
+        state: RemoteValue("SUCCESS".into()),
+        target_url: None,
+        created_at: None,
+    }]);
+    let base = browser_unix_ms();
+    let browser_read = Read::new("me", base);
+    let later_read = Read::new("me", base + 10_000);
+    let other_read = Read::new("other", base + 20_000);
+    let action = browser_reply_as(
+        &mut state,
+        Some(browser_read),
+        Ok(PullRequestPage {
+            pull_requests: vec![pr.clone()],
+            next_cursor: None,
+        }),
+    );
+    drop(state.update(action));
+    assert_eq!(state.take_observed_reads().len(), 1);
+
+    // A newer read under different credentials does not extend the row.
+    let mut seen = Observations::default();
+    assert!(seen.take_listed([(&pr, Some(other_read))]));
+    state.show_pull_requests(&Arc::new(seen.clone()));
+    let browser_lapse = WorktreePullRequestState::Open.holds_until(Some(browser_read.at_unix_ms));
+    assert_eq!(state.hold_pull_requests(browser_lapse), None);
+
+    // A newer read under the same credentials with an unchanged lifecycle
+    // extends the row's state hold while its checks expire at browser_lapse.
+    assert!(seen.take_listed([(&pr, Some(later_read))]));
+    state.show_pull_requests(&Arc::new(seen));
+    let later_lapse = WorktreePullRequestState::Open.holds_until(Some(later_read.at_unix_ms));
+    assert_eq!(state.hold_pull_requests(browser_lapse), Some(later_lapse));
+    let texts = browser_texts(&state);
+    assert!(
+        !texts.iter().any(|text| text.contains("Checks passing")),
+        "browser checks must expire on the browser's own read_at: {texts:?}"
+    );
+    assert_eq!(
+        state.browser_matches()[0].confirmed_at,
+        later_read.at_unix_ms
+    );
+    assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
+}
+
+#[test]
 fn a_new_source_or_closed_lookup_rejects_old_browser_results() {
     let (mut state, _) = state();
     drop(state.set_source(Some(ReviewSource {
@@ -2052,6 +2206,7 @@ fn a_new_source_or_closed_lookup_rejects_old_browser_results() {
     drop(state.set_source(None));
     drop(state.update(Action::ListLoaded {
         generation: previous_list,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(1)],
             next_cursor: None,
@@ -2670,7 +2825,17 @@ fn refresh_cannot_move_a_held_row_press_to_another_pull_request() {
             .collect::<Vec<_>>();
         let rows = pull_requests
             .iter()
-            .map(|pull_request| browser_row(pull_request, Holds::default(), None, false, false))
+            .map(|pull_request| {
+                browser_row(
+                    pull_request,
+                    Holds::default(),
+                    Holds::default(),
+                    Holds::default(),
+                    None,
+                    false,
+                    false,
+                )
+            })
             .collect::<Vec<_>>();
         let mut ui = UserInterface::build(
             widget::column::with_children(rows).width(Length::Fixed(320.0)),
@@ -2711,6 +2876,7 @@ fn the_own_list_resolves_numbers_to_targets() {
     assert_eq!(state.list, ListState::Loading);
     drop(state.update(Action::ListLoaded {
         generation: state.list_request.generation,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(7)],
             next_cursor: None,
@@ -3095,12 +3261,13 @@ fn rate_limited_review_and_list_resume_on_cooldown_expiry_and_catch_up_respects_
     let list_gen = list_state.list_request.generation;
     drop(list_state.update(Action::ListLoaded {
         generation: list_gen,
+        reader: None,
         result: Err("rate limited".into()),
     }));
     assert!(list_state.list_request.catch_up_owed);
     list_state.search_request.loading = true;
     list_state.search_request.query = "fix".into();
-    list_state.search_loaded(Err("rate limited".into()));
+    list_state.search_loaded(Err("rate limited".into()), None);
     assert!(list_state.search_request.catch_up_owed);
 
     let gen_before = list_state.browser_generation;
@@ -3221,6 +3388,7 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
     // A late answer from the abandoned worker is ignored.
     drop(stuck.update(Action::ListLoaded {
         generation: old_gen,
+        reader: None,
         result: Ok(PullRequestPage {
             pull_requests: vec![pull_request(99)],
             next_cursor: None,

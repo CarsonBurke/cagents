@@ -354,6 +354,14 @@ pub struct State {
     /// out for.
     held_at: u64,
     lapses_at: Option<Option<u64>>,
+    /// Project repository path -> `Forge::Synced.at_unix_ms`, indexed once
+    /// when the board changes for O(1) fallback lookup on legacy cards that
+    /// carry no per-PR [`crate::work::Read`].
+    project_synced: HashMap<PathBuf, u64>,
+    /// Card identity -> original board evidence timestamp (Unix ms) before
+    /// cross-surface lifecycle overlay, keeping checks and review badges tied
+    /// to each card's own read without merging across distinct cards/projects.
+    card_evidence_at: HashMap<CardRef, u64>,
     /// Where this window shows each session, which names an untitled one.
     places: HashMap<TerminalId, SessionPlace>,
 }
@@ -933,12 +941,15 @@ impl State {
         self.apply_pins();
     }
 
-    /// Holds each card's pull request state to what the board's reads of
-    /// GitHub still vouch for at `now`, by the rule the sidebar and the
-    /// chat's links follow, and returns when time alone next changes that.
+    /// Holds each card's pull request state to what the board's and window's
+    /// credential-scoped reads of GitHub still vouch for at `now`, by the rule
+    /// the sidebar and the chat's links follow, and returns when time alone
+    /// next changes that.
     pub fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
+        let moved_backward = now < self.held_at;
         self.held_at = now;
-        if let Some(lapses_at) = self.lapses_at
+        if !moved_backward
+            && let Some(lapses_at) = self.lapses_at
             && lapses_at.is_none_or(|at| at > now)
         {
             return lapses_at;
@@ -947,12 +958,20 @@ impl State {
             board
                 .items
                 .iter()
-                .filter_map(|item| {
-                    let state = crate::sidebar::WorktreePullRequestState::from_work(
-                        item.pull_request.as_ref()?,
-                    );
-                    Some(state.holds_until(confirmed_at(board, item)))
+                .flat_map(|item| {
+                    let Some(pr) = item.pull_request.as_ref() else {
+                        return [None, None];
+                    };
+                    let state = crate::sidebar::WorktreePullRequestState::from_work(pr);
+                    let card = CardRef::of(item);
+                    let (state_at, evidence_at) = self.confirmation_times(&card, item);
+                    let state_until = Some(state.holds_until(state_at));
+                    let evidence_until = (pr.state == PullRequestState::Open
+                        && (pr.checks.is_some() || pr.review.is_some()))
+                    .then(|| state.holds_until(evidence_at));
+                    [state_until, evidence_until]
                 })
+                .flatten()
                 .filter(|&until| until > now && until != u64::MAX)
                 .min()
         });
@@ -960,17 +979,63 @@ impl State {
         lapses_at
     }
 
+    /// `(state_confirmed_at, evidence_confirmed_at)` for `item`'s pull request.
+    ///
+    /// A card carrying its own per-PR `Read` is confirmed by that read (not
+    /// its project's `Forge::Synced`, which may have reused a cached branch
+    /// lookup), extended for lifecycle state by any newer credential-scoped
+    /// observation in `self.pull_requests`. A legacy card without `Read` falls
+    /// back to the indexed `project_synced` map in O(1).
+    fn confirmation_times(&self, card: &CardRef, item: &Item) -> (Option<u64>, Option<u64>) {
+        let Some(pr) = item.pull_request.as_ref() else {
+            return (None, None);
+        };
+        let evidence_at = self.card_evidence_at.get(card).copied().or_else(|| {
+            pr.read
+                .map(|read| read.at_unix_ms)
+                .or_else(|| self.project_synced.get(&item.project).copied())
+        });
+        let state_at = evidence_at.max(self.pull_requests.confirmed_at(pr.read, &pr.url));
+        (state_at, evidence_at)
+    }
+
+    /// `(state_holds, evidence_holds)` for `item`'s pull request at `self.held_at`.
+    fn card_holds(&self, card: &CardRef, item: &Item) -> (Holds, Holds) {
+        let (state_at, evidence_at) = self.confirmation_times(card, item);
+        (
+            Holds::at(self.held_at, state_at),
+            Holds::at(self.held_at, evidence_at),
+        )
+    }
+
     /// What the board's reads of GitHub still vouch for of `item`'s pull
-    /// request.
+    /// request state.
+    #[cfg(test)]
     fn holds(&self, item: &Item) -> Holds {
-        let confirmed = self
-            .board
-            .as_ref()
-            .and_then(|board| confirmed_at(board, item));
-        Holds::at(self.held_at, confirmed)
+        self.card_holds(&CardRef::of(item), item).0
     }
 
     fn apply_pins(&mut self) {
+        self.project_synced.clear();
+        self.card_evidence_at.clear();
+        if let Some(confirmed) = &self.confirmed {
+            for project in &confirmed.projects {
+                if let Forge::Synced { at_unix_ms, .. } = project.forge {
+                    self.project_synced
+                        .insert(project.repository.clone(), at_unix_ms);
+                }
+            }
+            for item in &confirmed.items {
+                if let Some(pr) = &item.pull_request
+                    && let Some(at) = pr
+                        .read
+                        .map(|read| read.at_unix_ms)
+                        .or_else(|| self.project_synced.get(&item.project).copied())
+                {
+                    self.card_evidence_at.insert(CardRef::of(item), at);
+                }
+            }
+        }
         self.board = self
             .confirmed
             .as_ref()
@@ -1577,9 +1642,10 @@ impl State {
         top.push(self.card_menu(item, &card));
         // The glyph centres on the title's first line, and the lines beneath
         // start on the title's column, as a list row's caption does.
+        let (state_holds, evidence_holds) = self.card_holds(&card, item);
         let mut lines = vec![
             crate::ui_controls::leading_first_line(
-                status_glyph(item, self.holds(item)),
+                status_glyph(item, state_holds),
                 widget::row::with_children(top)
                     .spacing(space::XS)
                     .align_y(Alignment::Start),
@@ -1604,7 +1670,7 @@ impl State {
             )
             .into(),
         );
-        let marks = self.marks(item);
+        let marks = self.marks(item, state_holds, evidence_holds);
         if !marks.is_empty() || !item.sessions.is_empty() {
             let mut parts = marks;
             parts.push(widget::Space::new().width(Length::Fill).into());
@@ -1621,7 +1687,7 @@ impl State {
         let content = widget::column::with_children(lines).spacing(space::XS);
         let selected = self.menu.as_ref() == Some(&card);
         let button = widget::button::custom(content)
-            .name(open_name(item, self.holds(item)))
+            .name(open_name(item, state_holds))
             .id(card.control_id("open"))
             .class(card_style(selected))
             .padding(space::S)
@@ -1641,13 +1707,14 @@ impl State {
     fn row<'a>(&'a self, item: &'a Item) -> Element<'a, Action> {
         let card = CardRef::of(item);
         let destination = primary_destination(item);
+        let (state_holds, evidence_holds) = self.card_holds(&card, item);
         let mut title = vec![
-            status_glyph(item, self.holds(item)),
+            status_glyph(item, state_holds),
             crate::ui_controls::FadeText::heading(title(item))
                 .width(Length::Fill)
                 .into(),
         ];
-        title.extend(self.marks(item));
+        title.extend(self.marks(item, state_holds, evidence_holds));
         // Its agents, as on a card: pressing the mark focuses the one most
         // in need of the user.
         title.extend(self.agents(item));
@@ -1688,7 +1755,7 @@ impl State {
         let selected = self.menu.as_ref() == Some(&card);
         let button =
             widget::button::custom(widget::column::with_children(lines).spacing(space::XXS))
-                .name(open_name(item, self.holds(item)))
+                .name(open_name(item, state_holds))
                 .id(card.control_id("open"))
                 .class(card_style(selected))
                 .padding([space::XS + space::XXS, space::S])
@@ -1767,18 +1834,25 @@ impl State {
     /// uncommitted changes, conflicts and unreadable status, in the order a
     /// conversation's Work list marks them. A card with none of them has no
     /// marks.
-    fn marks<'a>(&'a self, item: &'a Item) -> Vec<Element<'a, Action>> {
+    fn marks<'a>(
+        &'a self,
+        item: &'a Item,
+        state_holds: Holds,
+        evidence_holds: Holds,
+    ) -> Vec<Element<'a, Action>> {
         let size = design::COMPACT_ICON_SIZE;
         let mut marks = Vec::new();
         if let Some(pull_request) = &item.pull_request {
+            let state = crate::sidebar::WorktreePullRequestState::from_work(pull_request);
             // The leading glyph gives the state unless an agent's activity
             // has its place; then a small glyph among the marks says it.
-            let holds = self.holds(item);
             if !status_glyph_is_pull_request(item) {
-                let state = crate::sidebar::WorktreePullRequestState::from_work(pull_request);
                 marks.push(crate::interaction::tooltip(
-                    crate::ui_controls::pull_request_state_glyph(holds.shown(Some(state)), size),
-                    pull_request_words(state, holds),
+                    crate::ui_controls::pull_request_state_glyph(
+                        state_holds.shown(Some(state)),
+                        size,
+                    ),
+                    pull_request_words(state, state_holds),
                 ));
             }
             if pull_request.state == PullRequestState::Open && item.worktree.is_some() {
@@ -1790,9 +1864,7 @@ impl State {
                         .map(|mark| mark.glyph(size)),
                 );
             }
-            if holds.shows(crate::sidebar::WorktreePullRequestState::from_work(
-                pull_request,
-            )) {
+            if state_holds.shows(state) && evidence_holds.shows(state) {
                 marks.extend(pull_request_badges(pull_request));
             }
         }
@@ -2281,10 +2353,21 @@ fn title(item: &Item) -> &str {
 /// A card's accessible name: what pressing it opens, and its state and
 /// column, which no word on it draws.
 fn open_name(item: &Item, holds: Holds) -> String {
+    let glyph = match Leading::of(item) {
+        Leading::Working => "An agent is working".to_owned(),
+        Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
+        Leading::PullRequest(pull_request) => pull_request_words_in_sentence(
+            crate::sidebar::WorktreePullRequestState::from_work(pull_request),
+            holds,
+        ),
+        Leading::Branch if item.branch.is_none() => "Detached worktree".to_owned(),
+        Leading::Branch if item.worktree.is_some() => "Worktree".to_owned(),
+        Leading::Branch => "Branch".to_owned(),
+    };
     format!(
-        "Open {}, {}",
+        "Open {}, {glyph}, {}",
         spoken_label(item),
-        status_words(item, holds).replace(" · ", ", ")
+        item.column.label()
     )
 }
 
@@ -2326,22 +2409,6 @@ fn status_glyph<'a>(item: &Item, holds: Holds) -> Element<'a, Action> {
     crate::interaction::tooltip(leading_glyph(item, holds), status_words(item, holds))
 }
 
-/// When GitHub last confirmed `item`'s pull request: the latest of its own
-/// read and its project's last successful poll, which confirms what it
-/// listed even when GitHub said nothing had changed.
-fn confirmed_at(board: &Board, item: &Item) -> Option<u64> {
-    let read = item.pull_request.as_ref()?.read.map(|read| read.at_unix_ms);
-    let synced = board
-        .projects
-        .iter()
-        .find(|project| project.repository == item.project)
-        .and_then(|project| match project.forge {
-            Forge::Synced { at_unix_ms, .. } => Some(at_unix_ms),
-            _ => None,
-        });
-    read.max(synced)
-}
-
 /// What a pull request's state glyph says: its state, or once no recent read
 /// confirms it, what it was and when GitHub last said so.
 fn pull_request_words(state: crate::sidebar::WorktreePullRequestState, holds: Holds) -> String {
@@ -2349,6 +2416,18 @@ fn pull_request_words(state: crate::sidebar::WorktreePullRequestState, holds: Ho
         format!("{} pull request", state.label())
     } else {
         holds.lapsed_words(Some(state))
+    }
+}
+
+/// The same status phrased in lowercase for an accessible sentence.
+fn pull_request_words_in_sentence(
+    state: crate::sidebar::WorktreePullRequestState,
+    holds: Holds,
+) -> String {
+    if holds.shows(state) {
+        format!("{} pull request", state.label_in_sentence())
+    } else {
+        holds.lapsed_words_in_sentence(Some(state))
     }
 }
 

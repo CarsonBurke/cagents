@@ -492,7 +492,12 @@ impl Facts {
                             repository: Repository::of(link.repository),
                             number: link.number,
                         },
-                        fact.display(link.relation, conversation_read_at(row), now),
+                        fact.display(
+                            link.relation,
+                            conversation_read_at(row),
+                            conversation_evidence_at(row),
+                            now,
+                        ),
                     ))
                 })
                 // A number is a pull request or an issue, never both; a pull
@@ -506,25 +511,27 @@ impl Facts {
     }
 
     /// What a project lists, each pull request by its address, with the
-    /// states that still hold.
-    fn of_project(project: &SidebarProject, holds: Holds) -> Self {
+    /// states and evidence that still hold at `now`.
+    fn of_project(project: &SidebarProject, polled_at: Option<u64>, now: u64) -> Self {
         Self(
             project
                 .display_pull_requests()
                 .iter()
                 .filter_map(|row| {
                     let key = PullRequestKey::from_url(row.url.as_str()).ok()?;
+                    let state_holds = Holds::at(now, row.state_confirmed_at(polled_at));
+                    let checks_holds = Holds::at(now, row.checks_confirmed_at(polled_at));
                     Some((
                         Id::of(&key),
                         Fact {
                             title: displayable(&row.title),
                             glyph: row
                                 .state
-                                .filter(|state| holds.shows(*state))
+                                .filter(|state| state_holds.shows(*state))
                                 .map(ReferenceState::PullRequest),
                             kind: ReferenceKind::PullRequest,
                             address: Arc::from(row.url.as_str()),
-                            details: card::Details::of_project(row),
+                            details: card::Details::of_project(row, checks_holds),
                         },
                     ))
                 })
@@ -591,23 +598,41 @@ impl<'a> ConversationLink<'a> {
 }
 
 impl ConversationFact<'_> {
-    fn display(self, relation: Relation, read_at: Option<u64>, now: u64) -> Fact {
-        Fact {
-            title: displayable(self.title),
-            address: Arc::from(self.address),
-            glyph: (holds_until(self.state, read_at) > now)
-                .then_some(ReferenceState::PullRequest(self.state)),
-            kind: ReferenceKind::PullRequest,
-            details: card::Details {
-                updated_at: card::timestamp(self.updated_at),
-                checks: self.counts.map(|counts| Checks::Counted {
+    fn display(
+        self,
+        relation: Relation,
+        state_read_at: Option<u64>,
+        evidence_read_at: Option<u64>,
+        now: u64,
+    ) -> Fact {
+        let state_holds = holds_until(self.state, state_read_at) > now;
+        let evidence_holds = state_holds && holds_until(self.state, evidence_read_at) > now;
+        let checks = evidence_holds
+            .then(|| {
+                self.counts.map(|counts| Checks::Counted {
                     counts,
                     failing: self.failing.map(|(name, url)| FailingCheck {
                         name: name.into(),
                         url: url.map(str::to_owned),
                     }),
-                }),
-                review: self.review,
+                })
+            })
+            .flatten();
+        let review = self.review.filter(|_| evidence_holds);
+        let read_at = if checks.is_some() || review.is_some() {
+            evidence_read_at.or(state_read_at)
+        } else {
+            state_read_at
+        };
+        Fact {
+            title: displayable(self.title),
+            address: Arc::from(self.address),
+            glyph: state_holds.then_some(ReferenceState::PullRequest(self.state)),
+            kind: ReferenceKind::PullRequest,
+            details: card::Details {
+                updated_at: card::timestamp(self.updated_at),
+                checks,
+                review,
                 size: self.diff.map(|diff| Size {
                     additions: diff.additions,
                     deletions: diff.deletions,
@@ -652,11 +677,17 @@ fn listed_state(row: &ConversationPullRequest) -> Option<(WorktreePullRequestSta
     Some((state, holds_until(state, conversation_read_at(row))))
 }
 
-/// When a conversation's list last confirmed what it says of `row`.
+/// When a conversation's list last confirmed what it says of `row`'s state.
 pub fn conversation_read_at(row: &ConversationPullRequest) -> Option<u64> {
     let pull_request = row.pull_request.as_ref()?;
     // A listing GitHub says is unchanged is confirmed later than it was read.
     (pull_request.read.map(|read| read.at_unix_ms)).max(row.observed_at_unix_ms)
+}
+
+/// When the checks and review carried by `row` were last confirmed.
+pub fn conversation_evidence_at(row: &ConversationPullRequest) -> Option<u64> {
+    row.observed_at_unix_ms
+        .or_else(|| row.pull_request.as_ref()?.read.map(|read| read.at_unix_ms))
 }
 
 /// The window's index of what its projects list of pull requests, which every
@@ -688,15 +719,44 @@ struct Listed {
     revision: u64,
     key: Option<GitHubRepoKey>,
     repository: Option<Repository>,
-    holds: Holds,
+    polled: Option<u64>,
+    checked_at: u64,
+    lapses_at: Option<u64>,
     facts: Arc<Facts>,
+}
+
+fn project_lapses_at(project: &SidebarProject, polled: Option<u64>, now: u64) -> Option<u64> {
+    let mut lapse = Holds::next_lapse(now, polled);
+    for row in project.display_pull_requests() {
+        let state_at = row.state_confirmed_at(polled);
+        let checks_at = row.checks_confirmed_at(polled);
+        let next_for = |at: Option<u64>| match row.state {
+            Some(state) => {
+                let until = state.holds_until(at);
+                (until > now && until != u64::MAX).then_some(until)
+            }
+            None => Holds::next_lapse(now, at),
+        };
+        if let Some(at) = next_for(state_at) {
+            lapse = Some(lapse.map_or(at, |soonest| soonest.min(at)));
+        }
+        if !row.is_terminal()
+            && (row.checks != crate::sidebar::CheckStatus::Unknown
+                || row.review.is_some()
+                || row.merges_cleanly.is_some())
+            && let Some(at) = next_for(checks_at)
+        {
+            lapse = Some(lapse.map_or(at, |soonest| soonest.min(at)));
+        }
+    }
+    lapse
 }
 
 impl Board {
     /// Rebuilds the part of the index for each project whose pull requests or
     /// repository changed since it was built, or whose states no longer hold
-    /// at `now` given when its poll last succeeded, and reports whether
-    /// anything the index says did.
+    /// at `now` given each pull request's confirmation and the project's last
+    /// poll, and reports whether anything the index says did.
     pub fn refresh<'a>(
         &mut self,
         projects: &[SidebarProject],
@@ -704,8 +764,6 @@ impl Board {
         polled_at: impl Fn(ProjectId) -> Option<u64>,
         now: u64,
     ) -> bool {
-        // Read each project's `polled_at` once instead of repeating map
-        // lookups across poll observation, lapse computation, and freshness.
         let mut polled_changed = self.polled.len() != projects.len();
         let mut lapses_at = None::<u64>;
         let mut all_current = self.projects.len() == projects.len();
@@ -714,33 +772,37 @@ impl Board {
             if !polled_changed && self.polled[index] != (project.id, polled) {
                 polled_changed = true;
             }
-            if let Some(at) = Holds::next_lapse(now, polled) {
-                lapses_at = Some(lapses_at.map_or(at, |soonest| soonest.min(at)));
-            }
             if all_current {
                 let listed = &self.projects[index];
-                if listed.project != project.id
-                    || listed.holds != Holds::at(now, polled)
-                    || listed.revision != project.pull_requests_revision()
-                    || listed.key.as_ref() != repository(project.id)
+                if listed.project == project.id
+                    && listed.revision == project.pull_requests_revision()
+                    && listed.key.as_ref() == repository(project.id)
+                    && listed.polled == polled
+                    && now >= listed.checked_at
+                    && listed.lapses_at.is_none_or(|at| now < at)
                 {
-                    all_current = false;
+                    if let Some(at) = listed.lapses_at {
+                        lapses_at = Some(lapses_at.map_or(at, |soonest| soonest.min(at)));
+                    }
+                    continue;
                 }
+                all_current = false;
             }
         }
-        if polled_changed {
+        if polled_changed || !all_current {
             self.observe_polls(projects, &repository, &polled_at);
         }
-        self.lapses_at = lapses_at;
         if all_current {
+            self.lapses_at = lapses_at;
             return false;
         }
-        let holds = |project| Holds::at(now, polled_at(project));
-        let current = |listed: &Listed, project: &SidebarProject| {
+        let current = |listed: &Listed, project: &SidebarProject, polled: Option<u64>| {
             listed.project == project.id
-                && listed.holds == holds(project.id)
                 && listed.revision == project.pull_requests_revision()
                 && listed.key.as_ref() == repository(project.id)
+                && listed.polled == polled
+                && now >= listed.checked_at
+                && listed.lapses_at.is_none_or(|at| now < at)
         };
         let mut previous = std::mem::take(&mut self.projects)
             .into_iter()
@@ -749,19 +811,22 @@ impl Board {
         self.projects = projects
             .iter()
             .map(|project| {
+                let polled = polled_at(project.id);
                 let old = match previous.remove(&project.id) {
-                    Some(old) if current(&old, project) => return old,
+                    Some(old) if current(&old, project, polled) => return old,
                     old => old,
                 };
                 let key = repository(project.id).cloned();
-                let holds = holds(project.id);
-                let facts = Facts::of_project(project, holds);
+                let facts = Facts::of_project(project, polled, now);
+                let project_lapse = project_lapses_at(project, polled, now);
                 Listed {
                     project: project.id,
                     revision: project.pull_requests_revision(),
                     repository: key.as_ref().map(Repository::of),
                     key,
-                    holds,
+                    polled,
+                    checked_at: now,
+                    lapses_at: project_lapse,
                     facts: match old {
                         Some(old) if *old.facts == facts => old.facts,
                         _ => Arc::new(facts),
@@ -769,6 +834,11 @@ impl Board {
                 }
             })
             .collect();
+        self.lapses_at = self
+            .projects
+            .iter()
+            .filter_map(|listed| listed.lapses_at)
+            .min();
         let reads_alike = self.facts.len() == self.projects.len()
             && self.repositories.len() == self.projects.len()
             && self
@@ -797,37 +867,46 @@ impl Board {
         true
     }
 
-    /// Tells the window's cards when each repository was last polled, when
-    /// any project's poll moved.
+    /// Tells the window's cards when each repository was last polled and each
+    /// pull request was last confirmed.
     fn observe_polls<'a>(
         &mut self,
         projects: &[SidebarProject],
         repository: &impl Fn(ProjectId) -> Option<&'a GitHubRepoKey>,
         polled_at: &impl Fn(ProjectId) -> Option<u64>,
     ) {
-        let unchanged = self.polled.len() == projects.len()
-            && projects
-                .iter()
-                .zip(&self.polled)
-                .all(|(project, (id, at))| project.id == *id && polled_at(project.id) == *at);
-        if unchanged {
-            return;
-        }
         self.polled = projects
             .iter()
             .map(|project| (project.id, polled_at(project.id)))
             .collect();
-        self.window.polled(
-            projects
-                .iter()
-                .filter_map(|project| {
-                    Some((
-                        Repository::of(repository(project.id)?),
-                        polled_at(project.id)?,
-                    ))
-                })
-                .collect(),
-        );
+        let polled = projects
+            .iter()
+            .filter_map(|project| {
+                Some((
+                    Repository::of(repository(project.id)?),
+                    polled_at(project.id)?,
+                ))
+            })
+            .collect();
+        let mut confirmed = HashMap::<Id, (Option<u64>, Option<u64>)>::new();
+        for project in projects {
+            let fallback = polled_at(project.id);
+            for row in project.display_pull_requests() {
+                let Ok(key) = PullRequestKey::from_url(row.url.as_str()) else {
+                    continue;
+                };
+                let state_at = row.state_confirmed_at(fallback);
+                let checks_at = row.checks_confirmed_at(fallback);
+                confirmed
+                    .entry(Id::of(&key))
+                    .and_modify(|(existing_state, existing_checks)| {
+                        *existing_state = (*existing_state).max(state_at);
+                        *existing_checks = (*existing_checks).max(checks_at);
+                    })
+                    .or_insert((state_at, checks_at));
+            }
+        }
+        self.window.polled(polled, confirmed);
     }
 
     /// Indexes where `projects` have each pull request checked out, for the
@@ -979,7 +1058,7 @@ impl Inspected {
     }
 }
 
-/// When the first state `list` still shows at `now` stops showing.
+/// When the first state or evidence `list` still shows at `now` stops showing.
 fn lapses_at(list: &ConversationPullRequests, now: u64) -> Option<u64> {
     let issues = list.issues.iter().map(|issue| {
         holds_until(
@@ -989,8 +1068,18 @@ fn lapses_at(list: &ConversationPullRequests, now: u64) -> Option<u64> {
     });
     list.pull_requests
         .iter()
-        .filter_map(listed_state)
-        .map(|(_, until)| until)
+        .flat_map(|row| {
+            let Some((state, state_until)) = listed_state(row) else {
+                return [None, None];
+            };
+            let has_evidence = row.pull_request.as_ref().is_some_and(|pr| {
+                pr.checks.is_some_and(|counts| counts.outcome().is_some()) || pr.review.is_some()
+            });
+            let evidence_until =
+                has_evidence.then(|| holds_until(state, conversation_evidence_at(row)));
+            [Some(state_until), evidence_until]
+        })
+        .flatten()
         .chain(issues)
         .filter(|&until| until > now && until < u64::MAX)
         .min()

@@ -130,7 +130,6 @@ impl Observations {
             return false;
         }
         let newest = newest();
-        let changed = before.is_none_or(|known| known.newest != newest);
         self.0.insert(
             key,
             Arc::new(Seen {
@@ -140,7 +139,7 @@ impl Observations {
             }),
         );
         self.prune();
-        changed
+        true
     }
 
     fn prune(&mut self) {
@@ -162,6 +161,21 @@ impl Observations {
             return None;
         }
         self.0.get(&(reader, key(url)?)).map(Arc::as_ref)
+    }
+
+    /// When GitHub last confirmed the pull request at `url` under the same
+    /// credentials as `read`: the later of `read` itself and the newest
+    /// observation under `read.reader`.
+    pub fn confirmed_at(&self, read: Option<Read>, url: &str) -> Option<u64> {
+        let read = read?;
+        Some(self.seen(read.reader, url).map_or(read.at_unix_ms, |seen| {
+            read.at_unix_ms.max(seen.read.at_unix_ms)
+        }))
+    }
+
+    /// When GitHub last confirmed the pull request at `url` under `reader`.
+    pub fn confirmed_at_for(&self, reader: Option<u64>, url: &str) -> Option<u64> {
+        Some(self.seen(reader?, url)?.read.at_unix_ms)
     }
 
     /// `row` as the newest read of its pull request has it, when that is
@@ -252,24 +266,48 @@ impl Observations {
 
     fn conversation_row(&self, row: &ConversationPullRequest) -> Option<ConversationPullRequest> {
         let own = row.pull_request.as_ref()?;
-        let shown = self.pull_request(own)?;
-        let checks = if shown.checks == own.checks {
-            row.checks.clone()
+        let own_evidence_at = row
+            .observed_at_unix_ms
+            .or_else(|| own.read.map(|read| read.at_unix_ms));
+        if let Some(shown) = self.pull_request(own) {
+            let checks = if shown.checks == own.checks {
+                row.checks.clone()
+            } else {
+                Vec::new()
+            };
+            // The row says how old its checks and review are while it has any.
+            let observed_at_unix_ms = if checks.is_empty() && shown.review.is_none() {
+                shown.read.map(|read| read.at_unix_ms)
+            } else {
+                own_evidence_at
+            };
+            return Some(ConversationPullRequest {
+                observed_at_unix_ms,
+                // Its lines and changed-file count are those of the head they were counted on.
+                diff: row.diff.filter(|_| shown.head_oid == own.head_oid),
+                changed_files: row.changed_files.filter(|_| shown.head_oid == own.head_oid),
+                checks,
+                pull_request: Some(shown),
+                ..row.clone()
+            });
+        }
+        // A newer read confirming an unchanged lifecycle still extends the
+        // hold on the pull request's state while pinning `observed_at_unix_ms`
+        // to the original evidence time for any checks or review on this row.
+        let seen = self.seen(own.read?.reader, &own.url)?;
+        let own_at = own.read.map_or(0, |read| read.at_unix_ms);
+        if seen.read.at_unix_ms <= own_at {
+            return None;
+        }
+        let observed_at_unix_ms = if row.checks.is_empty() && own.review.is_none() {
+            Some(seen.read.at_unix_ms)
         } else {
-            Vec::new()
+            own_evidence_at
         };
-        // The row says how old its checks and review are while it has any.
-        let observed_at_unix_ms = if checks.is_empty() && shown.review.is_none() {
-            shown.read.map(|read| read.at_unix_ms)
-        } else {
-            row.observed_at_unix_ms
-        };
+        let mut shown = own.clone();
+        shown.read = Some(seen.read);
         Some(ConversationPullRequest {
             observed_at_unix_ms,
-            // Its lines and changed-file count are those of the head they were counted on.
-            diff: row.diff.filter(|_| shown.head_oid == own.head_oid),
-            changed_files: row.changed_files.filter(|_| shown.head_oid == own.head_oid),
-            checks,
             pull_request: Some(shown),
             ..row.clone()
         })
@@ -284,7 +322,17 @@ impl Observations {
         else {
             return false;
         };
+        // Never overwrite a newer GitHub lifecycle with an older observation.
+        if let (Some(row_ms), Some(seen_updated)) = (row.updated_at_unix_ms, seen.updated)
+            && i64::try_from(row_ms)
+                .ok()
+                .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                .is_some_and(|row_updated| row_updated > seen_updated)
+        {
+            return false;
+        }
         let newest = &seen.newest;
+        let confirmed_at = row.confirmed_at.max(Some(seen.read.at_unix_ms));
         let same_head = row.head_oid.as_ref() == Some(&newest.head_oid);
         let own_open = matches!(
             row.state,
@@ -304,12 +352,55 @@ impl Observations {
         if same_head
             && (row.checks, row.state, row.draft) == (checks, state, newest.draft)
             && row.title == newest.title
+            && row.confirmed_at == confirmed_at
         {
             return false;
         }
+        let state_changed = row.state != state;
         (row.checks, row.state, row.draft) = (checks, state, newest.draft);
         row.title.clone_from(&newest.title);
         row.head_oid = Some(newest.head_oid.clone());
+        row.confirmed_at = confirmed_at;
+        if state_changed {
+            row.refresh_lapsed_text();
+        }
+        true
+    }
+
+    /// Updates a PR browser row to the newest credential-scoped read of its
+    /// pull request, extending its lifecycle confirmation while leaving its
+    /// checks tied to the browser's own read time.
+    pub(crate) fn show_browser(
+        &self,
+        row: &mut crate::pull_request_review::ListedPullRequest,
+    ) -> bool {
+        let Some(seen) = row
+            .reader()
+            .and_then(|reader| self.seen(reader, row.pull_request().url.as_str()))
+        else {
+            return false;
+        };
+        if row.updated_at() > seen.updated {
+            return false;
+        }
+        let newest = &seen.newest;
+        let confirmed_at = row.confirmed_at().max(seen.read.at_unix_ms);
+        let own = Lifecycle::of_listed(row.pull_request());
+        if own == *newest {
+            return row.extend_confirmed_at(confirmed_at);
+        }
+        let same_head = own.head_oid == newest.head_oid;
+        let same_phase = own.open() == newest.open();
+        row.apply_observation(
+            &newest.title,
+            newest.state,
+            newest.draft,
+            &newest.head_oid,
+            &newest.updated_at,
+            seen.updated,
+            same_head && same_phase,
+            confirmed_at,
+        );
         true
     }
 }
@@ -472,19 +563,42 @@ mod tests {
             assert!(!seen.show_sidebar(&mut project));
         }
         // Checks move without `updatedAt`: another's later read of the same
-        // update leaves what each surface read itself.
+        // update extends the lifecycle hold across surfaces while leaving each
+        // surface's own checks and review evidence at their original read time.
         let mut seen = Observations::default();
-        seen.take_row(&own);
+        assert!(seen.take_row(&own));
         let later = PullRequest {
             checks: None,
             review: None,
             read: Some(Read::new("me", 2)),
             ..own.clone()
         };
-        assert!(!seen.take_row(&later));
+        assert!(seen.take_row(&later));
         assert!(seen.pull_request(&own).is_none());
-        assert!(seen.conversation_row(&listed).is_none());
-        assert!(!seen.show_sidebar(&mut sidebar()));
+        assert_eq!(seen.confirmed_at(own.read, &own.url), Some(2));
+        let extended_conversation = seen.conversation_row(&listed).unwrap();
+        assert_eq!(
+            extended_conversation
+                .pull_request
+                .as_ref()
+                .and_then(|pr| pr.read),
+            later.read
+        );
+        assert_eq!(extended_conversation.observed_at_unix_ms, Some(1));
+        assert_eq!(extended_conversation.checks, detail);
+        let mut extended_sidebar = sidebar();
+        assert!(seen.show_sidebar(&mut extended_sidebar));
+        assert_eq!(extended_sidebar.confirmed_at, Some(2));
+        assert_eq!(extended_sidebar.read_at, Some(1));
+        assert_eq!(extended_sidebar.checks, CheckStatus::Pending);
+        assert!(!seen.show_sidebar(&mut extended_sidebar));
+        // A different credential's later read does not extend the hold.
+        let other = PullRequest {
+            read: Some(Read::new("other", 3)),
+            ..own.clone()
+        };
+        assert!(seen.take_row(&other));
+        assert_eq!(seen.confirmed_at(own.read, &own.url), Some(2));
     }
 
     #[test]

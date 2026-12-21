@@ -8,6 +8,8 @@ pub struct Snapshot {
     pub viewer: Option<crate::github::review_requests::Viewer>,
     pub requested: std::collections::BTreeMap<u64, crate::github::review_requests::scan::Requested>,
     pub error: Option<String>,
+    /// When GitHub last confirmed this repository's review requests (Unix ms).
+    pub confirmed_at_unix_ms: Option<u64>,
 }
 
 pub(super) struct State {
@@ -64,6 +66,24 @@ impl State {
                 "Needs your review"
             }
         })
+    }
+    pub fn confirmed_at_unix_ms(&self) -> Option<u64> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.confirmed_at_unix_ms)
+    }
+    pub fn holds(&self, now: u64) -> Holds {
+        Holds::at(now, self.confirmed_at_unix_ms())
+    }
+    pub fn is_confirmed(&self, now: u64) -> bool {
+        self.holds(now).shows(WorktreePullRequestState::Open)
+    }
+    pub fn lapses_at(&self, now: u64) -> Option<u64> {
+        if self.requested().is_empty() {
+            return None;
+        }
+        let until = WorktreePullRequestState::Open.holds_until(self.confirmed_at_unix_ms());
+        (until > now && until != u64::MAX).then_some(until)
     }
 }
 

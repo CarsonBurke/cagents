@@ -160,10 +160,10 @@ pub(super) struct State {
     /// When, by Unix milliseconds, a pull request link next shows a state
     /// nothing has confirmed for too long.
     pub(super) labels_lapse_at: Option<u64>,
-    /// Cached `(projects_rev, listed_rev, checked_at, lapse_at)` for the
-    /// project-list half of [`Cagents::hold_pull_requests`], avoiding a full
-    /// project/PR/worktree scan on every unrelated UI message.
-    pub(super) projects_hold_cache: Option<(u64, u64, u64, Option<u64>)>,
+    /// Cached `(projects_rev, listed_rev, review_requests_rev, checked_at,
+    /// lapse_at)` for the project-list half of [`Cagents::hold_pull_requests`],
+    /// avoiding a full project/PR/worktree scan on every unrelated UI message.
+    pub(super) projects_hold_cache: Option<(u64, u64, u64, u64, Option<u64>)>,
     /// Cached `(projects_rev, listed_rev, github_rev, checked_at, board_lapses_at)`
     /// for [`Cagents::sync_pull_request_labels`], skipping `pull_request_board.refresh`
     /// in O(1) when neither projects, GitHub availability, poll times, nor
@@ -437,9 +437,10 @@ impl State {
         self.schedule.finished(project, succeeded);
     }
 
-    /// A read answered with `project`'s pull requests as they are now.
-    pub(super) fn listed(&mut self, project: ProjectId) {
-        self.schedule.listed.insert(project, unix_ms());
+    /// Records that a read answered with `project`'s pull requests at `at`
+    /// (Unix milliseconds).
+    pub(super) fn listed_at_time(&mut self, project: ProjectId, at: u64) {
+        self.schedule.listed.insert(project, at);
         self.schedule.listed_revision = self.schedule.listed_revision.wrapping_add(1);
     }
 

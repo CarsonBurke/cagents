@@ -419,10 +419,14 @@ impl Cagents {
             .filter_map(|state| state.show_pull_requests(seen))
             .collect();
         for runtime in self.cards.values_mut() {
-            if let CardRuntime::Chat(runtime) = runtime
-                && relisted.contains(&runtime.session.id)
-            {
-                runtime.relabel_pull_requests();
+            match runtime {
+                CardRuntime::Chat(runtime) if relisted.contains(&runtime.session.id) => {
+                    runtime.relabel_pull_requests();
+                }
+                CardRuntime::PullRequests(pane) => {
+                    pane.review.show_pull_requests(seen);
+                }
+                _ => {}
             }
         }
     }

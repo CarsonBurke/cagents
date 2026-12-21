@@ -49,23 +49,32 @@ pub(crate) struct Details {
 }
 
 impl Details {
-    /// What a project's listing says of `row`.
-    pub(crate) fn of_project(row: &SidebarPullRequest) -> Self {
+    /// What a project's listing says of `row`, keeping its checks, review and
+    /// mergeability tied to `checks_holds`.
+    pub(crate) fn of_project(
+        row: &SidebarPullRequest,
+        checks_holds: crate::ui_controls::Holds,
+    ) -> Self {
         use crate::sidebar::CheckStatus;
         let named = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+        let evidence_shows = row.state.is_none_or(|state| checks_holds.shows(state));
         Self {
             author: row.author.clone(),
             head: named(&row.head_ref),
             base: named(&row.base_ref),
             updated_at: row.updated_at_unix_ms,
-            checks: match row.checks {
-                CheckStatus::Passing => Some(Checks::Verdict(CheckOutcome::Passing)),
-                CheckStatus::Pending => Some(Checks::Verdict(CheckOutcome::Pending)),
-                CheckStatus::Failing => Some(Checks::Verdict(CheckOutcome::Failing)),
-                CheckStatus::Unknown => None,
+            checks: if evidence_shows {
+                match row.checks {
+                    CheckStatus::Passing => Some(Checks::Verdict(CheckOutcome::Passing)),
+                    CheckStatus::Pending => Some(Checks::Verdict(CheckOutcome::Pending)),
+                    CheckStatus::Failing => Some(Checks::Verdict(CheckOutcome::Failing)),
+                    CheckStatus::Unknown => None,
+                }
+            } else {
+                None
             },
-            review: row.review,
-            merges_cleanly: row.merges_cleanly,
+            review: row.review.filter(|_| evidence_shows),
+            merges_cleanly: row.merges_cleanly.filter(|_| evidence_shows),
             size: row.size.map(|size| Size {
                 additions: size.additions,
                 deletions: size.deletions,
@@ -207,6 +216,9 @@ pub struct PlacePane {
 pub(crate) struct Window {
     work: HashMap<Id, Arc<[Place]>>,
     polled: Vec<(Repository, u64)>,
+    /// Per-PR `(state_confirmed_at, checks_confirmed_at)` for rows whose
+    /// confirmation timestamps differ from or refine their repository's poll.
+    confirmed: HashMap<Id, (Option<u64>, Option<u64>)>,
     /// Which of the window's states this is, for a [`Stamp`].
     generation: u64,
 }
@@ -218,6 +230,10 @@ impl Window {
             .filter(|(polled, _)| polled == repository)
             .map(|(_, at)| *at)
             .max()
+    }
+
+    fn confirmed(&self, id: &Id) -> Option<(Option<u64>, Option<u64>)> {
+        self.confirmed.get(id).copied()
     }
 }
 
@@ -241,13 +257,19 @@ impl Shared {
         });
     }
 
-    /// Records when each repository was polled, unless that is unchanged.
-    pub(crate) fn polled(&self, polled: Vec<(Repository, u64)>) {
+    /// Records when each repository was polled and each listed pull request
+    /// was confirmed, unless unchanged.
+    pub(crate) fn polled(
+        &self,
+        polled: Vec<(Repository, u64)>,
+        confirmed: HashMap<Id, (Option<u64>, Option<u64>)>,
+    ) {
         let current = self.get();
-        if current.polled != polled {
+        if current.polled != polled || current.confirmed != confirmed {
             self.set(Window {
                 work: current.work.clone(),
                 polled,
+                confirmed,
                 generation: 0,
             });
         }
@@ -261,6 +283,7 @@ impl Shared {
             self.set(Window {
                 work,
                 polled: current.polled.clone(),
+                confirmed: current.confirmed.clone(),
                 generation: 0,
             });
         }
@@ -542,11 +565,26 @@ impl Labels {
         // Each source with what it read, when, and whether its state still
         // holds; the freshest first.
         let polled = window.polled(&id.repository);
+        let (board_state_at, board_evidence_at) = window
+            .confirmed(&id)
+            .map_or((polled, polled), |(state_at, checks_at)| {
+                (state_at.or(polled), checks_at.or(polled))
+            });
         let mut sources = self
             .board
             .iter()
             .filter_map(|facts| facts.get(&id))
-            .map(|fact| (polled, fact.glyph.is_some(), &fact.details))
+            .map(|fact| {
+                let has_status = fact.details.checks.is_some()
+                    || fact.details.review.is_some()
+                    || fact.details.merges_cleanly.is_some();
+                let read_at = if has_status {
+                    board_evidence_at
+                } else {
+                    board_state_at
+                };
+                (read_at, fact.glyph.is_some(), &fact.details)
+            })
             .chain(self.conversation.get(&id).map(|fact| {
                 (
                     fact.details.read_at,
@@ -827,11 +865,10 @@ mod tests {
         inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
         let card_polled_as = |checks, updated_at| {
             let mut project = project();
-            project.replace_pull_requests(vec![SidebarPullRequest {
-                checks,
-                updated_at_unix_ms: Some(updated_at),
-                ..polled_row(project.id)
-            }]);
+            let mut row = polled_row(project.id);
+            row.checks = checks;
+            row.updated_at_unix_ms = Some(updated_at);
+            project.replace_pull_requests(vec![row]);
             let mut board = Board::default();
             board.refresh(&[project], |_| Some(&acme), |_| Some(2_000), 2_500);
             board
@@ -877,14 +914,13 @@ mod tests {
         inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
         let size_polled_as = |additions, deletions| {
             let mut project = project();
-            project.replace_pull_requests(vec![SidebarPullRequest {
-                size: Some(PullRequestSize {
-                    additions,
-                    deletions,
-                    files: Some(2),
-                }),
-                ..polled_row(project.id)
-            }]);
+            let mut row = polled_row(project.id);
+            row.size = Some(PullRequestSize {
+                additions,
+                deletions,
+                files: Some(2),
+            });
+            project.replace_pull_requests(vec![row]);
             let mut board = Board::default();
             board.refresh(&[project], |_| Some(&acme), |_| Some(1_000), 2_000);
             board

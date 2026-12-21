@@ -530,7 +530,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
             cancellation,
         ) {
             ProbeOutcome::NotModified(state) => match current {
-                Some(listed) => return SidebarProbe::Unchanged(listed),
+                Some(mut listed) => {
+                    if let Some(read) = &mut listed.read {
+                        read.at_unix_ms = read.at_unix_ms.max(unix_ms());
+                    }
+                    return SidebarProbe::Unchanged(listed);
+                }
                 None => (state.into_etag(), true),
             },
             ProbeOutcome::Modified {

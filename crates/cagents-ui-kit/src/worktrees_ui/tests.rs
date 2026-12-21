@@ -91,11 +91,16 @@ fn a_checkout_stops_announcing_its_pull_request_state_once_it_lapses() {
 
     project.hold_pull_requests(Holds::at(lapse, read));
     let name = announced(&project);
-    assert!(name.contains("pull request #20, Open as of "), "{name}");
+    assert!(name.contains("pull request #20, open as of "), "{name}");
     assert!(!name.contains("review requested"), "{name}");
     let pr = project.worktrees[0].pull_request().unwrap();
     assert_eq!(pr.shown_state(), None);
     assert_eq!(pr.active_checks(), None);
+    assert!(matches!(pr.state_words(), std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(
+        pr.state_words_in_sentence(),
+        std::borrow::Cow::Borrowed(_)
+    ));
 
     // A newer read brings it all back.
     project.hold_pull_requests(Holds::at(lapse, Some(lapse)));
@@ -339,32 +344,24 @@ fn the_pull_request_filter_keeps_the_main_checkout_and_the_matching_others() {
         ],
     )];
     // The project keeps its own rows; the pull request is read onto one.
+    let project_id = projects[0].id;
+    let mut pr = crate::sidebar::SidebarPullRequest::new(
+        project_id,
+        7,
+        "Fix a".into(),
+        "https://github.com/acme/tools/pull/7".parse().unwrap(),
+        "fix-a".into(),
+        None,
+        false,
+        crate::sidebar::CheckStatus::Unknown,
+    );
+    pr.base_ref = "main".into();
     projects[0]
         .worktrees
         .iter_mut()
         .find(|row| row.path == std::path::Path::new("/src/tools-a"))
         .unwrap()
-        .set_pull_request(crate::sidebar::SidebarPullRequest {
-            number: 7,
-            title: "Fix a".into(),
-            url: "https://github.com/acme/tools/pull/7".parse().unwrap(),
-            head_ref: "fix-a".into(),
-            head_repository: None,
-            author: None,
-            draft: false,
-            checks: crate::sidebar::CheckStatus::Unknown,
-            state: None,
-            needs_review: false,
-            review_requested_again: false,
-            head_oid: None,
-            reader: None,
-            base_ref: "main".into(),
-            updated_at_unix_ms: None,
-            review: None,
-            merges_cleanly: None,
-            size: None,
-            holds: Default::default(),
-        });
+        .set_pull_request(pr);
     let mut state = State::default();
     state.refresh(1, &projects);
     assert_eq!(

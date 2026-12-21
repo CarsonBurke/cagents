@@ -323,11 +323,14 @@ impl Cagents {
         }
         // A device's successful read confirms its pull requests' states, as
         // this computer's polls do, for every list and link that shows them.
-        if matches!(availability, GitHubAvailability::Ready { .. }) {
-            self.refresh_ui.listed(project_id);
+        if let GitHubAvailability::Ready { read, .. } = &availability {
+            self.refresh_ui.listed_at_time(
+                project_id,
+                read.map_or_else(unix_ms, |read| read.at_unix_ms),
+            );
         }
-        self.show_device_github(project_id);
         self.show_listed_pull_requests(project_id, &availability);
+        self.show_device_github(project_id);
         self.repository_load
             .github_availability
             .insert(project_id, availability);

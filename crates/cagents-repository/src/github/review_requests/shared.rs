@@ -58,6 +58,10 @@ pub struct PollResult {
     /// Each follower consumes the bounded pages it has not yet observed.
     pub observed: Vec<Observation>,
     pub census: Option<Census>,
+    /// When GitHub last confirmed this repository's review requests (Unix ms),
+    /// retained across later read failures so UI hold expiry is independent of
+    /// pull request listing reads.
+    pub confirmed_at_unix_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +84,10 @@ struct Stored {
     validator: Option<String>,
     #[serde(default)]
     census_at: u64,
+    /// When GitHub last confirmed this scan (a page read or `304 Not Modified`
+    /// probe), in Unix seconds.
+    #[serde(default)]
+    confirmed_at: u64,
     /// The validator and start of the census under way, which it becomes
     /// once that census completes.
     #[serde(default)]
@@ -107,6 +115,7 @@ impl Default for Stored {
             observed: Vec::new(),
             validator: None,
             census_at: 0,
+            confirmed_at: 0,
             pending: None,
             probe_refused_at: None,
             attention_scan_start: None,
@@ -191,6 +200,7 @@ impl Stored {
             } else {
                 self.error = None;
                 self.failures = 0;
+                self.confirmed_at = self.confirmed_at.max(completed);
                 if finished_census && let Some((validator, at)) = self.pending.take() {
                     self.validator = validator;
                     self.census_at = at;
@@ -261,6 +271,7 @@ impl Stored {
     }
 
     fn result(self, repository: &GitHubRepoKey, now: u64) -> PollResult {
+        let last_observed_at = self.observed.iter().map(|page| page.at).max().unwrap_or(0);
         let observation_floor = self
             .error
             .as_ref()
@@ -301,6 +312,8 @@ impl Stored {
                         .as_ref()
                         .is_some_and(|viewer| viewer.id == census.viewer)
             });
+        let confirmed_at = self.confirmed_at.max(self.census_at).max(last_observed_at);
+        let confirmed_at_unix_ms = (confirmed_at > 0).then(|| confirmed_at.saturating_mul(1_000));
         PollResult {
             scan: self.scan,
             error: self.error,
@@ -309,6 +322,7 @@ impl Stored {
             observation_floor,
             observed,
             census,
+            confirmed_at_unix_ms,
         }
     }
 }
@@ -492,6 +506,7 @@ fn poll_with(
                 validate_context()?;
                 stored.probe_refused_at = None;
                 let completed = clock();
+                stored.confirmed_at = stored.confirmed_at.max(completed);
                 stored.page_due = completed
                     .saturating_add(REFRESH)
                     .min(stored.census_at.saturating_add(CENSUS_AFTER));
@@ -1589,5 +1604,77 @@ pub(crate) mod tests {
         assert!(expired.observed.is_empty());
         assert_eq!(expired.observation, observed.observation);
         assert!(expired.scan.requested.contains_key(&1));
+    }
+
+    #[test]
+    fn confirmed_at_advances_on_page_and_not_modified_and_survives_errors() {
+        let root = private_root();
+        let cancel = CancellationToken::new();
+        // Initial census discovers PR #1 (no probe until discovery is complete).
+        let first = poll_with(
+            root.path(),
+            "account",
+            &repository(),
+            &cancel,
+            || 1_000,
+            |_, _| Ok(page("viewer", &[], None)),
+            || Ok(()),
+            unprobed,
+        )
+        .unwrap();
+        assert_eq!(first.confirmed_at_unix_ms, Some(1_000_000));
+
+        // Second census learns the ETag validator.
+        let second = poll_with(
+            root.path(),
+            "account",
+            &repository(),
+            &cancel,
+            || 1_070,
+            |_, _| Ok(page("viewer", &[], None)),
+            || Ok(()),
+            |_, _| {
+                Ok(Revalidation::Modified {
+                    etag: Some("W/\"1\"".into()),
+                    body: Vec::new(),
+                    date: None,
+                    signed_in: true,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(second.confirmed_at_unix_ms, Some(1_070_000));
+
+        // A 304 Not Modified probe confirms the scan without rereading pages.
+        let revalidated = poll_with(
+            root.path(),
+            "account",
+            &repository(),
+            &cancel,
+            || 1_140,
+            |_, _| panic!("304 Not Modified must skip GraphQL"),
+            || Ok(()),
+            |etag, _| {
+                assert_eq!(etag, Some("W/\"1\""));
+                Ok(Revalidation::NotModified)
+            },
+        )
+        .unwrap();
+        assert_eq!(revalidated.confirmed_at_unix_ms, Some(1_140_000));
+
+        // A later read error keeps the last successful confirmation timestamp.
+        let failed = poll_with(
+            root.path(),
+            "account",
+            &repository(),
+            &cancel,
+            || 1_500,
+            |_, _| Err(GitHubError::Inspection("GitHub is offline".into())),
+            || Ok(()),
+            |_, _| Ok(Revalidation::Refused),
+        )
+        .unwrap();
+        assert!(failed.error.is_some());
+        assert_eq!(failed.confirmed_at_unix_ms, Some(1_140_000));
     }
 }
