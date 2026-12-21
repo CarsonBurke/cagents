@@ -945,8 +945,8 @@ pub(crate) fn read_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digest::hex;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
-    use std::fmt::Write as _;
 
     #[test]
     fn routing_usage_frames_match_the_recording() {
@@ -977,11 +977,7 @@ mod tests {
         ] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap());
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap());
             let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
             else {
                 panic!("expected a named frame");
@@ -1036,11 +1032,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            frames.insert(name.into(), hex.into());
+            frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
@@ -1108,11 +1100,7 @@ mod tests {
         for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            frames.insert(name.into(), hex.into());
+            frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
@@ -1171,11 +1159,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            frames.insert(name.into(), hex.into());
+            frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
@@ -1227,11 +1211,7 @@ mod tests {
         for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            frames.insert(name.into(), hex.into());
+            frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
@@ -1280,11 +1260,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", reply)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
     }
 
@@ -1352,11 +1328,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
 
         for negotiated in [false, true] {
@@ -1482,11 +1454,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
     }
 
@@ -1568,11 +1536,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            frames.insert(name.into(), hex.into());
+            frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
@@ -1632,11 +1596,7 @@ mod tests {
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         let decoded = answered
             .decode_payload::<<UpdateInterruptionImpact as Operation>::Reply>()
@@ -1688,11 +1648,7 @@ mod tests {
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         assert_eq!(answered.decode_payload::<RelayReply>().unwrap(), mail);
 
@@ -1748,7 +1704,6 @@ mod tests {
     #[test]
     fn device_relay_status_frames_match_the_recording() {
         use crate::device_trust::{DeviceRelayStatus, RelayState, RelayStatuses};
-        use std::fmt::Write as _;
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/wire-formats/capabilities/device.relay_status.v1.json"
@@ -1787,11 +1742,7 @@ mod tests {
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         assert_eq!(
             answered.decode_payload::<Vec<DeviceRelayStatus>>().unwrap(),
@@ -1826,11 +1777,7 @@ mod tests {
             for (name, envelope) in [("request", &request), ("response", &reply)] {
                 let mut bytes = Vec::new();
                 write_frame(&mut bytes, &envelope.wire()).unwrap();
-                let mut hex = String::new();
-                for byte in bytes {
-                    write!(hex, "{byte:02x}").unwrap();
-                }
-                assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+                assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
             }
         }
 
@@ -1953,11 +1900,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            frames.insert(name.into(), hex.into());
+            frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
@@ -2029,11 +1972,7 @@ mod tests {
         for (name, envelope) in [("request", &request), ("response", &reply)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
     }
 
@@ -2058,11 +1997,7 @@ mod tests {
             for (name, envelope) in [("request", request), ("response", reply)] {
                 let mut bytes = Vec::new();
                 write_frame(&mut bytes, &envelope.wire()).unwrap();
-                let mut hex = String::new();
-                for byte in bytes {
-                    write!(hex, "{byte:02x}").unwrap();
-                }
-                assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+                assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
             }
         }
 
@@ -2182,11 +2117,7 @@ mod tests {
         for (name, envelope) in [("request", &request), ("response", &reply)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         super::super::peer_encoding::decoding_from(version, || {
             assert_eq!(
@@ -2273,11 +2204,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap());
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap());
             let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
             else {
                 panic!("expected a named frame");
@@ -2322,11 +2249,7 @@ mod tests {
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         assert_eq!(
             sent.decode_payload::<TerminalHookActivity>().unwrap(),
@@ -2372,11 +2295,7 @@ mod tests {
         for (name, envelope) in [("request", &request), ("response", &response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap());
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap());
             let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
             else {
                 panic!("expected a named frame");
@@ -2430,11 +2349,7 @@ mod tests {
         for (name, envelope) in [("request", &request_frame), ("response", &reply_frame)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap());
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap());
             let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
             else {
                 panic!("expected a named frame");
@@ -2534,11 +2449,7 @@ mod tests {
         let frame = |name, envelope: NamedEnvelope| {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes.iter() {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap());
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap());
             let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
             else {
                 panic!("expected a named frame")
@@ -2645,11 +2556,7 @@ mod tests {
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap());
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap());
             let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
             else {
                 panic!("expected a named frame");
@@ -2728,11 +2635,7 @@ mod tests {
         for (name, envelope) in &exchange {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[*name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[*name].as_str().unwrap(), "{name}");
             let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
             else {
                 panic!("expected a named frame");
@@ -2784,11 +2687,7 @@ mod tests {
         for (key, envelope) in [("request", &request), ("response", &response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[key].as_str().unwrap());
+            assert_eq!(hex(&bytes), fixture[key].as_str().unwrap());
         }
         let decoded: <PrepareTerminalTranscript as Operation>::Reply =
             response.decode_payload().unwrap();
@@ -2828,11 +2727,7 @@ mod tests {
         for (name, envelope) in [("request", &request), ("response", &response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         let mut frame = Vec::new();
         write_frame(&mut frame, &request.wire()).unwrap();
@@ -2887,11 +2782,7 @@ mod tests {
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         assert_eq!(
             answered
@@ -2970,11 +2861,7 @@ mod tests {
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let hex: String = bytes
-                .into_iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         let sessions = answered
             .decode_payload::<<MobileSessions as Operation>::Reply>()
@@ -3021,11 +2908,7 @@ mod tests {
         for (name, envelope) in [("request", &sent), ("response", &answered)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         assert_eq!(sent.decode_payload::<ArtifactShow>().unwrap(), request);
         assert_eq!(
@@ -3058,11 +2941,7 @@ mod tests {
         for (name, envelope) in [("request", &request), ("response", &response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in &bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
         let mut frame = Vec::new();
         write_frame(&mut frame, &request.wire()).unwrap();

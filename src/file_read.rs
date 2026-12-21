@@ -3,7 +3,7 @@
 //! descriptor for the database or its shared memory can release them. Keep
 //! that descriptor in the helper from open through close, even for aliases.
 
-use crate::digest::hex;
+use crate::digest::{DigestWriter, hex};
 use crate::{
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
     fs_safety::{self, FileRevision, ResolveError, Root},
@@ -589,31 +589,15 @@ fn digest_versioned(
 ) -> io::Result<String> {
     check_opened_version(file)?;
     file.rewind()?;
-    let mut hasher = sha2::Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                total = total
-                    .checked_add(read as u64)
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EAGAIN))?;
-                if total > expected_bytes {
-                    return Err(io::Error::from_raw_os_error(libc::EAGAIN));
-                }
-                hasher.update(&buffer[..read]);
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    if total != expected_bytes {
+    // One byte past the expected length shows the file grew while it was read.
+    let mut hasher = DigestWriter(sha2::Sha256::new());
+    let limit = expected_bytes.saturating_add(1);
+    if io::copy(&mut (&mut *file).take(limit), &mut hasher)? != expected_bytes {
         return Err(io::Error::from_raw_os_error(libc::EAGAIN));
     }
     check_opened_version(file)?;
     file.rewind()?;
-    Ok(hex(&hasher.finalize()))
+    Ok(hex(&hasher.0.finalize()))
 }
 
 fn content_identity(metadata: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {

@@ -91,10 +91,7 @@ fn key_forms(key: &[u8; 32]) -> Vec<Vec<u8>> {
     vec![
         key.to_vec(),
         serde_json::to_vec(key).unwrap(),
-        key.iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-            .into_bytes(),
+        crate::digest::hex(key).into_bytes(),
         base64::engine::general_purpose::STANDARD
             .encode(key)
             .into_bytes(),

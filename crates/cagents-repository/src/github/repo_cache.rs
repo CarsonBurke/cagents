@@ -368,13 +368,7 @@ fn hash_repo(hasher: &mut Sha256, repository: &GitHubRepoKey) {
 }
 
 fn finish_hex(hasher: Sha256) -> String {
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    cagents_os::digest::hex(&hasher.finalize())
 }
 
 /// Computes an opaque SHA-256 cache key over all inputs that determine what

@@ -440,13 +440,7 @@ struct StoredKey(LinkKey);
 
 impl Serialize for StoredKey {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let hex: String = self
-            .0
-            .bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        serializer.serialize_str(&hex)
+        serializer.serialize_str(&crate::digest::hex(self.0.bytes()))
     }
 }
 

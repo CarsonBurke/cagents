@@ -12,7 +12,7 @@ pub mod verified;
 pub use retention::collect_superseded;
 
 use super::handoff::Phase;
-use crate::digest::sha256_hex;
+use crate::digest::{DigestWriter, hex, sha256_hex};
 use crate::{
     chat::Session,
     daemon::lease_handoff::LeaseHandoff,
@@ -2706,22 +2706,9 @@ fn open_recovery_executable(path: &Path) -> Result<File, String> {
 }
 
 fn hash_open_executable(file: &File) -> Result<String, String> {
-    let mut hash = Sha256::new();
-    let mut reader = file.take(512 * 1024 * 1024 + 1);
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = reader.read(&mut buffer).map_err(|e| e.to_string())?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    let mut digest = String::with_capacity(64);
-    for byte in hash.finalize() {
-        use std::fmt::Write as _;
-        write!(&mut digest, "{byte:02x}").expect("formatting a SHA-256 digest into a string");
-    }
-    Ok(digest)
+    let mut hash = DigestWriter(Sha256::new());
+    io::copy(&mut file.take(512 * 1024 * 1024 + 1), &mut hash).map_err(|e| e.to_string())?;
+    Ok(hex(&hash.0.finalize()))
 }
 
 fn same_authority_path(left: &Path, right: &Path) -> bool {

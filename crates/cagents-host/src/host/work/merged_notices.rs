@@ -382,19 +382,10 @@ fn evaluate_candidate(
             return Inspection::Unavailable;
         }
     };
-    let digest = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(&encoded)
-    };
-    let mut fingerprint = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut fingerprint, "{byte:02x}");
-    }
     Inspection::Dirty {
         uncommitted: status.dirty.is_dirty(),
         ignored: ignored.iter().map(ToString::to_string).collect(),
-        fingerprint,
+        fingerprint: crate::digest::sha256_hex(&encoded),
     }
 }
 

@@ -33,6 +33,8 @@ use cagents_mobile_api::pairing as api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::digest::hex;
+
 /// How long a pairing code works.
 pub const PAIRING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// What starts the comment of a one-time pairing key's line.
@@ -820,7 +822,7 @@ impl AuthorizedKeys {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random)
             .map_err(|_| "Could not generate a private notification topic")?;
-        let topic: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let topic = hex(&random);
         replace(&path, &format!("{generation} {topic}"), 0o600)
             .map_err(|_| "Could not save the phone's private notification topic".into())
     }
@@ -893,11 +895,7 @@ impl AuthorizedKeys {
         hash.update(b"cagents mobile relay topic v1\0");
         hash.update(secret.as_bytes());
         hash.update(relay.origin().ascii_serialization().as_bytes());
-        let topic = hash.finalize()[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Ok(topic)
+        Ok(hex(&hash.finalize()[..16]))
     }
 
     /// Bind relay consent to the current restricted SSH authorization.
@@ -1235,10 +1233,7 @@ impl Pairing {
         let mut random = [0u8; 40];
         getrandom::fill(&mut random).map_err(|error| format!("No randomness: {error}"))?;
         let seed: [u8; 32] = random[..32].try_into().unwrap();
-        let id: String = random[32..]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let id = hex(&random[32..]);
         let parent = runtime.join(PAIRINGS);
         let directory = parent.join(&id);
         let expires = now + PAIRING_LIFETIME;

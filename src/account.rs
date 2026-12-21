@@ -181,10 +181,7 @@ fn brokered_digest(service: &str, key: &str) -> String {
         .chain_update([0])
         .chain_update(key.as_bytes())
         .finalize();
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::digest::hex(&digest[..8])
 }
 
 /// Validate an existing-home operand without interpreting it on this device.

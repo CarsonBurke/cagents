@@ -146,12 +146,7 @@ impl Staged {
         let staged = Self::from_file(
             cli,
             release.version.clone(),
-            release
-                .archive
-                .sha256
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            hex(&release.archive.sha256),
             cancellation,
         )?;
         Ok((staged, daemon_digest))

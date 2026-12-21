@@ -640,10 +640,7 @@ impl Down {
 /// the socket path short and any character of the host out of it.
 fn key(host: &str) -> String {
     use sha2::Digest;
-    sha2::Sha256::digest(host.as_bytes())[..6]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::digest::hex(&sha2::Sha256::digest(host.as_bytes())[..6])
 }
 
 /// Creates `directory` private to this user, or refuses one that is not: a

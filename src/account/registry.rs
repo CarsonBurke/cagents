@@ -26,7 +26,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{Account, AccountHome, AccountId, Identity, home::Homes, remote::ListHeld};
@@ -324,14 +323,10 @@ pub fn supersedes(incoming: &Registry, current: &Registry) -> bool {
 const SYSTEM: &str = "system";
 
 fn project_key(repository: &Path) -> String {
-    let digest = Sha256::digest(repository.as_os_str().as_bytes());
-    let mut key = String::with_capacity(5 + digest.len() * 2);
-    key.push_str("repo:");
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut key, "{byte:02x}");
-    }
-    key
+    format!(
+        "repo:{}",
+        crate::digest::sha256_hex(repository.as_os_str().as_bytes())
+    )
 }
 
 impl Registry {

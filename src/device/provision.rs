@@ -1057,9 +1057,9 @@ impl Session {
             Ok(())
         })?;
         let digest = digest.expect("written archive");
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let checksum = crate::digest::hex(&digest);
         self.upload(&format!("{staging}/SHA256SUMS"), |stdin| {
-            writeln!(stdin, "{hex}  {archive_name}")
+            writeln!(stdin, "{checksum}  {archive_name}")
         })?;
         self.upload(&format!("{staging}/install.sh"), |stdin| {
             stdin.write_all(INSTALLER.as_bytes())

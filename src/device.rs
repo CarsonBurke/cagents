@@ -1085,12 +1085,7 @@ pub fn window_slot(slot: Option<&str>) -> io::Result<Option<String>> {
 pub fn scoped_window_slot(device: &str, slot: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{device}\0{slot}"));
-    let mut suffix = String::new();
-    for byte in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(suffix, "{byte:02x}");
-    }
-    format!("device-{suffix}")
+    format!("device-{}", crate::digest::hex(&digest[..8]))
 }
 // Keep the same width as a named device slot so older launchers can reopen
 // the exact name within the same Unix-socket path budget. Named hashes are hex.

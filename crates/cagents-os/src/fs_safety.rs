@@ -2329,13 +2329,10 @@ fn c_component(name: &OsStr, reported: &Path) -> Result<CString, ResolveError> {
 fn temporary_name() -> io::Result<OsString> {
     let mut random = [0_u8; TEMPORARY_NAME_BYTES];
     fill_random(&mut random)?;
-    let mut name = String::with_capacity(TEMPORARY_NAME_PREFIX.len() + random.len() * 2);
-    name.push_str(TEMPORARY_NAME_PREFIX);
-    for byte in random {
-        name.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-        name.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
-    }
-    Ok(OsString::from(name))
+    Ok(OsString::from(format!(
+        "{TEMPORARY_NAME_PREFIX}{}",
+        crate::digest::hex(&random)
+    )))
 }
 
 const TEMPORARY_NAME_PREFIX: &str = ".cagents-tmp-";

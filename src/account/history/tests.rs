@@ -5,6 +5,7 @@ use super::*;
 #[cfg(any(feature = "ui", feature = "host"))]
 use crate::account::cache::Cache;
 use crate::account::{UsageSource, UsageStatus, UsageWindow};
+use crate::digest::hex;
 
 /// A plausible moment, in Unix seconds, far enough from zero that
 /// retention never reaches back past the epoch.
@@ -61,10 +62,6 @@ fn golden() -> UsageHistory {
             },
         )]),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[test]

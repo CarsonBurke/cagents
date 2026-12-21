@@ -997,12 +997,7 @@ pub(crate) fn macos_device_release(version: &str) -> Result<(String, String), Up
             crate::terminal_ipc::PROTOCOL_VERSION,
             &CancellationToken::for_terminal(),
         )?;
-    let digest = release
-        .metadata
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok((version, digest))
+    Ok((version, crate::digest::hex(&release.metadata)))
 }
 
 pub fn upgrade_release(

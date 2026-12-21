@@ -4,7 +4,6 @@ use crate::terminal_ipc::named::UpdateInterruptionImpactReply;
 use crate::update::impact::{
     DaemonImpact, Disposition, Policy, QueuedPrompts, SessionCause, SessionImpact, SessionKind,
 };
-use sha2::{Digest, Sha256};
 
 /// The caller holds the control gate. SQL and actor barriers deliberately run
 /// without HostState: both may need host events to finish admitted work.
@@ -1215,10 +1214,7 @@ fn display_title(name: &str, directory: &std::path::Path) -> String {
 
 fn identity(value: &impl serde::Serialize) -> Result<String, ProtocolError> {
     let bytes = serde_json::to_vec(value).map_err(|error| upgrade_error(error.to_string()))?;
-    Ok(Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(crate::digest::sha256_hex(bytes))
 }
 
 #[cfg(test)]

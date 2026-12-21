@@ -155,14 +155,9 @@ impl Target {
             Self::SessionInbox(lineage) => format!("inbox:{lineage}"),
             Self::Automation { id, .. } => format!("automation:{id}"),
             Self::MergedWorktree(worktree) => {
-                use sha2::{Digest, Sha256};
-                use std::fmt::Write as _;
-                let digest = Sha256::digest(worktree.worktree.as_os_str().as_encoded_bytes());
-                let mut key = String::from("merged-worktree:");
-                for byte in digest {
-                    let _ = write!(&mut key, "{byte:02x}");
-                }
-                key
+                let digest =
+                    crate::digest::sha256_hex(worktree.worktree.as_os_str().as_encoded_bytes());
+                format!("merged-worktree:{digest}")
             }
         }
     }

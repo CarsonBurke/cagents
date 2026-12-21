@@ -292,13 +292,7 @@ impl Plan {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("Cannot read the plan {}: {error}", path.display()))?;
-        let digest = {
-            use sha2::Digest as _;
-            sha2::Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
+        let digest = cagents::digest::sha256_hex(text.as_bytes());
         let header: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| format!("{} is not a plan: {error}", path.display()))?;
         let format = header["format"].as_u64().unwrap_or(0);

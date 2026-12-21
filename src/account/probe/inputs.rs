@@ -73,12 +73,7 @@ pub(super) fn fingerprint(
         }
     }
     let digest = digest.finalize();
-    Some(
-        digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
+    Some(crate::digest::hex(&digest[..16]))
 }
 
 /// The name of the file in which Antigravity, kept to file storage, records

@@ -121,12 +121,7 @@ pub fn branch_identity(branch: &OsStr) -> String {
     if let Some(name) = branch.to_str() {
         return name.to_owned();
     }
-    let mut key = String::from(":");
-    for byte in branch.as_encoded_bytes() {
-        use std::fmt::Write;
-        write!(&mut key, "{byte:02x}").expect("writing to a String");
-    }
-    key
+    format!(":{}", cagents_os::digest::hex(branch.as_encoded_bytes()))
 }
 
 /// Decodes a branch key, including a duplicate checkout's optional suffix.
