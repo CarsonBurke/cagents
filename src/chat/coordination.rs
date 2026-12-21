@@ -306,6 +306,10 @@ pub struct Outcome {
     /// What the CLI said went wrong, which a pipeline such as `| tail -1`
     /// can print while the step itself reports success.
     pub error: Option<String>,
+    /// Whether the step's output is only the provider's record of the agents
+    /// it addressed, as Codex's map of thread IDs to their states is, rather
+    /// than anything said to a reader.
+    pub agent_states: bool,
 }
 
 /// The CLI's confirmation that a message was accepted for delivery.
@@ -448,20 +452,12 @@ impl Coordination {
 
     /// Whether the step's output is the provider's record of the agents it
     /// addressed, such as Codex's map of thread IDs to states, rather than
-    /// text for a reader. The step's line and the agents' own rows already
-    /// say what it did, and the record stays in the raw call.
+    /// text for a reader. The step's row and the agents' own rows already
+    /// say what it did, and what the record holds for a reader, such as the
+    /// model an agent started on or what it answered a wait with, is read
+    /// out of it; the IDs it goes by are no reader's words.
     pub fn output_is_agent_states(&self) -> bool {
-        !self.cli
-            && matches!(
-                self.kind,
-                Kind::Act(
-                    Act::Wait { .. }
-                        | Act::Close { .. }
-                        | Act::Resume { .. }
-                        | Act::Interrupt { .. }
-                        | Act::Agents
-                )
-            )
+        !self.cli && self.outcome.agent_states
     }
 
     /// How the step went, given how its item `reported` it went: a message
@@ -1612,10 +1608,24 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
         "listAgents" => Kind::Act(Act::Agents),
         _ => return None,
     };
+    // What a wait or the like reported, where Codex left no map, is still
+    // no reader's words.
+    let agent_states = states.as_ref().is_some_and(Value::is_object)
+        || matches!(
+            kind,
+            Kind::Act(
+                Act::Wait { .. }
+                    | Act::Close { .. }
+                    | Act::Resume { .. }
+                    | Act::Interrupt { .. }
+                    | Act::Agents
+            )
+        );
     Some(Coordination {
         kind,
         outcome: Outcome {
             messages: answers,
+            agent_states,
             ..Outcome::default()
         },
         subagents: receivers,
@@ -2991,19 +3001,36 @@ mod tests {
                 .kind,
             Kind::Act(Act::Agents)
         );
-        // Their output is the agents' state map, which is not shown as text.
-        assert!(
-            native(Provider::Codex, "call", "interruptAgent", "", states)
-                .unwrap()
-                .output_is_agent_states()
-        );
+        // Their output is the agents' state map, which is not shown as text,
+        // whatever the call did: a launch's and a message's too.
+        for name in ["interruptAgent", "sendMessage", "spawnAgent", "wait"] {
+            assert!(
+                native(Provider::Codex, "call", name, "Check the docs", states)
+                    .unwrap()
+                    .output_is_agent_states(),
+                "{name}"
+            );
+        }
+        // An output that is no such map, as an error's words, is for a
+        // reader, and no other provider's output is a state map.
         assert!(
             !native(
                 Provider::Codex,
                 "call",
-                "sendMessage",
+                "spawnAgent",
                 "Check the docs",
-                states
+                "collab spawn failed: agent thread limit reached"
+            )
+            .unwrap()
+            .output_is_agent_states()
+        );
+        assert!(
+            !native(
+                Provider::Claude,
+                "call",
+                "Agent",
+                r#"{"prompt":"Check the docs","run_in_background":true}"#,
+                "Async agent launched successfully.\nagentId: a1"
             )
             .unwrap()
             .output_is_agent_states()
