@@ -940,7 +940,6 @@ impl History {
     /// and later `TaskUpdate` calls still find them. Uses `result_calls` for
     /// branch-local, rewrite-safe correlation without injecting unsettled
     /// calls from abandoned branches.
-    ///
     pub(super) fn seed_plan_before(
         &mut self,
         limit: usize,

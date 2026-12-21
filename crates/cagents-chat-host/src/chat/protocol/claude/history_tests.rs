@@ -501,9 +501,8 @@ fn a_reopened_conversation_restores_tasks_created_before_the_newest_page() {
 fn a_reopened_conversation_keeps_an_earlier_page_plan_when_the_newest_page_has_none() {
     // One long turn: the plan is written before the newest page, and the
     // page is the same turn's work, with no prompt of the person's.
-    let opened_plans = |prompt_at_end: bool| {
-        let filler_count = 110;
-        let total = 3 + filler_count + usize::from(prompt_at_end);
+    let opened_plans = |later: Option<(usize, Value)>| {
+        let total = 114;
         let fixture = Fixture::of(total, |index| match index {
             0 => json!({"type":"user","message":{"role":"user","content":"Track tasks"}}),
             1 => json!({"type":"assistant","message":{"role":"assistant","content":[
@@ -514,8 +513,8 @@ fn a_reopened_conversation_keeps_an_earlier_page_plan_when_the_newest_page_has_n
             2 => json!({"type":"user","message":{"role":"user","content":[
                 {"type":"tool_result","tool_use_id":"todo-1","content":"Todos have been modified successfully."}
             ]}}),
-            i if prompt_at_end && i == total - 1 => {
-                json!({"type":"user","message":{"role":"user","content":"Thanks"}})
+            i if later.as_ref().is_some_and(|(at, _)| *at == i) => {
+                later.as_ref().unwrap().1.clone()
             }
             i => {
                 json!({"type":"assistant","message":{"role":"assistant","content":format!("Work {i}")}})
@@ -533,7 +532,7 @@ fn a_reopened_conversation_keeps_an_earlier_page_plan_when_the_newest_page_has_n
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        opened_plans(false),
+        opened_plans(None),
         [vec![chat::PlanStep {
             text: "Land the fix".into(),
             status: chat::PlanState::Active,
@@ -541,7 +540,20 @@ fn a_reopened_conversation_keeps_an_earlier_page_plan_when_the_newest_page_has_n
     );
     // A prompt after it started a turn that ended without touching the
     // plan, which put it away.
-    assert_eq!(opened_plans(true), Vec::<Vec<chat::PlanStep>>::new());
+    let thanks = json!({"type":"user","message":{"role":"user","content":"Thanks"}});
+    assert_eq!(
+        opened_plans(Some((113, thanks))),
+        Vec::<Vec<chat::PlanStep>>::new()
+    );
+    // So did a scheduled one, though its prompt is never shown and came
+    // before the page.
+    let scheduled = json!({"type":"user","isMeta":true,"promptSource":"system",
+        "message":{"role":"user","content":"Check again"}
+    });
+    assert_eq!(
+        opened_plans(Some((5, scheduled))),
+        Vec::<Vec<chat::PlanStep>>::new()
+    );
 }
 
 #[test]
