@@ -2046,7 +2046,11 @@ fn carry_step_disclosures(
                 .any(|item| item.id == *first)
                 || !next_items.iter().any(|item| item.id == *first))
         {
-            kept.edit().insert(turn.key.clone(), first.clone());
+            // A group that split leaves the window with the half holding
+            // its row, rather than an empty one in the other.
+            let kept = kept.edit();
+            kept.remove(&previous[owner].key);
+            kept.insert(turn.key.clone(), first.clone());
         }
     }
 }
