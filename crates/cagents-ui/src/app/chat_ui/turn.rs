@@ -1291,13 +1291,14 @@ pub(super) fn group<'c, T: Borrow<Item>>(
 /// exists, which is when the reader has moved on from it, and only when there
 /// is more than a single row to fold: a group's line alone already says as
 /// much as the fold's would. Work still under way never folds, nor work
-/// waiting on the background, nor, while the agent works, work its newest
-/// message followed that had no answer yet or went on after the agent's
-/// last words: a message sent then steers the work in progress rather than
-/// leaving it behind. What other agents send, such as a helper's report,
-/// opens a group but not an exchange: the agent goes on with the work it is
-/// part of, which folds with it up to the answer; what came after the answer
-/// stays in view.
+/// waiting on the background, nor work holding the row of a helper still at
+/// it, which is where the reader sees how that helper stands; nor, while the
+/// agent works, work its newest message followed that had no answer yet or
+/// went on after the agent's last words: a message sent then steers the work
+/// in progress rather than leaving it behind. What other agents send, such
+/// as a helper's report, opens a group but not an exchange: the agent goes
+/// on with the work it is part of, which folds with it up to the answer;
+/// what came after the answer stays in view.
 fn fold_exchanges<'c, T: Borrow<Item>>(
     turns: &mut [Turn],
     items: &[T],
@@ -1317,10 +1318,16 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
     let newest = presented.working().then(|| heads.last().copied()).flatten();
     for pair in heads.windows(2) {
         let exchange = &turns[pair[0]..pair[1]];
-        if exchange
-            .iter()
-            .any(|turn| turn.running || turn.live || turn.outcome == Some(ToolStatus::Waiting))
-        {
+        if exchange.iter().any(|turn| {
+            turn.running
+                || turn.live
+                || turn.outcome == Some(ToolStatus::Waiting)
+                || turn.helpers.iter().any(|agent| {
+                    presented
+                        .helper(agent)
+                        .is_some_and(chat::SubagentPhase::is_live)
+                })
+        }) {
             continue;
         }
         let (answering, shown) = answer_of(exchange, items);
@@ -1364,20 +1371,37 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         if folded_rows < 2 {
             continue;
         }
-        // The steps counted by kind, with the cards among the prose that
-        // started or messaged other agents, which are work too.
-        let work: Vec<Placed> = folded
+        // The cards among the prose that started or messaged other agents,
+        // which are work too.
+        let cards: Vec<Placed> = folded
             .iter()
             .enumerate()
             .flat_map(|(at, turn)| {
-                let cards = turn.prose[..worked_prose(at, turn)]
+                turn.prose[..worked_prose(at, turn)]
                     .iter()
-                    .filter(|placed| placed.slot == Slot::Card);
-                turn.work().chain(cards).copied()
+                    .filter(|placed| placed.slot == Slot::Card)
+                    .copied()
             })
             .collect();
-        let failed = folded.iter().map(|turn| turn.failed).sum::<usize>();
-        let denied = folded.iter().map(|turn| turn.denied).sum::<usize>();
+        // The steps counted by kind, with those cards.
+        let work: Vec<Placed> = folded
+            .iter()
+            .flat_map(Turn::work)
+            .chain(&cards)
+            .copied()
+            .collect();
+        // A card says how it went itself, so its group's strip leaves it
+        // out; folded, it says so through the line, which hides no failure.
+        let (cards_failed, cards_denied) = cards
+            .iter()
+            .map(|placed| card_setback(items[placed.index].borrow(), presented))
+            .fold((0, 0), |(failed, denied), outcome| match outcome {
+                Some(ToolStatus::Failed) => (failed + 1, denied),
+                Some(ToolStatus::Denied) => (failed, denied + 1),
+                _ => (failed, denied),
+            });
+        let failed = cards_failed + folded.iter().map(|turn| turn.failed).sum::<usize>();
+        let denied = cards_denied + folded.iter().map(|turn| turn.denied).sum::<usize>();
         // How the work ended where it did not simply finish: stopped, or
         // ended without a word on how.
         let outcome = folded
@@ -1418,6 +1442,24 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
                 answer: if at == answering { shown } else { None },
             });
         }
+    }
+}
+
+/// How a card under a fold went, where its row would say it went wrong:
+/// its call failed or was refused, or the helper a launch started failed.
+fn card_setback<'c>(item: &Item, presented: &impl Presented<'c>) -> Option<ToolStatus> {
+    let status = item.content.status().map(|reported| {
+        presented
+            .coordinated(item)
+            .map_or(reported, |card| card.status(reported))
+    });
+    match status {
+        Some(status @ (ToolStatus::Failed | ToolStatus::Denied)) => Some(status),
+        _ => presented
+            .launches(item)
+            .and_then(|agent| presented.helper(agent))
+            .filter(|&phase| phase == chat::SubagentPhase::Failed)
+            .map(|_| ToolStatus::Failed),
     }
 }
 
@@ -1558,6 +1600,11 @@ pub(super) trait Presented<'c> {
     /// The listed agent whose report on its work, or notice that it ended,
     /// `item` delivers, by the ID its conversation lists it under.
     fn reported_by(&self, _item: &Item) -> Option<&'c str> {
+        None
+    }
+    /// Where the agent a launch started, as [`Self::launches`] names it,
+    /// stands now, where this conversation lists it.
+    fn helper(&self, _agent: &str) -> Option<chat::SubagentPhase> {
         None
     }
     /// Whether `item` is the agent publishing its plan, which the pinned

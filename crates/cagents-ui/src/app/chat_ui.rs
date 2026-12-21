@@ -2449,6 +2449,13 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     fn listed(&self, address: &str) -> Option<&'c str> {
         self.addresses.get(address).map(String::as_str)
     }
+    fn helper(&self, agent: &str) -> Option<chat::SubagentPhase> {
+        let listed = self.listed(agent).unwrap_or(agent);
+        self.subagents
+            .iter()
+            .find(|helper| helper.id == listed)
+            .map(chat::Subagent::phase)
+    }
     fn publishes_plan(&self, item: &chat::Item) -> bool {
         // Claude Code's to-do list is the conversation's plan, whether
         // written whole or a task at a time (a subagent's is in that agent's
@@ -2512,14 +2519,19 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
 }
 
 /// Whether two listings of a conversation's subagents are alike in what
-/// grouping reads of them: which agents there are, and what they are
-/// described as, by which a report finds the launch it folds into.
+/// grouping reads of them: which agents there are, what they are described
+/// as, by which a report finds the launch it folds into, and whether each is
+/// still at it or failed, which keeps the exchange holding its row from
+/// folding or marks that exchange's fold.
 fn same_agents(previous: &[chat::Subagent], next: &[chat::Subagent]) -> bool {
+    let standing = |agent: &chat::Subagent| {
+        let phase = agent.phase();
+        (phase.is_live(), phase == chat::SubagentPhase::Failed)
+    };
     previous.len() == next.len()
-        && previous
-            .iter()
-            .zip(next)
-            .all(|(old, new)| old.id == new.id && old.description == new.description)
+        && previous.iter().zip(next).all(|(old, new)| {
+            old.id == new.id && old.description == new.description && standing(old) == standing(new)
+        })
 }
 
 /// The launches `turns` fold a report into, by their IDs, each with its
