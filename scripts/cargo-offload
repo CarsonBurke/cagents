@@ -1264,6 +1264,8 @@ def adopt_unit_store(slot, build):
         return
     try:
         for profile in layout.profile_directories(build):
+            if not any(os.path.isdir(os.path.join(profile, name)) for name in (".fingerprint", "deps")):
+                continue  # Some tool's directory, not Cargo's.
             for name in (".fingerprint", "deps", "build", "examples"):
                 path = os.path.join(profile, name)
                 if os.path.isdir(path) and not os.path.islink(path):
@@ -1278,6 +1280,8 @@ def adopt_unit_store(slot, build):
             pass
     except (OSError, ValueError) as error:
         print(f"cargo-gate: this slot does not share compiled units yet: {error}", file=sys.stderr, flush=True)
+    # Make room now: the build about to run writes all of it again.
+    remove_evicted([slot])
 
 
 def share_units(slot, build, environment):
