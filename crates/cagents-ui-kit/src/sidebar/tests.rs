@@ -14041,7 +14041,7 @@ fn opening_entities_updates_only_the_selected_navigation_identity() {
 #[test]
 fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
     use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
-    use FolderGitStatus::{Conflicted, Modified};
+    use TreeGitStatus::{Conflicted, Modified};
 
     let entries = [
         ("mixed/new/file", Untracked, ChangeKind::Untracked),
@@ -14075,7 +14075,7 @@ fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
             .files
             .iter()
             .filter(|row| row.directory)
-            .map(|row| (row.path.as_path(), row.folder_git_status))
+            .map(|row| (row.path.as_path(), row.git_status))
             .collect();
         assert_eq!(
             statuses,
@@ -14083,18 +14083,29 @@ fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
                 (Path::new("mixed"), Some(Conflicted)),
                 (Path::new("mixed/nested"), Some(Conflicted)),
                 (Path::new("mixed/nested/conflict"), Some(Conflicted)),
-                (Path::new("mixed/new"), Some(FolderGitStatus::Untracked)),
+                (Path::new("mixed/new"), Some(TreeGitStatus::Untracked)),
                 (Path::new("mixed/staged"), Some(Modified)),
                 (Path::new("mixed/unstaged"), Some(Modified)),
                 (Path::new("mixed-clean"), None),
             ],
         );
-        assert!(
-            model
-                .files
-                .iter()
-                .filter(|row| !row.directory)
-                .all(|row| row.folder_git_status.is_none())
+        let files: Vec<_> = model
+            .files
+            .iter()
+            .filter(|row| !row.directory)
+            .map(|row| row.git_status)
+            .collect();
+        assert_eq!(
+            files,
+            [
+                Some(Conflicted),
+                Some(TreeGitStatus::Untracked),
+                Some(TreeGitStatus::Added),
+                Some(TreeGitStatus::Untracked),
+                Some(Modified),
+                Some(TreeGitStatus::Untracked),
+                None,
+            ],
         );
         snapshot.status.entries.reverse();
     }
@@ -14146,9 +14157,9 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
         .files
         .iter()
         .filter(|row| row.directory)
-        .map(|row| (row.path.as_bytes(), row.folder_git_status))
+        .map(|row| (row.path.as_bytes(), row.git_status))
         .collect();
-    let modified = Some(FolderGitStatus::Modified);
+    let modified = Some(TreeGitStatus::Modified);
     assert_eq!(
         statuses,
         [
@@ -14158,6 +14169,55 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
             (b"old\xff", modified),
             (b"rename-source", modified),
         ],
+    );
+}
+
+#[test]
+fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![
+        changed(
+            repo_path("src/new.rs"),
+            ChangeArea::Staged,
+            ChangeKind::Added,
+            None,
+        ),
+        changed(
+            repo_path("src/new.rs"),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            None,
+        ),
+    ];
+    snapshot.status.untracked_omitted = true;
+    snapshot.files.paths = ["docs/draft.md", "src/lib.rs", "src/new.rs"]
+        .map(repo_path)
+        .to_vec();
+    snapshot.files.untracked = vec![0];
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let rows: Vec<_> = model
+        .files
+        .iter()
+        .map(|row| (&*row.chrome.accessible_name, row.git_status))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "Open folder docs, contains untracked files",
+                Some(TreeGitStatus::Untracked)
+            ),
+            (
+                "Open file docs/draft.md, untracked",
+                Some(TreeGitStatus::Untracked)
+            ),
+            (
+                "Open folder src, contains changes",
+                Some(TreeGitStatus::Modified)
+            ),
+            ("Open file src/lib.rs", None),
+            ("Open file src/new.rs, added", Some(TreeGitStatus::Added)),
+        ]
     );
 }
 

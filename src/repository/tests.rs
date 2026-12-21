@@ -3941,6 +3941,7 @@ fn working_files_are_classified_by_tag_and_counted_once_per_path() {
         vec![path("c.txt"), path("skipped.txt"), path("u.txt")]
     );
     assert_eq!(files.tracked_count, 2);
+    assert_eq!(files.untracked, [2]);
 }
 
 #[test]
