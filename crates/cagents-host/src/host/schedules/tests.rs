@@ -197,30 +197,87 @@ fn a_loop_stopped_mid_turn_is_not_scheduled_again_by_that_turn() {
         panic!("{job:?}")
     };
 
-    let held = Held::of(&Stop::Wakeup, &schedule, 3);
-    assert!(held.refuses(&wakeup, 3) && !held.refuses(&create, 3));
-    assert!(!held.refuses(&Request::List, 3) && !held.refuses(&Request::StopWakeup, 3));
+    let turn = |generation, scheduled| chat::runtime::TurnState {
+        generation,
+        scheduled,
+        running: true,
+    };
+    let mut held = Held::default();
+    held.add_running(3, StoppedItems::of(&Stop::Wakeup, &schedule));
+    assert!(held.refuses(&wakeup, turn(3, Some(false))));
+    assert!(!held.refuses(&create, turn(3, Some(false))));
+    assert!(!held.refuses(&Request::List, turn(3, Some(false))));
+    assert!(!held.refuses(&Request::StopWakeup, turn(3, Some(false))));
     // The next turn, one the person starts after the Stop, may.
-    assert!(!held.refuses(&wakeup, 4));
+    assert!(!held.refuses(&wakeup, turn(4, Some(false))));
 
-    let mut held = Held::of(&Stop::All, &schedule, 3);
-    assert!(held.refuses(&wakeup, 2) && held.refuses(&create, 3));
+    let mut held = Held::default();
+    held.add_running(3, StoppedItems::of(&Stop::All, &schedule));
+    assert!(held.refuses(&wakeup, turn(2, Some(false))));
+    assert!(held.refuses(&create, turn(3, Some(false))));
     // Something the person asks for in that turn is still scheduled.
-    assert!(!held.refuses(&other, 3));
-    assert!(!held.refuses(&create, 4));
+    assert!(!held.refuses(&other, turn(3, Some(false))));
+    assert!(!held.refuses(&create, turn(4, Some(false))));
 
-    let job = Held::of(&Stop::Job(job.id), &schedule, 7);
-    assert!(!job.wakeup && job.refuses(&create, 7));
-    held.add(job);
-    assert_eq!(held.through, 7);
-    assert_eq!(held.jobs, vec!["p".to_owned()]);
+    let mut job_held = Held::default();
+    job_held.add_running(7, StoppedItems::of(&Stop::Job(job.id.clone()), &schedule));
+    assert!(!job_held.refuses(&wakeup, turn(7, Some(false))));
+    assert!(job_held.refuses(&create, turn(7, Some(false))));
+    held.add_running(7, StoppedItems::of(&Stop::Job(job.id), &schedule));
     assert_eq!(
-        Held::of(&Stop::Job("x".into()), &schedule, 1),
-        Held {
-            through: 1,
-            ..Held::default()
-        }
+        held.running,
+        Some(HeldTurn {
+            through: 7,
+            items: StoppedItems {
+                wakeup: false,
+                jobs: vec!["p".to_owned()],
+            },
+        })
     );
+    assert!(StoppedItems::of(&Stop::Job("x".into()), &schedule).is_empty());
+
+    // A handover hold applies only to the scheduled run's turn, never to a
+    // turn the person started, and an old helper (scheduled: None) stays
+    // conservative until the run is refused.
+    let mut handover = Held::default();
+    handover.add_starting(3, StoppedItems::of(&Stop::All, &schedule));
+    assert!(!handover.refuses(&wakeup, turn(4, Some(false))));
+    assert!(!handover.refuses(&create, turn(4, Some(false))));
+    assert!(handover.refuses(&wakeup, turn(4, Some(true))));
+    assert!(handover.refuses(&create, turn(4, Some(true))));
+    // Even if the person ran turn 4 in between and the delayed scheduled run
+    // starts turn 5 before confirm_started runs, After(3) still refuses turn 5.
+    assert!(handover.refuses(&wakeup, turn(5, Some(true))));
+    assert!(handover.refuses(&wakeup, turn(4, None)));
+    assert!(!handover.refuses(&wakeup, turn(5, None)));
+
+    let mut old_helper_refused = handover.clone();
+    old_helper_refused.release_starting(3);
+    assert!(old_helper_refused.is_empty());
+    assert!(!old_helper_refused.refuses(&wakeup, turn(4, None)));
+
+    // Observing the person's turn does not confirm or drop After(3).
+    handover.confirm_started(3, turn(4, Some(false)));
+    assert!(handover.refuses(&wakeup, turn(5, Some(true))));
+
+    handover.confirm_started(3, turn(4, None));
+    assert!(handover.refuses(&wakeup, turn(4, None)));
+    assert!(!handover.refuses(&wakeup, turn(5, None)));
+    assert!(!handover.refuses(&wakeup, turn(5, Some(true))));
+
+    // An out-of-order older add_running never merges into a newer turn's hold.
+    let mut running = Held::default();
+    running.add_running(5, StoppedItems::of(&Stop::Wakeup, &schedule));
+    running.add_running(4, StoppedItems::of(&Stop::All, &schedule));
+    assert!(!running.refuses(&create, turn(5, Some(false))));
+    assert!(running.refuses(&wakeup, turn(5, Some(false))));
+
+    // Pruning a bound Turn(4) drops it if a replacement actor starts at 0.
+    let mut bound = Held::default();
+    bound.add_starting(3, StoppedItems::of(&Stop::Wakeup, &schedule));
+    bound.confirm_started(3, turn(4, Some(true)));
+    bound.prune(turn(0, Some(false)), false);
+    assert!(bound.is_empty());
 }
 
 #[test]
@@ -325,6 +382,9 @@ mod service {
         delays_turns: Arc<AtomicBool>,
         /// Done as the next run reaches the provider.
         on_run: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        /// Done as the next `SetFastMode { enabled: false }` reaches the
+        /// provider, used to pause the actor thread at deterministic points.
+        on_pause: Arc<Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>>,
     }
 
     impl Provided {
@@ -386,6 +446,26 @@ mod service {
                         detail: "Working".into(),
                     },
                 ],
+                Command::Prompt { .. } => vec![
+                    Event::TurnStarted,
+                    Event::Status {
+                        busy: true,
+                        detail: "Working".into(),
+                    },
+                ],
+                Command::SetFastMode { enabled: true } => vec![
+                    Event::TurnStarted,
+                    Event::Status {
+                        busy: true,
+                        detail: "Working".into(),
+                    },
+                ],
+                Command::SetFastMode { enabled: false } => {
+                    if let Some(pause) = self.provided.on_pause.lock().unwrap().pop_front() {
+                        pause();
+                    }
+                    Vec::new()
+                }
                 Command::Refresh | Command::Interrupt => vec![Event::Status {
                     busy: false,
                     detail: "Idle".into(),
@@ -981,18 +1061,75 @@ mod service {
         request(&fixture.host, &authority, wakeup("loop")).unwrap();
         stop(&fixture.host, chat.id, &Stop::All).unwrap();
         let held = fixture.service.work().held[&Lineage(chat.id)].clone();
-        assert_eq!(held.through, turn + 1);
-        assert!(held.refuses(&wakeup("loop"), turn + 1));
-        assert!(!held.refuses(&wakeup("loop"), turn + 2));
+        assert!(held.refuses(
+            &wakeup("loop"),
+            chat::runtime::TurnState {
+                generation: turn + 1,
+                scheduled: Some(true),
+                running: true,
+            }
+        ));
+        assert!(!held.refuses(
+            &wakeup("loop"),
+            chat::runtime::TurnState {
+                generation: turn + 1,
+                scheduled: Some(false),
+                running: true,
+            }
+        ));
+        assert!(!held.refuses(
+            &wakeup("loop"),
+            chat::runtime::TurnState {
+                generation: turn + 2,
+                scheduled: Some(false),
+                running: true,
+            }
+        ));
+        // Once the delayed scheduled turn actually starts, it is refused.
+        chat.handle
+            .try_command(Command::SetFastMode { enabled: true })
+            .unwrap();
+        until("the delayed scheduled turn never started", || {
+            chat.handle.turn_generation() == turn + 1
+        });
+        assert_eq!(chat.handle.turn_state().scheduled, Some(true));
+        assert_eq!(
+            request(&fixture.host, &authority, wakeup("loop")).unwrap_err(),
+            Held::STOPPED
+        );
+        fixture.tick();
+        assert_eq!(
+            request(&fixture.host, &authority, wakeup("loop")).unwrap_err(),
+            Held::STOPPED
+        );
+        // Once that turn finishes and the person starts the next turn, it may
+        // schedule again.
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the delayed scheduled turn never settled", || {
+            chat.handle.takes_courier()
+        });
+        chat.handle
+            .try_command(Command::Prompt {
+                text: "person next turn".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        until("the person's next turn never started", || {
+            chat.handle.turn_generation() == turn + 2
+        });
+        assert_eq!(chat.handle.turn_state().scheduled, Some(false));
+        request(&fixture.host, &authority, wakeup("loop")).unwrap();
+        fixture.tick();
+        assert!(fixture.service.work().held.is_empty());
 
         // Stopped as it reached the provider, which then refused it: the
         // turn it held never comes, and the next may schedule again.
-        fixture.service.work().held.clear();
-        fixture.service.work().firing.clear();
         chat.handle.try_command(Command::Refresh).unwrap();
         until("the conversation never settled", || {
             chat.handle.takes_courier()
         });
+        chat.provided.delays_turns.store(false, Ordering::SeqCst);
         chat.provided.refuses_runs.store(true, Ordering::SeqCst);
         fixture.due_wakeup(&chat, "loop");
         let host = fixture.host.clone();
@@ -1005,9 +1142,561 @@ mod service {
         assert!(fixture.service.work().run_refused.contains_key(&chat.id));
         assert!(fixture.service.work().firing.is_empty());
         assert!(fixture.schedule(&chat).is_empty());
-        let held = fixture.service.work().held[&Lineage(chat.id)].clone();
-        assert_eq!(held.through, chat.handle.turn_generation());
-        assert!(!held.refuses(&wakeup("loop"), chat.handle.turn_generation() + 1));
+        assert!(fixture.service.work().held.is_empty());
+    }
+
+    /// Regression test for #7738: a Stop pressed while a scheduled run is
+    /// being handed over must never hold a turn the person starts ahead of
+    /// that run, even if the person's turn asks to set a wakeup or recreate a
+    /// stopped job.
+    #[test]
+    fn a_stop_during_handover_does_not_hold_the_persons_own_turn() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        request(&fixture.host, &authority, create("check the build")).unwrap();
+        fixture.due_wakeup(&chat, "keep looping");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        chat.provided
+            .on_pause
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+
+        // Pause the actor while the conversation is still idle so we can
+        // deterministically place the person's prompt ahead of the scheduled
+        // run and press Stop during handover.
+        let pause_handle = chat.handle.clone();
+        let pause_thread = std::thread::spawn(move || {
+            pause_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        let prompt_handle = chat.handle.clone();
+        let prompt_thread = std::thread::spawn(move || {
+            prompt_handle
+                .try_command(Command::Prompt {
+                    text: "set up the loop again".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                })
+                .unwrap();
+        });
+        until("the person's prompt never entered the actor queue", || {
+            !chat.handle.local_command_queue_is_empty()
+        });
+
+        let tick_host = fixture.host.clone();
+        let tick_service = fixture.service.clone();
+        let tick_thread = std::thread::spawn(move || {
+            tick_service.tick(&tick_host).unwrap();
+        });
+        until("the scheduled run never entered handover", || {
+            fixture
+                .service
+                .work()
+                .firing
+                .contains_key(&Lineage(chat.id))
+        });
+
+        // 1. Stop is pressed while the run is being handed over (still idle).
+        stop(&fixture.host, chat.id, &Stop::All).unwrap();
+        assert!(fixture.schedule(&chat).is_empty());
+        assert!(fixture.service.work().held.contains_key(&Lineage(chat.id)));
+
+        // 2 & 3. Release the actor: the person's prompt starts turn 1 first,
+        // and the scheduled run is refused because turn 1 is already running.
+        release_tx.send(()).unwrap();
+        pause_thread.join().unwrap();
+        prompt_thread.join().unwrap();
+        tick_thread.join().unwrap();
+
+        assert!(chat.provided.runs().is_empty());
+        assert_eq!(
+            chat.handle.turn_state(),
+            chat::runtime::TurnState {
+                generation: 1,
+                scheduled: Some(false),
+                running: true,
+            }
+        );
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(fixture.service.work().held.is_empty());
+
+        // The person's own turn can freely set a wakeup and recreate a job
+        // with the same prompt as the stopped job.
+        request(&fixture.host, &authority, wakeup("keep looping")).unwrap();
+        request(&fixture.host, &authority, create("check the build")).unwrap();
+    }
+
+    /// When a Stop during handover loses the race and the scheduled run DOES
+    /// start its turn, that turn is still held and cannot reschedule what was
+    /// stopped.
+    #[test]
+    fn a_stop_during_handover_still_holds_the_scheduled_run_when_it_starts() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        request(&fixture.host, &authority, create("check the build")).unwrap();
+        fixture.due_wakeup(&chat, "keep looping");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        chat.provided
+            .on_pause
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+
+        let pause_handle = chat.handle.clone();
+        let pause_thread = std::thread::spawn(move || {
+            pause_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        let tick_host = fixture.host.clone();
+        let tick_service = fixture.service.clone();
+        let tick_thread = std::thread::spawn(move || {
+            tick_service.tick(&tick_host).unwrap();
+        });
+        until("the scheduled run never entered handover", || {
+            fixture
+                .service
+                .work()
+                .firing
+                .contains_key(&Lineage(chat.id))
+        });
+
+        stop(&fixture.host, chat.id, &Stop::All).unwrap();
+        release_tx.send(()).unwrap();
+        pause_thread.join().unwrap();
+        tick_thread.join().unwrap();
+
+        assert_eq!(chat.provided.runs(), ["keep looping"]);
+        assert_eq!(
+            chat.handle.turn_state(),
+            chat::runtime::TurnState {
+                generation: 1,
+                scheduled: Some(true),
+                running: true,
+            }
+        );
+        assert!(fixture.service.work().firing.is_empty());
+        assert_eq!(
+            request(&fixture.host, &authority, wakeup("keep looping")).unwrap_err(),
+            Held::STOPPED
+        );
+        assert_eq!(
+            request(&fixture.host, &authority, create("check the build")).unwrap_err(),
+            Held::STOPPED
+        );
+        // Something else the agent schedules still goes through.
+        request(&fixture.host, &authority, create("something new")).unwrap();
+
+        // Once the scheduled turn finishes, the person's next turn is not held.
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the scheduled turn never settled", || {
+            chat.handle.takes_courier()
+        });
+        chat.handle
+            .try_command(Command::Prompt {
+                text: "schedule it again".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        until("the person's turn never started", || {
+            chat.handle.turn_generation() == 2
+        });
+        request(&fixture.host, &authority, wakeup("keep looping")).unwrap();
+        request(&fixture.host, &authority, create("check the build")).unwrap();
+    }
+
+    /// If the person's turn was ALREADY running when Stop was pressed while a
+    /// scheduled run was also in handover, refusing the scheduled run keeps
+    /// the mid-turn hold on that running turn.
+    #[test]
+    fn a_refused_handover_keeps_a_mid_turn_stop_pressed_during_the_persons_turn() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        fixture.due_wakeup(&chat, "keep looping");
+
+        let (entered1_tx, entered1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        {
+            let mut pauses = chat.provided.on_pause.lock().unwrap();
+            pauses.push_back(Box::new(move || {
+                entered1_tx.send(()).unwrap();
+                release1_rx.recv().unwrap();
+            }));
+            pauses.push_back(Box::new(move || {
+                entered2_tx.send(()).unwrap();
+                release2_rx.recv().unwrap();
+            }));
+        }
+
+        let pause1_handle = chat.handle.clone();
+        let pause1_thread = std::thread::spawn(move || {
+            pause1_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        entered1_rx.recv().unwrap();
+
+        let prompt_handle = chat.handle.clone();
+        let prompt_thread = std::thread::spawn(move || {
+            prompt_handle
+                .try_command(Command::Prompt {
+                    text: "start a turn".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                })
+                .unwrap();
+        });
+        until("the person's prompt never entered the actor queue", || {
+            !chat.handle.local_command_queue_is_empty()
+        });
+
+        let pause2_handle = chat.handle.clone();
+        let pause2_thread = std::thread::spawn(move || {
+            pause2_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        until("pause2 never entered the actor queue", || {
+            chat.handle.local_command_queue_len() == 2
+        });
+
+        let tick_host = fixture.host.clone();
+        let tick_service = fixture.service.clone();
+        let tick_thread = std::thread::spawn(move || {
+            tick_service.tick(&tick_host).unwrap();
+        });
+        until("the scheduled run never entered handover", || {
+            fixture
+                .service
+                .work()
+                .firing
+                .contains_key(&Lineage(chat.id))
+                && chat.handle.local_command_queue_len() == 3
+        });
+
+        release1_tx.send(()).unwrap();
+        pause1_thread.join().unwrap();
+        prompt_thread.join().unwrap();
+        entered2_rx.recv().unwrap();
+
+        // Turn 1 (person's) is now running while the scheduled run is still
+        // queued behind pause2. Press Stop mid-turn.
+        assert_eq!(
+            chat.handle.turn_state(),
+            chat::runtime::TurnState {
+                generation: 1,
+                scheduled: Some(false),
+                running: true,
+            }
+        );
+        stop(&fixture.host, chat.id, &Stop::All).unwrap();
+
+        // Release pause2: RunScheduled is refused, yet the mid-turn hold on
+        // turn 1 remains because Stop was pressed while turn 1 was running.
+        release2_tx.send(()).unwrap();
+        pause2_thread.join().unwrap();
+        tick_thread.join().unwrap();
+
+        assert!(chat.provided.runs().is_empty());
+        assert_eq!(
+            request(&fixture.host, &authority, wakeup("keep looping")).unwrap_err(),
+            Held::STOPPED
+        );
+
+        // Turn 2 is not held.
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("turn 1 never settled", || chat.handle.takes_courier());
+        chat.handle
+            .try_command(Command::Prompt {
+                text: "next turn".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        until("turn 2 never started", || {
+            chat.handle.turn_generation() == 2
+        });
+        request(&fixture.host, &authority, wakeup("keep looping")).unwrap();
+    }
+
+    /// Even if the person's turn starts AND finishes while a stopped scheduled
+    /// run is still in handover, the person's turn is never held (even before
+    /// the run settles), and if the delayed scheduled run then starts turn 2,
+    /// turn 2 IS held.
+    #[test]
+    fn a_delayed_stopped_run_after_the_persons_turn_still_holds_its_own_turn() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        fixture.due_wakeup(&chat, "keep looping");
+
+        let (entered1_tx, entered1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        {
+            let mut pauses = chat.provided.on_pause.lock().unwrap();
+            pauses.push_back(Box::new(move || {
+                entered1_tx.send(()).unwrap();
+                release1_rx.recv().unwrap();
+            }));
+            pauses.push_back(Box::new(move || {
+                entered2_tx.send(()).unwrap();
+                release2_rx.recv().unwrap();
+            }));
+        }
+
+        let pause1_handle = chat.handle.clone();
+        let pause1_thread = std::thread::spawn(move || {
+            pause1_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        entered1_rx.recv().unwrap();
+
+        let prompt_handle = chat.handle.clone();
+        let prompt_thread = std::thread::spawn(move || {
+            prompt_handle
+                .try_command(Command::Prompt {
+                    text: "quick turn".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                })
+                .unwrap();
+        });
+        until("prompt never queued", || {
+            chat.handle.local_command_queue_len() == 1
+        });
+
+        let pause2_handle = chat.handle.clone();
+        let pause2_thread = std::thread::spawn(move || {
+            pause2_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        until("pause2 never queued", || {
+            chat.handle.local_command_queue_len() == 2
+        });
+
+        let settle_handle = chat.handle.clone();
+        let settle_thread = std::thread::spawn(move || {
+            settle_handle.try_command(Command::Refresh).unwrap();
+        });
+        until("settle never queued", || {
+            chat.handle.local_command_queue_len() == 3
+        });
+
+        let tick_host = fixture.host.clone();
+        let tick_service = fixture.service.clone();
+        let tick_thread = std::thread::spawn(move || {
+            tick_service.tick(&tick_host).unwrap();
+        });
+        until("scheduled run never queued", || {
+            fixture
+                .service
+                .work()
+                .firing
+                .contains_key(&Lineage(chat.id))
+                && chat.handle.local_command_queue_len() == 4
+        });
+
+        // Stop while idle during handover.
+        stop(&fixture.host, chat.id, &Stop::All).unwrap();
+
+        // Release pause1: person's turn 1 starts and pauses before settling.
+        release1_tx.send(()).unwrap();
+        pause1_thread.join().unwrap();
+        prompt_thread.join().unwrap();
+        entered2_rx.recv().unwrap();
+
+        // Even while the scheduled run is STILL in handover, the person's own
+        // turn 1 is NOT held!
+        assert_eq!(
+            chat.handle.turn_state(),
+            chat::runtime::TurnState {
+                generation: 1,
+                scheduled: Some(false),
+                running: true,
+            }
+        );
+        request(&fixture.host, &authority, wakeup("new person wakeup")).unwrap();
+
+        // Release pause2: turn 1 settles, then the delayed scheduled run
+        // starts turn 2 and IS held.
+        release2_tx.send(()).unwrap();
+        pause2_thread.join().unwrap();
+        settle_thread.join().unwrap();
+        tick_thread.join().unwrap();
+
+        assert_eq!(chat.provided.runs(), ["keep looping"]);
+        assert_eq!(
+            chat.handle.turn_state(),
+            chat::runtime::TurnState {
+                generation: 2,
+                scheduled: Some(true),
+                running: true,
+            }
+        );
+        assert_eq!(
+            request(&fixture.host, &authority, wakeup("keep looping")).unwrap_err(),
+            Held::STOPPED
+        );
+    }
+
+    /// Same race as above, with `delays_turns = true`: when the delayed
+    /// scheduled run is accepted after the person's turn 1 settled, `Fired::Ran`
+    /// and `settle()` observe turn 1 (`scheduled: Some(false)`) before turn 2
+    /// starts and must NOT prematurely drop the handover hold on turn 2.
+    #[test]
+    fn a_delayed_async_stopped_run_after_the_persons_turn_keeps_its_hold() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        chat.provided.delays_turns.store(true, Ordering::SeqCst);
+        fixture.due_wakeup(&chat, "keep looping");
+
+        let (entered1_tx, entered1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
+        chat.provided
+            .on_pause
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || {
+                entered1_tx.send(()).unwrap();
+                release1_rx.recv().unwrap();
+            }));
+
+        let pause1_handle = chat.handle.clone();
+        let pause1_thread = std::thread::spawn(move || {
+            pause1_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        entered1_rx.recv().unwrap();
+
+        let prompt_handle = chat.handle.clone();
+        let prompt_thread = std::thread::spawn(move || {
+            prompt_handle
+                .try_command(Command::Prompt {
+                    text: "quick turn".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                })
+                .unwrap();
+        });
+        until("prompt never queued", || {
+            chat.handle.local_command_queue_len() == 1
+        });
+
+        let settle_handle = chat.handle.clone();
+        let settle_thread = std::thread::spawn(move || {
+            settle_handle.try_command(Command::Refresh).unwrap();
+        });
+        until("settle never queued", || {
+            chat.handle.local_command_queue_len() == 2
+        });
+
+        let tick_host = fixture.host.clone();
+        let tick_service = fixture.service.clone();
+        let tick_thread = std::thread::spawn(move || {
+            tick_service.tick(&tick_host).unwrap();
+        });
+        until("scheduled run never queued", || {
+            fixture
+                .service
+                .work()
+                .firing
+                .contains_key(&Lineage(chat.id))
+                && chat.handle.local_command_queue_len() == 3
+        });
+
+        stop(&fixture.host, chat.id, &Stop::All).unwrap();
+        release1_tx.send(()).unwrap();
+        pause1_thread.join().unwrap();
+        prompt_thread.join().unwrap();
+        settle_thread.join().unwrap();
+        tick_thread.join().unwrap();
+
+        // RunScheduled was accepted with delays_turns: generation is still 1
+        // (the person's settled turn), so firing and the handover hold must
+        // survive both Fired::Ran and a subsequent settle/tick!
+        assert_eq!(chat.provided.runs(), ["keep looping"]);
+        assert_eq!(
+            chat.handle.turn_state(),
+            chat::runtime::TurnState {
+                generation: 1,
+                scheduled: Some(false),
+                running: true,
+            }
+        );
+        fixture.tick();
+        assert!(
+            fixture
+                .service
+                .work()
+                .firing
+                .contains_key(&Lineage(chat.id))
+        );
+        assert!(fixture.service.work().held.contains_key(&Lineage(chat.id)));
+
+        // Once the delayed scheduled turn 2 starts, it is refused BOTH before
+        // and after tick/confirm_started runs.
+        chat.handle
+            .try_command(Command::SetFastMode { enabled: true })
+            .unwrap();
+        until("delayed scheduled turn 2 never started", || {
+            chat.handle.turn_generation() == 2
+        });
+        assert_eq!(chat.handle.turn_state().scheduled, Some(true));
+        assert_eq!(
+            request(&fixture.host, &authority, wakeup("keep looping")).unwrap_err(),
+            Held::STOPPED
+        );
+        fixture.tick();
+        assert!(fixture.service.work().firing.is_empty());
+        assert_eq!(
+            request(&fixture.host, &authority, wakeup("keep looping")).unwrap_err(),
+            Held::STOPPED
+        );
+
+        // Turn 3 (person's next turn) is not held.
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("turn 2 never settled", || chat.handle.takes_courier());
+        chat.handle
+            .try_command(Command::Prompt {
+                text: "next turn".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        until("turn 3 never started", || {
+            chat.handle.turn_generation() == 3
+        });
+        request(&fixture.host, &authority, wakeup("keep looping")).unwrap();
+        fixture.tick();
+        assert!(fixture.service.work().held.is_empty());
     }
 
     #[test]

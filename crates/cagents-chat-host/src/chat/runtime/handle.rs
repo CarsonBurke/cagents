@@ -2,8 +2,8 @@
 use super::retained_actor::journal::OutboxEntry;
 use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
 use super::{
-    CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, Update,
-    UpdateReadiness, UpgradeRestoreQueueBudget,
+    CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, TurnState,
+    Update, UpdateReadiness, UpgradeRestoreQueueBudget,
 };
 use crate::chat::{
     self, Command, Snapshot,
@@ -165,6 +165,13 @@ impl Handle {
     pub fn local_command_queue_is_empty(&self) -> bool {
         match &self.0 {
             Owner::Local(local) => local.0.commands.is_empty(),
+            Owner::Remote(_) => panic!("courier barrier fixture requires a local actor"),
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn local_command_queue_len(&self) -> usize {
+        match &self.0 {
+            Owner::Local(local) => local.0.commands.len(),
             Owner::Remote(_) => panic!("courier barrier fixture requires a local actor"),
         }
     }
@@ -1149,6 +1156,21 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.turn_generation(),
             Owner::Remote(remote) => remote.state().close.turn_generation,
+        }
+    }
+    /// The conversation's current turn generation, whether cagents started it
+    /// on schedule, and whether it is still running, sampled atomically.
+    pub fn turn_state(&self) -> TurnState {
+        match &self.0 {
+            Owner::Local(local) => local.turn_state(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                TurnState {
+                    generation: state.close.turn_generation,
+                    scheduled: state.scheduled_turn,
+                    running: !state.completed && !state.idle,
+                }
+            }
         }
     }
     pub fn is_idle(&self) -> bool {

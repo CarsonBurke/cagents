@@ -335,6 +335,11 @@ pub struct Resident {
     /// reports false, and is sent no schedule.
     #[serde(default)]
     pub stops_schedule: bool,
+    /// Whether the current turn (`close.turn_generation`) was started by a
+    /// scheduled run ([`chat::Command::RunScheduled`]). A helper that
+    /// predates it reports none.
+    #[serde(default)]
+    pub scheduled_turn: Option<bool>,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -863,6 +868,7 @@ impl RemoteActor {
             schedule_pending_until: None,
             schedule: Default::default(),
             stops_schedule: false,
+            scheduled_turn: Some(false),
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),

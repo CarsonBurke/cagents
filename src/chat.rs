@@ -1099,6 +1099,11 @@ pub struct Snapshot {
     /// and autonomous turns, even when publications coalesce the idle state.
     #[serde(default)]
     pub turn_generation: u64,
+    /// Whether `turn_generation` was started by [`Command::RunScheduled`].
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub scheduled_turn: bool,
     /// Whether that generation still has an unsettled parent turn.
     #[cfg(feature = "host")]
     #[serde(skip)]
