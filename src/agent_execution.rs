@@ -479,13 +479,10 @@ pub fn owner_run_key(session: TerminalId, key: &str) -> String {
 /// A session ID always has the same length, so the choice depends on the
 /// key alone, and runs of one key from different sessions share their tail.
 pub fn owner_run_tail_of(key: &str) -> std::borrow::Cow<'_, str> {
-    use sha2::Digest as _;
     if OWNER_RUN_KEY.len() + OWNER_RUN_SESSION_LEN + 1 + key.len() <= 256 {
         return key.into();
     }
-    let digest = sha2::Sha256::digest(key.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("sha256:{hex}").into()
+    format!("sha256:{}", crate::digest::sha256_hex(key.as_bytes())).into()
 }
 
 /// The length of a session ID as an owner run key writes it.

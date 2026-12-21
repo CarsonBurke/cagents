@@ -3780,11 +3780,7 @@ impl HostState {
             digest.update((task.len() as u64).to_le_bytes());
             digest.update(task.as_bytes());
         }
-        let identity = digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let identity = crate::digest::hex(&digest.finalize());
         (tasks.len() as u64, identity)
     }
 

@@ -237,6 +237,7 @@ mod tests {
 
     #[test]
     fn automation_run_detail_preserves_visibility_on_the_negotiated_wire() {
+        use crate::digest::hex;
         use crate::terminal_ipc::{
             FrameCodec, MAX_FRAME_BYTES,
             capabilities::{Capabilities, Capability},
@@ -245,7 +246,6 @@ mod tests {
                 NamedEnvelope, Operation, read_response,
             },
         };
-        use std::fmt::Write as _;
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/wire-formats/capabilities/automation.run_detail.v1.json"
@@ -291,11 +291,7 @@ mod tests {
         for (name, envelope) in [("request", request_frame), ("response", reply_frame)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
 
         detail.chat_detached = true;

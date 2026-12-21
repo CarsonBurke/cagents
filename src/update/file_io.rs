@@ -1,6 +1,7 @@
 //! Private state-file I/O, worker lock handling, bounded command execution, and release digest verification.
 
 use super::*;
+use crate::digest::DigestWriter;
 
 pub(super) fn private_create(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -505,16 +506,9 @@ pub(super) fn checksum_for(manifest: &str, name: &str) -> Result<[u8; 32], Updat
 }
 pub(super) fn verify_digest(file: &mut File, expected: &[u8; 32]) -> Result<(), UpdateError> {
     file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let length = file.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        hasher.update(&buffer[..length]);
-    }
-    if &hasher.finalize()[..] != expected {
+    let mut hasher = DigestWriter(Sha256::new());
+    io::copy(file, &mut hasher)?;
+    if &hasher.0.finalize()[..] != expected {
         return Err(invalid(
             "release SHA-256 verification failed; installation was not changed",
         ));

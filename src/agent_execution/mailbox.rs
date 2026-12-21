@@ -942,10 +942,7 @@ impl Seal {
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.0)
             .expect("HMAC accepts a key of any length");
         mac.update(framed.as_bytes());
-        mac.finalize().into_bytes()[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::digest::hex(&mac.finalize().into_bytes()[..16])
     }
 
     pub fn seal(&self, message: &Message, now: u64) -> String {

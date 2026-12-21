@@ -303,12 +303,7 @@ pub(super) fn perform_update(
     let target_root = installation.prefix.join("versions").join(&release.version);
     let target_daemon = target_root.join("bin/cagentsd");
     let supports_prepared = preflight_candidate_preparation(&installer).is_ok();
-    let archive_digest: String = release
-        .archive
-        .sha256
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let archive_digest = crate::digest::hex(&release.archive.sha256);
     // Extract the verified release ONCE while windows remain open and
     // interactive, then probe the CLI, daemon digest, and first-frame UI
     // directly from the prepared tree instead of re-decompressing the tarball.

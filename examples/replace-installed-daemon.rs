@@ -9,7 +9,7 @@
 //! old-daemon rollback occurs. An older host's parent-only atomic activity fence
 //! is supplemented with full delegated-work snapshots immediately beforehand;
 //! this cannot retrofit a stronger atomic activity fence into that old host.
-use cagents::digest::hex;
+use cagents::digest::{DigestWriter, hex};
 use cagents::{
     control::ControlClient,
     instance::UiUpdateGuard,
@@ -111,16 +111,9 @@ fn hash_file(path: &Path) -> Result<String> {
         ));
     }
     let mut file = file;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    Ok(hex(&hash.finalize()))
+    let mut hash = DigestWriter(Sha256::new());
+    io::copy(&mut file, &mut hash)?;
+    Ok(hex(&hash.0.finalize()))
 }
 fn verify_target(root: &Path, pins: &[(&str, &str)]) -> Result<()> {
     let bin = root.join("bin");

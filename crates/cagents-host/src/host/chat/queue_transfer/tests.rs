@@ -564,7 +564,7 @@ fn archive_reloads_only_published_private_receipts_for_this_boot() {
 
 #[test]
 fn archive_v1_receipt_golden_bytes() {
-    use std::fmt::Write as _;
+    use crate::digest::hex;
 
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let source = archived_source();
@@ -585,12 +585,8 @@ fn archive_v1_receipt_golden_bytes() {
         .unwrap()
         .directory
         .join(format!("{execution}.receipt"));
-    let mut actual = String::new();
-    for byte in fs::read(&path).unwrap() {
-        write!(actual, "{byte:02x}").unwrap();
-    }
     assert_eq!(
-        actual,
+        hex(&fs::read(&path).unwrap()),
         concat!(
             "4341475155455545010000007c10000000000000000000000000000000010301",
             "7000012f00000000010168016201690000001000000000000000000000000000",

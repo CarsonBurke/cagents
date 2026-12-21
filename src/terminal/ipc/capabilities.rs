@@ -339,14 +339,8 @@ mod tests {
         write_frame(&mut request, &capability.with_frame(&offer)).unwrap();
         let mut response = Vec::new();
         write_frame(&mut response, &capability.with_device_id(&answer, Some(id))).unwrap();
-        let as_hex = |bytes: &[u8]| {
-            bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
-        assert_eq!(fixture["request"], as_hex(&request));
-        assert_eq!(fixture["response"], as_hex(&response));
+        assert_eq!(fixture["request"], crate::digest::hex(&request));
+        assert_eq!(fixture["response"], crate::digest::hex(&response));
 
         assert_eq!(read_frame(&mut request.as_slice()).unwrap(), Some(offer));
         assert_eq!(read_frame(&mut response.as_slice()).unwrap(), Some(answer));

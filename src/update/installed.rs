@@ -1,5 +1,6 @@
 //! A locally installed matched set uses the same review and checkpoint flow.
 use super::*;
+use crate::digest::{DigestWriter, hex};
 
 const DAEMON_BINARY: &str = "cagentsd";
 const UI_BINARY: &str = "cagents-ui";
@@ -285,10 +286,9 @@ fn validate_program(binary: &str, metadata: &fs::Metadata) -> Result<(), UpdateE
 }
 
 pub(super) fn digest(root: &Path, binaries: &[&str]) -> Result<String, UpdateError> {
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut hash = DigestWriter(Sha256::new());
     for &binary in binaries {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(root.join("bin").join(binary))
@@ -299,27 +299,13 @@ pub(super) fn digest(root: &Path, binaries: &[&str]) -> Result<String, UpdateErr
         if size > ARCHIVE_LIMIT {
             return Err(invalid("installed binary exceeds update size limit"));
         }
-        hash.update(binary.as_bytes());
-        hash.update(size.to_le_bytes());
-        let mut consumed = 0u64;
-        let mut limited = Read::by_ref(&mut file).take(size + 1);
-        loop {
-            let count = limited.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            consumed += count as u64;
-            hash.update(&buffer[..count]);
-        }
-        if consumed != size {
+        hash.0.update(binary.as_bytes());
+        hash.0.update(size.to_le_bytes());
+        if io::copy(&mut file.take(size + 1), &mut hash)? != size {
             return Err(invalid("installed binary changed during verification"));
         }
     }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex(&hash.0.finalize()))
 }
 
 pub(super) enum Candidate<'a> {

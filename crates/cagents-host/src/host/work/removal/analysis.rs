@@ -1,6 +1,6 @@
 //! Inspect and snapshot a worktree before the daemon removes it.
 
-use crate::digest::hex;
+use crate::digest::{DigestWriter, hex};
 use crate::{
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
@@ -690,7 +690,6 @@ fn same_content(left: &Path, right: &Path) -> std::io::Result<bool> {
 /// itself, as a checkout that skipped smudging leaves it. Hashing the file
 /// avoids the smudge filter, which would download a missing object.
 fn lfs_matches(file: &Path, pointer: &[u8]) -> std::io::Result<bool> {
-    use std::io::Read;
     let length = file.metadata()?.len();
     if length == pointer.len() as u64 && std::fs::read(file)? == pointer {
         return Ok(true);
@@ -707,17 +706,9 @@ fn lfs_matches(file: &Path, pointer: &[u8]) -> std::io::Result<bool> {
     if size != length.to_string().as_bytes() {
         return Ok(false);
     }
-    let mut hasher = Sha256::new();
-    let mut reader = std::fs::File::open(file)?;
-    let mut buffer = vec![0; 1 << 16];
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex(&hasher.finalize()).as_bytes() == oid.as_slice())
+    let mut hasher = DigestWriter(Sha256::new());
+    std::io::copy(&mut std::fs::File::open(file)?, &mut hasher)?;
+    Ok(hex(&hasher.0.finalize()).as_bytes() == oid.as_slice())
 }
 
 /// `$Id: <oid> $` as `$Id$`: the form `ident` stores, so a file committed

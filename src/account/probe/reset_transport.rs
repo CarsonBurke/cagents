@@ -275,11 +275,7 @@ impl Client {
             digest.update(device.to_be_bytes());
             digest.update(inode.to_be_bytes());
         }
-        digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::digest::hex(&digest.finalize())
     }
 
     fn cached_plan(

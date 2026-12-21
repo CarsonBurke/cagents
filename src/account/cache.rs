@@ -1081,13 +1081,8 @@ impl Cache {
     /// Serializes just this account's profile lookup across windows. This is
     /// separate from the short document lock; usage writes stay independent.
     pub(crate) fn lock_plan(&self, key: &str) -> io::Result<crate::instance::OwnedLock> {
-        use sha2::{Digest, Sha256};
         crate::secure_file::prepare_private_directory(&self.directory)?;
-        let digest = Sha256::digest(key.as_bytes());
-        let name = digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let name = sha256_hex(key.as_bytes());
         crate::instance::owned_lock(
             &self.directory.join(format!("account-plan.{name}.lock")),
             libc::LOCK_EX,

@@ -812,6 +812,7 @@ fn streaming_child_refuses_a_kernel_reused_original_pid() {
     victim.wait().unwrap();
 }
 use super::*;
+use crate::digest::hex;
 
 #[test]
 fn update_preview_replaces_a_nonempty_incompatible_source_and_leaves_compatible_source_untouched() {
@@ -1291,16 +1292,21 @@ finally:
         let ready = root.join(format!("ready-{sequence}"));
         let release = root.join(format!("release-{sequence}"));
         let config = root.join(format!("source-{sequence}.json"));
-        fs::write(&config, serde_json::to_vec(&serde_json::json!({
-            "socket": socket, "proof": proof, "held": held,
-            "ready": ready, "release": release,
-            "discovery_connect": discovery_connect.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-            "authenticated_connect": authenticated_connect.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-            "reply": (if current { &current_reply } else { &other_reply }).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-            "connections": connections,
-            "impact_request": impact.map(|(request, _)| request.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
-            "impact_reply": impact.and_then(|(_, reply)| reply).map(|reply| reply.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
-        })).unwrap()).unwrap();
+        fs::write(
+            &config,
+            serde_json::to_vec(&serde_json::json!({
+                "socket": socket, "proof": proof, "held": held,
+                "ready": ready, "release": release,
+                "discovery_connect": hex(&discovery_connect),
+                "authenticated_connect": hex(&authenticated_connect),
+                "reply": hex(if current { &current_reply } else { &other_reply }),
+                "connections": connections,
+                "impact_request": impact.map(|(request, _)| hex(request)),
+                "impact_reply": impact.and_then(|(_, reply)| reply).map(hex),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let child = Command::new(executable)
             .args([script.as_os_str(), config.as_os_str()])
             .stdin(Stdio::null())
