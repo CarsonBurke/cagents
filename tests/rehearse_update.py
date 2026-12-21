@@ -212,6 +212,63 @@ class Comparison(unittest.TestCase):
         after["windows"]["main"].update(id=20, focused=True)
         self.assertEqual(records.compare(before, after), [])
 
+    def test_schema_61_clearing_legacy_main_checkout_channel_title_is_not_a_regression(self):
+        before, after = snapshot(), snapshot()
+        repo = "/repo/.git"
+        before["workspace_model_schema"] = 60
+        after["workspace_model_schema"] = 65
+        before["main_checkout_names"] = {repo: "main"}
+        before["channels"] = {
+            "legacy-main": {
+                "id": "legacy-main", "repository": repo, "checkout": None,
+                "internal": False, "ordinal": 2, "title": "main", "title_source": "Manual",
+            },
+            "later-manual-main": {
+                "id": "later-manual-main", "repository": repo, "checkout": None,
+                "internal": False, "ordinal": 5, "title": "main", "title_source": "Manual",
+            },
+            "worktree-main": {
+                "id": "worktree-main", "repository": repo, "checkout": "/repo-wt",
+                "internal": False, "ordinal": 1, "title": "main", "title_source": "Manual",
+            },
+            "named": {
+                "id": "named", "repository": repo, "checkout": None,
+                "internal": False, "ordinal": 3, "title": "Release Details", "title_source": "Manual",
+            },
+        }
+        after["channels"] = {k: dict(v) for k, v in before["channels"].items()}
+        after["channels"]["legacy-main"]["title"] = ""
+
+        changes = records.compare(before, after)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["kind"], "channels")
+        self.assertEqual(changes[0]["id"], "legacy-main")
+        self.assertFalse(changes[0]["regression"])
+        self.assertEqual(changes[0]["disposition"], records.MAIN_CHANNEL_CLEARED)
+
+        # Clearing a later manual channel of the same name, a linked worktree
+        # channel, or any channel when already on schema >= 61 still regresses.
+        for candidate in ("later-manual-main", "worktree-main", "named"):
+            other = {**after, "channels": {k: dict(v) for k, v in before["channels"].items()}}
+            other["channels"][candidate]["title"] = ""
+            regressions = [row for row in records.compare(before, other) if row["regression"]]
+            self.assertEqual([row["id"] for row in regressions], [candidate], candidate)
+
+        already_migrated = {**before, "workspace_model_schema": 61}
+        regressions = [row for row in records.compare(already_migrated, after) if row["regression"]]
+        self.assertEqual([row["id"] for row in regressions], ["legacy-main"])
+
+    def test_checkout_channel_name_reads_git_branch_detached_head_and_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git_repo = root / "alpha" / ".git"
+            git_repo.mkdir(parents=True)
+            (git_repo / "HEAD").write_text("ref: refs/heads/main\n")
+            self.assertEqual(records.checkout_channel_name(str(git_repo), "Git"), "main")
+            (git_repo / "HEAD").write_text("0123456789abcdef\n")
+            self.assertEqual(records.checkout_channel_name(str(git_repo), "Git"), "alpha")
+            self.assertEqual(records.checkout_channel_name(str(root / "notes"), "Folder"), "notes")
+
     def test_reports_losses_state_changes_and_reused_pid(self):
         before, after = snapshot(), snapshot()
         del after["windows"]["main"]
