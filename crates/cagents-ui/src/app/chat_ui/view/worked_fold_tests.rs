@@ -611,6 +611,15 @@ fn an_answered_exchange_folds_as_soon_as_the_reader_moves_on() {
 }
 
 #[test]
+fn a_message_sent_while_the_agent_thinks_on_after_its_answer_does_not_fold_it() {
+    let mut items = exchange();
+    items.push(thinks("t1", "The changelog should mention it too.", 66_000));
+    items.push(asked("p2", "Also bump the version", 70_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+}
+
+#[test]
 fn a_notice_after_the_answer_does_not_hold_the_exchange_open() {
     let mut items = exchange();
     items.push(text("s1", chat::Role::System, "Context compacted", 66_000));
