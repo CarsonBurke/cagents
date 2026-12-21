@@ -135,7 +135,10 @@ fn a_run_whose_chosen_channel_was_deleted_opens_one_that_later_runs_keep() {
             assert!(!again.created && again.accepted.is_none());
             assert_eq!(again.firing.id, claim.firing.id);
             placement_finish(&mut registry, claim, 320);
-            assert_eq!(slot_wait_rows(&registry, "agent_runs"), 1 + usize::from(ran_before));
+            assert_eq!(
+                slot_wait_rows(&registry, "agent_runs"),
+                1 + usize::from(ran_before)
+            );
 
             let next = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 400);
             assert_eq!(
@@ -172,7 +175,9 @@ fn a_replacement_channel_is_opened_only_with_its_accepted_run() {
     assert!(waiting.firing.awaits_agent_slot());
     assert_eq!(placement_channels(&registry), before);
     assert!(matches!(
-        registry.retry_automation_slot(waiting.firing.id, 210).unwrap(),
+        registry
+            .retry_automation_slot(waiting.firing.id, 210)
+            .unwrap(),
         SlotRetry::Waiting
     ));
     assert_eq!(placement_channels(&registry), before);
@@ -191,7 +196,10 @@ fn a_replacement_channel_is_opened_only_with_its_accepted_run() {
     let failed = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 300);
     assert_eq!(failed.firing.state, FiringState::Failed);
     assert_eq!(placement_channels(&registry), before);
-    registry.db.execute_batch("DROP TRIGGER refuse_run").unwrap();
+    registry
+        .db
+        .execute_batch("DROP TRIGGER refuse_run")
+        .unwrap();
 
     let claim = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 400);
     let replacement = claim.accepted.unwrap().agent.channel().unwrap();
