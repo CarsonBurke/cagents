@@ -979,3 +979,64 @@ fn a_preview_folding_under_the_keyboard_leaves_it_on_the_groups_line() {
     drop(pane.frame(&[], none, Vec::new()));
     assert_eq!(pane.focused(), Some(pane.group_line()));
 }
+
+/// A pane whose live group previews its three newest rows, the keyboard on
+/// the row `after` stops past the line counting the earlier ones.
+fn pane_on_a_preview_row(after: usize) -> (focus::Pane, Arc<ClientHandle>) {
+    let (runtime, handle) = prepared_runtime_for_test(&work(7, true));
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.busy = true;
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let mut pane = focus::Pane::new(runtime);
+    let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    let mut reach = vec![focus::focus(pane.earlier_line())];
+    reach.extend((0..after).map(|_| focus::tab()));
+    drop(pane.frame(&[], iced::mouse::Cursor::Unavailable, reach));
+    let on = pane.focused();
+    assert!(on.is_some(), "the row has the keyboard");
+    assert_ne!(on, Some(pane.earlier_line()));
+    (pane, handle)
+}
+
+/// The preview's oldest row leaves as a newer one arrives. A keyboard
+/// reader on it is left on the line it left into, which opens the group on
+/// it, rather than nowhere (#8722).
+#[test]
+fn a_row_leaving_the_preview_under_the_keyboard_leaves_it_on_the_earlier_line() {
+    let (mut pane, handle) = pane_on_a_preview_row(1);
+    let target = pane.target;
+    next_step(&handle, &mut pane.app, target, "c8");
+    let none = iced::mouse::Cursor::Unavailable;
+    drop(pane.frame(&[], none, Vec::new()));
+    assert_eq!(pane.focused(), Some(pane.earlier_line()));
+    let opened = pane.frame(&[focus::enter(false)], none, Vec::new());
+    assert!(
+        matches!(&opened[..], [Message::ChatUi(Action::OpenTurn(..))]),
+        "{opened:?}"
+    );
+}
+
+/// A row that stays in the preview keeps the keyboard as others come and go.
+#[test]
+fn a_row_staying_in_the_preview_keeps_the_keyboard() {
+    let (mut pane, handle) = pane_on_a_preview_row(2);
+    let on = pane.focused();
+    let target = pane.target;
+    next_step(&handle, &mut pane.app, target, "c8");
+    drop(pane.frame(&[], iced::mouse::Cursor::Unavailable, Vec::new()));
+    assert_eq!(pane.focused(), on);
+}
+
+/// The rows all go as the group folds when the agent answers, which leaves
+/// a keyboard reader on one of them on the group's line.
+#[test]
+fn a_preview_folding_under_the_keyboard_on_a_row_leaves_it_on_the_groups_line() {
+    let (mut pane, handle) = pane_on_a_preview_row(2);
+    let target = pane.target;
+    answer(&handle, &mut pane.app, target);
+    drop(pane.frame(&[], iced::mouse::Cursor::Unavailable, Vec::new()));
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+}
