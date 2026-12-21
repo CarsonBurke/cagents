@@ -172,7 +172,7 @@ impl History {
         let mut parents = std::collections::HashSet::new();
         let mut message_offsets = HashMap::<String, usize>::new();
         let mut retracted = std::collections::HashSet::<String>::new();
-        let mut queued_peer_sources = HashMap::<String, String>::new();
+        let mut queued_sources = HashMap::<String, String>::new();
         let mut task_notices = Vec::new();
         let mut user_prompts = HashSet::new();
         let mut node_plan_calls: HashMap<String, Vec<usize>> = HashMap::new();
@@ -335,8 +335,10 @@ impl History {
             }
             // A manual compaction's output repeats the summary shown above it.
             let queued_peer = top_level && has_queued_peer_delivery(&value);
-            let queued_notice =
-                top_level && value["type"] == "attachment" && (recorded_notice || queued_peer);
+            let queued_reader = top_level && has_queued_reader_message(&value);
+            let queued_notice = top_level
+                && value["type"] == "attachment"
+                && (recorded_notice || queued_peer || queued_reader);
             let visible = queued_notice
                 || (message
                     && (!model_only(&value)
@@ -344,10 +346,17 @@ impl History {
                         || schedule::recorded_run(&value))
                     && main
                     && value["repeatsCompactSummary"].as_bool() != Some(true));
-            if queued_peer && let Some(source) = queued_peer_source(&value) {
-                queued_peer_sources.insert(uuid.into(), source.into());
+            let queued_source = if queued_peer {
+                queued_peer_source(&value)
+            } else if queued_reader {
+                queued_reader_source(&value)
             } else {
-                queued_peer_sources.remove(uuid);
+                None
+            };
+            if let Some(source) = queued_source {
+                queued_sources.insert(uuid.into(), source.into());
+            } else {
+                queued_sources.remove(uuid);
             }
             // A rewritten record keeps what it first said: where it was, the
             // parent it had, and the boundary it was.
@@ -497,6 +506,8 @@ impl History {
                     compact_record,
                     visible,
                     message,
+                    assistant: value["type"] == "assistant",
+                    queued_reader,
                     task_notice,
                     top_level,
                     turn_boundary,
@@ -520,17 +531,17 @@ impl History {
         }
         // When a transcript also recorded a matching visible `user` frame,
         // retracted its source, or repeated the same `source_uuid` across
-        // multiple attachments, keep only the first surviving delivery.
-        let mut queued_peer_sources: Vec<(usize, String, String)> = queued_peer_sources
+        // multiple attachments, keep only the first surviving one.
+        let mut queued_sources: Vec<(usize, String, String)> = queued_sources
             .into_iter()
             .filter_map(|(attachment_uuid, source_uuid)| {
                 let order = nodes.get(&attachment_uuid)?.order;
                 Some((order, attachment_uuid, source_uuid))
             })
             .collect();
-        queued_peer_sources.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut seen_peer_sources = HashSet::new();
-        for (_, attachment_uuid, source_uuid) in queued_peer_sources {
+        queued_sources.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut seen_sources = HashSet::new();
+        for (_, attachment_uuid, source_uuid) in queued_sources {
             let duplicate_of_message = retracted.contains(&source_uuid)
                 || nodes
                     .get(&source_uuid)
@@ -538,7 +549,7 @@ impl History {
             if let Some(node) = nodes.get_mut(&attachment_uuid)
                 && !node.message
                 && node.visible
-                && (duplicate_of_message || !seen_peer_sources.insert(source_uuid))
+                && (duplicate_of_message || !seen_sources.insert(source_uuid))
             {
                 node.visible = false;
             }
@@ -825,6 +836,7 @@ impl History {
             .filter_map(Link::offset)
             .filter(|offset| user_prompts.contains(offset))
             .max();
+        let steers = index_steers(&nodes, &chain);
         let stop_markers =
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
         let stopped_tools =
@@ -882,6 +894,7 @@ impl History {
             background_agent_tools: HashSet::new(),
             call_outcomes: HashMap::new(),
             result_calls,
+            steers,
             stop_markers,
             stopped_tools,
             unavailable_results,
@@ -1514,12 +1527,14 @@ impl History {
                 Link::Record(offset, len, base) => {
                     positions.insert(offset, result.len());
                     let mut frame = self.read_record_for_start(offset, len, base)?;
-                    // An attached queued command carrying a task notification
-                    // or peer delivery reached the model as a user-role frame.
+                    // An attached queued command carrying a task notification,
+                    // a peer delivery or the reader's own message reached the
+                    // model as a user-role frame.
                     // Enqueues never enter this page.
                     promote_queued_attachment(&mut frame);
                     HistoryRecord {
                         frame,
+                        steered: self.steers.contains(&offset),
                         stop_markers: self.stop_markers.get(&offset).cloned().unwrap_or_default(),
                         stopped_tools: self
                             .stopped_tools
@@ -1536,6 +1551,7 @@ impl History {
                 }
                 Link::Gap(gap) => HistoryRecord {
                     frame: Value::Null,
+                    steered: false,
                     stop_markers: Vec::new(),
                     stopped_tools: HashSet::new(),
                     unavailable_results: HashSet::new(),
