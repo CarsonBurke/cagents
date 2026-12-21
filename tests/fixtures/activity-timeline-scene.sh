@@ -197,7 +197,7 @@ if [ -n "${READ_PREVIEW:-}" ]; then
     [ -n "$at" ] || { printf 'activity-timeline-scene: no "%s" row\n' "$read_row" >&2; exit 1; }
     evidence drive click "$at" >/dev/null
     sleep 1
-    evidence drive scroll --at 400,400 v -- -3 >/dev/null
+    evidence drive scroll --at 400,400 v -- -1 >/dev/null
     sleep 1
     before=$(find_text "$read_row")
     shot live-read
