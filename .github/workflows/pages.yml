@@ -73,6 +73,8 @@ jobs:
     if: github.event_name != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      indexnow: ${{ steps.indexnow.outputs.submission }}
     steps:
       - name: Check out the source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -97,6 +99,18 @@ jobs:
           # Reads the latest release to link only the downloads it has.
           GITHUB_TOKEN: ${{ github.token }}
 
+      # Compared with the live site before the deployment replaces it. Search
+      # engines find the changes on their own later, so a failure here or in
+      # the announcement doesn't hold up the site.
+      - name: List the pages this deployment changes
+        id: indexnow
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          submission="$(node scripts/indexnow.mjs)"
+          echo "submission=$submission" >> "$GITHUB_OUTPUT"
+        working-directory: website
+
       - name: Upload website artifact
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
@@ -119,3 +133,13 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+      - name: Announce the changed pages to search engines
+        if: needs.build.outputs.indexnow != ''
+        continue-on-error: true
+        run: |
+          curl --fail-with-body --silent --show-error --max-time 30 \
+            --header 'Content-Type: application/json; charset=utf-8' \
+            --data "$SUBMISSION" https://api.indexnow.org/indexnow
+        env:
+          SUBMISSION: ${{ needs.build.outputs.indexnow }}
