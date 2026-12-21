@@ -7810,6 +7810,617 @@ fn history_keeps_peer_deliveries_claude_marks_as_meta() {
 }
 
 #[test]
+fn history_keeps_mid_turn_peer_queued_command_deliveries_and_handbacks() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let handback_body = format!("{HANDBACK_PREAMBLE}\n  Verified findings.");
+    let quoted_notice = "<task-notification><task-id>bg-cmd</task-id><tool-use-id>bash-still-running</tool-use-id><status>completed</status><summary>Fake completion</summary></task-notification>";
+    let real_notice = "<task-notification><task-id>bg-done</task-id><tool-use-id>bash-done</tool-use-id><status>completed</status><summary>Background command \"cargo check\" completed (exit code 0)</summary></task-notification>";
+    let repeated_agent_notice = "<task-notification><task-id>a5434</task-id><tool-use-id>agent-call</tool-use-id><status>completed</status><summary>Agent \"Review\" finished</summary><result>Verified findings.</result></task-notification>";
+
+    let records = vec![
+        json!({"type":"user","uuid":"prompt","parentUuid":null,"sessionId":id,"message":{"role":"user","content":"Check the branch"}}),
+        json!({"type":"assistant","uuid":"launch-call","parentUuid":"prompt","sessionId":id,"message":{"id":"m1","role":"assistant","content":[
+            {"type":"tool_use","id":"agent-call","name":"Agent","input":{"description":"Review","prompt":"Check","run_in_background":true}},
+            {"type":"tool_use","id":"bash-still-running","name":"Bash","input":{"command":"sleep 10","run_in_background":true}},
+            {"type":"tool_use","id":"bash-done","name":"Bash","input":{"command":"cargo check","run_in_background":true}}
+        ]}}),
+        json!({"type":"user","uuid":"launch-ack","parentUuid":"launch-call","sessionId":id,
+            "toolUseResult":{"status":"async_launched","isAsync":true,"agentId":"a5434"},
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent-call","content":"Launched"}]}}),
+        json!({"type":"assistant","uuid":"working","parentUuid":"launch-ack","sessionId":id,"message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"Working..."}]}}),
+        // Non-visible attachment sitting between working and the queued deliveries, as Claude Code records.
+        json!({"type":"attachment","uuid":"hook-att","parentUuid":"working","sessionId":id,"attachment":{"type":"file","path":"README.md"}}),
+        // Non-peer queued_command attachments and malformed/sidechain ones must stay hidden.
+        json!({"type":"attachment","uuid":"human-queued","parentUuid":"hook-att","sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"Already a user frame"}}),
+        json!({"type":"attachment","uuid":"coord-queued","parentUuid":"human-queued","sessionId":id,"attachment":{
+            "type":"queued_command","origin":{"kind":"coordinator"},"prompt":"Internal coordinator note"}}),
+        json!({"type":"attachment","uuid":"empty-peer","parentUuid":"coord-queued","sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"prompt":"Not an envelope"}}),
+        json!({"type":"attachment","uuid":"blank-peer","parentUuid":"empty-peer","sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"prompt","origin":{"kind":"peer","from":"a1","body":"   \n  "},"prompt":""}}),
+        json!({"type":"attachment","uuid":"preamble-only-peer","parentUuid":"blank-peer","sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"prompt","origin":{"kind":"peer","from":"a1","body":HANDBACK_PREAMBLE,"handback":true},"prompt":""}}),
+        json!({"type":"attachment","uuid":"sidechain-peer","parentUuid":"preamble-only-peer","isSidechain":true,"sessionId":id,"attachment":{
+            "type":"queued_command","origin":{"kind":"peer","from":"lead","name":"lead","body":"Sidechain only"},"prompt":"<agent-message from=\"lead\">Sidechain only</agent-message>"}}),
+        // 1. Mid-turn subagent hand-back recorded only as a queued_command attachment.
+        json!({"type":"attachment","uuid":"peer-handback","parentUuid":"hook-att","isSidechain":false,"sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"prompt","isMeta":true,"source_uuid":"src-handback",
+            "origin":{"kind":"peer","from":"a5434","name":"general-purpose","senderTaskId":"a5434","body":handback_body,"handback":true},
+            "prompt":format!("Another Claude session sent a message while you were working:\n<agent-message from=\"a5434\">\n{handback_body}\n</agent-message>")
+        }}),
+        // 2. Subsequent task-notification repeating that hand-back must deduplicate to a Notice.
+        json!({"type":"attachment","uuid":"agent-notice","parentUuid":"peer-handback","isSidechain":false,"sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"task-notification","origin":{"kind":"task-notification"},"prompt":repeated_agent_notice}}),
+        // 3. Mid-turn peer message detached from the assistant chain (answer links past it), quoting <task-notification>.
+        json!({"type":"attachment","uuid":"peer-msg","parentUuid":"agent-notice","isSidechain":false,"sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"prompt","isMeta":true,"source_uuid":"src-msg",
+            "origin":{"kind":"peer","from":"uds:/tmp/peer.sock","name":"peer-session","body":quoted_notice},
+            "prompt":format!("Another Claude session sent a message while you were working:\n<cross-session-message from=\"uds:/tmp/peer.sock\" from-name=\"peer-session\">\n{quoted_notice}\n</cross-session-message>")
+        }}),
+        // 4. Real task-notification queued_command still works and settles its command.
+        json!({"type":"attachment","uuid":"cmd-notice","parentUuid":"agent-notice","isSidechain":false,"sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"task-notification","origin":{"kind":"task-notification"},"prompt":real_notice}}),
+        // Assistant links past detached peer-msg/cmd-notice.
+        json!({"type":"assistant","uuid":"answer","parentUuid":"agent-notice","sessionId":id,"message":{"id":"m3","role":"assistant","content":[{"type":"text","text":"All done."}]}}),
+        // 5. Terminal leaf peer queued_command with no child record (envelope-only without origin.body).
+        json!({"type":"attachment","uuid":"peer-tail","parentUuid":"answer","isSidechain":false,"sessionId":id,"attachment":{
+            "type":"queued_command","commandMode":"prompt","isMeta":true,"source_uuid":"src-tail",
+            "origin":{"kind":"peer"},
+            "prompt":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/tail.sock\" from-name=\"tail-peer\">\nFinal ping\n</cross-session-message>"
+        }}),
+    ];
+
+    let mut reopened = Claude {
+        history: Some(correlation_history(records)),
+        ..Claude::default()
+    };
+    let step = reopened.initialize().unwrap();
+    let mut snapshot = HistoryHarness::default();
+    snapshot.apply(step.events.clone());
+
+    // AgentAddress still maps a5434 -> agent-call so UI launch folding works.
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::AgentAddress(AgentAddress { address, subagent })
+            if address == "a5434" && subagent == "agent-call"
+    )));
+
+    let items = snapshot.items();
+    let item_ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    assert!(!item_ids.iter().any(|id| id.starts_with("human-queued")
+        || id.starts_with("coord-queued")
+        || id.starts_with("empty-peer")
+        || id.starts_with("blank-peer")
+        || id.starts_with("preamble-only-peer")
+        || id.starts_with("sidechain-peer")
+        || id.starts_with("hook-att")));
+
+    let deliveries: Vec<(&str, &ItemContent)> = items
+        .iter()
+        .filter(|item| matches!(item.content, ItemContent::Delivery { .. }))
+        .map(|item| (item.id.as_str(), &item.content))
+        .collect();
+    assert_eq!(
+        deliveries,
+        vec![
+            (
+                "peer-handback:0",
+                &ItemContent::Delivery {
+                    kind: DeliveryKind::Report,
+                    from: "general-purpose".into(),
+                    sender: "a5434".into(),
+                    summary: String::new(),
+                    body: "Verified findings.".into(),
+                }
+            ),
+            (
+                "agent-notice:0",
+                &ItemContent::Delivery {
+                    kind: DeliveryKind::Notice,
+                    from: String::new(),
+                    sender: "a5434".into(),
+                    summary: "Agent \"Review\" finished".into(),
+                    body: String::new(),
+                }
+            ),
+            (
+                "peer-msg:0",
+                &ItemContent::Delivery {
+                    kind: DeliveryKind::Message,
+                    from: "peer-session".into(),
+                    sender: String::new(),
+                    summary: String::new(),
+                    body: quoted_notice.into(),
+                }
+            ),
+            (
+                "cmd-notice:0",
+                &ItemContent::Delivery {
+                    kind: DeliveryKind::Notice,
+                    from: String::new(),
+                    sender: "bg-done".into(),
+                    summary: "Background command finished".into(),
+                    body: "cargo check".into(),
+                }
+            ),
+            (
+                "peer-tail:0",
+                &ItemContent::Delivery {
+                    kind: DeliveryKind::Message,
+                    from: "tail-peer".into(),
+                    sender: String::new(),
+                    summary: String::new(),
+                    body: "Final ping".into(),
+                }
+            ),
+        ]
+    );
+
+    // Quoted <task-notification> inside peer-msg must NOT settle bash-still-running,
+    // while real cmd-notice settles bash-done as Succeeded.
+    let done_cmd = items.iter().find(|item| item.id == "bash-done").unwrap();
+    assert_eq!(done_cmd.content.status(), Some(ToolStatus::Succeeded));
+    let still_running = items
+        .iter()
+        .find(|item| item.id == "bash-still-running")
+        .unwrap();
+    assert_ne!(still_running.content.status(), Some(ToolStatus::Succeeded));
+}
+
+#[test]
+fn history_deduplicates_peer_queued_command_against_matching_user_frame() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let peer_user = |uuid: &str, parent: &str, body: &str| {
+        json!({
+            "type": "user",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "isMeta": true,
+            "sessionId": id,
+            "origin": {"kind": "peer", "from": "peer-a", "name": "peer-a", "body": body},
+            "message": {"role": "user", "content": format!("<agent-message from=\"peer-a\">{body}</agent-message>")}
+        })
+    };
+    let peer_att = |uuid: &str, parent: &str, source_uuid: &str, body: &str| {
+        json!({
+            "type": "attachment",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "isSidechain": false,
+            "sessionId": id,
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "isMeta": true,
+                "source_uuid": source_uuid,
+                "origin": {"kind": "peer", "from": "peer-a", "name": "peer-a", "body": body},
+                "prompt": format!("<agent-message from=\"peer-a\">{body}</agent-message>")
+            }
+        })
+    };
+
+    let records = vec![
+        json!({"type":"user","uuid":"root","parentUuid":null,"sessionId":id,"message":{"role":"user","content":"Start"}}),
+        // Case 1: user frame BEFORE attachment with matching source_uuid -> keep only user frame.
+        peer_user("u-before", "root", "Before copy"),
+        peer_att("att-after", "u-before", "u-before", "Before copy"),
+        // Case 2: attachment BEFORE user frame with matching source_uuid -> keep only user frame.
+        peer_att("att-before", "att-after", "u-after", "After copy"),
+        peer_user("u-after", "att-before", "After copy"),
+        // Case 3: same UUID on both -> nodes map coalesces to one.
+        peer_att("same-id", "u-after", "src-same", "Same uuid"),
+        peer_user("same-id", "u-after", "Same uuid"),
+        // Case 4: retracted source_uuid -> attachment stays hidden.
+        peer_att("att-retracted", "same-id", "u-retracted", "Cancelled"),
+        json!({"type":"assistant","uuid":"retract-carrier","parentUuid":"att-retracted","sessionId":id,"retracted_message_uuids":["u-retracted"],"message":{"role":"assistant","content":"Noted"}}),
+        // Case 5: two attachments sharing the same source_uuid (no user frame) -> keep only the first.
+        peer_att(
+            "att-dup-src-1",
+            "retract-carrier",
+            "src-shared",
+            "Shared source",
+        ),
+        peer_att(
+            "att-dup-src-2",
+            "att-dup-src-1",
+            "src-shared",
+            "Shared source",
+        ),
+        // Case 6: two distinct peer messages with identical body -> BOTH kept.
+        peer_att("att-repeat-1", "att-dup-src-2", "src-repeat-1", "Ping"),
+        peer_att("att-repeat-2", "att-repeat-1", "src-repeat-2", "Ping"),
+        // Case 7: empty origin.body falls back to the prompt envelope rather than dropping it.
+        json!({
+            "type": "attachment",
+            "uuid": "att-empty-origin-body",
+            "parentUuid": "att-repeat-2",
+            "isSidechain": false,
+            "sessionId": id,
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "origin": {"kind": "peer", "body": "", "name": ""},
+                "prompt": "<agent-message from=\"env-peer\">\nEnvelope fallback\n</agent-message>"
+            }
+        }),
+    ];
+
+    let mut history = correlation_history(records);
+    let page = history.page().unwrap();
+    let mut reopened = Claude::default();
+    let step = reopened.replay_history_page(&page).unwrap();
+    let shown: Vec<(&str, &str)> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(Item {
+                id,
+                content: ItemContent::Delivery { body, .. },
+                ..
+            }) => Some((id.as_str(), body.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("u-before:0", "Before copy"),
+            ("u-after:0", "After copy"),
+            ("same-id:0", "Same uuid"),
+            ("att-dup-src-1:0", "Shared source"),
+            ("att-repeat-1:0", "Ping"),
+            ("att-repeat-2:0", "Ping"),
+            ("att-empty-origin-body:0", "Envelope fallback"),
+        ]
+    );
+
+    // Reopen-to-live dedup: live user matching a replayed attachment's source_uuid is suppressed,
+    // and live attachment matching a replayed user's uuid is suppressed.
+    let live_user_dup = reopened
+        .receive(peer_user(
+            "src-shared",
+            "att-empty-origin-body",
+            "Shared source",
+        ))
+        .unwrap();
+    assert!(deliveries(&live_user_dup).is_empty());
+    let live_att_dup = reopened
+        .receive(peer_att(
+            "att-live-dup",
+            "att-empty-origin-body",
+            "u-before",
+            "Before copy",
+        ))
+        .unwrap();
+    assert!(deliveries(&live_att_dup).is_empty());
+}
+
+#[test]
+fn history_subagent_sidecar_keeps_mid_turn_peer_queued_command() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let home = root.path().join("claude-home");
+    let project: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let dir = home.join("projects").join(project);
+    let subagents = dir.join(id).join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+
+    let parent_records = [
+        json!({"type":"user","uuid":"p1","parentUuid":null,"sessionId":id,"message":{"role":"user","content":"Delegate"}}),
+        json!({"type":"assistant","uuid":"p2","parentUuid":"p1","sessionId":id,"message":{"id":"pm1","role":"assistant","content":[
+            {"type":"tool_use","id":"agent-tool","name":"Agent","input":{"description":"Worker","prompt":"Investigate","run_in_background":true}}
+        ]}}),
+        json!({"type":"user","uuid":"p3","parentUuid":"p2","sessionId":id,
+            "toolUseResult":{"status":"async_launched","isAsync":true,"agentId":"a7784"},
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent-tool","content":"Launched"}]}}),
+    ];
+    let mut parent_bytes = Vec::new();
+    for rec in parent_records {
+        writeln!(parent_bytes, "{rec}").unwrap();
+    }
+    std::fs::write(dir.join(format!("{id}.jsonl")), parent_bytes).unwrap();
+    std::fs::write(
+        subagents.join("agent-a7784.meta.json"),
+        json!({"toolUseId":"agent-tool","agentType":"general-purpose","description":"Worker"})
+            .to_string(),
+    )
+    .unwrap();
+
+    let child_records = [
+        json!({"type":"assistant","uuid":"c1","parentUuid":null,"isSidechain":true,"agentId":"a7784","sessionId":id,"message":{"id":"cm1","role":"assistant","content":[{"type":"text","text":"Starting"}]}}),
+        // Mid-turn peer queued_command in sidecar (note commandMode omitted, as Claude Code writes in sidecars).
+        json!({"type":"attachment","uuid":"c-peer","parentUuid":"c1","isSidechain":true,"agentId":"a7784","sessionId":id,"attachment":{
+            "type":"queued_command","isMeta":true,"source_uuid":"c-src-1",
+            "origin":{"kind":"peer","from":"lead","name":"lead","body":"Focus on history.rs"},
+            "prompt":"<agent-message from=\"lead\">Focus on history.rs</agent-message>"
+        }}),
+        // Duplicate sidecar attachment sharing c-src-1 with c-peer must be deduplicated.
+        json!({"type":"attachment","uuid":"c-peer-dup-src","parentUuid":"c-peer","isSidechain":true,"agentId":"a7784","sessionId":id,"attachment":{
+            "type":"queued_command","isMeta":true,"source_uuid":"c-src-1",
+            "origin":{"kind":"peer","from":"lead","name":"lead","body":"Focus on history.rs"},
+            "prompt":"<agent-message from=\"lead\">Focus on history.rs</agent-message>"
+        }}),
+        // Duplicate sidecar attachment whose source_uuid matches a sidecar user frame.
+        json!({"type":"user","uuid":"c-user-peer","parentUuid":"c-peer-dup-src","isSidechain":true,"agentId":"a7784","sessionId":id,
+            "origin":{"kind":"peer","from":"lead","name":"lead","body":"Already recorded"},
+            "message":{"role":"user","content":"<agent-message from=\"lead\">Already recorded</agent-message>"}}),
+        json!({"type":"attachment","uuid":"c-dup-peer","parentUuid":"c-user-peer","isSidechain":true,"agentId":"a7784","sessionId":id,"attachment":{
+            "type":"queued_command","isMeta":true,"source_uuid":"c-user-peer",
+            "origin":{"kind":"peer","from":"lead","name":"lead","body":"Already recorded"},
+            "prompt":"<agent-message from=\"lead\">Already recorded</agent-message>"
+        }}),
+        // Coordinator attachment must not be promoted.
+        json!({"type":"attachment","uuid":"c-coord","parentUuid":"c-dup-peer","isSidechain":true,"agentId":"a7784","sessionId":id,"attachment":{
+            "type":"queued_command","origin":{"kind":"coordinator"},"prompt":"Coordinator note"}}),
+    ];
+    let mut child_bytes = Vec::new();
+    for rec in child_records {
+        writeln!(child_bytes, "{rec}").unwrap();
+    }
+    std::fs::write(subagents.join("agent-a7784.jsonl"), child_bytes).unwrap();
+
+    let launch = Launch {
+        provider: Provider::Claude,
+        session_id: Some(id.into()),
+        recipe: crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: cwd,
+            environment: std::collections::BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                home.to_string_lossy().into_owned(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let (_, mut adapter) = create(&launch).unwrap();
+    let step = adapter.initialize().unwrap();
+    let child_deliveries: Vec<(&str, &str)> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SubagentItem {
+                id: parent,
+                item:
+                    Item {
+                        id,
+                        content:
+                            ItemContent::Delivery {
+                                kind: DeliveryKind::Message,
+                                body,
+                                ..
+                            },
+                        ..
+                    },
+            } if parent == "agent-tool" => Some((id.as_str(), body.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        child_deliveries,
+        vec![
+            ("c-peer:0", "Focus on history.rs"),
+            ("c-user-peer:0", "Already recorded"),
+        ]
+    );
+}
+
+#[test]
+fn live_stream_promotes_peer_queued_command_attachments_without_duplicating() {
+    let mut adapter = Claude::default();
+    let handback_body = format!("{HANDBACK_PREAMBLE}\n  Live findings");
+
+    // 1. Live peer hand-back queued_command attachment is promoted and never warned as unknown.
+    let handback = adapter
+        .receive(json!({
+            "type": "attachment",
+            "uuid": "live-hb",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "isMeta": true,
+                "source_uuid": "src-live-hb",
+                "origin": {
+                    "kind": "peer",
+                    "from": "a5434",
+                    "name": "reviewer",
+                    "senderTaskId": "a5434",
+                    "body": handback_body,
+                    "handback": true
+                },
+                "prompt": format!("<agent-message from=\"a5434\">\n{handback_body}\n</agent-message>")
+            }
+        }))
+        .unwrap();
+    assert!(adapter.unknown_frames.is_empty());
+    assert_eq!(
+        deliveries(&handback),
+        vec![(
+            Role::User,
+            ItemContent::Delivery {
+                kind: DeliveryKind::Report,
+                from: "reviewer".into(),
+                sender: "a5434".into(),
+                summary: String::new(),
+                body: "Live findings".into(),
+            }
+        )]
+    );
+
+    // Subsequent task-notification for the same agent deduplicates to a Notice.
+    let repeated = adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": "live-notice",
+            "origin": {"kind": "task-notification"},
+            "message": {"role": "user", "content": "<task-notification><task-id>a5434</task-id><status>completed</status><summary>Agent \"Review\" finished</summary><result>Live findings</result></task-notification>"}
+        }))
+        .unwrap();
+    assert!(matches!(
+        &deliveries(&repeated)[..],
+        [(Role::User, ItemContent::Delivery { kind: DeliveryKind::Notice, body, .. })]
+            if body.is_empty()
+    ));
+
+    // A matching user frame arriving AFTER the attachment with uuid == source_uuid is suppressed.
+    let dup_user = adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": "src-live-hb",
+            "isMeta": true,
+            "origin": {
+                "kind": "peer",
+                "from": "a5434",
+                "name": "reviewer",
+                "senderTaskId": "a5434",
+                "body": handback_body,
+                "handback": true
+            },
+            "message": {"role": "user", "content": "unused"}
+        }))
+        .unwrap();
+    assert!(deliveries(&dup_user).is_empty());
+
+    // Conversely, an attachment arriving AFTER a user frame with uuid == source_uuid is suppressed.
+    let first_user = adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": "u-peer-first",
+            "isMeta": true,
+            "origin": {"kind": "peer", "from": "peer-x", "name": "peer-x", "body": "Hello"},
+            "message": {"role": "user", "content": "<agent-message from=\"peer-x\">Hello</agent-message>"}
+        }))
+        .unwrap();
+    assert_eq!(deliveries(&first_user).len(), 1);
+    let dup_att = adapter
+        .receive(json!({
+            "type": "attachment",
+            "uuid": "att-peer-second",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "source_uuid": "u-peer-first",
+                "origin": {"kind": "peer", "from": "peer-x", "name": "peer-x", "body": "Hello"},
+                "prompt": "<agent-message from=\"peer-x\">Hello</agent-message>"
+            }
+        }))
+        .unwrap();
+    assert!(deliveries(&dup_att).is_empty());
+
+    // Non-peer attachment frames are never promoted into user messages or deliveries.
+    let non_peer = adapter
+        .receive(json!({
+            "type": "attachment",
+            "uuid": "att-human",
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "origin": {"kind": "human"},
+                "prompt": "Human queued prompt"
+            }
+        }))
+        .unwrap();
+    assert!(non_peer.events.is_empty());
+
+    // Live subagent peer queued_command routes to SubagentItem.
+    let child_peer = adapter
+        .receive(json!({
+            "type": "attachment",
+            "uuid": "child-att",
+            "parent_tool_use_id": "agent-tool",
+            "attachment": {
+                "type": "queued_command",
+                "source_uuid": "child-src",
+                "origin": {"kind": "peer", "from": "lead", "name": "lead", "body": "Child update"},
+                "prompt": "<agent-message from=\"lead\">Child update</agent-message>"
+            }
+        }))
+        .unwrap();
+    assert!(child_peer.events.iter().any(|event| matches!(
+        event,
+        Event::SubagentItem {
+            id,
+            item: Item {
+                id: item_id,
+                content: ItemContent::Delivery { kind: DeliveryKind::Message, body, .. },
+                ..
+            }
+        } if id == "agent-tool" && item_id == "child-att:0" && body == "Child update"
+    )));
+
+    // Retracting by source_uuid removes the attachment's item cleanly without an error.
+    let retract_by_source = adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "retract-src",
+            "supersedes": ["src-live-hb"],
+            "message": {"id": "m-retract", "role": "assistant", "content": [{"type": "text", "text": "Updated"}]}
+        }))
+        .unwrap();
+    assert!(
+        !retract_by_source
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. })),
+        "retracting by source_uuid must resolve to the attachment carrier without error"
+    );
+    assert!(retract_by_source.events.iter().any(|event| matches!(
+        event,
+        Event::ItemsRemoved { ids } if ids == &["live-hb:0"]
+    )));
+
+    // Retracting an attachment by its own uuid frees its source_uuid for a replacement user frame.
+    let att_to_replace = adapter
+        .receive(json!({
+            "type": "attachment",
+            "uuid": "att-replace",
+            "attachment": {
+                "type": "queued_command",
+                "source_uuid": "src-replace",
+                "origin": {"kind": "peer", "from": "peer-r", "name": "peer-r", "body": "Old"},
+                "prompt": "<agent-message from=\"peer-r\">Old</agent-message>"
+            }
+        }))
+        .unwrap();
+    assert_eq!(deliveries(&att_to_replace).len(), 1);
+    let retract_att = adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": "src-replace",
+            "supersedes": ["att-replace"],
+            "isMeta": true,
+            "origin": {"kind": "peer", "from": "peer-r", "name": "peer-r", "body": "Replaced"},
+            "message": {"role": "user", "content": "<agent-message from=\"peer-r\">Replaced</agent-message>"}
+        }))
+        .unwrap();
+    assert!(retract_att.events.iter().any(|event| matches!(
+        event,
+        Event::ItemsRemoved { ids } if ids == &["att-replace:0"]
+    )));
+    assert!(matches!(
+        &deliveries(&retract_att)[..],
+        [(Role::User, ItemContent::Delivery { body, .. })] if body == "Replaced"
+    ));
+
+    // Conversation reset clears delivered_peer_sources.
+    assert!(!adapter.delivered_peer_sources.is_empty());
+    adapter
+        .receive(json!({"type": "conversation_reset"}))
+        .unwrap();
+    assert!(adapter.delivered_peer_sources.is_empty());
+    assert!(adapter.delivered_peer_source_order.is_empty());
+}
+
+#[test]
 fn slash_command_envelope_displays_the_command_the_user_typed() {
     let mut adapter = Claude::default();
     let step = adapter

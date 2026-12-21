@@ -1070,7 +1070,10 @@ impl<'a> PreparedMessage<'a> {
         history: bool,
         indexed_calls: &mut HashMap<*const Value, PreparedToolCall<'a>>,
     ) -> Result<MessageContent<'a>, String> {
-        if role == Role::User && stop_record(&frame["message"]) {
+        if role == Role::User
+            && string(&frame["origin"], "kind") != "peer"
+            && stop_record(&frame["message"])
+        {
             return Ok(MessageContent::Stop);
         }
         // A prompt cagents ran on schedule is not the person's message.
@@ -1340,6 +1343,12 @@ struct Claude {
     carrier_order: VecDeque<String>,
     retracted: std::collections::HashSet<String>,
     retracted_order: VecDeque<String>,
+    /// Queue entry UUIDs (`attachment.source_uuid`) of peer `queued_command`
+    /// attachments already delivered in this conversation, mapped to their
+    /// attachment carrier UUID and bounded like `retracted`, so matching
+    /// `user` frames cannot duplicate them and retractions resolve cleanly.
+    delivered_peer_sources: HashMap<String, String>,
+    delivered_peer_source_order: VecDeque<String>,
     tools: HashMap<ScopedId, Tool>,
     tool_bodies: Bodies,
     /// Agent calls that published what their agent goes by. A child's own
@@ -2379,28 +2388,9 @@ fn delivery(frame: &Value) -> Vec<ItemContent> {
     let content = message_text(&frame["message"]["content"]);
     match string(origin, "kind") {
         "human" => Vec::new(),
-        "peer" => {
-            let mut peer = content
-                .as_deref()
-                .and_then(peer_envelope)
-                .unwrap_or_default();
-            if let Some(body) = origin["body"].as_str() {
-                peer.body = body.into();
-            }
-            if let Some(name) = origin["name"].as_str() {
-                peer.from = name.into();
-            }
-            if let Some(id) = origin["senderTaskId"].as_str() {
-                peer.sender = id.into();
-            }
-            if peer.from.is_empty() {
-                peer.from = string(origin, "from").into();
-            }
-            if peer.body.is_empty() {
-                return Vec::new();
-            }
-            vec![peer.finish(origin["handback"].as_bool() == Some(true))]
-        }
+        "peer" => peer_delivery(origin, content.as_deref())
+            .into_iter()
+            .collect(),
         "task-notification" => {
             let content = content.unwrap_or_default();
             let notices = task_notifications(&content);
