@@ -513,93 +513,6 @@ impl widget::menu::Action for PaneMenu {
     }
 }
 
-// Tabs retain a neutral keyboard focus cue without an accent outline.
-fn column_title_style() -> cosmic::theme::Button {
-    fn appearance(focused: bool, theme: &cosmic::Theme) -> widget::button::Style {
-        widget::button::Style {
-            border_radius: theme.cosmic().corner_radii.radius_s.into(),
-            // The tab owns its selection surface. Keep its mark and title
-            // inline rather than painting another button pill inside it.
-            border_width: if focused { 1.0 } else { 0.0 },
-            border_color: iced::Color::from(theme.current_container().on).scale_alpha(0.18),
-            icon_color: Some(design::muted_icon_color(theme)),
-            ..widget::button::Style::new()
-        }
-    }
-    cosmic::theme::Button::Custom {
-        active: Box::new(appearance),
-        disabled: Box::new(|_| widget::button::Style::new()),
-        hovered: Box::new(appearance),
-        pressed: Box::new(appearance),
-    }
-}
-
-/// The focused pane's tab is the selected one. A hovered tab lifts by less,
-/// so the tab under the pointer never reads as a second focused pane.
-fn column_tab_style(
-    theme: &cosmic::Theme,
-    selected: bool,
-    hovered: bool,
-) -> iced::widget::container::Style {
-    iced::widget::container::Style {
-        background: if selected {
-            Some(iced::Background::Color(crate::ui_controls::selected_fill(
-                theme,
-            )))
-        } else if hovered {
-            Some(iced::Background::Color(crate::ui_controls::hover_fill(
-                theme,
-            )))
-        } else {
-            None
-        },
-        border: iced::Border {
-            radius: theme.cosmic().corner_radii.radius_s.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod tab_style_tests {
-    #[test]
-    fn whole_tab_hover_is_visible_and_preserves_selection() {
-        for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
-            let style = |selected, hovered| super::column_tab_style(&theme, selected, hovered);
-            assert!(style(false, false).background.is_none());
-            assert!(style(false, true).background.is_some());
-            assert_eq!(style(true, true).background, style(true, false).background);
-            // The tab under the pointer must not look like the focused
-            // pane's.
-            assert_ne!(style(false, true).background, style(true, false).background);
-        }
-    }
-
-    #[test]
-    fn inline_tab_mark_and_title_do_not_paint_a_nested_hover_button() {
-        let cosmic::theme::Button::Custom {
-            active,
-            hovered,
-            pressed,
-            ..
-        } = super::column_title_style()
-        else {
-            unreachable!();
-        };
-        let theme = cosmic::Theme::dark();
-        for appearance in [active, hovered, pressed] {
-            assert!(appearance(false, &theme).background.is_none());
-            let focused = appearance(true, &theme);
-            assert!(focused.background.is_none());
-            assert!(
-                focused.border_width > 0.0,
-                "keyboard focus retains a visible cue"
-            );
-        }
-    }
-}
-
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
 /// The rename's field, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
@@ -3116,7 +3029,7 @@ impl Cagents {
                 .align_y(Alignment::Center)
                 .height(Length::Fill),
         )
-        .id(focus_id)
+        .id(focus_id.clone())
         .name(chrome.map_or_else(
             || {
                 Cow::Owned(card_accessible_name(
@@ -3128,7 +3041,7 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.accessible_name(focused)),
         ))
-        .class(column_title_style())
+        .class(crate::tab_strip::title_style())
         .padding([0.0, space::XS])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -3270,10 +3183,11 @@ impl Cagents {
             ))
             .width(width)
             .class(cosmic::theme::Container::custom(move |theme| {
-                column_tab_style(theme, focused, self.chrome_ui.hovered_tab == Some(id))
+                crate::tab_strip::tab_style(theme, focused, self.chrome_ui.hovered_tab == Some(id))
             })),
             self.close_control_message(id),
         );
+        let tab = crate::tab_strip::focus_outline(tab, focus_id);
         let tab = iced::widget::mouse_area(tab)
             .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
             .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));

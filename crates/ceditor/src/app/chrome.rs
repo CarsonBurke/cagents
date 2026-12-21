@@ -368,6 +368,7 @@ impl Editor {
                 label.name,
             ),
         };
+        let title_id = widget::Id::new(format!("ceditor.tab.{}.title", tab.id));
         let title = cagents_ui_kit::interaction::tooltip(
             cagents_ui_kit::reorder::handle(
                 widget::button::custom(
@@ -380,9 +381,9 @@ impl Editor {
                     .height(Length::Fill)
                     .width(Length::Fill),
                 )
-                .id(widget::Id::new(format!("ceditor.tab.{}.title", tab.id)))
+                .id(title_id.clone())
                 .name(name)
-                .class(tab_title_style())
+                .class(strip::title_style())
                 .padding([0, 8])
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -392,7 +393,8 @@ impl Editor {
             label.tip,
         );
         let mut row = vec![title];
-        if selected || self.chrome.hovered == Some(tab.id) || width >= CLOSABLE_TAB_WIDTH {
+        let hovered = self.chrome.hovered == Some(tab.id);
+        if selected || hovered || width >= CLOSABLE_TAB_WIDTH {
             row.push(
                 icon_button(Icon::Close, "Close tab")
                     // The shortcut closes the active tab.
@@ -416,19 +418,11 @@ impl Editor {
             .width(width)
             .height(design::PRIMARY_CONTROL_SIZE)
             .class(cosmic::theme::Container::custom(move |theme| {
-                iced::widget::container::Style {
-                    background: selected
-                        .then(|| iced::Background::Color(ui_controls::selected_fill(theme))),
-                    border: iced::Border {
-                        radius: theme.cosmic().corner_radii.radius_s.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
+                strip::tab_style(theme, selected, hovered)
             })),
             Message::CloseTab(tab.id),
         );
-        widget::mouse_area(tab_view)
+        widget::mouse_area(strip::focus_outline(tab_view, title_id))
             .on_enter(Message::TabStrip(TabStripEvent::HoverTab(tab.id)))
             .on_exit(Message::TabStrip(TabStripEvent::UnhoverTab(tab.id)))
             .into()
