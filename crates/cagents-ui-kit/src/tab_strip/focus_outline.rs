@@ -322,7 +322,7 @@ mod tests {
 
         /// A strip of `tabs`, each under a pointer area as the strips' are.
         fn view(tabs: &[&str]) -> Element<'static, ()> {
-            let tabs = tabs
+            let tabs: Vec<_> = tabs
                 .iter()
                 .map(|tab| Element::from(widget::mouse_area(Self::tab(tab))))
                 .collect();
