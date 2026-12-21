@@ -1036,22 +1036,27 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             RecordKind::PatchApplied => {}
             // The person stopped the turn: the same quiet marker a live stop
             // leaves. Any other reason is news, and names itself.
+            // Either ends the turn, as a live stop does.
             RecordKind::Aborted if payload["reason"].as_str() == Some("interrupted") => {
+                placing = TurnWork::default();
                 items.push(Item {
                     at: at(),
                     ..crate::chat::stopped_notice(line_id())
                 })
             }
-            RecordKind::Aborted => items.push(item(
-                line_id(),
-                (
-                    Role::System,
-                    notice(
-                        "Turn interrupted",
-                        payload["reason"].as_str().unwrap_or_default(),
+            RecordKind::Aborted => {
+                placing = TurnWork::default();
+                items.push(item(
+                    line_id(),
+                    (
+                        Role::System,
+                        notice(
+                            "Turn interrupted",
+                            payload["reason"].as_str().unwrap_or_default(),
+                        ),
                     ),
-                ),
-            )),
+                ))
+            }
             RecordKind::Error => items.push(item(
                 line_id(),
                 (

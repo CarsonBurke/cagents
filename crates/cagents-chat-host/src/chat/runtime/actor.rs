@@ -2608,6 +2608,7 @@ impl Actor {
         self.turn_work.place(
             event,
             |id| follow_ups.iter().any(|follow_up| follow_up == id),
+            |id| store.lock().unwrap_or_else(|p| p.into_inner()).holds(id),
             || {
                 store
                     .lock()

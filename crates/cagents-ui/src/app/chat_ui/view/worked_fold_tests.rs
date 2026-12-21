@@ -574,6 +574,39 @@ fn a_message_sent_after_narration_does_not_fold_the_work_still_going() {
 }
 
 #[test]
+fn a_message_that_began_a_turn_beside_a_steer_folds_the_work_before_them() {
+    // The reader steered, then, once the work had ended, asked for more:
+    // together they open a group, and the agent works on the request.
+    let mut items = exchange();
+    items.truncate(6);
+    items.push(steers("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(asked("p3", "Then update the changelog", 22_000));
+    items.push(command("c4", chat::ToolStatus::Running, 23_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn a_message_of_images_alone_begins_a_turn() {
+    // Only a message's words carry its place, so images read as a request.
+    let mut items = exchange();
+    items.truncate(6);
+    items.push(stamped(
+        "p2",
+        chat::Role::User,
+        ItemContent::Image {
+            path: "/tmp/screenshot.png".into(),
+            description: String::new(),
+            reference: None,
+        },
+        21_000,
+    ));
+    items.push(command("c4", chat::ToolStatus::Running, 22_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
 fn a_stop_after_a_failure_in_another_group_is_still_said() {
     let items = vec![
         asked("p1", "Fix the flaky test", 0),

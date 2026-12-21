@@ -15,8 +15,8 @@ use super::{Event, Item, ItemContent, Role};
 /// it, such as a hook's prompt. Nor is one the reader queued for after the
 /// turn that the provider took into the same run once it would otherwise
 /// have stopped, as OMP does: the adapter names those, and each begins an
-/// exchange of its own. The store keeps the place a message first had when
-/// the provider repeats it.
+/// exchange of its own. A message the transcript already holds, as when the
+/// provider repeats it, keeps the place it first had and is not placed again.
 ///
 /// A message whose provider gives no turn start, or one read from a history
 /// that records none, is never placed as a steer.
@@ -36,13 +36,15 @@ pub(crate) struct TurnWork {
 impl TurnWork {
     /// Follows a live `event` into the turn, placing a reader's message in
     /// it. `follow_up` says whether the adapter knows a message to be one
-    /// the reader queued for after the turn; `adopted` whether, for a turn
-    /// found already running, the agent said or did anything since the
-    /// reader's message that began it.
+    /// the reader queued for after the turn; `held` whether the transcript
+    /// already holds an item; `adopted` whether, for a turn found already
+    /// running, the agent said or did anything since the reader's message
+    /// that began it.
     pub(crate) fn place(
         &mut self,
         event: &mut Event,
         follow_up: impl Fn(&str) -> bool,
+        held: impl Fn(&str) -> bool,
         adopted: impl FnOnce() -> bool,
     ) {
         match event {
@@ -61,6 +63,8 @@ impl TurnWork {
             | Event::Reset { .. }
             | Event::Exited { .. }
             | Event::Status { busy: false, .. } => *self = Self::default(),
+            // A repeat neither opens a turn nor steers one.
+            Event::Item(item) if opens(item) && held(&item.id) => {}
             Event::Item(item) => {
                 let follow_up = item.reader_message() && follow_up(&item.id);
                 self.place_item(item, follow_up);
@@ -89,11 +93,7 @@ impl TurnWork {
     /// `follow_up` marks a reader's message queued for after the turn.
     pub(crate) fn place_item(&mut self, item: &mut Item, follow_up: bool) {
         let reader = item.reader_message();
-        // What another agent sends can begin a turn as the reader's message
-        // does, but never steers one.
-        let opens = reader
-            || item.role == Role::User && matches!(item.content, ItemContent::Delivery { .. });
-        if !opens {
+        if !opens(item) {
             if item.role == Role::Assistant {
                 self.work();
             }
@@ -117,6 +117,13 @@ impl TurnWork {
     }
 }
 
+/// Whether `item` can begin a turn: the reader's message, or what another
+/// agent sends, which begins one as the reader's does but never steers one.
+fn opens(item: &Item) -> bool {
+    item.reader_message()
+        || item.role == Role::User && matches!(item.content, ItemContent::Delivery { .. })
+}
+
 #[cfg(test)]
 impl TurnWork {
     /// Places a provider's `step` as the actor does, returning the words of
@@ -127,7 +134,12 @@ impl TurnWork {
         } = step;
         let mut placed = Vec::new();
         for event in events {
-            self.place(event, |id| follow_ups.iter().any(|f| f == id), || false);
+            self.place(
+                event,
+                |id| follow_ups.iter().any(|f| f == id),
+                |_| false,
+                || false,
+            );
             if let Event::Item(item) = event
                 && item.reader_message()
                 && let ItemContent::Text { text, .. } = &item.content
@@ -162,7 +174,12 @@ mod tests {
     fn placed(turn: &mut TurnWork, events: Vec<Event>, follow_ups: &[&str]) -> Vec<(String, bool)> {
         let mut placed = Vec::new();
         for mut event in events {
-            turn.place(&mut event, |id| follow_ups.contains(&id), || false);
+            turn.place(
+                &mut event,
+                |id| follow_ups.contains(&id),
+                |_| false,
+                || false,
+            );
             if let Event::Item(item) = event
                 && item.reader_message()
             {
@@ -225,9 +242,9 @@ mod tests {
     fn a_turn_found_running_was_opened_before_it_was_found() {
         let mut turn = TurnWork::default();
         let mut adopted = Event::TurnAdopted;
-        turn.place(&mut adopted, |_| false, || true);
+        turn.place(&mut adopted, |_| false, |_| false, || true);
         let mut steer = Event::Item(text("steer", Role::User));
-        turn.place(&mut steer, |_| false, || false);
+        turn.place(&mut steer, |_| false, |_| false, || false);
         let Event::Item(steer) = steer else {
             unreachable!()
         };

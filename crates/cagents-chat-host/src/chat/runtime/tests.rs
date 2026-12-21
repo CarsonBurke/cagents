@@ -2643,8 +2643,12 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
     impl Transcript {
         fn apply(&mut self, mut event: Event) {
             let store = &self.store;
-            self.turn
-                .place(&mut event, |_| false, || store.worked_since_reader());
+            self.turn.place(
+                &mut event,
+                |_| false,
+                |id| store.holds(id),
+                || store.worked_since_reader(),
+            );
             self.store.apply(event).unwrap();
         }
         fn placed(&mut self) -> Vec<(String, bool)> {
@@ -2690,8 +2694,11 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
     // once the turn it steered has ended.
     transcript.apply(Event::TurnSettled);
     transcript.apply(text("steer", Role::User));
+    // Nor does the repeat open the next turn: what the agent reports ahead
+    // of that turn's own message is not work its message steers.
     transcript.apply(Event::TurnStarted);
     transcript.apply(text("answer", Role::Assistant));
+    transcript.apply(text("next", Role::User));
     // A delivery is not the reader's message.
     transcript.apply(Event::Item(Item {
         role: Role::User,
@@ -2739,6 +2746,7 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
             ("prompt", false),
             ("early", false),
             ("steer", true),
+            ("next", false),
             ("delivery", false),
             ("follow-up", false),
             ("after", false),

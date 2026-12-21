@@ -247,14 +247,6 @@ impl Adapter for Omp {
                     let listed = listed.iter().map(|(reference, path)| (*reference, path.as_path())).collect::<Vec<_>>();
                     message.push_str(&super::super::image_references::image_list(&listed)?);
                 }
-                if mode == PromptMode::Queue {
-                    // Bounded by what a reader queues; the oldest goes first
-                    // should OMP never report one.
-                    if self.follow_ups.len() == MAX_FOLLOW_UPS {
-                        self.follow_ups.pop_front();
-                    }
-                    self.follow_ups.push_back(message.clone());
-                }
                 request["message"]=message.into(); if !images.is_empty(){request["images"]=images.into();}
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
                 self.fence_previous_outcome()?;
@@ -271,6 +263,14 @@ impl Adapter for Omp {
                     step.events.push(self.activity_status());
                     self.track_interactive_prompt(&request);
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
+                }
+                if mode == PromptMode::Queue {
+                    // Bounded by what a reader queues; the oldest goes first
+                    // should OMP never report one.
+                    if self.follow_ups.len() == MAX_FOLLOW_UPS {
+                        self.follow_ups.pop_front();
+                    }
+                    self.follow_ups.push_back(request["message"].as_str().unwrap_or_default().to_owned());
                 }
                 step.writes.push(request);
             }

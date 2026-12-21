@@ -952,6 +952,11 @@ impl Store {
         self.release_wal();
         let _ = self.db.execute_batch("PRAGMA shrink_memory");
     }
+    /// Whether the transcript holds the item `id`; on a failed read, that it
+    /// does not.
+    pub(super) fn holds(&self, id: &str) -> bool {
+        self.exists(id).unwrap_or(false)
+    }
     fn exists(&self, id: &str) -> Result<bool, StoreError> {
         self.db
             .query_row(
