@@ -197,3 +197,24 @@ chosen files, so the file chooser parses each into a `url::Url` when the
 response arrives, and a single-file or folder dialog that returns no selection
 reads as cancelled rather than panicking in `url()`. The `async-std` feature,
 which upstream removes, maps to ashpd's renamed `async-io` runtime.
+
+# A dismissed file dialog is a cancel
+
+The portal answers a file dialog with response code 1 when the person presses
+Cancel and 2 when the interaction "ended some other way", which GTK's chooser
+sends for Escape and for closing its window. ashpd reports both as
+`ashpd::Error::Response`. The open dialog read only code 1 as
+`Error::Cancelled`, and the save dialog read neither, wrapping both as
+`Error::Save`, so dismissing ceditor's dialogs showed "open dialog failed" or
+"save dialog failed". `cancel_or` in `dialog/file_chooser/mod.rs` now reads any
+response error as `Error::Cancelled` for both dialogs; a portal that cannot
+show a dialog fails the method call instead, which ashpd reports as a `Portal`
+or `Zbus` error and stays a failure.
+
+A save answer that names no location is `Error::Cancelled` too, as an open
+answer already was, and the `rfd` save dialog returns `Error::Cancelled` when
+nothing is chosen, as its open dialog did. Every save `Response` therefore has
+a URL; `Response::url()` keeps upstream's `Option` signature.
+
+`crates/ceditor/src/app/portal_dialog_tests.rs` drives both portal dialogs
+against a fake `org.freedesktop.portal.FileChooser` on a private session bus.

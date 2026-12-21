@@ -1,7 +1,6 @@
 //! Real private D-Bus calls exercise registration before notification delivery.
 use super::super::*;
 use super::*;
-use crate::{host::fixture_test, process::CommandSpec};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -77,49 +76,10 @@ impl Notifications {
     }
 }
 
+// GTK_USE_PORTAL selects the real ashpd shortcut that used to return a false
+// success.
 fn isolated(name: &str) -> bool {
-    let name = fixture_test::libtest_name(name);
-    const MARKER: &str = "CAGENTS_NOTIFICATION_REGISTRATION_TEST";
-    if std::env::var(MARKER).as_deref() == Ok(name) {
-        return false;
-    }
-    let root = fixture_test::root(".tmp", &std::env::temp_dir());
-    // The default bus configuration binds under /tmp. A relative socket in
-    // this private working directory also fits under a long TMPDIR.
-    std::fs::write(
-        root.path().join("bus.conf"),
-        r#"<busconfig>
-  <type>session</type>
-  <listen>unix:path=bus</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow send_destination="*"/>
-    <allow receive_sender="*"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>"#,
-    )
-    .unwrap();
-    let command = CommandSpec::new("/usr/bin/dbus-run-session")
-        .cwd(root.path())
-        .arg("--config-file=bus.conf")
-        .arg("--")
-        .arg(std::env::current_exe().unwrap());
-    let command = fixture_test::retain_env(fixture_test::exact(command, name), &[]);
-    let command = fixture_test::private_paths(command, root.path(), &root.path().join("run"))
-        .env(MARKER, name)
-        .env("PATH", "/usr/bin:/bin")
-        // This is the real ashpd shortcut that used to return a false success.
-        .env("GTK_USE_PORTAL", "1")
-        .timeout(Duration::from_secs(20));
-    let output = fixture_test::run(&command);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("notification-registration-body-complete"),
-        "selected body must actually complete: {stdout}"
-    );
-    println!("{stdout}");
-    true
+    cagents::test_fixture::private_session_bus_case(name, &[("GTK_USE_PORTAL", "1")])
 }
 
 fn exercise(refuse: bool) {
@@ -243,7 +203,6 @@ fn exercise(refuse: bool) {
             drop(activation);
             server.close().await.unwrap();
         });
-    println!("notification-registration-body-complete");
 }
 
 fn value(text: &str) -> OwnedValue {

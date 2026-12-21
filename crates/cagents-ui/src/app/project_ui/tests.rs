@@ -2866,7 +2866,7 @@ fn a_picker_reopens_the_common_project_from_its_checkout_or_linked_subdirectory(
         app.workspace_model.closed_projects.push(repository.clone());
 
         let location = super::super::tests::task_app_message(
-            app.update(Message::RepositorySelected(Ok(selection.clone()))),
+            app.update(Message::RepositorySelected(Ok(Some(selection.clone())))),
         );
         let Message::RepositoryLocationResolved { project_id, result } = location else {
             panic!("the picker must resolve its project before loading");
@@ -2936,7 +2936,7 @@ fn a_picker_cannot_lift_another_projects_tombstone_or_interrupt_a_close() {
 
     let resolve = |app: &mut Cagents| {
         super::super::tests::task_app_message(
-            app.update(Message::RepositorySelected(Ok(checkout.clone()))),
+            app.update(Message::RepositorySelected(Ok(Some(checkout.clone())))),
         )
     };
     let resolved = resolve(&mut app);
@@ -2993,7 +2993,7 @@ fn a_later_close_wins_over_an_ordinary_picker_read() {
         }));
         let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
         app.workspace_model_tx = publish;
-        let resolved = poll(app.update(Message::RepositorySelected(Ok(checkout.clone()))));
+        let resolved = poll(app.update(Message::RepositorySelected(Ok(Some(checkout.clone())))));
 
         if close_during_discovery {
             drop(app.close_shared_project(&repository, &[]));
@@ -3042,7 +3042,7 @@ fn a_picker_cannot_reopen_a_later_close_after_observing_a_peer_reopen() {
         };
         drop(app.apply_workspace_model_update(connected(closed.clone())));
         assert!(app.project_ui.closed.contains(&repository));
-        let resolved = poll(app.update(Message::RepositorySelected(Ok(checkout.clone()))));
+        let resolved = poll(app.update(Message::RepositorySelected(Ok(Some(checkout.clone())))));
         let pending = if during_discovery {
             resolved
         } else {

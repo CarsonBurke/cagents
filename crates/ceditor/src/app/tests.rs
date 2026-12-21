@@ -7452,8 +7452,10 @@ fn cancelling_save_and_close_keeps_the_note_and_its_prompt() {
     // An autosave finishing while the chooser is up must find nothing
     // confirmed to close.
     assert!(!app.close_confirmed);
+    app.notice = Some("An earlier save failed".into());
     drop(app.finish_save_as(id, Ok(None)));
     assert_eq!(app.closing, Some(id), "the prompt is still asking");
+    assert_eq!(app.notice.as_deref(), Some("An earlier save failed"));
     assert!(app.tab(id).is_some());
     assert_eq!(app.untitled_text(id), "keep me\n");
     drop(app.update(Message::CancelClose));

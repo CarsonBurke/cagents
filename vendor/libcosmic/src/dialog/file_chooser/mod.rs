@@ -100,6 +100,23 @@ fn parse_uri(uri: &ashpd::Uri) -> Result<url::Url, Error> {
     url::Url::parse(uri.as_str()).map_err(|_| Error::UrlAbsolute)
 }
 
+/// Maps a failed portal request to `failed`, except a dismissed dialog, which
+/// is a cancel.
+///
+/// The portal answers a request it has shown with response code 1 when the
+/// person presses Cancel, and with 2 when the interaction "ended some other
+/// way": GTK's chooser sends 2 for Escape and for closing its window. ashpd
+/// reports both, and only those answers, as [`ashpd::Error::Response`]. A
+/// portal that cannot show the dialog fails the method call instead, which
+/// ashpd reports as a `Portal` or `Zbus` error.
+#[cfg(xdg_portal)]
+fn cancel_or(failed: fn(DialogError) -> Error) -> impl Fn(DialogError) -> Error {
+    move |error| match error {
+        ashpd::Error::Response(_) => Error::Cancelled,
+        error => failed(error),
+    }
+}
+
 /// A file filter, to limit the available file choices to certain extensions.
 #[cfg(feature = "rfd")]
 #[must_use]

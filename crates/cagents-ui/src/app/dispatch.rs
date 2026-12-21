@@ -566,24 +566,22 @@ impl Cagents {
             }
             Message::OpenRepository => cosmic::task::future(async {
                 let dialog = file_chooser::open::Dialog::new().title("Open project folder");
-                let result = dialog
-                    .open_folder()
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|response| {
-                        response
-                            .url()
-                            .to_file_path()
-                            .map_err(|()| "selected folder is not a local path".into())
-                    });
+                let result = match dialog.open_folder().await {
+                    Ok(response) => response
+                        .url()
+                        .to_file_path()
+                        .map(Some)
+                        .map_err(|()| "selected folder is not a local path".into()),
+                    Err(file_chooser::Error::Cancelled) => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                };
                 Message::RepositorySelected(result)
             }),
             Message::RepositorySelected(result) => match result {
-                Ok(path) => self.repository_load_task(path, None, true),
+                Ok(Some(path)) => self.repository_load_task(path, None, true),
+                Ok(None) => Task::none(),
                 Err(error) => {
-                    if !error.to_ascii_lowercase().contains("cancel") {
-                        self.status = Some(TransientNotice::error(error));
-                    }
+                    self.status = Some(TransientNotice::error(error));
                     Task::none()
                 }
             },

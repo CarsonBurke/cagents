@@ -147,7 +147,8 @@ pub enum Message {
         input: cagents_terminal_client::PendingInput,
     },
     OpenRepository,
-    RepositorySelected(Result<PathBuf, String>),
+    /// The folder Open project folder chose; `None` when the dialog was dismissed.
+    RepositorySelected(Result<Option<PathBuf>, String>),
     RepositoryLocationResolved {
         project_id: ProjectId,
         result: Result<repository_loaded::PickedRepository, repository_load::RepositoryLoadError>,

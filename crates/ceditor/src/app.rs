@@ -1291,19 +1291,12 @@ fn chosen_save_path(
     match response {
         Ok(response) => response
             .url()
-            .ok_or_else(|| "No save location was chosen".to_string())?
-            .to_file_path()
-            .map(Some)
+            .map(|url| url.to_file_path())
+            .transpose()
             .map_err(|()| "Only local files are supported".into()),
         Err(cosmic::dialog::file_chooser::Error::Cancelled) => Ok(None),
-        Err(error) if save_chooser_cancelled(&error) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
-}
-
-fn save_chooser_cancelled(error: &cosmic::dialog::file_chooser::Error) -> bool {
-    let text = error.to_string();
-    text.contains("cancel") || text.contains("Cancel")
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
@@ -1986,5 +1979,7 @@ impl Editor {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod portal_dialog_tests;
 #[cfg(test)]
 mod tests;

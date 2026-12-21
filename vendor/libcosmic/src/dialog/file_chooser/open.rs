@@ -134,17 +134,9 @@ impl Dialog {
 #[cfg(xdg_portal)]
 mod portal {
     use super::Dialog;
-    use crate::dialog::file_chooser::{Error, parse_uri};
+    use crate::dialog::file_chooser::{Error, cancel_or, parse_uri};
     use ashpd::desktop::file_chooser::SelectedFiles;
     use url::Url;
-
-    fn error_or_cancel(error: ashpd::Error) -> Error {
-        if let ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) = error {
-            Error::Cancelled
-        } else {
-            Error::Open(error)
-        }
-    }
 
     /// Creates a new file dialog, and begins to await its responses.
     #[cfg(xdg_portal)]
@@ -165,13 +157,13 @@ mod portal {
             .current_filter(dialog.current_filter)
             .send()
             .await
-            .map_err(error_or_cancel)
+            .map_err(cancel_or(Error::Open))
     }
 
     fn file_response(
         request: ashpd::desktop::Request<SelectedFiles>,
     ) -> Result<FileResponse, Error> {
-        let files = request.response().map_err(error_or_cancel)?;
+        let files = request.response().map_err(cancel_or(Error::Open))?;
         let url = parse_uri(files.uris().first().ok_or(Error::Cancelled)?)?;
         Ok(FileResponse { files, url })
     }
@@ -179,7 +171,7 @@ mod portal {
     fn multi_file_response(
         request: ashpd::desktop::Request<SelectedFiles>,
     ) -> Result<MultiFileResponse, Error> {
-        let files = request.response().map_err(error_or_cancel)?;
+        let files = request.response().map_err(cancel_or(Error::Open))?;
         let urls = files
             .uris()
             .iter()
