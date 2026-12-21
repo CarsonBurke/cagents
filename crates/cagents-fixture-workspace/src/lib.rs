@@ -517,12 +517,28 @@ impl Plan {
 #[doc(hidden)]
 pub mod test_support {
     use super::Plan;
+    use std::path::PathBuf;
+
+    /// Looks above the package under test, which may be another one. `env!`
+    /// would put the checkout's path in the library, and offload slots share
+    /// only libraries that don't name theirs.
+    fn generator() -> PathBuf {
+        let package = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+            || std::env::current_dir().unwrap_or_else(|error| panic!("current directory: {error}")),
+            PathBuf::from,
+        );
+        let script = "scripts/fixture-workspace";
+        package
+            .ancestors()
+            .map(|directory| directory.join(script))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("no {script} at or above {}", package.display()))
+    }
 
     /// The small profile with every edge case, at `directory/workspace`.
     pub fn small(directory: &std::path::Path) -> Plan {
         let root = directory.join("workspace");
-        let generator = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/fixture-workspace");
+        let generator = generator();
         let output = std::process::Command::new(&generator)
             .args([
                 "generate",
