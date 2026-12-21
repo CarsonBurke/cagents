@@ -500,6 +500,23 @@ pub fn align_resume_identity(arguments: &mut [String], id: &str) -> Result<(), S
     Ok(())
 }
 
+/// Ask for cagents' default subagent cache lifetime where nothing `spec` runs
+/// with decides it. `recipe` is the saved launch, which still names what the
+/// person withheld from it.
+pub(crate) fn apply_subagent_cache(spec: &mut ProcessSpec, recipe: &crate::model::LaunchRecipe) {
+    let launch = crate::model::LaunchRecipe {
+        arguments: spec.arguments.clone(),
+        working_directory: spec.working_directory.clone(),
+        ..recipe.clone()
+    };
+    let variables = crate::agent::claude::subagent_cache::variables(&launch, |name| {
+        spec.environment.get(name).cloned()
+    });
+    for (name, value) in variables.into_iter().flatten() {
+        spec.environment.insert(name.to_owned(), value.to_owned());
+    }
+}
+
 pub(crate) fn apply_spawn_attribution(spec: &mut ProcessSpec, store: &Path) {
     let recipe = spawn_attribution_recipe(spec);
     apply_spawn_attribution_with(

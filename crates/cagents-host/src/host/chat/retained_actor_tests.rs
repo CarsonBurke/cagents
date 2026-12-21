@@ -3031,6 +3031,16 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
         || handle.attachment_snapshot().ready,
         "actor never initialized",
     );
+    // Only the provider runs with cagents' subagent cache default. The
+    // conversation does not report it, so no later start takes it for a choice.
+    let lifetime = crate::agent::claude::SUBAGENT_CACHE_ENV;
+    let started = fs::read(format!("/proc/{}/environ", identity.record.root.pid)).unwrap();
+    assert!(
+        started
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == format!("{lifetime}=1h").as_bytes())
+    );
+    assert!(!handle.execution_environment().0.contains_key(lifetime));
     assert!(
         matches!(
             host.lock().unwrap().chats[&id].session().native_continuity,
