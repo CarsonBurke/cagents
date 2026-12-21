@@ -68,20 +68,20 @@ async fn show_validated_file_in_file_manager(
     }
 }
 
-/// Whether the portal answered that the person closed what it showed them,
-/// such as its application chooser.
+/// Whether the portal answered that the person closed its application chooser.
 ///
-/// xdg-desktop-portal-gtk answers its Cancel button with
-/// [`Cancelled`](ashpd::desktop::ResponseError::Cancelled), and Escape or
-/// closing the window with [`Other`](ashpd::desktop::ResponseError::Other).
-/// The portal's own refusals and an unreachable service arrive as D-Bus
-/// errors instead. The portal answers `Other` too when the application it
-/// opens without asking fails to start, which no reply tells apart; trying
-/// again with `xdg-open` would start that same default application, so
-/// little is lost by treating it as dismissed.
+/// The GTK, GNOME and KDE choosers answer
+/// [`Cancelled`](ashpd::desktop::ResponseError::Cancelled) however they are
+/// closed: Cancel, Escape or the window's close button. (The GTK file chooser
+/// differs, and answers `Other` for Escape.) The portal's own answer of
+/// [`Other`](ashpd::desktop::ResponseError::Other) is a failure: its chooser
+/// crashed or couldn't start, or the application it picked is missing.
 #[cfg(target_os = "linux")]
 fn dismissed(error: &ashpd::Error) -> bool {
-    matches!(error, ashpd::Error::Response(_))
+    matches!(
+        error,
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
+    )
 }
 
 /// Finder takes a path, not a descriptor, so this is weaker than the Linux
@@ -585,7 +585,8 @@ async fn fallback_from_portal(
     // A refusal or an unavailable service cannot hand off the path. A lost
     // or malformed reply after dispatch might have reached an application.
     let may_have_opened = match error {
-        ashpd::Error::PortalNotFound(_)
+        ashpd::Error::Response(_)
+        | ashpd::Error::PortalNotFound(_)
         | ashpd::Error::RequiresVersion(..)
         | ashpd::Error::Uri(_) => false,
         ashpd::Error::Zbus(error) | ashpd::Error::Portal(ashpd::PortalError::ZBus(error)) => {
@@ -711,10 +712,9 @@ mod tests {
         }
     }
 
-    /// Closing the portal's chooser, by its Cancel button or by Escape,
-    /// which xdg-desktop-portal-gtk reports as `Other`, is the person's
-    /// answer: the link never reaches `xdg-open`, which would open it in
-    /// the application they just declined.
+    /// Closing the portal's chooser is the person's answer: the link never
+    /// reaches `xdg-open`, which would open it in the application they just
+    /// declined. A chooser that failed is not an answer, so it does.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_dismissed_chooser_opens_nothing() {
@@ -728,17 +728,15 @@ mod tests {
             opener.args(["-c", "touch \"$0\"", marker.to_str().unwrap()]);
             opener
         };
-        for response in [ResponseError::Cancelled, ResponseError::Other] {
-            let outcome = fallback_from_portal(&url, ashpd::Error::Response(response), opener())
-                .await
-                .unwrap();
-            assert_eq!(outcome, Opened::Dismissed);
-            assert!(!marker.exists(), "{response:?} reached the opener");
-        }
-        // A portal that failed does hand the link to the opener.
-        let outcome = fallback_from_portal(&url, ashpd::Error::NoResponse, opener())
+        let cancelled = ashpd::Error::Response(ResponseError::Cancelled);
+        let outcome = fallback_from_portal(&url, cancelled, opener())
             .await
             .unwrap();
+        assert_eq!(outcome, Opened::Dismissed);
+        assert!(!marker.exists(), "a dismissed link reached the opener");
+
+        let failed = ashpd::Error::Response(ResponseError::Other);
+        let outcome = fallback_from_portal(&url, failed, opener()).await.unwrap();
         assert_eq!(outcome, Opened::WithApplication);
         assert!(marker.exists());
     }
