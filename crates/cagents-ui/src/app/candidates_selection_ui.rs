@@ -14,6 +14,10 @@ pub(super) struct State {
     /// those its dialog named, taken once the daemon has dismissed their
     /// candidates.
     pub(super) confirmed: HashMap<CandidateId, Listed>,
+    /// The inspected device checkout and Git registration each confirmed
+    /// worktree deletion is bound to.
+    pub(super) confirmed_checkouts:
+        HashMap<CandidateId, crate::device_service::worktree_removal::CheckoutIdentity>,
     /// Numbers each dialog's device checks, so an answer for a dialog
     /// since closed is dropped.
     next_check: u64,
@@ -50,7 +54,7 @@ pub(super) struct Dialog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeviceCheck {
     Asking,
-    Removable,
+    Removable(Option<crate::device_service::worktree_removal::CheckoutIdentity>),
     Refused(String),
     /// The device could not be asked; deleting asks it again.
     Unasked,
@@ -67,6 +71,12 @@ struct Member {
 }
 
 impl Dialog {
+    #[cfg(test)]
+    pub(super) fn seed_device_check(&mut self, worktree: WorktreeId) -> u64 {
+        self.device.insert(worktree, DeviceCheck::Asking);
+        self.check
+    }
+
     pub(super) fn focus_target(&self) -> widget::Id {
         dialog_ui::Question::DismissCandidates.initial_focus(close_focus_id(), focus_id())
     }
@@ -256,7 +266,9 @@ impl Cagents {
                     dialog.device.insert(
                         worktree,
                         match answer {
-                            project_ui::DeviceRemoval::Removable => DeviceCheck::Removable,
+                            project_ui::DeviceRemoval::Removable(checkout) => {
+                                DeviceCheck::Removable(checkout.map(|checkout| *checkout))
+                            }
                             project_ui::DeviceRemoval::Refused(refusal) => {
                                 DeviceCheck::Refused(refusal)
                             }
@@ -280,10 +292,30 @@ impl Cagents {
                 // confirmation speaks only for its own candidates, so a batch
                 // still running keeps what its dialog confirmed.
                 let confirmed = &mut self.candidates_selection_ui.confirmed;
+                let confirmed_checkouts = &mut self.candidates_selection_ui.confirmed_checkouts;
                 for member in &dialog.members {
                     match member.worktree.clone().filter(|_| dialog.delete_worktrees) {
-                        Some(worktree) => confirmed.insert(member.id, worktree),
-                        None => confirmed.remove(&member.id),
+                        Some(worktree) => {
+                            let checkout = match dialog.device.get(&worktree.1) {
+                                Some(DeviceCheck::Removable(Some(checkout))) => {
+                                    Some(checkout.clone())
+                                }
+                                _ => None,
+                            };
+                            confirmed.insert(member.id, worktree);
+                            match checkout {
+                                Some(checkout) => {
+                                    confirmed_checkouts.insert(member.id, checkout);
+                                }
+                                None => {
+                                    confirmed_checkouts.remove(&member.id);
+                                }
+                            }
+                        }
+                        None => {
+                            confirmed.remove(&member.id);
+                            confirmed_checkouts.remove(&member.id);
+                        }
                     };
                 }
                 let ids = dialog.members.iter().map(|member| member.id).collect();
@@ -307,13 +339,27 @@ impl Cagents {
         warning: bool,
     ) -> Task<Message> {
         let confirmed = &mut self.candidates_selection_ui.confirmed;
+        let confirmed_checkouts = &mut self.candidates_selection_ui.confirmed_checkouts;
         let mut seen = HashSet::new();
-        let targets: Vec<Listed> = dismissed
+        let targets: Vec<(
+            ProjectId,
+            WorktreeId,
+            PathBuf,
+            Option<crate::device_service::worktree_removal::CheckoutIdentity>,
+        )> = dismissed
             .iter()
-            .filter_map(|id| confirmed.remove(id))
-            .filter(|(_, worktree, _)| seen.insert(*worktree))
+            .filter_map(|id| {
+                let checkout = confirmed_checkouts.remove(id);
+                confirmed
+                    .remove(id)
+                    .map(|(project, worktree, path)| (project, worktree, path, checkout))
+            })
+            .filter(|(_, worktree, _, _)| seen.insert(*worktree))
             .collect();
-        let paths: Vec<&Path> = targets.iter().map(|(_, _, path)| path.as_path()).collect();
+        let paths: Vec<&Path> = targets
+            .iter()
+            .map(|(_, _, path, _)| path.as_path())
+            .collect();
         // Deleting the worktree the window is in moves the window to its
         // project, and the list the person was triaging from goes with the
         // worktree's tabs. They asked to dismiss, not to leave, so the list
@@ -324,17 +370,19 @@ impl Cagents {
             .is_some_and(|active| paths.iter().any(|path| active.starts_with(path)));
         let mut tasks = Vec::new();
         let mut kept = Vec::new();
-        for (project, worktree, path) in &targets {
+        for (project, worktree, path, checkout) in targets {
             // Only the checkout the person saw goes: the window must still
             // list it, under the same project and identity, at that path.
-            let blocker = if self.listed_worktree(path) == Some((*project, *worktree)) {
-                self.selected_worktree_deletion_blocker(*project, *worktree)
+            let blocker = if self.listed_worktree(&path) == Some((project, worktree)) {
+                self.selected_worktree_deletion_blocker(project, worktree)
             } else {
                 Some("The worktree changed after you confirmed.".to_owned())
             };
             match blocker {
                 Some(blocker) => kept.push(blocker),
-                None => tasks.push(self.delete_selected_worktree(*project, *worktree)),
+                None => tasks.push(
+                    self.delete_selected_worktree_with_confirmation(project, worktree, checkout),
+                ),
             }
         }
         // The dismissal's summary leads, with any worktree kept after it.

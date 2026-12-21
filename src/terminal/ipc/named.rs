@@ -3077,4 +3077,80 @@ mod tests {
         assert_eq!(decoded.capability(), Some(feature));
         assert_eq!(decoded.decode_payload::<PhoneWatching>().unwrap(), report);
     }
+
+    #[test]
+    fn device_worktree_removal_frames_match_the_recording() {
+        use crate::device_service::worktree_removal::{
+            CheckOutcome, CheckoutIdentity, Reply, Request,
+        };
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/device.worktree.removal.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let revision = |inode| {
+            serde_json::from_value(serde_json::json!({
+                "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
+            }))
+            .unwrap()
+        };
+        let identity = CheckoutIdentity {
+            checkout_path: "/project/.worktrees/feature".into(),
+            checkout_device: 3,
+            checkout_inode: 11,
+            gitfile: revision(12),
+            common_dir: "/project/.git".into(),
+            common_device: 3,
+            common_inode: 13,
+            admin_dir: "/project/.git/worktrees/feature".into(),
+            admin_device: 3,
+            admin_inode: 14,
+            admin_gitdir: revision(15),
+        };
+        let feature = Request::CAPABILITY;
+        let check = Request::Check {
+            root: "/project".into(),
+            name: "feature".into(),
+        };
+        let remove = Request::Remove {
+            root: "/project".into(),
+            name: "feature".into(),
+            expected: identity.clone(),
+            close_sessions: true,
+        };
+        for other in [&check, &remove] {
+            let framed = NamedEnvelope::new(318, 46, proof.clone(), feature, other).unwrap();
+            assert_eq!(framed.decode_payload::<Request>().unwrap(), *other);
+        }
+        let checked = Reply::Checked(CheckOutcome::Removable(identity));
+        for other in [
+            &checked,
+            &Reply::Checked(CheckOutcome::Refused("dirty".into())),
+            &Reply::Removed,
+        ] {
+            let framed = NamedEnvelope::new(318, 46, proof.clone(), feature, other).unwrap();
+            assert_eq!(framed.decode_payload::<Reply>().unwrap(), *other);
+        }
+        let request = NamedEnvelope::new(318, 46, proof.clone(), feature, &remove).unwrap();
+        let response = NamedEnvelope::new(318, 46, proof, feature, &checked).unwrap();
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
 }

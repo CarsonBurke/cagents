@@ -24,6 +24,7 @@ pub struct WorktreeRemovalCapture {
     cards: Vec<RemovalCard>,
     inventory: Option<u64>,
     device: Option<(String, String, String)>,
+    device_checkout: Option<crate::device_service::worktree_removal::CheckoutIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +153,10 @@ impl Drop for AvatarRequest {
 struct Deletion {
     target: Target,
     started_at: Instant,
+    /// The inspected checkout and Git registration bound to this confirmation
+    /// in a device window. Kept across non-identity retries until cleared by a
+    /// fresh confirmation.
+    device_checkout: Option<crate::device_service::worktree_removal::CheckoutIdentity>,
     /// Why the last attempt failed; `None` while one is running.
     failure: Option<DeletionFailure>,
 }
@@ -357,6 +362,7 @@ impl State {
             Deletion {
                 target: target.clone(),
                 started_at: Instant::now(),
+                device_checkout: None,
                 failure: None,
             },
         );
@@ -383,6 +389,7 @@ impl State {
                     path,
                 },
                 started_at: Instant::now(),
+                device_checkout: None,
                 failure: Some(DeletionFailure::retry("failed")),
             },
         );
@@ -477,6 +484,9 @@ struct Dialog {
     /// it would remove the worktree; confirming waits for the answer, which
     /// can be a blocker.
     checking: Option<u64>,
+    /// The checkout and Git registration inspected for this dialog when the
+    /// device supports bound removal.
+    device_checkout: Option<crate::device_service::worktree_removal::CheckoutIdentity>,
     /// The blocker is the device's refusal, which only reopening the dialog
     /// asks again.
     device_refusal: bool,
@@ -545,7 +555,10 @@ pub enum Action {
 /// A device's answer to whether it would remove one of its worktrees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceRemoval {
-    Removable,
+    /// Removable; carries the inspected checkout and Git registration identity
+    /// when the device daemon supports bound confirmation, or `None` for an
+    /// older device daemon.
+    Removable(Option<Box<crate::device_service::worktree_removal::CheckoutIdentity>>),
     /// The device's refusal, worded to follow "Could not delete …:".
     Refused(String),
     /// The device could not be asked.
@@ -585,6 +598,7 @@ impl Cagents {
                 .get(&target.project)
                 .copied(),
             device: removal_device_key(),
+            device_checkout: None,
         }
     }
 
@@ -800,6 +814,15 @@ impl Cagents {
         project: ProjectId,
         worktree: WorktreeId,
     ) -> Task<Message> {
+        self.delete_selected_worktree_with_confirmation(project, worktree, None)
+    }
+
+    pub(super) fn delete_selected_worktree_with_confirmation(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+        device_checkout: Option<crate::device_service::worktree_removal::CheckoutIdentity>,
+    ) -> Task<Message> {
         if let Some(reason) = self.selected_worktree_deletion_blocker(project, worktree) {
             self.status = Some(TransientNotice::warning(reason));
             return Task::none();
@@ -807,7 +830,7 @@ impl Cagents {
         let Some(target) = self.project_target(project, Some(worktree)) else {
             return Task::none();
         };
-        self.start_worktree_deletion(target)
+        self.start_worktree_deletion(target, device_checkout)
     }
     /// Apply a daemon-owned project close in every window. Channels use their
     /// existing checked close path; the project stays visible until those
@@ -1951,8 +1974,11 @@ impl Cagents {
                     dialog.checking = None;
                     let device = device_label();
                     match answer {
-                        DeviceRemoval::Removable => {}
+                        DeviceRemoval::Removable(checkout) => {
+                            dialog.device_checkout = checkout.map(|checkout| *checkout);
+                        }
                         DeviceRemoval::Refused(refusal) => {
+                            dialog.device_checkout = None;
                             dialog.blocker = Some(format!(
                                 "{device} won't delete this worktree. {}",
                                 sentence(&refusal)
@@ -1960,6 +1986,7 @@ impl Cagents {
                             dialog.device_refusal = true;
                         }
                         DeviceRemoval::Unasked(error) => {
+                            dialog.device_checkout = None;
                             dialog.unchecked = Some(format!(
                                 "Couldn't check the worktree on {device}: {}. Deleting \
                                  asks {device} again before anything closes.",
@@ -1979,6 +2006,7 @@ impl Cagents {
                     return Task::none();
                 }
                 let target = dialog.target.clone();
+                let device_checkout = dialog.device_checkout.clone();
                 // Git here would remove this computer's checkout at that path.
                 if self.refuse_project_elsewhere(target.project) {
                     self.project_ui.dialog = None;
@@ -1993,7 +2021,7 @@ impl Cagents {
                 // Confirmed is registered: the row reports the deletion from
                 // here, so the dialog has nothing left to say.
                 self.project_ui.dialog = None;
-                let deletion = self.start_worktree_deletion(target);
+                let deletion = self.start_worktree_deletion(target, device_checkout);
                 return Task::batch([deletion, self.project_dialog_closed()]);
             }
             Action::RetryDelete(id) => {
@@ -2004,6 +2032,7 @@ impl Cagents {
                     return Task::none();
                 };
                 let reconfirm = failure.reconfirm;
+                let device_checkout = deletion.device_checkout.clone();
                 let project = deletion.target.project;
                 if self.refuse_project_elsewhere(project) {
                     return Task::none();
@@ -2029,7 +2058,7 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     return Task::none();
                 }
-                return self.start_worktree_deletion(target);
+                return self.start_worktree_deletion(target, device_checkout);
             }
             Action::Deleted {
                 target,
@@ -2049,6 +2078,7 @@ impl Cagents {
                                 self.worktree_deletion_blocker(&target).unwrap_or(failure),
                             )
                         };
+                        let reconfirm = failure.reconfirm;
                         self.status = Some(
                             TransientNotice::error(format!(
                                 "Could not delete {}: {}",
@@ -2061,14 +2091,28 @@ impl Cagents {
                             .worktree
                             .and_then(|id| self.project_ui.deletions.get_mut(&id))
                         {
+                            if reconfirm {
+                                deletion.device_checkout = None;
+                            }
                             deletion.failure = Some(failure);
                         }
                         self.sync_worktree_operation_rows();
                         // The worktree stays, so the cards the sweep held back
                         // while it was going can mount again, and the agents
-                        // whose rows waited on it can be attached.
+                        // whose rows waited on it can be attached. Refresh the
+                        // project when identity changed so the sidebar reflects
+                        // whatever occupies the path now before reconfirmation.
+                        let refresh = if reconfirm {
+                            self.repository_load_task(
+                                target.repository,
+                                Some(target.project),
+                                false,
+                            )
+                        } else {
+                            Task::none()
+                        };
                         let sweep = self.lifecycle_sweep();
-                        return Task::batch([sweep, self.attach_next_restored_agent()]);
+                        return Task::batch([sweep, self.attach_next_restored_agent(), refresh]);
                     }
                     Ok(()) => {
                         self.forget_view_seed(&crate::workspace_model::views::Scope::Worktree {
@@ -2236,6 +2280,7 @@ impl Cagents {
             blocker,
             failure,
             checking,
+            device_checkout: None,
             device_refusal: false,
             unchecked: None,
         });
@@ -2249,7 +2294,11 @@ impl Cagents {
     /// The workspace leaves the worktree now rather than once it is gone, so
     /// nothing the user does in the meantime lands in a directory whose
     /// sessions are being closed.
-    fn start_worktree_deletion(&mut self, target: Target) -> Task<Message> {
+    fn start_worktree_deletion(
+        &mut self,
+        target: Target,
+        device_checkout: Option<crate::device_service::worktree_removal::CheckoutIdentity>,
+    ) -> Task<Message> {
         let Some(id) = target.worktree else {
             return Task::none();
         };
@@ -2258,12 +2307,14 @@ impl Cagents {
         if self.refuse_project_elsewhere(target.project) {
             return Task::none();
         }
-        let capture = self.capture_worktree_removal(&target);
+        let mut capture = self.capture_worktree_removal(&target);
+        capture.device_checkout = device_checkout.clone();
         self.project_ui.deletions.insert(
             id,
             Deletion {
                 target: target.clone(),
                 started_at: Instant::now(),
+                device_checkout,
                 failure: None,
             },
         );
@@ -2321,11 +2372,14 @@ impl Cagents {
                 .project(target.project)
                 .map(super::worktree_ui::project_main_checkout)
         });
+        let device_checkout = capture.device_checkout.clone();
         cosmic::task::future(async move {
             let request = target.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let removed = match device_main {
-                    Some(Some(main)) => delete_device_worktree(&request, &main).map(|()| None)?,
+                    Some(Some(main)) => {
+                        delete_device_worktree(&request, &main, device_checkout).map(|()| None)?
+                    }
                     Some(None) => {
                         return Err("The project is no longer open.".into());
                     }
@@ -2403,6 +2457,9 @@ impl Cagents {
             let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
             if let Some(failure) = refusal {
                 self.status = Some(TransientNotice::warning(failure.described()));
+                if failure.reconfirm {
+                    deletion.device_checkout = None;
+                }
                 deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
                 continue;
@@ -3643,30 +3700,46 @@ pub(super) fn device_worktree_name(main: &Path, path: &Path) -> Option<String> {
 
 /// The device checks the checkout before closing sessions and reserves it
 /// until Git finishes removing it.
-fn delete_device_worktree(target: &Target, main: &Path) -> Result<(), String> {
-    delete_device_worktree_with(target, main, crate::device_service::request_for_reader)
+fn delete_device_worktree(
+    target: &Target,
+    main: &Path,
+    expected: Option<crate::device_service::worktree_removal::CheckoutIdentity>,
+) -> Result<(), String> {
+    delete_device_worktree_with(
+        target,
+        main,
+        expected,
+        |root, name, expected| {
+            crate::device_service::request_worktree_removal(root, name, expected, true)
+        },
+        crate::device_service::request_for_reader,
+    )
 }
 
 fn delete_device_worktree_with(
     target: &Target,
     main: &Path,
-    request: impl Fn(crate::device_service::Operation) -> Result<crate::device_service::Reply, String>,
+    expected: Option<crate::device_service::worktree_removal::CheckoutIdentity>,
+    remove: impl FnOnce(
+        PathBuf,
+        String,
+        Option<crate::device_service::worktree_removal::CheckoutIdentity>,
+    ) -> Result<(), String>,
+    reconcile: impl FnOnce(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, String>,
 ) -> Result<(), String> {
-    use crate::device_service::{GitOperation, Operation, Reply};
+    use crate::device_service::{Operation, Reply};
     let name = device_worktree_name(main, &target.path).ok_or(DEVICE_WORKTREE_OUTSIDE)?;
-    let error = match request(Operation::Git {
-        root: main.to_path_buf(),
-        operation: GitOperation::CloseAndRemoveWorktree { name },
-    }) {
-        Ok(Reply::Text(_)) => return Ok(()),
-        Ok(_) => return Err("Unexpected worktree removal reply".into()),
+    let error = match remove(main.to_path_buf(), name, expected) {
+        Ok(()) => return Ok(()),
         Err(error) if is_worktree_changed(&error) => return Err(error),
         Err(error) => error,
     };
     // A lost reply may follow a removal. Reconcile before saying it
     // failed, as a local deletion does.
     if matches!(
-        request(Operation::ProjectNavigation {
+        reconcile(Operation::ProjectNavigation {
             repository: target.repository.clone(),
             kind: ProjectKind::Git,
         }),
@@ -3682,16 +3755,10 @@ fn delete_device_worktree_with(
 /// project whose main checkout is `main`, changing nothing. The refusal is
 /// the device's, worded for the person deleting.
 pub(super) fn device_worktree_removable(main: &Path, name: &str) -> DeviceRemoval {
-    use crate::device_service::{GitOperation, Operation, Reply, request_for_reader};
-    match request_for_reader(Operation::Git {
-        root: main.to_path_buf(),
-        operation: GitOperation::CheckWorktreeRemoval {
-            name: name.to_owned(),
-        },
-    }) {
-        Ok(Reply::Text(refusal)) if refusal.is_empty() => DeviceRemoval::Removable,
-        Ok(Reply::Text(refusal)) => DeviceRemoval::Refused(refusal),
-        Ok(_) => DeviceRemoval::Unasked("the device gave an unexpected answer".into()),
+    use crate::device_service::{request_worktree_removal_check, worktree_removal::CheckResult};
+    match request_worktree_removal_check(main.to_path_buf(), name.to_owned()) {
+        Ok(CheckResult::Removable(checkout)) => DeviceRemoval::Removable(checkout.map(Box::new)),
+        Ok(CheckResult::Refused(refusal)) => DeviceRemoval::Refused(refusal),
         Err(error) => DeviceRemoval::Unasked(error),
     }
 }
