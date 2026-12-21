@@ -1595,6 +1595,9 @@ impl Runtime {
                 select_notices(&mut builder, 0);
                 let mut rows = 0;
                 self.for_each_turn_part(turn, |placement| match placement {
+                    // What a closed fold holds is out of view, so a selection
+                    // across it takes the fold's answer and not its work.
+                    Placement::Folded(_) => {}
                     // An item with no row yet, such as one still being
                     // prepared, is selected as its part of the exchange
                     // is: a prompt or prose always, a step only while the

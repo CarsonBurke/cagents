@@ -2710,22 +2710,31 @@ impl Cagents {
         session: TerminalId,
         item: &str,
     ) -> Option<Task<Message>> {
-        let (target, index) = self.cards.values().find_map(|runtime| {
+        let (target, index, id) = self.cards.values().find_map(|runtime| {
             let CardRuntime::Chat(runtime) = runtime else {
                 return None;
             };
             if runtime.session.id != session {
                 return None;
             }
-            let offset = runtime.window_items().position(|row| {
-                let id = runtime.snapshot.items[row].id.as_str();
-                chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item
-            })?;
+            let (offset, id) = runtime
+                .window_items()
+                .enumerate()
+                .find_map(|(offset, row)| {
+                    let id = runtime.snapshot.items[row].id.as_str();
+                    (chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item)
+                        .then(|| (offset, id.to_owned()))
+                })?;
             Some((
                 runtime.target,
                 runtime.snapshot.history.before + u64::try_from(offset).ok()?,
+                id,
             ))
         })?;
+        // It lands on the item, not on the line of a fold holding it.
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.open_fold_holding(&id);
+        }
         Some(self.seek_history(target, index, Some(0.0)))
     }
 

@@ -1093,6 +1093,29 @@ impl Runtime {
             .any(|(plan, &in_group)| in_group && steps.contains(plan.id.as_str()))
     }
 
+    /// The key of the closed fold a match among `plans` lies under, in the
+    /// group `key` names.
+    fn fold_holding_match(
+        &self,
+        key: &str,
+        plans: &[ItemPlan],
+        in_group: &[bool],
+    ) -> Option<String> {
+        let turn = self.turns.iter().find(|turn| turn.key == key)?;
+        let fold = self.closed_fold(turn)?;
+        let items = &self.snapshot.items;
+        let folded = self
+            .folded_items(turn)
+            .filter_map(|index| items.get(index))
+            .map(|item| item.id.as_str())
+            .collect::<HashSet<_>>();
+        plans
+            .iter()
+            .zip(in_group)
+            .any(|(plan, &in_group)| in_group && folded.contains(plan.id.as_str()))
+            .then(|| fold.key.clone())
+    }
+
     pub(super) fn apply_find_plan(&mut self, key: &str) {
         let plans = self
             .find_navigation
@@ -1112,6 +1135,13 @@ impl Runtime {
         // the prose or the agents' rows drawn outside it.
         if child.is_none() && self.strip_holds_match(key, &plans, &in_group) {
             self.find_disclosure.turn(key, &mut self.opened);
+        }
+        // A match under a finished exchange's closed fold opens it, for this
+        // search only, as a closed strip opens.
+        if child.is_none()
+            && let Some(fold) = self.fold_holding_match(key, &plans, &in_group)
+        {
+            self.find_disclosure.turn(&fold, &mut self.opened);
         }
         let mut prepare_reports = false;
         for (plan, in_group) in plans.iter().zip(in_group) {

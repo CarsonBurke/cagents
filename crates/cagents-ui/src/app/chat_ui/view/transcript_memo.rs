@@ -539,7 +539,7 @@ impl Runtime {
 
         self.for_each_turn_part(turn, |placement| {
             let (part, cached) = match placement {
-                Placement::Unplaced(item) => {
+                Placement::Unplaced(item) | Placement::Folded(item) => {
                     let id = scroll::item_id(&item.id);
                     match rows {
                         0 => leading.push(id),
@@ -614,6 +614,7 @@ impl Runtime {
                     };
                     (Some(item), footer)
                 }
+                TurnPart::Worked => (None, 0.0),
                 TurnPart::Gallery { .. } => {
                     for index in Self::turn_gallery_indices(turn, part) {
                         if let Some(item) = items.get(index) {
@@ -647,9 +648,9 @@ impl Runtime {
                         Rhythm::Line
                     }
                 }
-                _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
+                _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
-                TurnPart::Steps | TurnPart::Card(_) => Rhythm::Line,
+                TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
                     Rhythm::Block
                 }
@@ -671,6 +672,7 @@ impl Runtime {
                     self.attached_files_estimate(turn, part, content_width)
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
+                (TurnPart::Worked, _) => TIMELINE_ROW,
                 (TurnPart::Card(_), Some(_)) => {
                     let rows = cached
                         .and_then(|cached| cached.coordination.as_deref())

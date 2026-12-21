@@ -269,6 +269,9 @@ pub enum Action {
     /// Opens one group's step strip on all of its rows, from the line that
     /// counts what its live preview leaves out.
     OpenTurn(Target, String),
+    /// Opens or closes a finished exchange's fold, the work between its
+    /// prompt and its answer, by the fold's key.
+    ToggleFold(Target, String),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
     /// The pointer came over the inspector's Agents rows, or left them, so
@@ -879,6 +882,7 @@ impl Action {
             Self::Toggle(..) => "Toggle",
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::OpenTurn(..) => "OpenTurn",
+            Self::ToggleFold(..) => "ToggleFold",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",

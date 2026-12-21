@@ -983,6 +983,8 @@ enum TurnPart {
     /// What was asked: the reader's prompt or a message delivered to the
     /// agent, at this index of the transcript's items.
     Prompt(usize),
+    /// The line of a finished exchange's fold, beneath its prompt.
+    Worked,
     /// The strip that folds the exchange's steps.
     Steps,
     /// A card for each file the exchange's steps edited, after its strip.
@@ -1015,6 +1017,9 @@ enum Placement<'a> {
     /// An item that draws no row of its own: a delivery or message still
     /// being prepared, or a step shown as a failure rather than on the strip.
     Unplaced(&'a chat::Item),
+    /// An item under a closed fold, out of view until the fold's line opens
+    /// it: addressed as an unplaced item is, but neither drawn nor selected.
+    Folded(&'a chat::Item),
 }
 
 /// About how tall a gallery of `pictures` is in a column `content_width`
@@ -4259,6 +4264,9 @@ mod hidden_thinking_tests;
 
 #[cfg(test)]
 mod live_preview_tests;
+
+#[cfg(test)]
+mod worked_fold_tests;
 
 #[cfg(test)]
 mod user_bubble_tests;
