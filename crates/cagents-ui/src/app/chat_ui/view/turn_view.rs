@@ -1656,25 +1656,27 @@ impl Runtime {
     /// While the pane is `transitioning` its entries stay listed, but nothing
     /// in them can be pressed, as for the composer's other controls: the
     /// conversation takes no change then.
-    pub(super) fn queue_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
+    ///
+    /// `width` is the composer's, which decides what a row has room to say.
+    pub(super) fn queue_view<'a>(
+        &'a self,
+        transitioning: bool,
+        width: f32,
+    ) -> Option<Element<'a, Message>> {
         let target = self.target;
         let caps = &self.snapshot.capabilities;
         let available = !transitioning && !self.disconnected && !self.provider_stopped();
-        let control = |name, label: &'static str, enabled: bool, message: Action| {
-            crate::ui_controls::icon_button(name, label)
-                .compact()
-                .on_press_maybe(enabled.then(|| action(message)))
-                .tone(crate::design::Tone::Themed(crate::design::muted_icon_color))
-                .into()
+        let control = |icon, label, entry, action, enabled| QueueControl {
+            icon,
+            label,
+            entry,
+            words: None,
+            action,
+            enabled,
+            disabled_reason: None,
         };
         let copy = |text: &str, source: QueueCopy| {
-            (!text.is_empty()).then(|| {
-                small_icon(
-                    Icon::Copy,
-                    "Copy queued message",
-                    Action::CopyQueued(target, source),
-                )
-            })
+            (!text.is_empty()).then(|| Action::CopyQueued(target, source))
         };
         let mut rows = Vec::new();
         let held = self.queue_held();
@@ -1691,63 +1693,59 @@ impl Runtime {
                 .provider_queue
                 .borrow_mut()
                 .get(&self.snapshot, &queued.id);
-            let mut controls: Vec<Element<'_, Message>> = preview
-                .as_ref()
-                .and_then(|preview| {
-                    copy(
-                        &queued.text,
-                        QueueCopy::Provider(Arc::downgrade(preview), queued.id.clone()),
-                    )
-                })
-                .into_iter()
-                .collect();
+            let copy = preview.as_ref().and_then(|preview| {
+                copy(
+                    &queued.text,
+                    QueueCopy::Provider(Arc::downgrade(preview), queued.id.clone()),
+                )
+            });
+            let mut controls = Vec::new();
             // Already sent, it can only be copied.
             let with_agent = queued.delivery == chat::QueueDelivery::WithAgent;
-            if caps.queue_remove && !with_agent {
-                // An entry the composer cannot hold whole keeps the control,
-                // so its absence is not left to be wondered at.
-                controls.push(if queued.editable {
-                    control(
-                        Icon::Edit,
-                        "Take back to edit",
-                        available,
-                        Action::TakeBackQueued(target, Some(entry.clone())),
-                    )
-                } else {
-                    control(
-                        Icon::Edit,
-                        "Too large or too rich to edit here; it can still be removed",
-                        false,
-                        Action::TakeBackQueued(target, Some(entry.clone())),
-                    )
-                });
-            }
             if caps.queue_start && !with_agent {
-                controls.push(control(
-                    Icon::ChevronUp,
-                    if held {
+                controls.push(QueueControl {
+                    icon: Icon::ChevronUp,
+                    label: if held {
                         "Send this now"
                     } else {
                         "Send next, ahead of the rest"
                     },
-                    available,
-                    Action::Command(
+                    entry: if held { "Send this now" } else { "Send next" },
+                    words: Some(if held { "Send this now" } else { "Send next" }),
+                    action: Action::Command(
                         target,
                         Command::StartQueued {
                             id: queued.id.clone(),
                         },
                     ),
-                ));
+                    enabled: available,
+                    disabled_reason: None,
+                });
             }
             if caps.queue_remove && !with_agent {
+                // An entry the composer cannot hold whole keeps the control,
+                // so its absence is not left to be wondered at.
+                controls.push(QueueControl {
+                    disabled_reason: (!queued.editable)
+                        .then_some("Too large or too rich to edit here; it can still be removed"),
+                    ..control(
+                        Icon::Edit,
+                        "Take back to edit",
+                        "Take back to edit",
+                        Action::TakeBackQueued(target, Some(entry.clone())),
+                        available && queued.editable,
+                    )
+                });
                 controls.push(control(
                     Icon::Close,
                     "Remove from the queue",
-                    available,
+                    "Remove from the queue",
                     Action::RemoveQueued(target, entry),
+                    available,
                 ));
             }
             rows.push(QueueRow {
+                key: queue_row_key("provider", queued.id.as_bytes()),
                 timing: QueueTiming::of_provider_message(
                     queued.delivery,
                     recalling,
@@ -1759,7 +1757,9 @@ impl Runtime {
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),
                 ),
+                full: if preview.is_some() { &queued.text } else { "" },
                 attachments: &queued.attachments,
+                copy,
                 controls,
             });
         }
@@ -1775,16 +1775,16 @@ impl Runtime {
             let outgoing = &unconfirmed.outgoing;
             let retry = self.can_retry(unconfirmed);
             rows.push(QueueRow {
+                key: queue_row_key("outgoing", outgoing.delivery.as_bytes()),
                 timing: QueueTiming::Unconfirmed(retry),
                 text: outgoing.preview.as_str().into(),
+                full: outgoing.prompt.text(),
                 attachments: &outgoing.prompt.attachments,
-                controls: copy(
+                copy: copy(
                     outgoing.prompt.text(),
                     QueueCopy::Initial(Arc::downgrade(&outgoing.prompt.source)),
-                )
-                .into_iter()
-                .chain(self.unconfirmed_controls(outgoing.delivery, retry))
-                .collect(),
+                ),
+                controls: self.unconfirmed_queue_controls(outgoing.delivery, retry),
             });
         }
         // One the provider took goes when its own listing says; until that
@@ -1796,6 +1796,7 @@ impl Runtime {
             .chain(self.commands.unsent().map(|outgoing| (outgoing, false)));
         for (outgoing, taken) in leaving.filter(|(outgoing, _)| !outgoing.in_transcript()) {
             rows.push(QueueRow {
+                key: queue_row_key("outgoing", outgoing.delivery.as_bytes()),
                 timing: match outgoing.mode {
                     _ if !taken => QueueTiming::Leaving,
                     PromptMode::Steer if compacting => QueueTiming::AfterCompaction,
@@ -1803,43 +1804,47 @@ impl Runtime {
                     _ => QueueTiming::NextTurn,
                 },
                 text: outgoing.preview.as_str().into(),
+                full: outgoing.prompt.text(),
                 attachments: &outgoing.prompt.attachments,
-                controls: copy(
+                copy: copy(
                     outgoing.prompt.text(),
                     QueueCopy::Initial(Arc::downgrade(&outgoing.prompt.source)),
-                )
-                .into_iter()
-                .collect(),
+                ),
+                controls: Vec::new(),
             });
         }
         for followup in &self.followups {
             let entry = QueueEntry::Local(followup.id);
             let sending = self.followup_sending(followup.id);
             rows.push(QueueRow {
+                key: queue_row_key("followup", &followup.id.to_le_bytes()),
                 timing: if sending {
                     QueueTiming::Leaving
+                } else if self.update_holds {
+                    QueueTiming::AfterUpdate
                 } else {
                     QueueTiming::NextTurn
                 },
                 text: followup.preview.as_str().into(),
+                full: &followup.text,
                 attachments: &followup.attachments,
-                controls: copy(&followup.text, QueueCopy::Local(followup.id))
-                    .into_iter()
-                    .chain([
-                        control(
-                            Icon::Edit,
-                            "Take back to edit",
-                            !sending && !transitioning,
-                            Action::TakeBackQueued(target, Some(entry.clone())),
-                        ),
-                        control(
-                            Icon::Close,
-                            "Remove from the queue",
-                            !sending && !transitioning,
-                            Action::RemoveQueued(target, entry),
-                        ),
-                    ])
-                    .collect(),
+                copy: copy(&followup.text, QueueCopy::Local(followup.id)),
+                controls: vec![
+                    control(
+                        Icon::Edit,
+                        "Take back to edit",
+                        "Take back to edit",
+                        Action::TakeBackQueued(target, Some(entry.clone())),
+                        !sending && !transitioning,
+                    ),
+                    control(
+                        Icon::Close,
+                        "Remove from the queue",
+                        "Remove from the queue",
+                        Action::RemoveQueued(target, entry),
+                        !sending && !transitioning,
+                    ),
+                ],
             });
         }
         debug_assert_eq!(rows.is_empty(), self.queue_is_empty());
@@ -1848,6 +1853,47 @@ impl Runtime {
         }
         let count = rows.len();
         let (label, status) = self.queue_heading(count);
+        let send_now = self.send_now_control(transitioning, count, width);
+        let padding = [step::GAP_XS, COMPOSER_TOOLBAR_PADDING];
+        // On the composer's own surface, inside its one outline, set off
+        // from the draft below by a single rule.
+        let docked = |queue: Element<'a, Message>| {
+            widget::column![
+                widget::container(queue)
+                    .padding(padding)
+                    .width(Length::Fill),
+                queue_hairline(),
+            ]
+            .width(Length::Fill)
+            .into()
+        };
+        // One message is a line of its own: a heading over it would only
+        // count to one.
+        if count == 1 {
+            let mut row = rows.pop()?;
+            // Send now already sends it, with none to put it ahead of.
+            if send_now.is_some() {
+                row.controls
+                    .retain(|control| !matches!(control.action, Action::Command(..)));
+            }
+            let status = match (row.timing, status) {
+                (QueueTiming::Returning | QueueTiming::Unconfirmed(_), _) | (_, None) => {
+                    row.timing.words().into()
+                }
+                (_, Some(status)) => queue_sentence(&status).into(),
+            };
+            let ends = QueueRowEnds {
+                place: None,
+                status: Some(status),
+                reason: self.send_now_waits(),
+                action: send_now,
+                width,
+            };
+            return Some(docked(crate::interaction::keyed_list_rows(vec![(
+                row.key,
+                queue_row(row, ends),
+            )])));
+        }
         // "Sending…" is the one thing about the queue a reader can't see
         // from its rows.
         let status = match (status, self.queue_sending()) {
@@ -1869,108 +1915,133 @@ impl Runtime {
             (true, None) => Some(format!("{unconfirmed} not confirmed")),
             (false, status) => status,
         };
-        let toggle = widget::button::custom(
-            widget::row::with_children(vec![
-                crate::ui_controls::passive_icon(
-                    if collapsed {
-                        Icon::ChevronRight
-                    } else {
-                        Icon::ChevronDown
-                    },
-                    design::COMPACT_ICON_SIZE,
-                ),
-                design::body(label)
-                    .font(design::heading_font())
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .into(),
-                queue_count_badge(count),
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center),
-        )
+        let heading = design::heading(format!("{count} {}", label.to_lowercase()))
+            .wrapping(iced::widget::text::Wrapping::None);
+        let reason = self.send_now_waits();
+        // Folded, it still shows the message that goes first.
+        let first = rows
+            .iter()
+            .min_by_key(|row| row.timing.turn().unwrap_or(u8::MAX));
+        let next: Element<'a, Message> = match first.filter(|_| collapsed) {
+            Some(row) => crate::ui_controls::fade_text(row.title().into_owned())
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .width(Length::Fill)
+                .into(),
+            None => iced::widget::Space::new().width(Length::Fill).into(),
+        };
+        let toggle = widget::button::custom(queue_columns(
+            crate::ui_controls::passive_icon(
+                if collapsed {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                },
+                design::COMPACT_ICON_SIZE,
+            ),
+            widget::row::with_children(vec![heading.into(), next])
+                .spacing(space::M)
+                .align_y(Alignment::Center),
+        ))
         .name(if collapsed {
             "Show the queue"
         } else {
             "Hide the queue"
         })
-        .description(self.queue_title(count))
+        .description(match &reason {
+            Some(reason) => format!("{}. {reason}", self.queue_title(count)),
+            None => self.queue_title(count),
+        })
         .class(crate::ui_controls::button::quiet_class())
-        .padding([0.0, step::GAP_XS])
+        .padding(0)
+        .width(Length::Fill)
         .height(design::DENSE_ROW_HEIGHT)
         .on_press(action(Action::ToggleQueue(target)));
-        let mut header: Vec<Element<'_, Message>> = vec![toggle.into()];
-        header.push(match status {
-            Some(status) => crate::ui_controls::FadeText::caption(status)
-                .width(Length::Fill)
-                .into(),
-            None => iced::widget::Space::new().width(Length::Fill).into(),
-        });
-        header.extend(self.send_now_control(transitioning));
-        let header: Element<'_, Message> = widget::row::with_children(header)
-            .align_y(Alignment::Center)
-            .spacing(step::GAP_S)
-            .into();
-        let mut panel: Vec<Element<'_, Message>> = vec![header];
+        let mut header: Vec<Element<'a, Message>> = vec![toggle.into()];
+        if let Some(status) = status {
+            let status = queue_status(queue_sentence(&status), width);
+            header.push(match reason {
+                Some(reason) => crate::interaction::tooltip(status, reason),
+                None => status.into(),
+            });
+        }
+        header.extend(send_now);
+        let header = widget::container(
+            widget::row::with_children(header)
+                .align_y(Alignment::Center)
+                .spacing(step::GAP_S),
+        )
+        .center_y(Length::Fixed(design::ROW_HEIGHT))
+        .padding(design::with_vertical_rail(iced::Padding::ZERO));
+        let mut panel: Vec<Element<'a, Message>> = vec![header.into()];
         if !collapsed {
-            // Waiting for the next step or the next turn is what the queue
-            // is; a row says which only while it holds both.
-            let mixed = rows.iter().any(|row| row.timing == QueueTiming::NextStep)
-                && rows.iter().any(|row| row.timing == QueueTiming::NextTurn);
-            let mut list: Vec<Element<'_, Message>> = Vec::with_capacity(2 * rows.len());
-            for (index, row) in rows.into_iter().enumerate() {
-                // Messages are told apart by a hairline between them, not
-                // a glyph on each.
-                if index > 0 {
-                    list.push(queue_hairline());
+            // Messages that all go the same way are numbered in the order
+            // they go, and the first says when. Where some join this turn
+            // and others the next, their places would not be that order, so
+            // each says when it goes instead. The first need not where the
+            // heading already does.
+            let mut timings = rows
+                .iter()
+                .map(|row| row.timing)
+                .filter(|timing| timing.waits());
+            let first = timings.next();
+            let mixed = timings.any(|timing| Some(timing) != first);
+            let send_now = self.send_now_standing();
+            let heading_says = match first {
+                Some(QueueTiming::AfterUpdate | QueueTiming::Held) => {
+                    send_now != Some(chat::SendNow::Declined)
                 }
-                let marked = row.timing.marked(mixed);
-                list.push(queue_row(row, marked));
+                _ => {
+                    (self.snapshot.stopping() && self.send_now_count() > 0)
+                        || send_now.is_some_and(chat::SendNow::in_flight)
+                }
+            };
+            let mut place = 0;
+            let mut list: Vec<([u8; 32], Element<'a, Message>)> =
+                Vec::with_capacity(rows.len() + 1);
+            for row in rows {
+                let waits = row.timing.waits();
+                place += usize::from(waits);
+                let says = match row.timing {
+                    QueueTiming::Unconfirmed(_) => true,
+                    // Beside others that still wait, it says it does not.
+                    QueueTiming::WithAgent => first.is_some(),
+                    _ => waits && (mixed || (place == 1 && !heading_says)),
+                };
+                let ends = QueueRowEnds {
+                    place: (waits && !mixed).then_some(place),
+                    status: says.then(|| row.timing.words().into()),
+                    reason: None,
+                    action: None,
+                    width,
+                };
+                list.push((row.key, queue_row(row, ends)));
             }
             if self.snapshot.queued_messages.len() == chat::QueuedMessage::LIMIT {
-                list.push(
+                list.push((
+                    queue_row_key("limit", &[]),
                     widget::container(design::caption("Showing the first 128 queued messages"))
                         .padding([step::GAP_XS, step::GAP_S])
                         .into(),
-                );
+                ));
             }
-            // The list runs to the panel's foot, its inset scrolling with
-            // it, so a row passing the foot fades into the composer rather
-            // than stopping short of it.
+            // A row passing the list's foot fades out rather than being cut.
+            // The rows keep the scrollbar's rail clear inside their own fill,
+            // which spans the queue.
             panel.push(
                 widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(list)
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                    )
-                    .id(card_control_id(self.target.card, "chat-queue"))
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
+                    widget::scrollable(crate::interaction::keyed_list_rows(list))
+                        .id(card_control_id(self.target.card, "chat-queue"))
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .height(Length::Shrink),
                     design::raised,
                 ))
                 .max_height(QUEUE_CEILING)
                 .into(),
             );
         }
-        // On the composer's own surface, inside its one outline, set off
-        // from the draft below by a single rule.
-        Some(
-            widget::column![
-                widget::column::with_children(panel)
-                    .spacing(step::GAP_XS)
-                    .padding(
-                        iced::Padding::from([step::GAP_XS, step::GAP_S]).bottom(if collapsed {
-                            step::GAP_XS
-                        } else {
-                            step::GAP_S
-                        })
-                    ),
-                queue_hairline(),
-            ]
-            .width(Length::Fill)
-            .into(),
-        )
+        Some(docked(widget::column::with_children(panel).into()))
     }
 
     /// Whether item `id`'s own Copy is saying what its copy did.
@@ -2031,6 +2102,31 @@ impl Runtime {
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)
             .into()
+    }
+
+    /// [`Self::unconfirmed_controls`] for a message's row in the queue.
+    fn unconfirmed_queue_controls(&self, key: chat::DeliveryKey, retry: bool) -> Vec<QueueControl> {
+        let again = retry.then(|| QueueControl {
+            icon: Icon::Refresh,
+            label: "Retry. It won't arrive twice.",
+            entry: "Retry",
+            words: Some("Retry"),
+            action: Action::RetryUnconfirmed(self.target, key),
+            enabled: true,
+            disabled_reason: None,
+        });
+        again
+            .into_iter()
+            .chain([QueueControl {
+                icon: Icon::Close,
+                label: "Stop showing this. It may still arrive.",
+                entry: "Stop showing this",
+                words: None,
+                action: Action::DismissUnconfirmed(self.target, key),
+                enabled: true,
+                disabled_reason: None,
+            }])
+            .collect()
     }
 
     /// What can be done about a message the agent never confirmed, sent
