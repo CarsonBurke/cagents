@@ -184,7 +184,7 @@ export const features = {
     screenshot: "review",
     highlights: [
       "Approve plans, permissions and questions in chat",
-      "Move the same session to its terminal and back",
+      "Move a session to its terminal and back between turns",
       "Switch accounts when one runs out",
     ],
     docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },
@@ -192,15 +192,15 @@ export const features = {
   codex: {
     path: "codex/",
     name: "Codex",
-    summary: "Codex threads in chat and a terminal at once, on every account",
+    summary: "Your Codex CLI in chat or a terminal, switching mid-response",
     group: "Works with",
     icon: "codex",
     title: "A desktop app for the Codex CLI on Linux and macOS · cagents",
-    description: "Run the Codex CLI in a free desktop app for Linux and macOS: one live thread in chat and a terminal, conversation branches, several accounts and Git worktrees.",
+    description: "Run the Codex CLI in a free desktop app for Linux and macOS: switch a live thread between chat and a terminal, branch it, and use several accounts.",
     screenshot: "codex-terminal",
     highlights: [
-      "One live thread in chat and in a terminal",
-      "Branch a conversation from any finished turn",
+      "Switch between chat and a terminal mid-response",
+      "Branch a conversation from a finished turn",
       "Subagents in tabs of their own, nested ones too",
     ],
     docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },

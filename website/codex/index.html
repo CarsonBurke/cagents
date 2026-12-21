@@ -14,8 +14,8 @@
           <!--feature-hero-->
           <h1 id="page-title">A desktop app for the Codex CLI</h1>
           <p class="lede">
-            Run Codex in chat, in its own terminal, or in both on one live
-            thread, beside your other agents. cagents runs the CLI you
+            Run Codex in chat or in its own terminal, and switch between them
+            while it works, beside your other agents. cagents runs the CLI you
             installed, with your login, <code>config.toml</code> and
             <code>AGENTS.md</code>.
           </p>
@@ -53,27 +53,26 @@
         <ul class="points">
           <li><h3>Permission modes</h3><p>Read only, workspace write or YOLO, changed from the chat between turns.</p></li>
           <li><h3>Approvals</h3><p>Commands, file changes and extra permissions ask in the chat. A subagent's requests are labelled as its own.</p></li>
-          <li><h3>Branches</h3><p>Open a separate conversation from the whole thread, or from any finished turn, and leave the original as it was.</p></li>
+          <li><h3>Branches</h3><p>Open a separate conversation from the whole thread, or from a finished turn, and leave the original as it was.</p></li>
           <li><h3>Subagents</h3><p>Each opens in a tab of its own, including the ones another subagent started.</p></li>
         </ul>
       </section>
 
-      <section class="section feature" aria-labelledby="accounts-title">
-        <div class="feature-copy">
+      <section class="section" aria-labelledby="accounts-title">
+        <header class="section-head">
           <h2 id="accounts-title">More than one Codex account</h2>
-          <p>
-            Sign in to work and personal accounts together and see what's left of each one's usage. With Automatic, your next message can move to another account when one runs out, and the conversation goes with it.
-          </p>
-          <p>
-            Accounts share your <code>config.toml</code>, <code>AGENTS.md</code>, skills, prompts and rules, or you can give new ones their own copy of the config.
+          <p class="section-lede">
+            Keep work and personal accounts signed in together, and choose
+            which one each conversation or project uses.
           </p>
           <a class="arrow-link" href="/accounts/">More about accounts</a>
-        </div>
-        <div class="stage">
-          <figure class="shot pane">
-            <!--screenshot:accounts-->
-          </figure>
-        </div>
+        </header>
+        <ul class="points">
+          <li><h3>See what's left</h3><p>Each account shows the usage it has left and when it resets.</p></li>
+          <li><h3>Automatic</h3><p>When an account runs out, your next message can move to another one, and the conversation goes with it.</p></li>
+          <li><h3>One setup</h3><p>Accounts share your <code>config.toml</code>, <code>AGENTS.md</code>, skills, prompts and rules.</p></li>
+          <li><h3>Or separate ones</h3><p>Give new accounts their own copy of the config to change its model or MCP servers alone.</p></li>
+        </ul>
       </section>
 
       <section class="section" aria-labelledby="parallel-title">
@@ -99,7 +98,7 @@
           <div><dt>Codex</dt><dd>The CLI, installed and signed in as usual</dd></div>
           <div><dt>Platforms</dt><dd>x86_64 Linux with Wayland, and Apple Silicon Macs with macOS 13 or newer</dd></div>
           <div><dt>Past conversations</dt><dd>Resumed from chat by title, project or account, including ones you started outside cagents</dd></div>
-          <div><dt>Only in the terminal</dt><dd>Codex's plan mode, <code>/review</code>, goals and other terminal commands have no controls in chat</dd></div>
+          <div><dt>Only in the terminal</dt><dd>Codex's plan mode, <code>/review</code>, goals and background terminal controls</dd></div>
           <div><dt>Codex you start yourself</dt><dd>If you type <code>codex</code> in a shell, that terminal can't switch to chat. Quit Codex and use Resume conversation instead</dd></div>
         </dl>
       </section>
