@@ -842,50 +842,76 @@ impl Claude {
                             self.context_usage_stale = true;
                         }
                         "get_settings" => {
-                            let snapshot = super::super::claude_permissions::Snapshot::parse(
+                            match super::super::claude_permissions::Snapshot::parse(
                                 &response["response"],
-                            )?;
-                            step.events
-                                .push(Event::PermissionSettings(snapshot.settings.clone()));
-                            if let Some(update) = request.get("_cagents_permission_update") {
-                                let update =
-                                    serde_json::from_value::<chat::PermissionSettingsUpdate>(
-                                        update.clone(),
-                                    )
-                                    .map_err(
-                                        |_| "Malformed pending Claude permission settings update",
-                                    )?;
-                                if let Err(message) = snapshot.confirm(&update) {
+                            ) {
+                                Ok(snapshot) => {
+                                    step.events
+                                        .push(Event::PermissionSettings(snapshot.settings.clone()));
+                                    if let Some(update) = request.get("_cagents_permission_update")
+                                    {
+                                        let update = serde_json::from_value::<
+                                            chat::PermissionSettingsUpdate,
+                                        >(
+                                            update.clone()
+                                        )
+                                        .map_err(|_| {
+                                            "Malformed pending Claude permission settings update"
+                                        })?;
+                                        if let Err(message) = snapshot.confirm(&update) {
+                                            step.events.push(Event::Error {
+                                                message,
+                                                fatal: false,
+                                            });
+                                        } else {
+                                            let (key, value) = snapshot.flag_setting(&update);
+                                            self.settings.flags.insert(key.into(), value);
+                                        }
+                                    }
+                                    let deferred =
+                                        request.get("_cagents_deferred_update").map(|update| {
+                                            serde_json::from_value::<chat::PermissionSettingsUpdate>(
+                                                update.clone(),
+                                            )
+                                            .map_err(|_| {
+                                                "Malformed deferred Claude permission settings update"
+                                            })
+                                        });
+                                    let change = deferred.transpose()?.map(|update| {
+                                        snapshot.update(&update).map(|settings| (settings, update))
+                                    });
+                                    self.permissions = Some(snapshot);
+                                    self.permissions_asked = None;
+                                    match change {
+                                        Some(Ok((settings, update))) => {
+                                            let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
+                                            step.writes.extend(next.writes);
+                                        }
+                                        Some(Err(message)) => step.events.push(Event::Error {
+                                            message,
+                                            fatal: false,
+                                        }),
+                                        None => {}
+                                    }
+                                }
+                                Err(error) => {
+                                    // A malformed or older-CLI `get_settings` reply (for
+                                    // example from a background settings-watcher refresh)
+                                    // must not fatally tear down the live conversation.
+                                    self.permissions_asked = None;
+                                    let what =
+                                        if request.get("_cagents_permission_update").is_some()
+                                            || request.get("_cagents_deferred_update").is_some()
+                                        {
+                                            "Claude couldn't change its permission settings"
+                                        } else {
+                                            "Claude couldn't report its permission settings"
+                                        };
                                     step.events.push(Event::Error {
-                                        message,
+                                        message: format!("{what}: {error}"),
                                         fatal: false,
                                     });
-                                } else {
-                                    let (key, value) = snapshot.flag_setting(&update);
-                                    self.settings.flags.insert(key.into(), value);
                                 }
-                            }
-                            let deferred = request.get("_cagents_deferred_update").map(|update| {
-                                serde_json::from_value::<chat::PermissionSettingsUpdate>(
-                                    update.clone(),
-                                )
-                                .map_err(|_| "Malformed deferred Claude permission settings update")
-                            });
-                            let change = deferred.transpose()?.map(|update| {
-                                snapshot.update(&update).map(|settings| (settings, update))
-                            });
-                            self.permissions = Some(snapshot);
-                            self.permissions_asked = None;
-                            match change {
-                                Some(Ok((settings, update))) => {
-                                    let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
-                                    step.writes.extend(next.writes);
-                                }
-                                Some(Err(message)) => step.events.push(Event::Error {
-                                    message,
-                                    fatal: false,
-                                }),
-                                None => {}
                             }
                         }
                         "apply_flag_settings"

@@ -1879,6 +1879,36 @@ fn a_failed_permission_settings_read_keeps_the_last_reported_settings() {
     );
 }
 
+/// An empty or malformed `get_settings` reply (such as from an older CLI
+/// answering a background settings-watcher refresh) reports a non-fatal error,
+/// preserves the last reported settings, and keeps the conversation live.
+#[test]
+fn a_malformed_permission_settings_read_is_non_fatal_and_keeps_the_last_reported_settings() {
+    let mut adapter = Claude::default();
+    let first = adapter.command(Command::RefreshPermissions).unwrap();
+    adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":first.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    let second = adapter.command(Command::RefreshPermissions).unwrap();
+    let malformed = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":second.writes[0]["request_id"],
+            "response":{}
+        }}))
+        .unwrap();
+    assert!(matches!(
+        malformed.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message == "Claude couldn't report its permission settings: Claude did not return effective permission settings"
+    ));
+    assert!(adapter.permissions.is_some());
+    let third = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(third.writes[0]["request"]["subtype"], "get_settings");
+}
+
 #[test]
 fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reasoning() {
     let mut adapter = Claude {
