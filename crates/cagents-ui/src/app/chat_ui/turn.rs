@@ -1411,29 +1411,25 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
 /// its prose what stays in view from it starts; the groups after it, if
 /// any, stay in view whole.
 ///
-/// The answer is the last group's prose from its first words to the reader.
-/// Where messages from other agents came in after the agent had answered,
-/// opening groups of their own, the answer is the words before them, and
-/// what followed stays in view: it came after the answer, not before it.
-/// Without an answer, as where the reader stopped the work, what the
-/// harness said at the end, such as that the turn was stopped, stays.
+/// The answer is the agent's last words to the reader: the prose of the
+/// last group that has any, from its first words. What came after them,
+/// such as one more command, or a helper's report and the work it led to,
+/// stays in view, so the fold never takes the answer with it. Without any
+/// words, as where the reader stopped the work before it said anything,
+/// what the harness said at the end, such as that the turn was stopped,
+/// stays.
 fn answer_of<T: Borrow<Item>>(exchange: &[Turn], items: &[T]) -> (usize, Option<usize>) {
-    let first_words = |turn: &Turn| {
-        turn.prose
+    let answered = exchange.iter().enumerate().rev().find_map(|(at, turn)| {
+        let answer = turn
+            .prose
             .iter()
-            .position(|placed| placed.slot == Slot::Prose)
-    };
-    let last = exchange.len() - 1;
-    for at in (0..exchange.len()).rev() {
-        if let Some(answer) = first_words(&exchange[at]) {
-            // The group after it, if there is one, began with another
-            // agent's message, which is what a later group's prompt is.
-            if at == last || !exchange[at + 1].prompt.is_empty() {
-                return (at, Some(answer));
-            }
-            break;
-        }
+            .position(|placed| placed.slot == Slot::Prose)?;
+        Some((at, Some(answer)))
+    });
+    if let Some(answered) = answered {
+        return answered;
     }
+    let last = exchange.len() - 1;
     let prose = &exchange[last].prose;
     let notices = prose
         .iter()

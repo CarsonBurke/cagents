@@ -13,16 +13,18 @@
 #   scripts/native-evidence stop
 #
 # It shoots, with the side's prefix as native-evidence does, in the dark
-# theme and then, after relaunching the app, the light one:
+# theme, then, after relaunching the app, the light one, and then the dark
+# one again:
 #
 #   activity-dark-live             the turn holding on a running command
 #   activity-dark-finished         the answered turn, at its end
 #   activity-dark-finished-top     the same turn from its prompt
 #   activity-dark-failed-open      the first group that counts a failure, open
-#   activity-dark-followed         after a follow-up message is answered, at
+#   activity-light-finished, activity-light-finished-top
+#   activity-light-followed        after a follow-up message is answered, at
 #                                  the end: the first exchange's work folded
+#   activity-dark-followed         the same, in the dark theme again
 #   activity-dark-followed-open    the same, with that fold opened in place
-#   activity-light-followed
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -206,6 +208,15 @@ else
     printf '%s\n' 'activity-timeline-scene: no group says it failed' >&2
 fi
 
+label=light
+relaunch light
+# The app reopens the conversation it showed, at its end.
+sleep 3
+shot finished
+evidence drive scroll --at 400,400 v -- -60 >/dev/null
+sleep 1
+shot finished-top
+
 # The reader asks for a little more; once that is answered, the first
 # exchange's work is behind a later message.
 /usr/bin/python3 "$here/activity-timeline-scene/frames.py" --follow-up "$config/fixture-frames.jsonl.next" "$fixture/home/project"
@@ -216,22 +227,17 @@ sleep 3
 evidence drive scroll --at 400,400 v -- 60 >/dev/null
 sleep 1
 shot followed
+rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
+
+label=dark
+relaunch dark
+sleep 3
+shot followed
 at=$(find_text 'Worked for')
 if [ -n "$at" ]; then
     evidence drive click "$at" >/dev/null
     sleep 1
     shot followed-open
-    # Close it again, so the light theme shows the conversation as it reads.
-    at=$(find_text 'Worked for')
-    [ -z "$at" ] || evidence drive click "$at" >/dev/null
-    sleep 1
 else
     printf '%s\n' 'activity-timeline-scene: no exchange is folded' >&2
 fi
-rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
-
-label=light
-relaunch light
-# The app reopens the conversation it showed, at its end.
-sleep 3
-shot followed

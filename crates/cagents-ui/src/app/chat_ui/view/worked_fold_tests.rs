@@ -51,6 +51,20 @@ fn text(id: &str, role: chat::Role, words: &str, at: u64) -> chat::Item {
     )
 }
 
+/// What the agent says of its work as it goes, rather than to the reader.
+fn narrates(id: &str, words: &str, at: u64) -> chat::Item {
+    stamped(
+        id,
+        chat::Role::Assistant,
+        ItemContent::Text {
+            text: words.into(),
+            thinking: false,
+            phase: chat::Phase::Commentary,
+        },
+        at,
+    )
+}
+
 fn asked(id: &str, words: &str, at: u64) -> chat::Item {
     text(id, chat::Role::User, words, at)
 }
@@ -233,8 +247,9 @@ fn the_line_keeps_a_failure_in_view() {
 }
 
 #[test]
-fn an_exchange_without_an_answer_folds_all_its_work() {
-    // The reader stopped the agent and asked again before it answered.
+fn unanswered_work_keeps_the_agents_last_words_and_what_followed_them() {
+    // The reader asked again before the agent answered: what it last said,
+    // and the work after that, stay in view beneath the line.
     let mut items = exchange();
     items.pop();
     items.push(asked("p2", "Stop, try another way", 30_000));
@@ -242,7 +257,35 @@ fn an_exchange_without_an_answer_folds_all_its_work() {
     let fold = runtime.turns[0].fold.as_ref().unwrap();
     assert_eq!(
         worked_line(fold.line.as_ref().unwrap()),
-        "Worked for 20s · Ran 3 commands",
+        "Worked for 10s · Ran 2 commands",
+        "to its last words"
+    );
+    assert_eq!(rows(&runtime), ["p1", "worked", "n2", "c3", "p2"]);
+}
+
+#[test]
+fn an_answer_followed_by_one_more_command_stays_in_view() {
+    let mut items = exchange();
+    items.push(command("c4", chat::ToolStatus::Succeeded, 66_000));
+    items.push(asked("p2", "Thanks", 70_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "c4", "p2"]);
+}
+
+#[test]
+fn work_without_a_word_folds_whole() {
+    let items = vec![
+        asked("p1", "Fix the flaky test", 0),
+        narrates("n1", "Checking the timers.", 1_000),
+        command("c1", chat::ToolStatus::Succeeded, 2_000),
+        command("c2", chat::ToolStatus::Succeeded, 3_000),
+        asked("p2", "Never mind", 30_000),
+    ];
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    let fold = runtime.turns[0].fold.as_ref().unwrap();
+    assert_eq!(
+        worked_line(fold.line.as_ref().unwrap()),
+        "Worked for 3s · Ran 2 commands",
         "to the end of its work"
     );
     assert_eq!(rows(&runtime), ["p1", "worked", "p2"]);
@@ -381,15 +424,31 @@ fn working(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
     (runtime, handle)
 }
 
+/// Work the reader stopped before the agent said a word to them.
+fn stopped(failed: bool) -> Vec<chat::Item> {
+    vec![
+        asked("p1", "Fix the flaky test", 0),
+        narrates("n1", "Checking the timers.", 1_000),
+        command("c1", chat::ToolStatus::Succeeded, 2_000),
+        command(
+            "c2",
+            if failed {
+                chat::ToolStatus::Failed
+            } else {
+                chat::ToolStatus::Succeeded
+            },
+            3_000,
+        ),
+        command("c3", chat::ToolStatus::Stopped, 20_000),
+        chat::stopped_notice("stop".into()),
+        asked("p2", "Try another way", 30_000),
+        says("a2", "Trying it.", 35_000),
+    ]
+}
+
 #[test]
 fn a_stopped_exchange_keeps_its_notice_and_says_so() {
-    let mut items = exchange();
-    items.pop();
-    items[5] = command("c3", chat::ToolStatus::Stopped, 20_000);
-    items.push(chat::stopped_notice("stop".into()));
-    items.push(asked("p2", "Try another way", 30_000));
-    items.push(says("a2", "Trying it.", 35_000));
-    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    let (runtime, _handle) = prepared_runtime_for_test(&stopped(false));
     assert_eq!(rows(&runtime), ["p1", "worked", "stop", "p2", "a2"]);
     let line = runtime.turns[0]
         .fold
@@ -403,13 +462,8 @@ fn a_stopped_exchange_keeps_its_notice_and_says_so() {
 }
 
 #[test]
-fn a_stop_after_a_failure_is_still_said() {
-    let mut items = exchange();
-    items.pop();
-    items[3] = command("c2", chat::ToolStatus::Failed, 3_000);
-    items[5] = command("c3", chat::ToolStatus::Stopped, 20_000);
-    items.push(asked("p2", "Try another way", 30_000));
-    let (runtime, _handle) = prepared_runtime_for_test(&items);
+fn a_failure_outranks_a_stop_on_the_line_and_the_notice_says_the_stop() {
+    let (runtime, _handle) = prepared_runtime_for_test(&stopped(true));
     let line = runtime.turns[0]
         .fold
         .as_ref()
@@ -418,11 +472,11 @@ fn a_stop_after_a_failure_is_still_said() {
         .as_ref()
         .unwrap();
     assert_eq!(line.glyph(), Some(disclosure::Status::PartlyFailed));
-    assert!(
-        worked_line(line).ends_with("· 1 failed · stopped"),
-        "{}",
-        worked_line(line)
+    assert_eq!(
+        worked_line(line),
+        "Worked for 20s · Ran 3 commands · 1 failed"
     );
+    assert_eq!(rows(&runtime), ["p1", "worked", "stop", "p2", "a2"]);
 }
 
 #[test]
@@ -446,9 +500,12 @@ fn what_follows_an_answer_stays_in_view_with_it() {
 
 #[test]
 fn a_message_sent_while_the_agent_works_does_not_fold_its_work() {
-    // The reader steered the work in progress before the agent answered.
+    // The reader steered the work in progress before the agent said a
+    // word to them, only narrating as it went.
     let mut items = exchange();
     items.truncate(6);
+    items[1] = narrates("n1", "Looking at how the test schedules its timers.", 1_000);
+    items[4] = narrates("n2", "The timer races the reader.", 10_000);
     items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
     items.push(command("c4", chat::ToolStatus::Succeeded, 22_000));
     let (runtime, _handle) = working(&items);
