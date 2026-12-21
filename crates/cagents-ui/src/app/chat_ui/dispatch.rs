@@ -979,15 +979,20 @@ impl Cagents {
                 return self.background_close_outcome(target, receipt, outcome);
             }
             Action::ChatCloseAcknowledgementsFinished {
+                device,
                 attempted,
                 acknowledged,
                 retry,
             } => {
-                return self.chat_close_acknowledgements_finished(attempted, acknowledged, retry);
+                return self.chat_close_acknowledgements_finished(
+                    device,
+                    attempted,
+                    acknowledged,
+                    retry,
+                );
             }
-            Action::RetryChatCloseAcknowledgements => {
-                self.chat_ui.chat_close_acknowledgements_pending = false;
-                return self.acknowledge_saved_chat_closes();
+            Action::RetryChatCloseAcknowledgements(device, generation) => {
+                return self.retry_chat_close_acknowledgements(device, generation);
             }
             Action::Retired(target, result) => {
                 if self.chat_ui.background_closes.contains_key(&target) {
