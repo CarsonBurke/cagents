@@ -6,6 +6,7 @@
 //! fit the bounds, and published as one `History` event once the load is
 //! answered. A long conversation therefore costs a bounded buffer rather
 //! than one transcript event per chunk.
+use super::super::saved_plan::SavedPlan;
 use crate::chat::{Event, Item, ItemContent, OpeningTitle, Phase, PlanStep, Role};
 use std::collections::{HashMap, VecDeque};
 
@@ -32,10 +33,9 @@ pub(super) struct Replay {
     /// The user's message being replayed and the images it carried, so the
     /// image list cagents appended when sending it can be read back.
     user: Option<(u64, Vec<u64>)>,
-    /// The plan the agent published since the person last wrote, which the
-    /// conversation opens with. Live, a turn that ends without touching the
-    /// plan puts it away, and every replayed turn has ended.
-    plan: Option<Vec<PlanStep>>,
+    /// The plan the conversation opens with. A replay marks no turns, so each
+    /// message of the person's is taken to start one.
+    plan: SavedPlan,
 }
 
 impl Replay {
@@ -57,7 +57,7 @@ impl Replay {
                         .is_some_and(|(ordinal, _)| self.ordinals.get(&id) == Some(ordinal));
                 self.close_user_unless(continues);
                 if role == Role::User && !continues {
-                    self.plan = None;
+                    self.plan.turn_started();
                 }
                 if let Some(item) = self.get_mut(&id)
                     && let ItemContent::Text { text, .. } = &mut item.content
@@ -92,7 +92,7 @@ impl Replay {
                     self.close_user_unless(false);
                 }
                 if item.role == Role::User {
-                    self.plan = None;
+                    self.plan.turn_started();
                 }
                 let replaced = self.ordinals.get(&item.id).copied();
                 match replaced {
@@ -119,7 +119,7 @@ impl Replay {
                 None
             }
             Event::Plan { steps } => {
-                self.plan = Some(steps);
+                self.plan.publish(steps);
                 None
             }
             other => Some(other),
@@ -147,11 +147,7 @@ impl Replay {
                 },
             );
         }
-        (
-            items,
-            self.opening_title,
-            self.plan.filter(|plan| !plan.is_empty()),
-        )
+        (items, self.opening_title, self.plan.pinned())
     }
 
     fn get_mut(&mut self, id: &str) -> Option<&mut Item> {

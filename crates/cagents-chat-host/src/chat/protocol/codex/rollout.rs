@@ -763,7 +763,7 @@ pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::Openin
 const PLAN_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Recovers the plan Codex last published in the rollout for `id`, when its
-/// last turn published one. Used when reopening or resuming a conversation,
+/// last turn changed it. Used when reopening or resuming a conversation,
 /// so the pinned plan card shows what it would have shown live: a turn that
 /// ends without touching the plan puts it away, so a plan from an earlier
 /// turn stays put away.
@@ -831,7 +831,7 @@ pub(super) fn last_turn_plan_at(
         scan.skip_until(b'\n').ok()?;
     }
 
-    let mut latest = None;
+    let mut plan = super::super::saved_plan::SavedPlan::default();
     loop {
         line.clear();
         let read = (&mut scan)
@@ -839,14 +839,14 @@ pub(super) fn last_turn_plan_at(
             .read_until(b'\n', &mut line)
             .ok()?;
         if read == 0 {
-            return latest;
+            return plan.pinned();
         }
         if !line.ends_with(b"\n") && read as u64 >= OPENING_RECORD_BYTES {
             scan.skip_until(b'\n').ok()?;
             continue;
         }
         if starts_turn(&line) {
-            latest = None;
+            plan.turn_started();
             continue;
         }
         if ![b"\"update_plan\"".as_slice(), b"\"plan_update\"".as_slice()]
@@ -859,7 +859,7 @@ pub(super) fn last_turn_plan_at(
             continue;
         };
         if let Some(steps) = plan_from_record(&record) {
-            latest = Some(steps);
+            plan.publish(steps);
         }
     }
 }
@@ -2611,10 +2611,7 @@ mod tests {
             }}),
         ]);
         std::fs::write(&path, cleared).unwrap();
-        assert_eq!(
-            last_turn_plan_at(&path, Some("thread-plan")),
-            Some(Vec::new())
-        );
+        assert_eq!(last_turn_plan_at(&path, Some("thread-plan")), None);
 
         // Only the last turn's plan is recovered: one an earlier turn left
         // was put away when a later turn ended without touching it.
@@ -2635,6 +2632,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(last_turn_plan_at(&path, Some("thread-plan")), None);
+        std::fs::write(
+            &path,
+            lines(&[
+                meta.clone(),
+                turn.clone(),
+                plan("Same"),
+                turn.clone(),
+                plan("Same"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            last_turn_plan_at(&path, Some("thread-plan")),
+            None,
+            "published again as it stood"
+        );
         std::fs::write(
             &path,
             lines(&[meta, turn.clone(), plan("Earlier"), turn, plan("Latest")]),

@@ -276,11 +276,30 @@ impl Adapter for Claude {
             );
             let from = history.offset;
             let frames = history.page_for_start()?;
-            let (prior_tasks, prior_plan) = history.seed_plan_before(history.offset)?;
+            let last_turn = history.last_turn_since(history.offset);
+            let (prior_tasks, mut plan) = history.seed_plan_before(history.offset)?;
             self.plan_tasks = prior_tasks;
-            let (mut history_step, last_turn) = self
-                .replay_history_turns(&frames)
+            let (mut history_step, turn_events) = self
+                .replay_history_from(&frames, last_turn.unwrap_or(0))
                 .map_err(super::super::SetupError::Invalid)?;
+            // The tasks are kept for the calls that follow whether or not
+            // the plan they make is pinned.
+            let (before, turn) = history_step.events.split_at(turn_events);
+            let published = |event: &Event| match event {
+                Event::Plan { steps } => Some(steps.clone()),
+                _ => None,
+            };
+            before
+                .iter()
+                .filter_map(published)
+                .for_each(|steps| plan.publish(steps));
+            if last_turn.is_some() {
+                plan.turn_started();
+            }
+            turn.iter()
+                .filter_map(published)
+                .for_each(|steps| plan.publish(steps));
+            let plan = plan.pinned();
             let mut calls = history.agent_addresses.iter().collect::<Vec<_>>();
             calls.sort_by_key(|(tool, _)| history.agent_tools.get(*tool));
             for (tool, agent) in calls {
@@ -416,19 +435,6 @@ impl Adapter for Claude {
                     background: Some(false),
                 });
             }
-            // The plan pinned when the conversation opens again is the one
-            // the agent changed since the person last wrote, as each to-do
-            // list replaces the last. Live, a turn that ends without touching
-            // the plan puts it away, and every saved turn has ended; the
-            // tasks themselves are still kept for the calls that follow.
-            let plan = history_step.events[last_turn.unwrap_or(0)..]
-                .iter()
-                .rev()
-                .find_map(|event| match event {
-                    Event::Plan { steps } => Some(steps.clone()),
-                    _ => None,
-                })
-                .or_else(|| prior_plan.filter(|_| last_turn.is_none()));
             let (rows, mut children): (Vec<_>, Vec<_>) =
                 history_step.events.into_iter().partition(|event| {
                     matches!(

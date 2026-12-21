@@ -615,7 +615,62 @@ fn a_reopened_conversation_pins_only_a_plan_its_last_turn_changed() {
             written("t-2"),
             answer("Landed"),
         ]),
-        [landed]
+        [landed.clone()]
+    );
+    // Stopping the turn, or a compaction in the middle of it, starts no
+    // other one.
+    let stopped = json!({"type":"user","message":{"role":"user","content":[
+        {"type":"text","text":"[Request interrupted by user]"}
+    ]}});
+    let compacted = json!({"type":"user","isCompactSummary":true,"message":{
+        "role":"user","content":"This session is being continued"
+    }});
+    // Nor does a notification that reached it while it worked.
+    let attached = json!({"type":"attachment","attachment":{"type":"queued_command",
+        "commandMode":"task-notification","prompt":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>"
+    }});
+    for later in [
+        vec![stopped],
+        vec![compacted, answer("Still going")],
+        vec![attached, answer("Noted")],
+    ] {
+        let mut records = vec![prompt("Land it"), todo("t-1", "completed"), written("t-1")];
+        records.extend(later);
+        assert_eq!(opened_plans(records), std::slice::from_ref(&landed));
+    }
+    // What woke the agent once it was idle did, though nobody wrote.
+    let notified = json!({"type":"user","promptSource":"system",
+        "origin":{"kind":"task-notification"},
+        "message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>"}
+    });
+    let scheduled = json!({"type":"user","isMeta":true,"promptSource":"system",
+        "message":{"role":"user","content":"Check again"}
+    });
+    for woke in [notified, scheduled] {
+        assert_eq!(
+            opened_plans(vec![
+                prompt("Land it"),
+                todo("t-1", "completed"),
+                written("t-1"),
+                answer("Landed"),
+                woke,
+                answer("Nothing else to do"),
+            ]),
+            Vec::<Vec<chat::PlanStep>>::new()
+        );
+    }
+    // The same plan written again is no change, as it is none live.
+    assert_eq!(
+        opened_plans(vec![
+            prompt("Land it"),
+            todo("t-1", "completed"),
+            written("t-1"),
+            answer("Landed"),
+            prompt("Thanks"),
+            todo("t-2", "completed"),
+            written("t-2"),
+        ]),
+        Vec::<Vec<chat::PlanStep>>::new()
     );
 }
 
