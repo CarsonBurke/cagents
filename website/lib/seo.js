@@ -1,6 +1,6 @@
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
-import { DOCS_INDEX, docPages } from "./docs.js";
+import { DOCS_INDEX, docPages, REPOSITORY } from "./docs.js";
 import { DOWNLOAD_PATH } from "./download.js";
 import { HERO_ALT } from "./hero-render.js";
 import { downloadLinks, releaseAssetUrl, releaseVersion } from "./release.js";
@@ -12,15 +12,18 @@ export const HOME_SUMMARY = "Run Claude Code, Codex and other coding agents side
 
 const home = {
   path: "",
-  title: `cagents · ${HOME_HEADLINE}`,
-  description: "Run Claude Code, Codex, Antigravity and other coding agents side by side on every account you have, with your terminals and pull requests. For Linux and macOS.",
+  // Search results show the title alone, so it says what cagents is; the link
+  // preview, beside the headline's image, keeps the headline.
+  title: "cagents · Desktop app for Claude Code, Codex and more",
+  socialTitle: `cagents · ${HOME_HEADLINE}`,
+  description: "Run Claude Code, Codex, Antigravity and other coding agents side by side on every account you have, with your terminals and pull requests. Free for Linux and macOS.",
 };
 
 // Link previews are 1200 by 630 pixels, made by scripts/og-images.mjs into
 // public/og/: the home page's, which the pages without their own share, and
 // each feature page's.
 export const SOCIAL_IMAGE_SIZE = { width: 1200, height: 630 };
-const socialImage = {
+export const SHARED_IMAGE = {
   url: new URL("og/home.png", SITE).href,
   alt: `cagents: ${HOME_HEADLINE}. ${HERO_ALT}`,
 };
@@ -28,13 +31,17 @@ const socialImage = {
 // Every page names the same site and app, so search engines can join them.
 const WEBSITE_ID = `${SITE}#website`;
 const APP_ID = `${SITE}#app`;
+// Search engines read each page alone, so a page that only mentions the app
+// names it as well as pointing to it.
+const aboutApp = { "@type": "SoftwareApplication", "@id": APP_ID, name: "cagents", url: SITE };
 
-export function pageMetadata({ path, title, description, image = socialImage }) {
+export function pageMetadata({ path, title, socialTitle = title, description, image = SHARED_IMAGE }) {
   const url = new URL(path, SITE).href;
   return `<title>${escapeHtml(title)}</title>
     <meta name="description" content="${escapeHtml(description)}" />
+    <meta name="robots" content="max-image-preview:large" />
     <link rel="canonical" href="${escapeHtml(url)}" />
-    ${socialMetadata({ url, title, description, image })}`;
+    ${socialMetadata({ url, title: socialTitle, description, image })}`;
 }
 
 function socialMetadata({ url, title, description, image }) {
@@ -83,7 +90,7 @@ export function webPage({ path, title, description, image }, extra) {
     description,
     inLanguage: "en",
     isPartOf: { "@id": WEBSITE_ID },
-    about: { "@id": APP_ID },
+    about: aboutApp,
     primaryImageOfPage: { "@type": "ImageObject", url: image.url },
     ...extra,
   };
@@ -125,7 +132,7 @@ export function featureMetadata(page, hub) {
 export function hubMetadata(page, parts) {
   const url = new URL(page.path, SITE).href;
   const trail = breadcrumbs(url, [["cagents", SITE], [page.name, url]]);
-  const hub = webPage({ ...page, image: socialImage }, {
+  const hub = webPage({ ...page, image: SHARED_IMAGE }, {
     "@type": "CollectionPage",
     breadcrumb: { "@id": trail["@id"] },
     hasPart: parts.map(({ name, path }) => {
@@ -153,11 +160,13 @@ function softwareApplication(release, links, featureList) {
     name: "cagents",
     description: home.description,
     url: SITE,
+    sameAs: REPOSITORY,
+    license: `${REPOSITORY}/blob/main/LICENSE`,
     operatingSystem: ["Linux", "macOS"],
     applicationCategory: "DeveloperApplication",
     offers: { "@type": "Offer", price: 0, priceCurrency: "USD" },
     installUrl: new URL(DOWNLOAD_PATH, SITE).href,
-    screenshot: { "@type": "ImageObject", url: socialImage.url, caption: socialImage.alt },
+    screenshot: { "@type": "ImageObject", url: SHARED_IMAGE.url, caption: SHARED_IMAGE.alt },
     featureList,
     // JSON leaves out the undefined fields of an unread release.
     downloadUrl: download || undefined,
@@ -190,7 +199,7 @@ export function renderHomeSeo(html, release, featureList = []) {
   const faq = questions(links);
   const graph = [
     website,
-    webPage({ ...home, image: socialImage }, { mainEntity: { "@id": APP_ID } }),
+    webPage({ ...home, image: SHARED_IMAGE }, { mainEntity: { "@id": APP_ID } }),
     softwareApplication(release, links, featureList),
     {
       "@type": "FAQPage",
@@ -217,7 +226,7 @@ export function renderDownloadSeo(html, release, featureList = []) {
   const page = {
     path: DOWNLOAD_PATH,
     title: "Download cagents for Linux and macOS",
-    description: `Download ${version ? `cagents ${version}` : "cagents"} for x86_64 Linux as an AppImage or Debian package, or for Apple Silicon Macs as a disk image. With install commands, SHA-256 checksums and system requirements.`,
+    description: `Download ${version ? `cagents ${version}` : "cagents"} for x86_64 Linux or Apple Silicon Macs, with install commands, SHA-256 checksums and system requirements.`,
     image: featureImage("download", "Download cagents for x86_64 Linux and Apple Silicon Macs."),
   };
   const url = new URL(DOWNLOAD_PATH, SITE).href;
@@ -244,15 +253,15 @@ export function docMetadata(page) {
     "@type": "TechArticle",
     "@id": `${url}#article`,
     headline: page.title,
-    description: page.description,
+    description: page.search.description,
     url,
     inLanguage: "en",
     isPartOf: { "@id": WEBSITE_ID },
-    about: { "@type": "SoftwareApplication", "@id": APP_ID, name: "cagents" },
+    about: aboutApp,
     articleSection: page.group,
     breadcrumb: { "@id": trail["@id"] },
   };
-  return `${pageMetadata({ path: page.path, title: `${page.title} · cagents docs`, description: page.description })}
+  return `${pageMetadata({ path: page.path, title: `${page.search.title} · cagents docs`, description: page.search.description })}
     ${jsonLd([website, article, trail])}`;
 }
 
@@ -260,7 +269,7 @@ export function docMetadata(page) {
 export function docsIndexMetadata() {
   const url = new URL(DOCS_INDEX.path, SITE).href;
   const trail = breadcrumbs(url, [["cagents", SITE], [DOCS_INDEX.name, url]]);
-  const index = webPage({ ...DOCS_INDEX, image: socialImage }, {
+  const index = webPage({ ...DOCS_INDEX, image: SHARED_IMAGE }, {
     "@type": "CollectionPage",
     breadcrumb: { "@id": trail["@id"] },
     hasPart: Object.values(docPages).map(({ title, path }) => {

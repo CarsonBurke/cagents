@@ -27,8 +27,9 @@ const SOURCE = `${REPOSITORY}/blob/main/`;
 // docs/; `sections` picks some of its ## sections, by heading, in the order
 // the page shows them (without it the page is the whole guide); `intro` keeps
 // the text before the guide's first section. `title` replaces the guide's
-// own, and `summary` describes the page on the docs index and in search
-// results' previews.
+// own, and `summary` describes the page on the docs index. `search` is the
+// page's title and description in search results and link previews, where it
+// stands alone: they say what the page helps with, without the site around it.
 export const DOC_GROUPS = [
   {
     name: "Get started",
@@ -37,6 +38,10 @@ export const DOC_GROUPS = [
         title: "Install, update and remove",
         file: "installation.md",
         summary: "Requirements, the verified installer, packages for Linux and macOS, updates and uninstalling.",
+        search: {
+          title: "Install, update or remove cagents on Linux and macOS",
+          description: "Install cagents on x86_64 Linux or an Apple Silicon Mac with the verified installer, an AppImage or a Debian package, then update it or remove it.",
+        },
       },
       workspace: {
         title: "The workspace",
@@ -44,6 +49,10 @@ export const DOC_GROUPS = [
         intro: true,
         sections: ["Workspace", "Navigation", "Windows"],
         summary: "Projects, panes, tabs and windows, and moving between them by keyboard.",
+        search: {
+          title: "The workspace: projects, panes and shortcuts",
+          description: "Find your way around cagents: add projects, arrange panes and tabs, open more windows, and move between them with keyboard shortcuts.",
+        },
       },
     },
   },
@@ -55,28 +64,48 @@ export const DOC_GROUPS = [
         file: "user-guide.md",
         sections: ["Native agent chat"],
         summary: "Chat with Claude Code, Codex and other agents: resuming, history, images, branches and switching to a terminal.",
+        search: {
+          title: "Chat with Claude Code, Codex and other agents",
+          description: "Use Claude Code, Codex and other agents in native chat: resume conversations, attach images, steer or queue messages, and switch to a terminal.",
+        },
       },
       terminals: {
         title: "Terminals and agent status",
         file: "user-guide.md",
         sections: ["Terminals and agent status"],
         summary: "Terminals that keep running when you close the window, and which agents are working or waiting for you.",
+        search: {
+          title: "Terminals and agent status",
+          description: "How cagents terminals keep running when you close the window, and how to tell which agents are working and which are waiting for you.",
+        },
       },
       accounts: {
         title: "Accounts",
         file: "account-configuration.md",
         summary: "Several Claude Code, Codex and Antigravity logins: usage, defaults, resets and removing an account.",
+        search: {
+          title: "Use multiple Claude Code and Codex accounts",
+          description: "Add several Claude Code, Codex and Antigravity logins, see the usage left on each, choose which one new conversations use, and remove an account.",
+        },
       },
       automations: {
         title: "Automations and saved commands",
         file: "user-guide.md",
         sections: ["Scheduled automations", "Saved commands"],
         summary: "Prompts that run on a schedule with no window open, and commands you run again.",
+        search: {
+          title: "Schedule agent prompts and save commands",
+          description: "Run agent prompts on a schedule with no window open, and save the commands you use often so you can run them again.",
+        },
       },
       notifications: {
         title: "Notifications",
         file: "notifications.md",
         summary: "Desktop notices when an agent finishes or needs you, and alerts on your phone.",
+        search: {
+          title: "Get notified when an agent finishes or needs you",
+          description: "Set up desktop notifications for when an agent finishes or is waiting for an answer, and send alerts to your phone.",
+        },
       },
     },
   },
@@ -88,24 +117,40 @@ export const DOC_GROUPS = [
         file: "user-guide.md",
         sections: ["Worktrees", "A conversation's work", "Work board"],
         summary: "A Git worktree per task, the branches in progress, and removing a worktree safely.",
+        search: {
+          title: "Git worktrees and the Work board",
+          description: "Give each agent task its own Git worktree, follow every branch in progress on the Work board, and remove a worktree without losing work.",
+        },
       },
       review: {
         title: "Source control and review",
         file: "user-guide.md",
         sections: ["Inspector and source control", "Pull request review"],
         summary: "Stage and commit changes, and review GitHub pull requests with viewed marks and comments.",
+        search: {
+          title: "Commit changes and review GitHub pull requests",
+          description: "Stage and commit your agents' changes, and review GitHub pull requests with synced viewed marks and draft comments, all inside cagents.",
+        },
       },
       editor: {
         title: "Editor",
         file: "user-guide.md",
         sections: ["Editor", "Standalone editor (ceditor)"],
         summary: "Edit files beside your agents, with language servers, or run Ceditor on its own.",
+        search: {
+          title: "The editor, language servers and Ceditor",
+          description: "Edit files beside your agents, set up language servers for completion and diagnostics, or run Ceditor as a standalone editor on Linux.",
+        },
       },
       browser: {
         title: "Browser panes",
         file: "user-guide.md",
         sections: ["Browser panes"],
         summary: "Web pages beside your work, in the integrated browser or your system's.",
+        search: {
+          title: "Browser panes beside your agents",
+          description: "Open web pages in a pane beside your agents and terminals, in the integrated browser on Linux or in your system's browser.",
+        },
       },
       "browser-logins": {
         title: "Import browser logins",
@@ -113,6 +158,10 @@ export const DOC_GROUPS = [
         intro: true,
         sections: [],
         summary: "Bring sign-ins from an installed browser into the integrated browser.",
+        search: {
+          title: "Import browser logins",
+          description: "Bring your sign-ins from a browser you already use into the cagents integrated browser, so the sites you open there know you.",
+        },
       },
     },
   },
@@ -123,11 +172,19 @@ export const DOC_GROUPS = [
         title: "Remote devices",
         file: "devices.md",
         summary: "Run terminals and agents on another computer over SSH, and keep them running when you disconnect.",
+        search: {
+          title: "Run agents on a remote machine over SSH",
+          description: "Connect cagents to another computer over SSH, run terminals and coding agents there, and keep them running after you disconnect.",
+        },
       },
       cli: {
         title: "Command line",
         file: "agent-execution.md",
         summary: "Spawn agents from scripts, read their results, browse pages and message other sessions.",
+        search: {
+          title: "Command line: spawn and script agents",
+          description: "Use the cagents command to spawn coding agents from scripts, wait for their results, browse web pages and message other sessions.",
+        },
       },
     },
   },
@@ -139,11 +196,19 @@ export const DOC_GROUPS = [
         file: "user-guide.md",
         sections: ["Settings"],
         summary: "Themes and scaling, terminal fonts and scrollback, account homes and notifications, and how changes save.",
+        search: {
+          title: "Settings",
+          description: "Change the theme and scaling, terminal font and scrollback, account homes and notifications in cagents, and see how your changes save.",
+        },
       },
       configuration: {
         title: "Configuration files",
         file: "configuration.md",
         summary: "Where cagents keeps its files, the settings file's keys, shortcuts, themes and language servers.",
+        search: {
+          title: "Configuration files, shortcuts and themes",
+          description: "Where cagents keeps its files on Linux and macOS, every key in the settings file, and how to set shortcuts, themes and language servers.",
+        },
       },
       daemon: {
         title: "Background service",
@@ -153,11 +218,19 @@ export const DOC_GROUPS = [
           "Recovering after a daemon change", "Debian packages",
         ],
         summary: "The daemon that owns your sessions: starting at boot, its control commands and upgrades.",
+        search: {
+          title: "The background service (cagentsd)",
+          description: "How the cagents daemon keeps your sessions running: starting it at boot, its control commands, upgrades and recovery after a change.",
+        },
       },
       diagnostics: {
         title: "Diagnostics",
         file: "diagnostics.md",
         summary: "Read the failure records cagents keeps on your machine with the cagents diagnostics command.",
+        search: {
+          title: "Diagnostics",
+          description: "Read the failure records cagents keeps on your own machine with the cagents diagnostics command when something goes wrong.",
+        },
       },
     },
   },
@@ -181,7 +254,7 @@ const order = Object.keys(docPages);
 export const DOCS_INDEX = {
   path: DOCS_PATH,
   name: "Docs",
-  title: "cagents documentation",
+  title: "cagents documentation: guides and command reference",
   description: "Install cagents, then learn its chats, terminals, accounts, worktrees, review, editor, remote devices and command line.",
 };
 
@@ -405,7 +478,7 @@ export function renderDocs(root, read) {
     const { tokens } = pageTokens(page, guide);
     rewriteLinks(tokens, page.file, map, guides, problems, page.path);
     const html = markdown.renderer.render(tokens, markdown.options, {});
-    return [page.slug, { ...page, html, toc: contents(tokens), description: page.summary }];
+    return [page.slug, { ...page, html, toc: contents(tokens) }];
   }));
   if (problems.length) throw new Error(`broken links in the docs:\n  ${problems.join("\n  ")}`);
   return rendered;
