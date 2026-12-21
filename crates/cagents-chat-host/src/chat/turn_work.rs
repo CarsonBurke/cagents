@@ -1,22 +1,23 @@
 //! Placing a reader's message within the parent turn as it reaches the
 //! transcript: a steer into work under way, or one that begins an exchange.
 
+use super::protocol::{COMPACT_CONTEXT, HOOK_CONTEXT};
 use super::{Event, Item, ItemContent, Role};
 
 /// What has been seen so far of the parent turn: whether one is under way,
-/// whether the reader's message that began it has arrived, and whether the
-/// agent has said or done anything since.
+/// and whether the agent has said or done anything in it.
 ///
 /// A reader's message is a steer ([`Phase::Steer`](super::Phase::Steer))
-/// when it reaches a turn that its opening message already began and that
-/// the agent has been at work on since. The message that begins a turn
-/// never is, on either side of the turn's start (Claude and ACP report it
-/// before the start, Codex after) and whatever the provider reports ahead of
-/// it, such as a hook's prompt. Nor is one the reader queued for after the
-/// turn that the provider took into the same run once it would otherwise
-/// have stopped, as OMP does: the adapter names those, and each begins an
-/// exchange of its own. A message the transcript already holds, as when the
-/// provider repeats it, keeps the place it first had and is not placed again.
+/// when it reaches a turn the agent has been at work in, whatever began that
+/// turn: a message, another agent's delivery, or the provider alone, as with
+/// a goal it carries on with. The message that begins a turn never is, on
+/// either side of the turn's start (Claude and ACP report it before the
+/// start, Codex after) and whatever the harness does ahead of it
+/// ([`works`]). Nor is one the reader queued for after the turn that the
+/// provider took into the same run once it would otherwise have stopped, as
+/// OMP does: the adapter names those, and each begins an exchange of its
+/// own. A message the transcript already holds, as when the provider repeats
+/// it, keeps the place it first had and is not placed again.
 ///
 /// A message whose provider gives no turn start, or one read from a history
 /// that records none, is never placed as a steer.
@@ -24,12 +25,8 @@ use super::{Event, Item, ItemContent, Role};
 pub(crate) struct TurnWork {
     /// A parent turn is under way.
     active: bool,
-    /// The reader's message that began the turn under way has arrived.
-    opened: bool,
-    /// A reader's message arrived while no turn was under way, so it opens
-    /// the next one to start.
-    awaiting: bool,
-    /// The agent said or did something since the turn's opening message.
+    /// The agent said or did something in it, since the newest message that
+    /// began an exchange there.
     worked: bool,
 }
 
@@ -48,14 +45,9 @@ impl TurnWork {
         adopted: impl FnOnce() -> bool,
     ) {
         match event {
-            Event::TurnStarted => {
-                let opened = std::mem::take(&mut self.awaiting);
-                self.begin();
-                self.opened = opened;
-            }
+            Event::TurnStarted => self.begin(),
             Event::TurnAdopted => {
                 self.begin();
-                self.opened = true;
                 self.worked = adopted();
             }
             Event::TurnSettled
@@ -63,8 +55,8 @@ impl TurnWork {
             | Event::Reset { .. }
             | Event::Exited { .. }
             | Event::Status { busy: false, .. } => *self = Self::default(),
-            // A repeat neither opens a turn nor steers one.
-            Event::Item(item) if opens(item) && held(&item.id) => {}
+            // A repeat neither begins an exchange nor steers one.
+            Event::Item(item) if item.reader_message() && held(&item.id) => {}
             Event::Item(item) => {
                 let follow_up = item.reader_message() && follow_up(&item.id);
                 self.place_item(item, follow_up);
@@ -92,36 +84,33 @@ impl TurnWork {
     /// Places `item` in the turn, or counts it as the agent's work.
     /// `follow_up` marks a reader's message queued for after the turn.
     pub(crate) fn place_item(&mut self, item: &mut Item, follow_up: bool) {
-        let reader = item.reader_message();
-        if !opens(item) {
-            if item.role == Role::Assistant {
-                self.work();
+        if works(item) {
+            self.work();
+        } else if item.reader_message() {
+            if follow_up {
+                // It begins the exchange the agent now works on.
+                self.worked = false;
+            } else if self.worked {
+                item.set_steered(true);
             }
-            return;
-        }
-        if !self.active {
-            self.awaiting = true;
-        } else if !self.opened || reader && follow_up {
-            // It begins the exchange the agent now works on.
-            self.opened = true;
-            self.worked = false;
-        } else if reader && self.worked {
-            item.set_steered(true);
         }
     }
 
     /// The agent said or did something, as a call read from history that
     /// no item describes yet.
     pub(crate) fn work(&mut self) {
-        self.worked |= self.active && self.opened;
+        self.worked |= self.active;
     }
 }
 
-/// Whether `item` can begin a turn: the reader's message, or what another
-/// agent sends, which begins one as the reader's does but never steers one.
-fn opens(item: &Item) -> bool {
-    item.reader_message()
-        || item.role == Role::User && matches!(item.content, ItemContent::Delivery { .. })
+/// Whether `item` is something the agent said or did, rather than a step the
+/// harness takes for itself. Codex reports those among the turn's work, and
+/// can ahead of the message that began the turn: a hook's prompt, or making
+/// room for that message by compacting.
+fn works(item: &Item) -> bool {
+    item.role == Role::Assistant
+        && !matches!(&item.content, ItemContent::Tool { name, .. }
+            if name == HOOK_CONTEXT || name == COMPACT_CONTEXT)
 }
 
 #[cfg(test)]
@@ -170,6 +159,18 @@ mod tests {
         }
     }
 
+    fn step(name: &str) -> Item {
+        Item {
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: String::new(),
+                output: String::new(),
+                status: crate::chat::ToolStatus::Succeeded,
+            },
+            ..text(name, Role::Assistant)
+        }
+    }
+
     /// Feeds `events` to a turn, returning the reader's messages as placed.
     fn placed(turn: &mut TurnWork, events: Vec<Event>, follow_ups: &[&str]) -> Vec<(String, bool)> {
         let mut placed = Vec::new();
@@ -199,12 +200,13 @@ mod tests {
 
     #[test]
     fn what_a_provider_reports_before_the_opening_message_is_not_work_it_steers() {
-        // Codex reports a hook's prompt, as the agent's, ahead of the
-        // message that began the turn.
+        // Codex reports a hook's prompt, and compacting to make room, as the
+        // agent's steps ahead of the message that began the turn.
         let mut turn = TurnWork::default();
         let events = vec![
             Event::TurnStarted,
-            Event::Item(text("hook", Role::Assistant)),
+            Event::Item(step(HOOK_CONTEXT)),
+            Event::Item(step(COMPACT_CONTEXT)),
             Event::Item(text("prompt", Role::User)),
             Event::Item(text("work", Role::Assistant)),
             Event::Item(text("steer", Role::User)),
@@ -213,6 +215,18 @@ mod tests {
             placed(&mut turn, events, &[]),
             expect(&[("prompt", false), ("steer", true)])
         );
+    }
+
+    #[test]
+    fn the_first_message_into_a_turn_the_reader_did_not_begin_steers_it() {
+        // The provider went on by itself, as with a goal or a job of its own.
+        let mut turn = TurnWork::default();
+        let events = vec![
+            Event::TurnStarted,
+            Event::Item(text("work", Role::Assistant)),
+            Event::Item(text("steer", Role::User)),
+        ];
+        assert_eq!(placed(&mut turn, events, &[]), expect(&[("steer", true)]));
     }
 
     #[test]

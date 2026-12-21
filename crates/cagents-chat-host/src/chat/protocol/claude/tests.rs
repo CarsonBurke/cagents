@@ -6596,6 +6596,33 @@ fn saved_meta_claude_code_never_streams_stays_hidden() {
     }
 }
 
+/// A message sent into a run Claude Code started on schedule steers it, once
+/// the agent is at work there.
+#[test]
+fn a_message_into_a_scheduled_run_steers_it() {
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        ..Default::default()
+    };
+    let mut turn = crate::chat::turn_work::TurnWork::default();
+    let mut placed = Vec::new();
+    // Up to the scheduled run's first words, with the run still going.
+    let lines = include_str!("schedule/wakeup-2.1.325.jsonl").lines();
+    for line in lines.take(11) {
+        let step = adapter.receive(serde_json::from_str(line).unwrap());
+        placed.extend(turn.place_step(&mut step.unwrap()));
+    }
+    assert!(placed.iter().all(|(_, steered)| !steered), "{placed:?}");
+    let mut steer = adapter
+        .send_prompt("use the other host".into(), vec![], PromptMode::Steer)
+        .unwrap();
+    let started = json!({"type":"command_lifecycle","command_uuid":steer.writes[0]["uuid"],"state":"started"});
+    let mut placed = turn.place_step(&mut steer);
+    placed.extend(turn.place_step(&mut adapter.receive(started).unwrap()));
+    assert_eq!(placed, [("use the other host".to_owned(), true)]);
+}
+
 /// A run Claude Code started on schedule opens its turn with the same notice
 /// live and reopened: what Claude Code 2.1.325 streamed and saved for a
 /// one-time job and a wakeup that each ran once.

@@ -1278,6 +1278,10 @@ impl Store {
 
     /// Whether the agent said or did anything after the reader's newest
     /// message, as in a turn found already running that the message began.
+    /// Another agent's delivery does not settle it. Most arrive during a turn
+    /// the reader began, and stopping at one would let work they then steer
+    /// fold. Where one did begin the turn, a message sent before the agent
+    /// does anything there reads as a steer.
     /// The transcript read newest first stops at the first row that settles
     /// it, so this costs the rows since the agent last spoke or acted.
     pub(super) fn worked_since_reader(&self) -> bool {
