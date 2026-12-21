@@ -1776,7 +1776,7 @@ impl Codex {
                 };
                 for mut item in parsed {
                     if worked {
-                        item.mark_steered();
+                        item.set_steered(true);
                     }
                     worked |= item.role == Role::Assistant;
                     if active && self.activity.is_busy() {

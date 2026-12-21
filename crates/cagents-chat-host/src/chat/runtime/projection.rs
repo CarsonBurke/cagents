@@ -1,6 +1,5 @@
 //! Pure snapshot event projection, turn outcome tracking, and subagent history trimming.
 
-use super::super::Role;
 use super::*;
 
 pub(super) fn recover_login_error(
@@ -73,53 +72,9 @@ pub(crate) fn project_events_for_test(state: &mut Snapshot, events: Vec<Event>) 
         .map(|(index, item)| (item.id.clone(), index))
         .collect();
     let mut retired = Retired::default();
-    for mut event in events {
-        if let Event::Item(item) = &mut event {
-            place_reader_message(state, &indices, item);
-        }
+    for event in events {
         apply_projected_event(state, &mut indices, &mut retired, event, false);
     }
-}
-
-/// Places a reader's message in its turn as it enters the transcript, before
-/// the store keeps it and the snapshot shows it, by what the snapshot says of
-/// the turn until then.
-///
-/// A message first seen once the parent turn began and the agent said or did
-/// something in it reached work under way: a steer, whether the person
-/// steered it or sent it now, or the provider took it into the running turn
-/// itself. One that begins a turn arrives before the agent's first word in
-/// it, on either side of the turn's start. It keeps the place it first had
-/// when the provider repeats it.
-///
-/// A provider that takes a queued message into the same run once it would
-/// otherwise stop (OMP) has that message read as a steer, which errs toward
-/// keeping the work before it in view.
-pub(super) fn place_reader_message(
-    state: &Snapshot,
-    indices: &BTreeMap<String, usize>,
-    item: &mut Item,
-) {
-    let steered = match indices.get(&item.id) {
-        Some(&index) => state.items.get(index).is_some_and(|known| known.steered()),
-        None => state.parent_turn_active && state.turn_worked,
-    };
-    if steered {
-        item.mark_steered();
-    }
-}
-
-/// Whether `item` is a message the reader wrote, as against a delivery, a
-/// notice, or what the agent said or did.
-fn reader_message(item: &Item) -> bool {
-    item.role == Role::User
-        && matches!(
-            item.content,
-            ItemContent::Text {
-                thinking: false,
-                ..
-            }
-        )
 }
 
 pub(super) fn begin_turn_outcome(state: &mut Snapshot) {
@@ -288,19 +243,9 @@ pub(super) fn apply_projected_event(
             state.prompt_suggestion = None;
             state.turn_generation = state.turn_generation.wrapping_add(1);
             begin_turn_outcome(state);
-            state.turn_worked = false;
         }
         Event::TurnAdopted => {
             begin_turn_outcome(state);
-            // A turn found already running has been at work since the
-            // reader's message that began it, if the agent said or did
-            // anything after it.
-            state.turn_worked = state
-                .items
-                .iter()
-                .rev()
-                .take_while(|item| !reader_message(item))
-                .any(|item| item.role == Role::Assistant);
         }
         Event::TurnSettled => {
             state.parent_turn_active = false;
@@ -357,7 +302,6 @@ pub(super) fn apply_projected_event(
         Event::Forked(id) => state.forked = Some(id),
         Event::Reset { reason } => {
             state.parent_turn_active = false;
-            state.turn_worked = false;
             state.finished_at = None;
             state.turn_outcome = None;
             state.turn_awaits_outcome = false;
@@ -507,9 +451,6 @@ pub(super) fn apply_projected_event(
             // here, where the daemon actually observes the change.
             item.at = observed_at();
             item.started_at = item.at;
-            if item.role == Role::Assistant && state.parent_turn_active {
-                state.turn_worked = true;
-            }
             if let Some(&index) = indices.get(&item.id) {
                 item.started_at = state.items[index]
                     .started_at
@@ -735,9 +676,6 @@ pub(super) fn apply_projected_event(
             delta,
         } => {
             let at = observed_at();
-            if role == Role::Assistant && state.parent_turn_active {
-                state.turn_worked = true;
-            }
             if let Some(&index) = indices.get(&id) {
                 let item = Arc::make_mut(&mut state.items[index]);
                 if let ItemContent::Text { text, .. } = &mut item.content {

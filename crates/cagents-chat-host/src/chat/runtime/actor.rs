@@ -2439,9 +2439,15 @@ impl Actor {
                     | Event::Session { .. }
             )
             .then(|| event.clone());
-            if let Event::Item(item) = &mut event {
-                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                place_reader_message(&state, &self.indices, item);
+            // A frame of an earlier turn says nothing about the turn now.
+            if !suppress_current_notification {
+                let store = &self.store;
+                self.turn_work.place(&mut event, || {
+                    store
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .worked_since_reader()
+                });
             }
             let events = if frame_error.is_some() {
                 None

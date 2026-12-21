@@ -51,9 +51,8 @@ mod projection;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
-    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, place_reader_message,
-    record_turn_outcome, recover_history_error, recover_login_error, stop_snapshot_steps,
-    stop_snapshot_subagents,
+    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, record_turn_outcome,
+    recover_history_error, recover_login_error, stop_snapshot_steps, stop_snapshot_subagents,
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
@@ -91,6 +90,8 @@ pub use retained_actor::{
 };
 mod store;
 pub use store::Unread;
+mod turn_work;
+use turn_work::TurnWork;
 mod websocket;
 pub use store::Store;
 #[cfg(test)]
@@ -1098,6 +1099,8 @@ struct Actor {
     /// last published.
     courier_steers: bool,
     attention: TurnAttention,
+    /// The parent turn as far as placing a reader's message in it goes.
+    turn_work: TurnWork,
     execution: execution::Tracker,
     attention_baselined: bool,
     waiting_fingerprint: Option<String>,

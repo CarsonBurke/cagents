@@ -951,7 +951,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                                 .iter()
                                 .any(|item: &Item| item.role == Role::Assistant)
                     }) {
-                        entry.mark_steered();
+                        entry.set_steered(true);
                     }
                     items.push(entry);
                 }

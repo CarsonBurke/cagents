@@ -1123,13 +1123,6 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub reader_stop_accepted: bool,
-    /// Whether the agent has put anything in the transcript since the
-    /// parent turn began, so that a reader's message arriving now reached
-    /// work under way: a steer ([`Phase::Steer`]).
-    #[cfg(feature = "host")]
-    #[serde(skip)]
-    #[doc(hidden)]
-    pub turn_worked: bool,
     /// The provider's own last status detail, which `detail` returns to
     /// once no outcome is said in its place. Absent until the provider has
     /// given one in this process.
@@ -3060,21 +3053,33 @@ impl Item {
     /// provider history does not record the turn it joined: such a message
     /// reads as having begun a turn.
     pub fn steered(&self) -> bool {
-        self.role == Role::User
+        self.reader_message()
             && matches!(
                 self.content,
                 ItemContent::Text {
-                    thinking: false,
                     phase: Phase::Steer,
                     ..
                 }
             )
     }
 
-    /// Marks a reader's message as one that reached a turn already at work
-    /// ([`Phase::Steer`]). Anything else is left as it is.
+    /// Whether this is a message the reader wrote, as against a delivery, a
+    /// notice, or what the agent said or did.
+    pub fn reader_message(&self) -> bool {
+        self.role == Role::User
+            && matches!(
+                self.content,
+                ItemContent::Text {
+                    thinking: false,
+                    ..
+                }
+            )
+    }
+
+    /// Places a reader's message as a steer ([`Phase::Steer`]) or as one that
+    /// began a turn. Anything else is left as it is.
     #[cfg(feature = "host")]
-    pub fn mark_steered(&mut self) {
+    pub fn set_steered(&mut self, steered: bool) {
         if self.role == Role::User
             && let ItemContent::Text {
                 thinking: false,
@@ -3082,7 +3087,7 @@ impl Item {
                 ..
             } = &mut self.content
         {
-            *phase = Phase::Steer;
+            *phase = if steered { Phase::Steer } else { Phase::Final };
         }
     }
 

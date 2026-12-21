@@ -2630,17 +2630,32 @@ fn snapshot_plan_turn_records_the_turn_that_changed_the_plan() {
 
 /// A reader's message that reaches a turn the agent is already working on is
 /// a steer; one that begins a turn, whichever side of the turn's start the
-/// provider reports it on, is not.
+/// provider reports it on, is not. Driven as the actor drives it: placed in
+/// the turn, then kept by the store, whose rows are what surfaces read.
 #[test]
 fn a_reader_message_reaching_work_under_way_is_a_steer() {
-    let mut state = Snapshot::default();
-    let mut indices = BTreeMap::new();
-    // As the actor does: placed before the store keeps it, then projected.
-    let apply = |state: &mut Snapshot, indices: &mut BTreeMap<String, usize>, mut event| {
-        if let Event::Item(item) = &mut event {
-            place_reader_message(state, indices, item);
+    struct Transcript {
+        turn: TurnWork,
+        store: Store,
+    }
+    impl Transcript {
+        fn apply(&mut self, mut event: Event) {
+            let store = &self.store;
+            self.turn.place(&mut event, || store.worked_since_reader());
+            self.store.apply(event).unwrap();
         }
-        apply_event(state, indices, event);
+        fn placed(&mut self) -> Vec<(String, bool)> {
+            self.store
+                .items_for_test()
+                .iter()
+                .filter(|item| item.role == Role::User)
+                .map(|item| (item.id.clone(), item.steered()))
+                .collect()
+        }
+    }
+    let mut transcript = Transcript {
+        turn: TurnWork::default(),
+        store: Store::new().unwrap(),
     };
     let text = |id: &str, role| {
         Event::Item(Item {
@@ -2655,94 +2670,85 @@ fn a_reader_message_reaching_work_under_way_is_a_steer() {
             at: None,
         })
     };
-    let steered = |state: &Snapshot, id: &str| {
-        state
-            .items
-            .iter()
-            .find(|item| item.id == id)
-            .unwrap_or_else(|| panic!("{id} is in the transcript"))
-            .steered()
+    let streamed = |id: &str| Event::TextDelta {
+        id: id.into(),
+        role: Role::Assistant,
+        thinking: false,
+        delta: id.into(),
     };
     // Claude and ACP report the message that begins a turn before the turn.
-    apply(&mut state, &mut indices, text("prompt", Role::User));
-    apply(&mut state, &mut indices, Event::TurnStarted);
+    transcript.apply(text("prompt", Role::User));
+    transcript.apply(Event::TurnStarted);
     // A message sent before the agent says anything has nothing to steer.
-    apply(&mut state, &mut indices, text("early", Role::User));
-    apply(&mut state, &mut indices, text("narration", Role::Assistant));
-    apply(&mut state, &mut indices, text("steer", Role::User));
-    // The provider repeating a message keeps the place it first had.
-    apply(&mut state, &mut indices, text("steer", Role::User));
-    // What the agent says is never a steer, and a delivery is not the
-    // reader's message.
-    apply(&mut state, &mut indices, text("answer", Role::Assistant));
-    apply(
-        &mut state,
-        &mut indices,
-        Event::Item(Item {
-            content: ItemContent::Delivery {
-                kind: crate::chat::DeliveryKind::Message,
-                from: "agent".into(),
-                sender: String::new(),
-                summary: String::new(),
-                body: "Report".into(),
-            },
-            ..crate::chat::stopped_notice("delivery".into())
-        }),
-    );
-    apply(
-        &mut state,
-        &mut indices,
-        Event::TurnFinished {
-            key: None,
-            outcome: crate::notifications::Kind::Succeeded,
+    transcript.apply(text("early", Role::User));
+    transcript.apply(streamed("narration"));
+    transcript.apply(text("steer", Role::User));
+    // The provider repeating a message keeps the place it first had, even
+    // once the turn it steered has ended.
+    transcript.apply(Event::TurnSettled);
+    transcript.apply(text("steer", Role::User));
+    transcript.apply(Event::TurnStarted);
+    transcript.apply(text("answer", Role::Assistant));
+    // A delivery is not the reader's message.
+    transcript.apply(Event::Item(Item {
+        role: Role::User,
+        content: ItemContent::Delivery {
+            kind: crate::chat::DeliveryKind::Message,
+            from: "agent".into(),
+            sender: String::new(),
+            summary: String::new(),
+            body: "Report".into(),
         },
-    );
+        ..crate::chat::stopped_notice("delivery".into())
+    }));
+    transcript.apply(Event::TurnFinished {
+        key: None,
+        outcome: crate::notifications::Kind::Succeeded,
+    });
     // Codex reports the message that begins a turn after the turn.
-    apply(&mut state, &mut indices, Event::TurnStarted);
-    apply(&mut state, &mut indices, text("follow-up", Role::User));
-    apply(&mut state, &mut indices, text("reply", Role::Assistant));
-    apply(&mut state, &mut indices, Event::TurnSettled);
-    // Once the turn ended, a message begins the next.
-    apply(&mut state, &mut indices, text("after", Role::User));
-    for (id, expected) in [
-        ("prompt", false),
-        ("early", false),
-        ("narration", false),
-        ("steer", true),
-        ("answer", false),
-        ("delivery", false),
-        ("follow-up", false),
-        ("reply", false),
-        ("after", false),
-    ] {
-        assert_eq!(steered(&state, id), expected, "{id}");
-    }
+    transcript.apply(Event::TurnStarted);
+    transcript.apply(text("follow-up", Role::User));
+    transcript.apply(text("reply", Role::Assistant));
+    // The provider at rest has no turn under way, even unsettled.
+    transcript.apply(Event::Status {
+        busy: false,
+        detail: "Ready".into(),
+    });
+    transcript.apply(text("after", Role::User));
 
     // A turn found already running has been at work if the agent said or
     // did something after the message that began it.
-    apply(&mut state, &mut indices, Event::TurnAdopted);
-    apply(&mut state, &mut indices, text("adopted early", Role::User));
-    assert!(!steered(&state, "adopted early"));
-    apply(
-        &mut state,
-        &mut indices,
-        text("adopted work", Role::Assistant),
+    transcript.apply(Event::TurnAdopted);
+    transcript.apply(text("adopted early", Role::User));
+    transcript.apply(text("adopted work", Role::Assistant));
+    transcript.apply(Event::TurnSettled);
+    transcript.apply(Event::TurnAdopted);
+    transcript.apply(text("adopted steer", Role::User));
+    let expect = |placements: &[(&str, bool)]| -> Vec<(String, bool)> {
+        placements
+            .iter()
+            .map(|&(id, steered)| (id.to_owned(), steered))
+            .collect()
+    };
+    assert_eq!(
+        transcript.placed(),
+        expect(&[
+            ("prompt", false),
+            ("early", false),
+            ("steer", true),
+            ("delivery", false),
+            ("follow-up", false),
+            ("after", false),
+            ("adopted early", false),
+            ("adopted steer", true),
+        ])
     );
-    apply(&mut state, &mut indices, Event::TurnSettled);
-    apply(&mut state, &mut indices, Event::TurnAdopted);
-    apply(&mut state, &mut indices, text("adopted steer", Role::User));
-    assert!(steered(&state, "adopted steer"));
-
     // A cleared conversation has no turn at work.
-    apply(
-        &mut state,
-        &mut indices,
-        Event::Reset {
-            reason: "reset".into(),
-        },
-    );
-    apply(&mut state, &mut indices, text("fresh", Role::User));
-    assert!(!steered(&state, "fresh"));
+    transcript.apply(Event::Reset {
+        reason: "reset".into(),
+    });
+    transcript.apply(text("fresh", Role::User));
+    assert_eq!(transcript.placed(), expect(&[("fresh", false)]));
 }
 
 #[test]
