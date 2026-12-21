@@ -252,6 +252,9 @@ class SharedUnits(unittest.TestCase):
     def test_outputs_that_name_their_slot_are_not_shared(self):
         self.assert_compiles(self.slot("slot-0"), FIXTURE_LEAK="1")
         self.assert_compiles(self.slot("slot-1"), FIXTURE_LEAK="1")
+        rows = [json.loads(line) for line in (self.root / "unit-store/unit-store.jsonl").read_text().splitlines()]
+        self.assertEqual([(row["slot"], row["crate"], row["refused"]) for row in rows],
+                         [(slot, "kit", "libkit-0123.rmeta names the slot") for slot in ("slot-0", "slot-1")])
 
     def test_a_failed_compile_is_not_kept(self):
         slot = self.slot("slot-0")

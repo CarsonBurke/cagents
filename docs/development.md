@@ -1732,11 +1732,13 @@ files elsewhere needs `package_files` to name them.
 
 The store holds libraries, procedural macros, build scripts and whatever is only
 checked, test targets included. Test harnesses and other executables still link
-in each slot. Outputs mustn't name the slot, so rustc writes
-`/cagents-slot` where the slot's path would go, including in debug information
-and `CAGENTS_CHECKOUT_ROOT`; one that names the slot regardless, as through
-`env!("CARGO_MANIFEST_DIR")`, isn't kept. A slot asks for everything again once when it adopts the store, and
-after a command that turned the store off.
+in each slot. Outputs mustn't name the slot, so rustc writes `/cagents-slot`
+where the slot's path would go, including in debug information and
+`CAGENTS_CHECKOUT_ROOT`; one that names the slot regardless, as through
+`env!("CARGO_MANIFEST_DIR")`, isn't kept, and `unit-store.jsonl` there says
+which. Every crate above it then compiles in each slot too, so keep such paths
+out of library code. A slot asks for everything again once when it adopts the
+store, and after a command that turned the store off.
 
 | Setting | Default | Effect |
 | --- | --- | --- |

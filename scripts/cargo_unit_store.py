@@ -479,6 +479,7 @@ class Unit:
         entry = digest_of([inputs, sorted(tracked.items())])
         for name in self.outputs:
             if names(self.out / name, self.slot_bytes):
+                self.note({"refused": f"{name} names the slot"})
                 raise Unsupported(f"{name} names the slot")
         outputs = {name: [(self.out / name).stat().st_size, artifact_digest(self.out / name)]
                    for name in self.outputs}
@@ -515,11 +516,14 @@ class Unit:
     def journal(self, entry, outputs):
         """Note whether compiling again gave what the store would have."""
         kept, expected = self.expected
-        line = json.dumps({"time": int(time.time()), "slot": Path(self.slot).name, "crate": self.crate,
-                           "same_inputs": kept == entry,
-                           "same": {Path(name).suffix: outputs[name][1] == expected.get(name, [None, None])[1]
-                                    for name in outputs}}) + "\n"
+        self.note({"same_inputs": kept == entry,
+                   "same": {Path(name).suffix: outputs[name][1] == expected.get(name, [None, None])[1]
+                            for name in outputs}})
+
+    def note(self, what):
+        line = json.dumps({"time": int(time.time()), "slot": Path(self.slot).name, "crate": self.crate} | what) + "\n"
         path = self.store.parent / JOURNAL
+        path.parent.mkdir(exist_ok=True)
         if not path.exists() or path.stat().st_size < JOURNAL_BYTES:
             with path.open("a") as file:
                 file.write(line)
