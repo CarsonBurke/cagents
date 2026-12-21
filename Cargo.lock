@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "cagents"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-browser"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "ash",
  "base64 0.22.1",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-cli"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "base64 0.22.1",
  "cagents",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-dictate"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "base16ct",
  "clap",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-host"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "aes-gcm",
  "ashpd 0.13.13",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-ui"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "ceditor"
-version = "0.2.19"
+version = "0.2.20"
 dependencies = [
  "async-channel",
  "cagents",
