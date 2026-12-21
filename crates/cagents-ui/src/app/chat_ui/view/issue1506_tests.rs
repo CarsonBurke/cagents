@@ -1554,10 +1554,13 @@ fn task_reports_preview_short_and_huge_bodies_without_losing_outcome_or_exact_co
         assert!(!cached.source.provisional());
         assert_eq!(cached.source.retained_tail_capacity(), 0);
         let surface = report_surface(&runtime, "task-report");
+        // Its accessible name goes on to the start of the report, as the
+        // row does.
+        let start = super::super::coordination::message_preview(&body);
         assert!(
             surface
                 .accessible
-                .contains(&format!("Show delivery details: {shown_heading}")),
+                .contains(&format!("Show delivery details: {shown_heading}: {start}")),
             "{:?}",
             surface.accessible
         );

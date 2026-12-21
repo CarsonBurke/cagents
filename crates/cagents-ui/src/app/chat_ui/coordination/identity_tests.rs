@@ -1669,6 +1669,22 @@ fn only_a_launch_that_went_through_shows_what_came_back() {
             reply,
             "{status:?}: {output}"
         );
+        // The result is in, so the agent that gave it is not still starting.
+        if status == ToolStatus::Succeeded {
+            assert_eq!(row.state, {
+                RowStatus::plain("Finished", disclosure::Mark::Finished).quiet()
+            });
+        }
+        // Its card is as tall as the line that shows takes, before layout.
+        assert_eq!(
+            runtime.card_estimate(&item, Some(&coordinated)) - view::TIMELINE_ROW,
+            if reply.is_some() {
+                design::LINE_CAPTION
+            } else {
+                0.0
+            },
+            "{status:?}: {output}"
+        );
         if provider == Provider::Codex {
             let (tip, accessible) = row.described();
             let tip = tip.plain();
@@ -1679,4 +1695,66 @@ fn only_a_launch_that_went_through_shows_what_came_back() {
             );
         }
     }
+}
+
+/// #7787: a message's row that collected an answer shows its start beneath
+/// its words, as a launch's row shows a report.
+#[test]
+fn an_answered_messages_row_shows_the_start_of_its_answer() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let mut item = running_command("asked", "cagents ask peer 'ok?'");
+    let answered = "ab12  from session 95fcd1b9\n  Yes, it is ready.\n";
+    for (printed, reply) in [("", None), (answered, Some("Yes, it is ready."))] {
+        if let ItemContent::Command { status, output, .. } = &mut item.content {
+            *status = ToolStatus::Succeeded;
+            *output = printed.into();
+        }
+        let asked = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
+        let row = runtime
+            .step_rows(&item, &asked)
+            .next()
+            .and_then(|(_, row)| row)
+            .expect("a message is a row");
+        assert_eq!(
+            row.reply,
+            reply.map(|preview| Reply {
+                verb: "answered",
+                preview: preview.to_owned(),
+            })
+        );
+    }
+}
+
+/// An agent Codex couldn't start, and gave no reason for, says so where its
+/// row opens, rather than opening on nothing; what it would have run on is
+/// not said of an agent that never ran.
+#[test]
+fn a_launch_that_failed_without_a_reason_says_so() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::super::tests::subagent(
+        "thread-a",
+        ToolStatus::Failed,
+        Vec::new(),
+    )];
+    let item = chat::Item {
+        id: "spawn".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: "spawnAgent".into(),
+            input: String::new(),
+            output: r#"{"thread-a":{"status":"errored","model":"gpt-5.5"}}"#.into(),
+            status: ToolStatus::Failed,
+        },
+        started_at: None,
+        at: None,
+    };
+    let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Codex));
+    let row = runtime
+        .step_rows(&item, &coordinated)
+        .next()
+        .and_then(|(_, row)| row)
+        .expect("a launch is a row");
+    assert_eq!(row.verb, "Couldn't start");
+    assert_eq!(row.state.told(), NO_REASON);
+    assert_eq!(row.runs_on, "");
 }

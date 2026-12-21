@@ -1642,10 +1642,12 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
                 Some("errored" | "failed" | "notFound" | "systemError")
             )
         })
-        .filter_map(|state| state["message"].as_str().map(str::trim))
+        // One line, as a failure's reason is, however many agents failed.
+        .filter_map(|state| state["message"].as_str())
+        .map(|said| said.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|said| !said.is_empty())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("; ");
     Some(Coordination {
         kind,
         outcome: Outcome {
@@ -3041,7 +3043,7 @@ mod tests {
         // map for a reader, as why the call failed; a wait collects it as
         // the agent's last words instead.
         let errored =
-            r#"{"thread-a":{"status":{"type":"errored"},"message":"Model quota exceeded"}}"#;
+            r#"{"thread-a":{"status":{"type":"errored"},"message":"Model quota\n exceeded"}}"#;
         for (name, said) in [
             ("spawnAgent", Some("Model quota exceeded")),
             ("sendMessage", Some("Model quota exceeded")),
@@ -3057,6 +3059,16 @@ mod tests {
                 .outcome
                 .agent_error,
             None
+        );
+        let both = r#"{"thread-a":{"status":"errored","message":"Model quota exceeded"},"thread-b":{"status":"notFound","message":"No such agent"}}"#;
+        assert_eq!(
+            native(Provider::Codex, "call", "closeAgent", "", both)
+                .unwrap()
+                .outcome
+                .agent_error
+                .as_deref(),
+            Some("Model quota exceeded; No such agent"),
+            "several agents' reasons are one line"
         );
         // An output that is no such map, as an error's words, is for a
         // reader, and no other provider's output is a state map.

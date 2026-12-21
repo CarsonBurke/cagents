@@ -10568,6 +10568,17 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
                 listed.to_owned(),
             )])));
         }
+        // The launch's row is up before the report lands, and shows it as it
+        // does.
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = items[..3].to_vec();
+            snapshot.subagents = vec![agent.clone()];
+        });
+        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+        assert!(
+            !visible_text(&app, card).contains(&RESULT.to_owned()),
+            "{provider:?}"
+        );
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.items = items.into_iter().collect();
             snapshot.subagents = vec![agent];

@@ -1399,6 +1399,9 @@ fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
 /// Why a step whose output went elsewhere is not known to have worked.
 const HIDDEN: &str = "Its output was hidden, so nothing shows whether it went through.";
 
+/// Why an agent didn't start, where its launch gave no reason.
+const NO_REASON: &str = "No reason was given.";
+
 /// Why a later invocation of a command that stopped early did nothing.
 const NOT_REACHED: &str = "The command ended before it ran this.";
 
@@ -1450,8 +1453,12 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
     let mut parts: Vec<String> = Vec::new();
     if reading.cli {
         parts.push("cagents agent".to_owned());
+    } else if let [agent] = spawn.agents.as_slice()
+        && !agent.kind.trim().is_empty()
+    {
+        parts.push(reasoning::one_line(&agent.kind).into_owned());
     }
-    parts.extend(runs_on(reading, spawn, observed_model));
+    parts.extend(runs_on(spawn, observed_model));
     if reading.cli {
         match (&spawn.placement, &spawn.channel) {
             // A channel is known here only by its ID, which is no name to
@@ -1475,17 +1482,12 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
 }
 
 /// What the agent a launch started runs on, as the launch reported it: its
-/// type, provider, model and effort, which its row's open detail says
-/// beside how it went. Only what was reported, as native children do not
-/// inherit the parent's model merely because they share a provider.
-fn runs_on(reading: &Coordination, spawn: &Spawn, observed_model: Option<&str>) -> Vec<String> {
+/// provider, model and effort, which its row's open detail says beside how
+/// it went. Its type is the row's to say ([`AgentType`]). Only what was
+/// reported, as native children do not inherit the parent's model merely
+/// because they share a provider.
+fn runs_on(spawn: &Spawn, observed_model: Option<&str>) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
-    if let [agent] = spawn.agents.as_slice()
-        && !reading.cli
-        && !agent.kind.trim().is_empty()
-    {
-        parts.push(reasoning::one_line(&agent.kind).into_owned());
-    }
     if !spawn.provider.is_empty() {
         parts.push(spawn.provider.clone());
     }
@@ -1749,8 +1751,8 @@ struct Row {
     agent_type: Option<AgentType>,
     /// The whole of it, for the tooltip.
     full: String,
-    /// What a launch reported about the agent it started, as its type,
-    /// model and effort, which the open detail gives beside how it went.
+    /// What the agent a launch started runs on, as its model and effort,
+    /// which the open detail gives beside how it went.
     runs_on: String,
     /// The start of what came back, which the closed row shows beneath its
     /// words: see [`Runtime::reply`].
@@ -3107,7 +3109,6 @@ impl Runtime {
         if !details.is_empty() {
             full.push(details);
         }
-        let runs_on = runs_on(reading, spawn, observed_model).join(" · ");
         let background = self.background_state(step);
         let run = reading.outcome.run.as_ref();
         // A launch refused before its agent did anything, such as one past
@@ -3122,6 +3123,12 @@ impl Runtime {
             ToolStatus::Failed => listed.is_some_and(|agent| agent.items.is_empty()),
             ToolStatus::Denied => listed.is_none_or(|agent| agent.items.is_empty()),
             _ => false,
+        };
+        // An agent that never started runs on nothing.
+        let runs_on = if unstarted {
+            String::new()
+        } else {
+            runs_on(spawn, observed_model).join(" · ")
         };
         // The agent's glyph leads whatever its state, which the trailing
         // mark tells, once.
@@ -3146,9 +3153,13 @@ impl Runtime {
                     quiet: false,
                     ..BackgroundState::Denied.status()
                 },
-                // The verb says it: the agent never started.
+                // The verb says it: the agent never started. The detail
+                // says why, or that nothing does, rather than open empty.
                 ToolStatus::Failed if unstarted => RowStatus {
-                    detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
+                    detail: Some(match failure(reading, output) {
+                        "" => NO_REASON.to_owned(),
+                        why => why.to_owned(),
+                    }),
                     ..RowStatus::error("")
                 },
                 ToolStatus::Failed => RowStatus {
@@ -3162,10 +3173,14 @@ impl Runtime {
                     Some(run) => run_status(run),
                     None => RowStatus::plain("Launch accepted", disclosure::Mark::Pending),
                 },
-                _ => run.map_or_else(
-                    || RowStatus::plain("Finished", disclosure::Mark::Finished).quiet(),
-                    run_status,
-                ),
+                // A provider's own agent has no state in its result: the
+                // call that waited on it has ended, and so has the agent.
+                _ => run
+                    .filter(|run| reading.cli || run.state.is_some())
+                    .map_or_else(
+                        || RowStatus::plain("Finished", disclosure::Mark::Finished).quiet(),
+                        run_status,
+                    ),
             },
         };
         let open = if reading.cli {
@@ -3646,17 +3661,51 @@ impl Runtime {
             Kind::Message(_) => "answered",
             Kind::Plan(_) | Kind::Artifact(_) | Kind::Act(_) => return None,
         };
-        let preview = match self.step_report(item, step) {
-            Some((_, reported)) => reported.message_preview.clone()?,
-            None if !succeeded => return None,
-            None => one_line_of(
-                [&step.plain.result]
-                    .into_iter()
-                    .chain(step.plain.answers.last())
-                    .find(|said| !said.is_empty())?,
-            ),
-        };
+        let preview = one_line_of(self.replied(item, step, succeeded)?);
         (!preview.is_empty()).then_some(Reply { verb, preview })
+    }
+
+    /// The words [`Self::reply`] previews.
+    fn replied<'s>(
+        &'s self,
+        item: &chat::Item,
+        step: &'s Step,
+        succeeded: bool,
+    ) -> Option<&'s str> {
+        match self.step_report(item, step) {
+            Some((_, reported)) => reported.message_preview.as_deref(),
+            None if !succeeded => None,
+            None => [&step.plain.result]
+                .into_iter()
+                .chain(step.plain.answers.last())
+                .map(String::as_str)
+                .find(|said| !said.trim().is_empty()),
+        }
+    }
+
+    /// How tall `item`'s card is before it is laid out: a row for each step
+    /// its command took, and the line beneath each closed one that shows
+    /// what came back.
+    pub(super) fn card_estimate(
+        &self,
+        item: &chat::Item,
+        coordinated: Option<&Coordinated>,
+    ) -> f32 {
+        let Some(coordinated) = coordinated else {
+            return view::TIMELINE_ROW;
+        };
+        coordinated
+            .steps()
+            .iter()
+            .map(|step| {
+                let replied = matches!(step.reading.kind, Kind::Spawn(_) | Kind::Message(_))
+                    && !self.step_open(item, step.place)
+                    && self
+                        .replied(item, step, reported(item, step).0 == ToolStatus::Succeeded)
+                        .is_some();
+                view::TIMELINE_ROW + if replied { design::LINE_CAPTION } else { 0.0 }
+            })
+            .sum()
     }
 
     /// What the agent `item` started reported when it ended, which came

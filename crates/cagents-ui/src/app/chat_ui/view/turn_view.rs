@@ -392,13 +392,10 @@ impl Runtime {
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => TIMELINE_ROW,
-                // A card draws a row for each step its command took.
-                (TurnPart::Card(_), Some(_)) => {
-                    let rows = cached
-                        .and_then(|cached| cached.coordination.as_deref())
-                        .map_or(1, Coordinated::rows);
-                    rows as f32 * TIMELINE_ROW
-                }
+                (TurnPart::Card(_), Some(item)) => self.card_estimate(
+                    item,
+                    cached.and_then(|cached| cached.coordination.as_deref()),
+                ),
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
                 // A flat turn draws every visible row directly; a grouped
                 // strip starts at its single summary line.
@@ -1256,15 +1253,15 @@ impl Runtime {
                         let id = item.id.clone();
                         // A card draws a row for each step its command
                         // took, whether a message run or a mixed card.
-                        let lines = cached
+                        let card = cached
                             .coordination
                             .as_deref()
-                            .filter(|coordinated| turn.messages || coordinated.is_card())
-                            .map_or(1, Coordinated::rows);
+                            .filter(|coordinated| turn.messages || coordinated.is_card());
+                        let lines = card.map_or(1, Coordinated::rows);
                         let mut row = virtualized::Row::once(
                             key,
                             revision,
-                            lines as f32 * (TIMELINE_ROW + step::GAP_XS),
+                            self.card_estimate(item, card) + lines as f32 * step::GAP_XS,
                             Some(scroll::item_id(&id)),
                             // The air above each row, so the strip's
                             // rows keep the pitch of the rows around
@@ -2726,9 +2723,21 @@ impl Runtime {
             .then(|| self.subagent(sender))
             .flatten()
             .and_then(|agent| agent_elapsed(agent, &self.shared_source_clock));
-        let named = match elapsed.as_ref().and_then(disclosure::Elapsed::static_text) {
-            Some(elapsed) => format!("{heading} · {elapsed}"),
+        // The row's name says what the row shows, the start of what was
+        // said too.
+        let previewed = match &headline {
+            disclosure::Headline::Line { text, kept } if text != kept => {
+                cached.message_preview.as_deref()
+            }
+            _ => None,
+        };
+        let told = match previewed {
+            Some(preview) => format!("{heading}: {preview}"),
             None => heading.clone(),
+        };
+        let named = match elapsed.as_ref().and_then(disclosure::Elapsed::static_text) {
+            Some(elapsed) => format!("{told} · {elapsed}"),
+            None => told,
         };
         let trailing = disclosure::Trailing {
             detail,
