@@ -374,6 +374,8 @@ impl Claude {
                 stream_events,
                 retracted,
                 retracted_order,
+                delivered_peer_sources,
+                delivered_peer_source_order,
                 tools,
                 tool_bodies,
                 visible_task_rows,
@@ -487,7 +489,7 @@ impl Claude {
         }
     }
 
-    pub(super) fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
+    pub(super) fn receive_frame(&mut self, mut frame: Value) -> Result<Step, String> {
         let mut step = Step::default();
         let kind = string(&frame, "type");
         let parent = frame["parent_tool_use_id"]
@@ -978,7 +980,22 @@ impl Claude {
                             .get(id)
                             .is_some_and(|submission| submission.deferred.is_some())
                     });
-                if !awaiting_delivery {
+                let supersedes_peer = frame["uuid"]
+                    .as_str()
+                    .and_then(|id| self.delivered_peer_sources.get(id))
+                    .is_some_and(|attachment| {
+                        frame["supersedes"].as_array().is_some_and(|ids| {
+                            ids.iter()
+                                .any(|id| id.as_str() == Some(attachment.as_str()))
+                        })
+                    });
+                let duplicate_peer = string(&frame, "type") == "user"
+                    && !supersedes_peer
+                    && frame["uuid"]
+                        .as_str()
+                        .is_some_and(|id| self.delivered_peer_sources.contains_key(id))
+                    && !delivery(&frame).is_empty();
+                if !awaiting_delivery && !duplicate_peer {
                     if actual_user_prompt(&frame)
                         && frame["parent_tool_use_id"]
                             .as_str()
@@ -997,6 +1014,25 @@ impl Claude {
                         && string(&frame, "teamName").is_empty()
                         && !model_only(&frame)
                         && !(frame["type"] == "user" && stop_record(&frame["message"]))
+                        && let Some(id) = frame["uuid"].as_str()
+                        && !self.retracted.contains(id)
+                    {
+                        self.turn_carriers.observe(id);
+                    }
+                }
+            }
+            "attachment" if has_queued_peer_delivery(&frame) => {
+                let duplicate = queued_peer_source(&frame).is_some_and(|source| {
+                    self.carrier_items.contains_key(source)
+                        || self.retracted.contains(source)
+                        || self.delivered_peer_sources.contains_key(source)
+                });
+                if !duplicate && promote_queued_peer_attachment(&mut frame) {
+                    self.message(&frame, &mut step)?;
+                    if string(&frame, "parent_tool_use_id").is_empty()
+                        && frame["isReplay"] != true
+                        && frame["isSidechain"] != true
+                        && string(&frame, "teamName").is_empty()
                         && let Some(id) = frame["uuid"].as_str()
                         && !self.retracted.contains(id)
                     {

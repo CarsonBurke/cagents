@@ -1123,7 +1123,14 @@ impl Claude {
             if self.retracted.contains(carrier) {
                 continue;
             }
-            let Some(items) = self.carrier_items.get(carrier) else {
+            let resolved = if self.carrier_items.contains_key(carrier) {
+                carrier.to_owned()
+            } else if let Some(attachment) = self.delivered_peer_sources.remove(carrier) {
+                self.delivered_peer_source_order
+                    .retain(|source| source != carrier);
+                self.remember_retracted(carrier);
+                attachment
+            } else {
                 // A retraction is presentation fidelity, not correctness: a carrier that
                 // aged out of the correlation window must never end the conversation.
                 step.events.push(Event::Error {
@@ -1133,7 +1140,17 @@ impl Claude {
                 self.remember_retracted(carrier);
                 continue;
             };
-            if let Some(parent) = self.carrier_parent.get(carrier) {
+            let Some(items) = self.carrier_items.get(&resolved) else {
+                // A retraction is presentation fidelity, not correctness: a carrier that
+                // aged out of the correlation window must never end the conversation.
+                step.events.push(Event::Error {
+                    message: "Claude retracted a message outside the retained correlation window; its original text stays displayed until the session is reloaded".into(),
+                    fatal: false,
+                });
+                self.remember_retracted(&resolved);
+                continue;
+            };
+            if let Some(parent) = self.carrier_parent.get(&resolved) {
                 child_ids
                     .entry(parent.clone())
                     .or_default()
@@ -1141,7 +1158,11 @@ impl Claude {
             } else {
                 ids.extend(items.iter().cloned());
             }
-            self.remember_retracted(carrier);
+            self.delivered_peer_sources
+                .retain(|_, attachment| attachment != &resolved);
+            self.delivered_peer_source_order
+                .retain(|source| self.delivered_peer_sources.contains_key(source));
+            self.remember_retracted(&resolved);
         }
         // A held stop notice that Claude Code took back must not be drawn
         // later.
@@ -1290,6 +1311,24 @@ impl Claude {
         while self.retracted_order.len() > 2048 {
             if let Some(old) = self.retracted_order.pop_front() {
                 self.retracted.remove(&old);
+            }
+        }
+    }
+
+    /// Remember the queue entry UUID of a promoted peer `queued_command`
+    /// attachment mapped to its attachment carrier UUID so a matching `user`
+    /// carrier cannot emit a second delivery and retractions resolve cleanly.
+    pub(super) fn remember_delivered_peer_source(&mut self, source: &str, carrier: &str) {
+        if self
+            .delivered_peer_sources
+            .insert(source.into(), carrier.into())
+            .is_none()
+        {
+            self.delivered_peer_source_order.push_back(source.into());
+        }
+        while self.delivered_peer_source_order.len() > 2048 {
+            if let Some(old) = self.delivered_peer_source_order.pop_front() {
+                self.delivered_peer_sources.remove(&old);
             }
         }
     }
