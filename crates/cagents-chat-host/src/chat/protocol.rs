@@ -83,6 +83,8 @@ pub fn prune_saved_transcripts<G>(
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";
+/// The name of the step that replaces a conversation's context with a summary.
+pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
 
 /// What a failed call says when the model named a tool its harness doesn't
 /// have, in place of the harness's reply to the model. Nothing ran, and the
