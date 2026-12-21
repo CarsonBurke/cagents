@@ -51,35 +51,22 @@ async fn show_validated_file_in_file_manager(
     use ashpd::desktop::open_uri::{OpenDirOptions, OpenURIProxy};
     use cagents::transcript_location::Unavailable;
 
+    // Only reaching the portal is timed. Its answer to the request can wait
+    // on the person, who may take any time over the application chooser.
     let portal = tokio::time::timeout(DESKTOP_ANSWERS_WITHIN, OpenURIProxy::new())
         .await
         .map_err(|_| Unavailable::DesktopUnavailable)?
         .map_err(|_| Unavailable::DesktopUnavailable)?;
-    folder_shown(async {
-        portal
-            .open_directory(None, file, OpenDirOptions::default())
-            .await?
-            .response()
-    })
-    .await
-}
-
-/// Settles a folder request from the portal's `answer`.
-///
-/// Without a file manager to show the folder, the portal asks which
-/// application should open it. Closing that is the person's answer, not an
-/// unavailable desktop, and neither is taking a while over it: the request is
-/// left with the portal, so the reveal never waits on the person.
-#[cfg(target_os = "linux")]
-async fn folder_shown(
-    answer: impl Future<Output = Result<(), ashpd::Error>>,
-) -> Result<(), cagents::transcript_location::Unavailable> {
-    match tokio::time::timeout(DESKTOP_ANSWERS_WITHIN, answer).await {
-        Err(_) => Ok(()),
-        Ok(Err(error)) if dismissed(&error) => Ok(()),
-        Ok(answer) => {
-            answer.map_err(|_| cagents::transcript_location::Unavailable::DesktopUnavailable)
-        }
+    let request = portal
+        .open_directory(None, file, OpenDirOptions::default())
+        .await
+        .map_err(|_| Unavailable::DesktopUnavailable)?;
+    match request.response() {
+        // Without a file manager to show the folder, the portal asks which
+        // application should open it. Closing that is the person's answer,
+        // not an unavailable desktop.
+        Err(error) if dismissed(&error) => Ok(()),
+        result => result.map_err(|_| Unavailable::DesktopUnavailable),
     }
 }
 
@@ -756,27 +743,6 @@ mod tests {
         let outcome = fallback_from_portal(&url, failed, opener()).await.unwrap();
         assert_eq!(outcome, Opened::WithApplication);
         assert!(marker.exists());
-    }
-
-    /// Neither closing the portal's chooser nor leaving it open says the
-    /// desktop can't show a folder. A chooser that failed does.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn a_folder_request_waits_on_no_one_and_reports_only_failures() {
-        use ashpd::{Error, desktop::ResponseError};
-        use cagents::transcript_location::Unavailable;
-
-        let answered = |answer| folder_shown(std::future::ready(answer));
-        assert_eq!(answered(Ok(())).await, Ok(()));
-        assert_eq!(
-            answered(Err(Error::Response(ResponseError::Cancelled))).await,
-            Ok(())
-        );
-        assert_eq!(
-            answered(Err(Error::Response(ResponseError::Other))).await,
-            Err(Unavailable::DesktopUnavailable)
-        );
-        assert_eq!(folder_shown(std::future::pending()).await, Ok(()));
     }
 
     /// Local items never reach the portal, which refuses `file:` URIs: a
