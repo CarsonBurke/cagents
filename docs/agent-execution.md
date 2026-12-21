@@ -119,7 +119,7 @@ confirmation is accepted, refresh the preview and confirm again. An update with
 **When idle** waits for background work to finish. A subagent waiting on its own
 background work, such as a dev server it started, may never finish, and its
 conversation keeps reading as working until it does, so the preview names it:
-stop it from its tab, or choose **Interrupt**, which previews which background
+stop it from the inspector's Agents section, or choose **Interrupt**, which previews which background
 tasks will stop. Automatic
 cleanup of an automation's agent is refused for the same reason, naming the
 subagent. New affected
