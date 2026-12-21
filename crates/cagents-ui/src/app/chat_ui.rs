@@ -47,6 +47,10 @@ pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
 }
 
 pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
+/// Why a Codex CLI running on its own in a terminal can't switch to chat, and
+/// what the person can do instead. The daemon gives the same reason when
+/// such a switch reaches it.
+pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex, close this tab, and open the conversation from Resume conversation.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
@@ -4721,6 +4725,24 @@ fn observed_launch(session: &TerminalSession) -> Option<LaunchRecipe> {
         .as_deref()
         .and_then(crate::model::agent_recovery::observed_launch_from_hint)
         .or_else(|| Provider::from_program(&session.launch.program).map(|_| session.launch.clone()))
+}
+
+/// Whether this Codex terminal is a CLI view of a thread the daemon serves,
+/// the only kind of running Codex terminal that can switch to native chat.
+///
+/// cagents starts every such view, a chat returned to its terminal or an
+/// agent run in one, attached to the thread's server with `--remote`. Codex
+/// started any other way runs its conversation inside its own process, which
+/// native chat can't join, and the daemon doesn't guess which conversation
+/// that is.
+pub(super) fn codex_cli_view(terminal: &TerminalSession, session: &chat::Session) -> bool {
+    let remote = |recipe: &LaunchRecipe| {
+        recipe
+            .arguments
+            .iter()
+            .any(|argument| argument == "--remote" || argument.starts_with("--remote="))
+    };
+    remote(&terminal.launch) || remote(&session.launch.recipe)
 }
 
 /// Whether switching this chat to the native view must leave its source PTY running.

@@ -30165,8 +30165,14 @@ fn a_message_naming_several_skills_is_sent_as_one_message() {
     );
 }
 
-/// A focused terminal whose Codex is running, as Switch finds it.
+/// A focused terminal whose Codex is running as the CLI view of a served
+/// thread, as Switch finds it.
 fn live_codex_terminal_app() -> (Cagents, CardId) {
+    live_codex_app(&["resume", KNOWN_THREAD, "--remote", "unix://"])
+}
+
+/// A focused terminal running Codex with `arguments`.
+fn live_codex_app(arguments: &[&str]) -> (Cagents, CardId) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let mut card = crate::app::tests::terminal_card_state();
     let id = card.id;
@@ -30174,6 +30180,7 @@ fn live_codex_terminal_app() -> (Cagents, CardId) {
         unreachable!()
     };
     terminal.launch.program = "codex".into();
+    terminal.launch.arguments = arguments.iter().map(|&argument| argument.into()).collect();
     terminal.continuity = TerminalContinuity::Live {
         host_session_id: crate::model::HostSessionId::new("host"),
         boot_id: crate::model::BootId::new("boot"),
@@ -30186,6 +30193,54 @@ fn live_codex_terminal_app() -> (Cagents, CardId) {
     });
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     (app, id)
+}
+
+/// #7759: Codex run in a terminal on its own keeps its conversation inside
+/// its process, so the switch can't work. It was offered anyway and failed
+/// in internal terms. Now it stays in view, unavailable, saying in plain
+/// words how to continue the conversation in chat; nothing is asked of the
+/// daemon. A CLI view of a served thread still switches, in either spelling
+/// of `--remote`, and so does a stopped Codex terminal, into a new chat.
+#[test]
+fn a_codex_running_on_its_own_says_how_to_continue_in_chat() {
+    for arguments in [&[][..], &["resume", KNOWN_THREAD], &["--model", "gpt-5"]] {
+        let (mut app, id) = live_codex_app(arguments);
+        assert!(app.chat_switch_available(id), "the switch stays in view");
+        assert!(!app.chat_switch_ready(id));
+        assert_eq!(
+            app.chat_switch_blocker(id).as_deref(),
+            Some(CODEX_TERMINAL_KEEPS_CONVERSATION)
+        );
+        let before = app.card_state(id).unwrap().clone();
+        let _ = app.update(Message::ChatUi(Action::Switch(id)));
+        assert!(
+            !app.chat_start_pending(id),
+            "nothing is asked of the daemon"
+        );
+        assert_eq!(app.card_state(id).unwrap(), &before);
+        assert_eq!(errors(&app), [CODEX_TERMINAL_KEEPS_CONVERSATION]);
+
+        let card = app.card_state_mut(id).unwrap();
+        let CardKind::Terminal(terminal) = &mut card.kind else {
+            unreachable!()
+        };
+        terminal.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: terminal.launch.clone(),
+            last_exit: None,
+        };
+        assert_eq!(
+            app.chat_switch_blocker(id),
+            None,
+            "a stopped Codex opens a new chat"
+        );
+    }
+    for remote in [
+        &["--remote", "unix://"][..],
+        &["--remote=unix:///run/codex.sock"],
+    ] {
+        let (app, id) = live_codex_app(remote);
+        assert_eq!(app.chat_switch_blocker(id), None);
+    }
 }
 
 #[test]
