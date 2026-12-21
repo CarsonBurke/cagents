@@ -4173,6 +4173,10 @@ pub(super) struct Runtime {
     draft_permission: DraftPermissionPreview,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
+    /// The remembered model and effort this unchosen draft would start on, if
+    /// its account listed the model. Kept so that a list that arrives later,
+    /// or the account it came from, brings the choice back.
+    unlisted_preference: Option<(Provider, String, Option<String>)>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether

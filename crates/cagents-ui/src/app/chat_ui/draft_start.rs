@@ -2262,13 +2262,14 @@ impl Cagents {
         target: Target,
         error: Option<String>,
     ) -> Task<Message> {
-        let Some(provider) = self
+        let Some(launch) = self
             .chat_card_runtime_mut(target)
-            .map(|runtime| runtime.session.launch.provider)
+            .map(|runtime| runtime.session.launch.clone())
         else {
             return Task::none();
         };
-        let mut snapshot = self.chat_draft_snapshot(provider);
+        let provider = launch.provider;
+        let mut snapshot = self.chat_draft_snapshot(provider, &launch.recipe);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
