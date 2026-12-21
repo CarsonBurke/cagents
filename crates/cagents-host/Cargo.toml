@@ -77,7 +77,7 @@ url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { workspace = true, features = ["tokio", "wayland"] }
+ashpd = { workspace = true, features = ["tokio", "notification"] }
 
 [dev-dependencies]
 cagents-terminal-client = { path = "../cagents-terminal-client", features = ["host", "test-support"] }

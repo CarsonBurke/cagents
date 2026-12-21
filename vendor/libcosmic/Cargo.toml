@@ -105,13 +105,18 @@ winit_debug = ["winit", "debug"]
 winit_tokio = ["winit", "tokio"]
 winit_wgpu = ["winit", "wgpu"]
 # Enables XDG portal integrations
-xdg-portal = ["ashpd"]
+xdg-portal = [
+    "dep:ashpd",
+    "ashpd/settings",
+    "ashpd/file_chooser",
+    "ashpd/documents",
+]
 qr_code = ["iced/qr_code"]
 markdown = ["iced/markdown"]
 highlighter = ["iced/highlighter"]
 async-std = [
     "dep:async-std",
-    "ashpd?/async-std",
+    "ashpd?/async-io",
     "rfd?/async-std",
     "zbus?/async-io",
     "iced/async-std",
@@ -173,7 +178,7 @@ cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-c
 cosmic-config = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", features = ["dbus"] }
 cosmic-settings-daemon = { git = "https://github.com/pop-os/dbus-settings-bindings" }
 zbus = { version = "5.15", default-features = false }
-ashpd = { version = "0.12.3", default-features = false, optional = true }
+ashpd = { version = "0.13.13", default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 freedesktop-icons = { package = "cosmic-freedesktop-icons", git = "https://github.com/pop-os/freedesktop-icons" }

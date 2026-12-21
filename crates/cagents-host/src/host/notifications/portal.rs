@@ -38,7 +38,7 @@ const OPEN_ACTION: &str = "open-notification";
 const SIGNAL_OPEN_ACTION: &str = "open";
 
 pub(super) struct Portal {
-    proxy: NotificationProxy<'static>,
+    proxy: NotificationProxy,
     listener: tokio::task::JoinHandle<()>,
 }
 

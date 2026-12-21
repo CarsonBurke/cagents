@@ -9,7 +9,8 @@ and scalable bundled icons required by build.rs on non-Unix/macOS targets.
 Sibling packages and the iced workspace are not vendored here. Their original
 path dependencies point to the exact same pinned Git revision. Inherited registry
 dependencies are expanded from the upstream workspace with their original version
-and default-feature settings. Package features are unchanged.
+and default-feature settings. Package features are unchanged apart from the
+ashpd portal features under "Desktop portals through ashpd 0.13".
 
 The button event helper now checks IdEq against its own widget ID before handling
 or capturing native accessibility actions. Upstream ignored this ID and captured
@@ -180,3 +181,19 @@ its text took the surface's ink. In a light theme that drew the window
 controls blue beside the application's neutral toolbar icons. A focused header
 now gives its icons the same ink as its text; an unfocused one still mutes
 both, and the controls' own hover fill is unchanged.
+
+# Desktop portals through ashpd 0.13
+
+The portals use ashpd 0.13, which takes randomness from `getrandom` 0.4 rather
+than `rand` 0.9, so the UI builds one ashpd, shared with its widgets, and no
+second `rand` generation. This backports the ashpd part of upstream commit
+20641d68fe70353ec75a37799046b4b7982b206a ("chore: remove `async-std`
+feature"): the `xdg-portal` feature now names the ashpd portals it uses
+(`settings`, `file_chooser` and `documents`), since ashpd 0.13 gates each
+portal behind its own feature, and the document portal's file transfer passes
+its options structs. Naming `dep:ashpd` also retires the implicit `ashpd`
+feature, which nothing here enables. ashpd 0.13 returns its own URI type for
+chosen files, so the file chooser parses each into a `url::Url` when the
+response arrives, and a single-file or folder dialog that returns no selection
+reads as cancelled rather than panicking in `url()`. The `async-std` feature,
+which upstream removes, maps to ashpd's renamed `async-io` runtime.
