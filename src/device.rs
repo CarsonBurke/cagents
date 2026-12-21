@@ -1090,6 +1090,22 @@ impl RemoteHandshake {
         }
     }
 
+    /// The saved device ID, consulting the saved configuration if this process
+    /// started before another process bound the profile.
+    pub fn refresh_expected_id(&self) -> Result<Option<DeviceId>, IdentityError> {
+        match &self.0 {
+            Owner::Entry { context, binding } => {
+                binding.refresh_expected(&context.device).map_err(|source| {
+                    IdentityError::Configuration {
+                        name: context.device.name.clone(),
+                        source,
+                    }
+                })
+            }
+            Owner::Unowned => Err(IdentityError::Unowned),
+        }
+    }
+
     /// Refuse a bridge no registry entry owns before anything is written to
     /// it, so the hello's proof and resume cursors never reach it.
     pub fn admit(&self) -> Result<(), IdentityError> {
@@ -1119,6 +1135,24 @@ pub fn remote_handshake(stream: &UnixStream) -> Option<RemoteHandshake> {
     };
     let binding = context.binding.as_ref()?;
     Some(RemoteHandshake(Owner::Entry { context, binding }))
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn register_test_bridge(
+    configuration: PathBuf,
+    name: &str,
+    directory: PathBuf,
+) -> io::Result<DeviceEndpoint> {
+    let endpoint = REGISTRY.connect_saved_from(configuration, name)?;
+    if let Some(context) = endpoint.0 {
+        context
+            .directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(directory);
+    }
+    Ok(endpoint)
 }
 
 /// Whether `stream` connects through a device bridge, whichever device owns

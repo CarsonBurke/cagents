@@ -1,3 +1,4 @@
+mod device_identity_tests;
 mod explicit_authority_tests;
 mod input_rejection_tests;
 

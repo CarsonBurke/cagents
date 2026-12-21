@@ -1606,11 +1606,26 @@ impl SpawnIntent {
         // Runtime continuity, transcript location and resume hints can evolve.
         current.same_terminal(&self.session)
     }
+
+    fn request(&self, initially_visible: bool) -> ClientRequest {
+        let mut options = self.options.clone();
+        options.initially_visible = initially_visible;
+        let session = self.session.clone();
+        match &self.retry_source {
+            Some(capture) => ClientRequest::SpawnTerminalRetry {
+                capture: Box::new(capture.clone()),
+                session,
+                options,
+            },
+            None => ClientRequest::Spawn { session, options },
+        }
+    }
 }
 
 #[derive(Debug)]
 enum PendingRequest {
     Attach,
+    AttachOrSpawn,
     Spawn,
     Snapshot,
     Acknowledge,
@@ -1776,6 +1791,7 @@ fn client_loop(
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     let mut carried = None;
     let mut reconnect_started = None;
+    let mut verified_device_identity = false;
     let connection = ConnectionContext {
         socket,
         terminal_id,
@@ -1790,10 +1806,15 @@ fn client_loop(
         if stop.is_requested() {
             break;
         }
-        let end = serve_connection(&connection, &mut carried, || {
-            reconnect_started = None;
-            reconnect_delay = INITIAL_RECONNECT_DELAY;
-        });
+        let end = serve_connection(
+            &connection,
+            &mut carried,
+            &mut verified_device_identity,
+            || {
+                reconnect_started = None;
+                reconnect_delay = INITIAL_RECONNECT_DELAY;
+            },
+        );
         published.invalidate_activity();
         let _ = published.observe_agent_activity(&events, None);
         match end {
@@ -2059,6 +2080,7 @@ fn publish_attached_terminal(
 fn serve_connection(
     context: &ConnectionContext<'_>,
     carried: &mut Option<ClientCommand>,
+    verified_device_identity: &mut bool,
     mut did_attach: impl FnMut(),
 ) -> ConnectionEnd {
     let ConnectionContext {
@@ -2098,25 +2120,6 @@ fn serve_connection(
     };
     #[cfg(feature = "ui")]
     let health_request = cagents::daemon_health::begin();
-    let connect_id = 1;
-    let connect = ClientEnvelope {
-        version: PROTOCOL_VERSION,
-        request_id: connect_id,
-        proof: None,
-        request: ClientRequest::Connect {
-            expected_host: published.proof(),
-            // These connections confirm only after their separate source check.
-            resume: if intent.requires_checked_attachment() {
-                Vec::new()
-            } else {
-                vec![ResumeCursor {
-                    terminal_id,
-                    generation: published.snapshot_cursor(),
-                    event_sequence: published.event_sequence.load(Ordering::Acquire),
-                }]
-            },
-        },
-    };
     let remote = cagents::device::remote_handshake(&stream);
     if let Some(Err(error)) = remote.as_ref().map(|remote| remote.admit()) {
         return reject_handshake(
@@ -2130,6 +2133,40 @@ fn serve_connection(
             ),
         );
     }
+    let expected_host = published.proof();
+    let (expected_device, defer_resume) = match remote.as_ref() {
+        Some(remote) if !*verified_device_identity => match remote.refresh_expected_id() {
+            Ok(Some(id)) => (Some(id), true),
+            Ok(None) => (None, false),
+            // Keep resume behind identity verification if configuration cannot
+            // prove the profile is still unbound; `remote.verify` reports the
+            // configuration error on Connected without preparing a resume.
+            Err(_) => (None, true),
+        },
+        Some(remote) => (remote.expected_id(), false),
+        None => (None, false),
+    };
+    let connect_id = 1;
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: connect_id,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host,
+            // Checked attachments confirm after their source check; initial
+            // attachments on a bound device verify identity first so a
+            // pre-identity daemon cannot prepare a resume before refusal.
+            resume: if intent.requires_checked_attachment() || defer_resume {
+                Vec::new()
+            } else {
+                vec![ResumeCursor {
+                    terminal_id,
+                    generation: published.snapshot_cursor(),
+                    event_sequence: published.event_sequence.load(Ordering::Acquire),
+                }]
+            },
+        },
+    };
     let mut offer = Capabilities::default();
     if matches!(intent, ConnectionIntent::AttachRecovered { .. }) {
         offer = offer.with(AttachCheckedTerminal::CAPABILITY);
@@ -2141,8 +2178,7 @@ fn serve_connection(
     let connect_result = if offer == Capabilities::default() {
         write_frame(&mut writer, &connect)
     } else {
-        let expected = remote.as_ref().and_then(|remote| remote.expected_id());
-        write_frame(&mut writer, &offer.with_device_id(connect, expected))
+        write_frame(&mut writer, &offer.with_device_id(connect, expected_device))
     };
     if connect_result.is_err() {
         return ConnectionEnd::Retry;
@@ -2216,6 +2252,9 @@ fn serve_connection(
                         false,
                     ))
                 } else if published.pin_proof(proof) {
+                    if remote.is_some() && device_id.is_some() {
+                        *verified_device_identity = true;
+                    }
                     None
                 } else {
                     Some(ProtocolError::new(
@@ -2267,6 +2306,18 @@ fn serve_connection(
                         ProtocolError::new(
                             ProtocolErrorCode::InvalidRequest,
                             "Daemon resumed a terminal before its source was checked",
+                            false,
+                        ),
+                    );
+                }
+                if defer_resume && !resumed.is_empty() {
+                    return reject_handshake(
+                        events,
+                        published,
+                        stop,
+                        ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            "Daemon resumed a terminal before its device identity was verified",
                             false,
                         ),
                     );
@@ -2515,6 +2566,7 @@ fn serve_connection(
         return ConnectionEnd::Stop;
     }
 
+    let mut awaiting_spawn_probe = false;
     if !attached {
         let (kind, request) = match intent {
             ConnectionIntent::AuthorizedSpawn { .. } if authorized_existing => (
@@ -2536,19 +2588,19 @@ fn serve_connection(
             ConnectionIntent::AttachRecovered { .. } => {
                 unreachable!("checked attachment already completed")
             }
-            ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
-                let mut options = spawn.options.clone();
-                options.initially_visible = published.is_visible();
-                let session = spawn.session.clone();
-                let request = match &spawn.retry_source {
-                    Some(capture) => ClientRequest::SpawnTerminalRetry {
-                        capture: Box::new(capture.clone()),
-                        session,
-                        options,
+            ConnectionIntent::Spawn(_) if defer_resume => {
+                awaiting_spawn_probe = true;
+                (
+                    PendingRequest::AttachOrSpawn,
+                    ClientRequest::Attach {
+                        terminal_id,
+                        after_generation: published.snapshot_cursor(),
+                        after_event_sequence: published.event_sequence.load(Ordering::Acquire),
                     },
-                    None => ClientRequest::Spawn { session, options },
-                };
-                (PendingRequest::Spawn, request)
+                )
+            }
+            ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
+                (PendingRequest::Spawn, spawn.request(published.is_visible()))
             }
         };
         if send_request(
@@ -2578,17 +2630,18 @@ fn serve_connection(
     let mut provisional_frames = VecDeque::new();
     let mut provisional_bytes = 0_usize;
     loop {
-        // Exact attachment wakes its waiter, which may immediately stop this
-        // explicit caller. Do not restore presentation after that stop.
-        if presentation_restore_pending
-            && intent.requires_checked_attachment()
-            && stop.is_requested()
-        {
+        // Exact attachment or a deferred attach probe wakes its waiter, which
+        // may immediately stop this handle. Do not restore presentation after
+        // stop has been requested.
+        if stop.is_requested() {
             published.clear_current_attachment();
             connection.close();
             return ConnectionEnd::Stop;
         }
-        if presentation_restore_pending && (!intent.requires_checked_attachment() || attached) {
+        if presentation_restore_pending
+            && !awaiting_spawn_probe
+            && (!intent.requires_checked_attachment() || attached)
+        {
             if send_request(
                 connection.writer(),
                 &proof,
@@ -2629,7 +2682,9 @@ fn serve_connection(
         while pending.len() < MAX_IN_FLIGHT_REQUESTS && provisional_frames.is_empty() {
             // An explicit caller also waits for the exact source reply before
             // consuming queued input: inventory may change before Attach.
-            if intent.requires_checked_attachment() && !attached {
+            // A deferred attach-or-spawn probe waits until the terminal is
+            // attached or Spawn has been issued.
+            if (intent.requires_checked_attachment() && !attached) || awaiting_spawn_probe {
                 break;
             }
             if stop.is_requested() {
@@ -2718,6 +2773,7 @@ fn serve_connection(
             ClientWork::Server(provisional_frames.pop_front().unwrap())
         } else if pending.len() < MAX_IN_FLIGHT_REQUESTS
             && !(intent.requires_checked_attachment() && !attached)
+            && !awaiting_spawn_probe
         {
             wait_for_client_work(stop, commands, connection.incoming(), published)
         } else {
@@ -2754,7 +2810,9 @@ fn serve_connection(
         if envelope.proof != proof {
             return ConnectionEnd::Retry;
         }
-        if (intent.requires_checked_attachment() || matches!(intent, ConnectionIntent::Observe))
+        if (intent.requires_checked_attachment()
+            || awaiting_spawn_probe
+            || matches!(intent, ConnectionIntent::Observe))
             && !attached
             && envelope.request_id.is_none()
             && matches!(
@@ -2821,9 +2879,11 @@ fn serve_connection(
                     });
                 }
                 match (kind, response) {
-                    (PendingRequest::Attach, ServerResponse::Attached { terminal })
-                        if terminal.session.id == terminal_id =>
-                    {
+                    (
+                        PendingRequest::Attach | PendingRequest::AttachOrSpawn,
+                        ServerResponse::Attached { terminal },
+                    ) if terminal.session.id == terminal_id => {
+                        awaiting_spawn_probe = false;
                         if let ConnectionIntent::AuthorizedSpawn { spawn, .. } = intent
                             && !spawn.matches_source(&terminal.session)
                         {
@@ -3002,6 +3062,34 @@ fn serve_connection(
                     };
                 };
                 let request = pending.remove(&request_id);
+                if matches!(request, Some(PendingRequest::AttachOrSpawn))
+                    && error.code == ProtocolErrorCode::TerminalNotFound
+                {
+                    awaiting_spawn_probe = false;
+                    provisional_frames.clear();
+                    provisional_bytes = 0;
+                    if stop.is_requested() {
+                        published.clear_current_attachment();
+                        connection.close();
+                        return ConnectionEnd::Stop;
+                    }
+                    let ConnectionIntent::Spawn(spawn) = intent else {
+                        unreachable!("only Spawn intents probe attachment before spawning");
+                    };
+                    if send_request(
+                        connection.writer(),
+                        &proof,
+                        &mut next_request_id,
+                        &mut pending,
+                        PendingRequest::Spawn,
+                        spawn.request(published.is_visible()),
+                    )
+                    .is_err()
+                    {
+                        return ConnectionEnd::Retry;
+                    }
+                    continue;
+                }
                 // An older compatible daemon only recognizes this request on
                 // native chat. Refusal of the optional attention operation
                 // does not indicate a broken PTY attachment.
@@ -3037,7 +3125,8 @@ fn serve_connection(
                 };
                 let mut attachment_failed = false;
                 let operation = match request {
-                    Some(PendingRequest::Attach) => {
+                    Some(PendingRequest::Attach | PendingRequest::AttachOrSpawn) => {
+                        awaiting_spawn_probe = false;
                         attachment_failed = true;
                         published.mark_detached();
                         "attach hosted terminal"
