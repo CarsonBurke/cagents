@@ -1,9 +1,8 @@
 #!/bin/bash
 # Two Claude conversations that worked to a to-do list, reopened, for native
-# evidence of which plan a reopened conversation pins and of reading a step
-# the card cuts short. Offline: the synthetic provider replays
-# plan-reopen-scene/frames.jsonl, Claude Code 2.1.325's task calls as
-# plan-card-scene records them, with one step far too long for two lines.
+# evidence of which plan a reopened conversation pins. Offline: the synthetic
+# provider replays plan-reopen-scene/frames.jsonl, Claude Code 2.1.325's task
+# calls as plan-card-scene records them.
 #
 # Run on the build host with CAGENTS_EVIDENCE_TASK naming a native-evidence
 # task. `prepare` writes both conversations in a session; a new session that
@@ -28,8 +27,6 @@
 # Shots, with the side's prefix as native-evidence does:
 #
 #   reopen-last-turn     Invoice rounding, reopened
-#   reopen-hover-fits    the pointer resting on a step that fits its lines
-#   reopen-hover-cut     the pointer resting on the step cut at two lines
 #   reopen-earlier-turn  Export cleanup, reopened
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
@@ -55,14 +52,6 @@ esac
 }
 
 log() { printf '== %s %s %s\n' "$(date +%T)" "$scene" "$*"; }
-
-# The centre of the last text run on screen matching the extended regular
-# expression $1, as X,Y.
-find_text() {
-    { evidence drive observe 2>/dev/null || :; } | { grep -E -- "$1" || :; } | tail -1 |
-        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
-        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
-}
 
 shot() {
     evidence drive hover 1,1 >/dev/null
@@ -132,24 +121,6 @@ evidence drive wait 'Fix the invoice rounding drift' --timeout 30 >/dev/null 2>&
     log 'Invoice rounding did not open'
 sleep 3
 shot last-turn
-at=$(find_text 'tax export still matches')
-if [ -n "$at" ]; then
-    evidence drive hover "$at" >/dev/null
-    sleep 2
-    evidence shot reopen-hover-fits >/dev/null && log 'shot hover-fits'
-else
-    log 'the step that fits was not found'
-fi
-evidence drive hover 1,1 >/dev/null
-sleep 1
-at=$(find_text 'Round once at the invoice total')
-if [ -n "$at" ]; then
-    evidence drive hover "$at" >/dev/null
-    sleep 2
-    evidence shot reopen-hover-cut >/dev/null && log 'shot hover-cut'
-else
-    log 'the cut step was not found'
-fi
 open_channel 'Export cleanup'
 evidence drive wait 'Does the export need its own rounding' --timeout 30 >/dev/null 2>&1 ||
     log 'Export cleanup did not open'
