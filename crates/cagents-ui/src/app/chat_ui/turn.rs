@@ -1291,11 +1291,13 @@ pub(super) fn group<'c, T: Borrow<Item>>(
 /// exists, which is when the reader has moved on from it, and only when there
 /// is more than a single row to fold: a group's line alone already says as
 /// much as the fold's would. Work still under way never folds, nor work
-/// waiting on the background, nor, while the agent works, unanswered work
-/// its newest message followed: a message sent before the answer steers the
-/// work in progress rather than leaving it behind. What other agents send, such as
-/// a helper's report, opens a group but not an exchange: the agent goes on
-/// with the work it is part of, and folds with it.
+/// waiting on the background, nor, while the agent works, work its newest
+/// message followed that had no answer yet or went on after the agent's
+/// last words: a message sent then steers the work in progress rather than
+/// leaving it behind. What other agents send, such as a helper's report,
+/// opens a group but not an exchange: the agent goes on with the work it is
+/// part of, which folds with it up to the answer; what came after the answer
+/// stays in view.
 fn fold_exchanges<'c, T: Borrow<Item>>(
     turns: &mut [Turn],
     items: &[T],
@@ -1327,9 +1329,10 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         let answer = shown
             .and_then(|shown| exchange[answering].prose.get(shown))
             .filter(|placed| placed.slot == Slot::Prose);
-        // Unanswered work the newest message followed, while the agent
-        // works, is work that message steered rather than left behind.
-        if answer.is_none() && Some(pair[1]) == newest {
+        // While the agent works, the work the newest message followed may be
+        // what it steered rather than left behind: unanswered, or still going
+        // after the agent's last words. It stays open until the agent is done.
+        if Some(pair[1]) == newest && (answer.is_none() || answering + 1 < exchange.len()) {
             continue;
         }
         let folded = &exchange[..=answering];
@@ -1414,7 +1417,8 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
 /// The answer is the agent's last words to the reader: the prose of the
 /// last group that has any, from its first words. What came after them,
 /// such as one more command, or a helper's report and the work it led to,
-/// stays in view, so the fold never takes the answer with it. Without any
+/// stays in view, so the fold never takes the answer with it; the line's
+/// time runs to those words, as the work it counts ends there. Without any
 /// words, as where the reader stopped the work before it said anything,
 /// what the harness said at the end, such as that the turn was stopped,
 /// stays.

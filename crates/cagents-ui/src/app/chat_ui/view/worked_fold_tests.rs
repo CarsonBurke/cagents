@@ -65,6 +65,19 @@ fn narrates(id: &str, words: &str, at: u64) -> chat::Item {
     )
 }
 
+fn thinks(id: &str, words: &str, at: u64) -> chat::Item {
+    stamped(
+        id,
+        chat::Role::Assistant,
+        ItemContent::Text {
+            text: words.into(),
+            thinking: true,
+            phase: chat::Phase::Final,
+        },
+        at,
+    )
+}
+
 fn asked(id: &str, words: &str, at: u64) -> chat::Item {
     text(id, chat::Role::User, words, at)
 }
@@ -270,6 +283,18 @@ fn an_answer_followed_by_one_more_command_stays_in_view() {
     items.push(asked("p2", "Thanks", 70_000));
     let (runtime, _handle) = prepared_runtime_for_test(&items);
     assert_eq!(rows(&runtime), ["p1", "worked", "a1", "c4", "p2"]);
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        worked_line(line),
+        "Worked for 1m 5s · Ran 3 commands",
+        "to the answer, counting the work before it"
+    );
 }
 
 #[test]
@@ -513,6 +538,57 @@ fn a_message_sent_while_the_agent_works_does_not_fold_its_work() {
     // Once the agent is done, it was a turn of its own like any other.
     let (runtime, _handle) = prepared_runtime_for_test(&items);
     assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn a_message_sent_after_narration_does_not_fold_the_work_still_going() {
+    // Claude's narration reads as words to the reader; work went on after
+    // the last of them when the reader steered.
+    let mut items = exchange();
+    items.truncate(6);
+    items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(command("c4", chat::ToolStatus::Succeeded, 22_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "n2", "c3", "p2", "c4"]);
+}
+
+#[test]
+fn a_stop_after_a_failure_in_another_group_is_still_said() {
+    let items = vec![
+        asked("p1", "Fix the flaky test", 0),
+        narrates("n1", "Checking the timers.", 1_000),
+        command("c1", chat::ToolStatus::Succeeded, 2_000),
+        command("c2", chat::ToolStatus::Failed, 3_000),
+        thinks("t1", "The retry is the problem.", 4_000),
+        narrates("n2", "Trying a barrier.", 5_000),
+        command("c3", chat::ToolStatus::Stopped, 20_000),
+        asked("p2", "Try another way", 30_000),
+    ];
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    let groups = runtime
+        .turns
+        .iter()
+        .take_while(|turn| turn.fold.is_some())
+        .count();
+    assert!(
+        groups >= 2,
+        "the failure and the stop are in groups of their own"
+    );
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(line.glyph(), Some(disclosure::Status::PartlyFailed));
+    assert!(
+        worked_line(line).ends_with("· 1 failed · stopped"),
+        "{}",
+        worked_line(line)
+    );
 }
 
 #[test]
