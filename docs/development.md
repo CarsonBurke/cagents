@@ -1080,10 +1080,25 @@ The `transcript` lane checks the chat pane's rendering leaves with
 uses that same narrow check after running the selected tests.
 
 The sentinel also runs the
-`check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks with
-`--lib --bins`. These cross-check the Apple Silicon libraries and executables
-using the same persistent worktree cache. A compile failure or workspace
-warning in any of those lanes is reported on the same issue.
+`check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks twice.
+The `macos-cli`, `macos-host` and `macos-ui` lanes pass `--lib --bins`, which
+cross-checks the Apple Silicon libraries and executables as they ship. The
+`macos-cli-tests`, `macos-host-tests` and `macos-ui-tests` lanes pass
+`--all-targets`. Nothing here can link or run those tests, but no other lane
+compiles a test target for Darwin. Only these lanes catch test code under
+`cfg(target_os = "macos")` (#8729), or a test with no platform gate that uses a
+test-support item gated to Linux (#8498). Test targets turn on their
+dev-dependencies' features, such as the shared library's `test-support`, for
+the whole invocation, so the first check is still needed: it catches a warning
+in code that only those features use. All six use the same persistent worktree
+cache, and a compile failure or workspace warning in any of them is reported on
+the same issue. A `-tests` lane failure alone doesn't keep the commit from
+counting as compiled, so the Linux test pass, native evidence builds and the
+release prebuild still run. When a compile error stops both a `-tests` lane
+and its shipped lane, the issue shows their shared diagnostics once and only
+the shipped lane is bisected; a shipped lane that only warns doesn't hide the
+`-tests` lane's own error. A Darwin lane is bisected only from a passing commit that ran it, so
+a lane the sentinel adds is not bisected until a commit passes it.
 After them an `isolation` lane runs the
 commit's `scripts/check-lane-isolation`, which compiles nothing; it fails like a lane and is bisected like one,
 but a commit that fails only it still compiled, so it is built for evidence and
@@ -1097,7 +1112,10 @@ warnings do not count. The lane tasks apply the same rule with the same code,
 `scripts/cargo_warnings.py`, so the rule an author checks a branch against is
 the one main is held to. Its logs hold Cargo's rendered diagnostics, and
 `logs/SHA-LANE-warnings.log` the counted warnings, each once; for a lane that
-compiled, the issue shows those rather than the log's tail.
+compiled, the issue shows those rather than the log's tail. The failing lanes
+share one budget for those tails, at most 5,000 characters each, so the body
+stays under GitHub's limit when many lanes fail together; room a short tail
+doesn't use goes to the longer ones.
 
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour

@@ -252,19 +252,12 @@ with open({str(self.prunes)!r}, 'a') as out:
     def recorded(self):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
-    def test_macos_checks_report_a_compile_failure_and_bisect_from_a_verified_baseline(self):
-        self.tick()
-        # The saved baseline comes from before macOS checks were enabled.
-        state_path = self.state / "state.json"
-        state = json.loads(state_path.read_text())
-        self.assertEqual(state["last_good"], self.first)
-        self.assertFalse(state.get("last_good_macos"))
-        state.pop("last_good_macos", None)
-        state_path.write_text(json.dumps(state))
-
+    def enable_macos(self):
+        """Commits the Darwin check tasks and stubs them: a lane fails or warns
+        while the checked commit has a broken- or warning- file named for it.
+        Returns a tick that runs them."""
         (self.origin / "scripts/check-macos").touch()
         self.commit("macOS tasks available")
-        broken = self.commit("Apple Silicon compile failure", broken="macos-ui")
         mise = self.bin / "mise"
         mise.write_text('''#!/usr/bin/python3
 import json, os, subprocess, sys
@@ -274,10 +267,12 @@ task = sys.argv[4]
 assert task in (
     'check:macos:cli', 'check:macos:host', 'check:macos:ui'
 ), sys.argv
-assert sys.argv[5:] == ['--', '--lib', '--bins', '--message-format', 'json'], sys.argv
+targets = sys.argv[5:]
+assert targets in (['--', '--lib', '--bins', '--message-format', 'json'],
+                   ['--', '--all-targets', '--message-format', 'json']), sys.argv
 assert Path.cwd() == Path(os.environ['SENTINEL_WORKTREE'])
 sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-lane = task.removeprefix('check:').replace(':', '-')
+lane = task.removeprefix('check:').replace(':', '-') + ('-tests' if '--all-targets' in targets else '')
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps([sha, lane, sys.argv[1:], os.environ.get('CAGENTS_BUILD_REMOTE')]) + '\\n')
 if Path('broken-' + lane).exists():
@@ -297,34 +292,206 @@ if Path('warning-' + lane).exists():
                 self.now += 120
                 self.tick()
 
+        return tick
+
+    def test_macos_checks_report_a_test_compile_failure_and_bisect_from_a_verified_baseline(self):
+        self.tick()
+        # A state from before the sentinel named its Darwin lanes says only
+        # that all of them ran: the three shipped lanes, not the test lanes.
+        state_path = self.state / "state.json"
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["last_good"], self.first)
+        self.assertFalse(state.get("last_good_macos"))
+        state["last_good_macos"] = True
+        state_path.write_text(json.dumps(state))
+
+        tick = self.enable_macos()
+        (self.origin / "broken-macos-ui-tests").touch()
+        broken = self.commit("Apple Silicon compile failure", broken="macos-ui")
         tick()
         macos = [entry for entry in self.recorded() if entry[0] == broken and entry[1].startswith("macos-")]
         self.assertEqual([(lane, remote) for _, lane, _, remote in macos],
-                         [("macos-cli", "fw16"), ("macos-host", "fw16"), ("macos-ui", "fw16")])
+                         [(lane, "fw16") for lane in ("macos-cli", "macos-host", "macos-ui", "macos-cli-tests",
+                                                      "macos-host-tests", "macos-ui-tests")])
         body = (self.state / "issue.md").read_text()
         self.assertIn("macos-ui: exit 101", body)
+        self.assertIn("macos-ui-tests: exit 101", body)
         self.assertIn("Apple Silicon type error", body)
         self.assertTrue(any(entry[:4] == ["issue", "create", "--title", sentinel.TITLE]
                             for entry in self.recorded()))
-        self.assertFalse(any(entry[:2] == ["issue", "comment"] for entry in self.recorded()))
+        # Only the lane the baseline passed is bisected.
+        comments = [entry[4] for entry in self.recorded() if entry[:2] == ["issue", "comment"]]
+        self.assertEqual(len(comments), 1)
+        self.assertIn(f"- `{broken}` (Apple Silicon compile failure): macos-ui\n", comments[0])
+        self.assertNotIn("macos-ui-tests", comments[0])
         self.assertEqual(json.loads(state_path.read_text())["compiled"], self.first)
 
         (self.origin / "broken-macos-ui").unlink()
+        (self.origin / "broken-macos-ui-tests").unlink()
         fixed = self.commit("restore macOS compatibility")
         tick()
         state = json.loads(state_path.read_text())
         self.assertEqual(state["last_good"], fixed)
-        self.assertTrue(state["last_good_macos"])
+        self.assertEqual(state["last_good_macos"], list(sentinel.MACOS_CHECKS))
         self.commit("compatible merge")
-        regression = self.commit("warn on macOS", warning="macos-ui")
+        regression = self.commit("warn on macOS", warning="macos-ui-tests")
         self.commit("later merge")
         tick()
         body = (self.state / "issue.md").read_text()
-        self.assertIn("macos-ui: exit 0, 1 warning", body)
+        self.assertIn("macos-ui-tests: exit 0, 1 warning", body)
         self.assertIn("unused on Apple Silicon", body)
         self.assertTrue(any(entry[:3] == ["issue", "comment", "42"]
-                            and f"- `{regression}` (warn on macOS): macos-ui" in entry[4]
+                            and f"- `{regression}` (warn on macOS): macos-ui-tests" in entry[4]
                             for entry in self.recorded()))
+
+        # Darwin test code alone holds back nothing that waits for a compiled
+        # commit, though the commit still fails.
+        (self.origin / "warning-macos-ui-tests").unlink()
+        test_only = self.commit("break a macOS test", broken="macos-host-tests")
+        tick()
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["checked"], test_only)
+        self.assertEqual(state["compiled"], test_only)
+        self.assertNotEqual(state["last_good"], test_only)
+        self.assertIn("macos-host-tests: exit 101", (self.state / "issue.md").read_text())
+
+    def test_a_shipped_darwin_break_is_shown_and_bisected_once_for_both_its_lanes(self):
+        self.tick()
+        tick = self.enable_macos()
+        tick()
+        state_path = self.state / "state.json"
+        self.assertEqual(json.loads(state_path.read_text())["last_good_macos"], list(sentinel.MACOS_CHECKS))
+        compatible = self.commit("compatible merge")
+        (self.origin / "broken-macos-cli-tests").touch()
+        broken = self.commit("break shipped macOS code", broken="macos-cli")
+        self.commit("later merge")
+        tick()
+        body = (self.state / "issue.md").read_text()
+        self.assertIn("macos-cli diagnostics (tail", body)
+        self.assertIn("\nmacos-cli-tests fails with macos-cli; complete log on fw16 at `", body)
+        self.assertNotIn("macos-cli-tests diagnostics", body)
+        # The search checks the shipped lane alone.
+        searched = [entry[1] for entry in self.recorded()
+                    if entry[0] in (compatible, broken) and entry[1].startswith("macos-")]
+        self.assertEqual(searched, ["macos-cli", "macos-cli"])
+        comments = [entry[4] for entry in self.recorded() if entry[:2] == ["issue", "comment"]]
+        self.assertEqual(len(comments), 1)
+        self.assertIn(f"- `{broken}` (break shipped macOS code): macos-cli\n", comments[0])
+        self.assertIn("Not searched apart from the shipped lane that also fails: macos-cli-tests.", comments[0])
+
+    def test_a_tests_lane_break_beside_a_shipped_warning_is_bisected_on_its_own(self):
+        self.tick()
+        tick = self.enable_macos()
+        tick()
+        compatible = self.commit("compatible merge")
+        (self.origin / "warning-macos-cli").touch()
+        broken = self.commit("warn and break a macOS test", broken="macos-cli-tests")
+        self.commit("later merge")
+        tick()
+        searched = [entry[1] for entry in self.recorded()
+                    if entry[0] in (compatible, broken) and entry[1].startswith("macos-")]
+        self.assertEqual(sorted(searched), ["macos-cli", "macos-cli", "macos-cli-tests", "macos-cli-tests"])
+        comments = [entry[4] for entry in self.recorded() if entry[:2] == ["issue", "comment"]]
+        self.assertEqual(len(comments), 1)
+        self.assertIn(f"- `{broken}` (warn and break a macOS test): macos-cli, macos-cli-tests\n", comments[0])
+        self.assertNotIn("Not searched apart", comments[0])
+
+    def test_a_non_rust_commit_inherits_only_the_darwin_lanes_its_baseline_passed(self):
+        self.tick()
+        state_path = self.state / "state.json"
+        notes = self.origin / "docs/notes.md"
+        notes.parent.mkdir(parents=True, exist_ok=True)
+        shipped = ["macos-cli", "macos-host", "macos-ui"]
+        for saved, inherited in ((True, shipped), (["macos-cli", "macos-cli-tests"], ["macos-cli", "macos-cli-tests"]),
+                                 (None, [])):
+            with self.subTest(saved=saved):
+                state = json.loads(state_path.read_text())
+                if saved is None:
+                    state.pop("last_good_macos", None)
+                else:
+                    state["last_good_macos"] = saved
+                state_path.write_text(json.dumps(state))
+                notes.write_text(f"{saved}\n")
+                docs = self.commit(f"docs after {saved}")
+                self.now += 120
+                with patch.object(sentinel, "check_commit", side_effect=AssertionError("should skip Rust checks")):
+                    self.tick()
+                state = json.loads(state_path.read_text())
+                self.assertEqual(state["last_good"], docs)
+                self.assertEqual(state["last_good_macos"], inherited)
+
+    def report_body(self, statuses, logs, warnings=None):
+        """The issue body report writes for the first commit, given each
+        lane's status and its log (or warnings log, for a lane that warned)."""
+        directory = self.state / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in directory.iterdir():
+            name.unlink()
+        for name, text in logs.items():
+            (directory / f"{self.first}-{name}.log").write_text(text)
+        bodies = []
+
+        def github(path, state, *args):
+            if args[:2] == ("issue", "list"):
+                return "[]"
+            if args[:2] == ("issue", "create"):
+                bodies.append(Path(args[args.index("--body-file") + 1]).read_text())
+                return "https://github.com/o/r/issues/42"
+            return ""
+
+        state = {"github_repository": "o/r",
+                 "pending": {"sha": self.first, "lanes": statuses, "warnings": warnings or {}}}
+        with patch.object(sentinel, "github", github):
+            sentinel.report(self.origin, self.state, state)
+        body, = bodies
+        return body
+
+    @staticmethod
+    def shown_tail(body, lane):
+        return body.split(f"\n{lane} diagnostics (tail", 1)[1].split("```text\n", 1)[1].split("\n```\n", 1)[0]
+
+    def test_an_issue_body_with_every_lane_failing_stays_under_githubs_limit(self):
+        long = {lane: f"error: {lane} ```fenced```\n" * 2000 for lane in sentinel.CHECKS}
+        shipped_pass = {lane: 0 if lane in sentinel.MACOS_TEST_LANES.values() else 101 for lane in sentinel.CHECKS}
+        for statuses in (dict.fromkeys(sentinel.CHECKS, 101), shipped_pass):
+            with self.subTest(failing=[lane for lane, status in statuses.items() if status]):
+                body = self.report_body(statuses, long)
+                self.assertLessEqual(len(body), sentinel.ISSUE_BODY_LIMIT)
+                for lane, status in statuses.items():
+                    if not status:
+                        self.assertNotIn(f"\n{lane} diagnostics", body)
+                    elif statuses.get(sentinel.MACOS_TEST_LANES.get(lane)):
+                        self.assertIn(f"\n{lane} fails with {sentinel.MACOS_TEST_LANES[lane]}; complete log", body)
+                        self.assertNotIn(f"\n{lane} diagnostics", body)
+                    else:
+                        # Every other failing lane shows part of its own log.
+                        self.assertIn(f"error: {lane} '''fenced'''", self.shown_tail(body, lane))
+                self.assertNotIn("```fenced", body)
+
+        # Short logs leave the room they don't use to the long ones.
+        failing = dict.fromkeys(sentinel.CHECKS, 101)
+        shown = [lane for lane in sentinel.CHECKS if lane not in sentinel.MACOS_TEST_LANES]
+        short = shown[:len(shown) // 2]
+        logs = {lane: f"error: {lane}\n" if lane in short else long[lane] for lane in sentinel.CHECKS}
+        body = self.report_body(failing, logs)
+        self.assertLessEqual(len(body), sentinel.ISSUE_BODY_LIMIT)
+        even = sentinel.ISSUE_BODY_LIMIT // len(shown)
+        for lane in shown:
+            tail = self.shown_tail(body, lane)
+            if lane in short:
+                self.assertEqual(tail, f"error: {lane}\n")
+            else:
+                self.assertGreater(len(tail), even)
+                self.assertEqual(len(tail), sentinel.DIAGNOSTICS_TAIL)
+
+    def test_a_tests_lane_break_beside_a_shipped_warning_is_shown_on_its_own(self):
+        statuses = {"macos-cli": 0, "macos-cli-tests": 101}
+        body = self.report_body(statuses, {"macos-cli-warnings": "warning: unused on Apple Silicon\n",
+                                           "macos-cli-tests": "error: Apple Silicon test error\n"},
+                                warnings={"macos-cli": 1})
+        self.assertNotIn("fails with", body)
+        self.assertIn("warning: unused on Apple Silicon", self.shown_tail(body, "macos-cli"))
+        self.assertIn("error: Apple Silicon test error", self.shown_tail(body, "macos-cli-tests"))
 
     def test_every_lane_of_the_newest_commit_without_noop_rebuilds(self):
         self.tick()

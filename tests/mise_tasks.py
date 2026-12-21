@@ -432,10 +432,16 @@ class Behavior(unittest.TestCase):
         self.assertEqual(statuses, dict.fromkeys(sentinel.MACOS_CHECKS, 0))
         self.assertEqual(warnings, statuses)
         calls = self.calls()
-        self.assertEqual(len(calls), 3)
-        for call in calls:
+        self.assertEqual(len(calls), len(sentinel.MACOS_CHECKS))
+        for call, (task, targets) in zip(calls, sentinel.MACOS_CHECKS.values()):
             self.assertEqual(call[:4], ["cargo-gate", "clippy", "--target", "aarch64-apple-darwin"])
-            self.assertEqual(call[-4:], ["--lib", "--bins", "--message-format", "json"])
+            # The task's own package selection, then the lane's targets.
+            lane = load()["vars"][task.removeprefix("check:macos:")].split()
+            self.assertEqual(call[-len(lane) - len(targets) - 2:],
+                             [*lane, *targets, "--message-format", "json"])
+        # Both the shipped and the all-target checks of each lane.
+        self.assertEqual(sorted(call[-3] for call in calls),
+                         ["--all-targets"] * 3 + ["--bins"] * 3)
 
     def test_a_failure_keeps_its_exit_status(self):
         result = self.mise_run("check:cli", status=7)
