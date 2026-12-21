@@ -1331,6 +1331,7 @@ impl Runtime {
                 None => Some(self.expanded.stamp()),
             },
             opened: self.opened.stamp(),
+            kept_previews: self.kept_previews.stamp(),
             tool_groups_expanded: self.tool_groups_expanded,
             failures: self.failure_ui.exposure(),
             queued: self

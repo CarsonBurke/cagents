@@ -1759,6 +1759,7 @@ impl Runtime {
             asked_after: HashSet::new(),
             asked: HashSet::new(),
             opened: Revised::default(),
+            kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
             composer: text_editor::Content::new(),
@@ -1890,6 +1891,7 @@ impl Runtime {
         self.find_disclosure = find::Disclosure::default();
         self.child_find_disclosure.clear();
         self.opened = Revised::default();
+        self.kept_previews = Revised::default();
         self.expanded = Revised::default();
         self.colliding_row_ids.clear();
         self.parent_cache_keys.clear();
@@ -1947,6 +1949,7 @@ impl Runtime {
         let turns = self.transcript_turns(&self.snapshot);
         carry_step_disclosures(
             &mut self.opened,
+            &mut self.kept_previews,
             &mut self.find_disclosure,
             &self.turns,
             &self.snapshot.items,
@@ -1976,6 +1979,7 @@ impl Runtime {
         self.reports = reports;
         self.turns = turns.into();
         reconcile_disclosure(&mut self.opened, &self.turns);
+        reconcile_disclosure(&mut self.kept_previews, &self.turns);
         if shown && self.selected_subagent.is_none() && self.visible.load(Ordering::Relaxed) {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
@@ -3081,10 +3085,13 @@ impl Runtime {
     }
 
     /// A row the reader opened among the live group's newest rows stays in
-    /// view when the agent moves on from that work: the group opens on it
-    /// rather than folding back to its line and taking the row with it. A
-    /// group the reader made a choice about keeps that choice, and where every
-    /// group opens by the setting, there was no preview to keep.
+    /// view when the agent moves on from that work: the group keeps the
+    /// preview it showed, the same rows beneath the line counting those it
+    /// leaves out, rather than folding back to its line and taking the row
+    /// with it. Opening every earlier step instead would push the row the
+    /// reader is reading down the page by all of them (#8723). A group the
+    /// reader made a choice about keeps that choice, and where every group
+    /// opens by the setting, there was no preview to keep.
     ///
     /// Reads the installed grouping and snapshot as `next`'s predecessors, so
     /// it runs before either is replaced.
@@ -3121,10 +3128,11 @@ impl Runtime {
                         .iter()
                         .any(|row| self.owns_row(row, item))
             });
-        if read {
-            let key = was.key.clone();
-            self.find_disclosure
-                .inherit_turn(&key, true, &mut self.opened);
+        // The window the preview showed, whether or not find has the group
+        // open over it for now; one already kept stays as it is.
+        if read && !self.kept_previews.contains_key(&was.key) {
+            let earlier = self.preview_earlier(was);
+            self.kept_previews.edit().insert(was.key.clone(), earlier);
         }
     }
 
@@ -3225,10 +3233,12 @@ impl Runtime {
         revised::Stamp,
         revised::Stamp,
         revised::Stamp,
+        revised::Stamp,
     ) {
         (
             self.expanded.stamp(),
             self.opened.stamp(),
+            self.kept_previews.stamp(),
             self.edits_unfolded.stamp(),
             self.unfolded.stamp(),
             self.row_expansions.stamp(),

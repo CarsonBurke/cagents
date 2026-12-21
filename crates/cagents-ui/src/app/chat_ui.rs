@@ -1953,7 +1953,7 @@ pub(super) fn format_duration(millis: u64) -> String {
 }
 
 /// Remember reader choices across bounded history pages without retaining transcript bodies.
-fn reconcile_disclosure(opened: &mut Revised<HashMap<String, bool>>, turns: &[turn::Turn]) {
+fn reconcile_disclosure<V>(opened: &mut Revised<HashMap<String, V>>, turns: &[turn::Turn]) {
     if opened.len() > 4096 {
         // A fold's choice is kept beside its groups'.
         let keys: HashSet<&str> = turns
@@ -1971,8 +1971,11 @@ fn reconcile_disclosure(opened: &mut Revised<HashMap<String, bool>>, turns: &[tu
 
 /// A page can retain a tool while evicting the prompt that named its group.
 /// Match overlapping stable tool IDs before replacing the bounded snapshot.
+/// A kept preview goes with its group too, less any of its earlier rows the
+/// page took.
 fn carry_step_disclosures(
     opened: &mut Revised<HashMap<String, bool>>,
+    kept: &mut Revised<HashMap<String, usize>>,
     search: &mut find::Disclosure,
     previous: &[turn::Turn],
     previous_items: &[Arc<chat::Item>],
@@ -1992,6 +1995,10 @@ fn carry_step_disclosures(
     let choices: Vec<_> = previous
         .iter()
         .map(|turn| search.reader_turn(&turn.key, opened))
+        .collect();
+    let windows: Vec<_> = previous
+        .iter()
+        .map(|turn| kept.get(&turn.key).copied())
         .collect();
     let owners: HashMap<_, _> = previous
         .iter()
@@ -2013,19 +2020,26 @@ fn carry_step_disclosures(
             if let Some(owner) = next_items
                 .get(step.index)
                 .and_then(|item| owners.get(item.id.as_str()))
-                && choices[*owner].is_some()
+                && (choices[*owner].is_some() || windows[*owner].is_some())
             {
                 overlap[*owner] += 1;
             }
         }
-        if let Some((owner, count)) = overlap
+        let Some((owner, _)) = overlap
             .iter()
             .enumerate()
             .max_by_key(|(index, count)| (**count, std::cmp::Reverse(*index)))
-            && *count > 0
-            && let Some(choice) = choices[owner]
-        {
+            .filter(|(_, count)| **count > 0)
+        else {
+            continue;
+        };
+        if let Some(choice) = choices[owner] {
             search.inherit_turn(&turn.key, choice, opened);
+        } else if let Some(earlier) = windows[owner] {
+            let rows = |turn: &turn::Turn| turn.steps.len() + turn.pauses.len();
+            let taken = rows(&previous[owner]).saturating_sub(rows(turn));
+            kept.edit()
+                .insert(turn.key.clone(), earlier.saturating_sub(taken));
         }
     }
 }
@@ -4321,6 +4335,7 @@ pub(super) struct Runtime {
             revised::Stamp,
             revised::Stamp,
             revised::Stamp,
+            revised::Stamp,
         )>,
     >,
     observed_scroll: scroll::Observations,
@@ -4378,6 +4393,14 @@ pub(super) struct Runtime {
     /// Explicit reader choices override the configured default and survive
     /// history-page eviction within a bounded disclosure budget.
     opened: Revised<HashMap<String, bool>>,
+    /// The live previews kept once their work ended, by group key, each as
+    /// the number of the group's rows its line counts as earlier.
+    ///
+    /// A preview the reader opened a row in keeps showing the rows it
+    /// showed when the agent moves on, rather than opening on every earlier
+    /// step above them, which would push what the reader is reading down
+    /// the page. The reader's own choice in [`Self::opened`] outranks it.
+    kept_previews: Revised<HashMap<String, usize>>,
     /// The exchanges, by their group's key, whose edit cards the reader
     /// asked to see all of rather than the first few.
     edits_unfolded: Revised<HashSet<String>>,

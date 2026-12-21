@@ -396,37 +396,9 @@ fn answer(handle: &ClientHandle, app: &mut crate::app::Cagents, target: Target) 
     preparation::drain_fixture(runtime);
 }
 
-#[test]
-fn a_row_the_reader_opened_in_the_preview_stays_in_view_when_the_work_ends() {
-    let items = work(7, true);
-    let (runtime, handle) = prepared_runtime_for_test(&items);
-    let target = runtime.target;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.cards
-        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.busy = true;
-    handle.publish_delta_snapshot_for_test(snapshot);
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.refresh();
-    preparation::drain_fixture(runtime);
-    assert!(matches!(
-        runtime.strip_body(&runtime.turns[0]),
-        StripBody::Preview { .. }
-    ));
-    // The reader opens the newest row to read its output.
-    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
-    answer(&handle, &mut app, target);
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    let turn = &runtime.turns[0];
-    assert!(!turn.live);
-    assert_eq!(runtime.strip_body(turn), StripBody::Open);
-    assert!(runtime.item_expanded("c6"));
-}
-
-#[test]
-fn a_preview_nobody_opened_folds_to_its_line_when_the_work_ends() {
+/// An app showing seven commands, the last still running, while the agent
+/// works on them, as the provider publishes them.
+fn working_app() -> (crate::app::Cagents, Arc<ClientHandle>, Target) {
     let (runtime, handle) = prepared_runtime_for_test(&work(7, true));
     let target = runtime.target;
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -439,7 +411,113 @@ fn a_preview_nobody_opened_folds_to_its_line_when_the_work_ends() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     preparation::drain_fixture(runtime);
-    assert!(runtime.turns[0].live);
+    (app, handle, target)
+}
+
+/// What the group's strip shows: its body, the items it draws and the
+/// height it is given before it is measured.
+fn strip_shown(runtime: &Runtime) -> (StripBody, Vec<(usize, turn::Slot)>, f32) {
+    let turn = &runtime.turns[0];
+    (
+        runtime.strip_body(turn),
+        runtime.turn_part_items(turn, TurnPart::Steps, true),
+        runtime.steps_row_estimate(turn),
+    )
+}
+
+#[test]
+fn a_row_the_reader_opened_in_the_preview_stays_in_view_when_the_work_ends() {
+    let (mut app, handle, target) = working_app();
+    // The reader opens the newest row but one to read its output.
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let previewed = strip_shown(runtime);
+    assert_eq!(previewed.0, StripBody::Preview { earlier: 4 });
+    answer(&handle, &mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let turn = &runtime.turns[0];
+    assert!(!turn.live);
+    // The group keeps the rows its preview showed, beneath the line that
+    // counts the rest, rather than opening every earlier step above the
+    // row being read and pushing it down the page (#8723).
+    assert_eq!(strip_shown(runtime), previewed);
+    assert!(runtime.item_expanded("c6"));
+    assert!(runtime.steps_shown(turn));
+    assert!(
+        !runtime.opened.contains_key(&turn.key),
+        "no choice is made for the reader"
+    );
+    let drawn = texts(runtime, &mut None);
+    assert!(shows(&drawn, "4 earlier steps"), "{drawn:?}");
+    for shown in ["c5", "c6", "c7"] {
+        assert!(shows(&drawn, &format!("cargo test {shown}")), "{drawn:?}");
+    }
+    for hidden in ["c1", "c2", "c3", "c4"] {
+        assert!(!shows(&drawn, &format!("cargo test {hidden}")), "{drawn:?}");
+    }
+    // Closing the row read leaves the rows where they are.
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.item_expanded("c6"));
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview { earlier: 4 }
+    );
+}
+
+#[test]
+fn the_reader_chooses_what_a_kept_preview_becomes() {
+    // The line counting the earlier steps opens every row.
+    let (mut app, handle, target) = working_app();
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    answer(&handle, &mut app, target);
+    let key = app.chat_runtime_mut(target).unwrap().turns[0].key.clone();
+    drop(app.handle_chat_ui(Action::OpenTurn(target, key.clone())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
+    assert!(
+        runtime.kept_previews.is_empty(),
+        "the reader's choice ends it"
+    );
+    // Closing the group from there closes it, rather than going back to
+    // the preview.
+    drop(app.handle_chat_ui(Action::ToggleTurn(target, key.clone())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+
+    // The group's line, which reads as open over the kept rows, closes it.
+    let (mut app, handle, target) = working_app();
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    answer(&handle, &mut app, target);
+    drop(app.handle_chat_ui(Action::ToggleTurn(target, key)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+    let drawn = texts(runtime, &mut None);
+    assert!(!shows(&drawn, "cargo test c6"), "{drawn:?}");
+}
+
+#[test]
+fn a_kept_preview_stays_with_its_group_when_a_page_takes_its_prompt() {
+    let (mut app, handle, target) = working_app();
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    answer(&handle, &mut app, target);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items.remove(0);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    let turn = &runtime.turns[0];
+    assert_eq!(turn.key, "c1", "the group is named by its first step now");
+    assert_eq!(runtime.strip_body(turn), StripBody::Preview { earlier: 4 });
+    assert!(!runtime.opened.contains_key(&turn.key));
+}
+
+#[test]
+fn a_preview_nobody_opened_folds_to_its_line_when_the_work_ends() {
+    let (mut app, handle, target) = working_app();
+    assert!(app.chat_runtime_mut(target).unwrap().turns[0].live);
     answer(&handle, &mut app, target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);

@@ -3502,6 +3502,7 @@ pub(super) struct SelectionKey {
     /// The selected scope's item disclosures; a child with none has no set.
     expanded: Option<revised::Stamp>,
     opened: revised::Stamp,
+    kept_previews: revised::Stamp,
     tool_groups_expanded: bool,
     failures: (u64, revised::Stamp, revised::Stamp),
     queued: Option<(u64, u64)>,

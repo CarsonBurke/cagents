@@ -576,6 +576,7 @@ impl Runtime {
         if let Some(turns) = &turns {
             carry_step_disclosures(
                 &mut self.opened,
+                &mut self.kept_previews,
                 &mut self.find_disclosure,
                 &self.turns,
                 &self.snapshot.items,
@@ -623,6 +624,7 @@ impl Runtime {
             self.reports = reports_by_launch(&turns, &snapshot.items);
             self.turns = turns.into();
             reconcile_disclosure(&mut self.opened, &self.turns);
+            reconcile_disclosure(&mut self.kept_previews, &self.turns);
         }
         if parent_items_pruned || parent_turns_pruned {
             self.find_disclosure

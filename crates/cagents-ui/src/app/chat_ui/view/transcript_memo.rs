@@ -184,6 +184,7 @@ struct TranscriptKey {
     presentation_revision: u64,
     expanded_stamp: revised::Stamp,
     opened_stamp: revised::Stamp,
+    kept_previews_stamp: revised::Stamp,
     edits_unfolded_stamp: revised::Stamp,
     unfolded_stamp: revised::Stamp,
     row_expansions_stamp: revised::Stamp,
@@ -1167,6 +1168,7 @@ impl Runtime {
             presentation_revision: self.presentation_revision,
             expanded_stamp: self.expanded.stamp(),
             opened_stamp: self.opened.stamp(),
+            kept_previews_stamp: self.kept_previews.stamp(),
             edits_unfolded_stamp: self.edits_unfolded.stamp(),
             unfolded_stamp: self.unfolded.stamp(),
             row_expansions_stamp: self.row_expansions.stamp(),
@@ -1228,6 +1230,7 @@ impl Runtime {
         let disclosure_changed = prev_key.is_some_and(|prev| {
             prev.expanded_stamp != key.expanded_stamp
                 || prev.opened_stamp != key.opened_stamp
+                || prev.kept_previews_stamp != key.kept_previews_stamp
                 || prev.edits_unfolded_stamp != key.edits_unfolded_stamp
                 || prev.unfolded_stamp != key.unfolded_stamp
                 || prev.row_expansions_stamp != key.row_expansions_stamp
