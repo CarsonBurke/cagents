@@ -1,6 +1,6 @@
 //! Stable daemon identity and the first connection that binds a saved label.
 
-use super::{Device, read_devices, write_devices};
+use super::{Device, persist_binding, read_configuration, sync_bindings_file};
 use std::{
     fmt, io,
     os::unix::net::UnixStream,
@@ -57,13 +57,24 @@ pub enum IdentityError {
 pub(super) struct Binding {
     configuration: PathBuf,
     id: OnceLock<DeviceId>,
+    mirrored: AtomicBool,
 }
 
 impl Binding {
+    #[cfg(test)]
     pub(super) fn new(configuration: PathBuf, id: Option<DeviceId>) -> Self {
+        Self::with_mirror_state(configuration, id, false)
+    }
+
+    pub(super) fn with_mirror_state(
+        configuration: PathBuf,
+        id: Option<DeviceId>,
+        mirrored: bool,
+    ) -> Self {
         Self {
             configuration,
             id: id.map_or_else(OnceLock::new, OnceLock::from),
+            mirrored: AtomicBool::new(mirrored),
         }
     }
 
@@ -77,9 +88,47 @@ impl Binding {
         reported: Option<DeviceId>,
     ) -> Result<(), IdentityError> {
         if let Some(expected) = self.expected() {
+            if !self.mirrored.load(Ordering::Acquire) {
+                self.mirror_binding(profile, expected);
+            }
             return check_report(profile, expected, reported);
         }
         self.bind(profile, reported)
+    }
+
+    fn mirror_binding(&self, profile: &Device, expected: DeviceId) {
+        let result = (|| -> io::Result<()> {
+            let target = super::configuration_target(&self.configuration)?;
+            let _lock = super::lock_configuration(&target)?;
+            let mut config = read_configuration(&target)?;
+            let Some(saved) = config
+                .document
+                .devices
+                .iter_mut()
+                .find(|saved| saved.device == *profile)
+            else {
+                return Ok(());
+            };
+            // Preserve the trusted binding even if a pre-identity build
+            // stripped `device_id` from `devices.json` before this handshake.
+            if saved.device_id.is_none() {
+                saved.device_id = Some(expected);
+            }
+            if saved.device_id == Some(expected) {
+                sync_bindings_file(&target, &config)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.mirrored.store(true, Ordering::Release),
+            Err(error) => {
+                tracing::warn!(
+                    device = %profile.name,
+                    %error,
+                    "could not mirror saved device binding to device-bindings.json"
+                );
+            }
+        }
     }
 
     fn bind(&self, profile: &Device, reported: Option<DeviceId>) -> Result<(), IdentityError> {
@@ -95,20 +144,37 @@ impl Binding {
             .map(|_| super::lock_configuration(&target))
             .transpose()
             .map_err(configuration_error)?;
-        let mut devices = read_devices(&target).map_err(configuration_error)?;
-        let saved = devices
+        let mut config = read_configuration(&target).map_err(configuration_error)?;
+        let saved = config
+            .document
+            .devices
             .iter_mut()
             .find(|saved| saved.device == *profile)
             .ok_or_else(|| configuration_error(io::Error::other(
                 "the profile changed while connecting. Reopen the device from its current profile.",
             )))?;
         if let Some(expected) = saved.device_id {
+            let mirrored = config.bindings.bindings.get(&profile.name).copied() == Some(expected);
+            if mirrored {
+                self.mirrored.store(true, Ordering::Release);
+            } else if reported.is_some() {
+                if let Err(error) = sync_bindings_file(&target, &config) {
+                    tracing::warn!(
+                        device = %profile.name,
+                        %error,
+                        "could not mirror saved device binding to device-bindings.json"
+                    );
+                } else {
+                    self.mirrored.store(true, Ordering::Release);
+                }
+            }
             let _ = self.id.set(expected);
             return check_report(profile, expected, reported);
         }
         if let Some(id) = reported {
             saved.device_id = Some(id);
-            write_devices(&target, devices).map_err(configuration_error)?;
+            persist_binding(&target, &config).map_err(configuration_error)?;
+            self.mirrored.store(true, Ordering::Release);
             let _ = self.id.set(id);
         }
         Ok(())
@@ -269,6 +335,7 @@ pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::read_devices;
     use super::*;
     use crate::{
         control::{ControlClient, ControlError},
@@ -364,6 +431,329 @@ pub(super) mod tests {
                         if expected == id
                 ));
                 assert_eq!(read_devices(&configuration).unwrap()[0].device_id, Some(id));
+            },
+        );
+    }
+
+    #[test]
+    fn first_bind_preserves_unrelated_registry_and_profile_fields() {
+        in_child(
+            "device::identity::tests::first_bind_preserves_unrelated_registry_and_profile_fields",
+            |configuration| {
+                use super::super::REGISTRY;
+                let other_id = DeviceId(Uuid::new_v4());
+                let build_id = DeviceId(Uuid::new_v4());
+                let wrong_id = DeviceId(Uuid::new_v4());
+                fs::write(
+                    &configuration,
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "future_registry_field": ["keep", 2],
+                        "devices": [
+                            {
+                                "name": "build",
+                                "host": "build",
+                                "executable": "cagents",
+                                "carrier": {"kind": "ssh", "host": "future-host", "future_carrier_field": true},
+                                "future_device_field": {"nested": 1},
+                                "nullable_meta": null
+                            },
+                            {
+                                "name": "other",
+                                "host": "other",
+                                "executable": "cagents",
+                                "device_id": other_id,
+                                "other_meta": true
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+
+                REGISTRY
+                    .connect_saved_from(configuration.clone(), "build")
+                    .unwrap();
+                assert_eq!(
+                    Bridge::owned_by("build")
+                        .connect(Some(build_id))
+                        .unwrap()
+                        .device_id(),
+                    Some(build_id)
+                );
+
+                let written: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&configuration).unwrap()).unwrap();
+                assert_eq!(
+                    written["future_registry_field"],
+                    serde_json::json!(["keep", 2])
+                );
+                assert_eq!(
+                    written["devices"][0]["device_id"],
+                    serde_json::json!(build_id.to_string())
+                );
+                assert_eq!(
+                    written["devices"][0]["carrier"],
+                    serde_json::json!({"kind": "ssh", "host": "future-host", "future_carrier_field": true})
+                );
+                assert_eq!(
+                    written["devices"][0]["future_device_field"],
+                    serde_json::json!({"nested": 1})
+                );
+                assert_eq!(
+                    written["devices"][0]["nullable_meta"],
+                    serde_json::Value::Null
+                );
+                assert_eq!(
+                    written["devices"][1]["device_id"],
+                    serde_json::json!(other_id.to_string())
+                );
+                assert_eq!(written["devices"][1]["other_meta"], serde_json::json!(true));
+
+                assert!(matches!(
+                    Bridge::owned_by("build").connect(Some(wrong_id)),
+                    Err(ControlError::DeviceIdentity(IdentityError::Mismatch { expected, actual, .. }))
+                        if expected == build_id && actual == wrong_id
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn older_client_rewrite_cannot_allow_rebinding_a_saved_name() {
+        in_child(
+            "device::identity::tests::older_client_rewrite_cannot_allow_rebinding_a_saved_name",
+            |configuration| {
+                use super::super::REGISTRY;
+                let bound_id = DeviceId(Uuid::new_v4());
+                let migrated_id = DeviceId(Uuid::new_v4());
+                let imposter_id = DeviceId(Uuid::new_v4());
+                let added_id = DeviceId(Uuid::new_v4());
+
+                // "build" starts unbound and binds on first connect; "migrated"
+                // starts with a #7672-style device_id in devices.json only.
+                fs::write(
+                    &configuration,
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "devices": [
+                            {"name": "build", "host": "build", "executable": "cagents"},
+                            {
+                                "name": "migrated",
+                                "host": "migrated",
+                                "executable": "cagents",
+                                "device_id": migrated_id
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+
+                REGISTRY
+                    .connect_saved_from(configuration.clone(), "build")
+                    .unwrap();
+                REGISTRY
+                    .connect_saved_from(configuration.clone(), "migrated")
+                    .unwrap();
+                assert_eq!(
+                    Bridge::owned_by("build")
+                        .connect(Some(bound_id))
+                        .unwrap()
+                        .device_id(),
+                    Some(bound_id)
+                );
+                assert_eq!(
+                    Bridge::owned_by("migrated")
+                        .connect(Some(migrated_id))
+                        .unwrap()
+                        .device_id(),
+                    Some(migrated_id)
+                );
+
+                // Simulate an older pre-identity build adding "added" and
+                // dropping device_id from every entry when rewriting devices.json.
+                fs::write(
+                    &configuration,
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "devices": [
+                            {"name": "added", "host": "added", "executable": "cagents"},
+                            {"name": "build", "host": "build", "executable": "cagents"},
+                            {"name": "migrated", "host": "migrated", "executable": "cagents"}
+                        ]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+
+                // Fresh bindings loaded from disk (as in a new process) still
+                // enforce the saved IDs for "build" and "migrated".
+                let reloaded = read_devices(&configuration).unwrap();
+                let build_saved = reloaded
+                    .iter()
+                    .find(|saved| saved.device.name == "build")
+                    .unwrap();
+                assert_eq!(build_saved.device_id, Some(bound_id));
+                let build_binding =
+                    Binding::with_mirror_state(configuration.clone(), build_saved.device_id, true);
+                assert!(matches!(
+                    build_binding.check(&build_saved.device, Some(imposter_id)),
+                    Err(IdentityError::Mismatch { expected, actual, .. })
+                        if expected == bound_id && actual == imposter_id
+                ));
+                assert!(matches!(
+                    build_binding.check(&build_saved.device, None),
+                    Err(IdentityError::Missing { expected, .. }) if expected == bound_id
+                ));
+                assert!(
+                    build_binding
+                        .check(&build_saved.device, Some(bound_id))
+                        .is_ok()
+                );
+
+                let migrated_saved = reloaded
+                    .iter()
+                    .find(|saved| saved.device.name == "migrated")
+                    .unwrap();
+                assert_eq!(migrated_saved.device_id, Some(migrated_id));
+                let migrated_binding = Binding::with_mirror_state(
+                    configuration.clone(),
+                    migrated_saved.device_id,
+                    true,
+                );
+                assert!(matches!(
+                    migrated_binding.check(&migrated_saved.device, Some(imposter_id)),
+                    Err(IdentityError::Mismatch { expected, actual, .. })
+                        if expected == migrated_id && actual == imposter_id
+                ));
+                assert!(
+                    migrated_binding
+                        .check(&migrated_saved.device, Some(migrated_id))
+                        .is_ok()
+                );
+
+                // The profile newly added by the older build can still bind.
+                REGISTRY
+                    .connect_saved_from(configuration.clone(), "added")
+                    .unwrap();
+                assert_eq!(
+                    Bridge::owned_by("added")
+                        .connect(Some(added_id))
+                        .unwrap()
+                        .device_id(),
+                    Some(added_id)
+                );
+                assert_eq!(
+                    read_devices(&configuration)
+                        .unwrap()
+                        .into_iter()
+                        .find(|saved| saved.device.name == "added")
+                        .unwrap()
+                        .device_id,
+                    Some(added_id)
+                );
+
+                // Even if a pre-identity build strips device_id after startup
+                // loaded a #7672-only binding and the first handshake mismatches,
+                // mirroring still preserves the trusted ID in device-bindings.json.
+                let mismatch_dir = tempfile::tempdir().unwrap();
+                let mismatch_config = mismatch_dir.path().join("devices.json");
+                let trusted_id = DeviceId(Uuid::new_v4());
+                let stripped = serde_json::json!({
+                    "devices": [{"name": "box", "host": "box", "executable": "cagents"}]
+                });
+                fs::write(&mismatch_config, serde_json::to_vec(&stripped).unwrap()).unwrap();
+                let binding =
+                    Binding::with_mirror_state(mismatch_config.clone(), Some(trusted_id), false);
+                assert!(matches!(
+                    binding.check(&profile("box"), Some(imposter_id)),
+                    Err(IdentityError::Mismatch { expected, actual, .. })
+                        if expected == trusted_id && actual == imposter_id
+                ));
+                assert_eq!(
+                    read_devices(&mismatch_config).unwrap()[0].device_id,
+                    Some(trusted_id)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn first_bind_succeeds_for_a_legacy_registry_at_the_size_limit() {
+        in_child(
+            "device::identity::tests::first_bind_succeeds_for_a_legacy_registry_at_the_size_limit",
+            |configuration| {
+                use super::super::{MAX_CONFIGURATION_BYTES, REGISTRY};
+                let id = DeviceId(Uuid::new_v4());
+                let other = DeviceId(Uuid::new_v4());
+
+                // Build a compact legacy devices.json occupying all 64 KiB
+                // with zero excess whitespace so adding device_id in place
+                // would exceed the 64 KiB reader limit.
+                let prefix = br#"{"devices":[{"name":"tight","host":"tight","executable":"cagents","meta":""#;
+                let suffix = br#""}]}"#;
+                let pad_len = MAX_CONFIGURATION_BYTES - prefix.len() - suffix.len();
+                let mut exact = Vec::with_capacity(MAX_CONFIGURATION_BYTES);
+                exact.extend_from_slice(prefix);
+                exact.resize(prefix.len() + pad_len, b'a');
+                exact.extend_from_slice(suffix);
+                assert_eq!(exact.len(), MAX_CONFIGURATION_BYTES);
+                fs::write(&configuration, &exact).unwrap();
+
+                REGISTRY
+                    .connect_saved_from(configuration.clone(), "tight")
+                    .unwrap();
+                assert_eq!(
+                    Bridge::owned_by("tight")
+                        .connect(Some(id))
+                        .unwrap()
+                        .device_id(),
+                    Some(id)
+                );
+
+                // devices.json stays untouched at 64 KiB, while the binding
+                // is persisted and enforced across fresh loads.
+                assert_eq!(fs::read(&configuration).unwrap(), exact);
+                let reloaded = read_devices(&configuration).unwrap();
+                assert_eq!(reloaded[0].device_id, Some(id));
+                let fresh_binding =
+                    Binding::with_mirror_state(configuration.clone(), reloaded[0].device_id, true);
+                assert!(matches!(
+                    fresh_binding.check(&reloaded[0].device, Some(other)),
+                    Err(IdentityError::Mismatch { expected, actual, .. })
+                        if expected == id && actual == other
+                ));
+                assert!(matches!(
+                    fresh_binding.check(&reloaded[0].device, None),
+                    Err(IdentityError::Missing { expected, .. }) if expected == id
+                ));
+                assert!(fresh_binding.check(&reloaded[0].device, Some(id)).is_ok());
+
+                // A whitespace-padded 64 KiB legacy file also binds cleanly
+                // and preserves its unrelated metadata.
+                let padded_dir = tempfile::tempdir().unwrap();
+                let padded_path = padded_dir.path().join("devices.json");
+                let mut padded =
+                    br#"{"keep":1,"devices":[{"name":"padded","host":"padded","meta":"ok"}]}"#
+                        .to_vec();
+                padded.resize(MAX_CONFIGURATION_BYTES, b' ');
+                assert_eq!(padded.len(), MAX_CONFIGURATION_BYTES);
+                fs::write(&padded_path, &padded).unwrap();
+
+                let padded_id = DeviceId(Uuid::new_v4());
+                let padded_profile = profile("padded");
+                let padded_binding = Binding::new(padded_path.clone(), None);
+                assert!(
+                    padded_binding
+                        .check(&padded_profile, Some(padded_id))
+                        .is_ok()
+                );
+                let written: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&padded_path).unwrap()).unwrap();
+                assert_eq!(written["keep"], serde_json::json!(1));
+                assert_eq!(written["devices"][0]["meta"], serde_json::json!("ok"));
+                assert_eq!(
+                    written["devices"][0]["device_id"],
+                    serde_json::json!(padded_id.to_string())
+                );
             },
         );
     }
