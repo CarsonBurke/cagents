@@ -1366,7 +1366,7 @@ fn idle_close_refusal(readiness: UpdateReadiness, state: &Snapshot) -> String {
         UpdateReadiness::Busy if !hold.turn && !hold.subagents.is_empty() => {
             let held = hold.subagents();
             format!(
-                "{} Stop {} in the conversation to let it close.",
+                "{} Stop {} to let it close.",
                 held.detail(),
                 held.where_to_stop()
             )

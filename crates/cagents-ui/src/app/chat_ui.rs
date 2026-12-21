@@ -1168,7 +1168,7 @@ fn account_switch_hold(snapshot: &chat::Snapshot) -> Option<String> {
     let held = hold.subagents();
     (!held.is_empty()).then(|| {
         format!(
-            "Sending would move this conversation to another account, but it can't move while background work is still going. {} Stop {} in the conversation, then send again.",
+            "Sending would move this conversation to another account, but it can't move while background work is still going. {} Stop {}, then send again.",
             held.detail(),
             held.where_to_stop()
         )

@@ -8245,7 +8245,7 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     assert_eq!(
         runtime.composer_note(),
         Some(
-            "Sending would move this conversation to another account, but it can't move while background work is still going. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from its tab in the conversation, then send again."
+            "Sending would move this conversation to another account, but it can't move while background work is still going. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from the inspector's Agents section, then send again."
         )
     );
     assert_eq!(runtime.composer.text().trim(), "Keep this message");

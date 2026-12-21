@@ -1174,7 +1174,7 @@ fn waits_for_idle_reason(hold: &crate::chat::WorkHold) -> String {
         return wait.into();
     }
     format!(
-        "{wait} {} To update sooner, stop {} in the conversation, or choose to interrupt instead.",
+        "{wait} {} To update sooner, stop {}, or choose to interrupt instead.",
         held.detail(),
         held.where_to_stop()
     )
@@ -1304,7 +1304,7 @@ mod tests {
     fn waiting_for_idle_names_a_waiting_subagent_and_how_to_update_sooner() {
         assert_eq!(
             waits_for_idle_reason(&hold(false, &[("Run the dev server", true)])),
-            "The update will wait for this conversation to become idle, then resume it. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. To update sooner, stop it from its tab in the conversation, or choose to interrupt instead."
+            "The update will wait for this conversation to become idle, then resume it. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. To update sooner, stop it from the inspector's Agents section, or choose to interrupt instead."
         );
         // A turn's running subagents end with it; only a waiting one is news.
         assert_eq!(
