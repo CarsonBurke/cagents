@@ -185,7 +185,7 @@ fn shared_preferences_stream_inner(
                         settings.composer_status_bar,
                         settings::Confirmation::ALL.map(|kind| settings.asks(kind)),
                         settings.sidebar_worktrees_when_shown,
-                        settings.providers.clone(),
+                        (settings.providers.clone(), settings.usage_history.clone()),
                         settings.experiments.clone(),
                         settings.candidates_enabled,
                         settings.chat_permission_modes.clone(),
@@ -446,6 +446,29 @@ mod tests {
             let observed = observe(&mut stream, &arm_failures).await;
             assert_eq!(observed.uses_provider(provider), enabled);
         }
+    }
+
+    #[tokio::test]
+    async fn shared_preferences_observes_usage_history_only_changes() {
+        use cosmic::iced::futures::pin_mut;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let mut settings = AppSettings::default();
+        settings::save(&path, &settings).unwrap();
+        let (stream, arm_failures) = watched_stream(&path);
+        pin_mut!(stream);
+        let initial = observe(&mut stream, &arm_failures).await;
+        assert_eq!(
+            initial.usage_history_shown(crate::agent::Provider::Codex),
+            None
+        );
+        settings.set_usage_history_shown(crate::agent::Provider::Codex, false);
+        settings::save(&path, &settings).unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
+        assert_eq!(
+            observed.usage_history_shown(crate::agent::Provider::Codex),
+            Some(false)
+        );
     }
 
     #[tokio::test]
