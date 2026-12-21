@@ -783,7 +783,7 @@ fn a_rows_words_are_one_line_whose_start_its_state_gives_way_to() {
         quoted,
         agent_type: None,
         full: String::new(),
-        details: String::new(),
+        runs_on: String::new(),
         reply: None,
         state: RowStatus::plain("Queued", disclosure::Mark::Pending),
         elapsed: None,
@@ -1461,7 +1461,7 @@ fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
         quoted: true,
         agent_type: None,
         full: "The repo is now at /srv/repos/t3code.".to_owned(),
-        details: String::new(),
+        runs_on: String::new(),
         reply: None,
         state,
         elapsed: None,
@@ -1585,4 +1585,98 @@ fn a_rows_name_keeps_what_tells_its_agent_apart() {
         live: false,
     };
     assert_eq!(report.shown(), report.name);
+}
+
+/// #7787: a launch that did not go through came back with why, which its
+/// row already says, not with anything its agent said, so nothing shows
+/// beneath its words; a failed Codex launch gives what Codex said of its
+/// agent as the reason, never the record of the agent's state. One that
+/// finished shows the start of what it came back with.
+#[test]
+fn only_a_launch_that_went_through_shows_what_came_back() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let claude = serde_json::json!({
+        "description": "Review the change",
+        "prompt": "Review the change on this branch.",
+        "subagent_type": "general-purpose"
+    })
+    .to_string();
+    let quota = "Model quota exceeded";
+    let codex = format!(r#"{{"thread-a":{{"status":"errored","message":"{quota}"}}}}"#);
+    let cases = [
+        (
+            Provider::Claude,
+            "Agent",
+            claude.as_str(),
+            "The user doesn't want to proceed with this tool use.",
+            ToolStatus::Denied,
+            None,
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            &claude,
+            "[Request interrupted by user for tool use]",
+            ToolStatus::Stopped,
+            None,
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            &claude,
+            "<tool_use_error>Agent type 'reviewer' not found</tool_use_error>",
+            ToolStatus::Failed,
+            None,
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            &claude,
+            "The change is sound.",
+            ToolStatus::Succeeded,
+            Some("The change is sound."),
+        ),
+        (
+            Provider::Codex,
+            "spawnAgent",
+            "",
+            &codex,
+            ToolStatus::Failed,
+            None,
+        ),
+    ];
+    for (provider, name, input, output, status, reply) in cases {
+        let item = chat::Item {
+            id: "toolu_step".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let coordinated = Coordinated::of(chat::coordination::recognize(&item, provider));
+        let row = runtime
+            .step_rows(&item, &coordinated)
+            .next()
+            .and_then(|(_, row)| row)
+            .expect("a launch is a row");
+        assert_eq!(
+            row.reply.as_ref().map(|reply| reply.preview.as_str()),
+            reply,
+            "{status:?}: {output}"
+        );
+        if provider == Provider::Codex {
+            let (tip, accessible) = row.described();
+            let tip = tip.plain();
+            assert!(tip.contains(quota), "{tip}");
+            assert!(
+                !tip.contains("thread-a") && !accessible.contains("thread-a"),
+                "{tip} / {accessible}"
+            );
+        }
+    }
 }

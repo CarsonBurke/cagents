@@ -1380,9 +1380,9 @@ fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
         return error;
     }
     // The provider's map of the agents' states, keyed by their IDs, says
-    // nothing a reader could act on.
+    // nothing a reader could act on, but for why an agent failed.
     if reading.output_is_agent_states() {
-        return "";
+        return reading.outcome.agent_error.as_deref().unwrap_or_default();
     }
     match last_line(output) {
         "" if reading
@@ -1444,31 +1444,14 @@ fn last_line(output: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// What a launch reported about the agent it started, for the row's tooltip
-/// and its open detail: only what was reported, as native children do not
-/// inherit the parent's model merely because they share a provider.
+/// What a launch reported about the agent it started, for the row's
+/// tooltip: how it was started, what it runs on ([`runs_on`]) and where.
 fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&str>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if reading.cli {
         parts.push("cagents agent".to_owned());
-    } else if let [agent] = spawn.agents.as_slice()
-        && !agent.kind.trim().is_empty()
-    {
-        parts.push(reasoning::one_line(&agent.kind).into_owned());
     }
-    if !spawn.provider.is_empty() {
-        parts.push(spawn.provider.clone());
-    }
-    if let Some(model) = observed_model
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .or_else(|| Some(spawn.model.trim()).filter(|model| !model.is_empty()))
-    {
-        parts.push(model.to_owned());
-    }
-    if !spawn.effort.trim().is_empty() {
-        parts.push(format!("{} effort", spawn.effort.trim()));
-    }
+    parts.extend(runs_on(reading, spawn, observed_model));
     if reading.cli {
         match (&spawn.placement, &spawn.channel) {
             // A channel is known here only by its ID, which is no name to
@@ -1489,6 +1472,34 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
         details.push_str(&spawn.directory);
     }
     details
+}
+
+/// What the agent a launch started runs on, as the launch reported it: its
+/// type, provider, model and effort, which its row's open detail says
+/// beside how it went. Only what was reported, as native children do not
+/// inherit the parent's model merely because they share a provider.
+fn runs_on(reading: &Coordination, spawn: &Spawn, observed_model: Option<&str>) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let [agent] = spawn.agents.as_slice()
+        && !reading.cli
+        && !agent.kind.trim().is_empty()
+    {
+        parts.push(reasoning::one_line(&agent.kind).into_owned());
+    }
+    if !spawn.provider.is_empty() {
+        parts.push(spawn.provider.clone());
+    }
+    if let Some(model) = observed_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .or_else(|| Some(spawn.model.trim()).filter(|model| !model.is_empty()))
+    {
+        parts.push(model.to_owned());
+    }
+    if !spawn.effort.trim().is_empty() {
+        parts.push(format!("{} effort", spawn.effort.trim()));
+    }
+    parts
 }
 
 /// How many characters of a name that is not a listed agent's a row shows:
@@ -1740,7 +1751,7 @@ struct Row {
     full: String,
     /// What a launch reported about the agent it started, as its type,
     /// model and effort, which the open detail gives beside how it went.
-    details: String,
+    runs_on: String,
     /// The start of what came back, which the closed row shows beneath its
     /// words: see [`Runtime::reply`].
     reply: Option<Reply>,
@@ -2111,9 +2122,6 @@ impl widget::menu::Action for RunCommand<'_> {
     }
 }
 
-/// A glyph in the step rows' muted tone, at `size`: a row's lead at
-/// [`design::LEADING_ICON_SIZE`], as a step row's, and its trailing arrow or a
-/// caption's mark at [`design::COMPACT_ICON_SIZE`].
 /// The line beneath a closed row that tells the start of what came back,
 /// muted under the row's words and marked as the detail's answers are.
 fn reply_line(reply: &Reply) -> Element<'static, Message> {
@@ -2130,6 +2138,9 @@ fn reply_line(reply: &Reply) -> Element<'static, Message> {
     .into()
 }
 
+/// A glyph in the step rows' muted tone, at `size`: a row's lead at
+/// [`design::LEADING_ICON_SIZE`], as a step row's, and its trailing arrow or a
+/// caption's mark at [`design::COMPACT_ICON_SIZE`].
 fn muted_glyph(icon: Icon, size: u16) -> Element<'static, Message> {
     crate::ui_controls::passive_icon(icon.handle(), size)
 }
@@ -2564,7 +2575,7 @@ impl Runtime {
             };
             let row = row.map(|row| {
                 let row = Row {
-                    reply: self.reply(item, step),
+                    reply: self.reply(item, step, status == ToolStatus::Succeeded),
                     ..row
                 };
                 match unreached {
@@ -2647,7 +2658,7 @@ impl Runtime {
             quoted,
             agent_type: None,
             full: full.join("\n\n").trim().to_owned(),
-            details: String::new(),
+            runs_on: String::new(),
             reply: None,
             state,
             elapsed: None,
@@ -2685,7 +2696,7 @@ impl Runtime {
             quoted: false,
             agent_type: None,
             full: said.trim().to_owned(),
-            details: String::new(),
+            runs_on: String::new(),
             reply: None,
             state: plan_state(plan, status, output),
             elapsed: None,
@@ -2729,7 +2740,7 @@ impl Runtime {
             verb: verb.into(),
             shown: Self::short_description(&label, LABEL_CHARS),
             full: String::new(),
-            details: String::new(),
+            runs_on: String::new(),
             reply: None,
             label,
             tag: String::new(),
@@ -2798,7 +2809,7 @@ impl Runtime {
             quoted: false,
             agent_type: None,
             full: title,
-            details: String::new(),
+            runs_on: String::new(),
             reply: None,
             state,
             elapsed: None,
@@ -3094,8 +3105,9 @@ impl Runtime {
         }
         let details = spawn_details(reading, spawn, observed_model);
         if !details.is_empty() {
-            full.push(details.clone());
+            full.push(details);
         }
+        let runs_on = runs_on(reading, spawn, observed_model).join(" · ");
         let background = self.background_state(step);
         let run = reading.outcome.run.as_ref();
         // A launch refused before its agent did anything, such as one past
@@ -3187,7 +3199,7 @@ impl Runtime {
             quoted: false,
             agent_type,
             full: full.join("\n\n"),
-            details,
+            runs_on,
             reply: None,
             state,
             // A started agent's time, not its launch's, or none at all.
@@ -3284,7 +3296,7 @@ impl Runtime {
     fn outcome_view(&self, row: &Row) -> Option<Element<'static, Message>> {
         // What the agent it started runs on goes on from how it went, as
         // "Finished · gpt-5 · low effort".
-        let told = [row.state.told(), row.details.clone()]
+        let told = [row.state.told(), row.runs_on.clone()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -3624,8 +3636,11 @@ impl Runtime {
     /// shows beneath its words, so that a reader sees an agent has answered
     /// without opening each row: what the agent it started reported, the
     /// result of the run it waited on, or the last answer it collected. The
-    /// open detail holds each whole.
-    fn reply(&self, item: &chat::Item, step: &Step) -> Option<Reply> {
+    /// open detail holds each whole. A step that did not go through, as one
+    /// denied, stopped or failed, came back with why, which its row already
+    /// says, not with an answer: only a step that `succeeded` previews what
+    /// it holds, where nothing reported back since.
+    fn reply(&self, item: &chat::Item, step: &Step, succeeded: bool) -> Option<Reply> {
         let verb = match step.reading.kind {
             Kind::Spawn(_) => "reported",
             Kind::Message(_) => "answered",
@@ -3633,6 +3648,7 @@ impl Runtime {
         };
         let preview = match self.step_report(item, step) {
             Some((_, reported)) => reported.message_preview.clone()?,
+            None if !succeeded => return None,
             None => one_line_of(
                 [&step.plain.result]
                     .into_iter()

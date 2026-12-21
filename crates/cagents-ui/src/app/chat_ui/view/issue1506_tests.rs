@@ -1600,7 +1600,7 @@ fn task_reports_preview_short_and_huge_bodies_without_losing_outcome_or_exact_co
         assert_no_sender_address(&surface, "task-report-sender");
         let end = body.split_whitespace().last().unwrap();
         assert!(
-            outcome != " failed"
+            body.len() < 1024 * 1024
                 || !surface
                     .text
                     .iter()
