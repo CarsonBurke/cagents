@@ -3090,21 +3090,30 @@ impl Runtime {
     /// keeps them too, beneath the line counting those it leaves out,
     /// rather than folding back to its line and taking the row with it.
     /// Rows leaving above, or every earlier step opening there, would move
-    /// what the reader is reading up or down the page (#8723). A group the
-    /// reader made a choice about keeps that choice, and where every group
-    /// opens by the setting, there was no preview to keep.
+    /// what the reader is reading up or down the page (#8723). Should the
+    /// reader close every row they opened while the work goes on, the
+    /// preview follows the newest rows again. A group the reader made a
+    /// choice about keeps that choice, and where every group opens by the
+    /// setting, there was no preview to keep.
     ///
     /// Rows join and the work ends only through a new grouping, so the
     /// window is taken here, as the reader last saw it. Reads the installed
     /// grouping and snapshot as `next`'s predecessors, so it runs before
     /// either is replaced.
     fn keep_read_preview(&mut self, next: &[turn::Turn]) {
+        // The grouping is the main transcript's, whichever one is shown, so
+        // its rows are read there.
+        let child = self.selected_subagent.take();
+        self.keep_read_preview_in_main(next);
+        self.selected_subagent = child;
+    }
+
+    fn keep_read_preview_in_main(&mut self, next: &[turn::Turn]) {
         // Only the newest group is ever live.
         let Some(was) = self.turns.last().filter(|turn| turn.live && !turn.messages) else {
             return;
         };
         if self.tool_groups_expanded
-            || self.kept_previews.contains_key(&was.key)
             || !next.iter().rev().any(|turn| turn.key == was.key)
             || self
                 .find_disclosure
@@ -3113,26 +3122,50 @@ impl Runtime {
         {
             return;
         }
-        // Any row the reader opened in the group: the window starts at the
-        // earliest of them, so each was in view. Rows find opened don't
-        // count, as find closes them itself when it moves on.
-        let read = was
-            .steps
-            .iter()
-            .filter_map(|placed| self.snapshot.items.get(placed.index))
-            .any(|item| {
-                self.row_expanded(item)
-                    && !self.find_disclosure.opened_item(&item.id)
-                    && !self
-                        .find_expanded_rows
-                        .iter()
-                        .any(|row| self.owns_row(row, item))
-            });
-        // The window the preview showed, whether or not find has the group
-        // open over it for now.
-        if read {
-            let earlier = self.preview_earlier(was);
-            self.kept_previews.edit().insert(was.key.clone(), earlier);
+        // Rows find opened don't count, as find closes them itself when it
+        // moves on.
+        let read = |item: &chat::Item| {
+            self.row_expanded(item)
+                && !self.find_disclosure.opened_item(&item.id)
+                && !self
+                    .find_expanded_rows
+                    .iter()
+                    .any(|row| self.owns_row(row, item))
+        };
+        let rows = self.strip_rows(was);
+        let items = self.step_items();
+        let any_read = rows.iter().any(|row| {
+            matches!(row, step::StripRow::Step(_))
+                && Self::strip_row_item(was, *row)
+                    .and_then(|index| items.get(index))
+                    .is_some_and(|item| read(item))
+        });
+        let kept = self.kept_previews.contains_key(&was.key);
+        if kept && !any_read {
+            self.kept_previews.edit().remove(&was.key);
+        } else if !kept && any_read {
+            let earlier = self.preview_earlier(was, &rows, read);
+            let first = rows
+                .get(earlier)
+                .and_then(|row| Self::strip_row_item(was, *row))
+                .and_then(|index| items.get(index))
+                .map(|item| item.id.clone());
+            if let Some(first) = first {
+                self.kept_previews.edit().insert(was.key.clone(), first);
+            }
+        }
+    }
+
+    /// Opens every group's steps, or leaves each as its reader chose, as
+    /// the setting says. The previews kept for the reader go either way: a
+    /// group they read in would otherwise be the one partly open among
+    /// groups the setting closed.
+    pub(in crate::app) fn set_tool_groups_expanded(&mut self, expanded: bool) {
+        if self.tool_groups_expanded != expanded {
+            self.tool_groups_expanded = expanded;
+            if !self.kept_previews.is_empty() {
+                self.kept_previews.edit().clear();
+            }
         }
     }
 

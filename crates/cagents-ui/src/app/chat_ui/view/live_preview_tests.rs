@@ -519,6 +519,116 @@ fn rows_above_a_row_the_reader_opened_stay_as_newer_rows_arrive() {
 }
 
 #[test]
+fn the_preview_follows_the_newest_rows_again_once_the_reader_closes_theirs() {
+    let (mut app, handle, target) = working_app();
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    next_step(&handle, &mut app, target, "c8");
+    // The reader closes the row they read and follows the agent again.
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    next_step(&handle, &mut app, target, "c9");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.kept_previews.is_empty());
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview {
+            earlier: 9 - LIVE_PREVIEW_ROWS
+        }
+    );
+    // So nothing is kept for them once the work ends.
+    answer(&handle, &mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+}
+
+#[test]
+fn the_setting_that_opens_every_group_lets_go_of_a_kept_preview() {
+    let (mut app, handle, target) = working_app();
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    answer(&handle, &mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.set_tool_groups_expanded(true);
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
+    // Closing every group by the setting closes this one too, rather than
+    // leaving it the one partly open.
+    runtime.set_tool_groups_expanded(false);
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+}
+
+#[test]
+fn a_kept_preview_starts_at_its_row_whatever_leaves_the_strip_above_it() {
+    let (mut app, handle, target) = working_app();
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    answer(&handle, &mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime
+            .kept_previews
+            .get(&runtime.turns[0].key)
+            .map(String::as_str),
+        Some("c5"),
+        "kept by the first row it shows"
+    );
+    // A page takes the prompt and the first two steps.
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items.drain(..3);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    let turn = &runtime.turns[0];
+    assert_eq!(turn.key, "c3");
+    assert_eq!(runtime.strip_body(turn), StripBody::Preview { earlier: 2 });
+    let drawn = texts(runtime, &mut None);
+    for shown in ["c5", "c6", "c7"] {
+        assert!(shows(&drawn, &format!("cargo test {shown}")), "{drawn:?}");
+    }
+    assert!(!shows(&drawn, "cargo test c4"), "{drawn:?}");
+}
+
+#[test]
+fn a_preview_is_kept_as_the_main_transcript_shows_it_while_an_agent_is_open() {
+    let (mut app, handle, target) = working_app();
+    // An agent the work started, with a transcript of its own.
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.subagents = vec![crate::app::chat_ui::tests::subagent(
+        "child",
+        chat::ToolStatus::Running,
+        vec![Arc::new(said(
+            "child-said",
+            chat::Role::Assistant,
+            "Looking",
+            false,
+            1_500,
+        ))],
+    )];
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.kept_previews.is_empty());
+    // The reader looks into the agent while the work goes on.
+    runtime.selected_subagent = Some("child".into());
+    next_step(&handle, &mut app, target, "c8");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime
+            .kept_previews
+            .get(&runtime.turns[0].key)
+            .map(String::as_str),
+        Some("c5")
+    );
+    runtime.selected_subagent = None;
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview { earlier: 4 }
+    );
+}
+
+#[test]
 fn the_reader_chooses_what_a_kept_preview_becomes() {
     // The line counting the earlier steps opens every row.
     let (mut app, handle, target) = working_app();

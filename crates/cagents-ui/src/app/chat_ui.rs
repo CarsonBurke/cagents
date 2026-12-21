@@ -1971,11 +1971,12 @@ fn reconcile_disclosure<V>(opened: &mut Revised<HashMap<String, V>>, turns: &[tu
 
 /// A page can retain a tool while evicting the prompt that named its group.
 /// Match overlapping stable tool IDs before replacing the bounded snapshot.
-/// A kept preview goes with its group too, less any of its earlier rows the
-/// page took.
+/// A kept preview goes with its group too: to the group holding the row it
+/// starts at, or, where the page took that row, to the group the rest went
+/// to.
 fn carry_step_disclosures(
     opened: &mut Revised<HashMap<String, bool>>,
-    kept: &mut Revised<HashMap<String, usize>>,
+    kept: &mut Revised<HashMap<String, String>>,
     search: &mut find::Disclosure,
     previous: &[turn::Turn],
     previous_items: &[Arc<chat::Item>],
@@ -1998,7 +1999,7 @@ fn carry_step_disclosures(
         .collect();
     let windows: Vec<_> = previous
         .iter()
-        .map(|turn| kept.get(&turn.key).copied())
+        .map(|turn| kept.get(&turn.key).cloned())
         .collect();
     let owners: HashMap<_, _> = previous
         .iter()
@@ -2035,11 +2036,17 @@ fn carry_step_disclosures(
         };
         if let Some(choice) = choices[owner] {
             search.inherit_turn(&turn.key, choice, opened);
-        } else if let Some(earlier) = windows[owner] {
-            let rows = |turn: &turn::Turn| turn.steps.len() + turn.pauses.len();
-            let taken = rows(&previous[owner]).saturating_sub(rows(turn));
-            kept.edit()
-                .insert(turn.key.clone(), earlier.saturating_sub(taken));
+        } else if let Some(first) = &windows[owner]
+            && (turn
+                .steps
+                .iter()
+                .map(|step| step.index)
+                .chain(turn.pauses.iter().map(|pause| pause.index))
+                .filter_map(|index| next_items.get(index))
+                .any(|item| item.id == *first)
+                || !next_items.iter().any(|item| item.id == *first))
+        {
+            kept.edit().insert(turn.key.clone(), first.clone());
         }
     }
 }
@@ -4393,14 +4400,15 @@ pub(super) struct Runtime {
     /// Explicit reader choices override the configured default and survive
     /// history-page eviction within a bounded disclosure budget.
     opened: Revised<HashMap<String, bool>>,
-    /// The live previews kept once their work ended, by group key, each as
-    /// the number of the group's rows its line counts as earlier.
+    /// The live previews the reader opened a row in, by group key, each as
+    /// the id of the item naming the first row it shows.
     ///
-    /// A preview the reader opened a row in keeps showing the rows it
-    /// showed when the agent moves on, rather than opening on every earlier
-    /// step above them, which would push what the reader is reading down
-    /// the page. The reader's own choice in [`Self::opened`] outranks it.
-    kept_previews: Revised<HashMap<String, usize>>,
+    /// Such a preview keeps the rows it showed the reader: newer ones arrive
+    /// beneath, none above leaves, and when the agent moves on it keeps
+    /// them rather than opening on every earlier step above them, which
+    /// would move what the reader is reading up or down the page (#8723).
+    /// The reader's own choice in [`Self::opened`] outranks it.
+    kept_previews: Revised<HashMap<String, String>>,
     /// The exchanges, by their group's key, whose edit cards the reader
     /// asked to see all of rather than the first few.
     edits_unfolded: Revised<HashSet<String>>,
