@@ -494,7 +494,7 @@ pub fn item(item: &chat::Item, place: &Place) -> api::Item {
             text: text.clone(),
             thinking: *thinking,
             commentary: match phase {
-                chat::Phase::Final => false,
+                chat::Phase::Final | chat::Phase::Steer => false,
                 chat::Phase::Commentary => true,
             },
         },

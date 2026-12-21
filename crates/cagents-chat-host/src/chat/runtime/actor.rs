@@ -2439,6 +2439,10 @@ impl Actor {
                     | Event::Session { .. }
             )
             .then(|| event.clone());
+            if let Event::Item(item) = &mut event {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                place_reader_message(&state, &self.indices, item);
+            }
             let events = if frame_error.is_some() {
                 None
             } else {

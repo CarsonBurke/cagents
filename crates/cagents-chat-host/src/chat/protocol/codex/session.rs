@@ -1691,6 +1691,10 @@ impl Codex {
         for turn in turns.iter().rev() {
             let turn_id = string(turn, "id")?;
             let active = turn["status"] == "inProgress";
+            // Codex keeps a message steered into a turn among that turn's
+            // items, after what the agent had done by then. A reader's message
+            // after the agent's first item steered work under way.
+            let mut worked = false;
             if turn["itemsView"]
                 .as_str()
                 .is_some_and(|view| view != "full")
@@ -1770,7 +1774,11 @@ impl Codex {
                         windows.insert(id.to_owned(), window);
                     })?
                 };
-                for item in parsed {
+                for mut item in parsed {
+                    if worked {
+                        item.mark_steered();
+                    }
+                    worked |= item.role == Role::Assistant;
                     if active && self.activity.is_busy() {
                         // Completed history releases an unseen completion;
                         // live history cannot replace a more recent stream.

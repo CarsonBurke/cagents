@@ -2628,6 +2628,123 @@ fn snapshot_plan_turn_records_the_turn_that_changed_the_plan() {
     assert_eq!(state.plan_turn, None);
 }
 
+/// A reader's message that reaches a turn the agent is already working on is
+/// a steer; one that begins a turn, whichever side of the turn's start the
+/// provider reports it on, is not.
+#[test]
+fn a_reader_message_reaching_work_under_way_is_a_steer() {
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    // As the actor does: placed before the store keeps it, then projected.
+    let apply = |state: &mut Snapshot, indices: &mut BTreeMap<String, usize>, mut event| {
+        if let Event::Item(item) = &mut event {
+            place_reader_message(state, indices, item);
+        }
+        apply_event(state, indices, event);
+    };
+    let text = |id: &str, role| {
+        Event::Item(Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        })
+    };
+    let steered = |state: &Snapshot, id: &str| {
+        state
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap_or_else(|| panic!("{id} is in the transcript"))
+            .steered()
+    };
+    // Claude and ACP report the message that begins a turn before the turn.
+    apply(&mut state, &mut indices, text("prompt", Role::User));
+    apply(&mut state, &mut indices, Event::TurnStarted);
+    // A message sent before the agent says anything has nothing to steer.
+    apply(&mut state, &mut indices, text("early", Role::User));
+    apply(&mut state, &mut indices, text("narration", Role::Assistant));
+    apply(&mut state, &mut indices, text("steer", Role::User));
+    // The provider repeating a message keeps the place it first had.
+    apply(&mut state, &mut indices, text("steer", Role::User));
+    // What the agent says is never a steer, and a delivery is not the
+    // reader's message.
+    apply(&mut state, &mut indices, text("answer", Role::Assistant));
+    apply(
+        &mut state,
+        &mut indices,
+        Event::Item(Item {
+            content: ItemContent::Delivery {
+                kind: crate::chat::DeliveryKind::Message,
+                from: "agent".into(),
+                sender: String::new(),
+                summary: String::new(),
+                body: "Report".into(),
+            },
+            ..crate::chat::stopped_notice("delivery".into())
+        }),
+    );
+    apply(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: crate::notifications::Kind::Succeeded,
+        },
+    );
+    // Codex reports the message that begins a turn after the turn.
+    apply(&mut state, &mut indices, Event::TurnStarted);
+    apply(&mut state, &mut indices, text("follow-up", Role::User));
+    apply(&mut state, &mut indices, text("reply", Role::Assistant));
+    apply(&mut state, &mut indices, Event::TurnSettled);
+    // Once the turn ended, a message begins the next.
+    apply(&mut state, &mut indices, text("after", Role::User));
+    for (id, expected) in [
+        ("prompt", false),
+        ("early", false),
+        ("narration", false),
+        ("steer", true),
+        ("answer", false),
+        ("delivery", false),
+        ("follow-up", false),
+        ("reply", false),
+        ("after", false),
+    ] {
+        assert_eq!(steered(&state, id), expected, "{id}");
+    }
+
+    // A turn found already running has been at work if the agent said or
+    // did something after the message that began it.
+    apply(&mut state, &mut indices, Event::TurnAdopted);
+    apply(&mut state, &mut indices, text("adopted early", Role::User));
+    assert!(!steered(&state, "adopted early"));
+    apply(
+        &mut state,
+        &mut indices,
+        text("adopted work", Role::Assistant),
+    );
+    apply(&mut state, &mut indices, Event::TurnSettled);
+    apply(&mut state, &mut indices, Event::TurnAdopted);
+    apply(&mut state, &mut indices, text("adopted steer", Role::User));
+    assert!(steered(&state, "adopted steer"));
+
+    // A cleared conversation has no turn at work.
+    apply(
+        &mut state,
+        &mut indices,
+        Event::Reset {
+            reason: "reset".into(),
+        },
+    );
+    apply(&mut state, &mut indices, text("fresh", Role::User));
+    assert!(!steered(&state, "fresh"));
+}
+
 #[test]
 fn the_provider_exiting_closes_an_agent_waiting_on_its_background_work() {
     let mut state = Snapshot::default();

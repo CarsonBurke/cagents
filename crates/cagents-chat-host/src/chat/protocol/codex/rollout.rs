@@ -903,6 +903,10 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
     // Raw calls no item in their turn describes, each with its place in `items`.
     let mut raw_tools = Vec::new();
     let mut turn = RawTurn::default();
+    // Where the turn being read began in `items`, once a turn start was read.
+    // Before one, as in a fork's copy of its parent's history, no message is
+    // known to have joined a turn under way.
+    let mut turn_start = None;
     let mut reader = BufReader::new(reader);
     let mut text = Vec::new();
     for line in first_line.. {
@@ -938,7 +942,18 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                         .as_str()
                         .filter(|id| !id.is_empty())
                         .map_or_else(line_id, str::to_owned);
-                    items.push(item(id, entry));
+                    let mut entry = item(id, entry);
+                    // Codex records a message steered into a turn in that
+                    // turn, after what the agent had done by then.
+                    if turn_start.is_some_and(|start: usize| {
+                        !turn.calls.is_empty()
+                            || items[start..]
+                                .iter()
+                                .any(|item: &Item| item.role == Role::Assistant)
+                    }) {
+                        entry.mark_steered();
+                    }
+                    items.push(entry);
                 }
             }
             RecordKind::AgentMessage => {
@@ -950,7 +965,10 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                     items.push(item(id, entry));
                 }
             }
-            RecordKind::TurnStart => turn.finish(&mut raw_tools),
+            RecordKind::TurnStart => {
+                turn.finish(&mut raw_tools);
+                turn_start = Some(items.len());
+            }
             RecordKind::RawCall => {
                 let call = (
                     Role::Assistant,
@@ -1815,6 +1833,24 @@ mod tests {
             "a labelled image is not marked twice"
         );
         assert!(crate::chat::is_stopped_notice(&items[10].content));
+        // A message within a turn, after what the agent did in it, steered
+        // that work. Nothing replayed before the first turn start is known
+        // to have joined a turn.
+        let steered: Vec<_> = items
+            .iter()
+            .filter(|item| item.role == Role::User)
+            .map(|item| (item.id.as_str(), item.steered()))
+            .collect();
+        assert_eq!(
+            steered,
+            [
+                ("line-4", false),
+                ("line-7", false),
+                ("amsg_1", false),
+                ("line-20", true),
+                ("line-21", true)
+            ]
+        );
         let serialized = serde_json::to_string(&items).unwrap();
         for hidden in [
             "AGENTS.md",

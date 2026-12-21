@@ -5372,6 +5372,48 @@ fn a_subagent_listing_pages_past_32_children_and_keeps_the_newest_live() {
     assert!(listing(&last).is_none());
 }
 
+/// Codex keeps a message steered into a turn among that turn's items, so a
+/// reopened conversation still knows it reached work under way, as a live
+/// one did.
+#[test]
+fn a_history_page_marks_a_message_steered_into_its_turn() {
+    let mut adapter = adapter();
+    let user =
+        |id: &str| json!({"type":"userMessage","id":id,"content":[{"type":"text","text":id}]});
+    let answer = |id: &str| json!({"type":"agentMessage","id":id,"text":id});
+    let mut opened = Step::default();
+    adapter
+        .page(
+            // Newest first.
+            &json!({"data":[
+                {"id":"later","status":"completed","itemsView":"full",
+                    "items":[user("follow-up"), answer("reply")]},
+                {"id":"earlier","status":"completed","itemsView":"full",
+                    "items":[user("prompt"), answer("narration"), user("steer"), answer("answer")]},
+            ],"nextCursor":null}),
+            &mut opened,
+            false,
+        )
+        .unwrap();
+    let Some(Event::LatestHistory { items, .. }) = opened.events.first() else {
+        panic!("the page is the latest history: {:?}", opened.events);
+    };
+    let steered = items
+        .iter()
+        .filter(|item| item.role == Role::User)
+        .map(|item| {
+            (
+                item.id.split('/').nth(1).unwrap_or_default(),
+                item.steered(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        steered,
+        [("prompt", false), ("steer", true), ("follow-up", false)]
+    );
+}
+
 #[test]
 fn a_reopened_conversation_lists_its_many_settled_subagents_without_working_ones() {
     let mut parent = adapter();

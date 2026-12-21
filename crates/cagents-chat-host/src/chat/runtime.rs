@@ -51,8 +51,9 @@ mod projection;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
-    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, record_turn_outcome,
-    recover_history_error, recover_login_error, stop_snapshot_steps, stop_snapshot_subagents,
+    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, place_reader_message,
+    record_turn_outcome, recover_history_error, recover_login_error, stop_snapshot_steps,
+    stop_snapshot_subagents,
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};

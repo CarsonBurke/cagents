@@ -1123,6 +1123,13 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub reader_stop_accepted: bool,
+    /// Whether the agent has put anything in the transcript since the
+    /// parent turn began, so that a reader's message arriving now reached
+    /// work under way: a steer ([`Phase::Steer`]).
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub turn_worked: bool,
     /// The provider's own last status detail, which `detail` returns to
     /// once no outcome is said in its place. Absent until the provider has
     /// given one in this process.
@@ -2527,7 +2534,7 @@ pub enum Role {
     Assistant,
     System,
 }
-/// Where an assistant message sits within its turn.
+/// Where a message sits within its turn.
 ///
 /// Providers narrate continuously while they work and only a small fraction of
 /// what they emit is the answer to the question. Measured over this
@@ -2535,13 +2542,47 @@ pub enum Role {
 /// against 13 750 final answers. A transcript that renders both identically
 /// buries the answer in the narration, so the distinction has to reach the
 /// view rather than being flattened away in the adapter.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A reader's message is `Final` unless it reached a turn already at work,
+/// when it is `Steer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum Phase {
-    /// The answer a turn was asked for.
+    /// The answer a turn was asked for, or the reader's message that began
+    /// one.
     #[default]
     Final,
     /// Progress narration emitted while the turn is still working.
     Commentary,
+    /// A reader's message that reached a turn the agent was already working
+    /// on: it steered that work rather than following it. What the agent
+    /// said before it is not its answer, as nothing had finished.
+    ///
+    /// Only a reader's message is marked so, and only where the daemon saw
+    /// the turn at work when the message arrived or the provider's history
+    /// records the turn it joined.
+    Steer,
+}
+
+/// Encoded as the derived implementation would, except that a client from
+/// before [`Phase::Steer`] existed is sent it as `Final`, as every reader
+/// message was before.
+impl Serialize for Phase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let phase = match self {
+            Self::Steer
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::READER_STEERS) =>
+            {
+                Self::Final
+            }
+            phase => *phase,
+        };
+        let name = match phase {
+            Self::Final => "Final",
+            Self::Commentary => "Commentary",
+            Self::Steer => "Steer",
+        };
+        serializer.serialize_unit_variant("Phase", phase as u32, name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -3012,6 +3053,39 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether this is a reader's message that reached a turn the agent was
+    /// already working on ([`Phase::Steer`]), rather than one that began a
+    /// turn. Unknown for a message from a daemon before protocol
+    /// [`READER_STEERS`](crate::terminal_ipc::READER_STEERS), or one whose
+    /// provider history does not record the turn it joined: such a message
+    /// reads as having begun a turn.
+    pub fn steered(&self) -> bool {
+        self.role == Role::User
+            && matches!(
+                self.content,
+                ItemContent::Text {
+                    thinking: false,
+                    phase: Phase::Steer,
+                    ..
+                }
+            )
+    }
+
+    /// Marks a reader's message as one that reached a turn already at work
+    /// ([`Phase::Steer`]). Anything else is left as it is.
+    #[cfg(feature = "host")]
+    pub fn mark_steered(&mut self) {
+        if self.role == Role::User
+            && let ItemContent::Text {
+                thinking: false,
+                phase,
+                ..
+            } = &mut self.content
+        {
+            *phase = Phase::Steer;
+        }
+    }
+
     /// Whether this is a later part of an item too long for one, which is still
     /// a single thing the provider did or said.
     #[cfg(feature = "host")]
