@@ -608,7 +608,8 @@ mod focus {
         Box::new(operation::focusable::focus_next::<()>())
     }
 
-    pub(super) fn enter() -> iced::Event {
+    /// Enter going down, or one of the repeats of an Enter held down.
+    pub(super) fn enter(repeat: bool) -> iced::Event {
         let key = iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter);
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key: key.clone(),
@@ -617,8 +618,27 @@ mod focus {
             location: iced::keyboard::Location::Standard,
             modifiers: iced::keyboard::Modifiers::empty(),
             text: None,
-            repeat: false,
+            repeat,
         })
+    }
+
+    /// A pane on a live group whose earlier line the keyboard opened it
+    /// from, Tab having reached that line from the group's own line.
+    pub(super) fn opened_from_the_earlier_line() -> Pane {
+        let (runtime, _handle) = working(&work(7, true));
+        let mut pane = Pane::new(runtime);
+        let none = iced::mouse::Cursor::Unavailable;
+        drop(pane.frame(&[], none, vec![focus(pane.group_line()), tab()]));
+        assert_eq!(pane.focused(), Some(pane.earlier_line()));
+        let opened = pane.frame(&[enter(false)], none, Vec::new());
+        assert!(
+            matches!(&opened[..], [Message::ChatUi(Action::OpenTurn(target, key))]
+                if *target == pane.target && *key == pane.key),
+            "{opened:?}"
+        );
+        let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+        assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
+        pane
     }
 }
 
@@ -628,38 +648,42 @@ mod focus {
 /// (#8721).
 #[test]
 fn opening_the_group_from_the_earlier_line_hands_the_keyboard_to_its_line() {
-    let (runtime, _handle) = working(&work(7, true));
-    let mut pane = focus::Pane::new(runtime);
+    let mut pane = focus::opened_from_the_earlier_line();
     let none = iced::mouse::Cursor::Unavailable;
-    // Tab from the group's line reaches the line beneath it.
-    drop(pane.frame(
-        &[],
-        none,
-        vec![focus::focus(pane.group_line()), focus::tab()],
-    ));
-    assert_eq!(pane.focused(), Some(pane.earlier_line()));
-
-    let opened = pane.frame(&[focus::enter()], none, Vec::new());
-    assert!(
-        matches!(&opened[..], [Message::ChatUi(Action::OpenTurn(target, key))]
-            if *target == pane.target && *key == pane.key),
-        "{opened:?}"
-    );
-    let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
-    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
-
-    // The next frame draws the open group, without the line that opened it.
+    // The next frame draws the open group, without the line that opened
+    // it. Drawing it is all that hands the keyboard on, as in the window:
+    // nothing else operates on the pane before the next key arrives.
     drop(pane.frame(&[], none, Vec::new()));
-    assert_eq!(pane.focused(), Some(pane.group_line()));
-    // And Enter there closes the group again, as its line says it will.
-    let closed = pane.frame(&[focus::enter()], none, Vec::new());
+    let closed = pane.frame(&[focus::enter(false)], none, Vec::new());
     assert!(
         matches!(&closed[..], [Message::ChatUi(Action::ToggleTurn(target, key))]
             if *target == pane.target && *key == pane.key),
-        "{closed:?}"
+        "Enter reaches the group's line, which closes the group: {closed:?}"
     );
     let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
     assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Closed);
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+}
+
+/// The Enter that opened the group, held down, goes on repeating at the
+/// group's line once the keyboard is there; its repeats leave the group
+/// open rather than closing it again.
+#[test]
+fn a_held_enter_does_not_close_the_group_it_opened() {
+    let mut pane = focus::opened_from_the_earlier_line();
+    let none = iced::mouse::Cursor::Unavailable;
+    drop(pane.frame(&[], none, Vec::new()));
+    let repeated = pane.frame(&[focus::enter(true), focus::enter(true)], none, Vec::new());
+    assert!(
+        !repeated.iter().any(|message| matches!(
+            message,
+            Message::ChatUi(Action::OpenTurn(..) | Action::ToggleTurn(..))
+        )),
+        "{repeated:?}"
+    );
+    let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+    assert_eq!(runtime.strip_body(&runtime.turns[0]), StripBody::Open);
+    assert_eq!(pane.focused(), Some(pane.group_line()));
 }
 
 /// A pointer press opens the group as Enter does, but hands no keyboard
