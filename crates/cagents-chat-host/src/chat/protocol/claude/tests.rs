@@ -6607,11 +6607,17 @@ fn a_message_into_a_scheduled_run_steers_it() {
     };
     let mut turn = crate::chat::turn_work::TurnWork::default();
     let mut placed = Vec::new();
-    // Up to the scheduled run's first words, with the run still going.
-    let lines = include_str!("schedule/wakeup-2.1.325.jsonl").lines();
-    for line in lines.take(11) {
-        let step = adapter.receive(serde_json::from_str(line).unwrap());
-        placed.extend(turn.place_step(&mut step.unwrap()));
+    // Up to the scheduled run's first words, with the run still going. The
+    // recording leaves out the result that ended the turn before it.
+    let frames = include_str!("schedule/wakeup-2.1.325.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    for frame in frames.take(11) {
+        if frame["type"] == "command_lifecycle" {
+            let ended = adapter.receive(json!({"type":"result","is_error":false}));
+            placed.extend(turn.place_step(&mut ended.unwrap()));
+        }
+        placed.extend(turn.place_step(&mut adapter.receive(frame).unwrap()));
     }
     assert!(placed.iter().all(|(_, steered)| !steered), "{placed:?}");
     let mut steer = adapter
