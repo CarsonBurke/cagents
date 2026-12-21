@@ -27,6 +27,7 @@ impl Tab {
             .to_string_lossy()
             .into_owned();
         self.owned_file = None;
+        self.opened_symlinks.clear();
         self.deleted = false;
         self.pending_file = None;
         self.clear_pending_view();

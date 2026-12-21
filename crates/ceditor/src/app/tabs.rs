@@ -129,6 +129,7 @@ impl Editor {
     fn resolve_in(root: PathBuf, file: Option<PathBuf>) -> Result<Opened, String> {
         let mut opened = Self::resolve_open(root)?;
         if let Some(file) = file {
+            let original = file.clone();
             let file = file
                 .canonicalize()
                 .map_err(|error| format!("{}: {error}", file.display()))?;
@@ -140,6 +141,7 @@ impl Editor {
                     .map_err(|_| format!("{} has moved out of its folder", file.display()))?
                     .to_path_buf(),
             );
+            opened.symlinks = traversed_symlinks(&original);
         }
         Ok(opened)
     }
@@ -166,6 +168,7 @@ impl Editor {
             tab.pending_file = Some(PendingFile {
                 origin: OpenOrigin::Initial(None),
                 canonical: Some(tab.runtime.descriptor.worktree.join(&path)),
+                symlinks: Vec::new(),
                 path,
                 request: 0,
                 line: None,

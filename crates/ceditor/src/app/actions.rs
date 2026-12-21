@@ -477,10 +477,16 @@ impl Editor {
         if let Some(source) = sidebar.source_control.as_mut() {
             source.set_mutation(mutation);
         }
+        let (file_symlinks, root_symlinks) = if opened.file.is_some() {
+            (opened.symlinks, Vec::new())
+        } else {
+            (Vec::new(), opened.symlinks)
+        };
         let mut navigation = SidebarState::default();
         let pending_file = opened.file.map(|path| PendingFile {
             origin: OpenOrigin::Initial(editor),
             canonical: Some(opened.root.join(&path)),
+            symlinks: file_symlinks,
             path,
             request: 0,
             line: None,
@@ -529,6 +535,8 @@ impl Editor {
             pending_preview_scroll: None,
             pending_find: None,
             owned_file: None,
+            opened_symlinks: Vec::new(),
+            root_symlinks,
             next_open: 1,
             files_loaded: false,
             git,
@@ -654,6 +662,7 @@ impl Editor {
                 file: Some(file),
                 snapshot: None,
                 language: None,
+                symlinks: Vec::new(),
             },
             true,
         )
@@ -1089,6 +1098,7 @@ impl Editor {
             path,
             request,
             canonical: None,
+            symlinks: Vec::new(),
             line,
             change: None,
             awaits_save,
@@ -1096,9 +1106,14 @@ impl Editor {
         });
         let resolve = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                absolute
+                let canonical = absolute
                     .canonicalize()
-                    .map_err(|error| format!("{}: {error}", absolute.display()))
+                    .map_err(|error| format!("{}: {error}", absolute.display()))?;
+                let symlinks = traversed_symlinks(&absolute);
+                Ok(ResolvedFile {
+                    canonical,
+                    symlinks,
+                })
             })
             .await
             .map_err(|error| error.to_string())
@@ -1157,6 +1172,7 @@ impl Editor {
                 path: path.as_path().to_owned(),
                 request: tab.next_open,
                 canonical: Some(tab.runtime.descriptor.worktree.join(path.as_path())),
+                symlinks: Vec::new(),
                 line: None,
                 change: Some(area),
                 awaits_save: true,
@@ -1190,6 +1206,7 @@ impl Editor {
         // the language-server document follow this change rather than the
         // file that was open before the click.
         tab.owned_file = Some(tab.runtime.descriptor.worktree.join(path.as_path()));
+        tab.opened_symlinks.clear();
         tab.deleted = false;
         tab.pending_file = None;
         tab.clear_pending_view();
@@ -1310,6 +1327,7 @@ impl Editor {
                 .into_owned();
             tab.title = file_name;
             tab.owned_file = Some(canonical);
+            tab.opened_symlinks = pending.symlinks;
             tab.deleted = false;
             tab.suppress_editor_focus = (!pending.focus_editor).then(|| pending.path.clone());
             tasks.push(repository_task(tab.runtime.update(
@@ -1583,8 +1601,7 @@ impl Editor {
             }
         }
         if tasks.is_empty() {
-            self.notice =
-                Some("Wait for the renamed file to open: it carries your unsaved edits.".into());
+            self.push_notice("Wait for the file to reopen: it carries your unsaved edits.".into());
         }
         tasks.push(deferred);
         Some(Task::batch(tasks))

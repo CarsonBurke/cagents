@@ -860,6 +860,7 @@ fn open_real_git(app: &mut Editor, root: &Path, file: Option<&str>) -> CardId {
             file: file.map(PathBuf::from),
             snapshot: Some(Arc::new(snapshot)),
             language: None,
+            symlinks: Vec::new(),
         },
         true,
     );
@@ -2362,7 +2363,7 @@ fn a_path_with_a_line_moves_to_the_tab_that_has_the_file_open() {
     drop(app.update(Message::FileResolved(
         id,
         request,
-        Ok(root.join("other.txt")),
+        Ok(root.join("other.txt").into()),
     )));
     assert_eq!(app.active, Some(owner));
     assert_eq!(caret(&app, owner), Some((3, 1)));
@@ -2401,7 +2402,7 @@ fn a_path_with_a_line_opens_the_file_at_that_line() {
     drop(app.update(Message::FileResolved(
         id,
         request,
-        Ok(root.join("other.txt")),
+        Ok(root.join("other.txt").into()),
     )));
     // The second open is the tab's second load.
     drop(
@@ -5492,6 +5493,7 @@ fn explicit_startup_file_is_selected_without_duplicating_a_restored_tab() {
             file: Some(file.into()),
             snapshot: None,
             language: None,
+            symlinks: Vec::new(),
         })
     };
     drop(app.update(Message::SessionOpened(
@@ -5528,6 +5530,7 @@ fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
             file: file.map(PathBuf::from),
             snapshot: None,
             language: None,
+            symlinks: Vec::new(),
         })
     };
     let at = |line| {
@@ -5661,6 +5664,7 @@ fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
                     file: Some("later.rs".into()),
                     snapshot: None,
                     language: None,
+                    symlinks: Vec::new(),
                 }),
             )],
         )],
@@ -5697,6 +5701,7 @@ fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
                         file: Some("in_flight.rs".into()),
                         snapshot: None,
                         language: None,
+                        symlinks: Vec::new(),
                     }),
                 ),
                 (None, Err("/gone/stale.rs: No such file".into())),
@@ -5722,6 +5727,7 @@ fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
                     file: Some("c.rs".into()),
                     snapshot: None,
                     language: None,
+                    symlinks: Vec::new(),
                 }),
             )],
         )],
@@ -5748,6 +5754,7 @@ fn launches_wait_for_the_saved_tabs_and_for_a_cancelled_close() {
                 file: Some("d.rs".into()),
                 snapshot: None,
                 language: None,
+                symlinks: Vec::new(),
             }),
         )],
     )));
@@ -5789,6 +5796,7 @@ fn close_window_declines_in_flight_handoffs_and_persists_committed_ones() {
                     file: Some("placed.rs".into()),
                     snapshot: None,
                     language: None,
+                    symlinks: Vec::new(),
                 }),
             )],
         )],
@@ -5842,6 +5850,7 @@ fn timed_out_handoff_is_dropped_without_opening_duplicate_tabs() {
                     file: Some("slow.rs".into()),
                     snapshot: None,
                     language: None,
+                    symlinks: Vec::new(),
                 }),
             )],
         )],
@@ -5895,6 +5904,7 @@ fn multi_group_launch_opened_keeps_focus_on_the_last_group() {
                         file: Some("a.rs".into()),
                         snapshot: None,
                         language: None,
+                        symlinks: Vec::new(),
                     }),
                 )],
             ),
@@ -5907,6 +5917,7 @@ fn multi_group_launch_opened_keeps_focus_on_the_last_group() {
                         file: Some("c.rs".into()),
                         snapshot: None,
                         language: None,
+                        symlinks: Vec::new(),
                     }),
                 )],
             ),
@@ -6106,6 +6117,7 @@ fn add(app: &mut Editor, root: &str, file: Option<&str>) -> CardId {
             file: file.map(PathBuf::from),
             snapshot: None,
             language: None,
+            symlinks: Vec::new(),
         },
         true,
     ));
@@ -6412,6 +6424,7 @@ fn open_real_folder(app: &mut Editor, root: &Path, file: Option<&str>) -> CardId
             file: file.map(PathBuf::from),
             snapshot: None,
             language: None,
+            symlinks: Vec::new(),
         },
         true,
     );
@@ -6510,6 +6523,7 @@ fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
         origin: OpenOrigin::Initial(None),
         path: "renamed.txt".into(),
         canonical: Some(root.join("renamed.txt")),
+        symlinks: Vec::new(),
         request: tab.next_open,
         line: None,
         change: None,
@@ -6845,6 +6859,494 @@ fn an_autosave_of_a_deleted_file_is_dropped() {
     assert!(app.pending_save_as.is_empty());
 }
 
+fn open_sidebar_file(app: &mut Editor, id: CardId, path: &str) {
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    let task = app.update(Message::Sidebar(SidebarAction::OpenFile {
+        key,
+        path: RepoPath::parse(path).unwrap(),
+    }));
+    run_tasks(app, task);
+}
+
+#[test]
+fn traversed_symlinks_handles_chains_directory_links_and_parent_dir_traversal() {
+    let (_directory, root) = plain_folder();
+    std::os::unix::fs::symlink("a.txt", root.join("second.txt")).unwrap();
+    std::os::unix::fs::symlink("second.txt", root.join("first.txt")).unwrap();
+    std::os::unix::fs::symlink("sub", root.join("dirlink")).unwrap();
+
+    assert!(traversed_symlinks(&root.join("a.txt")).is_empty());
+    assert_eq!(
+        traversed_symlinks(&root.join("second.txt")),
+        vec![root.join("second.txt")]
+    );
+    assert_eq!(
+        traversed_symlinks(&root.join("first.txt")),
+        vec![root.join("first.txt"), root.join("second.txt")]
+    );
+    assert_eq!(
+        traversed_symlinks(&root.join("dirlink/b.txt")),
+        vec![root.join("dirlink")]
+    );
+    assert_eq!(
+        traversed_symlinks(&root.join("dirlink/../a.txt")),
+        vec![root.join("dirlink")]
+    );
+
+    // Symlink loops terminate cleanly under the hop bound, and broken links
+    // record the traversed link without failing.
+    std::os::unix::fs::symlink("loop_b", root.join("loop_a")).unwrap();
+    std::os::unix::fs::symlink("loop_a", root.join("loop_b")).unwrap();
+    assert_eq!(
+        traversed_symlinks(&root.join("loop_a")),
+        vec![root.join("loop_a"), root.join("loop_b")]
+    );
+    std::os::unix::fs::symlink("does-not-exist.txt", root.join("dangling.txt")).unwrap();
+    assert_eq!(
+        traversed_symlinks(&root.join("dangling.txt")),
+        vec![root.join("dangling.txt")]
+    );
+}
+
+#[test]
+fn deleting_a_symlink_re_resolves_a_clean_tab_opened_through_it_and_notifies() {
+    let (_directory, root) = plain_folder();
+    std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, id, "link.txt");
+    {
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.title, "link.txt");
+        assert_eq!(
+            tab.owned_file.as_deref(),
+            Some(root.join("a.txt").as_path())
+        );
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("link.txt")));
+        assert_eq!(tab.runtime.linked_source(), Some(Path::new("a.txt")));
+        assert_eq!(tab.opened_symlinks, vec![root.join("link.txt")]);
+    }
+
+    // Active tab opened through the symlink re-resolves onto the surviving target.
+    delete_permanently(&mut app, id, "link.txt");
+    assert!(!root.join("link.txt").exists());
+    assert!(root.join("a.txt").exists());
+    assert!(app.closing.is_none());
+    let tab = app.tab(id).expect("the tab stays open on the target");
+    assert!(!tab.deleted);
+    assert_eq!(tab.title, "a.txt");
+    assert_eq!(
+        tab.owned_file.as_deref(),
+        Some(root.join("a.txt").as_path())
+    );
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert_eq!(tab.runtime.linked_source(), None);
+    assert!(tab.opened_symlinks.is_empty());
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("link.txt was deleted; a.txt still exists and stays open.")
+    );
+
+    // An inactive tab opened through a symlink also stays open and re-resolves
+    // rather than closing when another tab deletes the symlink.
+    app.notice = None;
+    std::os::unix::fs::symlink("sub/b.txt", root.join("link_b.txt")).unwrap();
+    let other = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, other, "link_b.txt");
+    drop(app.update(Message::Select(id)));
+    delete_permanently(&mut app, id, "link_b.txt");
+    let tab_other = app
+        .tab(other)
+        .expect("inactive tab on surviving target must not close");
+    assert_eq!(tab_other.title, "b.txt");
+    assert_eq!(
+        tab_other.owned_file.as_deref(),
+        Some(root.join("sub/b.txt").as_path())
+    );
+    assert_eq!(
+        tab_other.runtime.selected_path(),
+        Some(Path::new("sub/b.txt"))
+    );
+    assert_eq!(tab_other.runtime.linked_source(), None);
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("link_b.txt was deleted; sub/b.txt still exists and stays open.")
+    );
+}
+
+#[test]
+fn deleting_a_symlink_re_resolves_a_dirty_tab_opened_through_it_without_losing_edits() {
+    let (_directory, root) = plain_folder();
+    std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, id, "link.txt");
+    paste(&mut app, id, "unsaved ");
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+
+    file_command(&mut app, id, "link.txt", FileCommand::Delete);
+    assert!(
+        !app.file_dialog.as_ref().unwrap().unsaved,
+        "deleting a link does not delete the target file holding unsaved edits"
+    );
+    app.file_dialog.as_mut().unwrap().permanent = true;
+    submit_file_dialog(&mut app, None);
+
+    assert!(!root.join("link.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "saved\n"
+    );
+    assert!(
+        app.closing.is_none(),
+        "surviving target does not trigger Save As prompt"
+    );
+    let tab = app.tab(id).unwrap();
+    assert!(!tab.deleted);
+    assert_eq!(tab.title, "a.txt");
+    assert_eq!(
+        tab.owned_file.as_deref(),
+        Some(root.join("a.txt").as_path())
+    );
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert_eq!(tab.runtime.linked_source(), None);
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(
+        tab.runtime.editor_text().as_deref(),
+        Some("unsaved saved\n")
+    );
+    assert!(tab.carried_text.is_none());
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("link.txt was deleted; a.txt still exists and stays open.")
+    );
+
+    // Saving writes directly to the surviving target and never recreates the link.
+    let save = app.update(Message::Repository(RepositoryAction::Save {
+        card: id,
+        overwrite: false,
+    }));
+    run_tasks(&mut app, save);
+    assert!(!root.join("link.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "unsaved saved\n"
+    );
+    assert!(!app.tab(id).unwrap().runtime.is_dirty());
+}
+
+#[test]
+fn deleting_a_symlink_notifies_a_canonicalized_tab_and_leaves_direct_tabs_alone() {
+    let (_directory, root) = plain_folder();
+    std::os::unix::fs::symlink("a.txt", root.join("link_a.txt")).unwrap();
+    std::os::unix::fs::symlink("sub/b.txt", root.join("link_b.txt")).unwrap();
+    let mut app = editor();
+    app.settings.editor_auto_save = false;
+
+    // Tab A opened through link_a.txt via OpenBatch::resolve (CLI / Open file),
+    // which canonicalizes immediately onto a.txt.
+    let opened = Editor::resolve_open(root.join("link_a.txt")).unwrap();
+    assert_eq!(opened.symlinks, vec![root.join("link_a.txt")]);
+    let task = app.add(opened, true);
+    run_tasks(&mut app, task);
+    let tab_a = app.active.unwrap();
+    paste(&mut app, tab_a, "edited ");
+
+    // Tab B opened sub/b.txt directly, never through link_b.txt.
+    let tab_b = open_real_folder(&mut app, &root, Some("sub/b.txt"));
+
+    delete_permanently(&mut app, tab_b, "link_a.txt");
+    assert!(!root.join("link_a.txt").exists());
+    assert!(app.closing.is_none());
+    let a = app.tab(tab_a).unwrap();
+    assert!(!a.deleted);
+    assert!(a.opened_symlinks.is_empty());
+    assert!(a.runtime.is_dirty());
+    assert_eq!(a.runtime.editor_text().as_deref(), Some("edited saved\n"));
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("link_a.txt was deleted; a.txt still exists and stays open.")
+    );
+
+    // Deleting link_b.txt does not notify tab_b, which opened sub/b.txt directly.
+    app.notice = None;
+    delete_permanently(&mut app, tab_b, "link_b.txt");
+    assert!(!root.join("link_b.txt").exists());
+    assert!(app.notice.is_none());
+    assert_eq!(
+        app.tab(tab_b).unwrap().runtime.selected_path(),
+        Some(Path::new("sub/b.txt"))
+    );
+}
+
+#[test]
+fn deleting_a_symlink_target_still_closes_clean_tabs_and_prompts_dirty_tabs() {
+    let (_directory, root) = plain_folder();
+    std::os::unix::fs::symlink("a.txt", root.join("link_a.txt")).unwrap();
+    std::os::unix::fs::symlink("sub/b.txt", root.join("link_b.txt")).unwrap();
+    let mut app = editor();
+    let clean = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, clean, "link_a.txt");
+    let dirty = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, dirty, "link_b.txt");
+    paste(&mut app, dirty, "unsaved ");
+    let control = open_real_folder(&mut app, &root, None);
+
+    // Deleting the actual target closes the clean tab opened via link_a.txt.
+    delete_permanently(&mut app, control, "a.txt");
+    assert!(app.tab(clean).is_none());
+
+    // Deleting the actual target of a dirty tab opened via link_b.txt keeps its
+    // edits and prompts for Save As.
+    delete_permanently(&mut app, control, "sub/b.txt");
+    assert_eq!(app.closing, Some(dirty));
+    let tab = app.tab(dirty).unwrap();
+    assert!(tab.deleted);
+    assert_eq!(
+        tab.runtime.editor_text().as_deref(),
+        Some("unsaved inner\n")
+    );
+
+    // Deleting the now-dangling link afterwards leaves the deleted dirty tab intact.
+    drop(app.update(Message::CancelClose));
+    assert_eq!(app.active, Some(dirty));
+    app.notice = None;
+    delete_permanently(&mut app, dirty, "link_b.txt");
+    let tab = app.tab(dirty).unwrap();
+    assert!(tab.deleted);
+    assert_eq!(
+        tab.runtime.editor_text().as_deref(),
+        Some("unsaved inner\n")
+    );
+    assert!(app.notice.is_none());
+}
+
+#[test]
+fn deleting_directory_chained_cross_folder_and_escaping_symlinks_behaves_consistently() {
+    let (_directory, root) = plain_folder();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().canonicalize().unwrap();
+    std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+    std::os::unix::fs::symlink("sub", root.join("dirlink")).unwrap();
+    std::os::unix::fs::symlink("a.txt", root.join("mid.txt")).unwrap();
+    std::os::unix::fs::symlink("mid.txt", root.join("chain.txt")).unwrap();
+    std::os::unix::fs::symlink(root.join("a.txt"), outside.join("ext_link.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape.txt")).unwrap();
+
+    // 1) Directory symlink: dirlink/b.txt -> sub/b.txt.
+    let mut app = editor();
+    let dir_tab = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, dir_tab, "dirlink/b.txt");
+    delete_permanently(&mut app, dir_tab, "dirlink");
+    assert_eq!(
+        app.tab(dir_tab).unwrap().runtime.selected_path(),
+        Some(Path::new("sub/b.txt"))
+    );
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("dirlink was deleted; sub/b.txt still exists and stays open.")
+    );
+
+    // 2) Chained symlink: deleting intermediate link mid.txt re-resolves chain.txt -> a.txt.
+    app.notice = None;
+    let chain_tab = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, chain_tab, "chain.txt");
+    delete_permanently(&mut app, chain_tab, "mid.txt");
+    assert_eq!(
+        app.tab(chain_tab).unwrap().runtime.selected_path(),
+        Some(Path::new("a.txt"))
+    );
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("mid.txt was deleted; a.txt still exists and stays open.")
+    );
+
+    // 3) Cross-folder symlink: outside/ext_link.txt -> root/a.txt deleted from outside's tab.
+    let mut app = editor();
+    app.settings.editor_auto_save = false;
+    let opened = Editor::resolve_open(outside.join("ext_link.txt")).unwrap();
+    let task = app.add(opened, true);
+    run_tasks(&mut app, task);
+    let target_tab = app.active.unwrap();
+    let outside_tab = open_real_folder(&mut app, &outside, None);
+    delete_permanently(&mut app, outside_tab, "ext_link.txt");
+    assert!(app.tab(target_tab).is_some());
+    assert_eq!(
+        app.tab(target_tab).unwrap().owned_file.as_deref(),
+        Some(root.join("a.txt").as_path())
+    );
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("ext_link.txt was deleted; a.txt still exists and stays open.")
+    );
+
+    // 4) Folder tabs opened through a directory symlink (both still on the folder
+    // and after opening a file inside it): deleting the link clears root_symlinks
+    // on both and deduplicates identical notices.
+    std::os::unix::fs::symlink("sub", root.join("folder_alias")).unwrap();
+    let mut app = editor();
+    let folder_opened = Editor::resolve_open(root.join("folder_alias")).unwrap();
+    let task = app.add(folder_opened.clone(), true);
+    run_tasks(&mut app, task);
+    let alias_tab = app.active.unwrap();
+    let task = app.add(folder_opened, true);
+    run_tasks(&mut app, task);
+    let alias_with_file = app.active.unwrap();
+    open_sidebar_file(&mut app, alias_with_file, "b.txt");
+    let root_tab = open_real_folder(&mut app, &root, None);
+    delete_permanently(&mut app, root_tab, "folder_alias");
+    assert!(app.tab(alias_tab).is_some());
+    assert!(app.tab(alias_tab).unwrap().root_symlinks.is_empty());
+    assert!(app.tab(alias_with_file).unwrap().root_symlinks.is_empty());
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("folder_alias was deleted; sub still exists and stays open.")
+    );
+
+    // 5) Cross-worktree chain with a pending file operation blocks deleting the
+    // intermediate symlink in another worktree until the pending open finishes.
+    std::os::unix::fs::symlink(root.join("a.txt"), outside.join("hop.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("hop.txt"), root.join("via_outside.txt")).unwrap();
+    let mut app = editor();
+    let chain_tab = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, chain_tab, "via_outside.txt");
+    app.tab_mut(chain_tab).unwrap().pending_file = Some(PendingFile {
+        origin: OpenOrigin::Visit,
+        path: "via_outside.txt".into(),
+        request: 99,
+        canonical: Some(root.join("a.txt")),
+        symlinks: vec![root.join("via_outside.txt"), outside.join("hop.txt")],
+        line: None,
+        change: None,
+        awaits_save: false,
+        focus_editor: true,
+    });
+    assert!(
+        app.file_operation_blocked(&outside.join("hop.txt"))
+            .is_some()
+    );
+
+    // 6) Escaping symlink opened from sidebar (read-only refusal): deleting it
+    // closes an inactive tab rather than keeping a dead link open.
+    let mut app = editor();
+    let escape_tab = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, escape_tab, "escape.txt");
+    let control = open_real_folder(&mut app, &root, None);
+    delete_permanently(&mut app, control, "escape.txt");
+    assert!(app.tab(escape_tab).is_none());
+    assert!(outside.join("secret.txt").exists());
+}
+
+#[test]
+fn renaming_a_folder_containing_an_open_symlink_updates_the_tab_and_keeps_edits() {
+    let (_directory, root) = plain_folder();
+    std::fs::create_dir(root.join("links")).unwrap();
+    std::os::unix::fs::symlink("../a.txt", root.join("links/link.txt")).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, id, "links/link.txt");
+    paste(&mut app, id, "unsaved ");
+
+    file_command(&mut app, id, "links", FileCommand::Rename);
+    submit_file_dialog(&mut app, Some("aliases"));
+
+    let tab = app.tab(id).unwrap();
+    assert_eq!(
+        tab.runtime.selected_path(),
+        Some(Path::new("aliases/link.txt"))
+    );
+    assert_eq!(
+        tab.owned_file.as_deref(),
+        Some(root.join("a.txt").as_path())
+    );
+    assert_eq!(tab.opened_symlinks, vec![root.join("aliases/link.txt")]);
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(
+        tab.runtime.editor_text().as_deref(),
+        Some("unsaved saved\n")
+    );
+
+    // Deleting the moved folder containing the link now re-resolves onto a.txt
+    // and keeps the unsaved edits.
+    delete_permanently(&mut app, id, "aliases");
+    assert!(!root.join("aliases").exists());
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(
+        tab.runtime.editor_text().as_deref(),
+        Some("unsaved saved\n")
+    );
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("aliases/link.txt was deleted; a.txt still exists and stays open.")
+    );
+
+    // Renaming a folder that breaks an absolute intermediate symlink inside it
+    // falls back to the surviving canonical target without losing edits.
+    std::fs::create_dir(root.join("absdir")).unwrap();
+    std::os::unix::fs::symlink(root.join("a.txt"), root.join("absdir/mid.txt")).unwrap();
+    std::os::unix::fs::symlink(root.join("absdir/mid.txt"), root.join("absdir/link.txt")).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, id, "absdir/link.txt");
+    paste(&mut app, id, "kept ");
+    file_command(&mut app, id, "absdir", FileCommand::Rename);
+    submit_file_dialog(&mut app, Some("absdir2"));
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+    assert!(tab.opened_symlinks.is_empty());
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(tab.runtime.editor_text().as_deref(), Some("kept saved\n"));
+
+    // While a rename or delete dialog is busy on a symlink (or its parent
+    // folder), saves on a dirty tab mounted on that symlink are held.
+    std::fs::create_dir(root.join("busy_dir")).unwrap();
+    std::os::unix::fs::symlink("../a.txt", root.join("busy_dir/link.txt")).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, id, "busy_dir/link.txt");
+    paste(&mut app, id, "held ");
+    file_command(&mut app, id, "busy_dir", FileCommand::Delete);
+    app.file_dialog.as_mut().unwrap().busy = true;
+    assert!(
+        app.saves_held(id),
+        "busy delete on parent folder must hold saves for dirty symlink-mounted tab"
+    );
+
+    // Renaming a folder that breaks an escaping symlink inside it clears the
+    // stale mount and returns the active tab to its folder (and closes an
+    // inactive tab).
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("secret.txt");
+    std::fs::write(&external, "outside\n").unwrap();
+    std::fs::create_dir(root.join("esc_dir")).unwrap();
+    std::os::unix::fs::symlink(&external, root.join("esc_dir/mid.txt")).unwrap();
+    std::os::unix::fs::symlink(
+        root.join("esc_dir/mid.txt"),
+        root.join("esc_dir/escape.txt"),
+    )
+    .unwrap();
+    let mut app = editor();
+    let active_id = open_real_folder(&mut app, &root, None);
+    open_sidebar_file(&mut app, active_id, "esc_dir/escape.txt");
+    assert_eq!(
+        app.tab(active_id).unwrap().runtime.selected_path(),
+        Some(Path::new("esc_dir/escape.txt"))
+    );
+    file_command(&mut app, active_id, "esc_dir", FileCommand::Rename);
+    submit_file_dialog(&mut app, Some("esc_dir2"));
+    let tab = app.tab(active_id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), None);
+    assert!(tab.opened_symlinks.is_empty());
+}
+
 #[test]
 fn a_plain_folder_lists_new_files_while_one_is_open() {
     let (_directory, root) = plain_folder();
@@ -6894,7 +7396,7 @@ fn renamed_file_reopens_under_its_new_path_and_releases_the_old_owner() {
         file_operations::FileDialogOpener::Row(RepoPath::parse("old.txt").unwrap()),
     ));
     app.file_dialog.as_mut().unwrap().busy = true;
-    drop(app.finish_file_operation(Ok("new.txt".into())));
+    drop(app.finish_file_operation(Ok(FileOperationOutcome::new("new.txt".into()))));
     assert_eq!(app.active, Some(folder));
     assert_eq!(app.file_owner(Path::new("/workspace/src/old.txt")), None);
     assert_eq!(
@@ -7008,6 +7510,7 @@ fn modal_dismissal_resumes_inactive_and_new_tabs_without_stealing_focus() {
                 file: Some("b.rs".into()),
                 snapshot: None,
                 language: None,
+                symlinks: Vec::new(),
             },
             true,
         ));
@@ -7061,6 +7564,7 @@ fn later_navigation_fences_initial_opens_and_older_path_resolution() {
             file: Some("arrival.rs".into()),
             snapshot: None,
             language: None,
+            symlinks: Vec::new(),
         }),
     )));
     assert_eq!(app.active, Some(id));
@@ -7587,7 +8091,11 @@ fn save_as_saves_the_chosen_note_after_its_tab_opens_another() {
     std::fs::write(&second, "second note\n").unwrap();
     let request = app.tab(id).unwrap().next_open;
     drop(app.request_file(id, "Untitled 2".into()));
-    drop(app.update(Message::FileResolved(id, request, Ok(second.clone()))));
+    drop(app.update(Message::FileResolved(
+        id,
+        request,
+        Ok(second.clone().into()),
+    )));
     load_selected(&mut app, id);
     assert_eq!(app.untitled_text(id), "second note\n");
 
@@ -7810,7 +8318,11 @@ fn a_tab_keeps_only_the_language_of_the_note_it_shows() {
     std::fs::write(&second, "second note\n").unwrap();
     let request = app.tab(id).unwrap().next_open;
     drop(app.request_file(id, "Untitled 2".into()));
-    drop(app.update(Message::FileResolved(id, request, Ok(second.clone()))));
+    drop(app.update(Message::FileResolved(
+        id,
+        request,
+        Ok(second.clone().into()),
+    )));
     load_selected(&mut app, id);
     // The note the tab left is not what the session reopens it on, so
     // its choice does not come back after a restart.
@@ -7820,7 +8332,7 @@ fn a_tab_keeps_only_the_language_of_the_note_it_shows() {
     // Back on the first note, the tab still holds what was chosen there.
     let request = app.tab(id).unwrap().next_open;
     drop(app.request_file(id, "Untitled".into()));
-    drop(app.update(Message::FileResolved(id, request, Ok(first))));
+    drop(app.update(Message::FileResolved(id, request, Ok(first.into()))));
     load_selected(&mut app, id);
     assert_eq!(
         app.session().languages,
@@ -7955,6 +8467,7 @@ fn open_git(
             file: file.map(PathBuf::from),
             snapshot: Some(Arc::new(changes_snapshot(entries))),
             language: None,
+            symlinks: Vec::new(),
         },
         true,
     ));
@@ -8213,7 +8726,7 @@ fn opening_a_change_tracks_that_file_instead_of_the_one_already_open() {
     drop(app.update(Message::FileResolved(
         id,
         request,
-        Ok(root.join("notes.txt")),
+        Ok(root.join("notes.txt").into()),
     )));
     drop(app.update(Message::Navigate(Direction::Forward)));
     let tab = app.tab(id).unwrap();
@@ -8243,6 +8756,7 @@ fn dirty_tab(auto_save: bool) -> (tempfile::TempDir, PathBuf, Editor, CardId) {
             file: Some("a.txt".into()),
             snapshot: None,
             language: None,
+            symlinks: Vec::new(),
         },
         true,
     );
@@ -8548,6 +9062,7 @@ fn closing_the_window_saves_autosaved_tabs_rather_than_asking() {
             file: Some("b.txt".into()),
             snapshot: None,
             language: None,
+            symlinks: Vec::new(),
         },
         true,
     );
