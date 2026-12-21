@@ -1516,6 +1516,7 @@ impl Cagents {
             return Task::none();
         }
         if self.saved_terminal_current(card).is_some() {
+            self.recovery_inventory.invalidate();
             return self.inspect_saved_terminal(card);
         }
         self.saved_terminals.entries.remove(&card);

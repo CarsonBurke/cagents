@@ -434,6 +434,7 @@ impl Cagents {
                 }
             }
             Message::HostedTerminalsObserved(terminals) => {
+                self.recovery_inventory.invalidate();
                 self.observe_hosted_descriptors(terminals)
             }
             Message::HostedTerminalSnapshot(terminals) => {

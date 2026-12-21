@@ -964,6 +964,14 @@ impl Cagents {
                 }
             }
         }
+        let retrying = !inspections.is_empty()
+            || visible_attaches
+                .iter()
+                .chain(background_attaches.iter())
+                .any(|&id| self.startup_terminal_latest(id).is_some());
+        if retrying {
+            self.recovery_inventory.invalidate();
+        }
         for id in visible_attaches.into_iter().chain(background_attaches) {
             self.terminal_adoption.restored_agent_attaches.push_back(id);
         }
@@ -1378,6 +1386,7 @@ impl Cagents {
         if matches!(&inspection.outcome, Ok(observation)
             if matches!(observation.state, StartupState::Restoring { .. }))
         {
+            self.recovery_inventory.invalidate();
             self.startup_gate.retries.restart_windows();
             self.startup_gate.views_unready = None;
         }
