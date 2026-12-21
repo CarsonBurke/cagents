@@ -121,7 +121,7 @@ struct HostTask {
     check: bool,
     /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
     reopen_blitter: bool,
-    /// Closes a browser from the loop rather than from its own creation.
+    /// Closes a browser from the loop rather than within its own callbacks.
     close: Option<Browser>,
 }
 
@@ -169,7 +169,7 @@ pub fn task(request: Option<Request>) -> Task {
     })
 }
 
-/// Closes `browser`, by force.
+/// Closes `browser`, by force: see [`host::close`].
 pub fn close_task(browser: Browser) -> Task {
     TaskBuilder::new(HostTask {
         request: None,

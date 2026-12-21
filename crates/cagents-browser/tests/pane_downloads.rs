@@ -576,8 +576,8 @@ fn a_download_retry_sent_before_pane_creation_completes_once_created() {
 /// A pane closed as soon as it opened, with a download retry in between.
 /// Chromium creates the pane's browser meanwhile, so the retry may start or be
 /// refused, and the browser may exist when the close arrives or be closed once
-/// it does. A few panes in turn meet both; that a close before the creation
-/// refuses the retry, the host's own tests say.
+/// it does. Either way the same holds, over a few panes in turn. That a close
+/// before the creation refuses the retry, the host's own tests say.
 #[test]
 fn a_pane_closed_as_it_opens_answers_its_retry_once_and_the_host_goes_on() {
     let base = serve();

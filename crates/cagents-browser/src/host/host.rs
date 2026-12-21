@@ -1957,13 +1957,22 @@ fn set_hidden(pane: PaneId, hidden: bool) {
     }
 }
 
+/// Closes `browser` from the loop, by force. A windowless browser is destroyed
+/// as it is closed, so closing it within one of its own callbacks, such as the
+/// one that says it was created, leaves CEF using a browser that is gone, which
+/// crashes the host.
+fn close_browser(browser: Browser) {
+    let mut task = client::close_task(browser);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
 pub fn close(pane: PaneId) {
     cancel_drag(pane, false);
     let (browser, pending_downloads) = with_host(|host| match host.panes.get_mut(&pane) {
         Some(state) => {
             state.closing = true;
             let pending = std::mem::take(&mut state.pending_downloads);
-            (state.browser.as_ref().and_then(|b| b.host()), pending)
+            (state.browser.clone(), pending)
         }
         None => (None, Vec::new()),
     });
@@ -1981,7 +1990,7 @@ pub fn close(pane: PaneId) {
     dismiss_dialog(pane);
     // A browser not created yet closes once it is: see [`created`].
     if let Some(browser) = browser {
-        browser.close_browser(1);
+        close_browser(browser);
     }
 }
 
@@ -2056,7 +2065,7 @@ fn quit() {
         let checker = match &host.checker {
             None => None,
             Some(Checker::Creating) => Some(None),
-            Some(Checker::Created(browser)) => Some(browser.host()),
+            Some(Checker::Created(browser)) => Some(Some(browser.clone())),
         };
         (host.panes.keys().copied().collect::<Vec<_>>(), checker)
     });
@@ -2066,7 +2075,7 @@ fn quit() {
     }
     // A checking browser still being created closes once it is.
     if let Some(Some(browser)) = checker {
-        browser.close_browser(1);
+        close_browser(browser);
     }
     for pane in open {
         close(pane);
@@ -3043,14 +3052,6 @@ pub fn view_size(pane: PaneId) -> (i32, i32, f32) {
     })
 }
 
-/// Closes a browser CEF is telling the host it created, once the loop is back:
-/// a windowless one is destroyed as it is closed, while CEF, which still has to
-/// finish creating it, goes on using it and crashes the host.
-fn close_created(browser: Browser) {
-    let mut task = client::close_task(browser);
-    post_task(ThreadId::UI, Some(&mut task));
-}
-
 pub fn created(pane: PaneId, created: Browser) {
     let (closing, retiring, stopped, url, hidden, focused, pending_downloads) =
         with_host(|host| match host.panes.get_mut(&pane) {
@@ -3087,7 +3088,7 @@ pub fn created(pane: PaneId, created: Browser) {
     };
     if closing {
         refuse_pending(pending_downloads);
-        close_created(created);
+        close_browser(created);
         return;
     }
     if hidden {
@@ -3865,7 +3866,7 @@ pub fn check_created(browser: Browser) {
     });
     // Over, or the host is quitting: it has nothing more to check.
     if ended {
-        close_created(browser);
+        close_browser(browser);
     }
 }
 
@@ -4016,7 +4017,7 @@ fn end_check(software: Option<String>) {
             host.display = None;
         }
         let checker = match &host.checker {
-            Some(Checker::Created(browser)) => browser.host(),
+            Some(Checker::Created(browser)) => Some(browser.clone()),
             _ => None,
         };
         Some((check.held, checker, device))
@@ -4038,7 +4039,7 @@ fn end_check(software: Option<String>) {
     };
     send(Event::FrameMode { mode }, Vec::new());
     if let Some(checker) = checker {
-        checker.close_browser(1);
+        close_browser(checker);
     }
     for request in held {
         handle(Some(request));
