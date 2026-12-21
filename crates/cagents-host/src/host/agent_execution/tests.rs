@@ -232,6 +232,10 @@ while IFS= read -r frame; do
             result=$(cat "$HOME/../context-usage")
           fi
           ;;
+        # Answer background settings-watcher refreshes with valid empty settings.
+        *'"subtype":"get_settings"'*)
+          result='{"effective":{},"sources":[]}'
+          ;;
       esac
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$result"
       ;;
