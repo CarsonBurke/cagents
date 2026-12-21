@@ -65,37 +65,17 @@ def completed_cohort(rows):
     }
 
 
-def shadow(slots, start, end):
-    """Compare a sample with earlier completed samples in other slots."""
-    samples = []
-    for slot in slots.glob("slot-*"):
-        for row in records(slot / "metadata-shadow.jsonl"):
-            started, elapsed = row.get("started_ns"), row.get("elapsed_ms")
-            identity = row.get("unproven_candidate")
-            output = row.get("rmeta"), row.get("diagnostics")
-            if (row.get("version") == 2 and type(started) is int and type(elapsed) is int
-                    and 0 <= elapsed and isinstance(identity, str)
-                    and all(isinstance(digest, str) for digest in output)):
-                samples.append((started, started + elapsed * 1_000_000, slot.name, identity, output))
-    finished = iter(sorted(samples, key=lambda sample: sample[1]))
-    previous = next(finished, None)
-    observed = defaultdict(lambda: defaultdict(set))
-    eligible = comparable = matched = 0
-    for started, _, slot, identity, output in sorted(samples):
-        if not start * 1_000_000_000 <= started < end * 1_000_000_000:
-            continue
-        while previous is not None and previous[1] < started:
-            _, _, other, key, products = previous
-            observed[key][other].add(products)
-            previous = next(finished, None)
-        eligible += 1
-        alternatives = observed[identity]
-        cross_slot = set().union(*(products for other, products in alternatives.items() if other != slot))
-        if cross_slot:
-            comparable += 1
-            matched += cross_slot == {output}
-    return {"eligible": eligible, "cross_slot_candidates": comparable,
-            "matching_outputs": matched, "divergent_outputs": comparable - matched}
+def unit_store(rows):
+    """Compiler units the slots' shared store served, kept or could not keep."""
+    total = Counter()
+    for row in rows:
+        phases = row.get("phases")
+        store = phases.get("unit_store") if isinstance(phases, dict) else None
+        if isinstance(store, dict):
+            total.update({name: value for name, value in store.items() if number(value)})
+    looked = total["hit"] + total["miss"]
+    return {**{name: total[name] for name in ("hit", "miss", "kept", "refused", "ms")},
+            "hit_share": round(total["hit"] / looked, 3) if looked else None}
 
 
 def summarize(slots, start, end):
@@ -105,8 +85,9 @@ def summarize(slots, start, end):
                 yield row
 
     granted = list(window(slots / "leases.log"))
+    finished = list(window(slots / "holds.log"))
     groups = defaultdict(lambda: {"own": [], "moved": []})
-    for row in window(slots / "holds.log"):
+    for row in finished:
         kind = row.get("kind")
         if isinstance(kind, str) and type(row.get("own")) is bool:
             groups[kind]["own" if row["own"] else "moved"].append(row)
@@ -120,7 +101,7 @@ def summarize(slots, start, end):
         },
         "completed_by_kind": {kind: {name: completed_cohort(rows) for name, rows in group.items()}
                               for kind, group in sorted(groups.items())},
-        "metadata_shadow": shadow(slots, start, end),
+        "unit_store": unit_store(finished),
     }
 
 

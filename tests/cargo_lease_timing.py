@@ -17,7 +17,7 @@ import cargo_lease_timing as timing
 
 
 class BuildThroughput(unittest.TestCase):
-    def test_compares_only_recorded_phases_and_earlier_cross_slot_samples(self):
+    def test_compares_only_recorded_phases_and_the_unit_store(self):
         with tempfile.TemporaryDirectory(prefix="cagents-throughput-") as directory:
             root = Path(directory)
 
@@ -33,20 +33,16 @@ class BuildThroughput(unittest.TestCase):
             ])
             log(root / "holds.log", [
                 {"time": 102, "kind": "check:1", "own": False, "held": 8,
-                 "warm_route": True, "phases": {"probe_fresh": True, "share_wait_ms": 0}},
+                 "warm_route": True, "phases": {"probe_fresh": True, "share_wait_ms": 0,
+                                               "unit_store": {"hit": 2, "ms": 20}}},
                 {"time": 103, "kind": "check:1", "own": False, "held": 32,
                  "phases": {"build_ms": 18000, "share_wait_ms": 12000, "conditional_shares": 1,
                             "conditional_blockers": ["slice_memory", "pressure", "slice_memory"]}},
                 {"time": 104, "kind": "check:1", "own": False, "held": 10,
-                 "phases": {"conditional_shares": 0, "conditional_blockers": ["slice_memory"]}},
+                 "phases": {"conditional_shares": 0, "conditional_blockers": ["slice_memory"],
+                            "unit_store": {"hit": 4, "miss": 2, "kept": 1, "refused": 1, "ms": 30}}},
             ])
 
-            def observation(started, artifact):
-                return {"version": 2, "started_ns": started * 1_000_000_000, "elapsed_ms": 100,
-                        "unproven_candidate": "key", "rmeta": artifact, "diagnostics": "same"}
-
-            log(root / "slot-0/metadata-shadow.jsonl", [observation(90, "equal"), observation(101, "equal")])
-            log(root / "slot-1/metadata-shadow.jsonl", [observation(102, "equal"), observation(110, "different")])
             command = Path(timing.__file__).with_name("build-throughput")
             result = subprocess.check_output(
                 [sys.executable, str(command), str(root), "--since", "1970-01-01T00:01:40Z",
@@ -61,11 +57,16 @@ class BuildThroughput(unittest.TestCase):
                 "blockers": {"slice_memory": 2, "pressure": 1},
             })
             self.assertEqual(moved["exact_foreign_routes_confirmed_fresh_by_probe"], 1)
-            self.assertEqual(report["metadata_shadow"], {"eligible": 3, "cross_slot_candidates": 2,
-                                                        "matching_outputs": 1, "divergent_outputs": 1})
+            self.assertEqual(report["unit_store"], {"hit": 6, "miss": 2, "kept": 1, "refused": 1, "ms": 50,
+                                                    "hit_share": 0.75})
 
 
 class LeaseTiming(unittest.TestCase):
+    def test_store_outcomes_are_counted_with_their_time(self):
+        for outcome, elapsed in (("hit", 5), ("hit", 7), ("miss", 1), ("unheard-of", 1)):
+            timing.record(self.journal, "unit_store", outcome, elapsed)
+        self.assertEqual(timing.summarize(self.journal)["unit_store"], {"hit": 2, "miss": 1, "ms": 13})
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="cagents-lease-timing-")
         self.addCleanup(temporary.cleanup)

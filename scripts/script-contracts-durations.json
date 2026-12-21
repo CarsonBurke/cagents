@@ -102,5 +102,6 @@
   "publish release git environment": 1,
   "Linux installer desktop entries": 5,
   "ceditor artifact scripts": 6,
-  "redraw latency runner": 4
+  "redraw latency runner": 4,
+  "shared compiled units": 4
 }

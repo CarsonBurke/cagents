@@ -169,6 +169,11 @@ def incremental_directories(build):
                  if _directory(profile / "incremental"))
 
 
+def profile_directories(build):
+    """Every profile's directory in a build directory. Raises as above."""
+    return tuple(_profile_paths(Path(build)))
+
+
 def prunable_incremental_directories(build, *, require_fingerprints):
     """Pruning candidates, verified individually so unsafe profiles can be skipped."""
     for profile in _profile_paths(Path(build), skip_unsafe=True):

@@ -988,7 +988,8 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py",
+                     "cargo_unit_store.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -3619,6 +3620,51 @@ class Trim(unittest.TestCase):
         self.assertTrue(self.repair_incremental(build, "new epoch"))
         self.assertFalse(fresh.exists())
         self.assertEqual(output.read_bytes(), b"compiled")
+
+    def test_a_slot_takes_up_the_unit_store_once(self):
+        build = self.slot / "src/target"
+        output = build / "debug/deps/libcached.rlib"
+        fingerprint = build / "debug/.fingerprint/cached-1"
+        leftover = build / ".cagents-units/1-libcached.rlib"
+        for path in (output.parent, fingerprint, leftover.parent, build / "debug/incremental/cached-1"):
+            path.mkdir(parents=True)
+        output.write_bytes(b"compiled")
+        built = self.slot / "built-at"
+        for path in (leftover, built):
+            path.touch()
+        self.agent["adopt_unit_store"](str(self.slot), str(build))
+        # Cargo asks for the unit again, and its memory is forecast as cold.
+        self.assertEqual([path for path in (output, fingerprint, leftover, built) if path.exists()], [])
+        self.assertTrue((build / "debug/incremental/cached-1").is_dir())
+        fingerprint.mkdir(parents=True)
+        built.touch()
+        self.agent["adopt_unit_store"](str(self.slot), str(build))
+        self.assertTrue(fingerprint.exists() and built.exists())
+
+    def test_a_slot_takes_the_unit_store_up_anew_after_a_command_without_it(self):
+        build = self.slot / "src/target"
+        fingerprint = build / "debug/.fingerprint/cached-1"
+        off = self.slot.parent / "unit-store/off"
+        off.parent.mkdir()
+        def share(**environment):
+            fingerprint.mkdir(parents=True, exist_ok=True)
+            self.agent["share_units"](str(self.slot), str(build), environment)
+            return fingerprint.exists()
+        self.assertEqual([share(), share()], [False, True])
+        self.assertEqual([share(CAGENTS_UNIT_STORE="0"), share(), share()], [True, False, True])
+        off.touch()
+        self.assertTrue(share())
+        off.unlink()
+        self.assertFalse(share())
+
+    def test_a_slot_that_cannot_take_up_the_unit_store_still_builds(self):
+        build = self.slot / "src/target"
+        (build / "debug/.fingerprint").mkdir(parents=True)
+        (self.slot / "evicted").write_text("in the way")
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.agent["adopt_unit_store"](str(self.slot), str(build))
+        self.assertIn("does not share compiled units yet", said.getvalue())
+        self.assertFalse((build / ".cagents-unit-store").exists())
 
     def test_incremental_repair_keeps_the_cache_after_a_compile_error(self):
         build = self.slot / "src/target"

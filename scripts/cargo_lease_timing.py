@@ -29,6 +29,7 @@ BYTES = {"forecast_bytes", "peak_bytes"}
 RUN_MARKERS = {"run_started_ns", "run_finished_ns"}
 PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+-]{0,47}")
+STORE_OUTCOMES = {"hit", "miss", "kept", "refused"}
 MODES = {"test", "lib", "bin", "build-script", "proc-macro"}
 POLL_SECONDS = 0.2
 POLL_NS = int(POLL_SECONDS * 1_000_000_000)
@@ -87,6 +88,9 @@ def valid(event, values):
                 and (version is None or isinstance(version, str) and bool(VERSION.fullmatch(version)))
                 and isinstance(mode, str) and mode in MODES and number(elapsed)
                 and (link is None or number(link) and 0 < link <= elapsed))
+    if event == "unit_store":
+        return (len(values) == 2 and isinstance(values[0], str) and values[0] in STORE_OUTCOMES
+                and number(values[1]))
     if len(values) != 1:
         return False
     value = values[0]
@@ -119,7 +123,7 @@ def record(path, event, *values):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             size = os.fstat(fd).st_size
-            if size + len(line) > JOURNAL_BYTES or event == "compiler" and size >= COMPILER_BYTES:
+            if size + len(line) > JOURNAL_BYTES or event in ("compiler", "unit_store") and size >= COMPILER_BYTES:
                 return
             if os.write(fd, line) != len(line):
                 os.ftruncate(fd, size)
@@ -159,6 +163,11 @@ def summarize(path):
             if link is not None:
                 group["link_sample_lower_bound_ms"] = group.get("link_sample_lower_bound_ms", 0) + link
                 group["link_sampled_units"] = group.get("link_sampled_units", 0) + 1
+        elif event == "unit_store":
+            outcome, elapsed = values
+            store = summary.setdefault("unit_store", {})
+            store[outcome] = store.get(outcome, 0) + 1
+            store["ms"] = store.get("ms", 0) + elapsed
         elif event in RUN_MARKERS:
             run[event] = values[0]
         elif event == "conditional_blocker":
