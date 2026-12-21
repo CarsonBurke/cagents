@@ -118,12 +118,15 @@ fn fingerprint(_: &File, _: &std::fs::Metadata) -> Option<Fingerprint> {
     None
 }
 
-pub(super) fn open(path: &Path) -> io::Result<Arc<File>> {
+pub(in crate::host) fn open(path: &Path) -> io::Result<Arc<File>> {
     working_directory::open(path)
         .map_err(|error| io::Error::other(format!("Automation target cannot be used: {error}")))
 }
 
-pub(super) fn verify(path: &Path, expected: &Identity) -> io::Result<(Arc<File>, Identity)> {
+pub(in crate::host) fn verify(
+    path: &Path,
+    expected: &Identity,
+) -> io::Result<(Arc<File>, Identity)> {
     let directory = open(path)?;
     let actual = Identity::capture(&directory)?;
     if !expected.matches(&actual) {

@@ -1567,3 +1567,746 @@ fn candidates_changed_pushes_on_store_mutations_and_refresh_observations_not_noo
     drop(watcher);
     daemon.join().unwrap();
 }
+
+#[test]
+fn steward_queue_orders_by_event_sequence_enforces_user_authority_and_handles_backlog_cancel_retry()
+{
+    use crate::automations::{DirectoryIdentity, PromptScope, SessionMode, When, builtin};
+    use crate::candidates::{
+        StewardMode, StewardRequest, StewardResponse, StewardStatus, StewardWaitReason,
+    };
+
+    let (temp, host, repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+
+    // Create a second worktree in the same repo so we can test FIFO ordering
+    // across multiple candidates.
+    let worktree2 = temp.path().join("wt2");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "candidate-two",
+            worktree2.to_str().unwrap(),
+        ],
+    );
+    git(
+        &worktree2,
+        &["commit", "--allow-empty", "-m", "Second candidate"],
+    );
+
+    let c1 = Uuid::new_v4();
+    let c2 = Uuid::new_v4();
+    create(&host, c1, &worktree);
+    create(&host, c2, &worktree2);
+
+    // Create and enable a project-scoped CandidateSteward automation.
+    let auto_id = {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut guard = registry.lock().unwrap();
+        guard
+            .apply(&ModelEdit::OpenProject {
+                repository: repo.clone(),
+                name: "Steward repo".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        let target = crate::agent_execution::Target {
+            repository: repo.clone(),
+            directory: repo.clone(),
+            placement: None,
+        };
+        let mut def = builtin::default(builtin::CANDIDATE_STEWARD, target).unwrap();
+        // Validation rejects non-Fresh session mode and prechecks.
+        let mut bad_reuse = def.clone();
+        bad_reuse.session_mode = SessionMode::Reuse;
+        assert!(bad_reuse.validate().is_err());
+        def.when = When::CandidateSteward {
+            scope: PromptScope::Project,
+        };
+        assert!(def.validate().is_ok());
+        let created = guard
+            .create_automation(
+                def,
+                100,
+                DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            )
+            .unwrap();
+        guard
+            .set_event_automation_enabled(created.id, created.revision, true, true, 101)
+            .unwrap()
+            .id
+    };
+
+    let handle = host.services().candidates().unwrap();
+
+    // 1. Non-user (agent session) authority is refused for steward mutations.
+    let agent_auth = Authority::session("agent-session-token".into());
+    let refused = handle.process_steward(
+        &host,
+        agent_auth,
+        StewardRequest::Queue {
+            candidate: c1,
+            mode: StewardMode::Soft,
+            attempt: Uuid::new_v4(),
+            automation: auto_id,
+        },
+    );
+    assert!(
+        refused.is_err(),
+        "agent session must not queue steward work"
+    );
+
+    // 2. Legacy Request::Queue creates a PendingBacklog row needing explicit consent.
+    let backlog_attempt = Uuid::new_v4();
+    show(
+        &host,
+        Request::Queue {
+            id: c1,
+            mode: StewardMode::Soft,
+            attempt: backlog_attempt,
+        },
+    );
+    let StewardResponse::Status(status) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Status {
+                project: Some(repo.clone()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].attempt.attempt, backlog_attempt);
+    assert_eq!(status[0].attempt.status, StewardStatus::PendingBacklog);
+    assert_eq!(
+        status[0].wait_reason,
+        Some(StewardWaitReason::NeedsBacklogConsent)
+    );
+    let backlog_order = status[0].attempt.queue_order;
+
+    // 3. Queue c2 directly bound to the steward automation.
+    let a2 = Uuid::new_v4();
+    let StewardResponse::Attempt(queued2) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Queue {
+                candidate: c2,
+                mode: StewardMode::Merge,
+                attempt: a2,
+                automation: auto_id,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Attempt");
+    };
+    assert_eq!(queued2.status, StewardStatus::Queued);
+    assert_eq!(queued2.automation, Some(auto_id));
+    assert!(queued2.checkout_identity.is_some());
+    assert!(!queued2.reviewed_commit.is_empty());
+    assert!(queued2.queue_order > backlog_order);
+    // queue_order matches the StewardingQueued event's sequence exactly.
+    let c2_timeline = timeline(&host, c2, None, 50);
+    let queued_seq = c2_timeline
+        .events
+        .iter()
+        .find(|ev| {
+            matches!(
+                ev.kind,
+                EventKind::StewardingQueued { attempt, .. } if attempt == a2
+            )
+        })
+        .map(|ev| ev.sequence)
+        .expect("StewardingQueued event recorded");
+    assert_eq!(queued2.queue_order, queued_seq);
+
+    // Idempotent retry returns the same attempt; conflicting attempt ID fails.
+    let StewardResponse::Attempt(idem) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Queue {
+                candidate: c2,
+                mode: StewardMode::Merge,
+                attempt: a2,
+                automation: auto_id,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Attempt");
+    };
+    assert_eq!(idem.queue_order, queued2.queue_order);
+    assert!(
+        handle
+            .process_steward(
+                &host,
+                Authority::default(),
+                StewardRequest::Queue {
+                    candidate: c2,
+                    mode: StewardMode::Soft,
+                    attempt: a2,
+                    automation: auto_id,
+                },
+            )
+            .is_err()
+    );
+
+    // 4. Explicitly ApplyToBacklog binds c1 while preserving its earlier queue_order,
+    // so c1 runs ahead of c2 and c2 reports AheadInQueue { position: 1 }.
+    let StewardResponse::Applied(applied) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::ApplyToBacklog {
+                automation: auto_id,
+                candidates: vec![c1],
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Applied");
+    };
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].queue_order, backlog_order);
+    assert_eq!(applied[0].status, StewardStatus::Queued);
+    assert_eq!(applied[0].automation, Some(auto_id));
+
+    let StewardResponse::Status(status) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Status {
+                project: Some(repo.clone()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(status.len(), 2);
+    assert_eq!(status[0].attempt.candidate, c1);
+    assert_eq!(status[0].wait_reason, None);
+    assert_eq!(status[1].attempt.candidate, c2);
+    assert_eq!(
+        status[1].wait_reason,
+        Some(StewardWaitReason::AheadInQueue { position: 1 })
+    );
+
+    // 5. Cancel c1 returns it to Open, fences late FinishStewarding, and Retry
+    // creates a new attempt with a later queue_order while History retains both.
+    let StewardResponse::Attempt(cancelled) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Cancel {
+                candidate: c1,
+                attempt: backlog_attempt,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Attempt");
+    };
+    assert_eq!(cancelled.status, StewardStatus::Cancelled);
+    assert_eq!(show(&host, Request::Show { id: c1 }).state, State::Open);
+
+    let retry_attempt = Uuid::new_v4();
+    let StewardResponse::Attempt(retried) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Retry {
+                candidate: c1,
+                previous_attempt: backlog_attempt,
+                new_attempt: retry_attempt,
+                automation: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Attempt");
+    };
+    assert_eq!(retried.status, StewardStatus::Queued);
+    assert_eq!(retried.automation, Some(auto_id));
+    assert!(retried.queue_order > queued2.queue_order);
+
+    // Late FinishStewarding for the cancelled attempt cannot touch the successor.
+    assert!(
+        client::process_request(
+            &host,
+            USER,
+            ClientRequest::Candidates {
+                authority: Authority::default(),
+                request: Request::FinishStewarding {
+                    id: c1,
+                    attempt: backlog_attempt,
+                    detail: Some("late result".into()),
+                    pull_request: None,
+                },
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(
+        show(&host, Request::Show { id: c1 }).state,
+        State::Queued {
+            mode: StewardMode::Soft,
+            attempt: retry_attempt,
+        }
+    );
+
+    let StewardResponse::History(history) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::History { candidate: c1 },
+        )
+        .unwrap()
+    else {
+        panic!("expected History");
+    };
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].attempt, retry_attempt);
+    assert_eq!(history[1].attempt, backlog_attempt);
+
+    // 6. Discarding a queued candidate atomically cancels its steward attempt
+    // so it disappears from Status.
+    show(&host, Request::Discard { id: c2 });
+    let StewardResponse::Status(after_discard) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Status {
+                project: Some(repo.clone()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(after_discard.len(), 1);
+    assert_eq!(after_discard[0].attempt.candidate, c1);
+    assert_eq!(after_discard[0].attempt.attempt, retry_attempt);
+    assert_eq!(after_discard[0].wait_reason, None);
+
+    // 7. Legacy Soft FinishStewarding records Succeeded (not Failed) and
+    // clears Status atomically.
+    show(
+        &host,
+        Request::FinishStewarding {
+            id: c1,
+            attempt: retry_attempt,
+            detail: Some("Soft checks passed".into()),
+            pull_request: None,
+        },
+    );
+    let StewardResponse::History(after_soft) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::History { candidate: c1 },
+        )
+        .unwrap()
+    else {
+        panic!("expected History");
+    };
+    assert_eq!(after_soft[0].attempt, retry_attempt);
+    assert_eq!(after_soft[0].status, StewardStatus::Succeeded);
+}
+
+#[test]
+fn steward_backfill_needs_decision_retry_and_per_automation_queue_isolation() {
+    use crate::automations::{DirectoryIdentity, PromptScope, When, builtin};
+    use crate::candidates::{
+        StewardMode, StewardRequest, StewardResponse, StewardStatus, StewardWaitReason,
+    };
+
+    let (temp, host, repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+
+    // Create a second independent git repo + worktree so we can verify
+    // cross-project ordering on an Everywhere steward automation and isolation
+    // from a disabled automation.
+    let repo2 = temp.path().join("repo2");
+    std::fs::create_dir_all(&repo2).unwrap();
+    git(&repo2, &["init", "-b", "main"]);
+    git(&repo2, &["config", "user.email", "test@example.invalid"]);
+    git(&repo2, &["config", "user.name", "Test"]);
+    git(&repo2, &["commit", "--allow-empty", "-m", "Init repo2"]);
+    let wt2 = temp.path().join("repo2-wt");
+    git(
+        &repo2,
+        &["worktree", "add", "-b", "feat-two", wt2.to_str().unwrap()],
+    );
+    git(&wt2, &["commit", "--allow-empty", "-m", "Repo2 change"]);
+
+    let wt1b = temp.path().join("repo1-wtb");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-one-b",
+            wt1b.to_str().unwrap(),
+        ],
+    );
+    git(&wt1b, &["commit", "--allow-empty", "-m", "Repo1 B change"]);
+
+    let c1 = Uuid::new_v4();
+    let c2 = Uuid::new_v4();
+    let c3 = Uuid::new_v4();
+    create(&host, c1, &worktree);
+    create(&host, c2, &wt2);
+    create(&host, c3, &wt1b);
+
+    let (everywhere_auto, disabled_auto) = {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut guard = registry.lock().unwrap();
+        guard
+            .apply(&ModelEdit::OpenProject {
+                repository: repo.clone(),
+                name: "Repo 1".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        let target = crate::agent_execution::Target {
+            repository: repo.clone(),
+            directory: repo.clone(),
+            placement: None,
+        };
+        let mut def_all = builtin::default(builtin::CANDIDATE_STEWARD, target.clone()).unwrap();
+        def_all.when = When::CandidateSteward {
+            scope: PromptScope::Everywhere,
+        };
+        let a_all = guard
+            .create_automation(
+                def_all,
+                100,
+                DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            )
+            .unwrap();
+        let a_all = guard
+            .set_event_automation_enabled(a_all.id, a_all.revision, true, true, 101)
+            .unwrap();
+
+        let mut def_proj = builtin::default(builtin::CANDIDATE_STEWARD, target).unwrap();
+        def_proj.name = "Project-only steward".into();
+        def_proj.builtin = None;
+        def_proj.when = When::CandidateSteward {
+            scope: PromptScope::Project,
+        };
+        let a_proj = guard
+            .create_automation(
+                def_proj,
+                102,
+                DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            )
+            .unwrap();
+        let a_proj = guard
+            .set_event_automation_enabled(a_proj.id, a_proj.revision, true, true, 103)
+            .unwrap();
+        (a_all, a_proj)
+    };
+
+    let handle = host.services().candidates().unwrap();
+
+    // Queue c3 on project-only automation, then disable that automation.
+    let a3 = Uuid::new_v4();
+    handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Queue {
+                candidate: c3,
+                mode: StewardMode::Soft,
+                attempt: a3,
+                automation: disabled_auto.id,
+            },
+        )
+        .unwrap();
+    {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut guard = registry.lock().unwrap();
+        guard
+            .set_event_automation_enabled(
+                disabled_auto.id,
+                disabled_auto.revision,
+                false,
+                true,
+                105,
+            )
+            .unwrap();
+    }
+
+    // Queue c1 (repo 1) and c2 (repo 2) on the Everywhere automation.
+    let a1 = Uuid::new_v4();
+    let a2 = Uuid::new_v4();
+    handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Queue {
+                candidate: c1,
+                mode: StewardMode::Merge,
+                attempt: a1,
+                automation: everywhere_auto.id,
+            },
+        )
+        .unwrap();
+    handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Queue {
+                candidate: c2,
+                mode: StewardMode::Merge,
+                attempt: a2,
+                automation: everywhere_auto.id,
+            },
+        )
+        .unwrap();
+
+    // Transport retry of a1 still succeeds even after the automation is paused.
+    {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut guard = registry.lock().unwrap();
+        let cur = guard.automation(everywhere_auto.id).unwrap();
+        guard
+            .set_event_automation_enabled(cur.id, cur.revision, false, true, 110)
+            .unwrap();
+    }
+    let StewardResponse::Attempt(idem) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Queue {
+                candidate: c1,
+                mode: StewardMode::Merge,
+                attempt: a1,
+                automation: everywhere_auto.id,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Attempt");
+    };
+    assert_eq!(idem.attempt, a1);
+    {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut guard = registry.lock().unwrap();
+        let cur = guard.automation(everywhere_auto.id).unwrap();
+        guard
+            .set_event_automation_enabled(cur.id, cur.revision, true, true, 111)
+            .unwrap();
+    }
+
+    // Disabled c3 (even with an earlier queue_order) must NOT mark c1 as AheadInQueue.
+    // Filtering Status by repo2 must STILL report c2 as AheadInQueue { position: 1 }
+    // because c1 (repo1) is ahead on the same Everywhere automation.
+    let StewardResponse::Status(all_status) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Status { project: None },
+        )
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(all_status.len(), 3);
+    assert_eq!(all_status[0].attempt.candidate, c3);
+    assert_eq!(
+        all_status[0].wait_reason,
+        Some(StewardWaitReason::AutomationDisabled)
+    );
+    assert_eq!(all_status[1].attempt.candidate, c1);
+    assert_eq!(all_status[1].wait_reason, None);
+    assert_eq!(all_status[2].attempt.candidate, c2);
+    assert_eq!(
+        all_status[2].wait_reason,
+        Some(StewardWaitReason::AheadInQueue { position: 1 })
+    );
+
+    let StewardResponse::Status(repo2_status) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Status {
+                project: Some(repo2.clone()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(repo2_status.len(), 1);
+    assert_eq!(repo2_status[0].attempt.candidate, c2);
+    assert_eq!(
+        repo2_status[0].wait_reason,
+        Some(StewardWaitReason::AheadInQueue { position: 1 })
+    );
+
+    // Retrying a NeedsDecision attempt supersedes it out of Status.
+    {
+        let store = handle.store();
+        store
+            .connection()
+            .execute(
+                "UPDATE candidate_steward_attempts SET status='needs_decision' WHERE attempt=?1",
+                [a1.to_string()],
+            )
+            .unwrap();
+    }
+    assert!(
+        handle
+            .process_steward(
+                &host,
+                Authority::default(),
+                StewardRequest::Retry {
+                    candidate: c1,
+                    previous_attempt: a1,
+                    new_attempt: a1,
+                    automation: None,
+                },
+            )
+            .is_err(),
+        "retry with previous_attempt == new_attempt must be rejected"
+    );
+    let a1_retry = Uuid::new_v4();
+    let StewardResponse::Attempt(retried) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Retry {
+                candidate: c1,
+                previous_attempt: a1,
+                new_attempt: a1_retry,
+                automation: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Attempt");
+    };
+    assert_eq!(retried.attempt, a1_retry);
+    let StewardResponse::Status(after_retry) = handle
+        .process_steward(
+            &host,
+            Authority::default(),
+            StewardRequest::Status {
+                project: Some(repo.clone()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert!(
+        after_retry.iter().all(|item| item.attempt.attempt != a1),
+        "superseded NeedsDecision attempt must not remain in Status"
+    );
+    assert!(after_retry.iter().any(
+        |item| item.attempt.attempt == a1_retry && item.attempt.status == StewardStatus::Queued
+    ));
+
+    // Pre-existing State::Queued rows without a candidate_steward_attempts row
+    // are backfilled as PendingBacklog on reopen.
+    let legacy_path = temp.path().join("legacy-candidates.sqlite3");
+    let legacy_attempt = Uuid::new_v4();
+    let legacy_id = Uuid::new_v4();
+    {
+        let db = rusqlite::Connection::open(&legacy_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE candidates (
+                 sequence INTEGER PRIMARY KEY,
+                 id TEXT NOT NULL UNIQUE,
+                 project TEXT NOT NULL,
+                 record TEXT NOT NULL,
+                 create_key TEXT NOT NULL,
+                 channel TEXT UNIQUE,
+                 head TEXT,
+                 base TEXT
+             );
+             CREATE INDEX candidates_project ON candidates(project, sequence);
+             CREATE TABLE events (
+                 sequence INTEGER PRIMARY KEY,
+                 candidate TEXT NOT NULL REFERENCES candidates(id),
+                 at_ms INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 commit_oid TEXT,
+                 feedback_id TEXT UNIQUE,
+                 UNIQUE(candidate, commit_oid)
+             );
+             CREATE INDEX events_candidate ON events(candidate, sequence);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let candidate = Candidate {
+            id: legacy_id,
+            title: "Legacy queued".into(),
+            description: String::new(),
+            project: repo.join(".git"),
+            worktree: worktree.clone(),
+            branch: "candidate-branch".into(),
+            base_branch: "main".into(),
+            author: None,
+            created_ms: 100,
+            updated_ms: 105,
+            state: State::Queued {
+                mode: StewardMode::Soft,
+                attempt: legacy_attempt,
+            },
+            channel: None,
+            last_viewed_ms: None,
+            worktree_gone: false,
+            session_ended: false,
+        };
+        let record = serde_json::to_string(&candidate).unwrap();
+        db.execute(
+            "INSERT INTO candidates(id, project, record, create_key, channel, head, base)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL)",
+            rusqlite::params![
+                legacy_id.to_string(),
+                candidate.project.to_str().unwrap(),
+                record,
+                format!("legacy:{legacy_id}"),
+            ],
+        )
+        .unwrap();
+        let ev_kind = serde_json::to_string(&EventKind::StewardingQueued {
+            mode: StewardMode::Soft,
+            attempt: legacy_attempt,
+        })
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(candidate, at_ms, kind) VALUES (?1, 105, ?2)",
+            rusqlite::params![legacy_id.to_string(), ev_kind],
+        )
+        .unwrap();
+    }
+    let reopened = Handle::at(&legacy_path).unwrap();
+    let rows = reopened.store().steward_status_rows(None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempt.candidate, legacy_id);
+    assert_eq!(rows[0].attempt.attempt, legacy_attempt);
+    assert_eq!(rows[0].attempt.status, StewardStatus::PendingBacklog);
+    assert_eq!(rows[0].attempt.queue_order, 1);
+}

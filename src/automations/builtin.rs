@@ -35,7 +35,12 @@ pub const PERMISSION_REVIEWER_ID: Uuid = Uuid::from_u128(0x7065_726d_6973_7369_6
 /// losing anything.
 pub const MERGED_WORKTREES: &str = "merged-worktree-check";
 
-/// Every built-in, in the order a list offers them.
+/// The Candidate steward: verifies and carries queued candidates (Soft or
+/// Merge) in each candidate's approved checkout, one at a time.
+pub const CANDIDATE_STEWARD: &str = "candidate-steward";
+
+/// Every built-in currently offered in the Automations list, in display order.
+/// [`CANDIDATE_STEWARD`] is added here once the steward consumer and UI land.
 pub const KEYS: &[&str] = &[PERMISSION_REVIEWER, MERGED_WORKTREES];
 
 const REVIEWER_MODEL: &str = "gpt-6-luna";
@@ -65,11 +70,20 @@ const MERGED_WORKTREES_PROMPT_V1: &str = "You are the Merged worktree check. A p
 - Name what would be lost, briefly. If nothing would be, say the worktree can be deleted from its menu in Projects.
 - Don't delete, change, commit or push anything.";
 
+/// How the Candidate steward verifies or lands a queued candidate, at version 1.
+const CANDIDATE_STEWARD_PROMPT_V1: &str = "You are the Candidate steward. The person queued a reviewed candidate for verification or merge; its details, mode (soft or merge), branch, base branch, and reviewed commit follow.
+
+- Verify the work in the candidate's checkout without touching unrelated checkouts or branches.
+- In soft mode: run the relevant checks and summarize whether the reviewed commit is ready to land. Do not merge.
+- In merge mode: verify the reviewed commit against the base branch, land it cleanly if checks pass and the branch has not drifted, and leave a concise summary of what was verified.
+- If anything is ambiguous, failing, or changed since review, stop and explain clearly what needs the person's decision.";
+
 /// The latest version of `key`'s default, if it is a built-in.
 pub fn latest(key: &str) -> Option<u32> {
     match key {
         PERMISSION_REVIEWER => Some(2),
         MERGED_WORKTREES => Some(1),
+        CANDIDATE_STEWARD => Some(1),
         _ => None,
     }
 }
@@ -79,6 +93,7 @@ pub fn name(key: &str) -> Option<&'static str> {
     match key {
         PERMISSION_REVIEWER => Some("Permission reviewer"),
         MERGED_WORKTREES => Some("Merged worktree check"),
+        CANDIDATE_STEWARD => Some("Candidate steward"),
         _ => None,
     }
 }
@@ -92,6 +107,9 @@ pub fn description(key: &str) -> Option<&'static str> {
         ),
         MERGED_WORKTREES => Some(
             "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; its answer is in Run history. Edit it to act after a merge, such as tidying up. If you only want a lightweight alert when a merged worktree has changes deletion would discard, turn on Notify about merged worktrees in Settings instead.",
+        ),
+        CANDIDATE_STEWARD => Some(
+            "Processes candidates you queue for Soft or Merge stewarding one at a time in each candidate's verified checkout, even with every window closed. Verifies outcomes against Git and flags anything that changes or fails for your decision.",
         ),
         _ => None,
     }
@@ -152,6 +170,31 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {
                 key: MERGED_WORKTREES.into(),
+                version: 1,
+            }),
+        }),
+        (CANDIDATE_STEWARD, 1) => Some(Definition {
+            name: "Candidate steward".into(),
+            prompt: CANDIDATE_STEWARD_PROMPT_V1.into(),
+            agent: agent_execution::Spec {
+                provider: Provider::Codex,
+                account: None,
+                target,
+                surface: agent_execution::Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            },
+            when: When::CandidateSteward {
+                scope: PromptScope::Project,
+            },
+            // Each candidate runs in its own verified checkout with a fresh session.
+            session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
+            precheck: None,
+            visibility: Some(Visibility::Headless),
+            builtin: Some(Reference {
+                key: CANDIDATE_STEWARD.into(),
                 version: 1,
             }),
         }),

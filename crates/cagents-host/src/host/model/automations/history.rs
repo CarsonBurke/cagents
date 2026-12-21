@@ -362,6 +362,7 @@ pub(super) fn prune(
         SELECT automation,occurrence_key,revision FROM automation_firings WHERE occurrence_key LIKE 'manual:%'
           AND id IN (SELECT id FROM automation_history_prune)
         ON CONFLICT(automation,request) DO NOTHING",[]).map_err(|error|error.to_string())?;
+    super::super::automation_steward::archive_pruned(tx)?;
     tx.execute(
         "DELETE FROM automation_firings WHERE id IN (SELECT id FROM automation_history_prune)",
         [],

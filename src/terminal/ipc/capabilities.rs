@@ -8,7 +8,7 @@ use super::{FrameError, read_frame_decoding};
 use crate::device::DeviceId;
 
 const MAGIC: [u8; 4] = *b"CAC1";
-const MAX_NAMES_BYTES: usize = 1024;
+const MAX_NAMES_BYTES: usize = 2048;
 
 /// A capability name identifies an immutable revision of an optional operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub enum Capability {
     TerminalHookActivity,
     CandidateRevision,
     CandidateList,
+    CandidateSteward,
     DeviceAccountsHistory,
     AutomationRunDetail,
     AutomationOpenPane,
@@ -75,6 +76,7 @@ impl Capability {
         Self::TerminalHookActivity,
         Self::CandidateRevision,
         Self::CandidateList,
+        Self::CandidateSteward,
         Self::DeviceAccountsHistory,
         Self::AutomationRunDetail,
         Self::AutomationOpenPane,
@@ -118,6 +120,7 @@ impl Capability {
             Self::TerminalHookActivity => "terminal.hook_activity.v1",
             Self::CandidateRevision => "candidate.revision.v1",
             Self::CandidateList => "candidate.list.v1",
+            Self::CandidateSteward => "candidate.steward.v1",
             Self::DeviceAccountsHistory => "device.accounts.history.v1",
             Self::AutomationRunDetail => "automation.run_detail.v1",
             Self::AutomationOpenPane => "automation.open_pane.v1",
@@ -360,6 +363,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hello.envelope, 283);
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::supported()));
+
+        frame.clear();
+        let device: DeviceId = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        write_frame(
+            &mut frame,
+            &Capabilities::supported().with_device_id(283_u16, Some(device)),
+        )
+        .unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope, 283);
+        assert_eq!(hello.device_id, Some(device));
         assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::supported()));
 
         frame.clear();

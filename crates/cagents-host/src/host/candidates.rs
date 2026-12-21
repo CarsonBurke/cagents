@@ -2,6 +2,7 @@
 //! thread without holding host state, the candidate store or admission.
 
 mod git;
+mod steward_store;
 mod store;
 
 use crate::digest::sha256_hex;
@@ -24,7 +25,8 @@ use crate::{
     candidates::{
         Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
         FeedbackReceipt, ListFilter, ListRow, ListRowsPage, MAX_LIMIT, MAX_TEXT_BYTES, Request,
-        Response, Revision, SessionStatus, State,
+        Response, Revision, SessionStatus, State, StewardQueueItem, StewardRequest,
+        StewardResponse, StewardStatus, StewardWaitReason,
     },
     model::{ChannelId, ChannelTitleSource, MessageId, ProjectKind, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
@@ -147,6 +149,218 @@ impl Handle {
         Revision {
             epoch: self.0.epoch,
             sequence: self.store().revision(),
+        }
+    }
+
+    /// Processes a capability-gated `candidate.steward.v1` request.
+    /// All mutations require user authority (`actor.require_user()`).
+    pub(super) fn process_steward(
+        &self,
+        host: &SharedHost,
+        authority: Authority,
+        request: StewardRequest,
+    ) -> Result<StewardResponse, ProtocolError> {
+        let _notify = self.notify_guard(host);
+        match request {
+            StewardRequest::Status { project } => {
+                let project = project
+                    .as_deref()
+                    .map(canonical_project_filter)
+                    .transpose()
+                    .map_err(invalid)?;
+                // Query all active rows first so per-automation queue positions
+                // remain accurate even when filtering by one project.
+                let rows = self.store().steward_status_rows(None).map_err(invalid)?;
+                let items = project_steward_status(host, rows, project.as_deref());
+                Ok(StewardResponse::Status(items))
+            }
+            StewardRequest::History { candidate } => {
+                let _ = self.store().candidate(candidate).map_err(invalid)?;
+                let history = self.store().steward_history(candidate).map_err(invalid)?;
+                Ok(StewardResponse::History(history))
+            }
+            StewardRequest::Queue {
+                candidate,
+                mode,
+                attempt,
+                automation,
+            } => {
+                client::ensure_control_open(host)?;
+                actor(host, &authority)?
+                    .require_user()
+                    .map_err(permission_denied)?;
+                if attempt.is_nil() {
+                    return Err(invalid("Use a nonempty stewarding attempt ID"));
+                }
+                // Check idempotent retry before automation/git checks so a
+                // transport retry succeeds even if the automation or checkout
+                // changed after the first call committed.
+                if let Some(existing) = self.store().steward_attempt(attempt).map_err(invalid)? {
+                    if existing.candidate == candidate
+                        && existing.mode == mode
+                        && existing.automation == Some(automation)
+                    {
+                        return Ok(StewardResponse::Attempt(Box::new(existing)));
+                    }
+                    return Err(invalid(
+                        "That stewarding attempt ID already names different work",
+                    ));
+                }
+                let record = self.store().candidate(candidate).map_err(invalid)?;
+                let bound = validate_steward_automation(host, automation, &record.project)
+                    .map_err(invalid)?;
+                // Capture Git/checkout snapshot outside the control gate so
+                // Git I/O cannot block daemon shutdown or upgrade admission.
+                let snapshot = capture_steward_snapshot(&record, true).map_err(invalid)?;
+                let gate = client::control_gate(host);
+                let _admitted = gate
+                    .shared_or_exit()
+                    .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+                client::ensure_control_open(host)?;
+                let (_, attempt_row) = self
+                    .store()
+                    .queue_steward_attempt(candidate, mode, attempt, Some(bound), &snapshot)
+                    .map_err(invalid)?;
+                Ok(StewardResponse::Attempt(Box::new(attempt_row)))
+            }
+            StewardRequest::Cancel { candidate, attempt } => {
+                let gate = client::control_gate(host);
+                let _admitted = gate
+                    .shared_or_exit()
+                    .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+                client::ensure_control_open(host)?;
+                actor(host, &authority)?
+                    .require_user()
+                    .map_err(permission_denied)?;
+                if attempt.is_nil() {
+                    return Err(invalid("Use a nonempty stewarding attempt ID"));
+                }
+                let cancelled = self
+                    .store()
+                    .cancel_steward_attempt(candidate, attempt)
+                    .map_err(invalid)?;
+                Ok(StewardResponse::Attempt(Box::new(cancelled)))
+            }
+            StewardRequest::Retry {
+                candidate,
+                previous_attempt,
+                new_attempt,
+                automation,
+            } => {
+                client::ensure_control_open(host)?;
+                actor(host, &authority)?
+                    .require_user()
+                    .map_err(permission_denied)?;
+                if previous_attempt.is_nil() || new_attempt.is_nil() {
+                    return Err(invalid("Use nonempty stewarding attempt IDs"));
+                }
+                if previous_attempt == new_attempt {
+                    return Err(invalid("Retry requires a new stewarding attempt ID"));
+                }
+                let previous = self
+                    .store()
+                    .steward_attempt(previous_attempt)
+                    .map_err(invalid)?
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "Previous steward attempt {previous_attempt} was not found"
+                        ))
+                    })?;
+                if previous.candidate != candidate {
+                    return Err(invalid(
+                        "That stewarding attempt belongs to a different candidate",
+                    ));
+                }
+                let automation_id = match automation {
+                    Some(id) => id,
+                    None => previous.automation.ok_or_else(|| {
+                        invalid("Choose a candidate steward automation before retrying")
+                    })?,
+                };
+                if let Some(existing) =
+                    self.store().steward_attempt(new_attempt).map_err(invalid)?
+                {
+                    if existing.candidate == candidate
+                        && existing.mode == previous.mode
+                        && existing.automation == Some(automation_id)
+                    {
+                        return Ok(StewardResponse::Attempt(Box::new(existing)));
+                    }
+                    return Err(invalid(
+                        "That retry attempt ID already names different work",
+                    ));
+                }
+                let record = self.store().candidate(candidate).map_err(invalid)?;
+                let bound = validate_steward_automation(host, automation_id, &record.project)
+                    .map_err(invalid)?;
+                let snapshot = capture_steward_snapshot(&record, true).map_err(invalid)?;
+                let gate = client::control_gate(host);
+                let _admitted = gate
+                    .shared_or_exit()
+                    .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+                client::ensure_control_open(host)?;
+                let retried = self
+                    .store()
+                    .retry_steward_attempt(
+                        candidate,
+                        previous_attempt,
+                        new_attempt,
+                        bound,
+                        &snapshot,
+                    )
+                    .map_err(invalid)?;
+                Ok(StewardResponse::Attempt(Box::new(retried)))
+            }
+            StewardRequest::ApplyToBacklog {
+                automation,
+                candidates,
+            } => {
+                client::ensure_control_open(host)?;
+                actor(host, &authority)?
+                    .require_user()
+                    .map_err(permission_denied)?;
+                if candidates.is_empty() {
+                    return Err(invalid("Select at least one backlog candidate to bind"));
+                }
+                if candidates.len() > MAX_LIMIT as usize {
+                    return Err(invalid(format!(
+                        "Select at most {MAX_LIMIT} backlog candidates at once"
+                    )));
+                }
+                let (bound, target_project) =
+                    load_steward_automation(host, automation).map_err(invalid)?;
+                let mut seen = HashSet::new();
+                let mut bindings = Vec::with_capacity(candidates.len());
+                for candidate_id in candidates {
+                    if !seen.insert(candidate_id) {
+                        continue;
+                    }
+                    let Some(record) = self
+                        .store()
+                        .pending_backlog_candidate(candidate_id)
+                        .map_err(invalid)?
+                    else {
+                        continue;
+                    };
+                    check_steward_project_scope(target_project.as_deref(), &record.project)
+                        .map_err(invalid)?;
+                    let snapshot = capture_steward_snapshot(&record, true).map_err(invalid)?;
+                    bindings.push((candidate_id, snapshot));
+                }
+                if bindings.is_empty() {
+                    return Ok(StewardResponse::Applied(Vec::new()));
+                }
+                let gate = client::control_gate(host);
+                let _admitted = gate
+                    .shared_or_exit()
+                    .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+                client::ensure_control_open(host)?;
+                let applied = self
+                    .store()
+                    .apply_automation_to_backlog(bound, &bindings)
+                    .map_err(invalid)?;
+                Ok(StewardResponse::Applied(applied))
+            }
         }
     }
 
@@ -466,6 +680,28 @@ impl Handle {
                 )?;
                 return Ok(read_candidate(host, candidate));
             }
+            Request::Queue { id, mode, attempt } => {
+                client::ensure_control_open(host)?;
+                actor(host, &authority)?
+                    .require_user()
+                    .map_err(permission_denied)?;
+                if attempt.is_nil() {
+                    return Err(invalid("Use a nonempty stewarding attempt ID"));
+                }
+                let current = self.store().candidate(id).map_err(invalid)?;
+                let snapshot = capture_steward_snapshot(&current, false).map_err(invalid)?;
+                let gate = client::control_gate(host);
+                let _admitted = gate
+                    .shared_or_exit()
+                    .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+                client::ensure_control_open(host)?;
+                let candidate = self
+                    .store()
+                    .queue_steward_attempt(id, mode, attempt, None, &snapshot)
+                    .map(|(candidate, _)| candidate)
+                    .map_err(invalid)?;
+                return Ok(read_candidate(host, candidate));
+            }
             _ => {}
         }
 
@@ -543,22 +779,7 @@ impl Handle {
                     Ok(vec![])
                 })
             }
-            Request::Queue { id, mode, attempt } => {
-                actor.require_user().map_err(permission_denied)?;
-                if attempt.is_nil() {
-                    return Err(invalid("Use a nonempty stewarding attempt ID"));
-                }
-                self.store().edit(id, |candidate| {
-                    if matches!(candidate.state, State::Queued { attempt: active, mode: status } if active != attempt || status != mode) {
-                        return Err("The candidate already has a stewarding attempt".into());
-                    }
-                    transition(
-                        candidate,
-                        State::Queued { mode, attempt },
-                        vec![EventKind::StewardingQueued { mode, attempt }],
-                    )
-                })
-            }
+            Request::Queue { .. } => unreachable!("handled before control gate"),
             Request::FinishStewarding {
                 id,
                 attempt,
@@ -1428,6 +1649,208 @@ fn promote(
         url: pull_request.clone(),
     });
     transition(candidate, State::Promoted { pull_request }, events)
+}
+
+fn canonical_project_filter(project: &Path) -> Result<PathBuf, String> {
+    if let Some(dirs) = crate::project_location::git_directories(project) {
+        return Ok(dirs.common);
+    }
+    Ok(project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf()))
+}
+
+fn capture_steward_snapshot(
+    candidate: &Candidate,
+    strict: bool,
+) -> Result<steward_store::StewardCheckoutSnapshot, String> {
+    if let Err(error) =
+        git::check_worktree_branch(&candidate.project, &candidate.worktree, &candidate.branch)
+    {
+        if strict {
+            return Err(error);
+        }
+        return Ok(steward_store::StewardCheckoutSnapshot {
+            checkout_path: candidate.worktree.clone(),
+            checkout_identity: None,
+            branch: candidate.branch.clone(),
+            base_branch: candidate.base_branch.clone(),
+            reviewed_commit: String::new(),
+            reviewed_base: String::new(),
+        });
+    }
+    let identity = match super::automations::target::open(&candidate.worktree)
+        .and_then(|dir| super::automations::target::Identity::capture(&dir))
+    {
+        Ok(identity) => Some(identity),
+        Err(error) if strict => {
+            return Err(format!("Could not verify the candidate checkout: {error}"));
+        }
+        Err(_) => None,
+    };
+    let tips = match git::tips(
+        &candidate.project,
+        &[(&candidate.branch, &candidate.base_branch)],
+    ) {
+        Ok(mut resolved) => resolved.pop().flatten(),
+        Err(error) if strict => return Err(error),
+        Err(_) => None,
+    };
+    let (reviewed_commit, reviewed_base) = match tips {
+        Some(pair) => pair,
+        None if strict => {
+            return Err(format!(
+                "Could not resolve branch {} or base {} in {}",
+                candidate.branch,
+                candidate.base_branch,
+                candidate.project.display()
+            ));
+        }
+        None => (String::new(), String::new()),
+    };
+    Ok(steward_store::StewardCheckoutSnapshot {
+        checkout_path: candidate.worktree.clone(),
+        checkout_identity: identity,
+        branch: candidate.branch.clone(),
+        base_branch: candidate.base_branch.clone(),
+        reviewed_commit,
+        reviewed_base,
+    })
+}
+
+fn load_steward_automation(
+    host: &SharedHost,
+    automation_id: Uuid,
+) -> Result<((Uuid, u64), Option<PathBuf>), String> {
+    let registry = agent_execution::registry(host)?;
+    let automation = {
+        let guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.automation(automation_id)?
+    };
+    let crate::automations::When::CandidateSteward { scope } = automation.definition.when else {
+        return Err("Selected automation is not configured for candidate stewarding".into());
+    };
+    if !automation.enabled {
+        return Err("Selected candidate steward automation is disabled".into());
+    }
+    if automation.blocked.is_some() {
+        return Err(
+            "Resolve the interrupted run on the steward automation before queuing more work".into(),
+        );
+    }
+    let target_project = if scope == crate::automations::PromptScope::Project {
+        let common = crate::project_location::git_directories(
+            &automation.definition.agent.target.repository,
+        )
+        .map(|dirs| dirs.common)
+        .ok_or("Selected steward automation targets a directory that is not a Git repository")?;
+        Some(common)
+    } else {
+        None
+    };
+    Ok((
+        (automation.id, automation.execution_revision),
+        target_project,
+    ))
+}
+
+fn check_steward_project_scope(
+    target_project: Option<&Path>,
+    candidate_project: &Path,
+) -> Result<(), String> {
+    if let Some(target_common) = target_project
+        && target_common != candidate_project
+    {
+        return Err("Selected steward automation targets a different project".into());
+    }
+    Ok(())
+}
+
+fn validate_steward_automation(
+    host: &SharedHost,
+    automation_id: Uuid,
+    candidate_project: &Path,
+) -> Result<(Uuid, u64), String> {
+    let (bound, target_project) = load_steward_automation(host, automation_id)?;
+    check_steward_project_scope(target_project.as_deref(), candidate_project)?;
+    Ok(bound)
+}
+
+fn project_steward_status(
+    host: &SharedHost,
+    rows: Vec<steward_store::StewardStatusRow>,
+    project_filter: Option<&Path>,
+) -> Vec<StewardQueueItem> {
+    let automations: HashMap<Uuid, crate::automations::Automation> =
+        agent_execution::registry(host)
+            .ok()
+            .map(|registry| {
+                let guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
+                let mut map = HashMap::new();
+                for row in &rows {
+                    if let Some(id) = row.attempt.automation
+                        && !map.contains_key(&id)
+                        && let Ok(auto) = guard.automation(id)
+                    {
+                        map.insert(id, auto);
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
+
+    let mut ahead_by_automation: HashMap<Uuid, usize> = HashMap::new();
+    rows.into_iter()
+        .filter_map(|row| {
+            let auto_id = row.attempt.automation;
+            let auto = auto_id.and_then(|id| automations.get(&id));
+            let automation_name = auto.map(|a| a.definition.name.clone());
+            let wait_reason = match row.attempt.status {
+                StewardStatus::PendingBacklog => Some(StewardWaitReason::NeedsBacklogConsent),
+                StewardStatus::NeedsDecision => Some(StewardWaitReason::NeedsDecision),
+                StewardStatus::Claiming | StewardStatus::Running => {
+                    if let Some(id) = auto_id {
+                        *ahead_by_automation.entry(id).or_insert(0) += 1;
+                    }
+                    Some(StewardWaitReason::Running)
+                }
+                StewardStatus::Queued => match (auto_id, auto) {
+                    (Some(id), Some(auto)) if !auto.enabled => {
+                        let _ = id;
+                        Some(StewardWaitReason::AutomationDisabled)
+                    }
+                    (Some(_), Some(auto)) if auto.blocked.is_some() => {
+                        Some(StewardWaitReason::AutomationBlocked)
+                    }
+                    (Some(id), Some(auto)) => {
+                        let counter = ahead_by_automation.entry(id).or_insert(0);
+                        let ahead = *counter;
+                        *counter += 1;
+                        if ahead > 0 {
+                            Some(StewardWaitReason::AheadInQueue { position: ahead })
+                        } else if auto.active_firing.is_some() {
+                            Some(StewardWaitReason::AutomationBusy)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => Some(StewardWaitReason::AutomationDisabled),
+                },
+                StewardStatus::Succeeded | StewardStatus::Failed | StewardStatus::Cancelled => None,
+            };
+            if let Some(project) = project_filter
+                && row.candidate_project != project
+            {
+                return None;
+            }
+            Some(StewardQueueItem {
+                attempt: row.attempt,
+                candidate_title: row.candidate_title,
+                automation_name,
+                wait_reason,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

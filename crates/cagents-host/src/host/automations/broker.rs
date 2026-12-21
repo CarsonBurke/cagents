@@ -312,10 +312,17 @@ impl Handle {
             return Err("The automation changed before this run was confirmed".into());
         }
         if automation.definition.when.is_event() {
-            return Err(if automation.definition.when.answers_prompts() {
-                "This automation runs when an agent asks for permission, not by hand"
-            } else {
-                "This automation runs when a worktree's pull request merges, not by hand"
+            return Err(match automation.definition.when {
+                crate::automations::When::PermissionPrompt { .. } => {
+                    "This automation runs when an agent asks for permission, not by hand"
+                }
+                crate::automations::When::PullRequestMerged { .. } => {
+                    "This automation runs when a worktree's pull request merges, not by hand"
+                }
+                crate::automations::When::CandidateSteward { .. } => {
+                    "This automation runs when candidates are queued for stewarding, not by hand"
+                }
+                crate::automations::When::Schedule(_) => unreachable!(),
             }
             .into());
         }

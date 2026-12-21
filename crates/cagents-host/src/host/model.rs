@@ -67,6 +67,7 @@ pub(super) use execution::{
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
+pub(in crate::host) mod automation_steward;
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
@@ -97,7 +98,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 64;
+const SCHEMA_VERSION: u32 = 65;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -127,6 +128,9 @@ const AUTOMATION_MERGES_SCHEMA: u32 = 63;
 /// Channels record which agent session lineage created them, so a limited
 /// agent can still arrange and rename its own channels after its panes leave.
 const CHANNEL_CREATOR_SCHEMA: u32 = 64;
+/// Automations can steward queued candidates, keeping compact receipts after
+/// history pruning and per-firing verified checkout overrides.
+const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2214,6 +2218,10 @@ fn migrate_through(
         tx.execute_batch("ALTER TABLE channels ADD COLUMN creator_lineage TEXT;")
             .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(CHANNEL_CREATOR_SCHEMA)?;
+    }
+    if version < AUTOMATION_STEWARD_SCHEMA && target >= AUTOMATION_STEWARD_SCHEMA {
+        automation_steward::migrate(tx)?;
+        schema::migration_checkpoint(AUTOMATION_STEWARD_SCHEMA)?;
     }
     Ok(())
 }

@@ -160,7 +160,7 @@ pub(super) fn close_project(
         .prepare(
             "SELECT record FROM automations WHERE deleted_ms IS NULL AND (repository=?1
                  OR (NOT ?2 AND enabled=1 AND repository NOT IN (SELECT repository FROM projects)
-                     AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope')) = 'everywhere'))",
+                     AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.candidate_steward.scope')) = 'everywhere'))",
         )
         .map_err(|e| e.to_string())?
         .query_map(params![repository, another_open], |row| row.get::<_, String>(0))
@@ -1673,7 +1673,7 @@ impl Registry {
             .prepare_cached(
                 "SELECT record FROM automations
                  WHERE deleted_ms IS NULL
-                   AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope')) = 'everywhere'
+                   AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.candidate_steward.scope')) = 'everywhere'
                    AND repository NOT IN (SELECT repository FROM projects)",
             )
             .and_then(|mut statement| {
@@ -2359,6 +2359,32 @@ impl Registry {
         input: Option<&str>,
         now_ms: u64,
     ) -> Result<Claimed, String> {
+        self.claim_automation_with_target(
+            id,
+            expected_execution_revision,
+            expected_next,
+            trigger,
+            next,
+            confirmed_manual,
+            input,
+            None,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_automation_with_target(
+        &mut self,
+        id: Uuid,
+        expected_execution_revision: u64,
+        expected_next: Option<&Occurrence>,
+        trigger: crate::automations::Trigger,
+        next: Option<Occurrence>,
+        confirmed_manual: bool,
+        input: Option<&str>,
+        target_override: Option<&std::path::Path>,
+        now_ms: u64,
+    ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
         let limits = self.concurrency();
         let tx = self
@@ -2368,6 +2394,10 @@ impl Registry {
         let mut automation = read_automation(&tx, id)?;
         let key = occurrence_key(expected_execution_revision, &trigger);
         let merge = matches!(trigger, Trigger::PullRequestMerged { .. });
+        let steward = matches!(trigger, Trigger::CandidateSteward { .. });
+        if steward && target_override.is_none() {
+            return Err("A candidate steward firing requires a verified checkout override".into());
+        }
         // A merge starts an automation once, whatever its edits since, and
         // even once its run has left the history.
         if merge && super::automation_merges::started(&tx, id, &key)? {
@@ -2430,6 +2460,16 @@ impl Registry {
                     return Err("The automation no longer runs when a pull request merges".into());
                 }
             }
+            Trigger::CandidateSteward { .. } => {
+                if !automation.enabled
+                    || !matches!(
+                        automation.definition.when,
+                        crate::automations::When::CandidateSteward { .. }
+                    )
+                {
+                    return Err("The automation no longer stewards queued candidates".into());
+                }
+            }
         }
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
@@ -2471,9 +2511,9 @@ impl Registry {
                 capacity_full = true;
             }
         }
-        // As with prompts, the caller waits for an earlier run to finish
-        // rather than skipping a merge, which never comes again.
-        if merge && automation.active_firing.is_some() {
+        // As with prompts and merges, the caller waits for an earlier run to
+        // finish rather than skipping a merge or steward attempt.
+        if (merge || steward) && automation.active_firing.is_some() {
             return Err("An earlier run is still active".into());
         }
         let mut firing = Firing {
@@ -2526,6 +2566,16 @@ impl Registry {
             tx.execute(
                 "UPDATE automation_firings SET input=?2 WHERE id=?1",
                 params![firing.id.to_string(), input],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        if let Some(target_override) = target_override {
+            let path = target_override
+                .to_str()
+                .ok_or("Steward checkout override path must be UTF-8")?;
+            tx.execute(
+                "UPDATE automation_firings SET target_override=?2 WHERE id=?1",
+                params![firing.id.to_string(), path],
             )
             .map_err(|error| error.to_string())?;
         }
@@ -2834,6 +2884,27 @@ fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReac
     )
 }
 
+fn open_project_for_common_git_dir(
+    tx: &Transaction<'_>,
+    common_git_dir: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mut statement = tx
+        .prepare("SELECT repository FROM projects")
+        .map_err(|error| error.to_string())?;
+    let repos = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    for repo in repos {
+        let path = std::path::PathBuf::from(repo.map_err(|error| error.to_string())?);
+        if crate::project_location::git_directories(&path)
+            .is_some_and(|dirs| dirs.common == common_git_dir)
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 fn accept_firing(
     tx: &Transaction<'_>,
     automation: &mut Automation,
@@ -2861,13 +2932,35 @@ fn accept_firing(
     {
         automation.channel = None;
     }
+    let target_override: Option<std::path::PathBuf> = tx
+        .query_row(
+            "SELECT target_override FROM automation_firings WHERE id=?1",
+            [firing.id.to_string()],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten()
+        .map(std::path::PathBuf::from);
     let destination = if definition.session_mode == SessionMode::Reuse
         && let Some(agent) = automation.reuse_agent
     {
         Destination::Existing(agent)
     } else {
         let mut spec = definition.agent.clone();
-        if let Some(channel) = automation.channel {
+        if let Some(checkout) = &target_override {
+            spec.target.directory = checkout.clone();
+            if let Some(checkout_common) =
+                crate::project_location::git_directories(checkout).map(|dirs| dirs.common)
+                && let Some(open_repo) = open_project_for_common_git_dir(tx, &checkout_common)?
+            {
+                spec.target.repository = open_repo;
+            }
+            spec.target.placement = None;
+        }
+        if let Some(channel) = automation.channel
+            && channel_in_project(tx, channel, &spec.target.repository)?
+        {
             spec.target.placement = Some(crate::agent_execution::Placement::Channel(channel));
         }
         Destination::New(spec)
@@ -2926,7 +3019,8 @@ fn accept_firing(
     })();
     match accepted {
         Ok((accepted, rehomed)) => {
-            if (creates_agent || rehomed)
+            if target_override.is_none()
+                && (creates_agent || rehomed)
                 && automation.channel.is_none()
                 && let Some(channel) = accepted.agent.channel()
             {
@@ -2959,7 +3053,7 @@ fn accept_firing(
             if waited {
                 firing.diagnostic = Some(SLOT_WAITED.into());
             }
-            if creates_agent || rehomed {
+            if target_override.is_none() && (creates_agent || rehomed) {
                 automation.channel = accepted.agent.channel();
             }
             if definition.session_mode == SessionMode::Reuse {
@@ -3044,6 +3138,26 @@ fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> Strin
         crate::automations::Trigger::PullRequestMerged {
             repository, number, ..
         } => crate::automations::merges::occurrence(repository, *number),
+        crate::automations::Trigger::CandidateSteward { attempt, .. } => {
+            super::automation_steward::occurrence_key(*attempt)
+        }
+    }
+}
+
+#[cfg(test)]
+impl Registry {
+    pub(super) fn prune_automation_history(
+        &mut self,
+        automation: Option<Uuid>,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        history::prune(&tx, automation, now_ms, limit)?;
+        tx.commit().map_err(|error| error.to_string())
     }
 }
 
@@ -3093,6 +3207,7 @@ fn read_firing_key(
     revision: u64,
 ) -> Result<Option<Firing>, String> {
     history::require_unretired_manual_key(db, id, key, revision)?;
+    super::automation_steward::require_unretired_key(db, id, key, revision)?;
     db.query_row(
         "SELECT record FROM automation_firings WHERE automation=?1 AND occurrence_key=?2",
         params![id.to_string(), key],

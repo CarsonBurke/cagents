@@ -6,6 +6,26 @@ use crate::terminal_ipc::{
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
 
 #[test]
+fn candidate_steward_trigger_downgrades_to_manual_before_protocol_318() {
+    use crate::{automations::Trigger, candidates::StewardMode};
+
+    let attempt = uuid::Uuid::from_u128(42);
+    let candidate = uuid::Uuid::from_u128(99);
+    let trigger = Trigger::CandidateSteward {
+        attempt,
+        candidate,
+        mode: StewardMode::Merge,
+    };
+    let older = encoding_for(AUTOMATION_STEWARD - 1, || postcard::to_stdvec(&trigger)).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<Trigger>(&older).unwrap(),
+        Trigger::Manual { request: attempt }
+    );
+    let current = encoding_for(AUTOMATION_STEWARD, || postcard::to_stdvec(&trigger)).unwrap();
+    assert_eq!(postcard::from_bytes::<Trigger>(&current).unwrap(), trigger);
+}
+
+#[test]
 fn a_confirmed_empty_transcript_reports_ordinary_coverage_to_an_older_peer() {
     use crate::work::TranscriptCoverage;
 
