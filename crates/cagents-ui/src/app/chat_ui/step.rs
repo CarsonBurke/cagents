@@ -1005,13 +1005,20 @@ impl Runtime {
         // its own: its rows are as far apart as any two rows of the
         // timeline, and so are its last row and the row after the strip.
         let strip = widget::column::with_children(content).width(Length::Fill);
-        // The line counting what the preview leaves out goes once the group
-        // opens on every row, or folds as the agent moves on. A reader whose
-        // keyboard was on it keeps their place on the group's line, which
-        // now says whether its rows show, rather than losing focus with it.
-        // A pointer press hands nothing on. The wrapper stays whatever the
+        // A control of the preview goes without the reader's asking: its
+        // oldest row as a newer one arrives, and all of them as the group
+        // folds when the agent moves on. The line counting the rows left out
+        // also goes once the group opens on every row. A reader whose
+        // keyboard was on one keeps their place where it went, on that line
+        // while there is one and on the group's line otherwise, rather than
+        // losing focus with it and starting again from the window's top. A
+        // pointer press hands nothing on. The wrapper stays whatever the
         // strip shows, so the header keeps its tree path.
-        crate::interaction::focus_fallback(strip, earlier_line, group_line_id(target, key))
+        crate::interaction::region_focus_fallback(
+            strip,
+            matches!(body, StripBody::Preview { .. }),
+            earlier_line.unwrap_or_else(|| group_line_id(target, key)),
+        )
     }
 
     /// One step: a summary line that discloses its own detail.
