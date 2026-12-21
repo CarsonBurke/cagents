@@ -39,7 +39,7 @@ const RESTORING: &str = "cagents is still reopening conversations after the upda
 /// it ends by itself. A pane may learn of the hold after the window's
 /// retained notice is gone, so it carries the same steps.
 const HELD: &str = "The update couldn't reopen every conversation, so cagents is holding them as they were. Nothing was closed or deleted.";
-const HELD_STEPS: &str = "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" and reopen cagents.";
+const HELD_STEPS: &str = "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on the computer that runs them and reopen cagents.";
 
 impl UpdateWait {
     fn of(state: &StartupState) -> Self {
@@ -66,10 +66,10 @@ impl UpdateWait {
                 "Your message is kept here, and you can send it once that finishes."
             }
             (Self::Held, false) => {
-                "The update couldn't reopen every conversation, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New conversations can start meanwhile. To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" and reopen cagents."
+                "The update couldn't reopen every conversation, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New conversations can start meanwhile. To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on the computer that runs them and reopen cagents."
             }
             (Self::Held, true) => {
-                "Your message wasn't sent and is kept here: cagents is holding conversations from the update, and this one can't start during the hold. To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" and reopen cagents."
+                "Your message wasn't sent and is kept here: cagents is holding conversations from the update, and this one can't start during the hold. To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on the computer that runs them and reopen cagents."
             }
             // The action is on the button beside it, whose label differs
             // between a pane and a pane that has no conversation yet.
@@ -121,19 +121,17 @@ impl Cagents {
     /// Asks the daemon about its update restore when a pane waits on it and
     /// no question is already out or due.
     pub(in crate::app) fn watch_update_recovery(&mut self) -> Task<Message> {
-        // A remote bridge may start its daemon on connection, and this
-        // question must never start one, so a remote window never asks; its
-        // panes offer to try again instead.
-        if self.chat_ui.update_recovery.asking
-            || crate::device::is_remote()
-            || !self.waits_on_update_recovery()
-        {
+        if self.chat_ui.update_recovery.asking || !self.waits_on_update_recovery() {
             return Task::none();
         }
         self.chat_ui.update_recovery.asking = true;
+        let endpoint = crate::device::registry().primary();
         cosmic::task::future(async move {
             let answer = tokio::task::spawn_blocking(move || {
-                let socket = crate::terminal::ipc::daemon_socket_path()
+                // This question must never start a daemon, here or on the
+                // device this window shows.
+                let socket = endpoint
+                    .existing_socket_path()
                     .map_err(|error| error.to_string())?;
                 crate::control::ControlClient::connect(&socket)
                     .and_then(|mut client| client.startup_state())
@@ -152,7 +150,7 @@ impl Cagents {
     /// still reopening conversations.
     pub(super) fn update_refused(&mut self) -> Task<Message> {
         self.chat_ui.update_recovery.deferred_release = false;
-        if !crate::device::is_remote() && !self.chat_ui.update_recovery.wait.holds() {
+        if !self.chat_ui.update_recovery.wait.holds() {
             self.set_update_wait(UpdateWait::Restoring);
         }
         self.watch_update_recovery()
@@ -336,5 +334,65 @@ mod tests {
         assert!(!app.chat_ui.update_recovery.deferred_release);
         drop(app.replay_workspace_update_recovery());
         assert_eq!(app.chat_ui.attempt(card).unwrap().target, attempt);
+    }
+
+    /// A device window learns of the hold as a local one does, so it says
+    /// that the daemon holds the conversation instead of offering a retry
+    /// that can only be refused again.
+    #[test]
+    fn a_device_window_asks_its_daemon_about_the_update_restore() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_WINDOW_UPDATE_RECOVERY";
+        const TEST: &str = "app::chat_ui::update_recovery::tests::a_device_window_asks_its_daemon_about_the_update_restore";
+        // The window's device is the process's, so it is chosen in one of
+        // this test's own.
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "recovery-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("recovery-test")).unwrap();
+        assert!(crate::device::is_remote());
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card =
+            super::super::tests::live_chat_for_provider(&mut app, Provider::Claude, Some("thread"));
+        let target = super::super::tests::chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateRecovery);
+        runtime.disconnected = true;
+
+        // Dropped unrun: the question itself would open the device's bridge.
+        drop(app.update_refused());
+        assert!(app.chat_ui.update_recovery.asking, "the daemon is asked");
+        assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Restoring);
+        assert!(app.chat_retry_blocked(card));
+
+        drop(app.update_recovery_answered(Ok(StartupState::Retained {
+            detail: "an original terminal was not restored".into(),
+        })));
+        assert_eq!(
+            super::super::tests::chat_runtime(&app, card).update_wait,
+            UpdateWait::Held
+        );
+        assert!(app.chat_retry_blocked(card), "a retry meets the hold again");
     }
 }
