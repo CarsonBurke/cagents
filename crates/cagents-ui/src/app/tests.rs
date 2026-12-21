@@ -11094,6 +11094,22 @@ fn notice(app: &Cagents) -> Option<&str> {
     app.status.as_ref().map(|notice| notice.message.as_str())
 }
 
+#[test]
+fn dismissing_open_project_folder_keeps_the_notice_and_opens_nothing() {
+    let mut app = context_inspector_test_app(false);
+    app.status = Some(TransientNotice::error("An earlier load failed"));
+    let projects = app.sidebar_model.projects.clone();
+
+    drop(app.update(Message::RepositorySelected(Ok(None))));
+    assert_eq!(notice(&app), Some("An earlier load failed"));
+    assert_eq!(app.sidebar_model.projects, projects);
+
+    drop(app.update(Message::RepositorySelected(Err(
+        "open dialog failed".into(),
+    ))));
+    assert_eq!(notice(&app), Some("open dialog failed"));
+}
+
 /// A card is closed far more often than a file is. Leaving its document
 /// open would keep a server analysing and publishing for a file nobody can
 /// see, and would grow all three maps for the life of the session.
@@ -16066,7 +16082,7 @@ fn repeated_repository_add_reconciles_aliases_and_concurrent_linked_loads() {
     // Re-adding is selection, not refresh; neither it nor a stale explicit
     // refresh may clear newer project data or change its generation fence.
     app.repository_load.generations.insert(first_id, 2);
-    drop(app.update(Message::RepositorySelected(Ok(root))));
+    drop(app.update(Message::RepositorySelected(Ok(Some(root)))));
     assert_eq!(app.repository_load.generations[&first_id], 2);
     drop(app.update(complete(first, 1)));
     assert_eq!(*app.sidebar_model.projects, vec![expected_project]);
