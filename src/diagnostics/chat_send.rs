@@ -42,6 +42,7 @@ pub enum ChatSendRefusal {
     /// carries, or refuses its images. Kept so a recorded file still reads.
     QueuedAttachmentLimit,
     ImagesRefused,
+    AttachmentsElsewhere,
 }
 
 impl ChatSendRefusal {
@@ -82,6 +83,7 @@ impl ChatSendRefusal {
             Self::SubmissionRejected => "draft could not be prepared for submission",
             Self::QueuedAttachmentLimit => "combined queued message exceeds the attachment limit",
             Self::ImagesRefused => "provider refuses the draft's images",
+            Self::AttachmentsElsewhere => "attachments cannot be sent to another computer yet",
         }
     }
 }
