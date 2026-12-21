@@ -1457,14 +1457,18 @@ fn card_setback<'c>(item: &Item, presented: &impl Presented<'c>) -> Option<ToolS
     }
 }
 
-/// Whether the reader's message that opens `turn` reached work already under
-/// way, as the daemon placed it when it arrived, rather than beginning a turn.
+/// Whether the reader's messages that open `turn` all reached work already
+/// under way, as the daemon placed each when it arrived, rather than one of
+/// them beginning a turn. Only a message's words are placed, so a group of
+/// images alone is taken to begin one.
 fn steers<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
-    turn.prompt
+    let mut words = turn
+        .prompt
         .iter()
         .map(|&index| items[index].borrow())
-        .find(|item| item.reader_message())
-        .is_some_and(Item::steered)
+        .filter(|item| item.reader_message() && matches!(item.content, ItemContent::Text { .. }))
+        .peekable();
+    words.peek().is_some() && words.all(Item::steered)
 }
 
 /// Which of an exchange's groups holds the agent's answer, and where among
