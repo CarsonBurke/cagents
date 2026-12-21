@@ -25,6 +25,15 @@
 #                                  the end: the first exchange's work folded
 #   activity-dark-followed         the same, in the dark theme again
 #   activity-dark-followed-open    the same, with that fold opened in place
+#
+# With READ_PREVIEW=1 a reader instead opens a row of the live group's
+# preview, the "Planning the work" thought, scrolls a little above the end
+# to read it, and the work ends while they do (#8723). It shoots only:
+#
+#   activity-dark-live-read        the opened row in the running preview
+#   activity-dark-finished-read    the same place once the turn is answered
+#
+# and prints where the row's line was in each.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -182,6 +191,26 @@ open_channel
 wait_recorded 'activity-32-' 120
 sleep 3
 shot live
+if [ -n "${READ_PREVIEW:-}" ]; then
+    read_row='Planning the work'
+    at=$(find_text "$read_row")
+    [ -n "$at" ] || { printf 'activity-timeline-scene: no "%s" row\n' "$read_row" >&2; exit 1; }
+    evidence drive click "$at" >/dev/null
+    sleep 1
+    evidence drive scroll --at 400,400 v -- -3 >/dev/null
+    sleep 1
+    before=$(find_text "$read_row")
+    shot live-read
+    touch "$config/fixture-release.activity-hold"
+    wait_recorded 'activity-answer-' 120
+    sleep 3
+    after=$(find_text "$read_row")
+    shot finished-read
+    printf 'activity-timeline-scene: the row read was at %s, and at %s once the turn was answered\n' \
+        "$before" "${after:-nowhere on screen}"
+    rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
+    exit 0
+fi
 touch "$config/fixture-release.activity-hold"
 wait_recorded 'activity-answer-' 120
 sleep 3
