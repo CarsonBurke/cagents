@@ -106,6 +106,16 @@ impl UpdateWait {
     }
 }
 
+/// Why the daemon did not say where its update restore stands.
+#[derive(Clone, Debug)]
+pub struct Unanswered {
+    pub(super) reason: String,
+    /// The device could not be reached, which says nothing of its daemon: a
+    /// hold it reported may well stand. Never for this computer, whose
+    /// daemon is gone when it can't be reached.
+    pub(super) away: bool,
+}
+
 /// The window's question to the daemon: at most one out, and at most one
 /// due later.
 #[derive(Debug, Default)]
@@ -139,7 +149,11 @@ impl Cagents {
             })
             .await
             .map_err(|error| error.to_string())
-            .and_then(|answer| answer);
+            .and_then(|answer| answer)
+            .map_err(|reason| Unanswered {
+                reason,
+                away: endpoint.is_remote() && !endpoint.existing_daemon_missing(),
+            });
             action(Action::UpdateRecoveryAnswered(answer))
         })
     }
@@ -190,7 +204,7 @@ impl Cagents {
 
     pub(super) fn update_recovery_answered(
         &mut self,
-        answer: Result<StartupState, String>,
+        answer: Result<StartupState, Unanswered>,
     ) -> Task<Message> {
         self.chat_ui.update_recovery.asking = false;
         if !matches!(&answer, Ok(StartupState::Ready)) {
@@ -198,9 +212,13 @@ impl Cagents {
         }
         let wait = match &answer {
             Ok(state) => UpdateWait::of(state),
-            Err(error) => {
-                tracing::debug!(%error, "could not ask the daemon about its update restore");
-                UpdateWait::Unconfirmed
+            Err(Unanswered { reason, away }) => {
+                tracing::debug!(%reason, away, "could not ask the daemon about its update restore");
+                if *away {
+                    self.chat_ui.update_recovery.wait
+                } else {
+                    UpdateWait::Unconfirmed
+                }
             }
         };
         self.set_update_wait(wait);
@@ -394,5 +412,21 @@ mod tests {
             UpdateWait::Held
         );
         assert!(app.chat_retry_blocked(card), "a retry meets the hold again");
+
+        // Losing the device for a moment does not end its daemon's hold.
+        let unanswered = |away| {
+            Err(Unanswered {
+                reason: "the connection closed".into(),
+                away,
+            })
+        };
+        drop(app.update_recovery_answered(unanswered(true)));
+        assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Held);
+        assert!(app.chat_retry_blocked(card));
+
+        // A daemon known to be gone holds nothing.
+        drop(app.update_recovery_answered(unanswered(false)));
+        assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Unconfirmed);
+        assert!(!app.chat_retry_blocked(card));
     }
 }
