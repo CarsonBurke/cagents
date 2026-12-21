@@ -312,10 +312,11 @@ mod tests {
             )
         }
 
-        /// Shows `tabs` in place of those before.
+        /// Shows `tabs` in place of those before, finding named state wherever
+        /// it moved, as the application does.
         fn show(&mut self, tabs: &[&str]) {
             self.view = Self::view(tabs);
-            self.tree.diff(self.view.as_widget_mut());
+            self.tree.diff_isolated(self.view.as_widget_mut());
             self.node = Self::laid_out(&mut self.view, &mut self.tree, &self.renderer);
         }
 
@@ -323,7 +324,7 @@ mod tests {
         fn view(tabs: &[&str]) -> Element<'static, ()> {
             let tabs = tabs
                 .iter()
-                .map(|tab| widget::mouse_area(Self::tab(tab)).into())
+                .map(|tab| Element::from(widget::mouse_area(Self::tab(tab))))
                 .collect();
             crate::interaction::window_input(widget::row::with_children(tabs), true)
         }
