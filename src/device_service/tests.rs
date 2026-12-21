@@ -1382,6 +1382,191 @@ fn device_worktree_removal_refuses_a_missing_or_swapped_checkout_as_changed() {
     removal.ensure_removable().unwrap();
 }
 
+/// Preflight returns the exact checkout and Git registration identity. Any
+/// swap of the checkout directory or its Git registration before confirmation
+/// must refuse as a changed worktree, leaving the replacement untouched.
+#[test]
+fn bound_device_worktree_removal_refuses_changed_checkout_or_registration_after_preflight() {
+    use crate::device_service::worktree_removal::CheckOutcome;
+    use std::time::{Duration, Instant};
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::bound_device_worktree_removal_refuses_changed_checkout_or_registration_after_preflight"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/exclude"), ".worktrees/\n").unwrap();
+    git_output(
+        root,
+        &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+    );
+
+    let preflight = || match check_worktree_removal(root.to_owned(), "feature").unwrap() {
+        CheckOutcome::Removable(identity) => identity,
+        CheckOutcome::Refused(refusal) => panic!("expected removable worktree, got: {refusal}"),
+    };
+
+    // 1. Move the inspected checkout away and add a different linked checkout
+    // at the same path before confirmation.
+    let original = preflight();
+    git_output(
+        root,
+        &["worktree", "move", ".worktrees/feature", ".worktrees/moved"],
+    );
+    git_output(
+        root,
+        &["worktree", "add", "-b", "replacement", ".worktrees/feature"],
+    );
+    assert_eq!(
+        PreparedWorktreeRemoval::prepare_expected(root.to_owned(), "feature", Some(&original))
+            .err()
+            .as_deref(),
+        Some(WORKTREE_CHANGED),
+        "different linked checkout at same path must be refused"
+    );
+    assert!(root.join(".worktrees/feature").is_dir());
+    assert!(root.join(".worktrees/moved").is_dir());
+
+    // 2. Replace the checkout directory in place while keeping the same Git
+    // admin registration.
+    let replacement = preflight();
+    let checkout = root.join(".worktrees/feature");
+    let stashed = root.join("stashed");
+    std::fs::rename(&checkout, &stashed).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::copy(stashed.join(".git"), checkout.join(".git")).unwrap();
+    assert_eq!(
+        PreparedWorktreeRemoval::prepare_expected(root.to_owned(), "feature", Some(&replacement))
+            .err()
+            .as_deref(),
+        Some(WORKTREE_CHANGED),
+        "replaced checkout directory sharing admin dir must be refused"
+    );
+    std::fs::remove_dir_all(&checkout).unwrap();
+    std::fs::rename(&stashed, &checkout).unwrap();
+
+    // 3. Remove and recreate a linked checkout at the same path (fresh Git
+    // registration even if the admin path name is reused).
+    let recreated_before = preflight();
+    git_output(root, &["worktree", "remove", ".worktrees/feature"]);
+    git_output(
+        root,
+        &["worktree", "add", "-b", "recreated", ".worktrees/feature"],
+    );
+    assert_eq!(
+        PreparedWorktreeRemoval::prepare_expected(
+            root.to_owned(),
+            "feature",
+            Some(&recreated_before)
+        )
+        .err()
+        .as_deref(),
+        Some(WORKTREE_CHANGED),
+        "removed and recreated worktree at same path must be refused"
+    );
+
+    // 4. Same checkout directory, altered Git registration (rewritten admin
+    // gitdir or checkout .git file).
+    let reg_before = preflight();
+    let admin_gitdir = reg_before.admin_dir.join("gitdir");
+    let gitdir_bytes = std::fs::read(&admin_gitdir).unwrap();
+    std::fs::write(&admin_gitdir, &gitdir_bytes).unwrap();
+    // Rewrite via a fresh file so inode/ctime always changes even on coarse
+    // timestamp filesystems.
+    let replacement_gitdir = reg_before.admin_dir.join("gitdir.new");
+    std::fs::write(&replacement_gitdir, &gitdir_bytes).unwrap();
+    std::fs::rename(&replacement_gitdir, &admin_gitdir).unwrap();
+    assert_eq!(
+        PreparedWorktreeRemoval::prepare_expected(root.to_owned(), "feature", Some(&reg_before))
+            .err()
+            .as_deref(),
+        Some(WORKTREE_CHANGED),
+        "replaced admin gitdir registration must be refused"
+    );
+
+    // 5. Crossed Git registration (`.worktrees/feature/.git` pointing to a
+    // sibling worktree's admin dir while `.git/worktrees/feature/gitdir` still
+    // points back to `.worktrees/feature/.git`) must be refused.
+    git_output(
+        root,
+        &["worktree", "add", "-b", "sibling", ".worktrees/sibling"],
+    );
+    let feature_gitfile = checkout.join(".git");
+    let original_gitfile = std::fs::read(&feature_gitfile).unwrap();
+    let sibling_gitfile = std::fs::read(root.join(".worktrees/sibling/.git")).unwrap();
+    std::fs::write(&feature_gitfile, &sibling_gitfile).unwrap();
+    assert_eq!(
+        check_worktree_removal(root.to_owned(), "feature").unwrap(),
+        CheckOutcome::Refused(WORKTREE_CHANGED.into()),
+        "crossed Git registration must be refused during preflight"
+    );
+    assert_eq!(
+        PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+            .err()
+            .as_deref(),
+        Some(WORKTREE_CHANGED),
+        "crossed Git registration must be refused during prepare"
+    );
+    std::fs::write(&feature_gitfile, &original_gitfile).unwrap();
+    git_output(root, &["worktree", "remove", ".worktrees/sibling"]);
+
+    // 6. Registration mutation after `prepare_expected` succeeds is still
+    // caught by `ensure_removable` and `ensure_directories_current`.
+    let prepared_before = preflight();
+    let prepared = PreparedWorktreeRemoval::prepare_expected(
+        root.to_owned(),
+        "feature",
+        Some(&prepared_before),
+    )
+    .unwrap();
+    let gitdir_path = prepared_before.admin_dir.join("gitdir");
+    let gitdir_saved = std::fs::read(&gitdir_path).unwrap();
+    let gitdir_swapped = prepared_before.admin_dir.join("gitdir.swapped");
+    std::fs::write(&gitdir_swapped, &gitdir_saved).unwrap();
+    std::fs::rename(&gitdir_swapped, &gitdir_path).unwrap();
+    assert_eq!(
+        prepared.ensure_directories_current().unwrap_err(),
+        WORKTREE_CHANGED
+    );
+    assert_eq!(prepared.ensure_removable().unwrap_err(), WORKTREE_CHANGED);
+
+    // 7. Missing/prunable checkout still gives the specific Git refusal on
+    // preflight rather than a generic OS error, whereas a plain directory
+    // without `.git` refuses as changed even if the main checkout is dirty.
+    std::fs::rename(&checkout, &stashed).unwrap();
+    match check_worktree_removal(root.to_owned(), "feature").unwrap() {
+        CheckOutcome::Refused(refusal) => {
+            assert!(refusal.contains("repair its Git registration"), "{refusal}");
+        }
+        CheckOutcome::Removable(_) => panic!("missing checkout must be refused"),
+    }
+    std::fs::write(root.join("main-untracked"), "dirty main").unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    assert_eq!(
+        check_worktree_removal(root.to_owned(), "feature").unwrap(),
+        CheckOutcome::Refused(WORKTREE_CHANGED.into())
+    );
+    std::fs::remove_dir(&checkout).unwrap();
+    std::fs::remove_file(root.join("main-untracked")).unwrap();
+    std::fs::rename(&stashed, &checkout).unwrap();
+
+    // 8. Fresh preflight matches the current checkout and removes it cleanly.
+    let fresh = preflight();
+    PreparedWorktreeRemoval::prepare_expected(root.to_owned(), "feature", Some(&fresh))
+        .unwrap()
+        .remove(Instant::now() + Duration::from_secs(60), || Ok(()))
+        .unwrap();
+    assert!(!checkout.exists());
+}
+
 #[test]
 fn final_device_worktree_removal_rechecks_checkout_after_registration_read() {
     use crate::process::{

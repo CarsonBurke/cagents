@@ -30,10 +30,12 @@ pub(super) fn remove_worktree(
     root: PathBuf,
     name: &str,
     close_sessions: bool,
+    expected: Option<&crate::device_service::worktree_removal::CheckoutIdentity>,
 ) -> Result<Reply, ProtocolError> {
     let deadline =
         Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE - Duration::from_secs(5);
-    let removal = PreparedWorktreeRemoval::prepare(root, name).map_err(refusal)?;
+    let removal =
+        PreparedWorktreeRemoval::prepare_expected(root, name, expected).map_err(refusal)?;
     let reservation = Reservation::install(host, removal.checkout().path())?;
     if !reservation.protects(removal.checkout()) {
         return Err(refusal(crate::worktree_cleanup::WORKTREE_CHANGED));
