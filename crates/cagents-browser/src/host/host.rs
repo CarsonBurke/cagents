@@ -164,6 +164,62 @@ struct Pane {
     menu: Option<Menu>,
 }
 
+impl Pane {
+    /// The person's pane, shown and drawn on the GPU, whose browser CEF has
+    /// yet to create.
+    fn new(size: wire::Size, scale: f32) -> Self {
+        Self {
+            browser: None,
+            size,
+            scale,
+            hidden: false,
+            focused: false,
+            pending_url: None,
+            restore_scroll: None,
+            closing: false,
+            retiring: false,
+            frames: Frames::default(),
+            software: false,
+            targets: Vec::new(),
+            buffers: Vec::new(),
+            painted: false,
+            committed: false,
+            loaded: false,
+            stopped: false,
+            copy_failures: 0,
+            waiting_for_gpu: false,
+            input: Input::default(),
+            popup: Popup::default(),
+            cursor: None,
+            text_input: None,
+            pastes: HashMap::new(),
+            read: None,
+            held: None,
+            paste_keys: VecDeque::new(),
+            last_press: None,
+            last_focus_input: None,
+            last_download: None,
+            download_asked: None,
+            pending_asked_downloads: VecDeque::new(),
+            pending_downloads: Vec::new(),
+            fields: HashMap::new(),
+            field_frame: None,
+            guarded: HashSet::new(),
+            profile: None,
+            driven: false,
+            connected: false,
+            dialog: None,
+            devtools: None,
+            forgetting: None,
+            workers: None,
+            drag: None,
+            selection: None,
+            let_go: false,
+            menu: None,
+        }
+    }
+}
+
 /// A drag in a pane, which the host plays back into that pane's browser
 /// only: see [`cagents_browser::drag`].
 struct Dragging {
@@ -1784,53 +1840,13 @@ fn open(
         host.panes.insert(
             pane,
             Pane {
-                browser: None,
-                size,
-                scale,
                 hidden,
                 focused,
-                pending_url: None,
                 restore_scroll: scroll.filter(|scroll| !scroll.is_origin()),
-                closing: false,
-                retiring: false,
-                frames: Frames::default(),
                 software,
-                targets: Vec::new(),
-                buffers: Vec::new(),
-                painted: false,
-                committed: false,
-                loaded: false,
-                stopped: false,
-                copy_failures: 0,
-                waiting_for_gpu: false,
-                input: Input::default(),
-                popup: Popup::default(),
-                cursor: None,
-                text_input: None,
-                pastes: HashMap::new(),
-                read: None,
-                held: None,
-                paste_keys: VecDeque::new(),
-                last_press: None,
-                last_focus_input: None,
-                last_download: None,
-                download_asked: None,
-                pending_asked_downloads: VecDeque::new(),
-                pending_downloads: Vec::new(),
-                fields: HashMap::new(),
-                field_frame: None,
-                guarded: HashSet::new(),
                 driven: driven && profile.is_some(),
-                connected: false,
-                dialog: None,
                 profile: profile.clone(),
-                devtools: None,
-                forgetting: None,
-                workers: None,
-                drag: None,
-                selection: None,
-                let_go: false,
-                menu: None,
+                ..Pane::new(size, scale)
             },
         );
         Some(software)
@@ -1963,7 +1979,7 @@ pub fn close(pane: PaneId) {
     }
     // A held `beforeunload` must not keep the pane open.
     dismiss_dialog(pane);
-    // A browser not created yet closes in on_after_created.
+    // A browser not created yet closes once it is: see [`created`].
     if let Some(browser) = browser {
         browser.close_browser(1);
     }
@@ -3027,6 +3043,14 @@ pub fn view_size(pane: PaneId) -> (i32, i32, f32) {
     })
 }
 
+/// Closes a browser CEF is telling the host it created, once the loop is back:
+/// a windowless one is destroyed as it is closed, while CEF, which still has to
+/// finish creating it, goes on using it and crashes the host.
+fn close_created(browser: Browser) {
+    let mut task = client::close_task(browser);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
 pub fn created(pane: PaneId, created: Browser) {
     let (closing, retiring, stopped, url, hidden, focused, pending_downloads) =
         with_host(|host| match host.panes.get_mut(&pane) {
@@ -3063,7 +3087,7 @@ pub fn created(pane: PaneId, created: Browser) {
     };
     if closing {
         refuse_pending(pending_downloads);
-        browser.close_browser(1);
+        close_created(created);
         return;
     }
     if hidden {
@@ -3840,8 +3864,8 @@ pub fn check_created(browser: Browser) {
         host.check.is_none()
     });
     // Over, or the host is quitting: it has nothing more to check.
-    if ended && let Some(browser) = browser.host() {
-        browser.close_browser(1);
+    if ended {
+        close_created(browser);
     }
 }
 
@@ -4549,6 +4573,56 @@ mod tests {
             id,
             frame: "frame".into(),
         })
+    }
+
+    /// Closing a pane whose browser CEF has yet to create, which only here is
+    /// sure to come before the creation: a running host's may land between any
+    /// two requests.
+    #[test]
+    fn closing_a_pane_refuses_the_download_retries_waiting_for_its_browser() {
+        let (ours, theirs) = Channel::pair().unwrap();
+        let writer = start(Arc::new(theirs));
+        let (pane, unknown) = (PaneId(1), PaneId(2));
+        with_host(|host| {
+            host.panes
+                .insert(pane, Pane::new(wire::Size::new(400, 300), 1.0));
+        });
+        let retry = |pane, retry| {
+            handle(Some(Request::StartDownload {
+                pane,
+                retry,
+                url: "https://example.test/report.zip".into(),
+            }));
+        };
+        retry(pane, 1);
+        retry(pane, 2);
+        // Answered at once, so its answer comes before those of retries that
+        // wait.
+        retry(unknown, 3);
+        handle(Some(Request::Close { pane }));
+        retry(pane, 4);
+        finish(writer);
+
+        let mut answers = Vec::new();
+        while let Ok(Some(received)) = ours.try_recv::<Event>() {
+            match received.message {
+                Event::DownloadRetry {
+                    pane,
+                    retry,
+                    started,
+                } => answers.push((pane, retry, started)),
+                other => panic!("expected only answers to the retries, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            answers,
+            [
+                (unknown, 3, false),
+                (pane, 1, false),
+                (pane, 2, false),
+                (pane, 4, false),
+            ]
+        );
     }
 
     #[test]

@@ -172,6 +172,9 @@ impl Host {
             .env("CAGENTS_BROWSER_PROFILE", &profile)
             .env(wire::FRAMES_ENV, wire::SOFTWARE_FRAMES)
             .env(wire::HEADLESS_ENV, "1")
+            // Chromium keeps a download that has no place yet in the home's
+            // folder for them, which must not be the person's.
+            .env("HOME", profile.join("home"))
             // Offscreen, and with no keyring to ask.
             .env_remove("WAYLAND_DISPLAY")
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
@@ -568,43 +571,82 @@ fn a_download_retry_sent_before_pane_creation_completes_once_created() {
     }
     assert_eq!(std::fs::read(&report_path).unwrap(), ZIP);
     assert_eq!(std::fs::read(&csv_path).unwrap(), CSV.as_bytes());
+}
 
-    // Opening a pane, queuing a retry before creation, and immediately closing
-    // the pane must refuse the queued retry with `started: false`.
-    let closing_pane = PaneId(3);
-    host.send(Request::Open {
-        pane: closing_pane,
-        url: "about:blank".into(),
-        size: Size::new(400, 300),
-        scale: 1.0,
-        hidden: true,
-        focused: false,
-        profile: None,
-        driven: false,
-        software: true,
-        scroll: None,
-    });
-    host.send(Request::StartDownload {
-        pane: closing_pane,
-        retry: 10,
-        url: format!("{base}/report.zip"),
-    });
-    host.send(Request::Close { pane: closing_pane });
-    loop {
-        if let Event::DownloadRetry {
+/// A pane closed as soon as it opened, with a download retry in between.
+/// Chromium creates the pane's browser meanwhile, so the retry may start or be
+/// refused, and the browser may exist when the close arrives or be closed once
+/// it does. A few panes in turn meet both; that a close before the creation
+/// refuses the retry, the host's own tests say.
+#[test]
+fn a_pane_closed_as_it_opens_answers_its_retry_once_and_the_host_goes_on() {
+    let base = serve();
+    let host = Host::start("close-opening");
+    for number in 0..8 {
+        let pane = PaneId(10 + number);
+        host.send(Request::Open {
             pane,
-            retry: 10,
-            started,
-        } = host.next(Duration::from_secs(30))
-            && pane == closing_pane
-        {
-            assert!(
-                !started,
-                "retry queued before immediate close must be refused"
+            url: "about:blank".into(),
+            size: Size::new(400, 300),
+            scale: 1.0,
+            hidden: true,
+            focused: false,
+            profile: None,
+            driven: false,
+            software: true,
+            scroll: None,
+        });
+        host.send(Request::StartDownload {
+            pane,
+            retry: 1,
+            url: format!("{base}/slow.bin"),
+        });
+        host.send(Request::Close { pane });
+        let mut answers = 0;
+        loop {
+            match host.next(Duration::from_secs(30)) {
+                Event::DownloadRetry {
+                    pane: of, retry, ..
+                } => {
+                    assert_eq!((of, retry), (pane, 1));
+                    answers += 1;
+                }
+                Event::Closed { pane: of } if of == pane => break,
+                _ => {}
+            }
+        }
+        assert_eq!(answers, 1, "the retry has one answer, before its pane ends");
+        // Nothing of the pane's comes after its end but this answer.
+        host.send(Request::StartDownload {
+            pane,
+            retry: 2,
+            url: format!("{base}/slow.bin"),
+        });
+        loop {
+            let event = host.next(Duration::from_secs(30));
+            if event.pane() != Some(pane) {
+                continue;
+            }
+            assert_eq!(
+                event,
+                Event::DownloadRetry {
+                    pane,
+                    retry: 2,
+                    started: false,
+                }
             );
             break;
         }
     }
+    // The host, and the pane open all along, go on.
+    let folder = tempfile::tempdir().unwrap();
+    let bytes = host.save(
+        format!("{base}/report.zip"),
+        "report.zip",
+        folder.path(),
+        false,
+    );
+    assert_eq!(bytes, ZIP);
 }
 
 #[test]

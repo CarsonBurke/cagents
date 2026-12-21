@@ -121,6 +121,8 @@ struct HostTask {
     check: bool,
     /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
     reopen_blitter: bool,
+    /// Closes a browser from the loop rather than from its own creation.
+    close: Option<Browser>,
 }
 
 wrap_task! {
@@ -142,6 +144,10 @@ wrap_task! {
                 host::check_overdue();
             } else if self.task.reopen_blitter {
                 host::try_reopen_blitter();
+            } else if let Some(browser) = &self.task.close {
+                if let Some(browser) = browser.host() {
+                    browser.close_browser(1);
+                }
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -159,6 +165,21 @@ pub fn task(request: Option<Request>) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        close: None,
+    })
+}
+
+/// Closes `browser`, by force.
+pub fn close_task(browser: Browser) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: false,
+        close: Some(browser),
     })
 }
 
@@ -172,6 +193,7 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        close: None,
     })
 }
 
@@ -186,6 +208,7 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        close: None,
     })
 }
 
@@ -199,6 +222,7 @@ pub fn frames_task(pane: PaneId) -> Task {
         frames: Some(pane),
         check: false,
         reopen_blitter: false,
+        close: None,
     })
 }
 
@@ -213,6 +237,7 @@ pub fn check_task() -> Task {
         frames: None,
         check: true,
         reopen_blitter: false,
+        close: None,
     })
 }
 
@@ -227,6 +252,7 @@ pub fn reopen_blitter_task() -> Task {
         frames: None,
         check: false,
         reopen_blitter: true,
+        close: None,
     })
 }
 
@@ -240,6 +266,7 @@ pub fn quit_task() -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        close: None,
     })
 }
 
