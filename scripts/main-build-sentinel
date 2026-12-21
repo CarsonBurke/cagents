@@ -79,9 +79,9 @@ MACOS_CHECKS = {
     "macos-host-tests": ("check:macos:host", ["--all-targets"]),
     "macos-ui-tests": ("check:macos:ui", ["--all-targets"]),
 }
-# Each `-tests` lane and the shipped lane it also builds. A break in shipped
-# code fails both with the same diagnostics, so the issue shows them once and
-# only the shipped lane is bisected.
+# Each `-tests` lane and the shipped lane it also builds. A compile error in
+# shipped code stops both with the same diagnostics, so when both stop the
+# issue shows them once and only the shipped lane is bisected.
 MACOS_TEST_LANES = {lane: lane.removesuffix("-tests") for lane in MACOS_CHECKS if lane.endswith("-tests")}
 # Not a compile: the commit's own scripts/check-lane-isolation resolves every
 # lane's dependency graph and fails when one pulls in another lane's, such as
@@ -666,30 +666,37 @@ def report(repository, directory, state):
     state["failing"] = True
 
 
+def repeats_shipped_lane(lane, statuses):
+    """Whether a `-tests` lane stopped on its shipped lane's break: both
+    stopped, rather than one only warning, so they report the same error."""
+    shipped = MACOS_TEST_LANES.get(lane)
+    return bool(shipped and statuses.get(shipped) and statuses.get(lane))
+
+
 def failure_diagnostics(directory, sha, pending, failed, room):
-    """The failing lanes' log tails in at most `room` characters: each lane
-    gets an equal share of what the headings leave, up to DIAGNOSTICS_TAIL.
-    A `-tests` lane whose shipped lane also fails only names its log."""
-    sections = []
+    """The failing lanes' log tails in at most `room` characters, each up to
+    DIAGNOSTICS_TAIL: shortest first, each lane takes what it needs of an even
+    share of what is left, so a short tail leaves its share to the longer.
+    A `-tests` lane that repeats its shipped lane's break only names its log."""
+    heads, tails = {}, {}
     for lane in failed:
         log = directory / "logs" / f"{sha}-{lane}.log"
-        if MACOS_TEST_LANES.get(lane) in failed:
-            sections.append((f"\n{lane} fails with {MACOS_TEST_LANES[lane]}; complete log on fw16 at "
-                             f"`{log}`.\n", None, ""))
+        if repeats_shipped_lane(lane, pending["lanes"]):
+            heads[lane] = (f"\n{lane} fails with {MACOS_TEST_LANES[lane]}; complete log on fw16 at "
+                           f"`{log}`.\n", "")
             continue
+        heads[lane] = (f"\n{lane} diagnostics (tail; complete log on fw16 at `{log}`):\n```text\n", "\n```\n")
         # A lane that compiled failed on its warnings, which the vendored
         # dependencies' could crowd out of the log's tail.
         shown = log if pending["lanes"][lane] else directory / "logs" / f"{sha}-{lane}-warnings.log"
-        sections.append((f"\n{lane} diagnostics (tail; complete log on fw16 at `{log}`):\n```text\n",
-                         shown, "\n```\n"))
-    tailed = sum(shown is not None for _, shown, _ in sections)
-    room -= sum(len(head) + len(foot) for head, _, foot in sections)
-    share = max(0, min(DIAGNOSTICS_TAIL, room // tailed)) if tailed else 0
-    text = ""
-    for head, shown, foot in sections:
-        tail = shown.read_text(errors="replace")[-share:] if shown is not None and share else ""
-        text += head + tail.replace("```", "'''") + foot
-    return text
+        tails[lane] = shown.read_text(errors="replace")[-DIAGNOSTICS_TAIL:].replace("```", "'''")
+    room -= sum(len(head) + len(foot) for head, foot in heads.values())
+    ordered = sorted(tails, key=lambda lane: len(tails[lane]))
+    for index, lane in enumerate(ordered):
+        share = max(0, min(len(tails[lane]), room // (len(ordered) - index)))
+        tails[lane] = tails[lane][len(tails[lane]) - share:]
+        room -= share
+    return "".join(head + tails.get(lane, "") + foot for lane, (head, foot) in heads.items())
 
 
 def keep_main_build(repository, directory, state):
@@ -1608,9 +1615,10 @@ def tick_locked(repository, directory, github_repository):
             # from before it existed, establishes no earlier pass of it.
             bisectable = [lane for lane in failed
                           if lane not in MACOS_CHECKS or lane in macos_baseline(state)]
-            # A `-tests` lane that fails beside its shipped lane would most
+            # A `-tests` lane stopped beside its shipped lane would most
             # likely find the same commit, at the cost of a second search.
-            repeated = [lane for lane in bisectable if MACOS_TEST_LANES.get(lane) in bisectable]
+            repeated = [lane for lane in bisectable if MACOS_TEST_LANES.get(lane) in bisectable
+                        and repeats_shipped_lane(lane, pending["lanes"])]
             if bisectable and between and state.get("checked") and state.get("checked") == state.get("last_good"):
                 state["bisect"] = {"after": state["checked"], "commits": [*between, pending["sha"]],
                                    "lanes": {lane: {"good": -1, "bad": len(between)}

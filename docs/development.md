@@ -1094,9 +1094,10 @@ in code that only those features use. All six use the same persistent worktree
 cache, and a compile failure or workspace warning in any of them is reported on
 the same issue. A `-tests` lane failure alone doesn't keep the commit from
 counting as compiled, so the Linux test pass, native evidence builds and the
-release prebuild still run. When a `-tests` lane fails beside its shipped lane,
-the issue shows their shared diagnostics once and only the shipped lane is
-bisected. A Darwin lane is bisected only from a passing commit that ran it, so
+release prebuild still run. When a compile error stops both a `-tests` lane
+and its shipped lane, the issue shows their shared diagnostics once and only
+the shipped lane is bisected; a shipped lane that only warns doesn't hide the
+`-tests` lane's own error. A Darwin lane is bisected only from a passing commit that ran it, so
 a lane the sentinel adds is not bisected until a commit passes it.
 After them an `isolation` lane runs the
 commit's `scripts/check-lane-isolation`, which compiles nothing; it fails like a lane and is bisected like one,
@@ -1113,7 +1114,8 @@ the one main is held to. Its logs hold Cargo's rendered diagnostics, and
 `logs/SHA-LANE-warnings.log` the counted warnings, each once; for a lane that
 compiled, the issue shows those rather than the log's tail. The failing lanes
 share one budget for those tails, at most 5,000 characters each, so the body
-stays under GitHub's limit when many lanes fail together.
+stays under GitHub's limit when many lanes fail together; room a short tail
+doesn't use goes to the longer ones.
 
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
