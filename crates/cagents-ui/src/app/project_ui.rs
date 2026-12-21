@@ -452,15 +452,22 @@ struct Dialog {
     /// That deletion stopped because the worktree changed, so this is a
     /// second look at it and opens on Cancel.
     changed: bool,
-    /// The person's own answer to whether the branch goes too; until they
-    /// give one the review's default stands.
-    delete_branch: Option<bool>,
+    /// The person's own answer to whether this branch goes too. Until they
+    /// give one, or when the worktree is on another branch now, the review's
+    /// default stands.
+    delete_branch: Option<(String, bool)>,
 }
 
 impl Dialog {
     fn deletes_branch(&self, review: &crate::worktree_deletion::Review) -> bool {
-        self.delete_branch
-            .unwrap_or_else(|| worktree_deletion::deletes_branch_by_default(review))
+        match &self.delete_branch {
+            Some((branch, delete))
+                if worktree_deletion::landed_branch(review) == Some(branch.as_str()) =>
+            {
+                *delete
+            }
+            _ => worktree_deletion::deletes_branch_by_default(review),
+        }
     }
 }
 
@@ -482,7 +489,7 @@ pub enum Action {
     },
     EditorsLoaded(Result<Vec<crate::external_editor::Editor>, String>),
     /// Whether deleting the worktree deletes its branch too.
-    DeleteBranchToo(bool),
+    DeleteBranchToo(String, bool),
     ConfirmDelete,
     ConfirmRemove,
     RemovedProject {
@@ -2020,9 +2027,9 @@ impl Cagents {
                     return Task::batch([focus, check.unwrap_or_else(Task::none)]);
                 }
             }
-            Action::DeleteBranchToo(delete) => {
+            Action::DeleteBranchToo(branch, delete) => {
                 if let Some(dialog) = &mut self.project_ui.dialog {
-                    dialog.delete_branch = Some(delete);
+                    dialog.delete_branch = Some((branch, delete));
                 }
             }
             Action::ConfirmDelete => {
@@ -2319,6 +2326,19 @@ impl Cagents {
             .and_then(|deletion| deletion.failure.as_ref());
         let changed = failure.is_some_and(|failure| failure.reconfirm);
         let failure = failure.map(|failure| failure.reason.clone());
+        // Confirming again keeps what they said about the branch, if the
+        // dialog asked.
+        let delete_branch = target
+            .worktree
+            .and_then(|id| self.project_ui.deletions.get(&id))
+            .and_then(|deletion| match &deletion.consent {
+                Consent::Review {
+                    review,
+                    delete_branch,
+                } => worktree_deletion::landed_branch(review)
+                    .map(|branch| (branch.to_owned(), *delete_branch)),
+                Consent::Device(_) => None,
+            });
         let check = if blocker.is_none() {
             self.check_worktree_deletion(&target)
         } else {
@@ -2329,7 +2349,7 @@ impl Cagents {
             blocker,
             failure,
             changed,
-            delete_branch: None,
+            delete_branch,
         });
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);
@@ -2993,13 +3013,7 @@ impl Cagents {
         costs
             .lost
             .into_iter()
-            .map(|lost| {
-                widget::text::body(lost)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into()
-            })
+            .map(super::notice_warning)
             .chain(costs.kept.into_iter().map(super::notice_detail))
             .chain(costs.closed.map(super::notice_body))
             .collect()
@@ -3534,7 +3548,7 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::Deleted { .. }
         | Action::DeletionChecked { .. }
         | Action::CheckDeletionAgain
-        | Action::DeleteBranchToo(_)
+        | Action::DeleteBranchToo(..)
         | Action::Dismiss => true,
         // Opening an editor or file manager uses this computer; commands arrive
         // through the sidebar.
@@ -3545,19 +3559,14 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
     }
 }
 
-/// The whole row is one control, so it takes keyboard focus and a click on its
-/// label.
 fn delete_branch_control<'a>(branch: &str, ticked: bool) -> Element<'a, Message> {
-    let toggle = |ticked| Message::ProjectUi(Action::DeleteBranchToo(ticked));
-    widget::button::custom(
-        crate::ui_controls::field::checkbox(ticked)
-            .label(format!("Delete the branch {branch} too"))
-            .on_toggle(toggle),
-    )
-    .class(crate::ui_controls::button::quiet_class())
-    .id(widget::Id::new("dialog.project.branch"))
-    .on_press(toggle(!ticked))
-    .into()
+    let name = branch.to_owned();
+    crate::ui_controls::field::checkbox(ticked)
+        .label(format!("Delete the branch {branch} too"))
+        .break_words()
+        .id(widget::Id::new("dialog.project.branch"))
+        .on_toggle(move |ticked| Message::ProjectUi(Action::DeleteBranchToo(name, ticked)))
+        .into()
 }
 
 fn list_worktree_paths(repository: &Path) -> Result<Vec<PathBuf>, String> {

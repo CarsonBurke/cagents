@@ -682,6 +682,24 @@ pub(super) const NEEDS_ITS_OWN_CONFIRMATION: &str =
     "Some of its files can't be saved first, so it has to be deleted on its own.";
 
 impl Cagents {
+    fn open_card_titles(&self, matches: impl Fn(&CardState) -> bool) -> Vec<&str> {
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && matches(card))
+            .map(|card| self.card_display_title(card))
+            .collect()
+    }
+
+    /// What deleting channels says about the agents on `cards`, which are in
+    /// the middle of a turn.
+    pub(super) fn stopped_cards(&self, cards: &[CardId]) -> Option<String> {
+        stopped_agents(
+            &self.open_card_titles(|card| cards.contains(&card.id)),
+            cards.len(),
+        )
+    }
+
     /// What a deletion closes: the sessions the daemon hosts there, and the
     /// chats and terminals this window shows there without one.
     pub(super) fn deletion_sessions(
@@ -707,20 +725,14 @@ impl Cagents {
         if chats > 0 {
             parts.push(count(chats, "chat", "chats"));
         }
-        let names = self
-            .durable
-            .cards
-            .iter()
-            .filter(|card| {
-                let session = match &card.kind {
-                    CardKind::Terminal(session) => session.id,
-                    CardKind::Chat(session) => session.id,
-                    _ => return false,
-                };
-                card.existence.is_open() && working.contains(&session)
-            })
-            .map(|card| self.card_display_title(card))
-            .collect::<Vec<_>>();
+        let names = self.open_card_titles(|card| {
+            let session = match &card.kind {
+                CardKind::Terminal(session) => session.id,
+                CardKind::Chat(session) => session.id,
+                _ => return false,
+            };
+            working.contains(&session)
+        });
         ClosedSessions {
             closed: (!parts.is_empty())
                 .then(|| format!("This closes {} in {place}.", listed(parts))),

@@ -3768,12 +3768,70 @@ fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
         }));
         app.project_ui.answer_deletion_check(id, merged.clone());
         if untick {
-            drop(app.handle_project_action(Action::DeleteBranchToo(false)));
+            drop(app.handle_project_action(Action::DeleteBranchToo("feature".into(), false)));
         }
         drop(app.handle_project_action(Action::ConfirmDelete));
         assert_eq!(
             Some(&app.project_ui.deletions[&id].consent),
             merged.consent(deletes).as_ref()
+        );
+
+        // What changed meanwhile is asked about again; the branch isn't.
+        let target = app.project_ui.deletions[&id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+        }));
+        drop(app.handle_project_action(Action::RetryDelete(id)));
+        app.project_ui.answer_deletion_check(id, merged.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&id].consent),
+            merged.consent(deletes).as_ref()
+        );
+    }
+}
+
+/// An answer about one branch says nothing of another that the worktree is on
+/// by the second look, ticked or not.
+#[test]
+fn a_branch_choice_is_about_that_branch() {
+    let landed = |branch: &str, pull_request: Option<u64>| {
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = Arc::unwrap_or_clone(review);
+        review.merged_pull_request = pull_request;
+        if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+            inspection.branch = Some(branch.into());
+            inspection.verdict = crate::worktree_content::Verdict::Landed;
+        }
+        Answer::Reviewed(Arc::new(review))
+    };
+    for (merged, other) in [(Some(12), None), (None, Some(12))] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
+        app.project_ui
+            .answer_deletion_check(first.id, landed("feature", merged));
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        let target = app.project_ui.deletions[&first.id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+        }));
+        drop(app.handle_project_action(Action::RetryDelete(first.id)));
+        let now = landed("other", other);
+        app.project_ui.answer_deletion_check(first.id, now.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&first.id].consent),
+            now.consent(other.is_some()).as_ref()
         );
     }
 }
