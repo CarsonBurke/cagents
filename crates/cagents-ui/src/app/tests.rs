@@ -11097,17 +11097,20 @@ fn notice(app: &Cagents) -> Option<&str> {
 #[test]
 fn dismissing_open_project_folder_keeps_the_notice_and_opens_nothing() {
     let mut app = context_inspector_test_app(false);
-    app.status = Some(TransientNotice::error("An earlier load failed"));
+    app.report_notice(TransientNotice::error("An earlier load failed"));
+    let notices = app.notices.entries.len();
     let projects = app.sidebar_model.projects.clone();
 
     drop(app.update(Message::RepositorySelected(Ok(None))));
-    assert_eq!(notice(&app), Some("An earlier load failed"));
+    assert_eq!(app.notices.entries.len(), notices);
+    assert_eq!(latest_notice(&app).message, "An earlier load failed");
     assert_eq!(app.sidebar_model.projects, projects);
 
     drop(app.update(Message::RepositorySelected(Err(
         "open dialog failed".into(),
     ))));
-    assert_eq!(notice(&app), Some("open dialog failed"));
+    assert_eq!(app.notices.entries.len(), notices + 1);
+    assert_eq!(latest_notice(&app).message, "open dialog failed");
 }
 
 /// A card is closed far more often than a file is. Leaving its document
