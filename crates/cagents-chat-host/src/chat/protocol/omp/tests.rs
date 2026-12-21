@@ -7533,3 +7533,66 @@ fn a_native_session_confirms_the_approval_mode_it_holds() {
     assert_eq!(mode, None);
     assert_eq!(arguments, ["--mode", "rpc-ui"]);
 }
+
+/// OMP reports a message steered into the run and one the reader queued for
+/// after it alike, as the reader's messages within the same run. The one the
+/// reader queued begins an exchange of its own; the steer does not.
+#[test]
+fn omp_places_a_queued_message_it_takes_into_the_run_as_beginning_an_exchange() {
+    let mut adapter = Omp {
+        ready: true,
+        session_id: Some("session".into()),
+        ..Default::default()
+    };
+    let mut turn = crate::chat::turn_work::TurnWork::default();
+    let mut placed = Vec::new();
+    let mut feed = |step: Step| placed.extend(turn.place_step(&mut { step }));
+    let user = |text: &str| json!({"role":"user","timestamp":1,"content":text});
+    let said = |text: &str| {
+        json!({"type":"message_update","message":{"role":"assistant","timestamp":2},
+            "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":text}})
+    };
+    feed(
+        adapter
+            .receive(json!({"type":"message_start","message":user("begin")}))
+            .unwrap(),
+    );
+    feed(adapter.receive(json!({"type":"agent_start"})).unwrap());
+    feed(adapter.receive(said("Looking.")).unwrap());
+    for (text, mode) in [
+        ("correct it", PromptMode::Steer),
+        ("then this", PromptMode::Queue),
+    ] {
+        feed(
+            adapter
+                .command(Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode,
+                })
+                .unwrap(),
+        );
+    }
+    for text in ["correct it", "then this"] {
+        for kind in ["message_start", "message_end"] {
+            feed(
+                adapter
+                    .receive(json!({"type":kind,"message":user(text)}))
+                    .unwrap(),
+            );
+        }
+        feed(adapter.receive(said("On it.")).unwrap());
+    }
+    // OMP reports each of them as it starts and as it ends.
+    assert_eq!(
+        placed,
+        [
+            ("begin", false),
+            ("correct it", true),
+            ("correct it", true),
+            ("then this", false),
+            ("then this", false),
+        ]
+        .map(|(text, steered)| (text.to_owned(), steered))
+    );
+}

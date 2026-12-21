@@ -672,6 +672,11 @@ pub struct Step {
     /// A provider reply for one exact interactive submission, separate from
     /// the output and lifecycle of whichever turn is currently running.
     pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+    /// The reader's messages in these events that the reader queued for
+    /// after the turn under way, by item ID, where the provider takes them
+    /// into the same run. Each begins an exchange of its own rather than
+    /// steering the work before it.
+    pub follow_ups: Vec<String>,
 }
 
 #[derive(Debug)]

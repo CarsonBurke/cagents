@@ -22,6 +22,7 @@ pub mod chat {
     pub mod notification;
     pub mod protocol;
     pub mod runtime;
+    pub(crate) mod turn_work;
 }
 
 cagents::test_binary_setup!();

@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
+use crate::chat::turn_work::TurnWork;
 use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
 };
@@ -595,7 +596,10 @@ impl IdentityRecord<'_> {
             | RecordKind::Aborted
             | RecordKind::Error
             | RecordKind::Compacted => None,
-            RecordKind::TurnStart | RecordKind::RawOutput | RecordKind::Other => return None,
+            RecordKind::TurnStart
+            | RecordKind::TurnEnd
+            | RecordKind::RawOutput
+            | RecordKind::Other => return None,
         };
         Some(match explicit.as_deref().filter(|id| !id.is_empty()) {
             Some(id) => IdHint::new(id),
@@ -637,6 +641,7 @@ enum RecordKind {
     Message,
     AgentMessage,
     TurnStart,
+    TurnEnd,
     RawCall,
     RawOutput,
     Item,
@@ -653,6 +658,7 @@ impl RecordKind {
             (Some("response_item"), Some("message")) => Self::Message,
             (Some("response_item"), Some("agent_message")) => Self::AgentMessage,
             (Some("event_msg"), Some("task_started")) => Self::TurnStart,
+            (Some("event_msg"), Some("task_complete")) => Self::TurnEnd,
             (Some("response_item"), Some("function_call" | "custom_tool_call")) => Self::RawCall,
             (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
                 Self::RawOutput
@@ -903,10 +909,11 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
     // Raw calls no item in their turn describes, each with its place in `items`.
     let mut raw_tools = Vec::new();
     let mut turn = RawTurn::default();
-    // Where the turn being read began in `items`, once a turn start was read.
-    // Before one, as in a fork's copy of its parent's history, no message is
-    // known to have joined a turn under way.
-    let mut turn_start = None;
+    // Codex records a message steered into a turn in that turn, after what
+    // the agent had done by then. Outside a turn, as in a fork's copy of its
+    // parent's history before the first start, no message is known to have
+    // joined one under way.
+    let mut placing = TurnWork::default();
     let mut reader = BufReader::new(reader);
     let mut text = Vec::new();
     for line in first_line.. {
@@ -943,16 +950,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                         .filter(|id| !id.is_empty())
                         .map_or_else(line_id, str::to_owned);
                     let mut entry = item(id, entry);
-                    // Codex records a message steered into a turn in that
-                    // turn, after what the agent had done by then.
-                    if turn_start.is_some_and(|start: usize| {
-                        !turn.calls.is_empty()
-                            || items[start..]
-                                .iter()
-                                .any(|item: &Item| item.role == Role::Assistant)
-                    }) {
-                        entry.set_steered(true);
-                    }
+                    placing.place_item(&mut entry, false);
                     items.push(entry);
                 }
             }
@@ -962,13 +960,16 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                         .as_str()
                         .filter(|id| !id.is_empty())
                         .map_or_else(line_id, str::to_owned);
-                    items.push(item(id, entry));
+                    let mut entry = item(id, entry);
+                    placing.place_item(&mut entry, false);
+                    items.push(entry);
                 }
             }
             RecordKind::TurnStart => {
                 turn.finish(&mut raw_tools);
-                turn_start = Some(items.len());
+                placing.begin();
             }
+            RecordKind::TurnEnd => placing = TurnWork::default(),
             RecordKind::RawCall => {
                 let call = (
                     Role::Assistant,
@@ -982,6 +983,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                 if let Some(id) = payload["call_id"].as_str().filter(|id| !id.is_empty()) {
                     turn.call_ids.insert(id.to_owned(), turn.calls.len());
                 }
+                placing.work();
                 turn.calls.push(RawCall {
                     at: items.len(),
                     item: item(line_id(), call),
@@ -1003,7 +1005,9 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                 }
                 if let Some(entry) = turn_item(&payload["item"]) {
                     let id = explicit.map_or_else(line_id, str::to_owned);
-                    items.push(item(id, entry));
+                    let mut entry = item(id, entry);
+                    placing.place_item(&mut entry, false);
+                    items.push(entry);
                 }
             }
             // A Codex that recorded no turn items for edits recorded each

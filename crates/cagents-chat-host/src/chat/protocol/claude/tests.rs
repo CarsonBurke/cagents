@@ -21010,3 +21010,61 @@ fn live_background_agent_profile_survives_many_short_lived_agents_before_clear()
     assert_eq!(live.description, "Long audit");
     assert_eq!(live.model.as_deref(), Some("opus"));
 }
+
+/// A message Claude Code takes into the turn once the agent is at work
+/// steers it; one the reader queued for after the turn begins an exchange of
+/// its own, whether Claude Code takes it into the same run or starts a turn
+/// with it.
+#[test]
+fn claude_places_what_it_starts_mid_turn_by_how_the_reader_sent_it() {
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        ..Default::default()
+    };
+    let mut turn = crate::chat::turn_work::TurnWork::default();
+    let mut placed = Vec::new();
+    let mut feed = |step: Result<Step, String>| placed.extend(turn.place_step(&mut step.unwrap()));
+    let lifecycle = |step: &Step, state: &str| json!({"type":"command_lifecycle","command_uuid":step.writes[0]["uuid"],"state":state});
+    let prompt = |adapter: &mut Claude, text: &str, mode| {
+        adapter.send_prompt(text.into(), vec![], mode).unwrap()
+    };
+
+    let begin = prompt(&mut adapter, "begin", PromptMode::Send);
+    let started = adapter.receive(lifecycle(&begin, "started"));
+    feed(Ok(begin));
+    feed(started);
+    feed(adapter.receive(json!({"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"Looking."}]}})));
+    let steer = prompt(&mut adapter, "correct the approach", PromptMode::Steer);
+    let queued = adapter.receive(lifecycle(&steer, "queued"));
+    let started = adapter.receive(lifecycle(&steer, "started"));
+    feed(Ok(steer));
+    feed(queued);
+    feed(started);
+    feed(adapter.receive(json!({"type":"assistant","uuid":"a2","message":{"content":[{"type":"text","text":"Corrected."}]}})));
+    // Taken into the same run.
+    let also = prompt(&mut adapter, "also this", PromptMode::Queue);
+    let queued = adapter.receive(lifecycle(&also, "queued"));
+    let started = adapter.receive(lifecycle(&also, "started"));
+    feed(Ok(also));
+    feed(queued);
+    feed(started);
+    feed(adapter.receive(json!({"type":"assistant","uuid":"a3","message":{"content":[{"type":"text","text":"Also done."}]}})));
+    // Started as a turn of its own.
+    let later = prompt(&mut adapter, "later task", PromptMode::Queue);
+    let queued = adapter.receive(lifecycle(&later, "queued"));
+    let starts = lifecycle(&later, "started");
+    feed(Ok(later));
+    feed(queued);
+    feed(adapter.receive(json!({"type":"result","is_error":false})));
+    feed(adapter.receive(starts));
+    assert_eq!(
+        placed,
+        [
+            ("begin".to_owned(), false),
+            ("correct the approach".to_owned(), true),
+            ("also this".to_owned(), false),
+            ("later task".to_owned(), false),
+        ]
+    );
+}

@@ -1978,6 +1978,8 @@ impl Actor {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            // Its messages begin the turn it starts, as follow-ups would.
+            follow_ups: _,
         } = step
         else {
             return Err("Unexpected provider effects in an ACP queued turn".into());
@@ -2025,6 +2027,10 @@ impl Actor {
         mut events: Vec<Event>,
     ) -> Result<Vec<String>, String> {
         self.recognize_live_items(&mut events);
+        // The turn the queued messages begin is the one later steers reach.
+        for event in &mut events {
+            self.place_in_turn(event, &[]);
+        }
         let store = self.store.clone();
         let state = self.state.clone();
         let mut preview = state
@@ -2302,6 +2308,7 @@ impl Actor {
                 Err(error) => frame_error = Some(error),
             }
         }
+        let follow_ups = step.follow_ups;
         for mut event in step.events {
             if suppress_current_notification
                 && let Event::TurnFinished {
@@ -2441,13 +2448,7 @@ impl Actor {
             .then(|| event.clone());
             // A frame of an earlier turn says nothing about the turn now.
             if !suppress_current_notification {
-                let store = &self.store;
-                self.turn_work.place(&mut event, || {
-                    store
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .worked_since_reader()
-                });
+                self.place_in_turn(&mut event, &follow_ups);
             }
             let events = if frame_error.is_some() {
                 None
@@ -2595,8 +2596,25 @@ impl Actor {
             content: Some(content),
         });
     }
-    pub(super) fn apply(&mut self, event: Event) {
+    pub(super) fn apply(&mut self, mut event: Event) {
+        self.place_in_turn(&mut event, &[]);
         self.apply_with_attention(event, None, false);
+    }
+    /// Follows `event` into the parent turn, ahead of the store keeping it,
+    /// placing a reader's message in it; `follow_ups` names the messages the
+    /// adapter knows were queued for after the turn.
+    fn place_in_turn(&mut self, event: &mut Event, follow_ups: &[String]) {
+        let store = &self.store;
+        self.turn_work.place(
+            event,
+            |id| follow_ups.iter().any(|follow_up| follow_up == id),
+            || {
+                store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .worked_since_reader()
+            },
+        );
     }
     /// Adds an item the daemon wrote itself, such as who answered a prompt,
     /// to the transcript: kept in the store, as the provider's items are, so

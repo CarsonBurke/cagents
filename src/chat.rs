@@ -3053,18 +3053,22 @@ impl Item {
     /// provider history does not record the turn it joined: such a message
     /// reads as having begun a turn.
     pub fn steered(&self) -> bool {
-        self.reader_message()
+        self.role == Role::User
             && matches!(
                 self.content,
                 ItemContent::Text {
+                    thinking: false,
                     phase: Phase::Steer,
                     ..
                 }
             )
     }
 
-    /// Whether this is a message the reader wrote, as against a delivery, a
-    /// notice, or what the agent said or did.
+    /// Whether this is a message the reader wrote, or an image they sent
+    /// with one, as against a delivery, a notice, or what the agent said or
+    /// did. Only its words can be placed as a steer: an image carries no
+    /// [`Phase`], so a message of images alone always reads as having begun
+    /// a turn.
     pub fn reader_message(&self) -> bool {
         self.role == Role::User
             && matches!(
@@ -3072,7 +3076,7 @@ impl Item {
                 ItemContent::Text {
                     thinking: false,
                     ..
-                }
+                } | ItemContent::Image { .. }
             )
     }
 

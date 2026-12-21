@@ -11721,3 +11721,46 @@ fn live_file_change_bounds_oversized_patches_with_flag_instead_of_rejecting_item
     assert!(changes[1].diff.is_empty());
     assert!(changes[1].patch_too_large);
 }
+
+/// Codex starts a turn before reporting the message that began it, and can
+/// report a hook's prompt ahead of that message. A message it reports once
+/// the agent is at work steers the turn; the next turn's message does not.
+#[test]
+fn codex_places_a_message_reported_into_work_under_way_as_a_steer() {
+    let mut adapter = adapter();
+    let mut turn = crate::chat::turn_work::TurnWork::default();
+    let started = |id: &str| {
+        json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":id,"status":"inProgress","items":[]}}})
+    };
+    let completed = |turn: &str, item: Value| json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":turn,"item":item}});
+    let user =
+        |id: &str| json!({"type":"userMessage","id":id,"content":[{"type":"text","text":id}]});
+    let frames = [
+        started("first"),
+        completed(
+            "first",
+            json!({"id":"hook","type":"hookPrompt","fragments":[{"hookRunId":"run","text":"Mind the style guide."}]}),
+        ),
+        completed("first", user("prompt")),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact",
+            "turnId":"first","itemId":"narration","delta":"Looking."}}),
+        completed("first", user("steer")),
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"first","status":"completed","items":[]}}}),
+        started("second"),
+        completed("second", user("next")),
+    ];
+    let placed: Vec<_> = frames
+        .into_iter()
+        .flat_map(|frame| turn.place_step(&mut adapter.receive(frame).unwrap()))
+        .collect();
+    assert_eq!(
+        placed,
+        [
+            ("prompt".to_owned(), false),
+            ("steer".to_owned(), true),
+            ("next".to_owned(), false),
+        ]
+    );
+}

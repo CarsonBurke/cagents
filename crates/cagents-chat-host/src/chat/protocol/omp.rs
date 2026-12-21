@@ -31,6 +31,7 @@ const MAX_READER_ABORTS: usize = 128;
 const MAX_CHILDREN: usize = 32;
 const MAX_ROSTER_FINISHED: usize = 256;
 const MAX_DETACHED_FAILURES: usize = 16;
+const MAX_FOLLOW_UPS: usize = 64;
 const UNCONFIRMED_SLASH_COMMAND: &str = "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running.";
 const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -211,6 +212,10 @@ struct Omp {
     /// reads when it needs the mode.
     approval_mode: Option<&'static str>,
     sequence: u64,
+    /// What each message the reader queued for after the turn said, as sent,
+    /// until OMP takes it in: OMP gives no other way to tell it from a
+    /// steer when it reports the reader's message in the same run.
+    follow_ups: VecDeque<String>,
     /// Last local request sequence from before the current conversation.
     previous_session_sequence: u64,
     /// Requests already retired on a session switch can still report a failure.
