@@ -452,6 +452,16 @@ struct Dialog {
     /// That deletion stopped because the worktree changed, so this is a
     /// second look at it and opens on Cancel.
     changed: bool,
+    /// The person's own answer to whether the branch goes too; until they
+    /// give one the review's default stands.
+    delete_branch: Option<bool>,
+}
+
+impl Dialog {
+    fn deletes_branch(&self, review: &crate::worktree_deletion::Review) -> bool {
+        self.delete_branch
+            .unwrap_or_else(|| worktree_deletion::deletes_branch_by_default(review))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -471,6 +481,8 @@ pub enum Action {
         command: ProjectCommand,
     },
     EditorsLoaded(Result<Vec<crate::external_editor::Editor>, String>),
+    /// Whether deleting the worktree deletes its branch too.
+    DeleteBranchToo(bool),
     ConfirmDelete,
     ConfirmRemove,
     RemovedProject {
@@ -767,10 +779,14 @@ impl Cagents {
             })
     }
 
-    /// What confirming now consents to; `None` until the daemon has said
-    /// what would be lost, or while it refuses.
+    /// What confirming a group's deletion agrees to for one of its worktrees,
+    /// whose branches all stay; `None` until the daemon has said what would
+    /// be lost, or while it refuses.
     pub(super) fn worktree_deletion_consent(&self, worktree: WorktreeId) -> Option<Consent> {
-        self.project_ui.deletion_checks.answer(worktree)?.consent()
+        self.project_ui
+            .deletion_checks
+            .answer(worktree)?
+            .consent(false)
     }
 
     /// Whether the last review of one of `worktrees` keeps it from going with
@@ -2004,6 +2020,11 @@ impl Cagents {
                     return Task::batch([focus, check.unwrap_or_else(Task::none)]);
                 }
             }
+            Action::DeleteBranchToo(delete) => {
+                if let Some(dialog) = &mut self.project_ui.dialog {
+                    dialog.delete_branch = Some(delete);
+                }
+            }
             Action::ConfirmDelete => {
                 let Some(dialog) = &self.project_ui.dialog else {
                     return Task::none();
@@ -2022,10 +2043,15 @@ impl Cagents {
                     return iced::widget::operation::focus(delete_cancel_id())
                         .map(cosmic::Action::App);
                 }
-                let Some(consent) = target
-                    .worktree
-                    .and_then(|worktree| self.worktree_deletion_consent(worktree))
-                else {
+                let consent = self.project_ui.dialog.as_ref().and_then(|dialog| {
+                    let checks = &self.project_ui.deletion_checks;
+                    let answer = checks.answer(target.worktree?)?;
+                    let delete_branch = answer
+                        .review()
+                        .is_some_and(|review| dialog.deletes_branch(review));
+                    answer.consent(delete_branch)
+                });
+                let Some(consent) = consent else {
                     return Task::none();
                 };
                 // Confirmed is registered: the row reports the deletion from
@@ -2240,7 +2266,10 @@ impl Cagents {
                         self.project_ui
                             .saved_work
                             .extend(done.saved.map(|saved| (target.label.clone(), saved)));
-                        self.status = Some(worktree_deletion::report(&self.project_ui.saved_work));
+                        self.status = Some(worktree_deletion::report(
+                            &self.project_ui.saved_work,
+                            &done.branch,
+                        ));
                         if kept {
                             self.report_kept_chat_work();
                         }
@@ -2300,6 +2329,7 @@ impl Cagents {
             blocker,
             failure,
             changed,
+            delete_branch: None,
         });
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);
@@ -2900,8 +2930,13 @@ impl Cagents {
 
     /// What the deletion of `worktrees` keeps, saves, closes and loses;
     /// `None` until every review is in. Several are counted, one is spelled
-    /// out.
-    fn worktree_deletion_costs(&self, worktrees: &[(WorktreeId, &Path)]) -> Option<Costs> {
+    /// out, and `branch_offered` leaves its branch to the control that asks
+    /// about it.
+    fn worktree_deletion_costs(
+        &self,
+        worktrees: &[(WorktreeId, &Path)],
+        branch_offered: bool,
+    ) -> Option<Costs> {
         let answers = worktrees
             .iter()
             .map(|(id, _)| self.project_ui.deletion_checks.answer(*id))
@@ -2912,9 +2947,10 @@ impl Cagents {
             .collect::<Vec<_>>();
         let paths = worktrees.iter().map(|(_, path)| *path).collect::<Vec<_>>();
         let (mut said, place) = match reviews.as_slice() {
-            [review] if worktrees.len() == 1 => {
-                (worktree_deletion::consequences(review), "this worktree")
-            }
+            [review] if worktrees.len() == 1 => (
+                worktree_deletion::consequences(review, branch_offered),
+                "this worktree",
+            ),
             reviews => (
                 worktree_deletion::group_consequences(reviews.iter().copied()),
                 if worktrees.len() == 1 {
@@ -2948,8 +2984,9 @@ impl Cagents {
     pub(super) fn worktree_deletion_rows(
         &self,
         worktrees: &[(WorktreeId, &Path)],
+        branch_offered: bool,
     ) -> Vec<Element<'_, Message>> {
-        let Some(costs) = self.worktree_deletion_costs(worktrees) else {
+        let Some(costs) = self.worktree_deletion_costs(worktrees, branch_offered) else {
             return vec![super::notice_detail("Checking what would be lost…")];
         };
         // What can't be undone comes first.
@@ -2974,7 +3011,7 @@ impl Cagents {
     pub(super) fn worktree_deletion_expected(&self, worktrees: &[(WorktreeId, &Path)]) -> bool {
         !self.worktree_deletion_refused(worktrees.iter().map(|(id, _)| *id))
             && self
-                .worktree_deletion_costs(worktrees)
+                .worktree_deletion_costs(worktrees, false)
                 .is_none_or(|costs| costs.lost.is_empty())
     }
 
@@ -3015,7 +3052,7 @@ impl Cagents {
             .answer(worktree)
             .and_then(Answer::review)
             .filter(|review| review.refusal().is_none())
-            .map(worktree_deletion::consequences)
+            .map(|review| worktree_deletion::consequences(review, false))
             .unwrap_or_default()
     }
 
@@ -3130,14 +3167,25 @@ impl Cagents {
                 Action::CheckDeletionAgain,
             )));
         } else if let Some(worktree) = target.worktree {
-            rows.extend(self.worktree_deletion_rows(&[(worktree, target.path.as_path())]));
+            let offered = answer
+                .and_then(Answer::review)
+                .and_then(|review| Some((worktree_deletion::landed_branch(review)?, review)));
+            rows.extend(
+                self.worktree_deletion_rows(
+                    &[(worktree, target.path.as_path())],
+                    offered.is_some(),
+                ),
+            );
+            if let Some((branch, review)) = offered {
+                rows.push(delete_branch_control(branch, dialog.deletes_branch(review)));
+            }
         }
         if let Some(reason) = workspace_hold {
             rows.push(super::notice_detail(reason));
         }
         // `ConfirmDelete` checks every precondition again first.
         let deletable = workspace_hold.is_none() && dialog.blocker.is_none();
-        let ready = deletable && answer.is_some_and(|answer| answer.consent().is_some());
+        let ready = deletable && answer.is_some_and(|answer| answer.consent(false).is_some());
         let confirm = crate::ui_controls::button::destructive("Delete worktree")
             .instead(
                 "Delete permanently",
@@ -3486,6 +3534,7 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::Deleted { .. }
         | Action::DeletionChecked { .. }
         | Action::CheckDeletionAgain
+        | Action::DeleteBranchToo(_)
         | Action::Dismiss => true,
         // Opening an editor or file manager uses this computer; commands arrive
         // through the sidebar.
@@ -3494,6 +3543,21 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::AvatarLoaded { .. }
         | Action::Finished(_) => false,
     }
+}
+
+/// The whole row is one control, so it takes keyboard focus and a click on its
+/// label.
+fn delete_branch_control<'a>(branch: &str, ticked: bool) -> Element<'a, Message> {
+    let toggle = |ticked| Message::ProjectUi(Action::DeleteBranchToo(ticked));
+    widget::button::custom(
+        crate::ui_controls::field::checkbox(ticked)
+            .label(format!("Delete the branch {branch} too"))
+            .on_toggle(toggle),
+    )
+    .class(crate::ui_controls::button::quiet_class())
+    .id(widget::Id::new("dialog.project.branch"))
+    .on_press(toggle(!ticked))
+    .into()
 }
 
 fn list_worktree_paths(repository: &Path) -> Result<Vec<PathBuf>, String> {

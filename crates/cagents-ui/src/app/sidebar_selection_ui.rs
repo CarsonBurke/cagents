@@ -1341,6 +1341,7 @@ impl Cagents {
                             .worktrees()
                             .map(|(_, worktree, path)| (worktree, path))
                             .collect::<Vec<_>>(),
+                        false,
                     ),
                 );
             }
