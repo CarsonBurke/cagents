@@ -2788,8 +2788,9 @@ impl Cagents {
                     Ok(session) => session,
                     Err(reason) => return Some(Cow::Owned(reason)),
                 };
-                // A stopped Codex terminal opens a new conversation beside
-                // it, which needs no view of a served thread.
+                // A stopped Codex terminal reattaches the listener it owns or
+                // opens a new conversation beside it; neither needs a view of
+                // a served thread.
                 if session.launch.provider == Provider::Codex
                     && terminal.continuity.live_proof().is_some()
                     && !codex_cli_view(terminal, &session)

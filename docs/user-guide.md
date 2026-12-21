@@ -1697,10 +1697,10 @@ scraping, a most-recent-session lookup, or a fork, and there is no
 conversation chooser or ID to copy. A confirmed fresh OMP session can switch
 before it has saved a conversation: cagents waits for the replacement's
 resumable identity before stopping the source. Missing or ambiguous identities
-leave the terminal intact; resume the exact conversation in the provider CLI
-and retry. An unrelated, unmanaged terminal without a proven identity is never
-touched. Managed Codex threads keep their identity across native and CLI views
-automatically.
+leave the terminal intact; for OMP and Claude, resume the exact conversation
+in the provider CLI and retry. An unrelated, unmanaged terminal without a
+proven identity is never touched. Managed Codex threads keep their identity
+across native and CLI views automatically.
 
 - **OMP and Claude** use a stop-and-resume handoff: active work is interrupted,
   the CLI stops, and native chat resumes the same conversation. Returning to
