@@ -160,7 +160,7 @@ struct Pane {
     /// the page hears no more of the pointer than it would at a drag's end.
     let_go: bool,
     /// The context menu the UI shows for it, until the person chooses from
-    /// it, a newer one replaces it or a new document arrives.
+    /// it, a newer one replaces it or its frame or page has a new document.
     menu: Option<Menu>,
 }
 
@@ -2871,12 +2871,14 @@ pub fn context_menu(pane: PaneId, frame: &Frame, params: &ContextMenuParams) {
     );
 }
 
-/// The pane's context menu no longer stands for what it shows: a new
-/// document replaced the one it was asked over.
-pub fn forget_menu(pane: PaneId) {
+/// A new document came to `frame`, or to the whole page with its `main` one:
+/// a context menu asked over the document it replaced has nothing left to act
+/// on. A frame keeps its identifier from one document to the next, so the menu
+/// would act on the new one.
+pub fn forget_menu(pane: PaneId, frame: &str, main: bool) {
     with_host(|host| {
         if let Some(state) = host.panes.get_mut(&pane) {
-            state.menu = None;
+            state.menu.take_if(|menu| main || menu.frame == frame);
         }
     });
 }
@@ -4676,6 +4678,23 @@ mod tests {
             (MenuWork::Nothing, None)
         );
         assert_eq!(current, None, "dismissing forgets the menu");
+    }
+
+    #[test]
+    fn a_menu_is_forgotten_once_its_own_frame_or_the_page_has_a_new_document() {
+        let pane = PaneId(1);
+        let after = |frame, main| {
+            with_host(|host| {
+                let mut state = Pane::new(wire::Size::new(400, 300), 1.0);
+                state.menu = menu(3);
+                host.panes.insert(pane, state);
+            });
+            forget_menu(pane, frame, main);
+            with_host(|host| host.panes[&pane].menu.clone())
+        };
+        assert_eq!(after("frame", false), None);
+        assert_eq!(after("page", true), None);
+        assert_eq!(after("other", false), menu(3), "another frame's leaves it");
     }
 
     #[test]

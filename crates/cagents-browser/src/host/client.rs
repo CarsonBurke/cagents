@@ -169,7 +169,7 @@ pub fn task(request: Option<Request>) -> Task {
     })
 }
 
-/// Closes `browser`, by force: see [`host::close`].
+/// Closes `browser`, by force: see `host::close_browser`.
 pub fn close_task(browser: Browser) -> Task {
     TaskBuilder::new(HostTask {
         request: None,
@@ -546,9 +546,13 @@ wrap_load_handler! {
             if main || agent::pdf_viewer(&CefString::from(&frame.url()).to_string()) {
                 host::selection_changed(self.pane.0, None);
             }
+            host::forget_menu(
+                self.pane.0,
+                &CefString::from(&frame.identifier()).to_string(),
+                main,
+            );
             if main {
                 host::committed(self.pane.0);
-                host::forget_menu(self.pane.0);
                 let arrival = arrival(transition_type);
                 host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
                 host::restore_scroll(self.pane.0, frame);
