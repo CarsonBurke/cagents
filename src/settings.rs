@@ -1243,6 +1243,16 @@ pub struct AppSettings {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub providers: BTreeMap<String, bool>,
+    /// Whether the Accounts pane shows each provider's usage history, by
+    /// [`Provider::executable`] key, where the person chose; an absent
+    /// provider shows it once there is some. Read through
+    /// [`AppSettings::usage_history_shown`]. A table, like `providers`, so
+    /// windows that each choose for a different provider merge by key, and a
+    /// newer build's providers survive an older one.
+    ///
+    /// [`Provider::executable`]: crate::agent::Provider::executable
+    #[serde(default)]
+    pub usage_history: BTreeMap<String, bool>,
     /// Experiments turned on, by [`Experiment::key`]; an absent experiment
     /// is off. Read through [`AppSettings::experiment`]. A table, like
     /// `confirmations`, so windows that each turn on a different experiment
@@ -1324,6 +1334,7 @@ impl Default for AppSettings {
             notifications: crate::notifications::Preferences::default(),
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
+            usage_history: BTreeMap::new(),
             experiments: BTreeMap::new(),
             chat_permission_modes: BTreeMap::new(),
             chat_model_preferences: BTreeMap::new(),
@@ -2382,6 +2393,17 @@ impl AppSettings {
             self.providers
                 .insert(provider.executable().to_owned(), false);
         }
+    }
+
+    /// Whether the person chose to show or hide `provider`'s usage history
+    /// in the Accounts pane; `None` where they never chose.
+    pub fn usage_history_shown(&self, provider: crate::agent::Provider) -> Option<bool> {
+        self.usage_history.get(provider.executable()).copied()
+    }
+
+    pub fn set_usage_history_shown(&mut self, provider: crate::agent::Provider, shown: bool) {
+        self.usage_history
+            .insert(provider.executable().to_owned(), shown);
     }
 
     /// The permission mode last chosen in a conversation of `provider`,

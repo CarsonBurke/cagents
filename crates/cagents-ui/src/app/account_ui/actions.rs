@@ -2390,11 +2390,9 @@ impl Cagents {
                 Task::none()
             }
             Action::History(provider) => {
-                let history = &mut self.account_ui.table.history;
-                if !history.remove(&provider) {
-                    history.insert(provider);
-                }
-                Task::none()
+                let shown = !self.shows_usage_history(provider);
+                self.settings.set_usage_history_shown(provider, shown);
+                self.save_settings_task(false)
             }
             Action::ProviderMenu(provider) => {
                 self.account_ui.table.close_popups();
@@ -2409,6 +2407,21 @@ impl Cagents {
                 self.refresh_forecasts()
             }
         }
+    }
+
+    /// Whether the Accounts pane shows `provider`'s usage history above its
+    /// accounts: as the person chose, and otherwise once there is some, so
+    /// an empty chart takes no room until asked for.
+    pub(super) fn shows_usage_history(&self, provider: Provider) -> bool {
+        self.settings
+            .usage_history_shown(provider)
+            .unwrap_or_else(|| {
+                self.account_ui
+                    .forecasts
+                    .providers
+                    .get(&provider)
+                    .is_some_and(forecast::ProviderForecast::has_history)
+            })
     }
 
     pub(super) fn account_probed(&mut self, reply: Reply) -> Task<Message> {

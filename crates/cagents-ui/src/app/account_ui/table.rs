@@ -53,8 +53,6 @@ pub(in crate::app) struct Table {
     pub(in crate::app) linking: bool,
     /// The providers whose accounts are folded away under their heading.
     pub(in crate::app) collapsed: BTreeSet<Provider>,
-    /// The providers whose usage history is shown above their accounts.
-    pub(in crate::app) history: BTreeSet<Provider>,
     /// How far back and ahead the pooled charts reach.
     pub(in crate::app) range: forecast::ChartRange,
 }
@@ -945,7 +943,7 @@ fn heading<'a>(
         .align_y(Alignment::Center);
     let mut controls: Vec<Element<'a, Message>> = Vec::new();
     if !missing && state.forecasts.providers.contains_key(&provider) {
-        let shown = state.table.history.contains(&provider);
+        let shown = app.shows_usage_history(provider);
         controls.push(
             crate::ui_controls::icon_button(
                 Icon::History,
@@ -1082,7 +1080,7 @@ fn group<'a>(
     }
 
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
-    if state.table.history.contains(&provider)
+    if app.shows_usage_history(provider)
         && let Some(summary) = pool_summary(app, provider)
     {
         lines.push(summary);

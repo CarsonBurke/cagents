@@ -1984,7 +1984,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
 }
 
 /// A heading folds its accounts away, and shows their history above
-/// them on request.
+/// them once there is some or on request.
 #[test]
 fn a_heading_folds_its_accounts_and_shows_their_history() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -2034,7 +2034,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         let state = &app.account_ui;
         state.name(state.account(&id).unwrap(), false)
     };
-    // History is shown on request, not by default.
+    // With no history to show, it takes no room until asked for.
     let shown = texts(&app, 1_400.0);
     assert!(!shown.contains(&unavailable), "{shown:?}");
     assert!(shown.contains(&account_name(&app)), "{shown:?}");
@@ -2085,4 +2085,68 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     assert!(!folded.contains(&unavailable), "{folded:?}");
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
+}
+
+/// A provider with usage history shows it without being asked, even when
+/// none of it falls in the chart's range, until the person hides it: a choice
+/// kept in the settings, for that provider alone.
+#[test]
+fn usage_history_shows_by_default_until_hidden() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.4,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let inputs = [Provider::Claude, Provider::Codex]
+        .map(|provider| forecast::Input {
+            id: Account::system(provider).id(),
+            name: provider.label().into(),
+            cache_key: None,
+            account: Account::system(provider),
+            snapshot: Some(snapshot.clone()),
+            listed: true,
+            enabled: true,
+            signed_in: true,
+        })
+        .into();
+    let mut forecasts = forecast::compute_from_remote_result(
+        inputs,
+        Ok(Some(Default::default())),
+        &forecast::Forecasts::default(),
+        now,
+        forecast::ChartRange::ThreeDays,
+    );
+    for forecast in forecasts.providers.values_mut() {
+        forecast.chart = None;
+        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+    }
+    app.account_ui.forecasts = Arc::new(forecasts);
+    let shows = |app: &Cagents, provider| {
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+            .iter()
+            .any(|text| text.contains("No readings in the last"))
+    };
+    assert!(shows(&app, Provider::Claude));
+    assert!(shows(&app, Provider::Codex));
+
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(!shows(&app, Provider::Claude));
+    assert!(shows(&app, Provider::Codex));
+    assert_eq!(
+        app.settings.usage_history_shown(Provider::Claude),
+        Some(false)
+    );
+    assert_eq!(app.settings.usage_history_shown(Provider::Codex), None);
+
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(shows(&app, Provider::Claude));
 }
