@@ -1386,9 +1386,12 @@ impl Holder {
         {
             tracing::debug!(%error, "could not stop the failed terminal startup family");
         }
-        // Check daemon-pinned survivors before asking the holder to release:
-        // once release_failed_start succeeds, the holder has already exited.
-        let cleanup = if child.has_live_pinned_family() {
+        // For registered holders, check daemon-pinned survivors before asking
+        // the holder to release: once release_failed_start succeeds, the
+        // holder has already exited. Unregistered holders have no recovery
+        // residence, so they must receive Request::ReleaseFailedStart to enter
+        // wait_until_empty instead of exiting immediately on control EOF.
+        let cleanup = if self.registered && child.has_live_pinned_family() {
             Err("Terminal process cleanup remains unconfirmed".into())
         } else {
             self.release_failed_start()
@@ -2172,6 +2175,19 @@ impl PtyRoot {
         }
         if let Some(orphans) = &mut self.orphans {
             orphans.wait_until_empty(self.pid);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut wait = Duration::from_millis(20);
+            while self.exited_survivors.iter().any(|survivor| {
+                u32::try_from(survivor.pid)
+                    .ok()
+                    .and_then(|pid| crate::pinned_process::exited_since(pid, survivor.start).ok())
+                    != Some(true)
+            }) {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(250));
+            }
         }
     }
 }
