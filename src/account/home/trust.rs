@@ -70,8 +70,8 @@ pub enum Recorded {
 
 /// The global configuration Claude Code reads when started in `cwd` with
 /// `environment`, chosen as Claude Code chooses it: `.claude.json` in
-/// `CLAUDE_CONFIG_DIR`, or else in `HOME` (`.claude-custom-oauth.json` when
-/// `CLAUDE_CODE_CUSTOM_OAUTH_URL` is set), unless the legacy `.config.json`
+/// `CLAUDE_CONFIG_DIR`, or else in `HOME` (with its `-custom-oauth` suffix
+/// when `CLAUDE_CODE_CUSTOM_OAUTH_URL` is set), unless the legacy `.config.json`
 /// in its configuration home is still the one in use.
 pub fn configuration(
     cwd: &Path,
@@ -80,12 +80,15 @@ pub fn configuration(
     let variable = |name: &str| environment(name).filter(|value| !value.is_empty());
     let configured = variable("CLAUDE_CONFIG_DIR").map(|directory| cwd.join(directory));
     let home = variable("HOME").map(|home| cwd.join(home));
-    let name = if variable("CLAUDE_CODE_CUSTOM_OAUTH_URL").is_some() {
-        ".claude-custom-oauth.json"
+    let suffix = if variable("CLAUDE_CODE_CUSTOM_OAUTH_URL").is_some() {
+        "-custom-oauth"
     } else {
-        ".claude.json"
+        ""
     };
-    let current = configured.as_ref().or(home.as_ref())?.join(name);
+    let current = configured
+        .as_ref()
+        .or(home.as_ref())?
+        .join(format!(".claude{suffix}.json"));
     let legacy = match configured {
         Some(directory) => directory,
         None => home?.join(".claude"),
@@ -670,7 +673,10 @@ mod tests {
                     ),
                 ])
             ),
-            Some(PathBuf::from("/accounts/a/.claude-custom-oauth.json"))
+            Some(PathBuf::from(format!(
+                "/accounts/a/.claude{}.json",
+                "-custom-oauth"
+            )))
         );
         assert_eq!(configuration(cwd, environment(&[])), None);
     }
