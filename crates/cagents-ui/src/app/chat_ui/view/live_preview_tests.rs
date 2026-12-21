@@ -465,6 +465,59 @@ fn a_row_the_reader_opened_in_the_preview_stays_in_view_when_the_work_ends() {
     );
 }
 
+/// The agent finishes its newest step and starts `id`, as the provider
+/// publishes it.
+fn next_step(handle: &ClientHandle, app: &mut crate::app::Cagents, target: Target, id: &str) {
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    if let Some(ItemContent::Command {
+        status, exit_code, ..
+    }) = snapshot
+        .items
+        .last_mut()
+        .map(|item| &mut Arc::make_mut(item).content)
+    {
+        *status = chat::ToolStatus::Succeeded;
+        *exit_code = Some(0);
+    }
+    let at = snapshot.items.len() as u64 * 1_000;
+    snapshot
+        .items
+        .push(Arc::new(command(id, chat::ToolStatus::Running, at)));
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+}
+
+#[test]
+fn rows_above_a_row_the_reader_opened_stay_as_newer_rows_arrive() {
+    let (mut app, handle, target) = working_app();
+    drop(app.handle_chat_ui(Action::Toggle(target, "c6".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime.strip_body(&runtime.turns[0]),
+        StripBody::Preview { earlier: 4 }
+    );
+    // A newer step would have taken c5 out of the preview, above the row
+    // being read, and moved that row up the page.
+    next_step(&handle, &mut app, target, "c8");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let turn = &runtime.turns[0];
+    assert!(turn.live);
+    assert_eq!(runtime.strip_body(turn), StripBody::Preview { earlier: 4 });
+    let drawn = texts(runtime, &mut None);
+    for shown in ["c5", "c6", "c7", "c8"] {
+        assert!(shows(&drawn, &format!("cargo test {shown}")), "{drawn:?}");
+    }
+    // And the work ending leaves them all where they are.
+    let before = strip_shown(runtime);
+    answer(&handle, &mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.turns[0].live);
+    assert_eq!(strip_shown(runtime), before);
+}
+
 #[test]
 fn the_reader_chooses_what_a_kept_preview_becomes() {
     // The line counting the earlier steps opens every row.

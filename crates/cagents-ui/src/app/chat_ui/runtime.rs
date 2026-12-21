@@ -1965,7 +1965,7 @@ impl Runtime {
             &turns,
             &self.snapshot.items,
         );
-        self.keep_previewed_rows_open(&turns);
+        self.keep_read_preview(&turns);
         let reports = reports_by_launch(&turns, &self.snapshot.items);
         // An open row a report newly folds into shows it, so it is prepared.
         let shown = reports.iter().any(|(id, &(launch, report))| {
@@ -3084,28 +3084,28 @@ impl Runtime {
         })
     }
 
-    /// A row the reader opened among the live group's newest rows stays in
-    /// view when the agent moves on from that work: the group keeps the
-    /// preview it showed, the same rows beneath the line counting those it
-    /// leaves out, rather than folding back to its line and taking the row
-    /// with it. Opening every earlier step instead would push the row the
-    /// reader is reading down the page by all of them (#8723). A group the
+    /// Once the reader opens a row among the live group's newest rows, the
+    /// preview keeps the rows it showed them: newer rows arrive beneath,
+    /// none of those above leaves, and when the agent moves on the group
+    /// keeps them too, beneath the line counting those it leaves out,
+    /// rather than folding back to its line and taking the row with it.
+    /// Rows leaving above, or every earlier step opening there, would move
+    /// what the reader is reading up or down the page (#8723). A group the
     /// reader made a choice about keeps that choice, and where every group
     /// opens by the setting, there was no preview to keep.
     ///
-    /// Reads the installed grouping and snapshot as `next`'s predecessors, so
-    /// it runs before either is replaced.
-    fn keep_previewed_rows_open(&mut self, next: &[turn::Turn]) {
+    /// Rows join and the work ends only through a new grouping, so the
+    /// window is taken here, as the reader last saw it. Reads the installed
+    /// grouping and snapshot as `next`'s predecessors, so it runs before
+    /// either is replaced.
+    fn keep_read_preview(&mut self, next: &[turn::Turn]) {
         // Only the newest group is ever live.
         let Some(was) = self.turns.last().filter(|turn| turn.live && !turn.messages) else {
             return;
         };
         if self.tool_groups_expanded
-            || next
-                .iter()
-                .rev()
-                .find(|turn| turn.key == was.key)
-                .is_none_or(|turn| turn.live)
+            || self.kept_previews.contains_key(&was.key)
+            || !next.iter().rev().any(|turn| turn.key == was.key)
             || self
                 .find_disclosure
                 .reader_turn(&was.key, &self.opened)
@@ -3129,8 +3129,8 @@ impl Runtime {
                         .any(|row| self.owns_row(row, item))
             });
         // The window the preview showed, whether or not find has the group
-        // open over it for now; one already kept stays as it is.
-        if read && !self.kept_previews.contains_key(&was.key) {
+        // open over it for now.
+        if read {
             let earlier = self.preview_earlier(was);
             self.kept_previews.edit().insert(was.key.clone(), earlier);
         }

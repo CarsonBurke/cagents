@@ -665,10 +665,11 @@ impl Runtime {
     /// choice about it, shows its newest rows beneath its line: a reader
     /// following the agent sees the step running now and what led to it
     /// without opening anything, as they did before thoughts joined the
-    /// steps, and any of them they opened. Once the agent moves on, by
-    /// speaking or finishing, the group is its line again, unless the reader
-    /// opened one of those rows: then it keeps showing the rows it showed,
-    /// until the reader opens or closes it.
+    /// steps. Once the reader opens one of those rows, the preview keeps
+    /// the rows it showed them, with newer ones beneath, and keeps them once
+    /// the work ends, until the reader opens or closes the group. Otherwise,
+    /// once the agent moves on, by speaking or finishing, the group is its
+    /// line again.
     pub(super) fn strip_body(&self, turn: &turn::Turn) -> StripBody {
         if self.strip_stands_for_step(turn) {
             return StripBody::Closed;
