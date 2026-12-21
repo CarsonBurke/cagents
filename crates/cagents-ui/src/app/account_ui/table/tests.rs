@@ -2092,7 +2092,14 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
 /// kept in the settings, for that provider alone.
 #[test]
 fn usage_history_shows_by_default_until_hidden() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
     let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut other = crate::app::tests::context_inspector_test_app(false);
+    for app in [&mut app, &mut other] {
+        app.settings_path = Some(path.clone());
+        app.settings_write_blocked = false;
+    }
     let now = 1_790_000_000_000;
     app.account_ui.now_ms = now;
     let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
@@ -2138,7 +2145,38 @@ fn usage_history_shows_by_default_until_hidden() {
     assert!(shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));
 
-    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    let control = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        accessible(
+            group(app, Provider::Claude, &layout, None),
+            iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0),
+        )
+        .iter()
+        .any(|(name, _, _)| *name == format!("{} usage history", Provider::Claude.label()))
+    };
+    // The control is there exactly where there is history in view to hide:
+    // not under a folded heading, nor for a CLI that went missing.
+    assert!(control(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    assert!(!control(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    app.account_ui.installed.insert(Provider::Claude, false);
+    assert!(!control(&app));
+    assert!(!shows(&app, Provider::Claude));
+    app.account_ui.installed.insert(Provider::Claude, true);
+
+    let task = app.update(Message::AccountUi(Action::History(Provider::Claude)));
+    crate::app::tests::settle_settings_task(&mut app, task);
+    let saved = crate::settings::load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), Some(false));
+    // Another open window takes the choice, and its own saves keep it.
+    drop(other.update(Message::SharedPreferencesObserved {
+        generation: other.settings_persistence.ack_generation,
+        settings: Box::new(saved),
+    }));
+    for settings in [&other.settings, &*other.settings_persistence.base] {
+        assert_eq!(settings.usage_history_shown(Provider::Claude), Some(false));
+    }
     assert!(!shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));
     assert_eq!(

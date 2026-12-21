@@ -942,13 +942,19 @@ fn heading<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center);
     let mut controls: Vec<Element<'a, Message>> = Vec::new();
-    if !missing && state.forecasts.providers.contains_key(&provider) {
+    // Folded, there is no history in view for the control to show or hide.
+    if !missing && !collapsed && state.forecasts.providers.contains_key(&provider) {
         let shown = app.shows_usage_history(provider);
         controls.push(
             crate::ui_controls::icon_button(
                 Icon::History,
-                format!("{} usage history", provider.label()),
+                format!(
+                    "{} {} usage history",
+                    if shown { "Hide" } else { "Show" },
+                    provider.label()
+                ),
             )
+            .name(format!("{} usage history", provider.label()))
             .compact()
             .pressed(shown)
             .on_press(action(Action::History(provider)))
@@ -1080,7 +1086,9 @@ fn group<'a>(
     }
 
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
-    if app.shows_usage_history(provider)
+    // A missing CLI leaves the heading without the control that hides it.
+    if !missing
+        && app.shows_usage_history(provider)
         && let Some(summary) = pool_summary(app, provider)
     {
         lines.push(summary);
