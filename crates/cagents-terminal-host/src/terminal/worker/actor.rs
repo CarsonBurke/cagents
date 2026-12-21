@@ -3409,7 +3409,12 @@ impl Worker {
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
-        if hint != self.resume_hint {
+        // The terminal loses its foreground as its root exits, which can be
+        // seen before the exit is. Finding no agent then is the end of the
+        // conversation last observed, not the agent leaving it for another,
+        // so it stays the one this terminal ran.
+        let ended = self.agent_exited || self.foreground_group().is_none();
+        if hint != self.resume_hint && !(ended && hint.is_none()) {
             self.resume_hint = hint.clone();
             self.emit(TerminalEvent::ResumeHintChanged(hint));
         }

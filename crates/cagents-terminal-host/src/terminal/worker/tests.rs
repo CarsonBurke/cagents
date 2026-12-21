@@ -3241,6 +3241,46 @@ fn fresh_omp_activity_does_not_require_a_resumable_session() {
     worker.run();
 }
 
+/// An ended terminal still names the conversation its agent ran, which
+/// relaunching it, reading its transcript and continuing it in chat rely on:
+/// neither an observation between the root's death and its reported exit nor
+/// focusing the pane afterwards forgets it (#6983).
+#[test]
+fn an_exited_root_keeps_the_conversation_last_observed() {
+    use std::time::Instant;
+    let directory = tempdir().unwrap();
+    let executable = directory.path().join("claude");
+    agent_sleep_fixture(&executable);
+    let (mut worker, events) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: executable.to_str().unwrap().into(),
+        arguments: vec!["0.2".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    });
+    worker.resume_hint = Some("observed".into());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.foreground_group().is_some() {
+        assert!(Instant::now() < deadline, "the root never exited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(!worker.agent_exited);
+    worker.refresh_resume_hint(true);
+    assert_eq!(worker.resume_hint.as_deref(), Some("observed"));
+    assert!(worker.agent_process.is_none());
+
+    worker.agent_exited = true;
+    worker.handle_command(Command::Focus(true));
+    assert_eq!(worker.resume_hint.as_deref(), Some("observed"));
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::ResumeHintChanged(_)))
+    );
+    worker.run();
+}
+
 #[test]
 fn activity_application_rejects_replaced_processes_and_expired_results() {
     use crate::agent::{Activity, ActivityState, Provider};
