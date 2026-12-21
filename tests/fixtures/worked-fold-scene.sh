@@ -44,7 +44,7 @@ shot() {
 }
 
 wait_recorded() {
-    for _ in $(seq 60); do
+    for _ in $(seq "$2"); do
         if rg -q "\"uuid\":\"$1" "$config/projects" 2>/dev/null; then return 0; fi
         sleep 1
     done

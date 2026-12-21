@@ -1093,8 +1093,8 @@ impl Runtime {
             .any(|(plan, &in_group)| in_group && steps.contains(plan.id.as_str()))
     }
 
-    /// The fold a match among `plans` lies under, in the group `key` names:
-    /// one that holds it out of view while closed, open or not.
+    /// The fold a match among `plans` lies under, in the group `key` names,
+    /// whether that fold is open now or closed.
     fn fold_over_match(
         &self,
         key: &str,
@@ -1137,8 +1137,10 @@ impl Runtime {
     /// the fold this search opened on the current match stay open, now as
     /// the reader's own choice, so closing them neither takes the match out
     /// of view nor moves its place to the line standing for them. What the
-    /// search opened elsewhere, and what it opened within that match's own
-    /// row, closes again with the rest; the row stays where it was.
+    /// search opened elsewhere closes again, and so does what it opened
+    /// within that match's own row, whose prepared body, such as a long
+    /// thought's, the search held only while it ran: the row itself stays
+    /// where it was.
     pub(super) fn keep_find_place(&mut self) {
         if self.selected_subagent.is_some() {
             return;

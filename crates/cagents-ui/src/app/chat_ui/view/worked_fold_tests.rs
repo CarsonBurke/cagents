@@ -864,7 +864,6 @@ fn helper_stands(
 
 #[test]
 fn a_helper_still_at_it_keeps_its_exchange_open_until_it_is_done() {
-    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
     // Working, waiting on its own background work, or asking the reader:
     // its row, which says so, stays in view.
     for (status, waiting) in [
@@ -872,15 +871,20 @@ fn a_helper_still_at_it_keeps_its_exchange_open_until_it_is_done() {
         (chat::ToolStatus::Waiting, false),
         (chat::ToolStatus::Running, true),
     ] {
+        let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+        assert!(runtime.turns[0].fold.is_some(), "folds while unlisted");
         helper_stands(&mut runtime, &handle, status, waiting);
         assert!(
             runtime.turns.iter().all(|turn| turn.fold.is_none()),
-            "{status:?}"
+            "{status:?} {waiting}"
         );
         assert!(rows(&runtime).contains(&"helper".to_owned()));
         assert!(runtime.helpers_shown());
     }
     // Once it is done, the exchange folds as any other, without a new item.
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Running, false);
+    assert!(runtime.turns[0].fold.is_none());
     helper_stands(&mut runtime, &handle, chat::ToolStatus::Succeeded, false);
     assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
     let line = runtime.turns[0]
