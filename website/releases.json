@@ -1,5 +1,23 @@
 [
   {
+    "tag": "v0.2.19",
+    "date": "2026-12-21",
+    "headline": "Triage agent decisions from one Attention queue, follow cleaner folded chat transcripts, and manage files and LSP navigation right in the editor.",
+    "new": [
+      "Triage waiting agents in the new Attention decision queue, view live agent topology and cost rollups in Work, and let every pane stay current without Refresh buttons.",
+      "Finished exchanges fold under a Worked for line, live tool groups preview their newest steps, queued messages fold into the composer, and image chips wrap neatly.",
+      "Create, delete and rename files from the sidebar, use LSP go-to-definition, references, hover and completion, and restore each tab's caret, scroll and Markdown preview.",
+      "Trigger automations on merged pull requests, arrange panes and channels from the CLI, run trusted worktree setup hooks, and route new chats by account capacity.",
+      "View large images with tiled rendering, dictate pull request descriptions, stream remote file downloads of any size, and send multiple photos or dictate from Android."
+    ],
+    "fixed": [
+      "Live panes, Git tabs, pull request panes and device views recover cleanly after wake, reconnect or cooldowns, with plain error headlines that clear once resolved.",
+      "Closing a terminal warns when background jobs still run, Chromium downloads survive closing panes and GPU resets, and sandboxed Claude sessions prompt before escaping.",
+      "Reopened chats keep their plans and tasks across earlier pages, idle chats hibernate transparently, and stopped turns or exited helpers no longer stay stuck as working.",
+      "Editor carets and scroll stay steady across saves and reloads, hidden windows skip unnecessary redraws, and live step previews hold still while you read them."
+    ]
+  },
+  {
     "tag": "v0.2.18",
     "date": "2026-12-16",
     "headline": "Embedded Linux browser panes now run on Chromium, updates unpack ahead of restart and reopen your windows together, and pickers, transcripts and Workspace have a cleaner look.",
