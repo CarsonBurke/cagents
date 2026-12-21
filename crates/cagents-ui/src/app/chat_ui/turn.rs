@@ -1332,7 +1332,13 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         // While the agent works, the work the newest message followed may be
         // what it steered rather than left behind: unanswered, or still going
         // after the agent's last words. It stays open until the agent is done.
-        if Some(pair[1]) == newest && (answer.is_none() || answering + 1 < exchange.len()) {
+        // A notice after the answer, such as a compaction, is not more work.
+        let worked_on = || {
+            exchange[answering + 1..]
+                .iter()
+                .any(|turn| !turn.steps.is_empty())
+        };
+        if Some(pair[1]) == newest && (answer.is_none() || worked_on()) {
             continue;
         }
         let folded = &exchange[..=answering];

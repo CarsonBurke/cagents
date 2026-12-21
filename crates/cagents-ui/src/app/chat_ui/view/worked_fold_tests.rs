@@ -567,15 +567,23 @@ fn a_stop_after_a_failure_in_another_group_is_still_said() {
         asked("p2", "Try another way", 30_000),
     ];
     let (runtime, _handle) = prepared_runtime_for_test(&items);
-    let groups = runtime
-        .turns
-        .iter()
-        .take_while(|turn| turn.fold.is_some())
-        .count();
-    assert!(
-        groups >= 2,
+    let group_of = |id: &str| {
+        runtime
+            .turns
+            .iter()
+            .position(|turn| {
+                turn.steps
+                    .iter()
+                    .any(|step| runtime.snapshot.items[step.index].id == id)
+            })
+            .unwrap()
+    };
+    assert_ne!(
+        group_of("c2"),
+        group_of("c3"),
         "the failure and the stop are in groups of their own"
     );
+    assert!(runtime.turns[group_of("c3")].fold.is_some());
     let line = runtime.turns[0]
         .fold
         .as_ref()
@@ -597,6 +605,16 @@ fn an_answered_exchange_folds_as_soon_as_the_reader_moves_on() {
     // agent's work on it does not hold the answered exchange open.
     let mut items = followed();
     items.pop();
+    items.push(command("c4", chat::ToolStatus::Running, 71_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn a_notice_after_the_answer_does_not_hold_the_exchange_open() {
+    let mut items = exchange();
+    items.push(text("s1", chat::Role::System, "Context compacted", 66_000));
+    items.push(asked("p2", "Thanks, now update the changelog", 70_000));
     items.push(command("c4", chat::ToolStatus::Running, 71_000));
     let (runtime, _handle) = working(&items);
     assert!(runtime.turns[0].fold.is_some());
