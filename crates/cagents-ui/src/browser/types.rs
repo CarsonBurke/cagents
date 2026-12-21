@@ -503,6 +503,8 @@ pub enum BrowserEvent {
     /// The person right-clicked the page, which left the menu to the
     /// browser. It waits for a [`ContextMenuCommand`].
     ContextMenu(ContextMenu),
+    /// What the menu of this id was opened over is gone.
+    ContextMenuGone(u64),
     Delegate(DelegateRequest),
     LifecycleChanged(BrowserLifecycle),
     ClosedByContent,

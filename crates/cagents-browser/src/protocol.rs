@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -1000,6 +1000,12 @@ pub enum Event {
         editable: bool,
         edit: EditFlags,
     },
+    /// The document the menu [`Event::ContextMenu`] `id` was asked over is
+    /// gone, in the page or in the frame that held it, so the menu closes.
+    ContextMenuGone {
+        pane: PaneId,
+        id: u64,
+    },
     /// The page asked to open a window, which the host did not open.
     Popup {
         pane: PaneId,
@@ -1306,6 +1312,7 @@ impl Event {
             | Self::Scrolled { pane, .. }
             | Self::Popup { pane, .. }
             | Self::ContextMenu { pane, .. }
+            | Self::ContextMenuGone { pane, .. }
             | Self::Refused { pane, .. }
             | Self::Pdf { pane, .. }
             | Self::Cursor { pane, .. }
@@ -1622,6 +1629,14 @@ mod tests {
         assert!(text.starts_with(r#"{"type":"context_menu""#), "{text}");
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
         assert_eq!(event.pane(), Some(PaneId(3)));
+
+        let gone = Event::ContextMenuGone {
+            pane: PaneId(3),
+            id: 9,
+        };
+        let text = serde_json::to_string(&gone).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), gone);
+        assert_eq!(gone.pane(), Some(PaneId(3)));
 
         let request = Request::ContextMenu {
             pane: PaneId(3),

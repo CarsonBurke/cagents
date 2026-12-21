@@ -2873,14 +2873,16 @@ pub fn context_menu(pane: PaneId, frame: &Frame, params: &ContextMenuParams) {
 
 /// A new document came to `frame`, or to the whole page with its `main` one:
 /// a context menu asked over the document it replaced has nothing left to act
-/// on. A frame keeps its identifier from one document to the next, so the menu
-/// would act on the new one.
+/// on, and the UI is told to close it. A frame can keep its identifier from
+/// one document to the next, so the menu would act on the new one.
 pub fn forget_menu(pane: PaneId, frame: &str, main: bool) {
-    with_host(|host| {
-        if let Some(state) = host.panes.get_mut(&pane) {
-            state.menu.take_if(|menu| main || menu.frame == frame);
-        }
+    let gone = with_host(|host| {
+        let menu = &mut host.panes.get_mut(&pane)?.menu;
+        menu.take_if(|menu| main || menu.frame == frame)
     });
+    if let Some(Menu { id, .. }) = gone {
+        send(Event::ContextMenuGone { pane, id }, Vec::new());
+    }
 }
 
 /// What a context menu's command comes to in the frame it was asked over.
@@ -4608,13 +4610,14 @@ mod tests {
 
         let mut answers = Vec::new();
         while let Ok(Some(received)) = ours.try_recv::<Event>() {
-            match received.message {
-                Event::DownloadRetry {
-                    pane,
-                    retry,
-                    started,
-                } => answers.push((pane, retry, started)),
-                other => panic!("expected only answers to the retries, got {other:?}"),
+            // Another test's events go to the same writer.
+            if let Event::DownloadRetry {
+                pane,
+                retry,
+                started,
+            } = received.message
+            {
+                answers.push((pane, retry, started));
             }
         }
         assert_eq!(
