@@ -817,6 +817,15 @@ and channel name can be managed independently. If it has not run yet, its first
 channel uses the automation’s current name. An explicitly selected existing channel
 keeps its title and project membership.
 
+Closing the channel an automation runs in does not stop it. The next run opens a
+new channel, and later runs stay there; its approved settings don't change and
+need no new confirmation. The new channel is named after the automation, or
+after the branch if its runs are shown with a worktree. If that worktree was
+removed, its runs stay in the channel they already have, or in a new one named
+after the automation. Only where runs are shown is replaced: if the
+directory the automation works in is removed or replaced, it pauses for your
+review.
+
 The daemon runs enabled schedules with every window closed. It must itself be
 running: cagents does not install a system scheduler. On startup it considers
 only the latest missed occurrence within 15 minutes and records older missed
@@ -855,9 +864,7 @@ release pending” during cleanup. Explicitly pausing the schedule stays effecti
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the conversation, automatic cleanup and reuse
 stop until ownership is resolved. Closing the automation's conversation does not
-stop the schedule: the next occurrence starts a new one. If that removed the
-channel the automation opened, the new conversation opens another channel named
-after the automation. Removing the chosen account or replacing the
+stop the schedule: the next occurrence starts a new one. Removing the chosen account or replacing the
 target directory cannot silently redirect a future run to another account or
 directory. Closing a project pauses its schedules.
 

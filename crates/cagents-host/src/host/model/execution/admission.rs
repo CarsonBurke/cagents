@@ -9,8 +9,8 @@ use super::super::{
 };
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
-    advance_agent_run_in, decode, encode, is_live_agent, pin_agent_directory_in, read_agent,
-    require_checkout, require_placement,
+    advance_agent_run_in, channel_open, decode, encode, is_live_agent, pin_agent_directory_in,
+    read_agent, require_checkout, require_placement,
 };
 use crate::{
     agent_execution::{
@@ -232,10 +232,7 @@ impl Registry {
                     repository: owner,
                     path,
                 } = &agent.placement
-                    && !views::read(tx, &agent.placement)?
-                        .panes
-                        .iter()
-                        .any(|pane| pane.id == crate::model::CardId::from_uuid(agent.id.as_uuid()))
+                    && !pane_in_placement(tx, &agent)?
                 {
                     let creator = match &agent.origin {
                         Origin::Child { parent } => Some(*parent),
@@ -795,6 +792,39 @@ fn previous_acceptance(
     .transpose()
 }
 
+/// Whether the view `agent` is placed in still shows its pane.
+fn pane_in_placement(db: &Connection, agent: &Agent) -> Result<bool, String> {
+    let card = crate::model::CardId::from_uuid(agent.id.as_uuid());
+    Ok(views::read(db, &agent.placement)?
+        .panes
+        .iter()
+        .any(|pane| pane.id == card))
+}
+
+/// Whether a follow-up can no longer be shown where `agent` is placed: its
+/// channel or worktree view is gone, or its pane left a view whose checkout,
+/// where the pane would reopen, is gone.
+fn placement_lost(db: &Connection, agent: &Agent) -> Result<bool, String> {
+    let repository = &agent.spec.target.repository;
+    match &agent.placement {
+        Placement::Channel(channel) => Ok(!channel_open(db, *channel)?),
+        Placement::Worktree {
+            repository: owner,
+            path,
+        } => {
+            let shown = match path.to_str() {
+                Some(path) if owner == repository => {
+                    views::store::worktree_exists(db, repository_key(repository)?, path)?
+                }
+                _ => false,
+            };
+            Ok(!shown
+                || (!pane_in_placement(db, agent)?
+                    && require_checkout(owner, path, repository).is_err()))
+        }
+    }
+}
+
 /// A stale window can delete a channel before it sees the reused provider.
 /// Rehome the same conversation on the next accepted run, applying the
 /// definition's ordinary placement rules and never reviving a deleted ID.
@@ -806,17 +836,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
     prompt: &str,
 ) -> Result<bool, AcceptanceError> {
     let mut agent = read_agent(tx, id).map_err(|error| error.to_string())?;
-    let Some(channel) = agent.channel() else {
-        return Ok(false);
-    };
-    let exists: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?1)",
-            [channel.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    if exists {
+    if !placement_lost(tx, &agent)? {
         return Ok(false);
     }
     let mut destination = spec.clone();
