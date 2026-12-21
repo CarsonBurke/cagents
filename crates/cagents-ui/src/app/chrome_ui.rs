@@ -3204,16 +3204,22 @@ impl Cagents {
         if focused && !compact && self.chat_switch_available(id) {
             let blocker = self.chat_switch_blocker(id);
             let ready = blocker.is_none();
-            children.push(command(
+            let switch = crate::ui_controls::icon_button(
                 if matches!(card.map(|state| &state.kind), Some(CardKind::Chat(_))) {
                     Icon::Terminal
                 } else {
                     Icon::Chat
                 },
-                blocker.unwrap_or_else(|| Cow::Borrowed(self.chat_switch_label(id))),
-                card_control_id(id, "switch"),
-                ready.then_some(Message::ChatUi(chat_ui::Action::Switch(id))),
-            ));
+                self.chat_switch_label(id),
+            )
+            .id(card_control_id(id, "switch"))
+            .on_press_maybe(ready.then_some(Message::ChatUi(chat_ui::Action::Switch(id))));
+            // A tooltip hides on a disabled control unless it says why, and
+            // the reason is what someone pointing at it needs.
+            children.push(match blocker {
+                Some(reason) => switch.disabled_reason(reason).into(),
+                None => switch.into(),
+            });
         }
         if (focused || self.chrome_ui.hovered_tab == Some(id))
             && width >= crate::tab_strip::SHRUNK_TAB_WIDTH
