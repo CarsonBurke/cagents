@@ -681,7 +681,21 @@ impl Cagents {
                         })
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
-                    project.show_newest_pull_requests(&self.pull_request_observations);
+                    self.observe_pull_requests(|seen| {
+                        seen.take_listed(
+                            archived
+                                .iter()
+                                .map(|association| (&association.pull_request, association.read)),
+                        )
+                    });
+                    if let Some(project) = self
+                        .sidebar_model
+                        .projects
+                        .iter_mut()
+                        .find(|project| project.id == project_id)
+                    {
+                        project.show_newest_pull_requests(&self.pull_request_observations);
+                    }
                     return self.start_git_reads();
                 }
                 Task::none()

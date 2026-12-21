@@ -18741,6 +18741,429 @@ fn pull_request_browser_expires_through_the_app_and_recovers_after_a_successful_
 }
 
 #[test]
+fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_timestamps() {
+    use crate::github::review_requests::{Current, Entry as RequestEntry, Page, Viewer, scan};
+    use crate::pull_request_review::test_support::browser_reply_as;
+    use crate::sidebar::WorktreePullRequestState;
+    use crate::ui_controls::{ReferenceKind, ReferenceState};
+    use crate::work::{
+        Board, Checks, Column, Forge, Item, ItemKey, PullRequestState, Read, Review,
+    };
+
+    let (mut app, project) = pull_request_test_app(&[]);
+    let repo_key = GitHubRepoKey::new("github.com", None, "o", "r").unwrap();
+    let pr_key = crate::github::PullRequestKey::new(repo_key.clone(), 20).unwrap();
+    let pr_url = "https://github.com/o/r/pull/20";
+    let base = unix_ms() - 60_000;
+    let project_at = base;
+    let review_at = base + 200;
+    let board_at = base + 500;
+    let browser_at = base + 1_000;
+    let fake_synced_at = base + 500_000;
+
+    // Attach a checked-out worktree on PR #20's branch so sidebar and Projects
+    // (worktrees_ui) both display it.
+    let mut feature = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/fix".into(),
+        Some("change-20".into()),
+    );
+    feature.head_repository = Some(repo_key.clone());
+    app.sidebar_model.projects[0].worktrees.push(feature);
+    app.repository_load.generations.insert(project, 1);
+    app.active_workspace = Some("/repo".into());
+    drop(app.open_work(true));
+    let (browser_card, _) = app.add_pull_requests_card("/repo".into());
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let mut github_pr = crate::pull_request_review::test_support::pull_request(20);
+    github_pr.head_ref_name = "change-20".into();
+    github_pr.head_ref_oid = "head-20".into();
+    github_pr.head_repository = Some(crate::github::GitHubHeadRepository { name: "r".into() });
+    github_pr.head_repository_owner = Some(crate::github::GitHubActor {
+        login: "o".into(),
+        name: None,
+        is_bot: false,
+    });
+    github_pr.updated_at = "2026-12-01T00:00:01Z".into();
+    github_pr.status_check_rollup =
+        Some(vec![crate::github::PullRequestCheckRollup::StatusContext {
+            context: "CI".into(),
+            state: crate::github::RemoteValue("SUCCESS".into()),
+            target_url: None,
+            created_at: None,
+        }]);
+
+    // 1. Project listing arrives at `project_at` under credentials "me".
+    let availability = GitHubAvailability::Ready {
+        repository_key: repo_key.clone(),
+        pull_requests: vec![(github_pr.clone(), Vec::new())],
+        read: Some(Read::new("me", project_at)),
+    };
+    drop(app.update(Message::GitUi(git_ui::Action::Remote {
+        project,
+        generation: 1,
+        result: Ok(git_ui::RemoteRead {
+            availability,
+            archived: Default::default(),
+            binding: None,
+        }),
+    })));
+    let listed_pr = app.sidebar_model.projects[0].display_pull_requests()[0].clone();
+    app.sidebar_model.projects[0].worktrees[1].set_pull_request(listed_pr);
+
+    // 2. Review-request monitor confirms PR #20 needs review at `review_at`.
+    app.refresh_ui.review_requests.make_due_for_test();
+    drop(app.update(Message::ReviewRequests(review_request_ui::Action::Tick)));
+    let (watched_repo, rr_gen) = app
+        .refresh_ui
+        .review_requests
+        .in_flight_for_test()
+        .cloned()
+        .expect("review request read in flight");
+    let mut scan = scan::Scan::default();
+    let current = Current {
+        id: "req-20".into(),
+        as_code_owner: false,
+        requested_reviewer: None,
+    };
+    scan.page(
+        &scan::Work::Page { cursor: None },
+        Page {
+            viewer: Viewer {
+                id: "viewer".into(),
+                login: "viewer".into(),
+            },
+            entries: vec![RequestEntry {
+                number: 20,
+                title: github_pr.title.clone(),
+                url: pr_url.parse().unwrap(),
+                viewer_latest_review_request: Some(current),
+            }],
+            next_cursor: None,
+        },
+    )
+    .unwrap();
+    drop(app.update(Message::ReviewRequests(
+        review_request_ui::Action::SharedLoaded {
+            repository: watched_repo,
+            generation: rr_gen,
+            result: Ok(Box::new(
+                crate::github::review_requests::shared::PollResult {
+                    scan,
+                    error: None,
+                    due: crate::github::polling::now() + 60,
+                    observation: ("incarnation".into(), 1),
+                    observation_floor: 0,
+                    observed: Vec::new(),
+                    census: None,
+                    confirmed_at_unix_ms: Some(review_at),
+                },
+            )),
+        },
+    )));
+
+    // 3. Work board arrives with PR #20 read at `board_at` AND a much newer
+    // `Forge::Synced` timestamp (simulating a cached branch lookup).
+    let work_board = |app: &Cagents, read: Read, rev: u64| {
+        let generation = app.work_ui.watch_generation();
+        Message::WorkUi(crate::work_ui::Action::Watched(
+            generation,
+            crate::work_ui::Watch::Board {
+                version: crate::work_ui::BoardVersion {
+                    daemon: Arc::new(HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+                    }),
+                    revision: rev,
+                },
+                board: Arc::new(Board {
+                    generated_at_unix_ms: read.at_unix_ms,
+                    stale_after_days: 7,
+                    projects: vec![crate::work::Project {
+                        repository: "/repo".into(),
+                        name: "project".into(),
+                        root: Some("/repo".into()),
+                        base: Some("main".into()),
+                        scanned_at_unix_ms: Some(read.at_unix_ms),
+                        scan_error: None,
+                        forge: Forge::Synced {
+                            at_unix_ms: fake_synced_at,
+                            error: None,
+                        },
+                    }],
+                    items: vec![Item {
+                        project: "/repo".into(),
+                        project_name: "project".into(),
+                        key: ItemKey::Branch("change-20".into()),
+                        branch: Some("change-20".into()),
+                        worktree: None,
+                        head: None,
+                        comparison: None,
+                        dirty: None,
+                        pull_request: Some(crate::work::PullRequest {
+                            number: 20,
+                            title: github_pr.title.clone(),
+                            url: pr_url.into(),
+                            state: PullRequestState::Open,
+                            draft: false,
+                            head_oid: "head-20".into(),
+                            contains_local_head: true,
+                            checks: Some(Checks {
+                                failed: 1,
+                                ..Default::default()
+                            }),
+                            review: Some(Review::Approved),
+                            updated_at: github_pr.updated_at.clone(),
+                            read: Some(read),
+                        }),
+                        linear: None,
+                        sessions: Vec::new(),
+                        last_activity: None,
+                        error: None,
+                        column: Column::InReview,
+                        derived: Column::InReview,
+                        pinned: false,
+                        head_comparison: None,
+                    }],
+                    linear_unavailable: None,
+                }),
+                first: rev == 1,
+            },
+        ))
+    };
+    let msg = work_board(&app, Read::new("me", board_at), 1);
+    drop(app.update(msg));
+
+    // 4. PR browser loads PR #20 at `browser_at` under the same credentials "me".
+    {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser_card) else {
+            panic!("expected PR browser");
+        };
+        let action = browser_reply_as(
+            &mut pane.review,
+            Some(Read::new("me", browser_at)),
+            Ok(crate::github::PullRequestPage {
+                pull_requests: vec![github_pr.clone()],
+                next_cursor: None,
+            }),
+        );
+        drop(app.update(Message::PullRequestReview {
+            card: browser_card,
+            action,
+        }));
+    }
+
+    let advance_to = |app: &mut Cagents, now: u64| {
+        app.hold_pull_requests(now);
+        let github = &app.repository_load.github_availability;
+        let refresh = &app.refresh_ui;
+        app.pull_request_board.refresh(
+            &app.sidebar_model.projects,
+            |id| github.get(&id).and_then(GitHubAvailability::repository_key),
+            |id| refresh.listed_at(id),
+            now,
+        );
+    };
+    let browser_name = |app: &Cagents| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&browser_card) else {
+            panic!("expected PR browser");
+        };
+        accessible_nodes(
+            &mut pane.review.browser(false),
+            &renderer,
+            iced::Size::new(400.0, 600.0),
+        )
+        .iter()
+        .filter_map(|node| node.node().label())
+        .find(|label| label.starts_with("Review pull request #20 "))
+        .expect("browser row")
+        .to_owned()
+    };
+    let work_names = |app: &Cagents| {
+        let daemon = crate::daemon_health::State::default();
+        accessible_nodes(
+            &mut app
+                .work_ui
+                .view(false, &app.settings.keyboard_shortcuts, &daemon),
+            &renderer,
+            iced::Size::new(900.0, 600.0),
+        )
+        .into_iter()
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect::<Vec<_>>()
+    };
+    let projects_names = |app: &Cagents| {
+        accessible_nodes(
+            &mut app.worktrees_ui.view(
+                &app.sidebar_model.projects,
+                &app.sidebar_model.external_editors,
+                None,
+                None,
+                false,
+                &app.settings.keyboard_shortcuts,
+            ),
+            &renderer,
+            iced::Size::new(900.0, 600.0),
+        )
+        .into_iter()
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect::<Vec<_>>()
+    };
+    let chat_card = |app: &Cagents| {
+        app.pull_request_board
+            .labels(
+                Some(project),
+                &cagents_ui_transcript::chat_ui::pull_request_links::Inspected::default(),
+                &cagents_ui_transcript::chat_ui::pull_request_links::Tooled::default(),
+                true,
+            )
+            .card(&pr_key, ReferenceKind::PullRequest, pr_url)
+    };
+    let chat_glyph = |app: &Cagents| chat_card(app).state;
+
+    let review_lapse = WorktreePullRequestState::Open.holds_until(Some(review_at));
+    let board_lapse = WorktreePullRequestState::Open.holds_until(Some(board_at));
+    let browser_lapse = WorktreePullRequestState::Open.holds_until(Some(browser_at));
+
+    // At `review_lapse`, review-request evidence expires independently while
+    // PR #20 remains open everywhere (confirmed by `browser_at`).
+    advance_to(&mut app, review_lapse);
+    assert_eq!(
+        app.sidebar_model.projects[0].worktrees[1]
+            .pull_request()
+            .unwrap()
+            .shown_state(),
+        Some(WorktreePullRequestState::Open)
+    );
+    assert_eq!(app.sidebar_model.projects[0].reviews_requested(), 0);
+    assert!(
+        !projects_names(&app)
+            .iter()
+            .any(|label| label.contains("review requested"))
+    );
+
+    // At `board_lapse` (past both `project_at` and `board_at`, before
+    // `browser_at`), all 5 surfaces still show PR #20 as Open because the
+    // browser read confirmed the same lifecycle under the same credentials —
+    // while sidebar/Projects and Work board checks/review have expired!
+    advance_to(&mut app, board_lapse);
+    let sidebar_pr = app.sidebar_model.projects[0].worktrees[1]
+        .pull_request()
+        .unwrap();
+    assert_eq!(
+        sidebar_pr.shown_state(),
+        Some(WorktreePullRequestState::Open)
+    );
+    assert_eq!(
+        chat_glyph(&app),
+        Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
+    );
+    assert!(browser_name(&app).ends_with(", open"));
+    let board_labels = work_names(&app);
+    assert!(
+        board_labels
+            .iter()
+            .any(|label| label.contains("open pull request")),
+        "{board_labels:?}"
+    );
+    assert!(
+        !board_labels
+            .iter()
+            .any(|label| label.contains("Checks:") || label.contains("Approved")),
+        "Work board checks and review must expire on board_at, not Forge::Synced or browser_at: {board_labels:?}"
+    );
+    // Chat hover card also reflects the extended per-PR confirmation time
+    // while dropping expired project-list checks.
+    let card = chat_card(&app);
+    assert_eq!(
+        card.state,
+        Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
+    );
+    assert_eq!(card.read_at, Some(browser_at));
+    assert!(card.status.checks.is_none());
+
+    // At `browser_lapse`, ALL 5 surfaces agree PR #20 has expired, and every
+    // accessible sentence uses lowercase state names.
+    advance_to(&mut app, browser_lapse);
+    let sidebar_pr = app.sidebar_model.projects[0].worktrees[1]
+        .pull_request()
+        .unwrap();
+    assert_eq!(sidebar_pr.shown_state(), None);
+    assert!(matches!(
+        sidebar_pr.state_words(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert!(matches!(
+        sidebar_pr.state_words_in_sentence(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    let projects_row = projects_names(&app)
+        .into_iter()
+        .find(|label| label.contains("pull request #20"))
+        .expect("Projects worktree row");
+    assert!(
+        projects_row.contains("pull request #20, open as of "),
+        "{projects_row}"
+    );
+    assert_eq!(chat_glyph(&app), None);
+    let work_card = work_names(&app)
+        .into_iter()
+        .find(|label| label.starts_with("Open ") && label.contains("#20"))
+        .expect("Work board card");
+    assert!(work_card.contains(", open as of "), "{work_card}");
+    let lapsed_browser = browser_name(&app);
+    assert!(lapsed_browser.contains(", open as of "), "{lapsed_browser}");
+    assert!(
+        lapsed_browser.ends_with(", not confirmed since"),
+        "{lapsed_browser}"
+    );
+
+    // A newer read under DIFFERENT credentials must NOT restore any surface.
+    let msg = work_board(&app, Read::new("other", browser_lapse + 100), 2);
+    drop(app.update(msg));
+    advance_to(&mut app, browser_lapse + 200);
+    assert_eq!(
+        app.sidebar_model.projects[0].worktrees[1]
+            .pull_request()
+            .unwrap()
+            .shown_state(),
+        None
+    );
+    assert_eq!(chat_glyph(&app), None);
+    assert!(browser_name(&app).contains(", open as of "));
+
+    // A newer read under the SAME credentials confirming the SAME lifecycle
+    // restores all 5 surfaces through `app.update(...)`.
+    let msg = work_board(&app, Read::new("me", browser_lapse + 500), 3);
+    drop(app.update(msg));
+    advance_to(&mut app, browser_lapse + 600);
+    assert_eq!(
+        app.sidebar_model.projects[0].worktrees[1]
+            .pull_request()
+            .unwrap()
+            .shown_state(),
+        Some(WorktreePullRequestState::Open)
+    );
+    assert!(
+        projects_names(&app)
+            .iter()
+            .any(|label| label.contains("pull request #20 open"))
+    );
+    assert_eq!(
+        chat_glyph(&app),
+        Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
+    );
+    assert!(
+        work_names(&app)
+            .iter()
+            .any(|label| label.contains("open pull request"))
+    );
+    assert!(browser_name(&app).ends_with(", open"));
+}
+
+#[test]
 fn a_sidebar_pull_request_opens_one_review_pane_per_repository() {
     let (mut app, project) = pull_request_test_app(&[7, 8]);
 

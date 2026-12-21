@@ -398,6 +398,17 @@ impl Cagents {
         self.update_review_requests(Action::Tick)
     }
 
+    /// When GitHub last confirmed review requests for `project`'s watched
+    /// repository (Unix ms), independent of pull request listing reads.
+    pub(in crate::app) fn review_requests_confirmed_at(&self, project: ProjectId) -> Option<u64> {
+        let watch = self.repository_load.review_watches.get(&project)?;
+        self.refresh_ui
+            .review_requests
+            .snapshots()
+            .find(|(key, _)| key.same_repository(&watch.repository))
+            .and_then(|(_, snapshot)| snapshot.confirmed_at_unix_ms)
+    }
+
     pub(super) fn update_review_requests(&mut self, action: Action) -> Task<Message> {
         let revision = self.refresh_ui.review_requests.revision();
         let task = self
@@ -524,6 +535,7 @@ impl Cagents {
             },
         )
         .unwrap();
+        let now = crate::github::polling::now();
         drop(self.update_review_requests(Action::SharedLoaded {
             repository,
             generation,
@@ -531,13 +543,14 @@ impl Cagents {
                 crate::github::review_requests::shared::PollResult {
                     scan,
                     error: None,
-                    due: crate::github::polling::now() + 60,
+                    due: now + 60,
                     observation: (uuid::Uuid::new_v4().to_string(), 1),
                     observation_floor: 0,
                     census: None,
+                    confirmed_at_unix_ms: Some(now.saturating_mul(1_000)),
                     observed: vec![crate::github::review_requests::shared::Observation {
                         revision: 1,
-                        at: crate::github::polling::now(),
+                        at: now,
                         viewer: "viewer".into(),
                         requests: requested
                             .iter()

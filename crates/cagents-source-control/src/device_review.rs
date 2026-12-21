@@ -639,6 +639,11 @@ impl GitHubReviewApi for DeviceReview {
     fn polling_ready_at(&self, host: &str) -> Option<u64> {
         self.paced(|| polling::ready_at(host))
     }
+
+    fn reader(&self) -> Option<u64> {
+        // Reads run with the remote device's credentials, not this computer's.
+        None
+    }
 }
 
 impl PullRequestGit for DeviceReview {

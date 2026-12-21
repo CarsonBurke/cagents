@@ -1370,6 +1370,15 @@ pub trait GitHubReviewApi: Send + Sync {
     fn polling_ready_at(&self, host: &str) -> Option<u64> {
         polling::ready_at(host)
     }
+
+    /// The credential digest under which this API reads GitHub, when known, so
+    /// cross-surface pull request observations only stand in for reads made
+    /// with the same credentials.
+    fn reader(&self) -> Option<u64> {
+        crate::github_status::credential_fingerprint()
+            .ok()
+            .map(|credential| crate::work::Read::new(&credential, 0).reader)
+    }
 }
 
 #[derive(Debug, Clone, Error)]

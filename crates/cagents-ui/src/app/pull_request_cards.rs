@@ -304,6 +304,7 @@ impl Cagents {
             pane.pending_number = None;
         }
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        let observed_reads = pane.review.take_observed_reads();
         let mut tasks = vec![
             review_task
                 .map(move |action| Message::PullRequestReview { card, action })
@@ -319,6 +320,11 @@ impl Cagents {
                 .map(|project| (project, target))
         });
         let checkout_open = applied.open_checkout;
+        if !observed_reads.is_empty() {
+            self.observe_pull_requests(|seen| {
+                seen.take_listed(observed_reads.iter().map(|(pr, read)| (pr.as_ref(), *read)))
+            });
+        }
         if let Some(number) = selection
             && let Some(state) = self.card_state_mut(card)
             && let CardKind::PullRequests(view) = &mut state.kind

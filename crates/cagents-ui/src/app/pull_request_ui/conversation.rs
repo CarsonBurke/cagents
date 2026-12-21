@@ -15,7 +15,9 @@ use crate::work::{
     Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree,
     TranscriptCoverage,
 };
-use cagents_ui_transcript::chat_ui::pull_request_links::conversation_read_at;
+use cagents_ui_transcript::chat_ui::pull_request_links::{
+    conversation_evidence_at, conversation_read_at,
+};
 use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
 
@@ -316,12 +318,18 @@ impl State {
         let lapses_at = self.list.as_deref().and_then(|list| {
             list.pull_requests
                 .iter()
-                .filter_map(|row| {
-                    let state = crate::sidebar::WorktreePullRequestState::from_work(
-                        row.pull_request.as_ref()?,
-                    );
-                    Some(state.holds_until(conversation_read_at(row)))
+                .flat_map(|row| {
+                    let Some(pr) = row.pull_request.as_ref() else {
+                        return [None, None];
+                    };
+                    let state = crate::sidebar::WorktreePullRequestState::from_work(pr);
+                    let state_until = Some(state.holds_until(conversation_read_at(row)));
+                    let evidence_until = (pr.state == crate::work::PullRequestState::Open
+                        && (!row.checks.is_empty() || pr.review.is_some()))
+                    .then(|| state.holds_until(conversation_evidence_at(row)));
+                    [state_until, evidence_until]
                 })
+                .flatten()
                 .filter(|&until| until > now && until != u64::MAX)
                 .min()
         });
@@ -588,7 +596,9 @@ impl State {
             return false;
         };
         self.rows().iter().any(|row| {
-            row.number == *number && row.repository.same_repository(repository) && lists_checks(row)
+            row.number == *number
+                && row.repository.same_repository(repository)
+                && lists_checks(row, self.held_at)
         })
     }
 
@@ -986,7 +996,11 @@ pub(super) fn view<'a>(
                 item.worktree().and_then(candidate),
             ),
         ));
-        if details && let Some(details) = item.pull_request().and_then(chosen_details) {
+        if details
+            && let Some(details) = item
+                .pull_request()
+                .and_then(|row| chosen_details(row, state.held_at))
+        {
             children.push((row_key(*item, b"details\0"), details));
         }
         if chosen {
@@ -1310,7 +1324,9 @@ fn row_parts<'a>(
             // A state no recent read confirms is not shown as current, as
             // the chat's link to the pull request no longer shows it.
             let holds = crate::ui_controls::Holds::at(now, conversation_read_at(row));
+            let evidence_holds = crate::ui_controls::Holds::at(now, conversation_evidence_at(row));
             let state = holds.shown(last_state);
+            let evidence_confirmed = state.is_some_and(|state| evidence_holds.shows(state));
             let number = number_label(list, row);
             // Not yet known, a pull request is named by its number, which
             // the subtitle would only repeat. When its title is known, the
@@ -1330,7 +1346,10 @@ fn row_parts<'a>(
             let spoken = match state {
                 Some(state) => format!("{name}, {}, {number}", state.label().to_lowercase()),
                 None if last_state.is_some() => {
-                    format!("{name}, {}, {number}", holds.lapsed_words(last_state))
+                    format!(
+                        "{name}, {}, {number}",
+                        holds.lapsed_words_in_sentence(last_state)
+                    )
                 }
                 None => format!("{name}, state unknown"),
             };
@@ -1346,24 +1365,25 @@ fn row_parts<'a>(
             });
             let lapsed = state.is_none() && last_state.is_some();
             let mut number_detail = pull_request_detail(list, row, lapsed);
-            if lapsed {
-                number_detail.push(holds.lapsed_words(last_state));
-            }
             number_detail.splice(
                 0..0,
                 head_marks(row, worktree)
                     .into_iter()
                     .map(|mark| mark.label().to_owned()),
             );
+            // Keep the capitalized hover-only lapsed notice out of
+            // `number_detail`, which `RowParts::described` appends after
+            // `spoken` (already carrying the lowercase lapsed sentence).
+            let mut tip_detail = number_detail.clone();
+            if lapsed {
+                tip_detail.push(holds.lapsed_words(last_state));
+            }
             let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
             let has_subtitle = subtitle_number.is_some() || subtitle_diff.is_some();
             let (label_tip, faint_tip) = if has_subtitle {
-                (folder, joined(number_detail.clone()))
+                (folder, joined(tip_detail))
             } else {
-                (
-                    joined(folder.into_iter().chain(number_detail.clone()).collect()),
-                    None,
-                )
+                (joined(folder.into_iter().chain(tip_detail).collect()), None)
             };
             let files = files(row)
                 .filter(|count| *count > 0)
@@ -1390,7 +1410,7 @@ fn row_parts<'a>(
                 number_detail,
                 faint_tip,
                 label_tip,
-                marks: pull_request_marks(row, worktree, state.is_some()),
+                marks: pull_request_marks(row, worktree, evidence_confirmed),
                 uncommitted: worktree.and_then(uncommitted),
                 uncommitted_mark: true,
                 unlisted: worktree.and_then(|worktree| unlisted(&worktree.path)),
@@ -1526,7 +1546,7 @@ fn work_row<'a>(
     });
     let region = crate::ui_controls::hover_reveal::Region::new();
     let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(4);
-    if let Some(pr) = work.pull_request().filter(|row| lists_checks(row)) {
+    if let Some(pr) = work.pull_request().filter(|row| lists_checks(row, now)) {
         let (icon, label) = if marked && details {
             (Icon::ChevronUp, format!("Hide checks for #{}", pr.number))
         } else {
@@ -1862,33 +1882,45 @@ fn menu_entries(
 /// How many dense rows a chosen pull request adds beneath its row: its
 /// checks, and a row for the rest when there are more. Opening it is the
 /// row's own button, so a pull request with no checks to list adds none.
-fn detail_rows(row: &ConversationPullRequest) -> usize {
-    if lists_checks(row) {
+fn detail_rows(row: &ConversationPullRequest, now: u64) -> usize {
+    if lists_checks(row, now) {
         row.checks.len().min(CHECKS_SHOWN) + usize::from(row.checks.len() > CHECKS_SHOWN)
     } else {
         0
     }
 }
 
+/// Whether `row`'s checks and review evidence still hold at `now`.
+fn row_evidence_confirmed(row: &ConversationPullRequest, now: u64) -> bool {
+    let Some(pr) = row.pull_request.as_ref() else {
+        return false;
+    };
+    let last_state = crate::sidebar::WorktreePullRequestState::from_work(pr);
+    let state_holds = crate::ui_controls::Holds::at(now, conversation_read_at(row));
+    let evidence_holds = crate::ui_controls::Holds::at(now, conversation_evidence_at(row));
+    state_holds.shows(last_state) && evidence_holds.shows(last_state)
+}
+
 /// Whether a chosen pull request lists its checks: only an open one's
-/// still matter.
-fn lists_checks(row: &ConversationPullRequest) -> bool {
+/// confirmed checks still matter.
+fn lists_checks(row: &ConversationPullRequest, now: u64) -> bool {
     !row.checks.is_empty()
         && row
             .pull_request
             .as_ref()
             .is_some_and(|pull_request| pull_request.state == crate::work::PullRequestState::Open)
+        && row_evidence_confirmed(row, now)
 }
 
 /// What a chosen pull request adds beneath its row: its checks, the ones
 /// most in need of attention first, or nothing when it has none to list.
 /// Its rows hang from the row's label column, so they read as belonging to
 /// it.
-fn chosen_details<'a>(row: &ConversationPullRequest) -> Option<Element<'a, Action>> {
-    if !lists_checks(row) {
+fn chosen_details<'a>(row: &ConversationPullRequest, now: u64) -> Option<Element<'a, Action>> {
+    if !lists_checks(row, now) {
         return None;
     }
-    let mut rows: Vec<Element<'a, Action>> = Vec::with_capacity(detail_rows(row));
+    let mut rows: Vec<Element<'a, Action>> = Vec::with_capacity(detail_rows(row, now));
     {
         let mut checks: Vec<&Check> = row.checks.iter().collect();
         checks.sort_by_key(|check| check.state);

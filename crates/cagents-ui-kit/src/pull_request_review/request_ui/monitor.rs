@@ -256,8 +256,9 @@ impl Monitor {
                     .get_mut(&repository)
                     .filter(|entry| entry.generation == generation)
                 {
-                    let error = match result {
+                    let (error, confirmed_at_unix_ms) = match result {
                         Ok(result) => {
+                            let confirmed = result.confirmed_at_unix_ms;
                             entry.scan = result.scan;
                             entry.observation_floor = Some(result.observation_floor);
                             // The shared state carries server pacing. Recheck
@@ -332,22 +333,24 @@ impl Monitor {
                                     }
                                 }
                             }
-                            result.error
+                            (result.error, confirmed)
                         }
                         Err(error) => {
                             entry.due = Instant::now() + RETRY;
                             entry.observation_floor = None;
-                            Some(error)
+                            (Some(error), entry.snapshot.confirmed_at_unix_ms)
                         }
                     };
                     if entry.snapshot.viewer != entry.scan.viewer
                         || entry.snapshot.requested != entry.scan.requested
                         || entry.snapshot.error != error
+                        || entry.snapshot.confirmed_at_unix_ms != confirmed_at_unix_ms
                     {
                         entry.snapshot = Arc::new(Snapshot {
                             viewer: entry.scan.viewer.clone(),
                             requested: entry.scan.requested.clone(),
                             error,
+                            confirmed_at_unix_ms,
                         });
                         state.revision = state.revision.wrapping_add(1);
                     }
@@ -484,16 +487,18 @@ mod tests {
             },
         )
         .unwrap();
+        let now = crate::github::polling::now();
         shared::PollResult {
             scan,
             error: None,
-            due: crate::github::polling::now() + 60,
+            due: now + 60,
             observation: ("a28fe031-f782-4ea4-850f-016d4207b69c".into(), revision),
             observation_floor: 0,
             census: None,
+            confirmed_at_unix_ms: Some(now.saturating_mul(1_000)),
             observed: vec![shared::Observation {
                 revision,
-                at: crate::github::polling::now(),
+                at: now,
                 viewer: viewer.into(),
                 requests: requested
                     .iter()

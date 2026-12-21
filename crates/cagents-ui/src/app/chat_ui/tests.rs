@@ -16946,7 +16946,8 @@ fn pull_request_read(account: &str, at_unix_ms: u64) -> Option<crate::work::Read
 #[test]
 fn every_surface_shows_the_newest_read_of_a_pull_request_whoever_made_it() {
     use crate::sidebar::WorktreePullRequestState::{Closed, Merged, Open};
-    let me = |at| pull_request_read("me", at);
+    let base = unix_ms().saturating_sub(10_000);
+    let me = |offset| pull_request_read("me", base + offset);
     let mut window = PullRequestSurfaces::new();
     // The daemon is behind: the window's poll has seen the merge.
     window.poll("OPEN", 1, me(1_000));
@@ -16984,20 +16985,20 @@ fn a_link_drops_a_state_its_polls_stopped_confirming() {
     use crate::sidebar::WorktreePullRequestState::{Merged, Open};
     const HOUR: u64 = 60 * 60 * 1000;
     for (state, shown, kept) in [("OPEN", Open, None), ("MERGED", Merged, Some(Merged))] {
+        let now = unix_ms();
         let mut window = PullRequestSurfaces::new();
-        window.poll(state, 1, pull_request_read("me", 1_000));
+        window.poll(state, 1, pull_request_read("me", now - 1_000));
         assert_eq!(window.shown()[0], Some(shown));
         assert!(window.app.refresh_ui.labels_lapse_at.is_some());
-        // The polls since failed or never ran, and nothing else read it.
-        let project = window.project;
-        window
-            .app
-            .refresh_ui
-            .set_listed(project, unix_ms().saturating_sub(HOUR));
-        assert_eq!(window.shown()[0], kept);
-        // A poll that answers, with nothing new, confirms it again.
-        window.poll(state, 1, pull_request_read("me", 1_000));
-        assert_eq!(window.shown()[0], Some(shown));
+
+        // When the only poll was an hour ago and nothing else confirmed it
+        // since, the link drops an unconfirmed state and recovers once a
+        // newer poll answers with nothing new.
+        let mut lapsed = PullRequestSurfaces::new();
+        lapsed.poll(state, 1, pull_request_read("me", now.saturating_sub(HOUR)));
+        assert_eq!(lapsed.shown()[0], kept);
+        lapsed.poll(state, 1, pull_request_read("me", now));
+        assert_eq!(lapsed.shown()[0], Some(shown));
     }
 }
 

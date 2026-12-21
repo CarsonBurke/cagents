@@ -4588,7 +4588,7 @@ fn worktree_status_icon(
         if update {
             "Unread agent update".to_owned()
         } else if let Some(pr) = &worktree.chrome.pull_request {
-            pr.state_words()
+            pr.state_words().into_owned()
         } else {
             "Worktree status".to_owned()
         },
