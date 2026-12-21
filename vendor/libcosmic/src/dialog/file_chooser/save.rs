@@ -134,6 +134,15 @@ mod portal {
     use std::path::Path;
     use url::Url;
 
+    /// The person dismissing the dialog is a cancel, not a failed save.
+    fn error_or_cancel(error: ashpd::Error) -> Error {
+        if let ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) = error {
+            Error::Cancelled
+        } else {
+            Error::Save(error)
+        }
+    }
+
     /// Create a save file dialog request.
     pub async fn file(dialog: Dialog) -> Result<Response, Error> {
         let files = ashpd::desktop::file_chooser::SaveFileRequest::default()
@@ -150,9 +159,9 @@ mod portal {
             .map_err(Error::SetAbsolutePath)?
             .send()
             .await
-            .map_err(Error::Save)?
+            .map_err(error_or_cancel)?
             .response()
-            .map_err(Error::Save)?;
+            .map_err(error_or_cancel)?;
 
         let url = files.uris().first().map(parse_uri).transpose()?;
 
@@ -198,13 +207,10 @@ mod rust_fd {
             request = request.add_filter(filter.description, &filter.extensions);
         }
 
-        if let Some(handle) = request.save_file().await {
-            let url = Url::from_file_path(handle.path()).map_err(|_| Error::UrlAbsolute)?;
+        let handle = request.save_file().await.ok_or(Error::Cancelled)?;
+        let url = Url::from_file_path(handle.path()).map_err(|_| Error::UrlAbsolute)?;
 
-            return Ok(Response(Some(url)));
-        }
-
-        Ok(Response(None))
+        Ok(Response(Some(url)))
     }
 
     /// A dialog response containing the selected file or folder.

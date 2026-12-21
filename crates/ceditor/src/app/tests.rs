@@ -6057,6 +6057,19 @@ fn cancelling_a_chooser_preserves_the_document_and_existing_notice() {
 }
 
 #[test]
+fn a_dismissed_save_dialog_chooses_nothing() {
+    let cancelled = chosen_save_path(Err(cosmic::dialog::file_chooser::Error::Cancelled));
+    assert_eq!(cancelled, Ok(None));
+    assert_eq!(saved_path(None), Ok(None));
+    assert_eq!(
+        saved_path(Some(Ok(PathBuf::from("/workspace/a.rs")))),
+        Ok(Some(PathBuf::from("/workspace/a.rs")))
+    );
+    assert!(saved_path(Some(Err(()))).is_err());
+    assert!(chosen_save_path(Err(cosmic::dialog::file_chooser::Error::UrlAbsolute)).is_err());
+}
+
+#[test]
 fn same_root_tabs_union_expanded_folders_in_session() {
     let mut app = editor();
     let first = add(&mut app, "/workspace", Some("a.rs"));

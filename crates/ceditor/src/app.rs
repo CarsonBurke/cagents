@@ -1289,21 +1289,17 @@ fn chosen_save_path(
     >,
 ) -> Result<Option<PathBuf>, String> {
     match response {
-        Ok(response) => response
-            .url()
-            .ok_or_else(|| "No save location was chosen".to_string())?
-            .to_file_path()
-            .map(Some)
-            .map_err(|()| "Only local files are supported".into()),
+        Ok(response) => saved_path(response.url().map(|url| url.to_file_path())),
         Err(cosmic::dialog::file_chooser::Error::Cancelled) => Ok(None),
-        Err(error) if save_chooser_cancelled(&error) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }
 
-fn save_chooser_cancelled(error: &cosmic::dialog::file_chooser::Error) -> bool {
-    let text = error.to_string();
-    text.contains("cancel") || text.contains("Cancel")
+/// The local path a save dialog chose, if any. An answer without a location
+/// chose nothing, like a cancel.
+fn saved_path(path: Option<Result<PathBuf, ()>>) -> Result<Option<PathBuf>, String> {
+    path.transpose()
+        .map_err(|()| "Only local files are supported".into())
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {

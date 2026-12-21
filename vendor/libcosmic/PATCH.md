@@ -197,3 +197,16 @@ chosen files, so the file chooser parses each into a `url::Url` when the
 response arrives, and a single-file or folder dialog that returns no selection
 reads as cancelled rather than panicking in `url()`. The `async-std` feature,
 which upstream removes, maps to ashpd's renamed `async-io` runtime.
+
+# A dismissed save dialog is a cancel
+
+The open dialog reports the person dismissing it as `Error::Cancelled`, but
+the save dialog wrapped the portal's cancel response as `Error::Save`, whose
+message names no cause. That turned closing the dialog into "save dialog
+failed". The portal save dialog now maps its cancel response to
+`Error::Cancelled` the way the open dialog does, and the `rfd` save dialog
+returns `Error::Cancelled` when nothing is chosen, as its open dialog already
+did, rather than an empty response.
+
+`a_dismissed_save_dialog_chooses_nothing` in `crates/ceditor/src/app/tests.rs`
+covers how ceditor reads both answers.
