@@ -296,7 +296,6 @@ mod tests {
     };
     use cosmic::iced::{Rectangle, Size, Vector};
 
-    /// The room `count` tabs `width` wide take, insets included.
     #[test]
     fn whole_tab_hover_is_visible_and_preserves_selection() {
         for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
@@ -331,6 +330,7 @@ mod tests {
         }
     }
 
+    /// The room `count` tabs `width` wide take, insets included.
     fn row(count: usize, width: f32) -> f32 {
         count as f32 * (width + SPACING) + 2.0 * EDGE_INSET
     }

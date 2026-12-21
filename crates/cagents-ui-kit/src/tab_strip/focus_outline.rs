@@ -24,6 +24,7 @@ pub fn focus_outline<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(FocusOutline {
         tab: tab.into(),
+        id: Id::new(format!("{title}.outline")),
         title,
     })
 }
@@ -31,6 +32,9 @@ pub fn focus_outline<'a, Message: 'a>(
 struct FocusOutline<'a, Message> {
     tab: Element<'a, Message>,
     title: Id,
+    /// Keeps the outline with its tab when a tab before it closes or moves,
+    /// as the title's own ID keeps its focus.
+    id: Id,
 }
 
 #[derive(Default)]
@@ -59,6 +63,19 @@ impl Operation for FindTitle<'_> {
     }
 }
 
+impl<Message> FocusOutline<'_, Message> {
+    fn title_focused(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) -> bool {
+        let mut find = FindTitle {
+            title: &self.title,
+            focused: false,
+        };
+        self.tab
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        find.focused
+    }
+}
+
 impl<Message> Widget<Message, Theme, Renderer> for FocusOutline<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -79,10 +96,10 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusOutline<'_, Message> {
         self.tab.as_widget().size_hint()
     }
     fn id(&self) -> Option<Id> {
-        self.tab.as_widget().id()
+        Some(self.id.clone())
     }
     fn set_id(&mut self, id: Id) {
-        self.tab.as_widget_mut().set_id(id);
+        self.id = id;
     }
     fn layout(
         &mut self,
@@ -133,21 +150,23 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusOutline<'_, Message> {
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 *tree.state.downcast_mut::<State>() = State::default();
             }
+            // The runtime focuses what an assistive technology asks for
+            // before it delivers the request, so a frame may come between.
+            Event::A11y(_, request)
+                if request.action == iced_accessibility::accesskit::Action::Focus
+                    && self.title_focused(tree, layout, renderer) =>
+            {
+                *tree.state.downcast_mut::<State>() = State {
+                    focused: true,
+                    outlined: true,
+                };
+                shell.request_redraw();
+            }
             // Operations move focus between events, so it is read as each
             // frame begins. What moved it decides the outline once, when it
             // arrives: a key pressed on the focused title doesn't hide it.
             Event::Window(window::Event::RedrawRequested(_)) => {
-                let mut find = FindTitle {
-                    title: &self.title,
-                    focused: false,
-                };
-                self.tab.as_widget_mut().operate(
-                    &mut tree.children[0],
-                    layout,
-                    renderer,
-                    &mut find,
-                );
-                let focused = find.focused;
+                let focused = self.title_focused(tree, layout, renderer);
                 let state = tree.state.downcast_mut::<State>();
                 state.outlined = focused
                     && if state.focused {
@@ -269,30 +288,59 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
-            let row = widget::row::with_children(vec![
-                widget::button::custom(widget::Space::new().width(60).height(20))
-                    .id(title())
-                    .on_press(())
-                    .into(),
-                widget::button::custom(widget::Space::new().width(20).height(20))
-                    .id(Id::new("tab.close"))
-                    .on_press(())
-                    .into(),
-            ]);
-            let mut view = crate::interaction::window_input(focus_outline(row, title()), true);
+            let mut view = Self::view(&["tab"]);
             let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
             let mut tree = Tree::new(&view);
-            let node = view.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0)),
-            );
+            let node = Self::laid_out(&mut view, &mut tree, &renderer);
             Self {
                 view,
                 tree,
                 node,
                 renderer,
             }
+        }
+
+        fn laid_out(
+            view: &mut Element<'static, ()>,
+            tree: &mut Tree,
+            renderer: &Renderer,
+        ) -> layout::Node {
+            view.as_widget_mut().layout(
+                tree,
+                renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0)),
+            )
+        }
+
+        /// Shows `tabs` in place of those before.
+        fn show(&mut self, tabs: &[&str]) {
+            self.view = Self::view(tabs);
+            self.tree.diff(self.view.as_widget_mut());
+            self.node = Self::laid_out(&mut self.view, &mut self.tree, &self.renderer);
+        }
+
+        /// A strip of `tabs`, each under a pointer area as the strips' are.
+        fn view(tabs: &[&str]) -> Element<'static, ()> {
+            let tabs = tabs
+                .iter()
+                .map(|tab| widget::mouse_area(Self::tab(tab)).into())
+                .collect();
+            crate::interaction::window_input(widget::row::with_children(tabs), true)
+        }
+
+        fn tab(name: &str) -> Element<'static, ()> {
+            let title = Id::new(format!("{name}.title"));
+            let row = widget::row::with_children(vec![
+                widget::button::custom(widget::Space::new().width(60).height(20))
+                    .id(title.clone())
+                    .on_press(())
+                    .into(),
+                widget::button::custom(widget::Space::new().width(20).height(20))
+                    .id(Id::new(format!("{name}.close")))
+                    .on_press(())
+                    .into(),
+            ]);
+            focus_outline(row, title)
         }
 
         fn send(&mut self, event: Event) {
@@ -338,7 +386,7 @@ mod tests {
             );
         }
 
-        /// Whether the next frame outlines the tab.
+        /// Whether the next frame outlines the first tab.
         fn outlined(&mut self) -> bool {
             fn find(tree: &Tree) -> Option<bool> {
                 if tree.tag == tree::Tag::of::<State>() {
@@ -383,6 +431,49 @@ mod tests {
         tab.key(keyboard::key::Named::Shift, keyboard::Modifiers::SHIFT);
         tab.key(keyboard::key::Named::Tab, keyboard::Modifiers::SHIFT);
         tab.focus(title());
+        assert!(tab.outlined());
+    }
+
+    #[test]
+    fn focus_that_follows_the_pointer_after_tab_draws_no_outline() {
+        let mut tab = Harness::new();
+        // The terminal takes this Tab for completion.
+        tab.key(keyboard::key::Named::Tab, keyboard::Modifiers::empty());
+        tab.send(Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(190.0, 35.0),
+        }));
+        tab.focus(title());
+        assert!(!tab.outlined());
+    }
+
+    #[test]
+    fn an_assistive_technologys_focus_outlines_the_tab_after_a_frame_too() {
+        use iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
+        let mut tab = Harness::new();
+        tab.press();
+        tab.focus(title());
+        assert!(!tab.outlined());
+        tab.send(Event::A11y(
+            title(),
+            ActionRequest {
+                action: Action::Focus,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(1),
+                data: None,
+            },
+        ));
+        assert!(tab.outlined());
+    }
+
+    #[test]
+    fn the_outline_stays_with_its_tab_when_the_one_before_it_closes() {
+        let mut tab = Harness::new();
+        tab.show(&["before", "tab"]);
+        tab.key(keyboard::key::Named::Tab, keyboard::Modifiers::empty());
+        tab.focus(title());
+        assert!(!tab.outlined(), "the first tab is not the focused one");
+        tab.key(keyboard::key::Named::Enter, keyboard::Modifiers::empty());
+        tab.show(&["tab"]);
         assert!(tab.outlined());
     }
 
