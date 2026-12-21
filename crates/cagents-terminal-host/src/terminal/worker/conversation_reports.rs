@@ -27,6 +27,15 @@ pub(super) struct Endpoint {
     inode: u64,
     socket: UnixDatagram,
     token: Token,
+    retire_on_drop: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct PublishedEndpoint {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    token: Token,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -40,13 +49,6 @@ impl fmt::Debug for Token {
 }
 
 impl Endpoint {
-    pub(super) fn bind(command: &mut CommandBuilder) -> io::Result<Self> {
-        let directory = crate::daemon::RuntimePaths::discover()
-            .map_err(io::Error::other)?
-            .directory;
-        Self::bind_in(&directory, command)
-    }
-
     pub(super) fn bind_in(directory: &Path, command: &mut CommandBuilder) -> io::Result<Self> {
         crate::secure_file::reject_symlink_components(directory)?;
         crate::secure_file::validate_owned_directory(directory)?;
@@ -59,18 +61,65 @@ impl Endpoint {
         let path = directory.join(format!("report-{}", name.simple()));
         let socket =
             crate::descriptor::with_socket_address(&path, |path| UnixDatagram::bind(path))?;
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        };
         let endpoint = Self {
             path,
             device: metadata.dev(),
             inode: metadata.ino(),
             socket,
             token: Token(Uuid::new_v4()),
+            retire_on_drop: true,
         };
         endpoint.socket.set_nonblocking(true)?;
         command.env(SOCKET_ENV, &endpoint.path);
         command.env(TOKEN_ENV, endpoint.token.0.to_string());
         Ok(endpoint)
+    }
+
+    pub(super) fn publication(&self) -> (PublishedEndpoint, BorrowedFd<'_>) {
+        (
+            PublishedEndpoint {
+                path: self.path.clone(),
+                device: self.device,
+                inode: self.inode,
+                token: self.token,
+            },
+            self.socket.as_fd(),
+        )
+    }
+
+    pub(super) fn from_published(
+        published: PublishedEndpoint,
+        socket: OwnedFd,
+    ) -> io::Result<Self> {
+        let socket = UnixDatagram::from(socket);
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            path: published.path,
+            device: published.device,
+            inode: published.inode,
+            socket,
+            token: published.token,
+            retire_on_drop: true,
+        })
+    }
+
+    pub(super) fn disarm_retirement(&mut self) {
+        self.retire_on_drop = false;
+    }
+
+    fn retire(&self) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 
     pub(super) fn offer(&self) -> (Token, BorrowedFd<'_>) {
@@ -80,10 +129,8 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
-        {
-            let _ = fs::remove_file(&self.path);
+        if self.retire_on_drop {
+            self.retire();
         }
     }
 }
@@ -284,5 +331,35 @@ mod tests {
         assert!(path.exists());
         drop(endpoint);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn disarmed_endpoint_transfers_retirement_without_removing_replaced_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::secure_file::prepare_private_directory(temp.path()).unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        let mut daemon_endpoint = Endpoint::bind_in(temp.path(), &mut command).unwrap();
+        let path = daemon_endpoint.path.clone();
+        let (published, fd) = daemon_endpoint.publication();
+        let holder_endpoint =
+            Endpoint::from_published(published, fd.try_clone_to_owned().unwrap()).unwrap();
+
+        // After startup grant, dropping the daemon's copy keeps the socket for
+        // the holder, which retires it when the terminal ends.
+        daemon_endpoint.disarm_retirement();
+        drop(daemon_endpoint);
+        assert!(path.exists());
+        drop(holder_endpoint);
+        assert!(!path.exists());
+
+        // Dropping a retiring endpoint never removes a different inode placed at
+        // the same path.
+        let mut command = CommandBuilder::new("/bin/sh");
+        let endpoint = Endpoint::bind_in(temp.path(), &mut command).unwrap();
+        let path = endpoint.path.clone();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        drop(endpoint);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
     }
 }

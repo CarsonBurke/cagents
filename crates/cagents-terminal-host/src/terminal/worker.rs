@@ -2341,10 +2341,10 @@ fn wait_for_exited_family(
             .exited_within(Duration::ZERO)
             .map_err(|error| format!("observe child exit: {error}"))
             .and_then(|exited| {
-                if exited {
-                    close_processes::session_status(child.pid(), child.reaper(), deadline)
-                } else {
+                if !exited || child.has_live_pinned_family() {
                     Ok(SessionStatus::Live)
+                } else {
+                    close_processes::session_status(child.pid(), child.reaper(), deadline)
                 }
             });
         match result {
@@ -2514,6 +2514,7 @@ const INHERITED_TERMINAL_MARKERS: &[&str] = &[
 fn scrub_inherited_markers(command: &mut CommandBuilder) {
     command.env_remove("CAGENTS_TERMINAL_ID");
     command.env_remove("CAGENTS_RECOVERY_ORIGIN");
+    command.env_remove(holder::CUSTODY_MARKER_ENV);
     for name in INHERITED_TERMINAL_MARKERS {
         command.env_remove(name);
     }
@@ -2537,7 +2538,7 @@ fn command_from_recipe(recipe: &LaunchRecipe) -> CommandBuilder {
     // Last, so an explicit per-session entry still wins over our defaults. A
     // recipe saved before parent sessions were withheld may still name one.
     for (name, value) in &recipe.environment {
-        if !crate::agent::is_session_variable(name) {
+        if !crate::agent::is_session_variable(name) && name != holder::CUSTODY_MARKER_ENV {
             command.env(name, value);
         }
     }

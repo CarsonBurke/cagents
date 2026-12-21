@@ -1942,3 +1942,122 @@ fn a_root_that_cannot_start_reports_why() {
         "{error}"
     );
 }
+
+#[test]
+fn forced_pre_grant_holder_kill_removes_report_socket() {
+    let fixture = tempfile::tempdir().unwrap();
+    let runtime = fixture.path().join(crate::instance::runtime_subdirectory());
+    crate::secure_file::prepare_private_directory(&runtime).unwrap();
+    let stopped = fixture.path().join("stopped");
+    let mut command = command("exec /bin/cat");
+    command.env("XDG_RUNTIME_DIR", fixture.path());
+    command.env(REPORTER_ENV, std::env::current_exe().unwrap());
+    command.env("CAGENTS_TEST_STALL_TERMINAL_PREPARATION", &stopped);
+
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let attempt = thread::spawn(move || spawn(command, size(), exits));
+    let (holder, root) =
+        crate::test_timing::wait_for("the stalled unpublished holder and parked root", || {
+            let pids = std::fs::read_to_string(&stopped).ok()?;
+            let (holder, root) = pids.split_once(' ').unwrap();
+            Some((
+                PinnedProcess::open(holder.parse().unwrap()).unwrap(),
+                PinnedProcess::open(root.parse().unwrap()).unwrap(),
+            ))
+        });
+    let report_sockets = || -> Vec<PathBuf> {
+        std::fs::read_dir(&runtime)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("report-"))
+            })
+            .collect()
+    };
+    assert_eq!(
+        report_sockets().len(),
+        1,
+        "report socket should exist while holder is stalled before grant"
+    );
+
+    let error = match attempt.join().unwrap() {
+        Ok(_) => panic!("stalled pre-grant holder must fail"),
+        Err(error) => error,
+    };
+    assert!(error.contains("start terminal holder"), "{error}");
+    assert!(holder.wait_for_exit(Duration::from_secs(5)).unwrap());
+    assert!(root.wait_for_exit(Duration::from_secs(5)).unwrap());
+    assert!(
+        report_sockets().is_empty(),
+        "forced pre-grant kill left report sockets behind: {:?}",
+        report_sockets()
+    );
+}
+
+#[test]
+fn held_child_live_pinned_family_blocks_exited_confirmation_until_job_ends() {
+    struct JobGuard(Child);
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn(command("exit 0"), size(), exits).unwrap();
+    assert_eq!(
+        exited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exit_code(),
+        0
+    );
+
+    // Stand in for a reparented setsid job in a foreign session pinned before
+    // the root was reaped (as macOS delivers via `ExitedSurvivor`).
+    let mut detached = Command::new("/bin/sleep");
+    detached.arg("30");
+    // SAFETY: setsid is async-signal-safe and isolates this test child into its
+    // own session, outside the exited terminal root's session.
+    unsafe {
+        detached.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut job = JobGuard(detached.spawn().unwrap());
+    let pid = job.0.id() as libc::pid_t;
+    let process = registry::Process::read(pid).unwrap();
+    let pin = PinnedProcess::open(job.0.id()).unwrap();
+    held.child
+        .record_pinned_family(vec![super::super::close_processes::PinnedMember {
+            pid,
+            group: pid,
+            start: process.start,
+            pidfd: pin,
+        }]);
+
+    assert!(held.child.has_live_pinned_family());
+    assert!(
+        super::super::confirm_exited_family(
+            &held.child,
+            Instant::now() + Duration::from_millis(80)
+        )
+        .is_err(),
+        "live pinned reparented job must keep exited-family confirmation pending"
+    );
+
+    job.0.kill().unwrap();
+    job.0.wait().unwrap();
+    assert!(!held.child.has_live_pinned_family());
+    super::super::confirm_exited_family(&held.child, Instant::now() + Duration::from_secs(5))
+        .unwrap();
+}

@@ -1530,10 +1530,10 @@ impl TerminalHandle {
             .exited_within(Duration::ZERO)
             .map_err(|error| format!("observe child exit: {error}"))
             .and_then(|exited| {
-                if exited {
-                    close_processes::session_status(child.pid(), child.reaper(), deadline)
-                } else {
+                if !exited || child.has_live_pinned_family() {
                     Ok(SessionStatus::Live)
+                } else {
+                    close_processes::session_status(child.pid(), child.reaper(), deadline)
                 }
             });
         let live_jobs = match session_status {
