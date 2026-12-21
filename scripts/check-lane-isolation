@@ -25,6 +25,9 @@ GHOSTTY = {"ghostty-vt-sys": "Ghostty"}
 UI = {"libcosmic": "libcosmic"}
 ACCESSIBILITY = {"iced_accessibility": "Iced accessibility", "accesskit_unix": "AccessKit"}
 PORTAL = {"ashpd": "desktop portals"}
+# The daemon talks to portals over D-Bus and never names a window, so it has no
+# use for a Wayland client.
+WAYLAND = {"wayland-client": "a Wayland client"}
 IMAGE = {"image": "image decoding"}
 DIESEL = {"diesel": "Diesel"}
 SQLITE = {"rusqlite": "SQLite"}
@@ -47,7 +50,7 @@ WINDOW_STORE = {"cagents-window-store": "the window database"}
 CEF = {"cef-dll-sys": "CEF"}
 FORBIDDEN = {
     "cli": {**ACCOUNTS, **UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **TERMINAL_UI, **GHOSTTY, **SQLITE, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
-    "host": {**ACCOUNTS, **WORK_CLIENT, **UI, **ACCESSIBILITY, **DIESEL, **TERMINAL_UI, **CEF, **CLI},
+    "host": {**ACCOUNTS, **WORK_CLIENT, **UI, **ACCESSIBILITY, **DIESEL, **TERMINAL_UI, **CEF, **CLI, **WAYLAND},
     "ui": {**GHOSTTY, **CEF, **DAEMON, **CLI, **DIESEL},
     # ceditor builds on the UI kit, never on the application above it.
     "editor": {**GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **DIESEL, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},

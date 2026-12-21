@@ -185,15 +185,15 @@ both, and the controls' own hover fill is unchanged.
 # Desktop portals through ashpd 0.13
 
 The portals use ashpd 0.13, which takes randomness from `getrandom` 0.4 rather
-than `rand` 0.9, so the application shares the ashpd the daemon and widgets
-use without a second `rand` generation. This backports the ashpd part of
-upstream commit 20641d68fe4d ("chore: remove `async-std` feature"): the
-`xdg-portal` feature now names the ashpd portals it uses (`settings`,
-`file_chooser` and `documents`), since ashpd 0.13 gates each portal behind its
-own feature, and the document portal's file transfer passes its options
-structs. Naming `dep:ashpd` also retires the implicit `ashpd` feature, which
-nothing here enables. ashpd 0.13 returns its own URI type for chosen files,
-so the file chooser parses each into a `url::Url` when the response arrives,
-and a single-file or folder dialog that returns no selection reads as
-cancelled rather than panicking in `url()`. The `async-std` feature, which
-upstream removes, maps to ashpd's renamed `async-io` runtime.
+than `rand` 0.9, so the UI builds one ashpd, shared with its widgets, and no
+second `rand` generation. This backports the ashpd part of upstream commit
+20641d68fe70353ec75a37799046b4b7982b206a ("chore: remove `async-std`
+feature"): the `xdg-portal` feature now names the ashpd portals it uses
+(`settings`, `file_chooser` and `documents`), since ashpd 0.13 gates each
+portal behind its own feature, and the document portal's file transfer passes
+its options structs. Naming `dep:ashpd` also retires the implicit `ashpd`
+feature, which nothing here enables. ashpd 0.13 returns its own URI type for
+chosen files, so the file chooser parses each into a `url::Url` when the
+response arrives, and a single-file or folder dialog that returns no selection
+reads as cancelled rather than panicking in `url()`. The `async-std` feature,
+which upstream removes, maps to ashpd's renamed `async-io` runtime.
