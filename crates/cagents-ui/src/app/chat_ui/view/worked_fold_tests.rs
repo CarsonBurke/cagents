@@ -375,7 +375,7 @@ fn reaching_a_folded_item_opens_its_fold() {
 }
 
 #[test]
-fn find_opens_a_fold_on_a_match_beneath_it_until_the_search_ends() {
+fn find_opens_a_fold_on_a_match_beneath_it_for_that_query() {
     let (runtime, _handle) = prepared_runtime_for_test(&followed());
     let target = runtime.target;
     let key = fold_key(&runtime);
@@ -394,7 +394,12 @@ fn find_opens_a_fold_on_a_match_beneath_it_until_the_search_ends() {
         None,
         "for the search, not as the reader's choice"
     );
-    drop(app.handle_chat_ui(Action::CloseFind(target)));
+    // A new query gives back what the last one opened.
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "changelog".into(),
+    ));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(!runtime.fold_open(runtime.turns[0].fold.as_ref().unwrap()));
 }
@@ -668,4 +673,253 @@ fn find_opens_a_fold_on_a_match_in_another_agents_message_beneath_it() {
     ));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.opened.get(&key), Some(&true), "find opened it");
+}
+
+/// `exchange`, its items' IDs and words marked `mark`, `at` milliseconds on.
+fn marked(mark: &str, at: u64) -> Vec<chat::Item> {
+    exchange()
+        .into_iter()
+        .map(|mut item| {
+            item.id = format!("{mark}-{}", item.id);
+            item.started_at = item.started_at.map(|start| start + at);
+            item.at = item.at.map(|end| end + at);
+            match &mut item.content {
+                ItemContent::Text { text, .. } => *text = format!("{text} ({mark})"),
+                ItemContent::Command { command, .. } => {
+                    *command = format!("cargo test {}", item.id)
+                }
+                _ => {}
+            }
+            item
+        })
+        .collect()
+}
+
+/// Two exchanges, each folded once the next message follows it.
+fn two_folded() -> Vec<chat::Item> {
+    let mut items = marked("one", 0);
+    items.extend(marked("two", 100_000));
+    items.push(asked("p3", "Thanks", 200_000));
+    items
+}
+
+/// The chat showing `items`, in an app Find can search.
+fn findable(items: &[chat::Item]) -> (crate::app::Cagents, Target) {
+    let (runtime, _handle) = prepared_runtime_for_test(items);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    (app, target)
+}
+
+/// The key of the fold the group holding the item `id` belongs to.
+fn fold_of(runtime: &Runtime, id: &str) -> String {
+    let items = &runtime.snapshot.items;
+    runtime
+        .turns
+        .iter()
+        .find(|turn| {
+            turn.prompt
+                .iter()
+                .copied()
+                .chain(
+                    turn.steps
+                        .iter()
+                        .chain(&turn.prose)
+                        .map(|placed| placed.index),
+                )
+                .any(|index| items[index].id == id)
+        })
+        .and_then(|turn| turn.fold.as_ref())
+        .map(|fold| fold.key.clone())
+        .unwrap()
+}
+
+#[test]
+fn closing_find_keeps_open_the_fold_the_reader_landed_in_and_closes_the_rest() {
+    let (mut app, target) = findable(&two_folded());
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "timers".into(),
+    ));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_matches.len(), 2);
+    // The reader landed on one match, and the search passed the other.
+    let landed = runtime
+        .find_matches
+        .get_index(runtime.find_index)
+        .cloned()
+        .unwrap();
+    let passed = runtime
+        .find_matches
+        .get_index(1 - runtime.find_index)
+        .cloned()
+        .unwrap();
+    let fold_of_group = |runtime: &Runtime, key: &str| {
+        let turn = runtime.turns.iter().find(|turn| turn.key == key).unwrap();
+        turn.fold.as_ref().unwrap().key.clone()
+    };
+    let (two, one) = (
+        fold_of_group(runtime, &landed),
+        fold_of_group(runtime, &passed),
+    );
+    assert_ne!(one, two);
+    assert_eq!(runtime.opened.get(&two), Some(&true), "find opened it");
+    runtime.apply_find_plan(&passed);
+    assert_eq!(runtime.opened.get(&one), Some(&true));
+
+    drop(app.handle_chat_ui(Action::CloseFind(target)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let open = |key: &str| {
+        runtime.fold_open(
+            runtime
+                .turns
+                .iter()
+                .find_map(|turn| turn.fold.as_ref().filter(|fold| fold.key == key))
+                .unwrap(),
+        )
+    };
+    assert!(open(&two), "the match the reader is on stays in view");
+    assert_eq!(
+        runtime.find_disclosure.reader_turn(&two, &runtime.opened),
+        Some(true),
+        "now as the reader's own choice, which the line closes again"
+    );
+    assert!(!open(&one), "what the search opened on its way closes");
+}
+
+#[test]
+fn closing_find_keeps_open_the_strip_holding_the_match_inside_its_fold() {
+    let (mut app, target) = findable(&two_folded());
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "cargo test two-c1".into(),
+    ));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let fold = fold_of(runtime, "two-c1");
+    let strip = runtime
+        .find_matches
+        .get_index(runtime.find_index)
+        .cloned()
+        .unwrap();
+    assert_eq!(runtime.opened.get(&strip), Some(&true), "find opened it");
+    drop(app.handle_chat_ui(Action::CloseFind(target)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.opened.get(&fold), Some(&true));
+    assert_eq!(runtime.opened.get(&strip), Some(&true));
+    assert!(rows(runtime).iter().any(|row| row.contains("two-c1")));
+}
+
+/// Starting a helper that works on in the background, whose listed agent
+/// has the launch's ID, as Claude Code's does.
+fn launch(id: &str, status: chat::ToolStatus, at: u64) -> chat::Item {
+    stamped(
+        id,
+        chat::Role::Assistant,
+        ItemContent::Tool {
+            name: "Agent".into(),
+            input: serde_json::json!({
+                "description": "Survey the suite",
+                "prompt": "Find which tests share the timer.",
+                "subagent_type": "Explore",
+                "run_in_background": true,
+            })
+            .to_string(),
+            output: "Async agent launched successfully.".into(),
+            status,
+        },
+        at,
+    )
+}
+
+/// The followed exchange, with a helper started among its work.
+fn helped() -> Vec<chat::Item> {
+    let mut items = followed();
+    items.insert(2, launch("helper", chat::ToolStatus::Succeeded, 1_500));
+    items
+}
+
+/// Publishes the conversation's one helper, `helper`, standing at `status`.
+fn helper_stands(
+    runtime: &mut Runtime,
+    handle: &ClientHandle,
+    status: chat::ToolStatus,
+    waiting: bool,
+) {
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.subagents = vec![chat::Subagent {
+        description: "Survey the suite".into(),
+        background: true,
+        waiting,
+        ..crate::app::chat_ui::tests::subagent("helper", status, Vec::new())
+    }];
+    handle.publish_snapshot_for_test(snapshot);
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+}
+
+#[test]
+fn a_helper_still_at_it_keeps_its_exchange_open_until_it_is_done() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    // Working, waiting on its own background work, or asking the reader:
+    // its row, which says so, stays in view.
+    for (status, waiting) in [
+        (chat::ToolStatus::Running, false),
+        (chat::ToolStatus::Waiting, false),
+        (chat::ToolStatus::Running, true),
+    ] {
+        helper_stands(&mut runtime, &handle, status, waiting);
+        assert!(
+            runtime.turns.iter().all(|turn| turn.fold.is_none()),
+            "{status:?}"
+        );
+        assert!(rows(&runtime).contains(&"helper".to_owned()));
+        assert!(runtime.helpers_shown());
+    }
+    // Once it is done, the exchange folds as any other, without a new item.
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Succeeded, false);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(line.glyph(), Some(chat::ToolStatus::Succeeded.into()));
+}
+
+#[test]
+fn a_helper_that_failed_is_not_hidden_behind_success() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Failed, false);
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(line.glyph(), Some(disclosure::Status::PartlyFailed));
+    assert_eq!(line.state().as_deref(), Some("1 failed"));
+}
+
+#[test]
+fn a_card_whose_own_call_failed_is_not_hidden_behind_success() {
+    let mut items = followed();
+    items.insert(2, launch("helper", chat::ToolStatus::Failed, 1_500));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(line.glyph(), Some(disclosure::Status::PartlyFailed));
+    assert_eq!(line.state().as_deref(), Some("1 failed"));
 }
