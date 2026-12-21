@@ -129,19 +129,10 @@ impl Default for Dialog {
 #[cfg(xdg_portal)]
 mod portal {
     use super::Dialog;
-    use crate::dialog::file_chooser::{Error, parse_uri};
+    use crate::dialog::file_chooser::{Error, cancel_or, parse_uri};
     use ashpd::desktop::file_chooser::SelectedFiles;
     use std::path::Path;
     use url::Url;
-
-    /// The person dismissing the dialog is a cancel, not a failed save.
-    fn error_or_cancel(error: ashpd::Error) -> Error {
-        if let ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) = error {
-            Error::Cancelled
-        } else {
-            Error::Save(error)
-        }
-    }
 
     /// Create a save file dialog request.
     pub async fn file(dialog: Dialog) -> Result<Response, Error> {
@@ -159,11 +150,12 @@ mod portal {
             .map_err(Error::SetAbsolutePath)?
             .send()
             .await
-            .map_err(error_or_cancel)?
+            .map_err(cancel_or(Error::Save))?
             .response()
-            .map_err(error_or_cancel)?;
+            .map_err(cancel_or(Error::Save))?;
 
-        let url = files.uris().first().map(parse_uri).transpose()?;
+        // An answer without a location chose nothing, as in the open dialog.
+        let url = parse_uri(files.uris().first().ok_or(Error::Cancelled)?)?;
 
         Ok(Response { files, url })
     }
@@ -171,7 +163,7 @@ mod portal {
     /// A dialog response containing the selected file or folder.
     pub struct Response {
         pub files: SelectedFiles,
-        url: Option<Url>,
+        url: Url,
     }
 
     impl Response {
@@ -179,8 +171,10 @@ mod portal {
             self.files.choices()
         }
 
+        /// The chosen location. Always present: a dialog that chooses nothing
+        /// returns [`Error::Cancelled`]. The `Option` keeps upstream's API.
         pub fn url(&self) -> Option<&Url> {
-            self.url.as_ref()
+            Some(&self.url)
         }
     }
 }
@@ -210,15 +204,17 @@ mod rust_fd {
         let handle = request.save_file().await.ok_or(Error::Cancelled)?;
         let url = Url::from_file_path(handle.path()).map_err(|_| Error::UrlAbsolute)?;
 
-        Ok(Response(Some(url)))
+        Ok(Response(url))
     }
 
     /// A dialog response containing the selected file or folder.
-    pub struct Response(Option<Url>);
+    pub struct Response(Url);
 
     impl Response {
+        /// The chosen location. Always present: a dialog that chooses nothing
+        /// returns [`Error::Cancelled`]. The `Option` keeps upstream's API.
         pub fn url(&self) -> Option<&Url> {
-            self.0.as_ref()
+            Some(&self.0)
         }
     }
 }

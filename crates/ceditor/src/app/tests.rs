@@ -6057,19 +6057,6 @@ fn cancelling_a_chooser_preserves_the_document_and_existing_notice() {
 }
 
 #[test]
-fn a_dismissed_save_dialog_chooses_nothing() {
-    let cancelled = chosen_save_path(Err(cosmic::dialog::file_chooser::Error::Cancelled));
-    assert_eq!(cancelled, Ok(None));
-    assert_eq!(saved_path(None), Ok(None));
-    assert_eq!(
-        saved_path(Some(Ok(PathBuf::from("/workspace/a.rs")))),
-        Ok(Some(PathBuf::from("/workspace/a.rs")))
-    );
-    assert!(saved_path(Some(Err(()))).is_err());
-    assert!(chosen_save_path(Err(cosmic::dialog::file_chooser::Error::UrlAbsolute)).is_err());
-}
-
-#[test]
 fn same_root_tabs_union_expanded_folders_in_session() {
     let mut app = editor();
     let first = add(&mut app, "/workspace", Some("a.rs"));
@@ -7465,8 +7452,10 @@ fn cancelling_save_and_close_keeps_the_note_and_its_prompt() {
     // An autosave finishing while the chooser is up must find nothing
     // confirmed to close.
     assert!(!app.close_confirmed);
+    app.notice = Some("An earlier save failed".into());
     drop(app.finish_save_as(id, Ok(None)));
     assert_eq!(app.closing, Some(id), "the prompt is still asking");
+    assert_eq!(app.notice.as_deref(), Some("An earlier save failed"));
     assert!(app.tab(id).is_some());
     assert_eq!(app.untitled_text(id), "keep me\n");
     drop(app.update(Message::CancelClose));

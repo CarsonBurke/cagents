@@ -198,15 +198,23 @@ response arrives, and a single-file or folder dialog that returns no selection
 reads as cancelled rather than panicking in `url()`. The `async-std` feature,
 which upstream removes, maps to ashpd's renamed `async-io` runtime.
 
-# A dismissed save dialog is a cancel
+# A dismissed file dialog is a cancel
 
-The open dialog reports the person dismissing it as `Error::Cancelled`, but
-the save dialog wrapped the portal's cancel response as `Error::Save`, whose
-message names no cause. That turned closing the dialog into "save dialog
-failed". The portal save dialog now maps its cancel response to
-`Error::Cancelled` the way the open dialog does, and the `rfd` save dialog
-returns `Error::Cancelled` when nothing is chosen, as its open dialog already
-did, rather than an empty response.
+The portal answers a file dialog with response code 1 when the person presses
+Cancel and 2 when the interaction "ended some other way", which GTK's chooser
+sends for Escape and for closing its window. ashpd reports both as
+`ashpd::Error::Response`. The open dialog read only code 1 as
+`Error::Cancelled`, and the save dialog read neither, wrapping both as
+`Error::Save`, so dismissing ceditor's dialogs showed "open dialog failed" or
+"save dialog failed". `cancel_or` in `dialog/file_chooser/mod.rs` now reads any
+response error as `Error::Cancelled` for both dialogs; a portal that cannot
+show a dialog fails the method call instead, which ashpd reports as a `Portal`
+or `Zbus` error and stays a failure.
 
-`a_dismissed_save_dialog_chooses_nothing` in `crates/ceditor/src/app/tests.rs`
-covers how ceditor reads both answers.
+A save answer that names no location is `Error::Cancelled` too, as an open
+answer already was, and the `rfd` save dialog returns `Error::Cancelled` when
+nothing is chosen, as its open dialog did. Every save `Response` therefore has
+a URL; `Response::url()` keeps upstream's `Option` signature.
+
+`crates/ceditor/src/app/portal_dialog_tests.rs` drives both portal dialogs
+against a fake `org.freedesktop.portal.FileChooser` on a private session bus.
