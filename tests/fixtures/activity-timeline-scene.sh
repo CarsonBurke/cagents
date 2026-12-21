@@ -210,7 +210,10 @@ if [ "$scene" = steered ]; then
     # step running; the reader steers it there.
     wait_recorded 'activity-steered-05-' 120
     sleep 2
-    evidence drive click 'Steer this turn' >/dev/null
+    # The composer's placeholder; reading it can drop the first letter.
+    at=$(find_text 'teer this turn')
+    [ -n "$at" ] || { printf '%s\n' 'activity-timeline-scene: no steering composer' >&2; exit 1; }
+    evidence drive click "$at" >/dev/null
     evidence drive type 'Use the fonts the worker image already installs rather than bundling one.' >/dev/null
     evidence drive key ctrl+Return >/dev/null
     sleep 2
