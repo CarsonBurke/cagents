@@ -14,7 +14,6 @@ use crate::fs_safety::{self, Root};
 #[cfg(any(feature = "host", feature = "ui"))]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -879,6 +878,7 @@ pub fn test_image(name: &str) -> Attachment {
 
 #[cfg(any(test, feature = "test-support"))]
 fn fixture_bytes(name: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
     let hash = Sha256::digest(name.as_bytes());
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
