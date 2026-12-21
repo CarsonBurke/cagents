@@ -52,6 +52,13 @@ pub(super) fn lock_window_snapshots(operation: i32) -> Result<crate::instance::O
 pub fn releasable_chat_close_receipts(
     mut receipts: BTreeSet<uuid::Uuid>,
 ) -> Result<BTreeSet<uuid::Uuid>> {
+    // Serialize concurrent per-device acknowledgement tasks within this
+    // process so they do not fail each other's non-blocking file lock while
+    // keeping cross-process exclusion against snapshot copies non-blocking.
+    static IN_PROCESS_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _in_process = IN_PROCESS_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _scan = lock_window_snapshots(libc::LOCK_EX | libc::LOCK_NB)?;
     for path in crate::instance::window_database_paths()? {
         if receipts.is_empty() {

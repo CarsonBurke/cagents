@@ -36637,7 +36637,9 @@ fn an_applied_chat_close_retries_its_acknowledgement_after_window_exit() {
     assert!(app.durable.stopping_chats.is_empty());
     assert_eq!(
         app.durable.pending_chat_close_acknowledgements,
-        [receipt].into()
+        [(receipt, crate::device::DeviceKey::Primary)]
+            .into_iter()
+            .collect()
     );
     app.session
         .as_ref()
@@ -36657,23 +36659,41 @@ fn an_applied_chat_close_retries_its_acknowledgement_after_window_exit() {
     next.session = Some(writer);
     let retry = next.resume_stopping_chats();
     assert!(retry.units() > 0);
-    assert!(next.chat_ui.chat_close_acknowledgements_pending);
+    assert!(
+        next.chat_ui
+            .chat_close_acknowledgements_pending
+            .get(&crate::device::DeviceKey::Primary)
+            .is_some_and(|state| state.in_flight)
+    );
     assert!(!next.chat_ui.closing_in_background());
     assert!(!next.has_close_failure_notices());
 
     let _ = next.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+        device: crate::device::DeviceKey::Primary,
         attempted: [receipt].into(),
         acknowledged: Vec::new(),
         retry: true,
     }));
     assert_eq!(
         next.durable.pending_chat_close_acknowledgements,
-        [receipt].into()
+        [(receipt, crate::device::DeviceKey::Primary)]
+            .into_iter()
+            .collect()
     );
-    let retry = next.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements));
+    let generation = next
+        .chat_ui
+        .chat_close_acknowledgements_pending
+        .get(&crate::device::DeviceKey::Primary)
+        .and_then(|state| state.retry_generation)
+        .expect("a retry timer is due");
+    let retry = next.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements(
+        crate::device::DeviceKey::Primary,
+        generation,
+    )));
     assert!(retry.units() > 0);
 
     let _ = next.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+        device: crate::device::DeviceKey::Primary,
         attempted: [receipt].into(),
         acknowledged: vec![receipt],
         retry: false,

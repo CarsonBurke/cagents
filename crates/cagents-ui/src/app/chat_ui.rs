@@ -1332,7 +1332,11 @@ pub(super) struct State {
     /// Whether the window has resumed the stops its last window saved, as it
     /// opened. Before then a device that answers asks for none of them.
     stops_resumed: bool,
-    chat_close_acknowledgements_pending: bool,
+    chat_close_acknowledgements_pending:
+        HashMap<crate::device::DeviceKey, background_close::PendingCloseAcknowledgements>,
+    /// Monotonic generation for chat-close acknowledgement retry timers so a
+    /// stale timer from an earlier cycle can never match a newer one.
+    chat_close_acknowledgement_generation: u64,
     /// Conversations whose last close was refused. Their next close waits on
     /// its pane for the daemon, so a refusal stays where it can be acted on.
     close_refused: HashSet<TerminalId>,
@@ -1472,7 +1476,8 @@ impl Default for State {
             first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
             stops_resumed: false,
-            chat_close_acknowledgements_pending: false,
+            chat_close_acknowledgements_pending: HashMap::new(),
+            chat_close_acknowledgement_generation: 0,
             close_refused: HashSet::new(),
             refusals_to_show: HashMap::new(),
             stopped_closes: HashMap::new(),
@@ -1606,6 +1611,7 @@ impl State {
             background_closes: _,
             stops_resumed: _,
             chat_close_acknowledgements_pending: _,
+            chat_close_acknowledgement_generation: _,
             close_refused: _,
             refusals_to_show: _,
             stopped_closes: _,

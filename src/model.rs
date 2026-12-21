@@ -515,6 +515,116 @@ impl StoppingChat {
     }
 }
 
+/// Close outcomes this window applied and still owes a daemon an
+/// acknowledgement for, paired with the device that kept each receipt.
+///
+/// Primary receipts serialize as bare UUID strings so a window that shows
+/// one device saves the exact JSON array it always has, and saves from
+/// before devices were recorded read back as the primary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingChatCloseAcknowledgements(BTreeMap<Uuid, Option<crate::device::DeviceId>>);
+
+impl PendingChatCloseAcknowledgements {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn insert(&mut self, receipt: Uuid, device: crate::device::DeviceKey) {
+        self.0
+            .insert(receipt, StoppingChat::recorded_device(device));
+    }
+
+    pub fn remove(&mut self, receipt: &Uuid) -> Option<crate::device::DeviceKey> {
+        self.0.remove(receipt).map(Self::device_key)
+    }
+
+    pub fn contains(&self, receipt: &Uuid) -> bool {
+        self.0.contains_key(receipt)
+    }
+
+    pub fn device(&self, receipt: &Uuid) -> Option<crate::device::DeviceKey> {
+        self.0.get(receipt).copied().map(Self::device_key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Uuid, crate::device::DeviceKey)> + '_ {
+        self.0
+            .iter()
+            .map(|(&receipt, &device)| (receipt, Self::device_key(device)))
+    }
+
+    fn device_key(device: Option<crate::device::DeviceId>) -> crate::device::DeviceKey {
+        device.map_or(
+            crate::device::DeviceKey::Primary,
+            crate::device::DeviceKey::Device,
+        )
+    }
+}
+
+impl FromIterator<(Uuid, crate::device::DeviceKey)> for PendingChatCloseAcknowledgements {
+    fn from_iter<T: IntoIterator<Item = (Uuid, crate::device::DeviceKey)>>(iter: T) -> Self {
+        let mut acknowledgements = Self::new();
+        for (receipt, device) in iter {
+            acknowledgements.insert(receipt, device);
+        }
+        acknowledgements
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedChatCloseAcknowledgement {
+    Primary(Uuid),
+    OnDevice {
+        receipt: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<crate::device::DeviceId>,
+    },
+}
+
+impl Serialize for PendingChatCloseAcknowledgements {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for (&receipt, &device) in &self.0 {
+            let entry = match device {
+                None => SavedChatCloseAcknowledgement::Primary(receipt),
+                Some(device) => SavedChatCloseAcknowledgement::OnDevice {
+                    receipt,
+                    device: Some(device),
+                },
+            };
+            seq.serialize_element(&entry)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PendingChatCloseAcknowledgements {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<SavedChatCloseAcknowledgement>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            match entry {
+                SavedChatCloseAcknowledgement::Primary(receipt) => {
+                    map.insert(receipt, None);
+                }
+                SavedChatCloseAcknowledgement::OnDevice { receipt, device } => {
+                    map.insert(receipt, device);
+                }
+            }
+        }
+        Ok(Self(map))
+    }
+}
+
 /// What a chat had not sent when its card closed: the composer's text and
 /// attachments, with any first message or follow-ups it was holding folded
 /// in, and the messages its provider was still holding, which stopped with
@@ -2419,9 +2529,12 @@ pub struct WorkspaceState {
     /// that rather than trust them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_layouts: BTreeMap<crate::device::DeviceId, DeviceLayout>,
-    /// Close outcomes this window applied and still owes the daemon an acknowledgement for.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub pending_chat_close_acknowledgements: BTreeSet<Uuid>,
+    /// Close outcomes this window applied and still owes a daemon an acknowledgement for.
+    #[serde(
+        default,
+        skip_serializing_if = "PendingChatCloseAcknowledgements::is_empty"
+    )]
+    pub pending_chat_close_acknowledgements: PendingChatCloseAcknowledgements,
     /// The device of each closed card that was on a device other than the
     /// window's primary, by the ID its daemon reports, kept while the card
     /// is. A closed card has left its channel, which named its device, and
@@ -2537,7 +2650,7 @@ impl Default for WorkspaceState {
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),
             device_layouts: BTreeMap::new(),
-            pending_chat_close_acknowledgements: BTreeSet::new(),
+            pending_chat_close_acknowledgements: PendingChatCloseAcknowledgements::new(),
             closed_card_devices: BTreeMap::new(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
@@ -3205,5 +3318,38 @@ mod tests {
                 "{program} {arguments:?}"
             );
         }
+    }
+
+    #[test]
+    fn pending_chat_close_acknowledgements_preserve_legacy_and_per_device_formats() {
+        use crate::device::{DeviceId, DeviceKey};
+
+        let first = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let second = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let remote: DeviceId = "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap();
+
+        // Legacy bare-UUID JSON arrays deserialize as Primary.
+        let legacy_json = serde_json::to_string(&BTreeSet::from([first, second])).unwrap();
+        let legacy: PendingChatCloseAcknowledgements = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.device(&first), Some(DeviceKey::Primary));
+        assert_eq!(legacy.device(&second), Some(DeviceKey::Primary));
+
+        // Primary-only saves serialize identically to the legacy bare-UUID array.
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), legacy_json);
+
+        // Mixed primary and non-primary receipts round-trip with their devices.
+        let mut mixed = PendingChatCloseAcknowledgements::new();
+        mixed.insert(first, DeviceKey::Primary);
+        mixed.insert(second, DeviceKey::Device(remote));
+        let encoded = serde_json::to_string(&mixed).unwrap();
+        let decoded: PendingChatCloseAcknowledgements = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, mixed);
+        assert_eq!(decoded.device(&first), Some(DeviceKey::Primary));
+        assert_eq!(decoded.device(&second), Some(DeviceKey::Device(remote)));
+
+        // An object entry without a device also reads as Primary.
+        let implicit_primary: PendingChatCloseAcknowledgements =
+            serde_json::from_str(&format!(r#"[{{"receipt":"{first}"}}]"#)).unwrap();
+        assert_eq!(implicit_primary.device(&first), Some(DeviceKey::Primary));
     }
 }
