@@ -1946,10 +1946,9 @@ nested compositor's private clipboard, leaving Details open for live review.
 Neither mode reaches the host clipboard.
 
 `launch-report` needs a session started with `--codex tool-rows`. It shows an
-agent Claude Code waited on and its result, then a background agent's first
-report folded into the row that started it, for Claude Code and then for
-Codex's second multi-agent version: a Claude chat
-stages
+agent Claude Code waited on and its result and one it couldn't start, then a
+background agent's first report folded into the row that started it, for Claude
+Code and then for Codex's second multi-agent version: a Claude chat stages
 [`launch-report.jsonl`](../tests/fixtures/reasoning-row-scene/launch-report.jsonl),
 whose agent reports through a task notification, and a Codex chat plays the
 `fixture-multi-agent-v2` turn. It captures each chat closed and with its

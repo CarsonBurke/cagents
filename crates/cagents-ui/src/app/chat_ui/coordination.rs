@@ -1396,6 +1396,15 @@ fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
     }
 }
 
+/// Whether `result`, what a native launch that did not go through came back
+/// with, is the reason its row already gives, rather than an agent's answer.
+fn told_as_failure(item: &chat::Item, step: &Step, result: &str) -> bool {
+    let (status, output) = reported(item, step);
+    !step.reading.cli
+        && matches!(status, ToolStatus::Failed | ToolStatus::Denied)
+        && result.trim() == failure(&step.reading, output)
+}
+
 /// Why a step whose output went elsewhere is not known to have worked.
 const HIDDEN: &str = "Its output was hidden, so nothing shows whether it went through.";
 
@@ -1449,7 +1458,7 @@ fn last_line(output: &str) -> &str {
 
 /// What a launch reported about the agent it started, for the row's
 /// tooltip: how it was started, what it runs on ([`runs_on`]) and where.
-fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&str>) -> String {
+fn spawn_details(reading: &Coordination, spawn: &Spawn, runs_on: &[String]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if reading.cli {
         parts.push("cagents agent".to_owned());
@@ -1458,7 +1467,7 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
     {
         parts.push(reasoning::one_line(&agent.kind).into_owned());
     }
-    parts.extend(runs_on(spawn, observed_model));
+    parts.extend_from_slice(runs_on);
     if reading.cli {
         match (&spawn.placement, &spawn.channel) {
             // A channel is known here only by its ID, which is no name to
@@ -3105,11 +3114,6 @@ impl Runtime {
         if let Some(destination) = &destination {
             full.insert(0, destination.clone());
         }
-        let details = spawn_details(reading, spawn, observed_model);
-        if !details.is_empty() {
-            full.push(details);
-        }
-        let background = self.background_state(step);
         let run = reading.outcome.run.as_ref();
         // A launch refused before its agent did anything, such as one past
         // the provider's limit of agents at once: there is no agent to open,
@@ -3120,16 +3124,26 @@ impl Runtime {
             _ if reading.cli => {
                 matches!(status, ToolStatus::Failed | ToolStatus::Denied) && run.is_none()
             }
-            ToolStatus::Failed => listed.is_some_and(|agent| agent.items.is_empty()),
+            // Codex records the agents a launch reached, so one whose record
+            // names none reached none.
+            ToolStatus::Failed => match listed {
+                Some(agent) => agent.items.is_empty(),
+                None => reading.output_is_agent_states() && reading.subagents.is_empty(),
+            },
             ToolStatus::Denied => listed.is_none_or(|agent| agent.items.is_empty()),
             _ => false,
         };
         // An agent that never started runs on nothing.
         let runs_on = if unstarted {
-            String::new()
+            Vec::new()
         } else {
-            runs_on(spawn, observed_model).join(" · ")
+            runs_on(spawn, observed_model)
         };
+        let details = spawn_details(reading, spawn, &runs_on);
+        if !details.is_empty() {
+            full.push(details);
+        }
+        let background = self.background_state(step);
         // The agent's glyph leads whatever its state, which the trailing
         // mark tells, once.
         let glyph = Icon::Agent;
@@ -3166,13 +3180,22 @@ impl Runtime {
                     detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
                     ..RowStatus::error("Failed").quiet()
                 },
-                // Completing the launch command does not complete the
-                // separate session: say how it stands, or only that it
-                // was accepted.
-                _ if reading.cli && !spawn.waits => match run {
-                    Some(run) => run_status(run),
-                    None => RowStatus::plain("Launch accepted", disclosure::Mark::Pending),
-                },
+                // Completing the launch does not complete the agent it left
+                // running: say how it stands, or, where nothing tells, only
+                // that it was accepted. Other providers' launches don't say
+                // whether they waited.
+                _ if !spawn.waits
+                    && (reading.cli
+                        || matches!(
+                            self.session.launch.provider,
+                            Provider::Claude | Provider::Codex
+                        )) =>
+                {
+                    match run {
+                        Some(run) => run_status(run),
+                        None => RowStatus::plain("Launch accepted", disclosure::Mark::Pending),
+                    }
+                }
                 // A provider's own agent has no state in its result: the
                 // call that waited on it has ended, and so has the agent.
                 _ => run
@@ -3214,7 +3237,7 @@ impl Runtime {
             quoted: false,
             agent_type,
             full: full.join("\n\n"),
-            runs_on,
+            runs_on: runs_on.join(" · "),
             reply: None,
             state,
             // A started agent's time, not its launch's, or none at all.
@@ -3605,6 +3628,7 @@ impl Runtime {
         rows.extend(self.arrived(item, cached, step, "From", settings));
         if let Some(run) = &step.reading.outcome.run
             && !run.result.is_empty()
+            && !told_as_failure(item, step, &run.result)
             && let Some(result) = step.answers.last()
         {
             rows.push(self.answer_block(
