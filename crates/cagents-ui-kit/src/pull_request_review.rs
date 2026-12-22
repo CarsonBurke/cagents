@@ -3088,7 +3088,7 @@ impl State {
         let Some((repository, number)) = self.subject() else {
             return widget::Space::new().into();
         };
-        let pull_request = self.target.as_ref().map(|target| &target.pull_request);
+        let pull_request = self.target.as_ref().map(|target| &*target.pull_request);
         let state = pull_request.and_then(WorktreePullRequestState::from_github);
         let icon = state.unwrap_or(WorktreePullRequestState::Open).icon();
         let kind = state.map_or_else(
