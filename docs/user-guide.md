@@ -263,7 +263,7 @@ The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names.
-- **Source control** provides diffs, staging, commits, push/publish, and history. Its
+- **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and history. Its
   views are **Changes** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first
@@ -275,6 +275,10 @@ The Source control and Files views:
   **Amend** fills an empty message with the last commit's. If the last commit
   changes after you edit that message, untick **Amend** and tick it again to
   amend the new one.
+  Beside push is **Fetch**, which asks the remote for new commits, or **Pull**
+  once there are some. If the branch has commits of its own too, Pull asks
+  whether to rebase or merge. When a push is refused because the remote has
+  commits you don't, the same choice appears under the error.
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push, or while others are being staged, wait their
