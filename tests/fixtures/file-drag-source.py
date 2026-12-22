@@ -8,8 +8,8 @@ Run it on a native evidence session's compositor, `evidence nested
 its "Drag files" label. Every URI goes in one `text/uri-list` drag, so a file,
 a folder and a link can be dropped together. It has a fixed size, which niri
 opens as a floating window; `nested niri msg action move-floating-window`
-places it. It closes once a drag ends. It offers only a copy, as dragging out of a file manager into
-another application does.
+places it. It closes once a drag ends. It offers only a copy, as dragging out
+of a file manager into another application does.
 """
 
 import sys
