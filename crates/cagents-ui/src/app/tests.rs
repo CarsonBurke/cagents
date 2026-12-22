@@ -13051,7 +13051,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                     .collect(),
             })),
         );
-        let first = app.source_control_mutations[&key.canonical_path];
+        let first = app.source_control_mutations[&key.canonical_path].clone();
         assert_eq!(first.kind, MutationKind::Stage);
         let report = mutation_report(MutationOperation::Stage, Ok(outcome));
         assert!(report.is_some());
@@ -13068,7 +13068,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                 old_path: None,
             }],
         })));
-        let second = app.source_control_mutations[&key.canonical_path];
+        let second = app.source_control_mutations[&key.canonical_path].clone();
         assert_eq!(second.kind, MutationKind::Stage);
         assert_ne!(second.id, first.id);
         let report = mutation_report(
@@ -13139,6 +13139,79 @@ fn git_mutation_ownership_survives_navigation_and_fences_old_completions() {
     assert!(source_control(&app).busy());
     assert_eq!(app.source_control_mutations[&key.canonical_path].id, newer);
     assert!(source_control(&app).error.is_none());
+}
+
+#[test]
+fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let cancel = |app: &mut Cagents, key: &ActiveWorktreeKey| {
+        drop(app.update(Message::Sidebar(SidebarAction::CancelMutation {
+            key: key.clone(),
+        })));
+    };
+
+    let push = app.begin_mutation(&key, MutationKind::Push, None).unwrap();
+    let token = app.source_control_mutations[&key.canonical_path]
+        .cancellation
+        .clone();
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Brief
+    );
+    // A tick for an earlier command says nothing about this one.
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: uuid::Uuid::new_v4(),
+    }));
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Brief
+    );
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: push,
+    }));
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Long { cancellable: true }
+    );
+
+    // Leaving for another worktree and coming back still offers it.
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    app.active_workspace = Some(sibling.canonical_path.clone());
+    drop(app.rebind_source_control());
+    app.active_workspace = Some(key.canonical_path.clone());
+    drop(app.rebind_source_control());
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Long { cancellable: true }
+    );
+
+    assert!(!token.is_cancelled());
+    cancel(&mut app, &key);
+    assert!(token.is_cancelled());
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Cancelling
+    );
+    assert!(source_control(&app).busy(), "Git has not stopped yet");
+
+    let report = MutationReport::worker_failed(MutationOperation::Push, "stopped").cancelled();
+    source_control_mutated(&mut app, &key, push, Some(report), false);
+    assert!(!source_control(&app).busy());
+    assert_eq!(
+        source_control(&app)
+            .error
+            .as_ref()
+            .map(|problem| problem.headline.as_str()),
+        Some("Push cancelled.")
+    );
+    assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
 }
 
 #[test]
@@ -18304,8 +18377,12 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         Some("pre-commit hook failed: exit status 1")
     );
     assert_eq!(
-        source_control(&app).error.as_deref(),
-        Some("Couldn't commit.")
+        source_control(&app).error,
+        Some(sidebar::MutationProblem {
+            headline: "Couldn't commit.".into(),
+            cause: "pre-commit hook failed: exit status 1".into(),
+            output: None,
+        })
     );
 
     // Partial discard -> Warning with exact counts, raw per-path failure in details.
@@ -18340,7 +18417,10 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             .is_some_and(|details| details.contains("d.rs") && details.contains("os error 13"))
     );
     assert_eq!(
-        source_control(&app).error.as_deref(),
+        source_control(&app)
+            .error
+            .as_ref()
+            .map(|problem| problem.headline.as_str()),
         Some("Discarded 3 of 4 files.")
     );
 }

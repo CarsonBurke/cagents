@@ -2501,6 +2501,8 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     /// [`PrivateIndexes`]. Never set for an executor that runs Git
     /// elsewhere, whose checkouts this process cannot copy.
     indexes: Option<Arc<PrivateIndexes>>,
+    /// See [`RepositoryService::waits_for_hooks`].
+    waits_for_hooks: bool,
 }
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
@@ -2510,16 +2512,16 @@ const HISTORY_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd
 /// oversize object still reports its true size before being rejected.
 const BATCH_HEADER_SLACK: usize = 4096;
 
-/// Bytes of a failed Git command's standard error carried into the log. Room
+/// Characters of a failed Git command's output carried into the log. Room
 /// for Git's own `fatal:` line and the hint under it, far short of the
 /// megabytes a failing command is allowed to print.
-const LOG_STDERR_EXCERPT: usize = 512;
+const LOG_OUTPUT_EXCERPT: usize = 512;
 
 /// The failure for a Git command that ran and exited non-zero.
 ///
 /// Every caller that reads a non-zero exit as a real failure goes through here
 /// so that the argv behind it is recorded exactly once. Without that record,
-/// `git: process exited with status 128` on a banner is unattributable:
+/// `git: fatal: bad revision 'HEAD'` on a banner is unattributable:
 /// identifying which command of a repository load returned it needed a shim on
 /// `PATH`.
 #[doc(hidden)]
@@ -2542,14 +2544,16 @@ pub fn log_git_failure(command: &CommandSpec, failure: &ProcessFailure) {
         return;
     }
     let argv = argv_summary(command);
-    let excerpt =
-        String::from_utf8_lossy(&failure.stderr[..failure.stderr.len().min(LOG_STDERR_EXCERPT)]);
+    let mut excerpt = failure.output_lines().join("\n");
+    if let Some((end, _)) = excerpt.char_indices().nth(LOG_OUTPUT_EXCERPT) {
+        excerpt.truncate(end);
+    }
     tracing::warn!(
         argv = %argv,
         kind = ?failure.kind,
         status = ?failure.exit_code,
         signal = ?failure.signal,
-        stderr = %excerpt.trim_end(),
+        output = %excerpt,
         "git command failed"
     );
 }

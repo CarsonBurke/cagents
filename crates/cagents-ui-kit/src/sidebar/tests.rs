@@ -17447,7 +17447,11 @@ fn inspector_panels_split_out_their_title_and_controls() {
 fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
     let renderer = headless_renderer();
     let mut model = panel_model();
-    model.source_control.as_mut().unwrap().error = Some("Push was rejected".into());
+    model.source_control.as_mut().unwrap().error = Some(MutationProblem {
+        headline: "Push was rejected".into(),
+        cause: String::new(),
+        output: None,
+    });
     let state = panel_state(&model);
     let names = |panel: InspectorPanel<'_>| {
         let header = panel

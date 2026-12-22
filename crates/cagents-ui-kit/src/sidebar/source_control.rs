@@ -120,6 +120,7 @@ impl SourceControlModel {
             tracking: TrackingState::NoUpstream,
             remotes: Vec::new(),
             mutation: None,
+            mutation_wait: MutationWait::Brief,
             error: None,
             staged_count: 0,
             operation: None,
@@ -233,6 +234,7 @@ impl SourceControlModel {
             tracking: snapshot.status.tracking.clone(),
             remotes,
             mutation: None,
+            mutation_wait: MutationWait::Brief,
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
@@ -419,9 +421,21 @@ impl SourceControlModel {
 
     pub fn set_mutation(&mut self, mutation: Option<MutationKind>) {
         self.mutation = mutation;
+        self.mutation_wait = MutationWait::default();
     }
 
-    pub fn set_error(&mut self, error: Option<String>) {
+    pub fn set_mutation_wait(&mut self, wait: MutationWait) {
+        self.mutation_wait = wait;
+    }
+
+    /// Shows a mutation this model did not start, as the panel that started
+    /// it does.
+    pub fn resume_mutation(&mut self, running: Option<(MutationKind, MutationWait)>) {
+        self.mutation = running.map(|(kind, _)| kind);
+        self.mutation_wait = running.map(|(_, wait)| wait).unwrap_or_default();
+    }
+
+    pub fn set_error(&mut self, error: Option<MutationProblem>) {
         self.error = error;
     }
 
@@ -460,6 +474,7 @@ impl SourceControlModel {
             return;
         }
         next.mutation = self.mutation;
+        next.mutation_wait = self.mutation_wait;
         next.error = self.error.clone();
         next.commit_changes = self.commit_changes.clone();
         // The loading placeholder between two snapshots has not read `HEAD`
@@ -765,6 +780,22 @@ pub enum MutationOperation {
     Skip,
 }
 
+impl MutationOperation {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Stage => "Staging",
+            Self::MarkResolved => "Marking files resolved",
+            Self::Unstage => "Unstaging",
+            Self::Discard => "Discard",
+            Self::Commit => "Commit",
+            Self::Push => "Push",
+            Self::Abort(_) => "Abort",
+            Self::Continue(_) => "Continue",
+            Self::Skip => "Skip",
+        }
+    }
+}
+
 /// How far a source-control mutation got when it did not succeed cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutationReportOutcome {
@@ -786,6 +817,10 @@ pub enum MutationReportOutcome {
     CompletedUncertain,
     /// Git exited in a way that leaves whether anything changed unknown.
     Uncertain,
+    /// The user stopped it before it did anything.
+    Cancelled,
+    /// The user stopped it, and whether it had already finished is unknown.
+    CancelledUncertain,
 }
 
 /// Structured report returned when a source-control mutation does not succeed
@@ -796,23 +831,167 @@ pub struct MutationReport {
     pub outcome: MutationReportOutcome,
     /// Affected paths (such as `PartiallyApplied::paths` or `ConflictMarkers::paths`).
     pub paths: Vec<crate::repository::RepoPath>,
-    /// Component's own raw report for disclosure in notice details.
+    /// Why, in a few lines: what Git or a hook said, or this program's own
+    /// reason.
     pub cause: String,
+    /// Everything Git and its hooks printed, when `cause` leaves some out.
+    pub output: Option<String>,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
 }
 
+/// Why a mutation failed, as [`MutationReport`] gives it.
+struct Cause {
+    summary: String,
+    output: Option<String>,
+}
+
+/// How many lines, or failures, a summary gives before the rest are left to
+/// the whole output.
+const CAUSE_LINES: usize = 4;
+
+impl Cause {
+    fn said(reason: String) -> Self {
+        Self {
+            summary: reason,
+            output: None,
+        }
+    }
+
+    fn of(failure: &crate::repository::MutationFailure) -> Self {
+        match failure {
+            crate::repository::MutationFailure::Process(failure) => Self::of_process(failure),
+            other => Self::said(other.to_string()),
+        }
+    }
+
+    fn of_all(failures: &[crate::repository::MutationFailure]) -> Self {
+        if let [failure] = failures {
+            return Self::of(failure);
+        }
+        if failures.len() <= CAUSE_LINES {
+            return Self::said(join_mutation_failures(failures));
+        }
+        Self {
+            summary: format!(
+                "{}; and {} more",
+                join_mutation_failures(&failures[..CAUSE_LINES]),
+                failures.len() - CAUSE_LINES
+            ),
+            output: Some(
+                failures
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        }
+    }
+
+    /// The end of what Git and its hooks printed, which is where a hook says
+    /// what it refused, without the advice Git adds for a terminal.
+    fn of_process(failure: &crate::process::ProcessFailure) -> Self {
+        use crate::process::ProcessFailureKind;
+        let lines = failure.output_lines();
+        let mut summary: Vec<&str> = Vec::new();
+        match failure.kind {
+            ProcessFailureKind::Exit => {}
+            ProcessFailureKind::Cancelled => summary.push("It was cancelled."),
+            ProcessFailureKind::TimedOut => {
+                summary.push("Git was stopped because it took too long.");
+            }
+            _ => return Self::said(failure.to_string()),
+        }
+        let lead = summary.len();
+        if let Some(refusal) = push_refusal(&lines) {
+            summary.push(refusal);
+        }
+        let telling = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| {
+                !line.starts_with("hint:") && !line.starts_with("error: failed to push some refs")
+            })
+            // Git's own table of refs, which `push_refusal` reads.
+            .filter(|line| summary.len() == lead || line.starts_with("remote:"))
+            .collect::<Vec<_>>();
+        summary.extend(&telling[telling.len().saturating_sub(CAUSE_LINES)..]);
+        if summary.len() == lead {
+            summary.extend(lines.first().map(String::as_str));
+        }
+        if summary.is_empty() {
+            return Self::said(match failure.exit_code {
+                Some(code) => format!("Git exited with status {code} without saying why."),
+                None => failure.to_string(),
+            });
+        }
+        let shown = summary.len() - lead;
+        Self {
+            summary: summary.join("\n"),
+            output: (lines.len() > shown || telling.len() != lines.len()).then(|| lines.join("\n")),
+        }
+    }
+}
+
+/// Why the remote turned a push down, from the line `git push --porcelain`
+/// prints for the ref: `!`, the refspec, then `[rejected] (fetch first)`.
+fn push_refusal(lines: &[String]) -> Option<&str> {
+    let summary = lines
+        .iter()
+        .filter(|line| line.starts_with("! ") && line.contains(":refs/"))
+        .find_map(|line| line.find("[re").map(|at| &line[at..]))?;
+    if summary.ends_with("(fetch first)") || summary.ends_with("(non-fast-forward)") {
+        Some(
+            "The remote branch has commits this one doesn’t. Merge or rebase onto them, then push again.",
+        )
+    } else {
+        Some(summary)
+    }
+}
+
 impl MutationReport {
+    fn new(operation: MutationOperation, outcome: MutationReportOutcome, cause: Cause) -> Self {
+        Self {
+            operation,
+            outcome,
+            paths: Vec::new(),
+            cause: cause.summary,
+            output: cause.output,
+            conflict_markers: false,
+        }
+    }
+
+    /// The report of a mutation the user asked to cancel. One that failed
+    /// failed because of that; one that got further says so itself.
+    pub fn cancelled(mut self) -> Self {
+        let outcome = match self.outcome {
+            MutationReportOutcome::Failed => MutationReportOutcome::Cancelled,
+            MutationReportOutcome::Uncertain => MutationReportOutcome::CancelledUncertain,
+            _ => return self,
+        };
+        self.outcome = outcome;
+        self.cause.clear();
+        self.output = None;
+        self
+    }
+
+    /// What the panel says about this beneath the worktree's header.
+    pub fn problem(&self) -> MutationProblem {
+        MutationProblem {
+            headline: self.headline_for(None),
+            cause: self.cause.trim().to_owned(),
+            output: self.output.clone(),
+        }
+    }
+
     /// Builds a structured failure report when the background worker task
     /// failed before returning a Git outcome.
     pub fn worker_failed(operation: MutationOperation, error: impl std::fmt::Display) -> Self {
-        Self {
+        Self::new(
             operation,
-            outcome: MutationReportOutcome::Failed,
-            paths: Vec::new(),
-            cause: format!("Git worker failed: {error}"),
-            conflict_markers: false,
-        }
+            MutationReportOutcome::Failed,
+            Cause::said(format!("Git worker failed: {error}")),
+        )
     }
 
     /// Whether this report represents an outright failure (`NoticeSeverity::Error`)
@@ -932,6 +1111,18 @@ impl MutationReport {
                     }
                 }
             }
+            MutationReportOutcome::Cancelled => {
+                format!("{} cancelled{in_loc}.", self.operation.noun())
+            }
+            MutationReportOutcome::CancelledUncertain => match self.operation {
+                MutationOperation::Push => {
+                    format!("Push cancelled{in_loc}, but it may already have reached the remote.")
+                }
+                operation => format!(
+                    "{} cancelled{in_loc}, but part of it may have finished. Checking what Git holds now.",
+                    operation.noun()
+                ),
+            },
             MutationReportOutcome::CompletedUncertain => match self.operation {
                 MutationOperation::Push => format!(
                     "Push completed{in_loc}, but its published commit couldn't be confirmed. Checking what Git holds now."
@@ -1060,11 +1251,8 @@ pub fn mutation_report(
                 }
             };
             Some(MutationReport {
-                operation,
-                outcome,
                 paths: deduped_paths,
-                cause: join_mutation_failures(&failures),
-                conflict_markers: false,
+                ..MutationReport::new(operation, outcome, Cause::of_all(&failures))
             })
         }
         Ok(MutationOutcome::NotApplied { failure }) => {
@@ -1074,27 +1262,25 @@ pub fn mutation_report(
                 _ => (Vec::new(), false),
             };
             Some(MutationReport {
-                operation,
-                outcome: MutationReportOutcome::Failed,
                 paths,
-                cause: failure.to_string(),
                 conflict_markers,
+                ..MutationReport::new(
+                    operation,
+                    MutationReportOutcome::Failed,
+                    Cause::of(&failure),
+                )
             })
         }
-        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
+        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport::new(
             operation,
-            outcome: MutationReportOutcome::Uncertain,
-            paths: Vec::new(),
-            cause: failure.to_string(),
-            conflict_markers: false,
-        }),
-        Err(error) => Some(MutationReport {
+            MutationReportOutcome::Uncertain,
+            Cause::of(&failure),
+        )),
+        Err(error) => Some(MutationReport::new(
             operation,
-            outcome: MutationReportOutcome::Failed,
-            paths: Vec::new(),
-            cause: error,
-            conflict_markers: false,
-        }),
+            MutationReportOutcome::Failed,
+            Cause::said(error),
+        )),
     }
 }
 
@@ -1107,45 +1293,37 @@ pub fn commit_report(
     match outcome {
         Ok(CommitOutcome::Created { warnings, .. }) if warnings.is_empty() => (None, true),
         Ok(CommitOutcome::Created { warnings, .. }) => (
-            Some(MutationReport {
-                operation: MutationOperation::Commit,
-                outcome: MutationReportOutcome::SucceededWithWarnings {
+            Some(MutationReport::new(
+                MutationOperation::Commit,
+                MutationReportOutcome::SucceededWithWarnings {
                     warnings: warnings.len(),
                 },
-                paths: Vec::new(),
-                cause: join_mutation_failures(&warnings),
-                conflict_markers: false,
-            }),
+                Cause::of_all(&warnings),
+            )),
             true,
         ),
         Ok(CommitOutcome::NotCreated { failure }) => (
-            Some(MutationReport {
-                operation: MutationOperation::Commit,
-                outcome: MutationReportOutcome::Failed,
-                paths: Vec::new(),
-                cause: failure.to_string(),
-                conflict_markers: false,
-            }),
+            Some(MutationReport::new(
+                MutationOperation::Commit,
+                MutationReportOutcome::Failed,
+                Cause::of(&failure),
+            )),
             false,
         ),
         Ok(CommitOutcome::OutcomeUnknown { failure }) => (
-            Some(MutationReport {
-                operation: MutationOperation::Commit,
-                outcome: MutationReportOutcome::Uncertain,
-                paths: Vec::new(),
-                cause: failure.to_string(),
-                conflict_markers: false,
-            }),
+            Some(MutationReport::new(
+                MutationOperation::Commit,
+                MutationReportOutcome::Uncertain,
+                Cause::of(&failure),
+            )),
             false,
         ),
         Err(error) => (
-            Some(MutationReport {
-                operation: MutationOperation::Commit,
-                outcome: MutationReportOutcome::Failed,
-                paths: Vec::new(),
-                cause: error,
-                conflict_markers: false,
-            }),
+            Some(MutationReport::new(
+                MutationOperation::Commit,
+                MutationReportOutcome::Failed,
+                Cause::said(error),
+            )),
             false,
         ),
     }
@@ -1158,36 +1336,28 @@ pub fn push_report(
     use crate::repository::{MutationFailure, PushOutcome};
     match outcome {
         Ok(PushOutcome::Pushed { .. }) => None,
-        Ok(PushOutcome::NotPushed { failure }) => Some(MutationReport {
-            operation: MutationOperation::Push,
-            outcome: MutationReportOutcome::Failed,
-            paths: Vec::new(),
-            cause: failure.to_string(),
-            conflict_markers: false,
-        }),
+        Ok(PushOutcome::NotPushed { failure }) => Some(MutationReport::new(
+            MutationOperation::Push,
+            MutationReportOutcome::Failed,
+            Cause::of(&failure),
+        )),
         Ok(PushOutcome::OutcomeUnknown {
             failure: MutationFailure::Reconciliation { reason },
-        }) => Some(MutationReport {
-            operation: MutationOperation::Push,
-            outcome: MutationReportOutcome::CompletedUncertain,
-            paths: Vec::new(),
-            cause: reason,
-            conflict_markers: false,
-        }),
-        Ok(PushOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
-            operation: MutationOperation::Push,
-            outcome: MutationReportOutcome::Uncertain,
-            paths: Vec::new(),
-            cause: failure.to_string(),
-            conflict_markers: false,
-        }),
-        Err(error) => Some(MutationReport {
-            operation: MutationOperation::Push,
-            outcome: MutationReportOutcome::Failed,
-            paths: Vec::new(),
-            cause: error,
-            conflict_markers: false,
-        }),
+        }) => Some(MutationReport::new(
+            MutationOperation::Push,
+            MutationReportOutcome::CompletedUncertain,
+            Cause::said(reason),
+        )),
+        Ok(PushOutcome::OutcomeUnknown { failure }) => Some(MutationReport::new(
+            MutationOperation::Push,
+            MutationReportOutcome::Uncertain,
+            Cause::of(&failure),
+        )),
+        Err(error) => Some(MutationReport::new(
+            MutationOperation::Push,
+            MutationReportOutcome::Failed,
+            Cause::said(error),
+        )),
     }
 }
 
@@ -1257,6 +1427,99 @@ mod report_tests {
                 Ok(MutationOutcome::Applied { paths: Vec::new() })
             ),
             None
+        );
+    }
+
+    fn exited(stdout: &str, stderr: &str) -> MutationFailure {
+        MutationFailure::Process(crate::process::ProcessFailure {
+            kind: crate::process::ProcessFailureKind::Exit,
+            program: "git".into(),
+            exit_code: Some(1),
+            signal: None,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            message: "process exited with status 1".into(),
+            started: true,
+        })
+    }
+
+    fn failed_commit(stderr: &str) -> MutationReport {
+        commit_report(Ok(CommitOutcome::NotCreated {
+            failure: exited("", stderr),
+        }))
+        .0
+        .unwrap()
+    }
+
+    #[test]
+    fn a_failed_commit_says_what_its_hook_said() {
+        let short = failed_commit("lint: src/main.rs:12 unused variable x\npre-commit: 1 error\n");
+        assert_eq!(
+            short.cause,
+            "lint: src/main.rs:12 unused variable x\npre-commit: 1 error"
+        );
+        assert_eq!(short.output, None, "all of it is already shown");
+
+        let long = failed_commit("running\none\ntwo\nthree\nfour\nfive\n");
+        assert_eq!(long.cause, "two\nthree\nfour\nfive");
+        assert_eq!(
+            long.output.as_deref(),
+            Some("running\none\ntwo\nthree\nfour\nfive")
+        );
+
+        assert_eq!(
+            failed_commit("").cause,
+            "Git exited with status 1 without saying why."
+        );
+    }
+
+    #[test]
+    fn a_failed_push_says_why_the_remote_or_a_hook_refused_it() {
+        let push = |stdout, stderr| {
+            push_report(Ok(PushOutcome::NotPushed {
+                failure: exited(stdout, stderr),
+            }))
+            .unwrap()
+        };
+        let behind = push(
+            "To https://example.invalid/a.git\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n",
+            "error: failed to push some refs to 'https://example.invalid/a.git'\nhint: Updates were rejected\n",
+        );
+        assert!(behind.cause.starts_with("The remote branch has commits"));
+        assert!(!behind.cause.contains('\n'), "{}", behind.cause);
+        assert!(behind.output.unwrap().contains("hint: Updates"));
+
+        let protected = push(
+            "!\trefs/heads/main:refs/heads/main\t[remote rejected] (protected branch hook declined)\nDone\n",
+            "remote: error: GH006: Protected branch update failed\nerror: failed to push some refs to 'x'\n",
+        );
+        assert_eq!(
+            protected.cause,
+            "[remote rejected] (protected branch hook declined)\nremote: error: GH006: Protected branch update failed"
+        );
+
+        let hook = push(
+            "3 tests failed\n",
+            "error: failed to push some refs to 'x'\n",
+        );
+        assert_eq!(hook.cause, "3 tests failed");
+    }
+
+    #[test]
+    fn a_cancelled_mutation_is_not_reported_as_a_failure() {
+        let commit = failed_commit("half a test run\n").cancelled();
+        assert!(!commit.is_error());
+        assert_eq!(commit.headline_for(None), "Commit cancelled.");
+        assert!(commit.cause.is_empty() && commit.output.is_none());
+
+        let push = push_report(Ok(PushOutcome::OutcomeUnknown {
+            failure: exited("", ""),
+        }))
+        .unwrap()
+        .cancelled();
+        assert_eq!(
+            push.headline_for(None),
+            "Push cancelled, but it may already have reached the remote."
         );
     }
 

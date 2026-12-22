@@ -1425,9 +1425,7 @@ impl GitHubError {
     /// it is shown, and kept in what the daemon sends its windows.
     pub fn reported_detail(&self) -> String {
         match self {
-            Self::Process(failure) => {
-                crate::github_failure::without_credentials(&failure.reported_detail())
-            }
+            Self::Process(failure) => failure.reported_detail(),
             other => other.to_string(),
         }
     }

@@ -90,6 +90,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             git: git.into(),
             executor,
             indexes: None,
+            waits_for_hooks: false,
+        }
+    }
+
+    /// Lets a commit, push or continued operation run for as long as its
+    /// hooks or the remote take, rather than stopping it at the usual limit.
+    /// Only for a caller whose user can cancel it.
+    pub fn waits_for_hooks(self) -> Self {
+        Self {
+            waits_for_hooks: true,
+            ..self
         }
     }
 
@@ -2344,7 +2355,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // tracking configuration land in the form Git expects to read back.
         // Force is never offered.
         arguments.push(push_refspec(&request.branch, destination).into());
-        self.git_mutation(&request.worktree, arguments)
+        self.running_hooks(self.git_mutation(&request.worktree, arguments))
     }
 
     /// Pushes one branch, reconciling an uncertain outcome against the remote.
@@ -3290,6 +3301,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         S: Into<OsString>,
     {
         self.git_base(repository, true).args(arguments)
+    }
+
+    /// `command`, a mutation that runs the repository's hooks. They may print
+    /// any amount without failing it, and take as long as
+    /// [`Self::waits_for_hooks`] allows.
+    #[doc(hidden)]
+    pub fn running_hooks(&self, command: CommandSpec) -> CommandSpec {
+        let command = command.keep_output_ends();
+        if self.waits_for_hooks {
+            command.without_timeout()
+        } else {
+            command
+        }
     }
 
     /// `--literal-pathspecs` is placed before `-C` because Git only accepts

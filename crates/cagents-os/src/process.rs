@@ -6,6 +6,7 @@ pub mod identity;
 mod image;
 #[cfg(target_os = "macos")]
 pub mod inspect;
+mod output;
 mod poll;
 pub mod stat;
 #[cfg(target_os = "macos")]
@@ -342,6 +343,7 @@ pub struct CommandSpec {
     pub timeout: Option<Duration>,
     pub stdout_limit: usize,
     pub stderr_limit: usize,
+    keeps_output_ends: bool,
     // Borrowed only during execute; the journal holds a scoped SH lock. The
     // child opens its independent SH description after fork and retains it across exec.
     pub inherited_lease: Option<i32>,
@@ -363,6 +365,7 @@ impl CommandSpec {
             timeout: Some(DEFAULT_COMMAND_TIMEOUT),
             stdout_limit: DEFAULT_STDOUT_LIMIT,
             stderr_limit: DEFAULT_STDERR_LIMIT,
+            keeps_output_ends: false,
             inherited_lease: None,
             inherited_files: Vec::new(),
             held_directory: None,
@@ -423,6 +426,21 @@ impl CommandSpec {
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    /// Lets the command run for as long as it takes. For one a person can
+    /// cancel, such as a commit whose hooks run a test suite.
+    pub fn without_timeout(mut self) -> Self {
+        self.timeout = None;
+        self
+    }
+
+    /// Keeps only the start and end of long output, instead of stopping a
+    /// command that prints more than its limit. For one whose output is read
+    /// by a person and only when it fails, such as a commit's hooks.
+    pub fn keep_output_ends(mut self) -> Self {
+        self.keeps_output_ends = true;
+        self.output_limits(FAILURE_EXCERPT_LIMIT, FAILURE_EXCERPT_LIMIT)
     }
 
     pub fn output_limits(mut self, stdout_limit: usize, stderr_limit: usize) -> Self {
@@ -647,7 +665,9 @@ impl fmt::Display for ProcessFailure {
         if self.kind == ProcessFailureKind::Refused {
             return formatter.write_str(&self.message);
         }
-        write!(formatter, "{}: {}", self.program.display(), self.message)
+        let reason = self.exit_reason();
+        let reason = reason.as_deref().unwrap_or(&self.message);
+        write!(formatter, "{}: {reason}", self.program.display())
     }
 }
 
@@ -666,10 +686,8 @@ impl ProcessFailure {
     /// A status code alone is not something anyone can act on, and everything
     /// that is — a GraphQL error naming the repository `gh` could not resolve,
     /// a missing scope, a rate limit, `fatal: not a git repository` — the
-    /// process writes here, where [`Display`](fmt::Display) then replaces it
-    /// with `{program}: {message}`. `None` means the process said nothing at
-    /// all, which is the only case in which the exit status is the best there
-    /// is.
+    /// process writes here. `None` means the process said nothing at all,
+    /// which is the only case in which the exit status is the best there is.
     ///
     /// One line, because a process's stderr is regularly several: `gh`'s
     /// unauthenticated message alone is two sentences, and pasting a paragraph
@@ -702,10 +720,13 @@ impl ProcessFailure {
     /// it.
     ///
     /// [`ProcessFailureKind::Exit`] is the one kind whose own `message` says
-    /// nothing: `Display` renders it as `{program}: process exited with status
-    /// 4`, a number standing in for the two sentences `gh` wrote about
-    /// how to log in, or for `fatal: not a git repository`. So it is the one
-    /// kind whose stderr is preferred, and only when there is some.
+    /// nothing: `process exited with status 4` is a number standing in for
+    /// the two sentences `gh` wrote about how to log in, or for `fatal: not a
+    /// git repository`. So it is the one kind whose stderr is preferred, and
+    /// only when there is some. [`Display`](fmt::Display) prefers it too,
+    /// after the program's name.
+    ///
+    /// Never quotes a credential, such as one in a remote's address.
     ///
     /// Every other kind is named by this program rather than by the process: a
     /// timeout, a cancellation, a spawn that never happened, an output limit,
@@ -722,10 +743,27 @@ impl ProcessFailure {
     /// this very rule; one helper holding the whole rule is what stops the two
     /// from drifting apart again.
     pub fn reported_detail(&self) -> String {
+        self.exit_reason().unwrap_or_else(|| self.to_string())
+    }
+
+    /// The line of stderr that explains an exit, fit to be shown.
+    fn exit_reason(&self) -> Option<String> {
         if self.kind != ProcessFailureKind::Exit {
-            return self.to_string();
+            return None;
         }
-        self.stderr_line().unwrap_or_else(|| self.to_string())
+        let line = output::readable(&self.stderr).next()?;
+        Some(output::bounded(line, FAILURE_DETAIL_LIMIT))
+    }
+
+    /// Everything the process printed that is kept, stdout then stderr, as
+    /// lines a person can read: no credentials, escape sequences or
+    /// overwritten progress. Bounded, keeping the start and more of the end.
+    pub fn output_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = output::readable(&self.stdout)
+            .chain(output::readable(&self.stderr))
+            .collect();
+        output::shorten(&mut lines);
+        lines
     }
 }
 
@@ -1257,6 +1295,31 @@ mod tests {
             "gh: process was terminated by signal 9"
         );
         assert_eq!(failure(None, None), "gh: process exited unsuccessfully");
+    }
+
+    #[test]
+    fn a_failed_exit_is_described_by_what_the_process_said() {
+        let failure = ProcessOutput {
+            exit_code: Some(128),
+            signal: None,
+            success: false,
+            stdout: b"progress\n".to_vec(),
+            stderr: b"\nfatal: unable to access 'https://me:secret@example.invalid/a.git/'\n"
+                .to_vec(),
+        }
+        .require_success(Path::new("git"))
+        .unwrap_err();
+        let said = "fatal: unable to access 'https://[redacted]@example.invalid/a.git/'";
+        assert_eq!(failure.to_string(), format!("git: {said}"));
+        assert_eq!(failure.reported_detail(), said);
+        assert_eq!(failure.output_lines(), ["progress", said]);
+        // Every other kind is this program's to describe.
+        let timed_out = ProcessFailure {
+            kind: ProcessFailureKind::TimedOut,
+            message: "operation timed out after 2s".into(),
+            ..failure
+        };
+        assert_eq!(timed_out.to_string(), "git: operation timed out after 2s");
     }
 
     #[test]
