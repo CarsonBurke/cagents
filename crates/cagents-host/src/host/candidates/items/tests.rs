@@ -56,7 +56,6 @@ impl Desk {
             project: self.project.clone(),
             key: ItemKey::Branch(name.into()),
             pull_request: None,
-            worktree: None,
         }
     }
 
@@ -113,21 +112,13 @@ impl Desk {
         })
     }
 
-    /// The board learns that each of `worktrees` is on its branch, and that
-    /// each pull request was opened from its branch and worked on until then.
-    fn learn(&self, worktrees: &[(&str, &str)], opened: &[(&str, u32, u64)]) {
-        let branch = |name: &str| format!("branch:{name}");
-        let mut names = Names::default();
-        for (worktree, name) in worktrees {
-            names
-                .branches
-                .insert(format!("worktree:{worktree}"), branch(name));
-        }
+    /// GitHub answers that each pull request was opened from its branch and
+    /// was open until then.
+    fn learn(&self, opened: &[(&str, u32, u64)]) {
+        let mut from = OpenedFrom::new();
         for (name, number, until_unix_ms) in opened {
             let key = PullRequestKey::from_url(&url(*number)).unwrap();
-            names
-                .pull_requests
-                .entry(branch(name))
+            from.entry(format!("branch:{name}"))
                 .or_default()
                 .push(Opened {
                     canonical: key.canonical(),
@@ -135,7 +126,7 @@ impl Desk {
                 });
         }
         self.candidates()
-            .tie_items(&self.host, &self.project, || Some(names))
+            .tie_items(&self.host, &self.project, || from)
             .unwrap();
     }
 
@@ -175,6 +166,7 @@ fn comment(item: &ItemRef, id: Uuid, text: &str) -> ItemRequest {
         id,
         text: text.into(),
         place: None,
+        head: None,
     }
 }
 
@@ -184,14 +176,13 @@ fn a_comment_follows_its_branch_into_a_pull_request_and_outlives_the_branch() {
     desk.comment(&desk.branch("fix"), "Before");
     let opened = desk.pull_request(7);
     assert_eq!(desk.comments(&opened), ["Before"]);
-    desk.learn(&[], &[("fix", 7, u64::MAX)]);
+    desk.learn(&[("fix", 7, u64::MAX)]);
     desk.comment(&opened, "After");
 
     let other_project = ItemRef {
         project: "/other/.git".into(),
         key: ItemKey::Worktree("/other/tree".into()),
         pull_request: Some("https://GitHub.com/Me/Repo/pull/7/".into()),
-        worktree: None,
     };
     let no_project = ItemRef {
         project: PathBuf::new(),
@@ -218,7 +209,7 @@ fn a_comment_stays_with_its_branch_whatever_becomes_of_its_pull_request() {
         let comments: Vec<_> = record
             .comments
             .into_iter()
-            .map(|comment| (comment.text, comment.earlier_pull_request))
+            .map(|comment| (comment.text, comment.pull_request))
             .collect();
         (comments, record.seen)
     };
@@ -230,13 +221,17 @@ fn a_comment_stays_with_its_branch_whatever_becomes_of_its_pull_request() {
     desk.comment(&again, "Second");
 
     let second = desk.pull_request(8);
-    desk.learn(&[], &[("fix", 7, 1), ("fix", 8, u64::MAX)]);
+    desk.learn(&[("fix", 7, 1), ("fix", 8, u64::MAX)]);
     let look = desk.look(&second, NEXT_HEAD);
     desk.comment(&second, "Third");
     assert_eq!(
         shown(&second),
         (
-            vec![of("First", Some(7)), of("Second", None), of("Third", None)],
+            vec![
+                of("First", Some(7)),
+                of("Second", Some(8)),
+                of("Third", Some(8))
+            ],
             Some(look.clone())
         )
     );
@@ -247,62 +242,56 @@ fn a_comment_stays_with_its_branch_whatever_becomes_of_its_pull_request() {
     };
     assert_eq!(
         shown(&elsewhere).0,
-        [of("Second", None), of("Third", None)],
+        [of("Second", Some(8)), of("Third", Some(8))],
         "the second one's are known by it"
     );
 }
 
-/// The branch and the pull request a comment is about are settled when the
-/// board learns of them, whether or not anyone wrote to the item since.
+/// A worktree can be used for other work next, so what was left on it goes to
+/// no branch it gets later. It is still listed.
 #[test]
-fn what_was_done_with_a_worktree_stays_with_the_branch_it_gets() {
+fn what_was_done_with_a_worktree_stays_with_it() {
     let desk = Desk::new();
-    let tree = "/worktrees/tree";
     let detached = ItemRef {
-        key: ItemKey::Worktree(tree.into()),
+        key: ItemKey::Worktree("/worktrees/tree".into()),
         ..desk.branch("fix")
     };
-    let id = desk.comment(&detached, "Early");
-    let look = desk.look(&detached, HEAD);
-    let on = |name: &str| ItemRef {
-        worktree: Some(tree.into()),
-        ..desk.branch(name)
+    let id = Uuid::new_v4();
+    let request = ItemRequest::Comment {
+        item: detached.clone(),
+        id,
+        text: "Early".into(),
+        place: None,
+        head: Some(HEAD.into()),
     };
-    let shown = |item: &ItemRef| (desk.comments(item), desk.record(item).seen);
-    let early = (vec!["Early".to_owned()], Some(look));
-    assert_eq!(shown(&on("fix")), early);
-
-    desk.learn(&[(tree, "fix")], &[]);
-    let revision = desk.revision();
-    desk.learn(&[(tree, "fix")], &[]);
-    assert_eq!(desk.revision(), revision, "nothing is left to settle");
-    // Another branch in that worktree is other work, as is no branch.
-    desk.learn(&[(tree, "other")], &[]);
-    for other in [&on("other"), &detached] {
-        assert_eq!(shown(other), Default::default());
-    }
-    assert_eq!(shown(&desk.branch("fix")), early);
-
-    // A request from before that still counts.
-    let again = desk.ask(comment(&detached, id, "Early")).unwrap();
-    assert_eq!(again, ItemRecord::default());
-    assert_eq!(shown(&desk.branch("fix")), early);
-    desk.remove(&detached, id, 0).unwrap();
-    assert!(desk.comments(&desk.branch("fix")).is_empty());
+    let kept = desk.ask(request).unwrap().comments.remove(0);
+    assert_eq!(kept.head.as_deref(), Some(HEAD), "what it held then");
+    desk.learn(&[("fix", 7, u64::MAX)]);
+    assert!(desk.comments(&desk.pull_request(7)).is_empty());
+    assert_eq!(desk.commented(), [(detached, vec!["Early".to_owned()])]);
 }
 
+/// Two pull requests can come from branches of the same name, one of them in
+/// a fork, and a finished one's branch can go on to other work.
 #[test]
-fn a_later_look_at_a_branch_outlasts_one_at_its_worktree() {
+fn a_pull_request_named_by_itself_has_only_its_own() {
     let desk = Desk::new();
-    let detached = ItemRef {
-        key: ItemKey::Worktree("/tree".into()),
-        ..desk.branch("fix")
-    };
-    desk.look_at(&detached, HEAD, Some(5));
-    let look = desk.look_at(&desk.branch("fix"), NEXT_HEAD, Some(6));
-    desk.learn(&[("/tree", "fix")], &[]);
-    assert_eq!(desk.record(&desk.branch("fix")).seen, Some(look));
-    assert_eq!(desk.record(&detached).seen, None);
+    let page = |number| ItemRef::of_pull_request(url(number), "fix");
+    desk.comment(&page(12), "Theirs");
+    desk.comment(&desk.pull_request(13), "Mine");
+    desk.comment(&desk.branch("fix"), "Next");
+    desk.look(&page(12), HEAD);
+
+    assert_eq!(desk.comments(&page(12)), ["Theirs"]);
+    assert_eq!(desk.comments(&page(13)), ["Mine"]);
+    assert_eq!(desk.record(&page(13)).seen, None);
+    assert_eq!(desk.comments(&desk.pull_request(13)), ["Mine", "Next"]);
+    // The board shows what was left on the page.
+    assert!(desk.record(&desk.pull_request(12)).seen.is_some());
+    assert!(
+        desk.comments(&desk.pull_request(12))
+            .contains(&"Theirs".to_owned())
+    );
 }
 
 /// Of the pull requests one branch name had, a comment is about the first
@@ -313,15 +302,12 @@ fn a_comment_is_about_the_pull_request_its_branch_got_next() {
     desk.comment(&desk.branch("fix"), "Why?");
     let at = desk.record(&desk.branch("fix")).comments[0].at_unix_ms;
     // Finished before it, or not known to be open after it.
-    desk.learn(&[], &[("fix", 6, at - 1), ("fix", 7, at)]);
-    desk.learn(&[], &[("other", 5, u64::MAX)]);
+    desk.learn(&[("fix", 6, at - 1), ("fix", 7, at)]);
+    desk.learn(&[("other", 5, u64::MAX)]);
     assert_eq!(desk.commented()[0].0.pull_request, None);
 
     // The seventh merged and its branch went to other work since.
-    desk.learn(
-        &[],
-        &[("fix", 6, at - 1), ("fix", 7, at + 1), ("fix", 8, u64::MAX)],
-    );
+    desk.learn(&[("fix", 6, at - 1), ("fix", 7, at + 1), ("fix", 8, u64::MAX)]);
     let elsewhere = |number| ItemRef {
         project: "/other/.git".into(),
         ..desk.pull_request(number)
@@ -329,9 +315,9 @@ fn a_comment_is_about_the_pull_request_its_branch_got_next() {
     assert_eq!(desk.comments(&elsewhere(7)), ["Why?"]);
     assert!(desk.comments(&elsewhere(8)).is_empty());
     let shown = desk.record(&desk.pull_request(8)).comments;
-    assert_eq!(shown[0].earlier_pull_request, Some(url(7)));
+    assert_eq!(shown[0].pull_request, Some(url(7)));
     // What is settled stays.
-    desk.learn(&[], &[("fix", 8, u64::MAX)]);
+    desk.learn(&[("fix", 8, u64::MAX)]);
     assert_eq!(desk.comments(&elsewhere(7)), ["Why?"]);
 }
 
@@ -462,10 +448,9 @@ fn a_given_comment_waits_again_only_once_it_says_something_new() {
     assert_eq!(desk.comments(&item), ["Two, but"]);
 }
 
-/// A place that can't be read, as after a downgrade or damage, costs only
-/// itself.
+/// What can't be read, as after a downgrade or damage, costs only itself.
 #[test]
-fn a_comment_whose_place_cant_be_read_still_says_what_it_says() {
+fn a_damaged_comment_leaves_the_others_and_what_it_says() {
     let desk = Desk::new();
     let item = desk.branch("fix");
     desk.comment(&item, "One");
@@ -483,6 +468,14 @@ fn a_comment_whose_place_cant_be_read_still_says_what_it_says() {
     assert_eq!(comments[0].place, Some(Place::Other));
     assert_eq!(comments[1].place, None);
     assert_eq!(desk.commented()[0].1, ["One", "Two"]);
+
+    desk.candidates()
+        .store()
+        .connection()
+        .execute("UPDATE item_comments SET id='?' WHERE text='One'", [])
+        .unwrap();
+    assert_eq!(desk.comments(&item), ["Two"]);
+    assert_eq!(desk.commented()[0].1, ["Two"]);
 }
 
 #[test]
@@ -613,6 +606,7 @@ fn a_comment_keeps_its_place_and_a_bounded_quote() {
             id: Uuid::new_v4(),
             text: "Why?".into(),
             place: Some(place),
+            head: Some(HEAD.into()),
         })
     };
     let long = format!("x\0{}", "é".repeat(MAX_QUOTE_BYTES));
@@ -736,7 +730,6 @@ fn only_the_person_writes() {
         project: worktree,
         key: ItemKey::Branch("fix".into()),
         pull_request: None,
-        worktree: None,
     };
     let id = Uuid::new_v4();
     let writes = [

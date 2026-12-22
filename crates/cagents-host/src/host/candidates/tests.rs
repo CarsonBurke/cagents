@@ -331,7 +331,6 @@ fn board_item() -> ItemRef {
         project: "/repo/.git".into(),
         key: crate::work::ItemKey::Branch("fix".into()),
         pull_request: None,
-        worktree: None,
     }
 }
 

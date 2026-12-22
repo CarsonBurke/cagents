@@ -1,24 +1,20 @@
-//! Tells the candidate store which branch a worktree is on and which pull
-//! requests a branch went into, so that what the person left on either stays
-//! with that work once the worktree is used for another branch, or the
-//! branch's name for other work.
+//! Tells the candidate store which pull requests each branch went into, so
+//! that a comment on a branch stays with that work once the branch's name is
+//! used for something else.
 
-use super::{Handle, forge, scan};
+use super::{Handle, forge};
 use crate::{
     github::PullRequest,
     github_identity::PullRequestKey,
-    host::candidates::items::{Names, Opened},
+    host::candidates::items::{Opened, OpenedFrom},
     work::{Forge, ItemKey},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 
 impl Handle {
-    /// Files what the person left in `project` under the names its work has by
-    /// now. Holds no lock of this service while the candidate store works.
-    pub(in crate::host) fn tie_items(&self, project: &Path) {
+    /// Files the comments on branches of `project` under their pull requests.
+    /// Holds no lock of this service while the candidate store works.
+    pub(super) fn tie_items(&self, project: &Path) {
         let Some(host) = self.0.host.upgrade() else {
             return;
         };
@@ -26,55 +22,32 @@ impl Handle {
             return;
         };
         let tied = candidates.tie_items(&host, project, || {
-            let shared = self.shared();
-            let tracked = shared.projects.get(project)?;
-            let (local, forge, snapshot) = (
-                tracked.local.clone(),
-                tracked.forge.clone(),
-                tracked.snapshot.clone(),
-            );
-            drop(shared);
-            Some(names(local.as_deref(), &forge, snapshot.as_deref()))
+            let known = self
+                .shared()
+                .projects
+                .get(project)
+                .and_then(|tracked| Some((tracked.forge.clone(), tracked.snapshot.clone()?)));
+            known.map_or_else(OpenedFrom::new, |(forge, snapshot)| {
+                opened_from(&forge, &snapshot)
+            })
         });
         if let Err(error) = tied {
-            // The next scan or poll tries again.
-            tracing::warn!(%error, "comments could not be filed under their branch");
+            // The next poll tries again.
+            tracing::warn!(%error, "comments could not be filed under their pull request");
         }
     }
 }
 
-fn names(local: Option<&scan::Local>, forge: &Forge, snapshot: Option<&forge::Snapshot>) -> Names {
-    let checked_out: Vec<_> = local
+fn opened_from(forge: &Forge, snapshot: &forge::Snapshot) -> OpenedFrom {
+    let heads: BTreeSet<&str> = snapshot
+        .pull_requests
         .iter()
-        .flat_map(|local| &local.worktrees)
-        .filter_map(|worktree| Some((&worktree.path, worktree.branch.as_ref()?)))
+        .chain(snapshot.others.values())
+        .map(|pull_request| pull_request.head_ref_name.as_str())
         .collect();
-    let mut checkouts: BTreeMap<_, u32> = BTreeMap::new();
-    for (_, branch) in &checked_out {
-        *checkouts.entry(*branch).or_default() += 1;
-    }
-    let branches = checked_out
+    heads
         .into_iter()
-        // Two worktrees with one branch are two items, and only one of them
-        // is named by it.
-        .filter(|(_, branch)| checkouts[*branch] == 1)
-        .map(|(path, branch)| {
-            (
-                ItemKey::Worktree(path.clone()).storage_key(),
-                ItemKey::Branch(branch.clone()).storage_key(),
-            )
-        })
-        .collect();
-
-    let mut pull_requests = BTreeMap::new();
-    if let Some(snapshot) = snapshot {
-        let heads: BTreeSet<&str> = snapshot
-            .pull_requests
-            .iter()
-            .chain(snapshot.others.values())
-            .map(|pull_request| pull_request.head_ref_name.as_str())
-            .collect();
-        for head in heads {
+        .map(|head| {
             let mut from_it: Vec<_> = snapshot.from_branch(head).collect();
             from_it.sort_by_key(|pull_request| pull_request.number);
             let opened = from_it
@@ -88,13 +61,9 @@ fn names(local: Option<&scan::Local>, forge: &Forge, snapshot: Option<&forge::Sn
                     })
                 })
                 .collect();
-            pull_requests.insert(ItemKey::Branch(head.to_owned()).storage_key(), opened);
-        }
-    }
-    Names {
-        branches,
-        pull_requests,
-    }
+            (ItemKey::Branch(head.to_owned()).storage_key(), opened)
+        })
+        .collect()
 }
 
 /// When `pull_request` was finished, or last known not to be. `None` when

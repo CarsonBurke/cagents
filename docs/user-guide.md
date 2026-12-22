@@ -665,11 +665,9 @@ cagents work comments edit 3f2a "Say why here" # by the start of its ID, as list
 cagents work comments remove 3f2a
 ```
 
-A comment stays with its work: with the branch a worktree gets, with the pull
-request that branch gets, and after both are finished and off the board. It
-leaves this list once you send it to an agent, and waits again if you change it
-after that. Agents
-can read your comments, and only you can write them.
+A comment on a branch goes with it into its pull request, and stays listed after
+both are finished and off the board. One on a worktree without a branch stays
+with that worktree. Agents can read your comments, and only you can write them.
 
 ### Worktrees
 

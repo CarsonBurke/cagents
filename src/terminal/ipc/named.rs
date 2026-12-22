@@ -1727,11 +1727,11 @@ mod tests {
                     project: "/repo/.git".into(),
                     key: ItemKey::Branch("fix/quota".into()),
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
-                    worktree: Some("/worktrees/quota".into()),
                 },
                 id,
                 text: text.into(),
                 place: Some(place.clone()),
+                head: Some(head.into()),
             },
         };
         let reply = CandidateItemsReply(vec![ItemRecord {
@@ -1747,7 +1747,8 @@ mod tests {
                     text: text.into(),
                     revision: 0,
                     place: Some(place),
-                    earlier_pull_request: None,
+                    head: Some(head.into()),
+                    pull_request: Some("https://github.com/owner/repo/pull/7".into()),
                     given: None,
                 },
                 Comment {
@@ -1763,7 +1764,8 @@ mod tests {
                             down: 30,
                         }),
                     }),
-                    earlier_pull_request: Some("https://github.com/owner/repo/pull/6".into()),
+                    head: None,
+                    pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                     given: Some(Given {
                         revision: 0,
                         at_unix_ms: 4_000,
