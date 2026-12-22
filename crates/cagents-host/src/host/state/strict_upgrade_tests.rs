@@ -226,7 +226,8 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
                 crate::terminal_ipc::TerminalCloseResult::Closed
             );
             assert!(!owner.root.is_current());
-            store.remove().unwrap();
+            // One held original leaves nothing for a later start to restore.
+            assert!(store.load().unwrap().is_none());
             continue;
         }
         restore_upgrade(&successor).unwrap();
