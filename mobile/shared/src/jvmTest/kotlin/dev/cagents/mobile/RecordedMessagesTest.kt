@@ -194,6 +194,21 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
+        val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
+        assertTrue(saved.more && saved.reading)
+        val (open, gone) = saved.conversations
+        assertEquals("claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", open.id)
+        assertEquals("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", open.session)
+        assertEquals("fix/totals", open.worktree)
+        assertEquals("…the invoice rounding differs by a cent", open.passage)
+        assertNull(open.unavailable)
+        assertNull(gone.session)
+        assertEquals("The folder it worked in is no longer on the computer.", gone.unavailable)
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.History))
+    }
+
+    @Test
     fun notifications() {
         val notice = event<Event.Notifications>("event notifications").notices.single()
         assertEquals(NoticeKind.Waiting, notice.kind)
@@ -506,6 +521,12 @@ class RecordedMessagesTest {
             "terminal.unwatch" to Call.UnwatchTerminal(session),
             "terminal.history" to Call.ReadTerminalHistory(session),
             "terminal.history above" to Call.ReadTerminalHistory(session, above = "412-80-8-9f86d081884c7d65"),
+            "history.search" to Call.SearchHistory("invoice rounding", "/work/shop/.git", from = 30),
+            "history.search newest" to Call.SearchHistory(),
+            "history.reopen" to Call.ReopenConversation(session),
+            "history.resume" to Call.ResumeConversation(
+                "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", "Now round the shipping too.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
+            ),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),

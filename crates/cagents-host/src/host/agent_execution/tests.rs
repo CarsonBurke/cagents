@@ -4795,6 +4795,91 @@ fn a_new_agent_works_only_in_a_directory_inside_its_project() {
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
 }
 
+/// #6738: a conversation from the provider's history goes on as a new agent,
+/// with the exact conversation its catalog named, and never beside one that
+/// already has it open.
+#[test]
+fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
+    if isolated("a_saved_conversation_goes_on_once_as_an_agent_of_the_person").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_path_buf();
+    let conversation = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+    let transcript = root
+        .join("home/.claude/projects/project")
+        .join(format!("{conversation}.jsonl"));
+    let Destination::New(spec) = &request.destination else {
+        unreachable!()
+    };
+    let saved = |key: &str| Submit {
+        destination: Destination::Saved(
+            Spec {
+                account: Some(crate::account::Account::system(Provider::Claude).id()),
+                ..spec.clone()
+            },
+            crate::agent_execution::Saved {
+                conversation: conversation.into(),
+                transcript: transcript.clone(),
+                title: Some("Fix the invoice rounding drift".into()),
+            },
+        ),
+        idempotency_key: key.into(),
+        ..request.clone()
+    };
+    let gone = submit(&host, &Authority::default(), saved("gone")).unwrap_err();
+    assert!(gone.to_string().contains("transcript is gone"), "{gone}");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, "").unwrap();
+
+    let accepted = submit(&host, &Authority::default(), saved("resume")).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let arguments = std::fs::read_to_string(root.join("claude-arguments")).unwrap();
+    let arguments = arguments.lines().collect::<Vec<_>>();
+    assert!(
+        arguments
+            .windows(2)
+            .any(|pair| pair == ["--resume", conversation]),
+        "{arguments:?}"
+    );
+    let model = registry(&host).unwrap().lock().unwrap().model().unwrap();
+    let channel = accepted.agent.channel().unwrap();
+    assert_eq!(
+        model
+            .channels
+            .iter()
+            .find(|open| open.id == channel)
+            .unwrap()
+            .title,
+        "Fix the invoice rounding drift"
+    );
+
+    // The same request finds its agent; another finds the conversation open.
+    let again = submit(&host, &Authority::default(), saved("resume")).unwrap();
+    assert_eq!(again.agent.id, accepted.agent.id);
+    let open = submit(&host, &Authority::default(), saved("twice")).unwrap_err();
+    assert!(open.to_string().contains("already open"), "{open}");
+
+    // An agent can't pick up a conversation of the person's.
+    let session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session)
+        .unwrap();
+    let refused = submit(&host, &agent, saved("agent")).unwrap_err();
+    assert!(refused.to_string().contains("Only the person"), "{refused}");
+}
+
 #[test]
 fn directory_lists_live_sessions_with_relations_and_without_granting_control() {
     use crate::agent_execution::directory::{Owner, Relation, Scope};

@@ -23,6 +23,7 @@ import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
+import dev.cagents.mobile.client.HistorySearch
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.SettledRequest
@@ -40,7 +41,9 @@ import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
+import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.SendMode
+import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.TerminalHistory
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -633,6 +636,79 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** [channel] has shown its started agent's tab. */
     internal fun startShown(channel: String) = _starting.update { it - channel }
 
+    private var historySearch: Pair<Int, HistorySearch>? = null
+
+    /** The search of the conversations the computer that shows keeps; another computer's starts afresh. */
+    internal val history: HistorySearch
+        get() {
+            val changes = remote.value.computerChanges
+            return historySearch?.takeIf { it.first == changes }?.second
+                ?: HistorySearch(viewModelScope, controller::searchHistory).also { historySearch = changes to it }
+        }
+
+    internal fun explainHistory(e: Exception): String = when (e) {
+        is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}."
+        else -> explain(e)
+    }
+
+    private val _goingOn = MutableStateFlow<GoingOn?>(null)
+
+    /** The saved conversation the person is going on with, until it shows or they leave it. */
+    internal val goingOn: StateFlow<GoingOn?> = _goingOn.asStateFlow()
+
+    /** The key each message to go on with was sent under, so sending it again asks about the same start. */
+    private var goOnKey: Triple<String, String, String>? = null
+
+    /** Starts an agent that goes on with [conversation] from [prompt]. */
+    internal fun goOn(conversation: SavedConversation, prompt: String) = goOnWith(conversation.id) {
+        val key = goOnKey?.takeIf { (id, message) -> id == conversation.id && message == prompt }?.third
+            ?: UUID.randomUUID().toString().also { goOnKey = Triple(conversation.id, prompt, it) }
+        val started = controller.resumeConversation(Call.ResumeConversation(conversation.id, prompt, key))
+        listed { it.id == started.session || it.agent?.id == started.agent }
+    }
+
+    /** Reopens [conversation] where it is open on the computer, its provider having stopped. */
+    internal fun reopen(conversation: SavedConversation) = goOnWith(conversation.id) {
+        val session = controller.reopenConversation(checkNotNull(conversation.session))
+        listed { it.id == session }
+    }
+
+    /** What was gone on with shows, or the person left it. */
+    internal fun wentOn() {
+        _goingOn.value = null
+    }
+
+    /** The session [matches], once the computer lists it; null when it takes too long to. */
+    private suspend fun listed(matches: (Session) -> Boolean): String? =
+        withTimeoutOrNull(STARTING_WAIT) { remote.mapNotNull { state -> state.sessions?.firstOrNull(matches)?.id }.first() }
+
+    private fun goOnWith(conversation: String, block: suspend () -> String?) {
+        if (_goingOn.value?.busy == true) return
+        _goingOn.value = GoingOn(conversation, busy = true)
+        viewModelScope.launch {
+            _goingOn.value = try {
+                val session = block()
+                GoingOn(
+                    conversation,
+                    session = session,
+                    error = "It started, but ${computer().ifBlank { "the computer" }} hasn't listed it yet. It will show in Projects.".takeIf { session == null },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Refused or unsure, it may be open by now: the list then says so.
+                history.again()
+                GoingOn(conversation, error = goOnFailure(e))
+            }
+        }
+    }
+
+    private fun goOnFailure(e: Exception): String = when {
+        (e is ConnectionLost && !e.unsent) || (e is RequestFailed && e.code == ErrorCode.OutcomeUnknown) ->
+            "The answer was lost, so it may have started. Try again to find out; it won't start twice."
+        else -> explain(e)
+    }
+
     private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
 
     private fun optionsFailure(e: Exception): String = when {
@@ -682,6 +758,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         else -> e.message ?: "That didn't work."
     }
 }
+
+/** Going on with the saved [conversation]: under way, why it failed, or the [session] that has it now. */
+internal data class GoingOn(
+    val conversation: String,
+    val busy: Boolean = false,
+    val error: String? = null,
+    val session: String? = null,
+)
 
 /** A request answered from Attention: a token tells one session's requests apart, not two sessions'. */
 internal data class Answering(val session: String, val token: String) {

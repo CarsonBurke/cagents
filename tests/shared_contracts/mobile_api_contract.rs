@@ -1733,6 +1733,106 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }),
         ),
         (
+            "welcome history",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.21".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::History],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "history.search",
+            request(
+                69,
+                Call::SearchHistory {
+                    query: "invoice rounding".into(),
+                    project: Some("/work/shop/.git".into()),
+                    from: 30,
+                },
+            ),
+        ),
+        (
+            "history.search newest",
+            request(
+                70,
+                Call::SearchHistory {
+                    query: String::new(),
+                    project: None,
+                    from: 0,
+                },
+            ),
+        ),
+        (
+            "ok saved conversations",
+            server(ServerLine::Ok {
+                id: 69,
+                reply: Reply {
+                    saved: Some(Box::new(SavedConversations {
+                        conversations: vec![
+                            SavedConversation {
+                                id: "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea".into(),
+                                provider: "claude".into(),
+                                provider_label: "Claude Code".into(),
+                                title: "Fix the invoice totals".into(),
+                                project: "shop".into(),
+                                project_id: "/work/shop/.git".into(),
+                                worktree: Some("fix/totals".into()),
+                                branch: Some("fix/totals".into()),
+                                updated_at: 1_700_000_000_000,
+                                messages: 24,
+                                last_prompt: Some("Does it round half up?".into()),
+                                last_reply: Some("It does now, in both places.".into()),
+                                passage: Some("…the invoice rounding differs by a cent".into()),
+                                session: Some(session()),
+                                unavailable: None,
+                            },
+                            SavedConversation {
+                                id: "codex/system:0199a1b2-7c3d-7e4f-8a5b-6c7d8e9f0a1b".into(),
+                                provider: "codex".into(),
+                                provider_label: "Codex".into(),
+                                title: "Invoice rounding".into(),
+                                project: "shop".into(),
+                                project_id: "/work/shop/.git".into(),
+                                worktree: None,
+                                branch: None,
+                                updated_at: 1_690_000_000_000,
+                                messages: 2,
+                                last_prompt: None,
+                                last_reply: None,
+                                passage: None,
+                                session: None,
+                                unavailable: Some(
+                                    "The folder it worked in is no longer on the computer.".into(),
+                                ),
+                            },
+                        ],
+                        more: true,
+                        reading: true,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "history.reopen",
+            request(71, Call::ReopenConversation { session: session() }),
+        ),
+        (
+            "history.resume",
+            request(
+                72,
+                Call::ResumeConversation {
+                    conversation: "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea".into(),
+                    prompt: "Now round the shipping too.".into(),
+                    idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95".into(),
+                },
+            ),
+        ),
+        (
             "event closing",
             event(Event::Closing {
                 message: "The computer's cagents daemon is stopping.".into(),

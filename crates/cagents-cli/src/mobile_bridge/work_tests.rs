@@ -13,6 +13,11 @@ use cagents::{
 };
 use serde_json::json;
 
+/// What the phone finds and goes on with in the computer's histories, on the
+/// same fake computer.
+#[path = "history_tests.rs"]
+mod history;
+
 /// A pairing that allows starting work.
 const ALL: super::super::Scope = super::super::Scope { start_work: true };
 
@@ -84,6 +89,8 @@ struct Computer {
     /// A channel creation the daemon keeps out of the model, as it does
     /// a deleted channel's ID.
     deleted: Option<ChannelId>,
+    /// What each search of the histories finds, in turn.
+    histories: Vec<cagents::conversation_search::Found>,
 }
 
 const CLOSED: &str = "/closed/project/.git";
@@ -127,6 +134,7 @@ impl Computer {
             start: Start::Accept,
             make_worktree: MakeWorktree::Make,
             deleted: None,
+            histories: Vec::new(),
         }
     }
 
@@ -181,6 +189,7 @@ impl Computer {
         let start = self.start;
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
+        let mut histories = self.histories.clone().into_iter();
         thread::spawn(move || {
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
@@ -305,6 +314,24 @@ impl Computer {
                             retryable: false,
                         }),
                     },
+                    ClientRequest::DeviceOperation {
+                        operation: device_service::Operation::ConversationHistory(_),
+                    } => {
+                        let found = histories.next().expect("a search's answer");
+                        ServerMessage::Response {
+                            response: ServerResponse::DeviceOperation {
+                                reply: device_service::Reply::ConversationHistory(
+                                    json!({ "Search": found }).to_string(),
+                                ),
+                            },
+                        }
+                    }
+                    ClientRequest::Agent {
+                        operation: Operation::Resume(session),
+                        ..
+                    } => ServerMessage::Response {
+                        response: ServerResponse::Agent(Reply::Resumed(history::resumed(&session))),
+                    },
                     request => panic!("unexpected request {request:?}"),
                 };
                 write_frame(&mut writer, &envelope(request.request_id, message)).unwrap();
@@ -324,10 +351,13 @@ fn envelope(request_id: u64, message: ServerMessage) -> ServerEnvelope {
 }
 
 fn accepted(submit: Submit) -> Accepted {
-    let Destination::New(spec) = submit.destination else {
-        panic!("a new agent");
-    };
-    let placement = spec.target.placement.clone().unwrap();
+    let spec = submit.destination.launch().expect("a new agent").clone();
+    // The daemon makes the channel of one that names none.
+    let placement = spec
+        .target
+        .placement
+        .clone()
+        .unwrap_or_else(|| Placement::Channel(ChannelId::new()));
     let agent = Agent {
         name: None,
         id: cagents::model::AgentId::new(),
@@ -1261,6 +1291,12 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
             "run_command",
             json!({"command_id": "c", "revision": 1, "idempotency_key": "k"}),
         ),
+        (
+            6,
+            "history.reopen",
+            json!({"session": TerminalId::new().to_string()}),
+        ),
+        (7, "history.resume", history::resume_params()),
     ] {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);

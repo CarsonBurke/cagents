@@ -102,7 +102,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     var computer by rememberSaveable { mutableStateOf(settings.computer) }
     LaunchedEffect(settings.computer) {
         if (settings.computer != computer) {
-            navigator.removeAll { it is ConversationRoute || it is ChannelRoute }
+            navigator.removeAll { it is ConversationRoute || it is ChannelRoute || it is HistoryRoute }
             computer = settings.computer
         }
     }
@@ -114,7 +114,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     // conversation or a channel, whose composer sits where the bar would.
     val layout = when {
         !settings.isComplete || top is PairingRoute -> NavigationSuiteType.None
-        (top is ConversationRoute || top is ChannelRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
+        (top is ConversationRoute || top is ChannelRoute || top is HistoryRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
         else -> suite
     }
 
@@ -129,6 +129,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     snackbar = snackbar,
                     selected = (navigator.stacks.getValue(Destination.Projects).last() as? ChannelRoute)?.place,
                     onOpen = navigator::openChannel,
+                    onHistory = { if (navigator.top != HistoryRoute) navigator.push(HistoryRoute) },
                     onSettings = { navigator.select(Destination.Settings) },
                 )
             }
@@ -154,6 +155,20 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     vm = vm,
                     snackbar = snackbar,
                     selected = navigator.stacks.getValue(Destination.Work).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
+                    onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
+                    onSettings = { navigator.select(Destination.Settings) },
+                )
+            }
+        }
+        entry<HistoryRoute>(metadata = ListDetailSceneStrategy.detailPane(Destination.Projects)) {
+            val besideList = LocalListDetailSceneScope.current
+                ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
+                ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
+            PaneSides(ListDetailPaneScaffoldRole.Detail) {
+                HistoryScreen(
+                    vm = vm,
+                    snackbar = snackbar,
+                    onBack = if (besideList) null else navigator::back,
                     onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
                     onSettings = { navigator.select(Destination.Settings) },
                 )

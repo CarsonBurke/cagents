@@ -415,6 +415,41 @@ pub enum Call {
         prompt: String,
         idempotency_key: String,
     },
+    /// Find conversations the computer's providers keep, among those that ran
+    /// in its open projects or in `project`, by [`Project::id`]. Every word
+    /// of `query` must be in the title, the place or what was said; without
+    /// one, the newest are listed. `from` skips those already read. Answered
+    /// with the reply's `saved`. Under [`Feature::History`].
+    #[serde(rename = "history.search")]
+    SearchHistory {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        from: u32,
+    },
+    /// Open the [`SavedConversation::session`] that has a conversation, even
+    /// when it is no longer listed because its provider stopped: the computer
+    /// then reopens it. Answered with the reply's `session`, which may be a
+    /// new one. Under [`Feature::History`] and [`Feature::StartWork`].
+    #[serde(rename = "history.reopen")]
+    ReopenConversation { session: String },
+    /// Go on with a [`SavedConversation`] nothing has open: an agent starts on
+    /// it, in the folder and on the account it was in, with `prompt` as its
+    /// next message. `idempotency_key`, the answer and a lost one are as for
+    /// `session.start`. Under [`Feature::History`] and
+    /// [`Feature::StartWork`].
+    #[serde(rename = "history.resume")]
+    ResumeConversation {
+        conversation: String,
+        prompt: String,
+        idempotency_key: String,
+    },
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl Call {
@@ -458,6 +493,9 @@ impl Call {
         "worktree.create",
         "channel.create",
         "session.start",
+        "history.search",
+        "history.reopen",
+        "history.resume",
     ];
 
     /// What this call may do on the computer. Classified without a fallback
@@ -480,6 +518,7 @@ impl Call {
             | Self::ReadDiff { .. }
             | Self::ReadImage { .. }
             | Self::ReadTerminalHistory { .. }
+            | Self::SearchHistory { .. }
             | Self::ListCommands {} => Access::Read,
             Self::AcknowledgeNotification { .. }
             | Self::RegisterPush { .. }
@@ -502,7 +541,9 @@ impl Call {
             | Self::WorkOptions { .. }
             | Self::CreateWorktree { .. }
             | Self::CreateChannel { .. }
-            | Self::StartSession { .. } => Access::StartWork,
+            | Self::StartSession { .. }
+            | Self::ReopenConversation { .. }
+            | Self::ResumeConversation { .. } => Access::StartWork,
         }
     }
 }
@@ -614,6 +655,9 @@ pub struct Reply {
     /// The `terminal.history` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<Box<TerminalHistory>>,
+    /// The `history.search` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Box<SavedConversations>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +771,11 @@ pub enum Feature {
     /// The `terminal.history` op and [`TerminalScreen::earlier`]: reading what
     /// a watched terminal agent printed above its screen.
     TerminalHistory,
+    /// The `history.search`, `history.reopen` and `history.resume` ops:
+    /// finding a conversation the computer's providers keep and going on with
+    /// it. The last two are for a phone paired to allow
+    /// [`Feature::StartWork`].
+    History,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -1170,6 +1219,61 @@ pub struct TerminalHistory {
     /// this connection or a later one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub above: Option<String>,
+}
+
+/// What a `history.search` found, the best match first, or the newest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedConversations {
+    pub conversations: Vec<SavedConversation>,
+    /// Whether more matched than these and those `from` skipped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// Whether the computer is still reading its histories, so that asking
+    /// again may find more, or a better match.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reading: bool,
+}
+
+/// A conversation a provider keeps in its history on the computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedConversation {
+    /// Names it to `history.resume`. A client keeps it as it is.
+    pub id: String,
+    /// As [`Session::provider`] and [`Session::provider_label`].
+    pub provider: String,
+    pub provider_label: String,
+    /// What the person or the provider named it, or its first message; empty
+    /// when it has none of these.
+    pub title: String,
+    /// The open project it ran in: its name, and its [`Project::id`].
+    pub project: String,
+    pub project_id: String,
+    /// As [`Session::worktree`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The Git branch it was last on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Unix milliseconds.
+    pub updated_at: u64,
+    /// Messages the person wrote and replies the provider gave.
+    pub messages: u32,
+    /// The start of the last message of each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
+    /// What was said around a word of the query that isn't in the title or
+    /// the place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<String>,
+    /// The session that has it open. One that isn't in the `sessions` event
+    /// has stopped, and `history.reopen` reopens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Why it can't go on, for the person, such as a folder that is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

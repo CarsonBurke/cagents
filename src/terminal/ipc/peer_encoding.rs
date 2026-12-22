@@ -134,6 +134,10 @@ pub const UNCONFIRMED_TERMINAL_CLEANUP: u16 = 317;
 /// message as `Phase::Final`, as every reader message was before.
 pub const READER_STEERS: u16 = 319;
 
+/// The first protocol whose daemon starts an agent on a conversation in its
+/// provider's history (`agent_execution::Destination::Saved`).
+pub const SAVED_CONVERSATIONS: u16 = 323;
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;

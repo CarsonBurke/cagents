@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,6 +65,8 @@ fun DestinationScaffold(
     vm: MainViewModel,
     snackbar: SnackbarHostState,
     onSettings: () -> Unit,
+    /** What the bar offers beside its title. */
+    actions: @Composable RowScope.(link: Link) -> Unit = {},
     content: @Composable (link: Link, padding: PaddingValues) -> Unit,
 ) {
     val remote by vm.link.collectAsStateWithLifecycle()
@@ -89,6 +92,7 @@ fun DestinationScaffold(
                                 )
                             }
                         },
+                        actions = { actions(remote) },
                         scrollBehavior = scrollBehavior,
                     )
                     ConnectionBanner(
@@ -137,6 +141,8 @@ data class Link(
     val startWork: Boolean,
     /** Whether the computer could start work but this phone's pairing doesn't allow it; pairing again does. */
     val startWorkWithheld: Boolean,
+    /** Whether the computer finds the conversations its providers keep. */
+    val history: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -148,6 +154,7 @@ data class Link(
         remote.welcome?.host,
         remote.supports(Feature.StartWork) && remote.projects != null,
         remote.withholds(Feature.StartWork),
+        remote.supports(Feature.History) && remote.projects != null,
     )
 }
 

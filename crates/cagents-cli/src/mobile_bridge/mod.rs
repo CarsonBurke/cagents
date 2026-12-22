@@ -19,6 +19,7 @@
 
 mod conversation;
 mod details;
+mod history;
 mod overview;
 mod presence;
 mod push;
@@ -169,7 +170,7 @@ fn serve(
         api_version,
         scope,
         offer.as_ref().map(push::Offer::welcome),
-        control.answers_pending(),
+        Daemon::of(&control),
     )));
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
     loop {
@@ -302,21 +303,42 @@ fn prompt_mode(mode: api::SendMode) -> Result<chat::PromptMode, Failure> {
     }
 }
 
+/// What the daemon behind the bridge can do that an older one can't.
+#[derive(Debug, Clone, Copy, Default)]
+struct Daemon {
+    /// It takes answers outside a conversation.
+    answers_pending: bool,
+    /// It searches conversations' histories and goes on with one.
+    continues_saved: bool,
+}
+
+impl Daemon {
+    fn of(control: &ControlClient) -> Self {
+        Self {
+            answers_pending: control.answers_pending(),
+            continues_saved: control.continues_saved_conversations(),
+        }
+    }
+}
+
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
-/// and [`api::Feature::AnswerUnwatched`] only when the daemon takes answers
-/// outside a conversation. What `scope` doesn't allow is withheld.
+/// and [`api::Feature::AnswerUnwatched`] and [`api::Feature::History`] only
+/// when the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
     push: Option<api::PushKey>,
-    answers_pending: bool,
+    daemon: Daemon,
 ) -> api::Welcome {
     let withheld = scope.withheld();
     let mut features = FEATURES.to_vec();
     features.retain(|feature| !withheld.contains(feature));
-    if answers_pending {
+    if daemon.answers_pending {
         features.push(api::Feature::AnswerUnwatched);
+    }
+    if daemon.continues_saved {
+        features.push(api::Feature::History);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -907,9 +929,12 @@ impl Bridge {
             call @ (api::Call::WorkOptions { .. }
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
-            | api::Call::StartSession { .. }) => {
+            | api::Call::StartSession { .. }
+            | api::Call::ReopenConversation { .. }
+            | api::Call::ResumeConversation { .. }
+            | api::Call::SearchHistory { .. }) => {
                 let request = work::Request::of(call)
-                    .expect("a start-work call")
+                    .expect("a call about work to start or go on with")
                     .map_err(Failure::Refused)?;
                 self.start_work(id, request)
             }

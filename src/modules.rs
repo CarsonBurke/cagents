@@ -39,6 +39,7 @@ pub mod close_proof;
 pub mod commands;
 pub use cagents_os::companion;
 pub mod control;
+pub mod conversation_search;
 #[doc(hidden)]
 pub mod daemon;
 #[cfg(feature = "ui")]

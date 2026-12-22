@@ -45,6 +45,11 @@ pub(in crate::host) fn submit_command(
             }
             (Some(*id), None, None)
         }
+        Destination::Saved(..) => {
+            return Err(RunError::InvalidRequest(
+                "A saved command starts a conversation of its own".into(),
+            ));
+        }
         Destination::New(spec) => {
             let projects = registry
                 .lock()

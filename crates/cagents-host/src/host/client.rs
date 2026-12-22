@@ -2158,7 +2158,7 @@ pub(in crate::host) fn process_wire_request(
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),
     } = &request
-        && let crate::agent_execution::Destination::New(spec) = &submit.destination
+        && let Some(spec) = submit.destination.launch()
     {
         let accepted = super::agent_execution::spawn(host, authority, submit, spec, |refresh| {
             // Account probes hold their own account-home lock and launch

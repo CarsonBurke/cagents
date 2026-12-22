@@ -704,6 +704,12 @@ impl ControlClient {
         self.protocol
     }
 
+    /// Whether the daemon searches its providers' histories and goes on with
+    /// a conversation in one ([`crate::agent_execution::Destination::Saved`]).
+    pub fn continues_saved_conversations(&self) -> bool {
+        self.protocol >= terminal::ipc::SAVED_CONVERSATIONS
+    }
+
     /// Whether the daemon shows a pane or agent in another project's channel
     /// than the one it works in; an older one refuses such a placement.
     pub fn places_across_projects(&self) -> bool {

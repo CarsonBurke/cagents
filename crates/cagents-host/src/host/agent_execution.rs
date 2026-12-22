@@ -36,6 +36,7 @@ pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
 pub(super) mod prompt_cache;
 mod resume;
+mod saved_conversation;
 pub(in crate::host) mod settings;
 pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
@@ -397,7 +398,7 @@ pub(super) fn submit(
     authority: &Authority,
     request: Submit,
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
-    if let Destination::New(spec) = &request.destination {
+    if let Some(spec) = request.destination.launch() {
         return spawn(host, authority, &request, spec, |refresh| {
             refresh
                 .run(host)
@@ -474,6 +475,11 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let invalid = |message| E::from(AcceptanceError::Invalid(message));
     request.validate_client().map_err(invalid)?;
     let owner = origin(host, authority).map_err(invalid)?;
+    if matches!(request.destination, Destination::Saved(..)) && owner != Origin::User {
+        return Err(invalid(
+            "Only the person can go on with a saved conversation".into(),
+        ));
+    }
     ensure_spawn_open(host)?;
     let mut execution_registry = registry(host).map_err(invalid)?;
     if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
@@ -483,6 +489,10 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let (mut selected, directory, inherit_sandbox) =
         spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
     let recorded = working_directory::identity(&directory).map_err(invalid)?;
+    if let Destination::Saved(spec, saved) = &request.destination {
+        saved_conversation::require_unopened(&execution_registry, spec.provider, saved)
+            .map_err(invalid)?;
+    }
     // Choosing and reserving an account is one step, so launches made
     // together see each other's reservations. Even an explicit account is
     // reserved: its work counts against the account's other launches.
@@ -1701,6 +1711,9 @@ fn dispatch(
             &account,
         )
         .map_err(before)?;
+        if let Destination::Saved(_, saved) = &request.destination {
+            session = saved_conversation::session(&session, saved).map_err(before)?;
+        }
         // Use each provider's existing launch policy before it can receive a
         // prompt. Post-start settings controls are unsupported by some adapters
         // and an asynchronous acknowledgement must not race the first turn.

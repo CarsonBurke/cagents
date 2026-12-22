@@ -264,7 +264,7 @@ impl Registry {
                 }
                 agent
             }
-            Destination::New(spec) => {
+            Destination::New(spec) | Destination::Saved(spec, _) => {
                 if acknowledge_interrupted.is_some() {
                     return Err("Only an existing agent can continue an interrupted run".into());
                 }
@@ -314,7 +314,14 @@ impl Registry {
                     Origin::Child { parent } => Some(*parent),
                     _ => None,
                 };
-                let placement = place_new_agent(tx, spec, &request.prompt, creator)?;
+                // A saved conversation's channel is named after it rather
+                // than after the prompt that goes on with it.
+                let named = match &request.destination {
+                    Destination::Saved(_, saved) => saved.title.as_deref(),
+                    _ => None,
+                };
+                let placement =
+                    place_new_agent(tx, spec, named.unwrap_or(&request.prompt), creator)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());
@@ -378,7 +385,7 @@ impl Registry {
         )
         .map_err(|error| error.to_string())?;
         if let Some(directory) = selection.directory
-            && matches!(request.destination, Destination::New(_))
+            && request.destination.launch().is_some()
         {
             pin_agent_directory_in(tx, agent.id, directory)?;
         }

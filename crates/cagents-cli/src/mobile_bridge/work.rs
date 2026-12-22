@@ -28,13 +28,13 @@ use cagents::{
     chat::{managed_permission::forbids_mode, permission_mode},
     control::{ControlClient, ControlError},
     device_service,
-    model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind},
+    model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
     names::is_bidi_control,
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
 
-use super::translate;
+use super::{history, translate};
 use cagents::new_agents::{Defaults, Model, Unavailable};
 
 /// The longest channel title the phone may give, in characters.
@@ -119,6 +119,9 @@ pub enum Request {
         prompt: String,
         idempotency_key: String,
     },
+    SearchHistory(history::Query),
+    ReopenConversation(TerminalId),
+    ResumeConversation(history::Resume),
 }
 
 impl Request {
@@ -194,14 +197,29 @@ impl Request {
                     idempotency_key,
                 })
             })(),
+            api::Call::SearchHistory {
+                query,
+                project,
+                from,
+            } => history::Query::of(query, project, from).map(Self::SearchHistory),
+            api::Call::ReopenConversation { session } => session
+                .parse()
+                .map(Self::ReopenConversation)
+                .map_err(|_| bad_request("Name the session by a UUID.")),
+            api::Call::ResumeConversation {
+                conversation,
+                prompt,
+                idempotency_key,
+            } => history::Resume::of(&conversation, prompt, idempotency_key)
+                .map(Self::ResumeConversation),
             _ => return None,
         })
     }
 
     /// Whether it changes the computer, which one bridge at a time may do
-    /// ([`ChangeLock`]); reading the options doesn't.
+    /// ([`ChangeLock`]); reading the options or the histories doesn't.
     pub fn changes(&self) -> bool {
-        !matches!(self, Self::Options { .. })
+        !matches!(self, Self::Options { .. } | Self::SearchHistory(_))
     }
 
     /// Carries the request out over `control`, as the person, and says what
@@ -291,6 +309,9 @@ impl Request {
                 )?;
                 start(control, submit)
             }
+            Self::SearchHistory(query) => history::search(control, query),
+            Self::ReopenConversation(session) => history::reopen(control, session),
+            Self::ResumeConversation(resume) => history::resume(control, resume),
         }
     }
 }
@@ -305,6 +326,8 @@ pub enum Done {
         agent: String,
         session: Option<String>,
     },
+    Saved(api::SavedConversations),
+    Reopened(TerminalId),
 }
 
 impl Done {
@@ -328,15 +351,23 @@ impl Done {
                 session,
                 ..nothing
             },
+            Self::Saved(saved) => api::Reply {
+                saved: Some(Box::new(saved)),
+                ..nothing
+            },
+            Self::Reopened(session) => api::Reply {
+                session: Some(session.to_string()),
+                ..nothing
+            },
         }
     }
 }
 
-fn bad_request(message: &str) -> api::Error {
+pub(super) fn bad_request(message: &str) -> api::Error {
     error(api::ErrorCode::BadRequest, message)
 }
 
-fn not_found(message: &str) -> api::Error {
+pub(super) fn not_found(message: &str) -> api::Error {
     error(api::ErrorCode::NotFound, message)
 }
 
@@ -344,7 +375,7 @@ fn not_allowed(message: &str) -> api::Error {
     error(api::ErrorCode::NotAllowed, message)
 }
 
-fn error(code: api::ErrorCode, message: &str) -> api::Error {
+pub(super) fn error(code: api::ErrorCode, message: &str) -> api::Error {
     api::Error {
         open_url: None,
         code,
@@ -405,7 +436,7 @@ fn branch_folder(branch: &str) -> Result<String, api::Error> {
     Ok(folder)
 }
 
-fn read_model(control: &mut ControlClient) -> Result<WorkspaceModel, api::Error> {
+pub(super) fn read_model(control: &mut ControlClient) -> Result<WorkspaceModel, api::Error> {
     control.read_workspace_model().map_err(not_done)
 }
 
@@ -413,7 +444,10 @@ fn read_model(control: &mut ControlClient) -> Result<WorkspaceModel, api::Error>
 /// gives it as [`api::Project::id`]. The text is only ever compared with the
 /// open projects' own: one the person hasn't opened, or has closed, isn't
 /// found, whatever path it spells.
-fn open_project<'a>(model: &'a WorkspaceModel, id: &str) -> Result<&'a ModelProject, api::Error> {
+pub(super) fn open_project<'a>(
+    model: &'a WorkspaceModel,
+    id: &str,
+) -> Result<&'a ModelProject, api::Error> {
     let mut named = model.projects.iter().filter(|project| {
         !model.closed_projects.contains(&project.repository)
             && translate::path_text(&project.repository) == id
@@ -426,7 +460,7 @@ fn open_project<'a>(model: &'a WorkspaceModel, id: &str) -> Result<&'a ModelProj
 
 /// The project's linked worktrees on disk, each with the name the phone
 /// sees it under.
-fn worktrees(project: &ModelProject) -> Vec<(String, PathBuf)> {
+pub(super) fn worktrees(project: &ModelProject) -> Vec<(String, PathBuf)> {
     if project.kind != ProjectKind::Git {
         return Vec::new();
     }
@@ -459,7 +493,7 @@ fn worktree(project: &ModelProject, name: &str) -> Result<PathBuf, api::Error> {
 /// repository, as `cagents agent spawn` finds it. `None` when the repository
 /// has none it can be found from, such as a bare one, or a separate Git
 /// directory without a recorded checkout.
-fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
+pub(super) fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
     let repository = &project.repository;
     if project.kind == ProjectKind::Folder {
         return Some(repository.clone());
@@ -1007,7 +1041,7 @@ fn submission(
 /// start used.
 const DIFFERENT_START: &str = "idempotency key already identifies a different agent request";
 
-fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error> {
+pub(super) fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error> {
     match control.agent(Authority::default(), Operation::Submit(submit)) {
         Ok(Reply::Accepted(accepted)) => Ok(Done::Started {
             agent: accepted.agent.id.to_string(),
@@ -1045,7 +1079,7 @@ fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error
 /// Why a change the daemon was asked for failed: [`not_done`] when it
 /// refused it or never read it, and otherwise unknown, since the daemon
 /// read it and its answer was lost. `what` says what may have happened.
-fn unsure(error: ControlError, what: &str) -> api::Error {
+pub(super) fn unsure(error: ControlError, what: &str) -> api::Error {
     match error {
         error @ (ControlError::NotSent(_) | ControlError::Remote { .. }) => not_done(error),
         lost => self::error(
@@ -1056,7 +1090,7 @@ fn unsure(error: ControlError, what: &str) -> api::Error {
 }
 
 /// Why a request the daemon refused, or never read, wasn't done.
-fn not_done(error: ControlError) -> api::Error {
+pub(super) fn not_done(error: ControlError) -> api::Error {
     match error {
         ControlError::Remote {
             code,

@@ -3062,7 +3062,7 @@ fn accept_firing(
                 &launch,
                 &definition.prompt,
             )?,
-            Destination::New(_) => false,
+            Destination::New(_) | Destination::Saved(..) => false,
         };
         let accepted = Registry::submit_agent_in(
             tx,

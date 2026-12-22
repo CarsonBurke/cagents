@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -89,6 +90,8 @@ fun ProjectsScreen(
     selected: String?,
     /** Opens a place, by its [ChannelPlace] key, on a tab if given. */
     onOpen: (place: String, tab: String?) -> Unit,
+    /** Shows the conversations the computer keeps, open or not. */
+    onHistory: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
@@ -96,7 +99,12 @@ fun ProjectsScreen(
     val settings by vm.settings.collectAsStateWithLifecycle()
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
-    DestinationScaffold("Projects", vm, snackbar, onSettings) { link, padding ->
+    DestinationScaffold(
+        "Projects", vm, snackbar, onSettings,
+        actions = { link ->
+            if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Past conversations") }
+        },
+    ) { link, padding ->
         // Before the list's early returns: a start under way stays in view if the projects go.
         newWork?.let { target ->
             NewWorkSheet(

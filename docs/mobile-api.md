@@ -21,7 +21,8 @@ its [features](#features). On computers with `conversation_details`, a client
 can also read saved command and tool output, reported file diffs and stored
 images, and send an image with a message; with `multiple_images`, several
 images with one message. With `terminal_history`, it can read what a terminal
-agent printed above its screen.
+agent printed above its screen. With `history`, it can find the conversations
+the computer's providers keep, open or not, and go on with one.
 
 ## Connecting
 
@@ -196,6 +197,7 @@ Decide by features, never by comparing `server_version`.
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
+| `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -299,6 +301,9 @@ Detail requests return one page in the request's `ok` reply.
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
+| `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
+| `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -959,6 +964,60 @@ U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
 separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
 any of which could make a name read otherwise than it is. Branch names take
 only ASCII letters, digits, `.`, `_`, `-` and `/`.
+
+### Saved conversations
+
+Claude Code, Codex and the other providers keep a history of every
+conversation on the computer, whether or not cagents started it. On a
+computer with the `history` feature, `history.search` finds those that ran in
+its open projects:
+
+```json
+{"id":69,"op":"history.search","query":"invoice rounding","project":"/work/shop/.git","from":30}
+```
+
+Every word of `query` must be in a conversation's title, its project,
+worktree or branch, or what was said in it, and the best match comes first.
+Without `query`, the newest come first. `project` is a project's `id` from
+the `sessions` event; without it, every open project is searched. A closed
+project's conversations aren't found.
+
+The answer's `saved` has at most 30 `conversations`. `more` says that others
+matched: ask again with `from` as the number already read. `reading` says
+that the computer hasn't read all its histories yet, as just after it
+started, so asking again may find more or change the order; it reads for a
+while before it answers, so a client can ask again at once. Each conversation
+has:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Names it to `history.resume`. Keep it as it is. |
+| `provider`, `provider_label` | As a session's. |
+| `title` | What it was named, or its first message; it can be empty. |
+| `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout, and the Git branch it was last on. |
+| `updated_at`, `messages` | When it last changed, in Unix milliseconds, and how many messages it holds. |
+| `last_prompt`, `last_reply` | The start of the person's last message and of the agent's last reply. |
+| `passage` | What was said around a word of `query`, when the title and place don't have it. |
+| `session` | The session it is open in on the computer. |
+| `unavailable` | Why it can't go on, to show the person, such as when its folder is gone. |
+
+How to go on with one depends on `session`:
+
+- **It is open, and `sessions` lists that session.** Show it, as any session.
+- **It is open, but `sessions` doesn't list it**, because its provider
+  stopped. `history.reopen` starts the provider again and answers with the
+  `session` that has it, which may be a new one.
+- **Nothing has it open.** `history.resume` starts a chat agent with
+  `prompt` as the person's next message, in the folder and on the account
+  the conversation was in. In a worktree it works in that worktree's channel;
+  in the main checkout it gets a channel of its own.
+
+`history.reopen` and `history.resume` need the phone to be paired to start
+work, and are `not_allowed` otherwise. `prompt`, `idempotency_key`, the
+answer, `outcome_unknown` and the limit of one change at a time are as for
+[`session.start`](#starting-work). The computer never opens a conversation
+twice: a `history.resume` for one that has been opened since is refused, and
+`history.search` then says which session has it.
 
 ## Compatibility
 
