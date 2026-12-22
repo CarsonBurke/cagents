@@ -14,16 +14,16 @@
         Cargo in place of the build gate: compile every target through Clippy,
         then run the tests. A warning from the workspace's crates fails the
         second step, once the tests have run
-  scripts/rust-ci verdict LANE --build OUTCOME --test OUTCOME
-        write verdict.json from the steps' outcomes and logs, and the same as
-        the job's summary. Exits 0 whatever the verdict
+  scripts/rust-ci verdict LANE
+        write verdict.json from what the two steps left, and the same as the
+        job's summary. Exits 0 whatever the verdict
 
 Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
 
   sha, lane      the commit checked out, and the lane
   result         `passed`, `failed` or `none`. `none` means the lane was not
-                 judged, as when setup failed or the job was cancelled: run it
-                 again, and blame no change
+                 judged, as when setup failed, the job was cancelled or the
+                 compiler was killed: run it again, and blame no change
   step           the step that decided it: null, `setup`, `build`, `tests`,
                  or `lint` when only warnings failed the lane
   diagnostics    [{level, message, path, line}] from the compiler
@@ -98,10 +98,11 @@ def plan(root, event, names, sha, environment):
         lanes = dispatched_lanes(names, sha, environment)
     else:
         raise Refused(f"no plan for the event {event!r}")
-    # Consecutive runs take consecutive places in the pool, so a job waits
-    # only once the pool is full.
-    first = int(environment.get("GITHUB_RUN_NUMBER", 0)) * len(LANES)
-    return [{"lane": lane, "place": (first + index) % POOL} for index, lane in enumerate(LANES) if lane in lanes]
+    # Each lane goes round the pool one run at a time, its lanes spread evenly
+    # apart, so a job seldom waits for a place while another is free.
+    first = int(environment.get("GITHUB_RUN_NUMBER", 0))
+    return [{"lane": lane, "place": (first + index * POOL // len(LANES)) % POOL}
+            for index, lane in enumerate(LANES) if lane in lanes]
 
 
 def lane_command(root, lane, *options):
@@ -115,17 +116,19 @@ def lane_command(root, lane, *options):
 def lane_environment():
     """What the build gate gives a lane's tests: Clippy as the workspace's
     compiler, every core, and nothing incremental, which a fresh machine
-    could never reuse."""
+    could never reuse. The crates are downloaded by now, so a network fault
+    cannot look like a build failure."""
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
-    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0",
+    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(len(os.sched_getaffinity(0))), "TMPDIR": str(TEMPORARY)}
 
 
 def run(command, log, environment):
-    """Runs COMMAND, copying its output to LOG; returns its exit status."""
+    """Runs COMMAND, copying its output to LOG; returns its exit status, which
+    it leaves beside LOG for the verdict."""
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     with open(log, "wb") as copy, subprocess.Popen(
             command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -135,6 +138,7 @@ def run(command, log, environment):
             copy.write(line)
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
+    log.with_suffix(".exit").write_text(f"{process.returncode}\n")
     return process.returncode
 
 
@@ -143,6 +147,11 @@ DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(
 FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
 # Cargo ends with every harness that failed, in the order they ran.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
+# Cargo says this of a harness that ended other than by reporting failed tests.
+CRASHED = "process didn't exit successfully"
+# How Cargo ends when a compile or a test failed; cargo-lane, when only the
+# workspace's own warnings did.
+CARGO_FAILED, WARNED = 101, 1
 
 
 def read(path):
@@ -167,24 +176,42 @@ def failures(log):
     # Cargo and the harnesses write to different streams, so only their order
     # pairs them; a harness that crashed, or one whose test printed another
     # harness's result, leaves the pairing unknown.
-    owners = targets if len(targets) == len(blocks) else [None] * len(blocks)
+    paired = len(targets) == len(blocks) and CRASHED not in log
+    owners = targets if paired else [None] * len(blocks)
     return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
 
 
-def verdict(sha, lane, build, test, out):
-    found = {"sha": sha, "lane": lane, "result": "none", "step": None, "diagnostics": diagnostics(read(out / "build.log")),
-             "failed_tests": [], "failed_targets": []}
-    if build == "failure":
-        return {**found, "result": "failed", "step": "build"}
-    if build != "success":
-        return {**found, "step": "setup"}
-    if test == "success":
-        return {**found, "result": "passed"}
-    found["failed_tests"], found["failed_targets"] = failures(read(out / "test.log"))
-    if test != "failure":
-        return {**found, "step": "tests"}
-    lint = found["diagnostics"] and not found["failed_tests"] and not found["failed_targets"]
-    return {**found, "result": "failed", "step": "lint" if lint else "tests"}
+def ended(out, step):
+    """STEP's exit status, or None when it never ran to its end."""
+    try:
+        return int((out / f"{step}.exit").read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def judge(build, test, build_log, diagnosed):
+    """The lane's result, and the step that decided it."""
+    if build is None:
+        return "none", "build" if build_log else "setup"
+    if build:
+        # Cargo reports a compiler the machine ran out of memory for like one
+        # that rejected the code.
+        rejected = build == CARGO_FAILED and "signal: 9, SIGKILL" not in build_log
+        return ("failed" if rejected else "none"), "build"
+    if test == 0:
+        return "passed", None
+    if test == WARNED and diagnosed:
+        return "failed", "lint"
+    return ("failed" if test == CARGO_FAILED else "none"), "tests"
+
+
+def verdict(sha, lane, out):
+    build_log = read(out / "build.log")
+    diagnosed = diagnostics(build_log)
+    result, step = judge(ended(out, "build"), ended(out, "test"), build_log, diagnosed)
+    tests, targets = failures(read(out / "test.log"))
+    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnosed,
+            "failed_tests": tests, "failed_targets": targets}
 
 
 def summary(found):
@@ -208,8 +235,6 @@ def main(arguments=None):
     for name in ("build", "test", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
-    command.add_argument("--build", required=True)
-    command.add_argument("--test", required=True)
     options = parser.parse_args(arguments)
     try:
         if options.command == "plan":
@@ -223,7 +248,7 @@ def main(arguments=None):
             return run(command, out / "build.log", lane_environment())
         if options.command == "test":
             return run(lane_command(ROOT, options.lane), out / "test.log", lane_environment())
-        found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, options.build, options.test, out)
+        found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
         print(json.dumps(found))
         if os.environ.get("GITHUB_STEP_SUMMARY"):

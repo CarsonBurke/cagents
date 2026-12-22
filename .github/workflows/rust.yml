@@ -112,16 +112,14 @@ jobs:
         run: cargo fetch --locked
 
       - name: Build and lint
-        id: build
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
 
       - name: Test
-        id: test
         run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
 
       - name: Record the verdict
         if: always()
-        run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }} --build '${{ steps.build.outcome }}' --test '${{ steps.test.outcome }}'
+        run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }}
 
       # Losing the logs is not a reason to fail a lane that passed.
       - name: Keep the verdict and logs

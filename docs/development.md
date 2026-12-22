@@ -335,7 +335,8 @@ downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
 Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
-tests included, and `check` runs all three: what a change needs before review. A lane's test task, without arguments, does the
+tests included, and `check` runs all three. Before review a change needs the
+lanes it touches that [CI doesn't run](#rust-lanes-in-ci). A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
@@ -2579,8 +2580,8 @@ the rule `scripts/land-pr` uses, or both when it changes the workflow itself.
 Each lane is one job that runs what `mise run test:LANE` runs, so it also fails
 on a warning from the workspace's crates. A newer push cancels the older run.
 The `Rust lanes` check passes only when every planned lane passed, or none was
-planned; `scripts/gh-pr-status` and `scripts/land-pr` read it like any other
-check.
+planned. `scripts/land-pr` also waits for a run that has listed no check yet,
+as one does while the run it supersedes is ending.
 
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
@@ -3182,7 +3183,9 @@ the branch has uncommitted changes or a merge in progress, any worktree is
 rebasing the branch, or another landing of the same PR is running. It waits
 for CI on the head through `scripts/gh-pr-status`, reading again only when the
 shared cache can refresh, about every two minutes, or later when `retry_at`
-says so. Unknown or missing checks count as not passed. A stale or failed read
+says so. Unknown or missing checks count as not passed. Once every listed check
+has passed it also reads the head's workflow runs, and waits for any that has
+not finished: one that has started no job yet lists no check. A stale or failed read
 decides nothing, even about the same head, because checks can be rerun on it;
 the script waits for a read that succeeds. A read from before the head was
 known, or one that has not yet caught up with the script's own push, cannot

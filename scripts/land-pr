@@ -20,7 +20,8 @@ unless it links the sentinel's issue as fixed ("Fixes #N") or
 --allow-red-main says it cannot make that lane worse. CI is
 read through scripts/gh-pr-status, whose shared cache allows one GitHub read
 per PR every two minutes; the sentinel, through scripts/gh-test-sentinel, the
-same way.
+same way. Once every check it lists has passed, the head's workflow runs are
+read too, since one that hasn't started a job lists no check.
 
 Once it lands, the build host's side of this machine's native-evidence tasks
 for the PR is cleaned, as `scripts/native-evidence --remote HOST --task DIR
@@ -1039,11 +1040,36 @@ def read_status(root, repository, number):
     return report
 
 
+def assess_runs(repository, head):
+    """`assess`'s verdict on HEAD's workflow runs, once its checks have passed.
+
+    A run waiting for an older one to end, or for its first runner, has no
+    check yet, so checks alone cannot tell it from a workflow that never ran.
+    A later run of the same workflow on this head supersedes an earlier one."""
+    try:
+        runs = api(f"repos/{repository}/actions/runs?head_sha={head}&event=pull_request&per_page=100")["workflow_runs"]
+    except (Stop, ValueError, KeyError, subprocess.SubprocessError) as error:
+        return "wait", f"checks passed, but the workflow runs could not be read: {error}"
+    latest = {}
+    for run in sorted(runs, key=lambda run: run["run_number"]):
+        latest[run["workflow_id"]] = run
+    waiting = [run["name"] for run in latest.values() if run["status"] != "completed"]
+    broken = [run["name"] for run in latest.values()
+              if run["status"] == "completed" and run["conclusion"] not in ("success", "neutral", "skipped")]
+    if broken:
+        return "failed", ", ".join(broken)
+    if waiting:
+        return "wait", f"waiting for {', '.join(waiting)}"
+    return "green", "checks passed"
+
+
 def wait_for_ci(root, repository, number, head, since, deadline, superseded):
     last = None
     while True:
         report = read_status(root, repository, number)
         verdict, detail = assess(report, head, since, superseded)
+        if verdict == "green":
+            verdict, detail = assess_runs(repository, head)
         if (verdict, detail) != last:
             say(f"#{number} at {head[:12]}: {detail}")
             last = (verdict, detail)
@@ -1202,6 +1228,8 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                     if check_merged_protocol(root, number, target) == "conflict":
                         continue
                     verdict, detail = assess(read_status(root, repository, number), head, since)
+                    if verdict == "green":
+                        verdict, detail = assess_runs(repository, head)
                     detail = f"CI on {head[:12]}: " + (f"moved to {detail[:12]}" if verdict == "moved" else detail)
                 say(f"dry run: {detail}; would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
