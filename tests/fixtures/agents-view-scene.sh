@@ -155,11 +155,11 @@ set -e
 config=$1
 taken() { grep -c '"event":"frames"' "$config/fixture-turns.jsonl" || :; }
 n=0
-for name in 'Survey certificates' 'Renew staging' 'Check expiry alerts'; do
+for name in survey-certificates renew-staging check-expiry-alerts; do
     n=$((n + 1))
     before=$(taken)
     mv -f -- "$config/scene-helper-$n.jsonl" "$config/fixture-frames.jsonl"
-    cagents agent spawn --name "$name" --model haiku --surface chat "$name"
+    cagents agent spawn --name "$name" --model haiku --surface chat "$(printf %s "$name" | tr - ' ')"
     tries=0
     while [ "$(taken)" -le "$before" ] && [ "$tries" -lt 60 ]; do
         sleep 0.5
