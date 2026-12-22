@@ -184,7 +184,7 @@ fn removing_or_changing_a_phone_ends_its_open_bridges() {
         .connect(13, Claim::Unnamed(Allowed::asked()))
         .unwrap();
     // Allowing what it already is changes nothing.
-    assert_eq!(computer.allow(&key(1), Allowed::asked()), []);
+    assert!(computer.allow(&key(1), Allowed::asked()).is_empty());
     // Which phone a bridge serves is unknown when its line doesn't say.
     assert_eq!(computer.allow(&key(1), Allowed::follow()), [11, 13]);
     assert!(
@@ -196,7 +196,7 @@ fn removing_or_changing_a_phone_ends_its_open_bridges() {
     assert!(computer.connect_named(15, &key(2)).is_err());
     // A bridge that left has nothing to end.
     computer.phones.disconnect(14);
-    assert_eq!(computer.remove(&key(1)), []);
+    assert!(computer.remove(&key(1)).is_empty());
 }
 
 #[test]
