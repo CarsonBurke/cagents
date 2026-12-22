@@ -148,6 +148,9 @@ fn subagents(directory: &Path, prefix: &str, files: &mut VecDeque<(String, Optio
 /// What one read of a file got.
 struct Step {
     position: Position,
+    /// How much of it needs no reading again. What follows a call that is
+    /// still unanswered does, and counted, enough of that would leave no
+    /// room to ever read further.
     read: usize,
     more: bool,
     threads: BTreeSet<String>,
@@ -214,7 +217,7 @@ fn step(
             read_to,
             before: before(&file, read_to)?,
         },
-        read: chunk.len(),
+        read,
         more: start + (chunk.len() as u64) < size,
         threads: reader.take_threads(),
     }))

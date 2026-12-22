@@ -130,32 +130,31 @@ fn a_claude_command_in_the_background_did_nothing_until_it_worked() {
         claude_result("t1", json!(moved), false),
         structured,
     ] {
-        for make in [Reader::new, Reader::work_only] {
-            let mut reader = make(Format::Claude, false);
-            assert_eq!(read_with(&mut reader, &[push.clone(), result.clone()]), []);
-            // A daemon that starts now has to read the call again.
-            assert!(!reader.settled());
-            let other = notification("t2", "completed");
-            let other = json!({"type": "user", "message": {"content": other}});
-            assert_eq!(read_with(&mut reader, &[other]), []);
-            assert_eq!(
-                read_with(&mut reader, &[queued("completed")]),
-                [(pushed.clone(), Relation::Pushed, false)]
-            );
-            assert!(reader.settled());
-            assert_eq!(read_with(&mut reader, &[said("completed")]), []);
+        let started = [push.clone(), result.clone()];
+        let mut reader = Reader::work_only(Format::Claude, false);
+        assert_eq!(read_with(&mut reader, &started), []);
+        // A daemon that starts now has to read the call again.
+        assert!(!reader.settled());
+        let other = notification("t2", "completed");
+        let other = json!({"type": "user", "message": {"content": other}});
+        assert_eq!(read_with(&mut reader, &[other]), []);
+        let pushed = [(pushed.clone(), Relation::Pushed, false)];
+        assert_eq!(read_with(&mut reader, &[queued("completed")]), pushed);
+        assert!(reader.settled());
+        assert_eq!(read_with(&mut reader, &[said("completed")]), []);
 
-            for (end, count) in [
-                (said("completed"), 1),
-                (said("failed"), 0),
-                (queued("killed"), 0),
-            ] {
-                let mut reader = make(Format::Claude, false);
-                let lines = [push.clone(), result.clone(), end];
-                assert_eq!(read_with(&mut reader, &lines).len(), count, "{lines:?}");
-                assert!(reader.settled());
-            }
+        for (end, count) in [
+            (said("completed"), 1),
+            (said("failed"), 0),
+            (queued("killed"), 0),
+        ] {
+            let mut reader = Reader::work_only(Format::Claude, false);
+            let lines = [push.clone(), result.clone(), end];
+            assert_eq!(read_with(&mut reader, &lines).len(), count, "{lines:?}");
+            assert!(reader.settled());
         }
+        // The chat points at the branch from the start.
+        assert_eq!(read(Format::Claude, false, &started), pushed);
     }
 
     // One that can do no work isn't waited for.

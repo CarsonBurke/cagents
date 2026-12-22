@@ -352,7 +352,7 @@ fn named<'a>(
 ) -> impl Iterator<Item = &'a Worked> {
     names
         .iter()
-        .filter_map(|name| by_name.get(name.as_str()))
+        .filter_map(move |name| by_name.get(name.as_str()))
         .flatten()
         .copied()
 }

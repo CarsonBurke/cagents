@@ -209,8 +209,8 @@ fn a_holder_is_known_without_github() {
     assert_eq!(github.asked(), ["github.com/me/repo#7"]);
 }
 
-/// Its repository is unknown until GitHub was read, so what was done to the
-/// pull request itself can't be found, which must not read as nobody.
+/// Its address is unknown until GitHub was read, and with it part of what was
+/// done to it, so who is found is not said to be everyone.
 #[test]
 fn a_project_github_never_answered_for_says_so() {
     let mut daemon = Daemon::new();
@@ -232,6 +232,8 @@ fn a_project_github_never_answered_for_says_so() {
     let shown = show(&daemon, &github, "#7").unwrap();
     assert_eq!(shown.pull_request, Some(PullRequest::numbered(7)));
     assert_eq!(shown.forge_error.as_deref(), Some("not signed in"));
+    let worked = shown.holder.iter().chain(&shown.others).next();
+    assert_eq!(worked.map(|worked| worked.session), Some(maker));
     assert!(github.asked().is_empty());
 }
 

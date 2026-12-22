@@ -360,7 +360,7 @@ impl Store {
                         provider: Provider::ALL
                             .into_iter()
                             .find(|known| known.executable() == provider),
-                        title: row.get(5)?,
+                        title: row.get(5).unwrap_or_default(),
                         left: row.get(6)?,
                         target: row.get(7)?,
                         relation,
@@ -539,6 +539,9 @@ mod tests {
                 .0
                 .execute(&format!("UPDATE conversations SET {damage}"), [])
                 .unwrap();
+            if damage.starts_with("title") {
+                assert_eq!(whose(&mut store), [kept.session], "{damage}");
+            }
             // Even when its session has exited, as nobody else is known.
             assert_eq!(
                 store.keep_conversation(&kept, false).unwrap(),

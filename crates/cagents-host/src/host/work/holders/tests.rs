@@ -703,6 +703,28 @@ fn neither_a_huge_line_nor_a_call_without_a_result_ends_the_reading() {
     assert_eq!(daemon.holder().last_at_unix_ms, at(3));
 }
 
+/// What follows an unanswered call is read again each time, which must leave
+/// room for the rest.
+#[test]
+fn many_calls_without_a_result_do_not_hold_up_the_reading() {
+    let mut daemon = Daemon::new();
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &said(1));
+    let subagents = daemon.claude(FIRST).with_extension("").join("subagents");
+    let lost = ran(1, Path::new("/gone"), "git push", "");
+    let call = lost.lines().next().unwrap();
+    let rest = line(&json!("x".repeat(reading::STEP * 7 / 16)));
+    for agent in 1..=4 {
+        append(
+            &subagents.join(format!("agent-{agent}.jsonl")),
+            &format!("{call}\n{rest}"),
+        );
+    }
+    append(&subagents.join("agent-5.jsonl"), &pushed(3));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().session, session);
+}
+
 #[test]
 fn a_session_that_started_another_conversation_has_moved_on() {
     use crate::agent_execution::directory::Warmth;

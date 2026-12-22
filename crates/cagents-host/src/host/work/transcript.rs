@@ -332,7 +332,11 @@ impl Reader {
                             let output = block_text(&block["content"]);
                             let failed = block["is_error"] == true;
                             let id = block["tool_use_id"].as_str().unwrap_or("");
-                            let (signals, directory) = if !failed
+                            // What a chat only points at is the same however
+                            // the command ends, and a subagent that is done
+                            // before it isn't told.
+                            let (signals, directory) = if self.work_only
+                                && !failed
                                 && (value["toolUseResult"]["backgroundTaskId"].is_string()
                                     || goes_on(&output))
                             {
@@ -504,7 +508,7 @@ impl Reader {
                 if let Some(script) = codex_script(&item["command"], directory) {
                     let output = item["aggregated_output"].as_str().unwrap_or("");
                     let succeeded = item["exit_code"].as_i64().map(|code| code == 0);
-                    line.found(self.ran(&script, output, succeeded), directory);
+                    line.found(self.ran(&script, Some(output), succeeded), directory);
                 }
             }
             Some("FileChange") if item["status"] == "completed" => {

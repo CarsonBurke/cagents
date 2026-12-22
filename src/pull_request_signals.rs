@@ -1016,9 +1016,7 @@ fn output_before_metadata(mut output: &str) -> (&str, bool) {
             output = body;
             continue;
         }
-        let Some((body, line)) = output.rsplit_once('\n') else {
-            break;
-        };
+        let (body, line) = output.rsplit_once('\n').unwrap_or(("", output));
         let line = line.trim();
         if let Some(code) = line
             .strip_prefix("Process exited with code ")
