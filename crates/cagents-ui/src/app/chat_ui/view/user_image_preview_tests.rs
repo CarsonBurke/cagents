@@ -683,12 +683,21 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
     let attachments = [pasted, file];
     let mut row = queue_row(
         QueueRow {
+            key: [0; 32],
             timing: QueueTiming::NextTurn,
             text: "".into(),
+            full: "",
             attachments: &attachments,
+            copy: None,
             controls: Vec::new(),
         },
-        false,
+        QueueRowEnds {
+            place: None,
+            status: None,
+            reason: None,
+            action: None,
+            width: 600.0,
+        },
     );
     assert_eq!(
         texts(&mut row, Size::new(600.0, 200.0)),

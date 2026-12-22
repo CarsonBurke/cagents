@@ -988,7 +988,8 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py",
+                     "cargo_unit_store.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -2932,6 +2933,29 @@ class RemoteRun(unittest.TestCase):
         fcntl.flock(lock, fcntl.LOCK_EX)
         return lock
 
+    def test_a_slots_epochs_last_until_an_older_gate_leases_it(self):
+        with self.slots() as base:
+            slot = Path(base, "slot-0")
+
+            def epochs():
+                lease, lines = self.lease(base, slots=1)
+                lines.next(HANG_GUARD)
+                read = agent_scope()["lease_epoch"]
+                found = [read(str(slot), name) for name in ("incremental-epoch", "unit-store-epoch")]
+                # Each holds for this lease, rather than being made up on reading.
+                self.assertEqual(found, [read(str(slot), name) for name in ("incremental-epoch", "unit-store-epoch")])
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                return found
+
+            first = epochs()
+            self.assertEqual(epochs(), first)
+            # It writes the owner, and knows of neither file.
+            (slot / "owner").write_text("older-gate\n")
+            later = epochs()
+            self.assertTrue(all(old != new for old, new in zip(first, later)), (first, later))
+            self.assertEqual(epochs(), later)
+
     def test_test_lease_records_the_build_and_run_phases_on_release(self):
         for kind, subcommand, expected in (("test:2:run", "test", True),
                                            ("clippy:2", "clippy", True),
@@ -3593,12 +3617,18 @@ class Trim(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.slot = Path(directory.name, "slot-0")
         self.slot.mkdir()
+        self.removed = []
 
     def repair_incremental(self, build, epoch="epoch"):
         # Exercise the rename without launching an idle remover in this process.
         repair = self.agent["repair_incremental"]
         with patch.dict(repair.__globals__, {"remove_evicted": lambda _slots: None}):
             return repair(str(self.slot), str(build), epoch)
+
+    def share_units(self, build, epoch="epoch", **environment):
+        share = self.agent["share_units"]
+        with patch.dict(share.__globals__, {"remove_evicted": self.removed.append}):
+            share(str(self.slot), str(build), environment, epoch)
 
     def trim(self, budget, pressed=False):
         return self.agent["trim"](str(self.slot), budget, pressed)
@@ -3619,6 +3649,83 @@ class Trim(unittest.TestCase):
         self.assertTrue(self.repair_incremental(build, "new epoch"))
         self.assertFalse(fresh.exists())
         self.assertEqual(output.read_bytes(), b"compiled")
+
+    def test_a_slot_takes_up_the_unit_store_once(self):
+        build = self.slot / "src/target"
+        output = build / "debug/deps/libcached.rlib"
+        fingerprint = build / "debug/.fingerprint/cached-1"
+        leftover = build / ".cagents-units/1-libcached.rlib"
+        for path in (output.parent, fingerprint, leftover.parent, build / "debug/incremental/cached-1"):
+            path.mkdir(parents=True)
+        output.write_bytes(b"compiled")
+        built = self.slot / "built-at"
+        other = build / "native/build/kept"
+        other.mkdir(parents=True)
+        for path in (leftover, built):
+            path.touch()
+        self.share_units(build)
+        self.assertEqual(self.removed, [[str(self.slot)]])
+        self.assertTrue(other.is_dir())
+        # Cargo asks for the unit again, and its memory is forecast as cold.
+        self.assertEqual([path for path in (output, fingerprint, leftover, built) if path.exists()], [])
+        self.assertTrue((build / "debug/incremental/cached-1").is_dir())
+        fingerprint.mkdir(parents=True)
+        built.touch()
+        self.share_units(build)
+        self.assertTrue(fingerprint.exists() and built.exists())
+
+    def test_a_slot_takes_the_unit_store_up_anew_after_a_command_without_it(self):
+        build = self.slot / "src/target"
+        fingerprint = build / "debug/.fingerprint/cached-1"
+        off = self.slot.parent / "unit-store/off"
+        off.parent.mkdir()
+        def share(epoch="epoch", **environment):
+            fingerprint.mkdir(parents=True, exist_ok=True)
+            library = build / "debug/deps/libcached-1.rmeta"
+            library.parent.mkdir(exist_ok=True)
+            library.touch()
+            self.share_units(build, epoch, **environment)
+            return fingerprint.exists()
+        # Another epoch: an older gate leased the slot meanwhile.
+        self.assertEqual([share(), share(), share("later"), share("later")], [False, True, False, True])
+        self.assertFalse(share())
+        self.assertEqual([share(CAGENTS_UNIT_STORE="0"), share(), share()], [True, False, True])
+        off.touch()
+        self.assertTrue(share())
+        off.unlink()
+        self.assertFalse(share())
+
+    def test_a_profile_the_unit_store_can_still_trace_stays_after_an_older_gate(self):
+        build = self.slot / "src/target"
+        self.share_units(build)
+        kept, lost, macro = (build / name for name in ("debug", "dev-runtime", "release"))
+        for profile in (kept, lost, macro):
+            (profile / ".fingerprint").mkdir(parents=True)
+            (profile / "deps").mkdir()
+            for name in ("liba-1.rmeta", "libb-2.rmeta"):
+                (profile / "deps" / name).touch()
+                os.setxattr(profile / "deps" / name, "user.cagents.below", b"digest")
+            (profile / "deps/libm-3.so").touch()
+            if profile != macro:
+                os.setxattr(profile / "deps/libm-3.so", "user.cagents.origin", b"origin")
+        os.removexattr(lost / "deps/libb-2.rmeta", "user.cagents.below")
+        self.share_units(build, "later")
+        self.assertEqual([(profile / ".fingerprint").exists() for profile in (kept, lost, macro)],
+                         [True, False, False])
+
+    def test_the_attribute_a_slot_looks_for_is_the_one_the_unit_store_leaves(self):
+        store = (ROOT / "scripts/cargo_unit_store.py").read_text()
+        self.assertIn('BELOW_ATTRIBUTE = "user.cagents.below"', store)
+        self.assertIn('ORIGIN_ATTRIBUTE = "user.cagents.origin"', store)
+
+    def test_a_slot_that_cannot_take_up_the_unit_store_still_builds(self):
+        build = self.slot / "src/target"
+        (build / "debug/.fingerprint").mkdir(parents=True)
+        (self.slot / "evicted").write_text("in the way")
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.share_units(build)
+        self.assertIn("does not share compiled units yet", said.getvalue())
+        self.assertFalse((build / ".cagents-unit-store").exists())
 
     def test_incremental_repair_keeps_the_cache_after_a_compile_error(self):
         build = self.slot / "src/target"

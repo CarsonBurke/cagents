@@ -1330,7 +1330,6 @@ exit 1
             (["--hot", "--cef"], "--browser is unavailable with hot reload"),
             (["--browserless"], "unknown option: --browserless"),
             (["--hot-integrated"], "unknown option: --hot-integrated"),
-            (["--servo"], "unknown option: --servo"),
         ]
         for flags, message in cases:
             with self.subTest(flags=flags):

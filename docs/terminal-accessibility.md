@@ -36,7 +36,7 @@ refresh immediately.
 ## Release smoke
 
 Unit assertions do not prove screen-reader behavior. After building a matched
-browserless development set, open a deterministic private fixture terminal and
+development set, open a deterministic private fixture terminal and
 record its owned UI PID. Keep its XDG roots and nested compositor separate from
 ordinary application state. On that session's accessibility bus run:
 

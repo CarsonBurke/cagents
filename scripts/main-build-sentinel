@@ -112,9 +112,8 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # Each test lane's selection after `test --locked --all-targets --no-fail-fast`,
 # in the ordinary test profile. Together they run every test a release used to
 # run itself: the shared library without features, with `host` beside the
-# daemon, and with `ui`; the application without and with the integrated
-# browser (the shared library then has its `full` identity and browser paths),
-# the editor and the dictation helper. A missing standalone package skips its
+# daemon, and with `ui` beside the application, the editor, the dictation helper
+# and the CEF browser host. A missing standalone package skips its
 # lane. When an older commit owns some targets in the shared library, the lane
 # still tests them there.
 TEST_LANES = lane_manifest.sentinel_test_lanes(Path(__file__).resolve().parents[1])

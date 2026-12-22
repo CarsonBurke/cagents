@@ -73,7 +73,7 @@ directories, so nothing reaches the real desktop, daemon or provider config:
 3. **Compositor**: KWin's virtual backend, with its own HOME, hosting a nested
    niri session that `niri-harness` drives (`drive observe`, `drive click`,
    `shot`).
-4. **App**: the side's `scripts/run-development --browserless`, started from
+4. **App**: the side's `scripts/run-development`, started from
    an empty environment. Until its window appears, its `cargo` only accepts
    what `build` compiled, so a session never compiles under the native lock.
 

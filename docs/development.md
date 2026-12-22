@@ -1050,8 +1050,8 @@ The feature lanes coexist in one build directory: a no-op check of one lane
 stays a no-op after building the others. With a per-checkout build directory,
 such as `build-dir = "/var/tmp/cargo-build{workspace-root}/target"` in
 `~/.cargo/config.toml`, the cost per worktree is the first build of each lane. On a 24-thread, 60 GiB host
-a cold check took 35 s for the CLI, 53 s for the host, 62 s for the UI and
-126 s for the integrated UI; the single `cagents` crate is most of each.
+a cold check took 35 s for the CLI, 53 s for the host and 62 s for the UI;
+the single `cagents` crate is most of each.
 
 ### Watching main after merges
 
@@ -1066,11 +1066,10 @@ the earliest commit at which each fails. It does not fetch again until it has
 finished the bisection and posted its report. Each tip it checks
 gets separate `scripts/cargo-gate clippy --locked --no-default-features`
 commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
-The host and application lanes include the Git watcher, and both application
-lanes also check the Settings package. The integrated browser lane enables the
-Wayland registry fixture. The dictation and CEF lanes select their engines.
+The host and `app` lanes include the Git watcher, and `app` also checks the
+Settings package. The dictation and CEF lanes select their engines.
 The editor lane lints the kit with its production features. The application
-tests enable the kit's `test-support` feature in the two application lanes.
+tests enable the kit's `test-support` feature in the `app` lane.
 
 The `daemon` lane checks `--lib --bins` for the host packages. The host lane's
 test targets enable the shared library's `test-support` feature.
@@ -1130,11 +1129,11 @@ code results. It retries lanes with infrastructure or fixture-marker refusals.
 Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
-the shared library with `host` and the daemon, the shared library and application with `ui`,
-the application, UI kit and Settings with the integrated browser
-(`cagents-ui/browser-protocol-fixture`), `-p ceditor`
+the shared library with `host` and the daemon, the shared library with `ui`
+beside the application, UI kit and Settings with the browser's Wayland registry
+fixture (`cagents-ui/browser-protocol-fixture`), the CEF browser host, `-p ceditor`
 and the dictation helper: at least what each `mise run test:*` lane runs. The
-UI and browser lanes run two test threads (#2058), the others one per CPU, and
+UI lane runs eight test threads (#2058), the others one per CPU, and
 a caller's `CAGENTS_TEST_*`, `RUST_TEST_*` and compiler-flag variables are
 not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
@@ -1536,8 +1535,8 @@ same command kinds and phase sample counts across windows alongside the
 lease rate and slot wait. An exact foreign route means the selected slot
 belonged to another worktree and had a distance of zero. `probe_fresh`
 confirms that Cargo completed through the compiler guard without compiling.
-Metadata shadow comparisons report
-would-be cross-slot candidates and their byte and diagnostic agreement.
+`unit_store` counts the compiler units the [shared store](#compiled-units-shared-between-slots)
+served (`hit`), compiled (`miss`), then `kept` or `refused`, and the time spent on that.
 
 A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
@@ -1710,16 +1709,44 @@ off or on discards the workspace crates' incremental state once. Dependencies,
 commands that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set
 yourself are left as they are.
 
-Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
-debug library metadata compiles of `cagents-git-watch` through this wrapper.
-An eligible successful compile can append fingerprints, compile duration and
-observation duration to the slot's private `metadata-shadow.jsonl`, capped at
-1 MiB per slot. Comparable candidate fingerprints can be checked against the
-recorded metadata and diagnostic digests from other slots. The input
-fingerprints describe files observed after rustc completes. Each command
-still runs its compiler and uses its own incremental state. If a sample
-cannot be read or written, the compiler result stands. Compare the accepted
-samples as a pilot cohort. Leave the variable unset to skip the observer.
+#### Compiled units shared between slots
+
+The same wrapper asks a store beside the slots,
+`~/.cache/cagents-offload/<repository>/unit-store`, before it runs rustc
+(`scripts/cargo_unit_store.py`). Without it, each slot compiles every new
+revision of `main` for itself, and a lease that recompiles the root crate
+costs five to ten times the compiler time of one that doesn't. When any slot has
+already compiled a unit from the same inputs, its outputs are cloned into
+place, its warnings are shown again and rustc doesn't run. The
+[probe](#sharing-a-host-between-several-checkouts) asks too, so a build the
+store covers whole takes no memory shares.
+
+A unit's inputs are the compiler, its arguments, the content of the metadata and
+native archives it links to, every source file and `env!` variable rustc says it
+read, and for a package in the checkout the files a procedural macro can read
+without rustc knowing: its manifest and whatever isn't Rust or Markdown, outside
+hidden directories, `tests`, `benches`, `examples` and packages nested in it.
+The workspace's root package counts only those under `src`. A macro that reads
+files elsewhere needs `package_files` to name them.
+
+The store holds libraries, procedural macros, build scripts and whatever is only
+checked, test targets included. Test harnesses and other executables still link
+in each slot. Outputs mustn't name the slot, so rustc writes `/cagents-slot`
+where the slot's path would go, including in debug information and
+`CAGENTS_CHECKOUT_ROOT`; one that names the slot regardless, as through
+`env!("CARGO_MANIFEST_DIR")`, isn't kept, and `unit-store.jsonl` there says
+which. Every crate above it then compiles in each slot too, so keep such paths
+out of library code. A slot asks for everything again once when it adopts the
+store, and for a profile where a command without the store, or an older gate,
+has since compiled something.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `CAGENTS_UNIT_STORE` | `1` | `0` compiles everything. `verify` also compiles what the store has, and notes in `unit-store.jsonl` whether the outputs agree. |
+| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units used longest ago go; a quarter of it below 80 GiB free. |
+
+To turn it off for everyone on the build host, create a file named `off` in the store's
+directory.
 
 A checkout's gate defers to the installed one, `/var/tmp/cagents-cargo-gate`
 (`CAGENTS_BUILD_INSTALLED_GATE`; empty disables this), when the installed
@@ -1930,7 +1957,7 @@ isolated command and the mismatching observation. Stop other writers using
 those same build directories. From the selected checkout, run a package-scoped
 clean, then immediately repeat the **same isolated command** with the **same
 Cargo environment, profile, target and build directories**. For example, after
-identifying `libsqlite3-sys` as the affected package in a browserless UI check:
+identifying `libsqlite3-sys` as the affected package in a UI check:
 
 ```sh
 # Explicit maintenance operation: only after evidence identifies this package.
@@ -1985,9 +2012,9 @@ and optimized `dev-runtime` dependencies are intentional.
 
 Rust, C/C++, Zig, and linker allocations consume **system RAM**, not GPU VRAM.
 Lowering Cargo concurrency does not reclaim memory held by other workloads or
-guarantee a build fits when RAM and swap are already under pressure. Browserless
-lanes skip building the CEF browser host when embedded-browser behavior is
-not being changed.
+guarantee a build fits when RAM and swap are already under pressure. Only
+the `cef` lane builds the CEF browser host; skip it when embedded-browser
+behavior is not being changed.
 
 ### Memory limits
 
@@ -2026,8 +2053,8 @@ The log keeps the active file and one rotated `.log.1` file, each at most 1 MiB.
 
 A script's `cargo test` under `cargo-gate exec` reaches the gate's `cargo`, so it is
 covered, and so is its compile, which runs inside the limit there. A UI test rebuild
-peaked at about 11 GiB with page cache, so it fits, but a cold build and an
-integrated one are unmeasured.
+peaked at about 11 GiB with page cache, so it fits, but a cold build is
+unmeasured.
 
 **Writing a mutation harness:** a mutant can turn a bounded loop into an endless
 one that allocates, so run each mutant through `scripts/cargo-gate test` or
@@ -2413,9 +2440,7 @@ runs the application's tests (`-p cagents-ui`), `ui-kit`
 the widgets' and views' tests (`-p cagents-ui-kit`), `ui-transcript` the chat
 pane's rendering leaves' tests (`-p cagents-ui-transcript`), which build
 without the application's library and its test harness;
-`shared-ui` runs the shared library's tests under `--features ui`, and `browser`
-runs the application's tests with the integrated browser, which is the only
-lane that compiles its `browser::` modules:
+`shared-ui` runs the shared library's tests under `--features ui`:
 
 ```sh
 scripts/test-lib cli --prefix control::completions::
@@ -2428,7 +2453,7 @@ scripts/test-lib ui --profile dev-runtime --prefix app::chat_ui::
 scripts/test-lib ui-kit --prefix editor::
 scripts/test-lib ui-transcript --prefix chat_ui::markdown::
 scripts/test-lib shared-ui --prefix settings::
-scripts/test-lib browser --prefix browser::
+scripts/test-lib ui --prefix browser::
 ```
 
 On glibc Linux (x86-64 or ARM64), run the provider-update contract from a
