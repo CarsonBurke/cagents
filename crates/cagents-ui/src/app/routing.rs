@@ -57,6 +57,16 @@ pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
 
 #[cfg(target_os = "linux")]
 pub(super) fn browser_shortcut(card: CardId, event: &keyboard::Event) -> Option<Message> {
+    if let keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+        && let Some(step) = crate::interaction::font_zoom_chord(key, *physical_key, *modifiers)
+    {
+        return Some(Message::BrowserView(card, browser_view::Action::Zoom(step)));
+    }
     let chords: Vec<_> = browser_chords()
         .into_iter()
         .filter_map(|(chord, message)| Some((settings::parse_shortcut(&chord).ok()?, message)))
@@ -243,6 +253,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::BrowserForward(_)
         | Message::BrowserReload(_)
         | Message::BrowserStop(_)
+        | Message::BrowserView(..)
         | Message::FocusBrowserAddress(_)
         | Message::BrowserAddressChanged { .. }
         | Message::BrowserNavigate(_) => true,

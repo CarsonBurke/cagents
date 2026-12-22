@@ -3076,6 +3076,10 @@ impl Cagents {
                         {
                             return self.handle_terminal_find(terminal_ui::Action::Open(card));
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(card) = self.workspace.focused() {
+                            return self.update_browser_view(card, browser_view::Action::OpenFind);
+                        }
                         Task::none()
                     }
                 }
