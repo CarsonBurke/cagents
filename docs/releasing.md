@@ -49,7 +49,10 @@ binaries were built without debug assertions or the development feature, the
 setting their whole production identity follows) and safe shutdown, live-daemon removal guards, and
 preservation of unrelated files and saved app data. The compiler environment
 remains Ubuntu 22.04; runtime smoke does not replace the glibc baseline checks.
-The smoke also checks Ceditor's version and verifies that the full archive,
+The smoke has each installed browser host draw a page
+(`cagents-browser --self-test`), which shows its Chromium data, subprocesses
+and sandbox work as packaged, where the system allows user namespaces; a host
+without `--self-test` skips it. It also checks Ceditor's version and verifies that the full archive,
 Debian package, and editor-only archive carry identical Ceditor executables.
 Before compiling, the builder validates the runtime cache or provisions it with
 network access using `scripts/prepare-release-smoke-rootfs`. Every artifact

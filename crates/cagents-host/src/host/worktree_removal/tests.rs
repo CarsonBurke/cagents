@@ -114,7 +114,7 @@ fn installation_waits_for_launches_already_admitted() {
 #[test]
 fn the_process_scan_finds_working_directories_and_open_files() {
     let (root, worktree) = tree();
-    let scan = || occupant(Path::new("/proc"), &worktree, std::process::id()).unwrap();
+    let scan = || occupant(Path::new("/proc"), &worktree, &[std::process::id()]).unwrap();
     assert_eq!(scan(), None);
     let mut resident = std::process::Command::new("sleep")
         .arg("30")
@@ -156,6 +156,47 @@ fn removal_refuses_when_mapped_file_occupancy_cannot_be_checked() {
     assert!(worktree.is_dir());
 }
 
+/// Closing the worktree's own sessions ends what they run there. An editor,
+/// or an agent opened in another checkout, keeps running.
+#[test]
+fn only_the_worktrees_own_sessions_take_their_processes_with_them() {
+    use std::os::unix::fs::symlink;
+    let (root, worktree) = tree();
+    let proc = root.path().join("proc");
+    let programs = Path::new("/usr/bin");
+    let other = root.path().join("other");
+    for (pid, parent, name, program, directory) in [
+        (1, 0, "init", programs.join("init"), &other),
+        (10, 1, "cagentsd", programs.join("cagentsd"), &other),
+        (11, 10, "sh) S 1 (", programs.join("sh"), &worktree),
+        // A session host an earlier daemon started.
+        (20, 1, "worker", programs.join("cagentsd (deleted)"), &other),
+        (21, 20, "zsh", programs.join("zsh"), &worktree),
+        (22, 21, "vim", programs.join("vim"), &worktree),
+        // An agent opened elsewhere that runs a command here.
+        (23, 20, "claude", programs.join("claude"), &other),
+        (24, 23, "cargo", programs.join("cargo"), &worktree),
+        (30, 1, "code", programs.join("code"), &worktree),
+        (31, 30, "node", programs.join("node"), &worktree),
+        // A daemon under test, built and running in the worktree.
+        (40, 1, "cagentsd", worktree.join("target/cagentsd"), &other),
+        (41, 40, "sh", programs.join("sh"), &worktree),
+    ] {
+        let process = proc.join(pid.to_string());
+        std::fs::create_dir_all(&process).unwrap();
+        std::fs::write(
+            process.join("stat"),
+            format!("{pid} ({name}) S {parent} 0 0\n"),
+        )
+        .unwrap();
+        symlink(program, process.join("exe")).unwrap();
+        symlink(directory, process.join("cwd")).unwrap();
+    }
+    let mut closing = closing_processes(&proc, 10, &worktree).unwrap();
+    closing.sort_unstable();
+    assert_eq!(closing, [10, 11, 20, 21, 22]);
+}
+
 #[test]
 fn the_process_scan_finds_mapped_files_after_the_descriptor_closes() {
     use std::os::unix::fs::symlink;
@@ -171,7 +212,7 @@ fn the_process_scan_finds_mapped_files_after_the_descriptor_closes() {
     }
     let mapping = process.join("map_files/1000-2000");
     symlink(root.path().join("other/notes"), &mapping).unwrap();
-    assert_eq!(occupant(&proc, &worktree, 0).unwrap(), None);
+    assert_eq!(occupant(&proc, &worktree, &[0]).unwrap(), None);
 
     // Linux keeps this link after mmap's originating descriptor is closed.
     let file = worktree.join("child/notes");
@@ -185,17 +226,17 @@ fn the_process_scan_finds_mapped_files_after_the_descriptor_closes() {
             .is_none()
     );
     let expected = Some((7, "mapped-writer".into()));
-    assert_eq!(occupant(&proc, &worktree, 0).unwrap(), expected);
-    assert_eq!(occupant(&proc, &worktree, 7).unwrap(), None);
+    assert_eq!(occupant(&proc, &worktree, &[0]).unwrap(), expected);
+    assert_eq!(occupant(&proc, &worktree, &[7]).unwrap(), None);
 
     std::fs::remove_file(&file).unwrap();
     std::fs::remove_file(&mapping).unwrap();
     let mut deleted = file.into_os_string();
     deleted.push(" (deleted)");
     symlink(deleted, &mapping).unwrap();
-    assert_eq!(occupant(&proc, &worktree, 0).unwrap(), expected);
+    assert_eq!(occupant(&proc, &worktree, &[0]).unwrap(), expected);
     std::fs::remove_file(mapping).unwrap();
-    assert_eq!(occupant(&proc, &worktree, 0).unwrap(), None);
+    assert_eq!(occupant(&proc, &worktree, &[0]).unwrap(), None);
 }
 
 #[test]
@@ -316,4 +357,48 @@ fn reservation_checks_do_not_block_on_host_mutex() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("account_lifecycle and worktree_removal checks must not serialize on HostMutex");
     worker.join().unwrap();
+}
+
+/// A process that came and went after the content was read may have written
+/// what no snapshot holds.
+#[test]
+fn content_is_read_again_after_a_passing_process() {
+    use std::{cell::Cell, time::Duration};
+    const GRACE: Duration = Duration::from_secs(5);
+    let using = || Err("using this worktree".to_owned());
+
+    let (reads, passing, wrote) = (Cell::new(0), Cell::new(false), Cell::new(false));
+    let result = read_undisturbed(
+        |grace| {
+            if grace.is_zero() && !wrote.get() {
+                passing.set(true);
+                return using();
+            }
+            // Given time, it writes its file and leaves.
+            wrote.set(wrote.get() || passing.replace(false));
+            Ok(())
+        },
+        GRACE,
+        || {
+            reads.set(reads.get() + 1);
+            if wrote.get() {
+                Err("changed".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!((result, reads.get()), (Err("changed".into()), 2));
+
+    let reads = Cell::new(0);
+    let read = || {
+        reads.set(reads.get() + 1);
+        Ok(())
+    };
+    let result = read_undisturbed(
+        |grace| if grace.is_zero() { using() } else { Ok(()) },
+        GRACE,
+        read,
+    );
+    assert_eq!((result, reads.get()), (using(), READ_ATTEMPTS));
 }

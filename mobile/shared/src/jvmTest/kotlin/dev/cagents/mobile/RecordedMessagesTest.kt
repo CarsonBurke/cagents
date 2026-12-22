@@ -513,6 +513,11 @@ class RecordedMessagesTest {
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),
             "conversation.answer with note" to Call.Answer(session, "r2", "deny", emptyList(), note = "Use the staging database instead."),
+            "request.answer" to Call.AnswerRequest("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", "pR1q8cJm0kXz4Vb2nT7wYg", "allow"),
+            "request.answer with choice and note" to Call.AnswerRequest(
+                "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", "pR1q8cJm0kXz4Vb2nT7wYg", "deny",
+                listOf(FieldAnswer("registry", listOf("crates-io"))), note = "Wait until the changelog is merged.",
+            ),
             "conversation.remove_queued" to Call.RemoveQueued(session, "q1"),
             "conversation.send_queued_now" to Call.SendQueuedNow(session),
             "conversation.set_model" to Call.SetModel(session, "opus", "high"),

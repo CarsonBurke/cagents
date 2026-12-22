@@ -541,8 +541,9 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
 fn typing_finds_work_and_enter_opens_the_first() {
     let mut state = viewing(two_projects(), Vec::new());
     state.update(Action::Step(1));
+    // As the project's name does.
     state.update(Action::Query("s".into()));
-    assert_eq!(shown(&state), ["First", "Second"]);
+    assert_eq!(shown(&state), ["First", "Second", "1 older"]);
     let effects = state.update(Action::OpenCurrent);
     let first = CardRef::of(&branch("atlas", "a", "First", 1));
     assert!(

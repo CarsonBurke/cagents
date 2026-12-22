@@ -1371,17 +1371,19 @@ impl Application for Editor {
                     let persist_expansion = matches!(action, SidebarAction::ToggleDirectory { .. });
                     let task = match action {
                         SidebarAction::RequestDiscard { .. } => {
-                            widget::text_input::focus(sidebar::discard_cancel_id())
-                                .map(cosmic::Action::App)
+                            cagents_ui_kit::question::Question::DiscardChanges
+                                .focus(sidebar::discard_cancel_id(), sidebar::discard_confirm_id())
                         }
                         SidebarAction::CancelDiscard | SidebarAction::CancelGitConfirmation => {
                             self.resume_pending_files()
                         }
                         SidebarAction::RequestStageConflictMarkers { .. }
-                        | SidebarAction::RequestAbortOperation { .. } => {
-                            widget::text_input::focus(sidebar::git_confirmation_cancel_id())
-                                .map(cosmic::Action::App)
-                        }
+                        | SidebarAction::RequestAbortOperation { .. } => self
+                            .pending_git_confirmation()
+                            .map(sidebar::GitConfirmation::initial_focus)
+                            .map_or_else(Task::none, |focus| {
+                                iced::widget::operation::focus(focus).map(cosmic::Action::App)
+                            }),
                         SidebarAction::ConfirmStageConflictMarkers { key, selection } => {
                             let worktree = key.canonical_path;
                             self.git_command(id, MutationKind::Stage, move |service, _| {
@@ -2698,7 +2700,7 @@ impl Application for Editor {
                     pending,
                     self.current()
                         .and_then(|tab| tab.sidebar.source_control.as_ref()),
-                    cagents_ui_kit::question::Question::ConfirmGitCommand.surface_id(),
+                    pending.question().surface_id(),
                 )
                 .map(Message::Sidebar),
                 Message::Sidebar(SidebarAction::CancelGitConfirmation),

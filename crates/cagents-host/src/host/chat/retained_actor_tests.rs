@@ -6204,6 +6204,19 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
         || first_handle.background_tasks() == Some(1),
         "the background shell was never reported",
     );
+    // Deleting its worktree would end the shell too, so the review says it works.
+    let directory = host.lock().unwrap().chats[&first]
+        .session()
+        .launch
+        .recipe
+        .working_directory
+        .clone();
+    let reviewed = crate::host::client::worktree_sessions(&host, 1, &directory).unwrap();
+    assert!(
+        reviewed
+            .iter()
+            .any(|session| session.id == first && session.working)
+    );
     let refused = start(1).unwrap_err();
     assert_eq!(refused.code, ProtocolErrorCode::ChatCapacity, "{refused:?}");
     assert!(!first_handle.is_completed());

@@ -217,6 +217,7 @@ class SmokeBoundary(unittest.TestCase):
             for flag in ("--unshare-all", "--clearenv", "--die-with-parent", "--new-session"):
                 self.assertIn(flag, arguments)
             self.assertEqual(arguments[arguments.index("--uid") + 1], "0")
+            self.assertEqual(arguments[arguments.index("--cap-add") + 1], "CAP_SETFCAP")
             self.assertEqual(arguments[arguments.index("--gid") + 1], "0")
             binds = [(arguments[i], arguments[i + 1], arguments[i + 2])
                      for i, argument in enumerate(arguments) if argument in ("--bind", "--ro-bind")]

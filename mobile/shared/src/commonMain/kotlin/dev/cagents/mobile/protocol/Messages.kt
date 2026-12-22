@@ -57,6 +57,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** What each waiting session's request asks, in a line. */
     RequestSummaries("request_summaries"),
 
+    /** [RequestSummary.token] and [RequestSummary.quick]: answering a request without watching its conversation. */
+    AnswerUnwatched("answer_unwatched"),
+
     /** [ConversationState.controls]: taking back a queued message and sending the queue now. */
     QueueControl("queue_control"),
 

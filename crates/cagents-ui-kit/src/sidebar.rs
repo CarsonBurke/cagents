@@ -2734,6 +2734,20 @@ impl GitConfirmation {
         }
     }
 
+    /// The question that asks it, which decides where the keyboard starts.
+    pub fn question(&self) -> crate::question::Question {
+        match self {
+            Self::StageConflictMarkers { .. } => crate::question::Question::StageConflictMarkers,
+            Self::AbortOperation { .. } => crate::question::Question::AbortGitOperation,
+        }
+    }
+
+    /// The control it opens with keyboard focus on.
+    pub fn initial_focus(&self) -> widget::Id {
+        self.question()
+            .initial_focus(git_confirmation_cancel_id(), git_confirmation_confirm_id())
+    }
+
     /// The one action that runs the confirmed command.
     pub fn confirm_action(&self) -> SidebarAction {
         match self {

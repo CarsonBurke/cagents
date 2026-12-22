@@ -77,8 +77,10 @@ impl Dialog {
         self.check
     }
 
-    pub(super) fn focus_target(&self) -> widget::Id {
-        dialog_ui::Question::DismissCandidates.initial_focus(close_focus_id(), focus_id())
+    /// Where the question opens. `ready` is false when Confirm was refused,
+    /// which disables it.
+    fn focus_target(&self, ready: bool) -> widget::Id {
+        dialog_ui::Question::DismissCandidates.initial_focus_if(ready, close_focus_id(), focus_id())
     }
 
     /// The distinct worktrees the dismissal can delete: candidates sharing
@@ -158,7 +160,7 @@ impl Cagents {
             check: self.candidates_selection_ui.next_check,
             device: HashMap::new(),
         };
-        let focus = dialog.focus_target();
+        let focus = dialog.focus_target(true);
         self.candidates_selection_ui.dialog = Some(dialog);
         iced::widget::operation::focus(focus).map(cosmic::Action::App)
     }
@@ -173,6 +175,18 @@ impl Cagents {
                 .find(|worktree| worktree.path == path)
                 .map(|worktree| (project.id, worktree.id))
         })
+    }
+
+    /// Where the open dismissal question takes the keyboard back.
+    pub(super) fn candidates_dismissal_focus(&self) -> Option<widget::Id> {
+        let dialog = self.candidates_selection_ui.dialog.as_ref()?;
+        let loses_work = dialog.delete_worktrees
+            && dialog
+                .worktrees()
+                .any(|(project, worktree, _)| self.worktree_loss(project, worktree).is_some());
+        let ready =
+            !dialog.device_holds() && !loses_work && self.dismissal_blockers(dialog).is_empty();
+        Some(dialog.focus_target(ready))
     }
 
     /// Why each worktree to delete can't go yet, as the sidebar says it,
@@ -283,7 +297,7 @@ impl Cagents {
                 // Any blocker holds the whole group, so the confirmation
                 // never carries out a subset the person did not choose.
                 if dialog.device_holds() || !self.dismissal_blockers(&dialog).is_empty() {
-                    let focus = dialog.focus_target();
+                    let focus = dialog.focus_target(false);
                     self.candidates_selection_ui.dialog = Some(dialog);
                     return iced::widget::operation::focus(focus).map(cosmic::Action::App);
                 }
