@@ -3919,7 +3919,11 @@ fn a_devices_switch_takes_effect_at_once_and_says_when_it_did_not() {
 fn a_device_says_who_decides_its_prompts_and_what_is_in_the_way() {
     use crate::device_trust::RelayState;
     let caption = |allowed, state, enabled| {
-        device_caption(&prompt_device("laptop", allowed, state), enabled).into_owned()
+        let automation = Automation {
+            enabled,
+            ..automation()
+        };
+        device_caption(&prompt_device("laptop", allowed, state), &automation).into_owned()
     };
     assert_eq!(
         caption(false, None, true),
@@ -3930,6 +3934,15 @@ fn a_device_says_who_decides_its_prompts_and_what_is_in_the_way() {
         "Connected"
     );
     assert_eq!(caption(true, None, true), "Connecting…");
+    let blocked = Automation {
+        enabled: true,
+        blocked: Some("Its project is gone".into()),
+        ..automation()
+    };
+    assert_eq!(
+        device_caption(&prompt_device("laptop", true, None), &blocked),
+        "Its prompts are decided once this automation can run"
+    );
     assert_eq!(
         caption(true, None, false),
         "Its prompts are decided once this automation is on"

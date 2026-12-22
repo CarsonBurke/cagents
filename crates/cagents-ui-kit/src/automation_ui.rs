@@ -2013,9 +2013,9 @@ impl State {
         self.read_list()
     }
 
-    /// The poll's reads of an open automation after its runs: decisions,
-    /// the linked devices it covers, lifecycle receipts while shown, why the system paused it, then the
-    /// list beside it.
+    /// The poll's reads of an open automation after its runs: decisions, the
+    /// linked devices it covers, lifecycle receipts while shown, why the
+    /// system paused it, then the list beside it.
     fn read_after_history(&mut self) -> Option<Effect> {
         if self.shows_commands() {
             self.changed = true;
@@ -4188,7 +4188,7 @@ impl State {
                     .as_ref()
                     .filter(|selected| covers_devices(selected) && !self.prompt_devices.is_empty())
                 {
-                    content = content.push(self.devices_view(selected.enabled, busy));
+                    content = content.push(self.devices_view(selected, busy));
                 }
                 if let Some(decisions) = self.decisions.as_ref().filter(|decisions| {
                     self.selected
@@ -4572,7 +4572,7 @@ fn covers_devices(automation: &Automation) -> bool {
 
 /// What stands under a linked device's switch: who decides its prompts, and
 /// what keeps an automation from reaching them.
-fn device_caption(device: &PromptDevice, enabled: bool) -> Cow<'_, str> {
+fn device_caption<'a>(device: &'a PromptDevice, automation: &Automation) -> Cow<'a, str> {
     use crate::device_trust::RelayState;
     if !device.allowed {
         return "Its prompts wait for you or its own automations".into();
@@ -4587,24 +4587,28 @@ fn device_caption(device: &PromptDevice, enabled: bool) -> Cow<'_, str> {
             "Update cagents on it before its prompts can be decided here".into()
         }
         Some(RelayState::Connecting) => "Connecting…".into(),
-        None if enabled => "Connecting…".into(),
-        None => "Its prompts are decided once this automation is on".into(),
+        None if !automation.enabled => "Its prompts are decided once this automation is on".into(),
+        // Why it can't is said at the top of its page.
+        None if automation.blocked.is_some() => {
+            "Its prompts are decided once this automation can run".into()
+        }
+        None => "Connecting…".into(),
     }
 }
 
 impl State {
     /// The linked devices, each with a switch for deciding its prompts here.
-    fn devices_view(&self, enabled: bool, busy: bool) -> Element<'_, Action> {
+    fn devices_view(&self, automation: &Automation, busy: bool) -> Element<'_, Action> {
         widget::column::with_children(vec![
             crate::design::title("Linked devices").into(),
             crate::design::caption(
-                "Automations that answer in every project also decide the prompts waiting on the devices you turn on. An automation on the device itself goes first.",
+                "Automations that answer in every project also decide the prompts waiting on the devices you turn on, including those waiting already. The device sends each prompt here with its session's latest messages. An automation on the device itself goes first.",
             )
             .into(),
         ])
         .extend(self.prompt_devices.iter().map(|device| {
             let name = device.device.clone();
-            let caption = crate::design::caption(device_caption(device, enabled));
+            let caption = crate::design::caption(device_caption(device, automation));
             widget::column::with_children(vec![
                 crate::ui_controls::field::toggle(device.allowed)
                     .label(device.device.clone())
