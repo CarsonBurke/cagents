@@ -2126,7 +2126,11 @@ fn an_agent_is_asked_about_the_rows_on_screen() {
     assert!(refused(&effects).starts_with("Couldn't read your comments"));
 
     // What a filter hides stays selected and is not asked about.
+    // The bar and its button say so before it is pressed.
+    assert!(says(&state, "Ask an agent"));
     state.update(Action::Query("Second".into()));
+    assert!(says(&state, "2 selected, 1 hidden"));
+    assert!(says(&state, "Ask an agent about 1"));
     let effects = press(&mut state, "/", none);
     assert_eq!(asked(&effects), [&key("b")]);
     state.update(Action::AskedRead(Ok(Vec::new())));
