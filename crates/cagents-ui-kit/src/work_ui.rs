@@ -1332,7 +1332,7 @@ impl State {
     /// is the account's, so every project reports it at once. The projects
     /// and their exact reasons are a click away.
     fn status(&self) -> Option<Element<'_, Action>> {
-        let board = self.board.as_ref()?;
+        self.board.as_ref()?;
         // The daemon sends a board only when it changes, so its age says
         // nothing about how current it is; a live subscription is current.
         let mut parts: Vec<Element<'_, Action>> = vec![

@@ -23,7 +23,7 @@ use super::{
 use crate::{
     agent::Provider,
     candidates::{Candidate, State as CandidateState},
-    design::{self, Tone, space},
+    design::{self, space},
     interaction::{RichTip, tooltip},
     settings::PullRequestFilter,
     sidebar::{AttentionState, WorktreePullRequestState},
