@@ -543,6 +543,14 @@ fn drop_note(insertion: &file_drop::Insertion, more: Option<String>) -> Option<S
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
+/// An error's words as a sentence, for another to follow.
+fn sentence(mut error: String) -> String {
+    if !error.ends_with(['.', '!', '?', '…']) {
+        error.push('.');
+    }
+    error
+}
+
 /// Stages `files` into `attachments` in order, stopping at the first that
 /// can't be; those before it stay there.
 fn stage_files(
@@ -615,7 +623,7 @@ fn stage_drop(
         .map(file_drop::Item::File)
         .collect();
     let stopped = file_drop::Dropped::Items(unsent)
-        .insertion_elsewhere(file_drop::Spelling::Plain, error.to_string())
+        .insertion_elsewhere(file_drop::Spelling::Plain, sentence(error.to_string()))
         .refusal();
     Ok((attachments, stopped))
 }
@@ -1006,8 +1014,8 @@ impl Runtime {
     /// Says what a drop did, `insert` being the attachments it goes on
     /// loading. A Send waiting for attachments was to carry any files the
     /// drop `left_out`, so it doesn't go without them. The note then lasts as
-    /// long as the draft does, unless that has nothing in it and the drop
-    /// `adds` nothing.
+    /// long as the draft does, unless that has nothing in it, the drop `adds`
+    /// nothing and no other attachment is on its way into it.
     fn note_drop(
         &mut self,
         note: String,
@@ -1015,9 +1023,16 @@ impl Runtime {
         adds: bool,
         insert: Option<draft_input::InputId>,
     ) {
-        if left_out && self.keep_draft_after_attachment_failure(format!("{note} {SEND_AGAIN}")) {
+        let kept = format!("{note} {SEND_AGAIN}");
+        if left_out && self.keep_draft_after_attachment_failure(kept.clone()) {
             if adds || self.composer_has_draft() {
                 self.drop_attempt_note();
+                return;
+            }
+            if self.attachment_inserts.count() > usize::from(insert.is_some()) {
+                // Said of the empty draft now, and of what the others put
+                // in it once they land.
+                self.note_attempt(kept);
                 return;
             }
             self.end_standing(&composer_note::Standing::SendAgain);
@@ -1238,7 +1253,10 @@ impl Cagents {
             if insertion.kept.len() < 2 {
                 return error;
             }
-            let whole = |message| format!("{message} Nothing from this drop was attached.");
+            let whole = |message| {
+                let message = sentence(message);
+                format!("{message} Nothing from this drop was attached.")
+            };
             match error {
                 Refused(message) => Refused(whole(message)),
                 TimedOut(message) => TimedOut(whole(message)),
@@ -2607,10 +2625,98 @@ pub(super) mod tests {
         assert_eq!(attachments, [Attachment::file(&sent)]);
         let stopped = stopped.unwrap();
         assert!(
-            stopped.starts_with("Left out missing.png and later.txt: Cannot open image"),
+            stopped.starts_with("Left out missing.png and later.txt: Cannot open image")
+                && stopped.ends_with('.'),
             "{stopped}"
         );
         assert!(stage(false).is_err());
+    }
+
+    #[test]
+    fn a_waiting_send_does_not_go_without_the_files_a_drop_stopped_at() {
+        let _admission = attachment_draft::test_admission();
+        let directory = tempfile::tempdir().unwrap();
+        let sent = directory.path().join("sent.txt");
+        std::fs::write(&sent, "fixture").unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("drop-partly-sent"));
+        let target = chat_runtime(&app, card).target;
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+            .capabilities
+            .attachments = true;
+        write(&mut app, card, "Read these");
+        let task = app.handle_attachment_drop(
+            target,
+            file_drop::Payload::new(
+                "text/uri-list".into(),
+                format!("{}\n", Url::from_file_path(&sent).unwrap()).into_bytes(),
+            ),
+            chat::attachable_size,
+        );
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let answer = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(file_answer(task));
+        let Message::ChatUi(Action::DropPrepared(job, provider, text, Ok(attachments))) = answer
+        else {
+            panic!("the file is staged");
+        };
+        let text = DropText {
+            here: file_drop::Dropped::Items(Vec::new()).insertion(file_drop::Spelling::Plain),
+            dropped: text.dropped.clone(),
+            stopped: Some("Left out later.txt: the connection closed.".into()),
+        };
+        drop(app.update(Message::ChatUi(Action::DropPrepared(
+            job,
+            provider,
+            Arc::new(text),
+            Ok(attachments),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachments, [Attachment::file(&sent)]);
+        assert_eq!(runtime.composer.text(), "Read these ");
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(format!("Left out later.txt: the connection closed. {SEND_AGAIN}").as_str())
+        );
+    }
+
+    /// Nothing in the composer is there to send again yet, but what is on its
+    /// way will be.
+    #[test]
+    fn a_send_stopped_before_its_attachments_land_is_told_of_until_they_have() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("drop-refused"));
+        let target = chat_runtime(&app, card).target;
+        let (worker, lease) = attachment_draft::admit_drop().unwrap();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .attachments = true;
+        let loading = runtime.begin_dropped_attachments(worker, lease);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+
+        runtime.note_drop("Left out third.txt.".into(), true, false, None);
+        runtime.settle_composer_note();
+        let note = format!("Left out third.txt. {SEND_AGAIN}");
+        assert_eq!(runtime.composer_note(), Some(note.as_str()));
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+
+        let _ = runtime.settle_attachment_insert(
+            draft_input::Receipt::Files(loading.input),
+            "",
+            vec![Attachment::file("/fixture/first.txt")],
+            CarriedImages::default(),
+        );
+        assert_eq!(runtime.attachments.len(), 1);
+        assert_eq!(runtime.composer_note(), Some(note.as_str()));
     }
 
     #[test]
