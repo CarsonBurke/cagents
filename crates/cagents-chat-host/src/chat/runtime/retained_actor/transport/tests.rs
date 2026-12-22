@@ -2067,19 +2067,17 @@ fn a_state_reply_words_no_notice() {
     let fixture = resident_fixture();
     {
         let mut state = fixture.server.actor.0.state.lock().unwrap();
-        state
-            .notification_preview
-            .observe(&chat::Event::Item(chat::Item {
-                id: "answer".into(),
-                role: chat::Role::Assistant,
-                at: None,
-                started_at: None,
-                content: chat::ItemContent::Text {
-                    text: "The **answer**".into(),
-                    thinking: false,
-                    phase: chat::Phase::default(),
-                },
-            }));
+        Arc::make_mut(&mut state.notification_preview).observe(&chat::Event::Item(chat::Item {
+            id: "answer".into(),
+            role: chat::Role::Assistant,
+            at: None,
+            started_at: None,
+            content: chat::ItemContent::Text {
+                text: "The **answer**".into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+        }));
         assert_eq!(
             chat::notification::notification_content(&state, Kind::Succeeded).preview,
             "The answer"
