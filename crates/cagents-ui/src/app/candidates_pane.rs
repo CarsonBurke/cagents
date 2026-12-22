@@ -316,7 +316,11 @@ impl Cagents {
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
-            Effect::Show(card) => self.open_candidate(card),
+            Effect::ScrollTo(row) => {
+                crate::ui_controls::reveal(row, widget::Id::new(LIST_ID)).map(cosmic::Action::App)
+            }
+            Effect::Show(card) => self.show_candidate(card, false),
+            Effect::Open(card) => self.open_candidate(card),
             Effect::Work(action) => self.update_work_ui(*action),
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
             Effect::List(ticket, known) => candidates_read(
@@ -355,24 +359,16 @@ impl Cagents {
         }
     }
 
-    /// Opens a row's work where the window reads it today: its open pull
-    /// request, the page of what was filed from it, or else its worktree.
+    /// Opens a row's work: its pull request on the page beside the list, which
+    /// takes the keyboard once it shows it, the page of what was filed from
+    /// it, or else its worktree.
     fn open_candidate(&mut self, card: CardRef) -> Task<Message> {
-        let item = self
-            .work_ui
-            .board()
-            .and_then(|board| board.items.iter().find(|item| card.names(item)));
-        let pull_request = item
-            .and_then(|item| item.pull_request.as_ref())
-            .filter(|pull_request| pull_request.state == crate::work::PullRequestState::Open)
-            .map(|pull_request| Destination::PullRequest {
-                number: pull_request.number,
-                url: pull_request.url.clone(),
-            });
-        let filed = self.candidates_ui.filed_from(&card).map(|filed| filed.id);
-        if pull_request.is_none()
-            && let Some(filed) = filed
-        {
+        let item = self.work_ui.item(&card);
+        if item.is_some_and(|item| item.pull_request.is_some()) {
+            let enter = self.shown_candidate() == Some(&card);
+            return self.show_candidate(card, enter);
+        }
+        if let Some(filed) = self.candidates_ui.filed_from(&card).map(|filed| filed.id) {
             let effects = self.candidates_ui.open_page(filed);
             return Task::batch(
                 effects
@@ -381,16 +377,11 @@ impl Cagents {
                     .collect::<Vec<_>>(),
             );
         }
-        let destination = pull_request.or_else(|| {
-            let worktree = item?.worktree.as_ref()?;
-            Some(Destination::Worktree(worktree.path.clone()))
-        });
-        match destination {
-            Some(destination) => {
-                self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
-            }
-            None => Task::none(),
-        }
+        let Some(worktree) = item.and_then(|item| item.worktree.as_ref()) else {
+            return Task::none();
+        };
+        let destination = Destination::Worktree(worktree.path.clone());
+        self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
     }
 
     /// Remembers which work the view lists by its pull request.

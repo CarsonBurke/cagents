@@ -277,9 +277,85 @@ fn the_keyboard_walks_the_work_and_the_line_of_old_rows() {
     let effects = press(&mut state, "Enter", none);
     let third = CardRef::of(&branch("comet", "c", "Third", 3));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == third),
+        matches!(&effects[..], [Effect::Open(card)] if *card == third),
         "{effects:?}"
     );
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+}
+
+/// The page beside the list turns with the keyboard, which stays on the row.
+/// Selecting, the line of old rows and a branch that is pressed leave it as
+/// it is.
+#[test]
+fn the_page_beside_the_list_turns_to_the_row_the_keyboard_reaches() {
+    let none = Modifiers::empty();
+    let mut listed = two_projects();
+    listed.items[1].pull_request = Some(pull_request(48, "Second"));
+    let second = CardRef::of(&listed.items[1]);
+    let mut state = viewing(listed, Vec::new());
+    let turned = |effects: &[Effect]| -> Vec<CardRef> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Show(card) => Some(card.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let at = |state: &State| match &state.cursor {
+        Some(Cursor::Card(card)) => card.clone(),
+        cursor => panic!("{cursor:?}"),
+    };
+
+    for key in ["Down", "Down", "Up", "Home"] {
+        let effects = press(&mut state, key, none);
+        assert!(
+            matches!(effects[..], [Effect::Reveal(_), Effect::Show(_)]),
+            "{key}: {effects:?}"
+        );
+        assert_eq!(turned(&effects), [at(&state)], "{key}");
+    }
+    let effects = press(&mut state, "Down", Modifiers::SHIFT);
+    assert!(turned(&effects).is_empty(), "{effects:?}");
+    let effects = press(&mut state, " ", none);
+    assert!(turned(&effects).is_empty(), "{effects:?}");
+    let effects = press(&mut state, "End", none);
+    assert_eq!(current(&state).as_deref(), Some("1 older"));
+    assert!(turned(&effects).is_empty(), "{effects:?}");
+
+    // A press on a pull request turns the page too, and one on a branch,
+    // which the page could only name, opens it.
+    let effects = state.update(Action::Click(second.clone()));
+    assert_eq!(turned(&effects), [second]);
+    let first = CardRef::of(&branch("atlas", "a", "First", 1));
+    let effects = state.update(Action::Click(first.clone()));
+    assert!(
+        matches!(&effects[..], [Effect::LeaveKeyboardOn(_), Effect::Open(card)] if *card == first),
+        "{effects:?}"
+    );
+}
+
+/// Walking from the page marks and shows the row it turns to without taking
+/// the keyboard, goes past the line of old rows, and stops at either end.
+#[test]
+fn walking_from_the_page_leaves_the_keyboard_there() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::Old(true));
+    state.update(Action::Step(isize::MIN));
+    let mut walked = Vec::new();
+    for _ in 0..4 {
+        let effects = state.update(Action::Walk(1));
+        match &effects[..] {
+            [Effect::ScrollTo(row), Effect::Show(card)] => {
+                assert_eq!(*row, row_id(card));
+                walked.extend(current(&state));
+            }
+            [] => walked.push("the end".to_owned()),
+            effects => panic!("{effects:?}"),
+        }
+    }
+    assert_eq!(walked, ["Second", "Third", "Left alone", "the end"]);
+    state.update(Action::Walk(-1));
     assert_eq!(current(&state).as_deref(), Some("Third"));
 }
 
@@ -345,7 +421,7 @@ fn typing_finds_work_and_enter_opens_the_first() {
     let effects = state.update(Action::OpenCurrent);
     let first = CardRef::of(&branch("atlas", "a", "First", 1));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == first),
+        matches!(&effects[..], [Effect::Open(card)] if *card == first),
         "{effects:?}"
     );
 
@@ -355,7 +431,7 @@ fn typing_finds_work_and_enter_opens_the_first() {
     let effects = state.update(Action::OpenCurrent);
     let old = CardRef::of(&branch("atlas", "old", "Left alone", 24 * 30));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == old),
+        matches!(&effects[..], [Effect::Open(card)] if *card == old),
         "{effects:?}"
     );
     state.update(Action::Query("nothing like it".into()));
@@ -1232,7 +1308,7 @@ fn a_click_opens_and_ctrl_or_shift_clicks_select() {
     assert!(
         matches!(
             &effects[..],
-            [Effect::LeaveKeyboardOn(row), Effect::Show(card)]
+            [Effect::LeaveKeyboardOn(row), Effect::Open(card)]
                 if *row == row_id(&filed(5)) && *card == filed(5)
         ),
         "{effects:?}"

@@ -99,8 +99,8 @@ pub use popover::{
     escape_dismisses, focus_and_reveal, focus_within, focused_control, menu_anchor, menu_choice,
     menu_divider, menu_frame, menu_frame_size, menu_item, menu_rows, overlay_surface, popover,
     popover_choice, popover_item, popover_menu, popover_scroll, popover_surface, return_focus,
-    reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface, scrolling_width,
-    surface_overlay_anchor, surface_popover,
+    reveal, reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface,
+    scrolling_width, surface_overlay_anchor, surface_popover,
 };
 pub use pull_request_state::{
     CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,

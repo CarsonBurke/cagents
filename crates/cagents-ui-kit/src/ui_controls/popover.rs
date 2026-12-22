@@ -2117,6 +2117,12 @@ pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id
     reveal_in(control, list, true, None)
 }
 
+/// Scroll the scrollable `list` by the least that shows `control` whole,
+/// leaving the keyboard where it is: for a list walked from elsewhere.
+pub fn reveal<T: Send + 'static>(control: widget::Id, list: widget::Id) -> iced::Task<T> {
+    reveal_in(control, list, false, None)
+}
+
 /// Scroll the scrollable `list` so `control` heads it, as far as the list
 /// scrolls, focusing it too when `focus` says so: for a section of a list
 /// opened from elsewhere, whose header leads what it holds.

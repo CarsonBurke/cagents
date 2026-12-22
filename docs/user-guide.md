@@ -715,9 +715,11 @@ counts its commits since it left the default branch; hover its marks to see how
 much is not committed yet. Work nobody touched for as long as makes a card
 **Stale** waits behind one line at the end of the list.
 
-`↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
-its worktree when it has none. `Space` selects the row, holding `Shift` selects
-as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
+`↑` and `↓` move through the list while a pane beside it shows the pull request
+of the row you are on. `Enter` moves you into that pane, and pressing a row shows
+its pull request there too. A branch that has none yet opens its worktree on
+`Enter` or a press. `Space` selects the row, holding `Shift` selects as you move,
+and `Ctrl+A` selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
 stay selected when a filter hides them, but are left alone until they are
 listed again. Rows keep their places while you go through them, and are put in

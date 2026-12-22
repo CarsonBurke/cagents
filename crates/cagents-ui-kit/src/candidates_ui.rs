@@ -261,15 +261,20 @@ pub enum Action {
     /// The answer to a read of what was filed: `None` when the revision it
     /// checked first was the one last read.
     Listed(Ticket, Result<Option<Listed>, String>),
-    /// The keyboard moves through the list, by this many lines.
+    /// The keyboard moves through the list, by this many lines, and the page
+    /// beside it turns to the row it reaches.
     Step(isize),
+    /// The page beside the list turns to the row this many rows on, which the
+    /// list marks and shows without taking the keyboard from the page.
+    Walk(isize),
     /// The keyboard moves by this many lines, selecting what it passes.
     Extend(isize),
     /// Opens the work under the keyboard, or the line of old rows.
     OpenCurrent,
     /// Selects the row under the keyboard, or takes it out.
     ToggleCurrent,
-    /// A row was clicked: it opens, or with Ctrl or Shift held, selects.
+    /// A row was clicked: the page beside the list turns to its pull request,
+    /// or work without one opens. With Ctrl or Shift held, it is selected.
     Click(CardRef),
     /// A row's own mark was pressed: adds the row to the selection or takes
     /// it out, and does the same to the rows a drag from there passes.
@@ -349,8 +354,14 @@ pub enum Effect {
     Reveal(widget::Id),
     /// Focus this line of the list and scroll until what follows it shows.
     RevealAfter(widget::Id),
-    /// Open this work.
+    /// Scroll the list to show this line of it, leaving the keyboard where it
+    /// is.
+    ScrollTo(widget::Id),
+    /// Turn the page beside the list to this work, leaving the keyboard in
+    /// the list.
     Show(CardRef),
+    /// Open this work, or give the keyboard to the page that shows it.
+    Open(CardRef),
     /// Hand the Work board what one of its parts here was asked to do.
     Work(Box<work_ui::Action>),
     /// Remember the pull request filter.
@@ -790,10 +801,19 @@ impl State {
                 }
                 Vec::new()
             }
-            Action::Step(step) => self.step(step),
+            Action::Step(step) => {
+                let mut effects = self.step(step);
+                effects.extend(self.shows_current());
+                effects
+            }
+            Action::Walk(step) => self.walk(step),
             Action::Extend(step) => self.extend(step),
             Action::OpenCurrent => match self.current() {
-                Some((_, Line::Row(row))) => self.open(self.rows[row].card.clone()),
+                Some((_, Line::Row(row))) => {
+                    let card = self.rows[row].card.clone();
+                    self.rest_on(&card);
+                    vec![Effect::Open(card)]
+                }
                 Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
                 Some((_, Line::Project(_))) | None => Vec::new(),
             },
@@ -809,8 +829,20 @@ impl State {
                 if self.modifiers.shift() || self.modifiers.control() || self.modifiers.logo() {
                     self.check(card)
                 } else {
-                    let show = self.open(card);
-                    self.left_on().into_iter().chain(show).collect()
+                    self.rest_on(&card);
+                    let shown = self
+                        .rows
+                        .iter()
+                        .any(|row| row.card == card && row.pull_request);
+                    let left = self.left_on();
+                    let opens = if shown {
+                        Effect::Show(card)
+                    } else {
+                        // The page could only name it, which a press asks
+                        // more than.
+                        Effect::Open(card)
+                    };
+                    left.into_iter().chain([opens]).collect()
                 }
             }
             Action::Check(card) => {
@@ -1241,12 +1273,45 @@ impl State {
         }
     }
 
-    /// Opens a row's work, leaving the keyboard on the row.
-    fn open(&mut self, card: CardRef) -> Vec<Effect> {
+    /// Leaves the keyboard on a row whose work opens.
+    fn rest_on(&mut self, card: &CardRef) {
         self.menu = None;
-        self.selection.anchor_at(&card);
+        self.selection.anchor_at(card);
         self.cursor = Some(Cursor::Card(card.clone()));
-        vec![Effect::Show(card)]
+    }
+
+    /// What turns the page beside the list to the row the keyboard is on.
+    /// The line that folds the old rows away leaves the page as it is.
+    fn shows_current(&self) -> Option<Effect> {
+        match &self.cursor {
+            Some(Cursor::Card(card)) if self.cursor_line().is_some() => {
+                Some(Effect::Show(card.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Goes on by rows alone, past the line that folds the old ones away, and
+    /// no further than the first and the last of them.
+    fn walk(&mut self, step: isize) -> Vec<Effect> {
+        if self.page.is_some() || !self.ready() {
+            return Vec::new();
+        }
+        let rows: Vec<_> = self
+            .stops()
+            .filter(|line| matches!(self.lines[*line], Line::Row(_)))
+            .collect();
+        let next = self
+            .cursor_line()
+            .and_then(|line| rows.binary_search(&line).ok())
+            .and_then(|at| at.checked_add_signed(step))
+            .and_then(|at| rows.get(at));
+        let Some(Line::Row(row)) = next.map(|line| self.lines[*line]) else {
+            return Vec::new();
+        };
+        let card = self.rows[row].card.clone();
+        self.rest_on(&card);
+        vec![Effect::ScrollTo(row_id(&card)), Effect::Show(card)]
     }
 
     /// Leaves the keyboard on the row a press just acted on, so that no key
@@ -1412,8 +1477,9 @@ impl State {
     }
 
     /// The key the view answers while it has the keyboard and nothing in it
-    /// took the key. The arrows, Home and End walk the list, selecting with
-    /// Shift; Enter opens the row, Space selects it, Ctrl+A selects every
+    /// took the key. The arrows, Home and End walk the list and turn the page
+    /// beside it, or with Shift select; Enter opens the row or goes to the
+    /// page that shows it, Space selects it, Ctrl+A selects every
     /// row listed and Escape clears the selection. On a candidate's page,
     /// Escape goes back and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
