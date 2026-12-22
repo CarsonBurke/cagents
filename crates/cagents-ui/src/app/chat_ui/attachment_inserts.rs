@@ -977,9 +977,13 @@ impl Cagents {
                 // filesystem. A source may also give us a slashless path.
                 path.to_str().is_some_and(|name| !name.ends_with('/'))
             };
+            // A device window's attachments are paths on the device, where the
+            // same path is another file.
+            let remote = crate::device::is_remote();
             items.retain(|item| {
                 let Item::File(path) = item else { return true };
-                !candidate(path)
+                remote
+                    || !candidate(path)
                     || !runtime
                         .attachments
                         .iter()
@@ -1048,7 +1052,11 @@ impl Cagents {
                     });
                     return Task::batch([staged, focus]);
                 }
-                busy = Some("Two attachments are already loading. This drop was inserted as text.");
+                busy = Some(if remote {
+                    "Two attachments are already loading. Drop the files again when they finish."
+                } else {
+                    "Two attachments are already loading. This drop was inserted as text."
+                });
             }
         }
 
