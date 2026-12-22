@@ -1367,6 +1367,9 @@ pub(super) struct State {
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
     routing_sends: HashMap<Target, RoutingSend>,
+    /// The account each limited conversation is being continued on, as the
+    /// person asked at its card, until the daemon answers.
+    continuing_on: HashMap<CardId, AccountId>,
     /// Drafts whose Send waits for the daemon to choose their account.
     capacity_routes: HashMap<Target, CapacityRoute>,
     /// Cards whose first message waits for its scope's admission. Each one's
@@ -1528,6 +1531,7 @@ impl Default for State {
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
             routing_sends: HashMap::new(),
+            continuing_on: HashMap::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
@@ -1647,6 +1651,8 @@ impl State {
             reopening_checkpoints: _,
             draft_checkpoints: _,
             routing_sends: _,
+            // Ends with the daemon's answer, whatever the card shows by then.
+            continuing_on: _,
             capacity_routes: _,
             explicit_starts: _,
             first_send_rollbacks: _,
@@ -4277,6 +4283,9 @@ pub(super) struct Runtime {
     /// beside its transcript, as it was when the transcript was last drawn:
     /// the transcript's closing line then leaves counting them to that list.
     agents_beside: std::cell::Cell<bool>,
+    /// The account the conversation's limit card offers to continue it on, as
+    /// it was when the card was last drawn.
+    account_offer: std::cell::RefCell<Option<account_routing::AccountOffer>>,
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,

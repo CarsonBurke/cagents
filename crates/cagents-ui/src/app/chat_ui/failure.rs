@@ -1854,6 +1854,12 @@ impl Runtime {
             );
         }
         if incident.kind == Some(FailureKind::AccountLimit)
+            && incident.child_scope.is_none()
+            && let Some(offer) = self.account_offer.borrow().as_ref()
+        {
+            rows.push(offer.button(self.target));
+        }
+        if incident.kind == Some(FailureKind::AccountLimit)
             && let Some(controls) = reset_controls
                 .as_ref()
                 .and_then(|controls| controls.for_limit(&incident.summary))

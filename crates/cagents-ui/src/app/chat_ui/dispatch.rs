@@ -681,6 +681,8 @@ impl Cagents {
             }
             Action::RecoverAccount(card, id) => return self.recover_chat_account(card, id),
             Action::RestoreAccount(card) => return self.restore_chat_account(card),
+            Action::ContinueOn(target, account) => return self.continue_chat_on(target, account),
+            Action::ContinuedOn(card, result) => self.chat_continued_on(card, result),
             Action::AccountRestored(card, request, result) => {
                 return self.chat_account_restored(card, request, result.map(|home| *home));
             }

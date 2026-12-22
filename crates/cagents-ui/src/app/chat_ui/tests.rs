@@ -8430,6 +8430,86 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
     assert_eq!(state(&app), moves);
 }
 
+/// A conversation that keeps its account while that one is out offers the
+/// move cagents doesn't make by itself, and says how it ended where the
+/// conversation doesn't.
+#[test]
+fn a_conversation_that_keeps_its_account_offers_to_continue_on_another() {
+    use crate::{terminal_ipc::named::ChatContinueOnReply, workspace_widget::GlobalShortcut};
+    use account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "");
+    let system = Account::system(Provider::Codex);
+    let other = app
+        .automation_account_choices()
+        .into_iter()
+        .find(|choice| choice.provider == Provider::Codex && choice.id != system.id())
+        .expect("the other account")
+        .id;
+    let label = app.account_label(&other).unwrap();
+    let (offered, going) = (
+        format!("Continue on {label}"),
+        format!("Continuing on {label}…"),
+    );
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).error =
+        Some("You've hit your usage limit. Try again later.".into());
+    runtime.refresh_failure_ui();
+    assert!(runtime.failure_ui.active_account_limit());
+    // Draws the pane, then reads its limit card as it was drawn.
+    let card_labels = |app: &Cagents| {
+        drop(recovery_labels(app.card_view(card, true, false)));
+        let runtime = chat_runtime(app, card);
+        runtime
+            .failure_ui
+            .incidents
+            .iter()
+            .flat_map(|incident| recovery_labels(runtime.failure_view(incident)))
+            .collect::<Vec<_>>()
+    };
+    let shows = |app: &Cagents, label: &str| card_labels(app).iter().any(|shown| shown == label);
+    assert!(!shows(&app, &offered), "cagents moves this one by itself");
+
+    let recipe = &mut app.chat_runtime_mut(target).unwrap().session.launch.recipe;
+    Hold::Pinned.record(recipe);
+    assert!(shows(&app, &offered), "{:?}", card_labels(&app));
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_some_and(|note| note.contains(&offered)),
+        "the shortcut says where the choice is"
+    );
+
+    drop(app.handle_chat_ui(Action::ContinueOn(target, system.id())));
+    assert!(
+        app.chat_ui.continuing_on.is_empty(),
+        "only what the card offers is asked for"
+    );
+    drop(app.handle_chat_ui(Action::ContinueOn(target, other.clone())));
+    assert_eq!(app.chat_ui.continuing_on.get(&card), Some(&other));
+    assert!(shows(&app, &going) && !shows(&app, &offered));
+
+    let refusal = "That account has no usage left right now. The conversation stays where it is.";
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Err(refusal.into()))));
+    assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
+    assert!(shows(&app, &offered), "it can be asked for again");
+
+    app.chat_ui.continuing_on.insert(card, other.clone());
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(ChatContinueOnReply::Moved))));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            format!("This conversation is on {label} now. Send your message again to go on.")
+                .as_str()
+        )
+    );
+
+    report_codex_quota(&mut app, &other, false);
+    assert!(!shows(&app, &offered), "no account has usage left");
+}
+
 /// A conversation from before cagents recorded who chose its account could
 /// move because it was on the default. After it has, it is not, and must not
 /// read as one whose account somebody picked.

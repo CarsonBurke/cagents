@@ -1,5 +1,30 @@
 use super::*;
 
+/// The account a limited conversation's card offers to continue it on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct AccountOffer {
+    pub(super) account: AccountId,
+    pub(super) label: String,
+    /// Whether the person already asked for it.
+    pub(super) going: bool,
+}
+
+impl AccountOffer {
+    pub(super) fn button(&self, target: Target) -> Element<'static, Message> {
+        let button = crate::ui_controls::button::primary(if self.going {
+            format!("Continuing on {}…", self.label)
+        } else {
+            format!("Continue on {}", self.label)
+        });
+        button
+            .on_press_maybe(
+                (!self.going)
+                    .then(|| Message::ChatUi(Action::ContinueOn(target, self.account.clone()))),
+            )
+            .into()
+    }
+}
+
 impl Cagents {
     /// Whether the focused chat has a menu or picker open; see
     /// [`Runtime::has_open_menu`]. Only the focused pane counts: a menu is
@@ -104,7 +129,15 @@ impl Cagents {
                         if runtime.is_draft() {
                             format!("There is no other {provider} account to choose.")
                         } else {
-                            "This conversation's account can't be changed from here.".into()
+                            match self.account_offer(runtime) {
+                                Some(offer) => format!(
+                                    "To move this conversation, choose “Continue on {}” above.",
+                                    offer.label
+                                ),
+                                None => {
+                                    "This conversation's account can't be changed from here.".into()
+                                }
+                            }
                         }
                     });
                 self.say_in_chat(card, note);
@@ -1045,11 +1078,13 @@ impl Cagents {
             .then_some((current, runtime))
     }
 
+    /// Reads the other accounts again where none is known to have room, for
+    /// what the conversation does next or what its card offers.
     pub(super) fn refresh_alternates_for_limit(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        if !runtime.reported_account_limit() || self.chat_holds_account(runtime) {
+        if !runtime.reported_account_limit() {
             return Task::none();
         }
         let launch = &runtime.session.launch;
@@ -1467,6 +1502,111 @@ impl Cagents {
         let launch = &runtime.session.launch;
         self.account_held_by(launch.provider, &launch.recipe)
             .is_some()
+    }
+
+    /// The account `runtime`'s limit card offers to continue on, where the
+    /// conversation keeps the one that ran out. Any other goes on by itself.
+    pub(super) fn account_offer(&self, runtime: &Runtime) -> Option<AccountOffer> {
+        let card = runtime.target.card;
+        let provider = runtime.session.launch.provider;
+        if !runtime.failure_ui.active_account_limit()
+            || runtime.is_draft()
+            || runtime.disconnected
+            || runtime.snapshot.exited
+            || !matches!(provider, Provider::Claude | Provider::Codex)
+            || !self.chat_holds_account(runtime)
+            || self.chat_account_move_pending(card)
+            || self.card_device(card) != crate::device::DeviceKey::Primary
+            || self
+                .card_endpoint(card)
+                .is_ok_and(|endpoint| endpoint.is_remote())
+        {
+            return None;
+        }
+        let going = self.chat_ui.continuing_on.get(&card);
+        let account = match going {
+            Some(account) => account.clone(),
+            None => {
+                let current = self.chat_account(provider, &runtime.session.launch.recipe)?;
+                self.available_routing_account(&self.known_account(&current)?)?
+                    .id()
+            }
+        };
+        Some(AccountOffer {
+            label: self.account_label(&account)?,
+            account,
+            going: going.is_some(),
+        })
+    }
+
+    /// Has the daemon continue `target`'s conversation on `account`. The pane
+    /// then follows the conversation as it does when cagents moves one.
+    pub(super) fn continue_chat_on(&mut self, target: Target, account: AccountId) -> Task<Message> {
+        use crate::app::{request_failure::Activity, work_ui::transport};
+
+        let card = target.card;
+        // An offer that has changed since the press is to be read again.
+        let Some(runtime) = self.chat_runtime(target).filter(|runtime| {
+            self.account_offer(runtime)
+                .is_some_and(|offer| offer.account == account && !offer.going)
+        }) else {
+            return Task::none();
+        };
+        let request = crate::terminal_ipc::named::ChatContinueOn {
+            chat: runtime.session.id,
+            account: account.clone(),
+        };
+        self.chat_ui.continuing_on.insert(card, account);
+        let context = transport::Context::capture();
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let activity = Activity::MoveConversation;
+                let mut client =
+                    context.connect_for(false, transport::Purpose::Mutation, activity)?;
+                client
+                    .chat_continue_on(request)
+                    .map_err(|error| {
+                        crate::app::request_failure::message(error, activity, context.is_scoped())
+                    })?
+                    .ok_or_else(|| {
+                        "This computer's cagents service is older than this window. Restart cagents, then try again."
+                            .into()
+                    })
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Err(
+                    crate::app::request_failure::Failure::of(Activity::MoveConversation, error)
+                        .into_text(),
+                )
+            });
+            Message::ChatUi(Action::ContinuedOn(card, result))
+        })
+    }
+
+    /// Says how the person's move of `card`'s conversation ended, where the
+    /// conversation itself doesn't.
+    pub(super) fn chat_continued_on(
+        &mut self,
+        card: CardId,
+        result: Result<crate::terminal_ipc::named::ChatContinueOnReply, String>,
+    ) {
+        use crate::terminal_ipc::named::ChatContinueOnReply;
+
+        let account = self.chat_ui.continuing_on.remove(&card);
+        let note = match result {
+            // Its transcript says it moved, or does what the person asked
+            // for instead.
+            Ok(ChatContinueOnReply::Continued | ChatContinueOnReply::Withdrawn) => return,
+            Ok(ChatContinueOnReply::Moved) => {
+                let label = account
+                    .and_then(|account| self.account_label(&account))
+                    .unwrap_or_else(|| "the other account".into());
+                format!("This conversation is on {label} now. Send your message again to go on.")
+            }
+            Err(failure) => failure,
+        };
+        self.say_in_chat(card, note);
     }
 
     /// Whether `target`'s draft may still start on `account` after off-thread

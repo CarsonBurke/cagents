@@ -241,6 +241,13 @@ left running in the background. What cagents scheduled for the chat goes with
 it; a chat whose own provider keeps a wakeup or job stays where it is, since
 the move would cancel it.
 
+A chat that keeps its account, because that account was chosen for it or its
+project, stays where it stopped. Its limit card then offers **Continue on** the
+account with usage left. Pressing it moves the chat and asks it to finish the
+turn, as above. It then keeps the new account as it kept the old one. A chat
+with a subagent still working, or one that waits for your answer, says so
+and stays until that is done.
+
 Sending a message or closing the chat keeps it from being asked to finish, and
 once it works again Stop stops it as usual. If its process has already ended by
 then, the chat still arrives under the other account and waits for you there,
@@ -262,7 +269,7 @@ other permissions than it had.
 
 Codex can refuse a turn at the limit before it begins. An agent's run is then
 sent again whole, since the conversation never had its prompt. Your own chat
-waits for you to send the message again.
+waits for you to send the message again, also after **Continue on**.
 
 The daemon fences the exact idle actor, transfers only that conversation's
 history to the alternate home, and requires the provider to confirm the same

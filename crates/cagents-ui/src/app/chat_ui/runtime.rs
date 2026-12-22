@@ -1674,6 +1674,7 @@ impl Runtime {
             visible_limit_episode: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
+            account_offer: std::cell::RefCell::default(),
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
@@ -2008,6 +2009,11 @@ impl Runtime {
     /// subagents beside the transcript about to be drawn.
     pub(in crate::app) fn show_agents_beside(&self, shown: bool) {
         self.agents_beside.set(shown);
+    }
+
+    /// Records the account the limit card about to be drawn offers.
+    pub(super) fn offer_account(&self, offer: Option<account_routing::AccountOffer>) {
+        self.account_offer.replace(offer);
     }
 
     /// Takes how the provider addresses this conversation's subagents now.

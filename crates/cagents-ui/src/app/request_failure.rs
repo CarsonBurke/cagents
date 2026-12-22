@@ -25,6 +25,8 @@ pub(super) enum Activity {
     ControlBrowser,
     /// Removing the name an agent gave a pane or channel.
     RemoveAgentNames,
+    /// Continuing a conversation a usage limit stopped on another account.
+    MoveConversation,
     ViewCommands,
     ChangeCommands,
     RunCommands,
@@ -87,6 +89,7 @@ impl Activity {
             Self::ChangeCandidates => "change candidates",
             Self::ControlBrowser => "control agents' browser pages",
             Self::RemoveAgentNames => "remove the agent's name",
+            Self::MoveConversation => "move this conversation to another account",
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
             Self::RunCommands => "run saved commands",

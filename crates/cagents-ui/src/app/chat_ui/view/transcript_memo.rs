@@ -422,6 +422,7 @@ impl Runtime {
             self.start_blocked.as_ref().map(std::mem::discriminant),
             std::mem::discriminant(&self.update_wait),
             self.is_draft(),
+            self.account_offer.borrow().as_ref(),
             reset_controls.map(crate::app::account_ui::resets::Controls::fingerprint),
         )
             .hash(&mut revision);
@@ -1088,6 +1089,7 @@ impl Runtime {
                 self.start_blocked.as_ref().map(std::mem::discriminant),
                 std::mem::discriminant(&self.update_wait),
                 self.is_draft(),
+                self.account_offer.borrow().as_ref(),
             ))
         } else {
             0

@@ -307,6 +307,13 @@ pub enum Action {
     /// walk starts again from it.
     SearchFocused(Target),
     ToggleFailure(Target, String),
+    /// Continues a conversation a usage limit stopped on the account its
+    /// card offers.
+    ContinueOn(Target, crate::account::AccountId),
+    ContinuedOn(
+        CardId,
+        Result<crate::terminal_ipc::named::ChatContinueOnReply, String>,
+    ),
     CopyFailure(Target, String),
     FailureCopied(
         Target,
@@ -898,6 +905,8 @@ impl Action {
             Self::SearchType(..) => "SearchType",
             Self::SearchFocused(..) => "SearchFocused",
             Self::ToggleFailure(..) => "ToggleFailure",
+            Self::ContinueOn(..) => "ContinueOn",
+            Self::ContinuedOn(..) => "ContinuedOn",
             Self::CopyFailure(..) => "CopyFailure",
             Self::FailureCopied(..) => "FailureCopied",
             Self::Unfold(..) => "Unfold",
