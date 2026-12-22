@@ -258,7 +258,8 @@ Claude Code keeps its subagents' prompt cache for five minutes. Sessions cagents
 starts ask for an hour, except on a cloud provider or behind a gateway, so a
 subagent that waits on a build or another agent doesn't write its whole context
 again. The longer cache costs more to write (2x the input price instead of
-1.25x), so if your subagents rarely wait more than five minutes, set
+1.25x), whether that counts against your plan, usage credits or an API key, so
+if your subagents rarely wait more than five minutes, set
 `"subagentPromptCacheTtl": "5m"` in `~/.claude/settings.json`. That covers every
 account, from the next session you start. The same setting in any other settings
 file Claude Code reads, or the variable `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`,

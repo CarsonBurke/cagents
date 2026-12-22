@@ -6482,12 +6482,18 @@ fn a_claude_terminal_asks_for_the_subagent_cache_default_unless_settings_decide(
     let directory = crate::test_fixture::tempdir().unwrap();
     let settings = directory.path().join("settings.json");
     let reported = directory.path().join("reported-lifetime");
-    let hour = Some("1h");
+    // Both variables: the lifetime, and the mark that cagents chose it.
+    let hour = "1h 1h";
+    let neither = "unset unset";
     for (program, chosen, expected) in [
         ("claude", None, hour),
-        ("claude", Some(r#"{"subagentPromptCacheTtl":"5m"}"#), None),
+        (
+            "claude",
+            Some(r#"{"subagentPromptCacheTtl":"5m"}"#),
+            neither,
+        ),
         ("claude", Some(r#"{"subagentPromptCacheTtl":"1h"}"#), hour),
-        ("shell", None, None),
+        ("shell", None, neither),
     ] {
         match chosen {
             Some(chosen) => fs::write(&settings, chosen).unwrap(),
@@ -6497,7 +6503,8 @@ fn a_claude_terminal_asks_for_the_subagent_cache_default_unless_settings_decide(
         fs::write(
             &entrypoint,
             "#!/bin/sh\n\
-             printf %s \"${CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL-unset}\" > lifetime.part\n\
+             printf '%s %s' \"${CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL-unset}\" \
+             \"${CAGENTS_SUBAGENT_CACHE_DEFAULT-unset}\" > lifetime.part\n\
              /bin/mv lifetime.part reported-lifetime\n",
         )
         .unwrap();
@@ -6520,7 +6527,7 @@ fn a_claude_terminal_asks_for_the_subagent_cache_default_unless_settings_decide(
         worker.run();
         assert_eq!(
             fs::read_to_string(&reported).unwrap(),
-            expected.unwrap_or("unset"),
+            expected,
             "{program} {chosen:?}"
         );
         fs::remove_file(&reported).unwrap();

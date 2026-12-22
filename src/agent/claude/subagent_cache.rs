@@ -16,18 +16,26 @@ use crate::agent_execution::permission::read_regular_settings_bounded;
 use crate::chat::{claude_launch_homes, claude_permission_settings_files};
 use crate::model::LaunchRecipe;
 use serde_json::Value;
+use std::path::Path;
 
 const LIFETIME: &str = "1h";
 const SETTING: &str = "subagentPromptCacheTtl";
 
+/// The setting without which Claude Code signs in to no Claude apps gateway.
+/// Such a sign-in sets no variable, and Claude Code does not retry a request
+/// whose gateway refuses the hour.
+const GATEWAY_SETTING: &str = "forceLoginGatewayUrl";
+
 /// Variables that leave the lifetime to Claude Code, whatever their value. The
-/// first two choose it. The rest send requests to a gateway or a cloud
+/// first three choose it. The rest send requests to a gateway or a cloud
 /// provider, which may not offer the hour.
-const DECIDED_BY: [&str; 8] = [
+const DECIDED_BY: [&str; 10] = [
     SUBAGENT_CACHE_ENV,
     "ENABLE_PROMPT_CACHING_1H",
+    "FORCE_PROMPT_CACHING_5M",
     "ANTHROPIC_BASE_URL",
     "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_FOUNDRY",
     "CLAUDE_CODE_USE_MANTLE",
@@ -79,6 +87,14 @@ fn chosen(launch: &LaunchRecipe, environment: impl Fn(&str) -> Option<String>) -
     };
     // What the account's organization set, as Claude Code last fetched it.
     files.push(root.join("remote-settings.json"));
+    // What a macOS configuration profile set. A property list does not parse
+    // below, so any profile leaves the lifetime to Claude Code.
+    if cfg!(target_os = "macos") {
+        let managed = Path::new("/Library/Managed Preferences");
+        let profile = "com.anthropic.claudecode.plist";
+        files.push(managed.join(profile));
+        files.extend(environment("USER").map(|user| managed.join(user).join(profile)));
+    }
     // The person's own settings speak for every account cagents manages. Each
     // has a home with settings of its own, copied from these only once.
     files.extend(home.map(|home| home.join(".claude/settings.json")));
@@ -114,7 +130,8 @@ fn settings_arguments(arguments: &[String]) -> impl Iterator<Item = &str> {
 }
 
 /// Whether the content of a settings file asks for anything but the hour
-/// cagents would, or does not parse to tell.
+/// cagents would, sends requests where it may not be offered, or does not parse
+/// to tell.
 fn decides(settings: &[u8]) -> bool {
     let settings = settings.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(settings);
     if settings.trim_ascii().is_empty() {
@@ -126,6 +143,7 @@ fn decides(settings: &[u8]) -> bool {
     settings
         .get(SETTING)
         .is_some_and(|lifetime| lifetime != LIFETIME)
+        || settings.contains_key(GATEWAY_SETTING)
         || settings
             .get("env")
             .is_some_and(|variables| DECIDED_BY.iter().any(|name| variables.get(name).is_some()))
@@ -134,7 +152,7 @@ fn decides(settings: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeMap, fs, path::Path};
+    use std::{collections::BTreeMap, fs};
 
     const HOUR: Option<[(&str, &str); 2]> = Some([
         ("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "1h"),
@@ -188,7 +206,18 @@ mod tests {
         let mut fixture = Fixture::new();
         assert_eq!(fixture.variables(), HOUR);
 
-        for name in DECIDED_BY {
+        for name in [
+            "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
+            "ENABLE_PROMPT_CACHING_1H",
+            "FORCE_PROMPT_CACHING_5M",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_USE_VERTEX",
+        ] {
             // An empty value asks for Claude's own default just as clearly.
             for value in ["", "1h", "5m"] {
                 fixture.environment.insert(name.into(), value.into());
@@ -283,7 +312,13 @@ mod tests {
             (r#"{"subagentPromptCacheTtl":"5m"}"#, true),
             ("\u{feff}{\"subagentPromptCacheTtl\":\"5m\"}", true),
             (r#"{"subagentPromptCacheTtl":null}"#, true),
+            (r#"{"forceLoginMethod":"claudeai"}"#, false),
+            (
+                r#"{"forceLoginGatewayUrl":"https://gateway.example"}"#,
+                true,
+            ),
             (r#"{"env":{"ENABLE_PROMPT_CACHING_1H":"1"}}"#, true),
+            (r#"{"env":{"FORCE_PROMPT_CACHING_5M":"1"}}"#, true),
             (r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#, true),
             (
                 r#"{"env":{"CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}"#,
@@ -291,6 +326,7 @@ mod tests {
             ),
             ("[]", true),
             ("{", true),
+            ("bplist00", true),
         ] {
             assert_eq!(decides(settings.as_bytes()), expected, "{settings:?}");
         }
