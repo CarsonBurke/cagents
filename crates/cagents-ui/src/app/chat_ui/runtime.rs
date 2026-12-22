@@ -1829,6 +1829,7 @@ impl Runtime {
             sought: None,
             window_held: false,
             deferred_hold: false,
+            awaits_answer: None,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,

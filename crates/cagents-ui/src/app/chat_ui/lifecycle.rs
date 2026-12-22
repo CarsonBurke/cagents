@@ -1411,8 +1411,9 @@ impl Cagents {
         Task::batch([self.load_draft_details(target), moved])
     }
 
-    /// Keep the warm hidden chats within [`warm`]'s budget, releasing the
-    /// least recently hidden. Cheap unless a chat went warm since last time.
+    /// Keep the warm hidden chats, and those held until the person answers
+    /// them, within [`warm`]'s budget, releasing the oldest. Cheap unless
+    /// there is another since last time.
     pub(in crate::app) fn trim_warm_chats(&mut self) {
         if !warm::take_dirty() {
             return;
@@ -1433,6 +1434,19 @@ impl Cagents {
             .collect();
         for index in warm::over_budget(&warm) {
             runtimes[index].cool();
+        }
+        // One that just cooled may still be held for its answer.
+        let mut waiting: Vec<_> = self
+            .cards
+            .values_mut()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some((runtime.waiting_stamp()?, runtime)),
+                _ => None,
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+        for (_, runtime) in waiting.into_iter().skip(warm::WAITING) {
+            runtime.stop_waiting();
         }
     }
 
@@ -3673,8 +3687,11 @@ impl Cagents {
                             // Background restorations must not queue full bodies
                             // in Ready messages while the UI processes other panes.
                             // Ready rechecks actual visibility before rendering.
+                            // One waiting on the person keeps its body, as it
+                            // is likely to be opened next.
                             if !initially_visible {
-                                let _ = handle.set_visible(false);
+                                let awaits = handle.activity().waits_on_user();
+                                let _ = handle.set_interest(false, awaits);
                             }
                             Arc::new(handle)
                         })

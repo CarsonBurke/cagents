@@ -2424,7 +2424,13 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
         }
     }
     let plain = arguments(plain_ssh());
-    let options = |command: Command| arguments(command)[plain.len()..].to_vec();
+    // What a session adds to those: compression, whatever its route, then
+    // how it shares a master.
+    let options = |command: Command| {
+        let added = arguments(command)[plain.len()..].to_vec();
+        assert_eq!(added[..2], ["-o", "Compression=yes"]);
+        added[2..].to_vec()
+    };
     assert_eq!(
         options(session_ssh(&lead)),
         [
