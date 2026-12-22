@@ -957,6 +957,7 @@ impl Cagents {
                 if runtime.model_picker.is_some()
                     || runtime.permission_picker
                     || runtime.account_picker
+                    || runtime.scope_picker.is_some()
                     || runtime.composer_actions
                     || runtime.branch_picker)
             })
@@ -972,10 +973,12 @@ impl Cagents {
         let open = runtime.model_picker.take().is_some()
             || runtime.permission_picker
             || runtime.account_picker
+            || runtime.scope_picker.is_some()
             || runtime.composer_actions
             || runtime.branch_picker;
         runtime.permission_picker = false;
         runtime.close_account_picker();
+        runtime.close_scope_picker();
         runtime.close_footer_menus();
         runtime.picker_keyboard = false;
         open

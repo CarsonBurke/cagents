@@ -203,7 +203,7 @@ impl Cagents {
             .is_some_and(|card| {
                 matches!(card, CardRuntime::Chat(runtime)
                 if runtime.picker_keyboard
-                    && (runtime.account_picker || (runtime.permission_picker
+                    && (runtime.account_picker || runtime.scope_picker.is_some() || (runtime.permission_picker
                         && runtime.permissions_form.page == permissions::Page::Blocked)))
             })
     }
@@ -234,7 +234,9 @@ impl Cagents {
             },
             _ => None,
         })?;
-        let ring: Vec<_> = if runtime.account_picker {
+        let ring: Vec<_> = if runtime.scope_picker.is_some() {
+            self.scope_ring(runtime)
+        } else if runtime.account_picker {
             let accounts = self
                 .chat_accounts(
                     runtime.session.launch.provider,
@@ -284,6 +286,11 @@ impl Cagents {
                 card_control_id(card, "chat-permissions-surface"),
                 iced::advanced::widget::operation::focusable::focus(ring[next].clone()),
             ))
+        } else if runtime.scope_picker.is_some() {
+            crate::ui_controls::focus_and_reveal(
+                ring[next].clone(),
+                card_control_id(card, new_chat_scope::SCOPE_LIST),
+            )
         } else if runtime.account_query.is_some() {
             // A long list scrolls, and the keyboard's row comes into view.
             crate::ui_controls::focus_and_reveal(

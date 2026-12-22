@@ -86,6 +86,7 @@ impl Cagents {
                     return ControlFlow::Break(Task::none());
                 }
                 Message::OpenRepository => {
+                    self.chat_ui.awaiting_folder = None;
                     return ControlFlow::Break(
                         self.update_device(device_ui::Action::ChooseProject),
                     );
@@ -578,7 +579,9 @@ impl Cagents {
                 });
                 Task::none()
             }
-            Message::OpenRepository => cosmic::task::future(async {
+            Message::OpenRepository => {
+                self.chat_ui.awaiting_folder = None;
+                cosmic::task::future(async {
                 let dialog = file_chooser::open::Dialog::new().title("Open project folder");
                 let result = match dialog.open_folder().await {
                     Ok(response) => response
@@ -590,11 +593,16 @@ impl Cagents {
                     Err(error) => Err(error.to_string()),
                 };
                 Message::RepositorySelected(result)
-            }),
+            })
+            }
             Message::RepositorySelected(result) => match result {
                 Ok(Some(path)) => self.repository_load_task(path, None, true),
-                Ok(None) => Task::none(),
+                Ok(None) => {
+                    self.chat_ui.awaiting_folder = None;
+                    Task::none()
+                }
                 Err(error) => {
+                    self.chat_ui.awaiting_folder = None;
                     self.status = Some(TransientNotice::error(error));
                     Task::none()
                 }
@@ -2036,7 +2044,11 @@ impl Cagents {
                 ]);
                 filled
             }
-            Message::ActivateUi { token } => self.activate_main_window(token),
+            Message::ActivateUi { token } => Task::batch([
+                self.activate_main_window(token),
+                // The window that activated this one may have left it a chat.
+                self.receive_new_chat(),
+            ]),
             Message::ActivateSession { session, token } => {
                 let activation = match token {
                     Some(token) => self.activate_main_window(Some(token)),
