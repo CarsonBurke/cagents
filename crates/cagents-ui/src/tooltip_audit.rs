@@ -9,7 +9,10 @@
 //! is a glyph alone, and a chord spelled out inside a label.
 //!
 //! It reads every UI crate's sources, so a crate split off the application
-//! later is covered without being named here.
+//! later is covered without being named here. It stands in the application,
+//! whose tests a change to nearly any of those crates runs already.
+//!
+//! test-plan reads: crates/cagents-ui*/src/*.rs crates/ceditor/src/*.rs
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};

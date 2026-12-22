@@ -279,7 +279,7 @@ class RepositoryManifest(unittest.TestCase):
 
     def test_a_change_runs_the_suites_that_read_it(self):
         fixture = self.selected("crates/cagents-fixture-workspace/src/lib.rs")
-        text = {"provider credential guard", "lane reads", "scripts Rust uses"}
+        text = {"provider credential guard", "lane reads", "scripts Rust uses", "tests chosen by change"}
         self.assertEqual(fixture, {*text, "fixture workspace generator", "cli-only library tests"})
         self.assertIn("cli-only library tests", self.selected("src/modules.rs"))
         self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), text)

@@ -377,8 +377,10 @@ class Running(unittest.TestCase):
             with self.subTest(lane=lane):
                 task = tasks["tasks"][f"test:{lane}"]
                 self.assertIn('default="--all-targets"', task["usage"])
-                features = ["--features", ci.FEATURES[lane]] if lane in ci.FEATURES else []
-                more = f'case " $* " in *" --all-targets "*) set -- "$@" {" ".join(features)} ;; esac; ' if features else ""
+                opt_in = tasks["vars"].get(f"{lane}_opt_in")
+                features = ["--features", opt_in] if opt_in else []
+                more = (f'case " $* " in *" --all-targets "*) set -- "$@" --features {{{{vars.{lane}_opt_in}}}} ;; esac; '
+                        if opt_in else "")
                 self.assertEqual(task["run"][0],
                                  f'eval "set -- $usage_cargo_args"; {more}case " $* " in *" --no-fail-fast "*) ;; '
                                  '*) set -- --no-fail-fast "$@" ;; esac; '

@@ -113,8 +113,8 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
 # What scripts/main-build-sentinel loads, and scripts/land-pr with it:
 SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/lane_manifest.py",
             "scripts/script_loader.py")
-LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/check-older-clients",
-           "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
+LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/cargo_reach.py",
+           "scripts/check-older-clients", "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
 CODEX_PEER = ("tests/fixtures/codex-tool-rows.py", "tests/fixtures/terminal-escape-codex.py", "scripts/fixture_home.py")
 # Every Cargo manifest, which `cargo metadata` and the lane manifest read:
@@ -193,6 +193,11 @@ JOBS = (
               sources=("scripts/test-lib", "scripts/rust_modules.py", "scripts/cargo_build_layout.py",
                        "scripts/lane_manifest.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",
                        "scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/seed-build-dir")),
+        Suite("tests chosen by change", "tests/test_plan.py",
+              sources=("scripts/test-plan", "scripts/cargo_reach.py", "scripts/lane_manifest.py", "scripts/script_loader.py",
+                       "scripts/cargo-host-test-helper.py", "scripts/cargo_artifacts.py", "scripts/script-contracts",
+                       "mise.toml", "Cargo.toml"),
+              reads=("src/**.rs", "crates/**.rs", "tests/**.rs", "examples/**.rs")),
         Suite("lane isolation", "tests/check_lane_isolation.py",
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
@@ -812,6 +817,9 @@ DECLARATIONS = ("JOBS", "SOURCE_FIXTURES", "UNSCHEDULED", "SHELL_SYNTAX")
 WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows/script-contracts-more.yml")
 # What runs the suites, which changes them all.
 RUNNER = ("scripts/script-contracts", *WORKFLOWS, ".github/actions/script-contracts-setup/**")
+# Paths that affect no suite here: the source checks run some on every run, CI
+# runs others never, and recorded durations only pack the plan.
+UNSELECTED = (*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.relative_to(ROOT).as_posix())
 # What none of the source checks reads.
 UNCHECKED = ("website/**", "mobile/**", "docs/**.md", "*.md")
 
@@ -900,17 +908,14 @@ def redeclared(root, base, head="HEAD"):
     return frozenset(name for name, suite in after.items() if before.get(name) != suite)
 
 
-def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.relative_to(ROOT).as_posix()),
-           entries=None):
+def select(jobs, changed, unselected=UNSELECTED, entries=None):
     """The jobs and suites a change affects, and why.
 
     A suite runs when CHANGED holds a path it tests or reads, and a job left
     with none is dropped. Every suite runs when nothing says what changed, or
     when a path is the runner's own or one that no suite declares and that is
-    not known to be UNREAD. The UNSELECTED paths affect no suite here: the
-    source checks run some on every run, CI runs others never, and recorded
-    durations only pack the plan. An edit to this script that changes only
-    suites' ENTRIES runs those, and any suite that reads this script.
+    not known to be UNREAD. An edit to this script that changes only suites'
+    ENTRIES runs those, and any suite that reads this script.
     """
     if changed is None:
         return tuple(jobs), "no pull request change to select by, so every suite runs"

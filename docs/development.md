@@ -57,12 +57,13 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
 | `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser.md) |
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
-| `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
+| `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)), and that [narrowed test runs](#testing-what-a-change-can-affect) build the same one |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
 | `check:bundled` | That each bundled asset's current SHA-256, such as the cagents skill's, is the last entry of its append-only list ([`scripts/check-bundled-assets`](#testing)) |
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
 | `test:contracts` | Test only the focused vendored-crate contract packages, which `test:ui` also tests |
 | `test` | The three lane test suites, one after another |
+| `test:changed` | Test only the packages this branch's changes can affect, in every lane ([`scripts/test-plan`](#testing-what-a-change-can-affect)) |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
@@ -2374,6 +2375,7 @@ mise run test:cli     # scripts/cargo-gate test --locked --no-default-features -
 mise run test:host    # ... -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
 mise run test:ui      # ... --features cagents/ui, --all-targets
 mise run test         # all three, in order
+mise run test:changed # in every lane, only what the change can affect
 ```
 
 `test:ui` tests the shared library compiled for the UI and the application
@@ -2838,6 +2840,60 @@ attributes and discriminants are recorded as Rust tokens; comments, formatting,
 runtime methods and standard nonserialization derives do not change the record.
 This partial contract covers the parallel protocol-number collisions reported
 in #2119. It is a source guard, not a serializer schema or a wire fingerprint.
+
+### Testing what a change can affect
+
+`scripts/test-plan show` lists, for each test lane, the packages whose tests
+your changes can affect and why, uncommitted and untracked files included.
+`mise run test:changed` tests them, and Cargo builds no other package's tests.
+Name another base with `--base REF` or one lane with `--lane LANE`. Cargo
+arguments go after `--`, where a target such as `--test NAME` replaces
+`--all-targets`; name its lane too, because Cargo refuses a target that no
+selected package has. The tests' own arguments go after a second `--`.
+`show --head REV` asks about a commit instead, with the lanes of your checkout,
+and `--json` prints an entry for each lane with work, for a CI job matrix.
+`--whole WHY` selects every package.
+
+A package is selected when the change edits:
+
+- the package, or a workspace or vendored crate it is built from with the
+  lane's features
+- a file its sources take in with `include!`, `include_str!`, `include_bytes!`
+  or `#[path]`
+- a file beside a target whose `path` in `Cargo.toml` is outside the package, as
+  the vendored cosmic-text's tests are for `cagents-cosmic-text-contracts`
+- a file or directory named by a string in its sources, or a script that one
+  of those runs. When library code names the file, as the wire-format
+  recordings' reader does, the packages built from it are selected too
+- `cagentsd` or `cagents`, when the build gate prepares them for its tests
+
+Changes to `Cargo.lock`, any `Cargo.toml`, the toolchain, `mise.toml` or
+`scripts/cargo-lane` select everything, as does a file that no rule places. A
+file under `scripts/` or `tests/` that no Rust source names selects nothing
+once a suite in `scripts/script-contracts` declares it. The build gate counts
+as such a file: its own suites test it, and a pull request that changes it
+doesn't run the Rust tests through it.
+
+A test that computes a path or walks a directory hides what it reads. Say so in
+that source, from the repository's root:
+
+```rust
+// test-plan reads: crates/cagents-ui*/src/*.rs install.sh
+```
+
+Here `*` also matches `/`. `nothing` is for strings that name files the tests
+do not read. `scripts/test-plan verify`, which CI runs, refuses a source that
+starts from `CARGO_MANIFEST_DIR` and does not name where it goes.
+
+Naming fewer packages can turn off a feature in a shared dependency, and Cargo
+then builds that dependency and everything above it again. `test-plan` asks for
+the lost workspace features by name, and `mise run check:isolation` reports any
+other that a change to the application or daemon would lose. Testing one leaf
+package alone still resolves features of its own.
+
+The selection cannot see a test that fails some of the time, two changes that
+only break together, or a path a test takes from its environment. The merge
+train and main's test sentinel run every lane whole and catch those.
 
 ### Adding an optional daemon IPC operation
 

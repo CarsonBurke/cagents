@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import tomllib
 
+OPT_IN = "_opt_in"
 DAEMON_EXCLUDED_PACKAGES: frozenset[str] = frozenset({"ghostty-vt", "ghostty-vt-sys"})
 APP_EXCLUDED_PACKAGES: frozenset[str] = frozenset(
     {
@@ -102,7 +103,15 @@ def load_lanes(root: Path) -> dict[str, LaneSelection]:
     """Loads every lane defined in `<root>/mise.toml`'s `[vars]` table."""
     config = tomllib.loads((root / "mise.toml").read_text())
     variables: dict[str, str] = config["vars"]
-    return {name: parse_lane(name, value) for name, value in variables.items()}
+    return {name: parse_lane(name, value) for name, value in variables.items() if not name.endswith(OPT_IN)}
+
+
+def opt_in_features(root: Path) -> dict[str, tuple[str, ...]]:
+    """The features each lane's `--all-targets` adds for test code that
+    ordinary builds leave out, from its `<lane>_opt_in` entry."""
+    variables = tomllib.loads((root / "mise.toml").read_text())["vars"]
+    return {name.removesuffix(OPT_IN): tuple(value.split(",")) for name, value in variables.items()
+            if name.endswith(OPT_IN)}
 
 
 def workspace_package_manifests(root: Path) -> dict[str, Path]:

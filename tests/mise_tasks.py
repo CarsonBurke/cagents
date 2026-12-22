@@ -456,8 +456,9 @@ class Behavior(unittest.TestCase):
 
     def test_the_check_aggregate_checks_isolation_then_every_lane_once(self):
         self.assertEqual(self.mise_run("check").returncode, 0)
-        isolation, *builds = self.calls()
+        isolation, narrowed, *builds = self.calls()
         self.assertEqual(isolation, ["check-lane-isolation"])
+        self.assertEqual(narrowed, ["test-plan", "verify", "--cargo", "cargo"])
         lanes = sorted(tuple(sorted(features(call))) for call in builds)
         # The host and UI checks add their opt-in test code's features.
         self.assertEqual(lanes, [(), ("browser-protocol-fixture", "measurements", "ui"), ("host", "qualification")])
