@@ -1677,6 +1677,7 @@ mod tests {
                 &account.cache_key().unwrap(),
                 entry,
                 None,
+                None,
                 account,
                 Some(catalog),
                 quota,
@@ -1781,7 +1782,13 @@ mod tests {
         assert_eq!(choose(Some("claude-sonnet"), None), preferred);
         publish(&alternate, alternative.clone(), true, &known);
         assert_eq!(choose(Some("claude-sonnet"), None), alternate);
-        assert!(cache.retain_antigravity_quota(&alternate.cache_key().unwrap(), now, None, None));
+        assert!(cache.retain_antigravity_quota(
+            &alternate.cache_key().unwrap(),
+            now,
+            None,
+            None,
+            None
+        ));
         assert_eq!(
             cache.load(now)[&alternate.cache_key().unwrap()].snapshot,
             alternative.snapshot

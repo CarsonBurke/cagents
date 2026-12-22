@@ -3714,6 +3714,11 @@ impl Registry {
         process_ended(&self.db, id)
     }
 
+    /// Whether the agent's process still has work to settle. See [`unsettled`].
+    pub(crate) fn agent_has_unsettled_work(&self, id: AgentId) -> Result<bool, String> {
+        unsettled(&self.db, id)
+    }
+
     /// Called after confirmed runtime teardown, never before requesting it.
     pub(crate) fn close_agent(&mut self, origin: &Origin, id: AgentId) -> Result<Agent, String> {
         self.close_agent_checked(origin, id, None)

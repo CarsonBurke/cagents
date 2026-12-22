@@ -40,6 +40,37 @@ pub struct CatalogObservation {
     pub catalog: Catalog,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_observed_at: Option<std::sync::Arc<BTreeMap<String, u64>>>,
+    /// Whether a probe of the installed CLI read this list. A conversation
+    /// reports the list its own process read when it started, which can be
+    /// days ago from a CLI since replaced, and nothing says when. Its report
+    /// therefore replaces a probed list only once probes have stopped
+    /// renewing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probed: bool,
+}
+
+/// How far a conversation's list must postdate a probed one to replace it.
+pub(super) const PROBED_HOLDS: u64 = 24 * 60 * 60 * 1_000;
+
+impl CatalogObservation {
+    /// The list to offer for an account: its `own`, or its provider's
+    /// `latest` where it has none.
+    pub fn for_account<'a>(own: Option<&'a Self>, latest: Option<&'a Self>) -> Option<&'a Self> {
+        own.filter(|own| {
+            !own.models.is_empty()
+                && latest.is_none_or(|latest| latest.probed || own.holds_against(latest))
+        })
+        .or(latest)
+    }
+
+    /// Whether this probed list stands against a conversation's `other`.
+    /// Drafts renew a list whenever they open, so one much older is from a
+    /// probe that no longer works, and a conversation knows better.
+    pub(super) fn holds_against(&self, other: &Self) -> bool {
+        self.probed
+            && !other.probed
+            && other.observed_at.saturating_sub(self.observed_at) < PROBED_HOLDS
+    }
 }
 
 impl From<Catalog> for CatalogObservation {
@@ -47,6 +78,7 @@ impl From<Catalog> for CatalogObservation {
         Self {
             catalog,
             reasoning_observed_at: None,
+            probed: false,
         }
     }
 }

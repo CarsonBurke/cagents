@@ -1576,10 +1576,11 @@ pub(super) fn delivery_preview(content: &chat::ItemContent) -> Option<String> {
 /// it is read as a row or its tooltip can show.
 fn plain(markdown: &str) -> String {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    let source = match markdown.char_indices().nth(4 * TIP_CHARS) {
-        Some((end, _)) => &markdown[..end],
-        None => markdown,
-    };
+    let end = markdown
+        .char_indices()
+        .nth(4 * TIP_CHARS)
+        .map_or(markdown.len(), |(end, _)| end);
+    let source = chat::cut_markdown::cut(markdown, end);
     let mut text = String::new();
     // Each open list's next number, or `None` for a bulleted one.
     let mut lists: Vec<Option<u64>> = Vec::new();
@@ -1590,7 +1591,7 @@ fn plain(markdown: &str) -> String {
             text.push_str("\n\n");
         }
     };
-    for event in Parser::new(source) {
+    for event in Parser::new(&source) {
         match event {
             Event::Text(part) | Event::Code(part) | Event::InlineMath(part) => text.push_str(&part),
             Event::DisplayMath(part) | Event::Html(part) | Event::InlineHtml(part) => {

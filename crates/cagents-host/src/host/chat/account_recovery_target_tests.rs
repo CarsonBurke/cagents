@@ -268,7 +268,7 @@ done
         1,
         source.clone(),
         replacement,
-        Some(generation),
+        Some(AutomaticSwitch::in_place(generation)),
         Default::default(),
     );
     if matches!(target, Target::Available) {

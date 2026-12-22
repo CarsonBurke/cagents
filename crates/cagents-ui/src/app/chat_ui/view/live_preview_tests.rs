@@ -695,7 +695,7 @@ fn a_preview_nobody_opened_folds_to_its_line_when_the_work_ends() {
 /// frames so focus lives on in it as it does in the window.
 mod focus {
     use super::*;
-    use crate::app::chat_ui::step::{earlier_line_id, group_line_id};
+    use crate::app::chat_ui::step::{earlier_line_id, group_line_id, row_line_id};
     use iced::advanced::{
         clipboard,
         widget::{Operation, operation},
@@ -737,6 +737,13 @@ mod focus {
 
         pub(super) fn earlier_line(&self) -> iced::widget::Id {
             earlier_line_id(self.target, &self.key)
+        }
+
+        /// The line of the row that draws item `id`.
+        pub(super) fn row_line(&self, id: &str) -> iced::widget::Id {
+            let runtime = self.app.chat_runtime(self.target).unwrap();
+            let item = runtime.snapshot.items.iter().find(|item| item.id == id);
+            row_line_id(self.target, &runtime.row_target(item.unwrap())).unwrap()
         }
 
         /// One frame: the pane as it now stands, drawn, then `events`
@@ -1053,4 +1060,110 @@ fn a_preview_folding_under_the_keyboard_on_a_row_leaves_it_on_the_groups_line() 
     answer(&handle, &mut pane.app, target);
     drop(pane.frame(&[], iced::mouse::Cursor::Unavailable, Vec::new()));
     assert_eq!(pane.focused(), Some(pane.group_line()));
+}
+
+/// A pane at work on `items`, whose last is a command, with the keyboard on
+/// the row of the command `on`.
+fn pane_on_a_step(items: &[chat::Item], on: &str, open: bool) -> (focus::Pane, Arc<ClientHandle>) {
+    let (runtime, handle) = prepared_runtime_for_test(items);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.busy = true;
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let mut pane = focus::Pane::new(runtime);
+    let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+    runtime.refresh();
+    if open {
+        runtime.opened.edit().insert(pane.key.clone(), true);
+    }
+    preparation::drain_fixture(runtime);
+    let row = pane.row_line(on);
+    drop(pane.frame(
+        &[],
+        iced::mouse::Cursor::Unavailable,
+        vec![focus::focus(row.clone())],
+    ));
+    assert_eq!(pane.focused(), Some(row), "the row has the keyboard");
+    (pane, handle)
+}
+
+/// A group's first step is drawn as a plain row until a second one joins it
+/// in a strip, open or previewing them. The keyboard stays on the step, whose
+/// row the strip draws too (#8794).
+#[test]
+fn the_first_step_keeps_the_keyboard_as_a_second_makes_a_group_of_it() {
+    for open in [false, true] {
+        let (mut pane, handle) = pane_on_a_step(&work(1, true), "c1", open);
+        let target = pane.target;
+        let runtime = pane.app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.flat_steps(&runtime.turns[0]));
+        next_step(&handle, &mut pane.app, target, "c2");
+        let runtime = pane.app.chat_runtime_mut(target).unwrap();
+        assert!(!runtime.flat_steps(&runtime.turns[0]));
+        drop(pane.frame(&[], iced::mouse::Cursor::Unavailable, Vec::new()));
+        assert_eq!(pane.focused(), Some(pane.row_line("c1")), "open: {open}");
+    }
+}
+
+/// A step's row is another item's once the step finishes, and is the same
+/// row to the reader whose keyboard is on it.
+#[test]
+fn a_step_finishing_under_the_keyboard_keeps_it() {
+    for (steps, open) in [(1, false), (7, false), (7, true)] {
+        let last = format!("c{steps}");
+        let (mut pane, handle) = pane_on_a_step(&work(steps, true), &last, open);
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        *snapshot.items.last_mut().unwrap() = Arc::new(command(
+            &last,
+            chat::ToolStatus::Succeeded,
+            steps as u64 * 1_000,
+        ));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        let runtime = pane.app.chat_runtime_mut(pane.target).unwrap();
+        runtime.refresh();
+        preparation::drain_fixture(runtime);
+        drop(pane.frame(&[], iced::mouse::Cursor::Unavailable, Vec::new()));
+        assert_eq!(
+            pane.focused(),
+            Some(pane.row_line(&last)),
+            "{steps} steps, open: {open}"
+        );
+    }
+}
+
+/// While the agent thinks after its only step, one line stands for the step
+/// in its row's place, and gives that place back once the thinking ends.
+/// The keyboard goes with whichever is there.
+#[test]
+fn the_keyboard_follows_a_lone_step_through_the_thinking_after_it() {
+    let (mut pane, handle) = pane_on_a_step(&work(1, false), "c1", false);
+    let none = iced::mouse::Cursor::Unavailable;
+    let target = pane.target;
+    let publish = |app: &mut crate::app::Cagents, item: chat::Item| {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.items.push(Arc::new(item));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.refresh();
+        preparation::drain_fixture(runtime);
+    };
+    publish(
+        &mut pane.app,
+        said("hidden", chat::Role::Assistant, "", true, 2_000),
+    );
+    let runtime = pane.app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.strip_stands_for_step(&runtime.turns[0]));
+    drop(pane.frame(&[], none, Vec::new()));
+    assert_eq!(pane.focused(), Some(pane.group_line()));
+
+    publish(
+        &mut pane.app,
+        said("answer", chat::Role::Assistant, "All green.", false, 9_000),
+    );
+    let runtime = pane.app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.flat_steps(&runtime.turns[0]));
+    drop(pane.frame(&[], none, Vec::new()));
+    assert_eq!(pane.focused(), Some(pane.row_line("c1")));
 }
