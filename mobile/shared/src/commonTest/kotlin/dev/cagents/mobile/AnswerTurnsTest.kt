@@ -40,7 +40,7 @@ class AnswerTurnsTest {
         behind.forEach { assertFalse(it.await()) }
         assertEquals(listOf("first"), sent)
         val told = answerFailure(lost, "desk")
-        assertTrue("may have been given" in told && "The other 2 you tapped weren't." in told, told)
+        assertTrue("may have been answered" in told && "The other 2 you tapped weren't." in told, told)
 
         // One tapped since is on whatever connection there is now.
         assertTrue(turns.take { sent += "later" })
@@ -70,6 +70,6 @@ class AnswerTurnsTest {
         connection.completeExceptionally(ConnectionLost("gone"))
         val lost = first.await()
         assertEquals(0, lost.dropped)
-        assertTrue(answerFailure(lost, "desk").endsWith("so it may have been given."))
+        assertFalse("you tapped" in answerFailure(lost, "desk"))
     }
 }

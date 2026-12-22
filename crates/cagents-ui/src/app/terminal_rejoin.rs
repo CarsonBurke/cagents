@@ -83,11 +83,11 @@ pub enum Refused {
 }
 
 impl Refused {
-    /// Why a connection to the daemon failed: one that reached nothing, as
-    /// when the device's link or the daemon's socket is gone, waits for it;
-    /// a device whose no-start bridge found no daemon running is no outage;
-    /// a daemon that answered and refused isn't either.
-    fn connecting(error: crate::control::ControlError, daemon_missing: bool) -> Self {
+    /// Why a connection to the daemon, or a request on it, failed: one that
+    /// reached nothing, as when the device's link or the daemon's socket is
+    /// gone, waits for it; a device whose no-start bridge found no daemon
+    /// running is no outage; a daemon that answered and refused isn't either.
+    pub(super) fn connecting(error: crate::control::ControlError, daemon_missing: bool) -> Self {
         use crate::control::ControlError;
         use crate::terminal_ipc::FrameError;
         let message = error.to_string();

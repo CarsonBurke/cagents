@@ -180,6 +180,9 @@ BUILD_TRIM_SECONDS = 60 * 60
 PRUNER = Path(__file__).resolve().parent / "prune-build-dirs"
 # Seconds after which that trim starts no new search or removal.
 BUILD_TRIM_BUDGET = 600
+# Whether that trim removes the compiled units no lane has used for days, or
+# only reports them to build-trim.log. See --units in prune-build-dirs.
+BUILD_TRIM_UNITS = "report"
 # Diagnostic files outlive transient failures, with a daily sweep under the watcher lock.
 EVIDENCE_SWEEP_SECONDS = 24 * 60 * 60
 LOG_RETENTION_SECONDS = 30 * EVIDENCE_SWEEP_SECONDS
@@ -264,7 +267,8 @@ def trim_build(repository, directory):
     runs prune-build-dirs on the sentinel's checkout and its mirrored build
     directory, at idle priority within a budget: it bounds the incremental
     state its target directory keeps, which the guard before each of its
-    builds keeps out of the runs it starts, and removes the directory once
+    builds keeps out of the runs it starts, does with the units its lanes no
+    longer use as BUILD_TRIM_UNITS says, and removes the directory once
     nothing has built there for the idle time. Its own lock leaves the
     host's pruner runs, which the guard waits for, to themselves."""
     checkout = repository / ".worktrees" / "main-build-sentinel"
@@ -284,6 +288,7 @@ def trim_build(repository, directory):
         state["build_trimmed_at"] = now
         save(path, state)
     command = ["nice", "-n", "19", str(PRUNER), "--apply", "--budget", str(BUILD_TRIM_BUDGET),
+               "--units", BUILD_TRIM_UNITS,
                "--lock", str(directory / "build-trim.lock"),
                "--output", str(directory / "build-trim.log")]
     idle = os.environ.get("CAGENTS_BUILD_PRUNE_IDLE_DAYS")
