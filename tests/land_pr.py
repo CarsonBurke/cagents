@@ -62,7 +62,7 @@ elif "/actions/runs?" in args[1]:
     answers = json.loads(queued.read_text()) if queued.exists() else [[]]
     answer = answers.pop(0) if len(answers) > 1 else answers[0]
     queued.write_text(json.dumps(answers))
-    if answer == "refused" or f"head_sha={head}&" not in args[1]:
+    if answer == "refused" or f"head_sha={head}&event=pull_request&" not in args[1]:
         print("gh: refused (HTTP 502)", file=sys.stderr)
         sys.exit(1)
     print(json.dumps({"workflow_runs": answer}))

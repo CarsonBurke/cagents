@@ -200,7 +200,7 @@ error: test failed, to rerun pass `-p cagents-os --lib`
 
 Caused by:
   process didn't exit successfully: `cagents_os-0a1b` (signal: 11, SIGSEGV: invalid memory reference)
-""" + CRASHED.replace("test result: FAILED. 1", "failures:\n    fake::test\n\ntest result: FAILED. 0 passed\n\ntest result: FAILED. 1")
+""" + CRASHED.replace("test result: FAILED. 0", "test result: FAILED. 0 passed\n\nfailures:\n    fake::test\n\ntest result: FAILED. 0")
 BROKEN = """\
 \x1b[1m\x1b[31merror[E0308]\x1b[0m: mismatched types
    --> src/a.rs:7:9
