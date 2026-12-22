@@ -2086,9 +2086,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
         head_repository: &GitHubRepoKey,
         branch: &str,
         head_oid: Option<&str>,
+        timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Option<PullRequest>, GitHubError> {
-        let candidates = self.branch_candidates(repository, branch, cancellation)?;
+        let candidates = self.branch_candidates(repository, branch, timeout, cancellation)?;
         Ok(select_branch_pull_request(&candidates, head_repository, branch, head_oid)?.cloned())
     }
 
@@ -2096,6 +2097,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         &self,
         repository: &GitHubRepoKey,
         branch: &str,
+        timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Vec<PullRequest>, GitHubError> {
         let mut command = self.list_command(&ListPullRequestsRequest {
@@ -2110,7 +2112,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         command
             .arguments
             .extend([OsString::from("--head"), branch.into()]);
-        let output = self.run_checked(&command, repository, cancellation)?;
+        let output = self.run_checked(&command.timeout(timeout), repository, cancellation)?;
         let pull_requests =
             attach_process(parse_pull_request_list(&output.stdout, repository), &output)?;
         record_discovered_pull_requests(repository, &pull_requests, cancellation);

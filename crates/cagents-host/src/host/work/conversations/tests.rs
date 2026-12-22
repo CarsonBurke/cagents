@@ -613,6 +613,9 @@ fn failed_lookups_back_off() {
     assert_eq!(backoff(40), FINISHED_FOR);
     state.succeeded();
     assert!(state.lookup_retry().is_none());
+    // One answer does not say the error is over; the pass does at its end.
+    assert!(state.forge_error.is_some());
+    state.recovered();
     assert!(state.forge_error.is_none());
 }
 
@@ -662,6 +665,7 @@ fn lookups_skip_spent_graphql_hosts_without_using_up_the_pass() {
         })
     };
 
+    let published = work.0.conversations.signal.observe();
     let reset = polling::now() + 600;
     let next = polling::with_scope(scope, || {
         for (repository, resource) in [(&spent, "graphql"), (&rest_spent, "core")] {
@@ -706,6 +710,46 @@ fn lookups_skip_spent_graphql_hosts_without_using_up_the_pass() {
             .unwrap()
             .contains("Retrying at")
     );
+    drop(state);
+
+    // The spent quota is published once: asking again while it lasts has
+    // nothing new to say, so the threads do not keep waking each other.
+    let signal = &work.0.conversations.signal;
+    let told = signal.observe();
+    assert_ne!(told, published);
+    polling::with_scope(scope, || {
+        work.run_lookups(&gh, [(Relation::Edited, view(&spent, 1))])
+    });
+    assert_eq!(signal.observe(), told);
+}
+
+/// A failure ends the pass, so a branch that always fails is asked about
+/// after everything else, as a pull request that does is.
+#[test]
+fn a_branch_that_fails_does_not_hold_up_the_rest() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let slow = || Lookup::Branch {
+        base: (&repo("me")).into(),
+        head: (&repo("me")).into(),
+        branch: "slow".into(),
+    };
+    let ask = |lookups: Vec<(Relation, Lookup)>| {
+        polling::with_scope("conversation-failed-branch-test", || {
+            work.run_lookups(&gh, lookups)
+        })
+    };
+    // The forge answers it with one pull request, not the list asked for.
+    ask(vec![(Relation::Edited, slow())]);
+    assert_eq!(work.conversations().lookup_failures(&slow()), 1);
+    ask(vec![
+        (Relation::Edited, slow()),
+        (Relation::Mentioned, Lookup::PullRequest(key("me", 20))),
+    ]);
+    let state = work.conversations();
+    assert!(state.observed[&key("me", 20)].pull_request.is_some());
+    assert_eq!(state.lookup_failures(&slow()), 2);
 }
 
 #[test]
@@ -800,7 +844,9 @@ impl crate::repository::ProcessExecutor for BatchForge {
                 "headRepositoryOwner": {"login": owner},
             })
         };
-        let stdout = if arguments.first().map(String::as_str) != Some("api") {
+        let stdout = if arguments.iter().any(|argument| argument == "--head") {
+            pull_request(1)
+        } else if arguments.first().map(String::as_str) != Some("api") {
             pull_request(arguments[2].parse().unwrap())
         } else if owner == "ghost" {
             serde_json::json!({
@@ -2899,6 +2945,143 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
 
     let record = host.lock().unwrap().chats.remove(&id).unwrap();
     let _ = record.handle().close();
+}
+
+/// A long conversation's newest work is at the end of its transcript. The
+/// backlog before it is read without pauses, and the list is published from
+/// it without waiting for GitHub, which a thread of its own asks.
+#[test]
+fn a_backlog_is_read_and_listed_without_waiting_for_github() {
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let home = tempfile::Builder::new()
+        .prefix("cagents-conversations-backlog-")
+        .tempdir()
+        .unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let directory = root.join(".claude/projects").join(
+        project
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>(),
+    );
+    std::fs::create_dir_all(&directory).unwrap();
+    let filler = format!(
+        "{}\n",
+        serde_json::json!({"type": "user", "message": {"content": "x".repeat(1024 * 1024)}})
+    );
+    let passes = 3;
+    let mut transcript = mention(20);
+    while (transcript.len() as u64) < (passes - 1) * READ_PER_PASS {
+        transcript.push_str(&filler);
+    }
+    transcript.push_str(&mention(21));
+    std::fs::write(directory.join(format!("{session}.jsonl")), transcript).unwrap();
+    let id = host_chat(
+        &host,
+        Provider::Claude,
+        crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: project,
+            environment: [("HOME".into(), root.to_string_lossy().into_owned())].into(),
+            unset_environment: Default::default(),
+        },
+        Some(session),
+        Vec::new(),
+    );
+    let queue = Arc::new(DeliveryQueue::new(1, 16));
+    work.watch_conversation(&host, 1, id, Arc::downgrade(&queue))
+        .unwrap();
+    let conversations = &work.0.conversations;
+    let mut files = files::Watches::new(|| {});
+
+    let asked = conversations.lookups.observe();
+    for pass in 1..=passes {
+        let next = work.conversation_pass(&host, &mut files);
+        let read = work.conversations().watched[&id].coverage == TranscriptCoverage::Complete;
+        assert_eq!(read, pass == passes, "pass {pass}");
+        assert!(read || next.due(), "the rest is read at once");
+    }
+    let listed = |work: &Handle| {
+        let state = work.conversations();
+        let list = state.watched[&id].sent.clone().unwrap();
+        list.pull_requests
+            .iter()
+            .map(|row| (row.number, row.pull_request.is_some()))
+            .collect::<BTreeSet<_>>()
+    };
+    // Both are listed, their states still to come.
+    assert_eq!(listed(&work), BTreeSet::from([(20, false), (21, false)]));
+    assert_ne!(conversations.lookups.observe(), asked);
+
+    // GitHub's answers have the list sent again, once.
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let lookup = || polling::with_scope("conversation-backlog-test", || work.lookup_pass(&gh));
+    let published = conversations.signal.observe();
+    assert!(lookup().1);
+    assert_ne!(conversations.signal.observe(), published);
+    work.conversation_pass(&host, &mut files);
+    assert_eq!(listed(&work), BTreeSet::from([(20, true), (21, true)]));
+
+    // Nothing more is due, so the two threads leave each other alone.
+    let published = conversations.signal.observe();
+    let (next, asked) = lookup();
+    assert!(!asked && !next.due());
+    assert_eq!(conversations.signal.observe(), published);
+    assert_eq!(forge.0.lock().unwrap().len(), 1);
+
+    let record = host.lock().unwrap().chats.remove(&id).unwrap();
+    let _ = record.handle().close();
+}
+
+/// Git can be slow on a large worktree, so what is already known of the
+/// conversation is sent before its lines are counted, and again after.
+#[test]
+fn a_list_is_sent_before_git_measures_its_worktrees() {
+    let host = crate::host::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    let conversation = TerminalId::new();
+    let edited = PathBuf::from("/w/app/.worktrees/feat");
+    let mut facts = facts("/w/app");
+    let local = facts.project.as_mut().unwrap().local.as_mut().unwrap();
+    // Clean, so its measure is known without running Git here.
+    Arc::get_mut(local).unwrap().worktrees[1].dirty = Some(Default::default());
+    let queue = Arc::new(DeliveryQueue::new(1, 16));
+    let mut watched = Watched::new();
+    watched.edited_in(edited, false);
+    watched.facts = Some((0, Some(Arc::new(facts))));
+    watched.watchers.insert(1, Arc::downgrade(&queue));
+    work.conversations().watched.insert(conversation, watched);
+
+    let mut files = files::Watches::new(|| {});
+    // Git is left alone while there is more of the conversation to read.
+    work.conversation_pass(&host, &mut files);
+    assert!(work.conversations().measured.is_empty());
+    work.conversations()
+        .watched
+        .get_mut(&conversation)
+        .unwrap()
+        .coverage = TranscriptCoverage::Complete;
+    work.conversation_pass(&host, &mut files);
+
+    queue.close_after_drain();
+    let diffs = std::iter::from_fn(|| queue.pop())
+        .map(|outbound| match outbound.into_message() {
+            ServerMessage::ConversationPullRequests { pull_requests, .. } => {
+                pull_requests.worktrees[0].diff
+            }
+            message => panic!("unexpected {message:?}"),
+        })
+        .collect::<Vec<_>>();
+    // While it is read, once it is, and with what Git said.
+    assert_eq!(diffs, [None, None, Some(DiffStat::default())]);
 }
 
 #[test]
