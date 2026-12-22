@@ -10,21 +10,26 @@ const INPUT_BYTES: usize = 32 * 1024;
 const INPUT_LINES: usize = 128;
 
 pub fn channel_title(text: &str) -> Option<String> {
-    let title = crate::names::normalize_card_name(text)?;
     // Provider names can be numeric or emoji-only. Task meaningfulness belongs
     // to the prompt candidate policy, not this authoritative label sanitizer.
-    if title.chars().count() <= 80 {
-        return Some(title);
+    crate::names::normalize_card_name(text).map(|title| shorten(title, 80))
+}
+
+/// Cuts `text` to `limit` characters, between words where that keeps at least
+/// half of them.
+pub fn shorten(text: String, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text;
     }
-    let shortened: String = title.chars().take(79).collect();
+    let shortened: String = text.chars().take(limit.saturating_sub(1)).collect();
     let end = shortened
         .rfind(' ')
         .filter(|end| *end > shortened.len() / 2);
-    Some(format!(
+    format!(
         "{}…",
         end.map_or(shortened.as_str(), |end| &shortened[..end])
             .trim_end()
-    ))
+    )
 }
 
 /// Prefer a task-bearing instruction to greetings, quoted context, commands

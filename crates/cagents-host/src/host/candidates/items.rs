@@ -178,6 +178,7 @@ fn new_comment(id: uuid::Uuid, text: String, place: Option<Place>) -> Result<Com
         at_unix_ms: now_ms(),
         text,
         place: place.map(check_place).transpose()?,
+        given: None,
     })
 }
 

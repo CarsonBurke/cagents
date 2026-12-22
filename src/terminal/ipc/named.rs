@@ -450,6 +450,25 @@ impl Operation for CandidateItems {
     type Reply = CandidateItemsReply;
 }
 
+/// Runs the person's prompt on items of the Work board, and reads how it
+/// went. JSON, as [`CandidateItems`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateRun {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub request: crate::candidates::runs::RunRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateRunReply(
+    #[serde(with = "automation_reply_json")] pub crate::candidates::runs::RunResponse,
+);
+
+impl Operation for CandidateRun {
+    const CAPABILITY: Capability = Capability::CandidateRun;
+    type Reply = CandidateRunReply;
+}
+
 /// A root Antigravity hook reports whether the lead has a turn in progress.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerminalHookActivity {
@@ -1744,6 +1763,7 @@ mod tests {
                     at_unix_ms: 2_000,
                     text: text.into(),
                     place: Some(place),
+                    given: None,
                 },
                 Comment {
                     id: uuid::Uuid::from_u128(2),
@@ -1757,9 +1777,76 @@ mod tests {
                             down: 30,
                         }),
                     }),
+                    given: None,
                 },
             ],
         }]);
+        exchange_matches_its_recording(318, &request, &reply);
+    }
+
+    #[test]
+    fn candidate_run_frames_match_the_recording() {
+        use crate::{
+            agent::Provider,
+            agent_execution::Authority,
+            candidates::{
+                items::ItemRef,
+                runs::{
+                    Conversation, ItemState, Launch, Part, PartItem, PartState, Run, RunRequest,
+                    RunResponse, Start,
+                },
+            },
+            work::ItemKey,
+        };
+
+        let id = uuid::Uuid::from_u128(1);
+        let item = ItemRef {
+            project: "/repo/.git".into(),
+            key: ItemKey::Branch("fix/quota".into()),
+            pull_request: Some("https://github.com/owner/repo/pull/7".into()),
+        };
+        let prompt = "/steward-pr until it can merge";
+        let request = CandidateRun {
+            authority: Authority::default(),
+            request: RunRequest::Start(Start {
+                id,
+                prompt: prompt.into(),
+                attachments: Vec::new(),
+                items: vec![item.clone()],
+                each: false,
+                fresh: true,
+                launch: Launch {
+                    provider: Provider::Claude,
+                    account: None,
+                    model: Some("opus".into()),
+                    effort: None,
+                    permission_mode: None,
+                },
+            }),
+        };
+        let reply = CandidateRunReply(RunResponse::Run(Run {
+            id,
+            at_unix_ms: 1_000,
+            prompt: prompt.into(),
+            each: false,
+            parts: vec![Part {
+                items: vec![PartItem {
+                    item,
+                    state: ItemState::Back {
+                        at_unix_ms: 2_000,
+                        words: Some("It can merge".into()),
+                    },
+                }],
+                state: PartState::Done { at_unix_ms: 2_000 },
+                conversation: Some(Conversation {
+                    session: Some(TerminalId::from_uuid(uuid::Uuid::from_u128(2))),
+                    agent: None,
+                    provider: Provider::Claude,
+                    account: Some("claude/system".parse().unwrap()),
+                    continued: false,
+                }),
+            }],
+        }));
         exchange_matches_its_recording(318, &request, &reply);
     }
 

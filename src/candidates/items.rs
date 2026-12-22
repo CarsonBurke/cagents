@@ -14,7 +14,7 @@ use crate::work::{ItemKey, PullRequest, PullRequestState};
 pub const MAX_QUOTE_BYTES: usize = 4 * 1024;
 
 /// Names an item of the board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ItemRef {
     /// The project as the board names it. Empty for a pull request whose
     /// repository is no project here.
@@ -67,7 +67,7 @@ pub enum ItemRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         place: Option<Place>,
     },
-    /// Changes what a comment says.
+    /// Changes what a comment says, until an agent is given it.
     Reword {
         item: ItemRef,
         id: Uuid,
@@ -109,6 +109,16 @@ pub struct Comment {
     /// Absent for a comment on the item as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
+    /// Absent while it waits for a run to take it to an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<Given>,
+}
+
+/// The run that took a comment to an agent; see [`super::runs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Given {
+    pub run: Uuid,
+    pub at_unix_ms: u64,
 }
 
 /// What part of an item a comment is about.
@@ -345,8 +355,22 @@ mod tests {
                     at_unix_ms: 5,
                     text: "Why?".into(),
                     place: Some(Place::Other),
+                    given: None,
                 }],
             }
+        );
+        let given = serde_json::json!({
+            "id": id_json,
+            "at_unix_ms": 5,
+            "text": "Why?",
+            "given": {"run": id_json, "at_unix_ms": 6}
+        });
+        assert_eq!(
+            serde_json::from_value::<Comment>(given).unwrap().given,
+            Some(Given {
+                run: id,
+                at_unix_ms: 6
+            })
         );
     }
 

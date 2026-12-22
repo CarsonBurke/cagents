@@ -395,7 +395,7 @@ mod conversation_titles;
 pub use conversation_titles::image_placeholder_prompt;
 pub use conversation_titles::{
     channel_title, channel_title_from_prompt, channel_title_from_prompt_with_images,
-    first_title_line,
+    first_title_line, shorten,
 };
 
 /// The identity of a registry that has never been created.

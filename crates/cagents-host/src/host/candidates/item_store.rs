@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
-use crate::candidates::items::{Comment, ItemRecord, Look, Place};
+use crate::candidates::items::{Comment, Given, ItemRecord, Look, Place};
 
 use super::store::{Store, commit_change, database, encode};
 
@@ -172,17 +172,21 @@ impl Store {
         text: &str,
     ) -> Result<ItemRecord> {
         self.change_item(item, merged, |tx| {
-            let kept: String = tx
+            let (kept, given): (String, bool) = tx
                 .query_row(
-                    "SELECT text FROM item_comments WHERE id=?1 AND text IS NOT NULL",
+                    "SELECT text, EXISTS(SELECT 1 FROM item_run_comments WHERE comment=sequence)
+                     FROM item_comments WHERE id=?1 AND text IS NOT NULL",
                     [id.to_string()],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(database)?
                 .ok_or("That comment is gone")?;
             if kept == text {
                 return Ok(());
+            }
+            if given {
+                return Err("An agent was already given this comment. Leave another one.".into());
             }
             tx.execute(
                 "UPDATE item_comments SET text=?2 WHERE id=?1",
@@ -297,9 +301,13 @@ fn record(db: &Connection, item: &Subject, merged: &HashSet<String>) -> Result<I
         .map_err(database)?;
     let mut statement = db
         .prepare_cached(
-            "SELECT id, at_ms, text, place, pull_request FROM item_comments
-             WHERE ((project=?1 AND key=?2) OR pull_request=?3) AND text IS NOT NULL
-             ORDER BY sequence",
+            "SELECT c.id, c.at_ms, c.text, c.place, c.pull_request, r.id, r.at_ms
+             FROM item_comments c
+             LEFT JOIN item_run_comments g ON g.comment = c.sequence
+             LEFT JOIN item_run_parts p ON p.sequence = g.part
+             LEFT JOIN item_runs r ON r.sequence = p.run
+             WHERE ((c.project=?1 AND c.key=?2) OR c.pull_request=?3) AND c.text IS NOT NULL
+             ORDER BY c.sequence",
         )
         .map_err(database)?;
     let mut rows = statement
@@ -313,6 +321,7 @@ fn record(db: &Connection, item: &Subject, merged: &HashSet<String>) -> Result<I
         }
         let id: String = row.get(0).map_err(database)?;
         let place: Option<String> = row.get(3).map_err(database)?;
+        let run: Option<String> = row.get(5).map_err(database)?;
         comments.push(Comment {
             id: id.parse().map_err(database)?,
             at_unix_ms: row.get(1).map_err(database)?,
@@ -321,6 +330,13 @@ fn record(db: &Connection, item: &Subject, merged: &HashSet<String>) -> Result<I
                 .map(|json| serde_json::from_str::<Place>(&json))
                 .transpose()
                 .map_err(database)?,
+            given: match run {
+                Some(run) => Some(Given {
+                    run: run.parse().map_err(database)?,
+                    at_unix_ms: row.get(6).map_err(database)?,
+                }),
+                None => None,
+            },
         });
     }
     Ok(ItemRecord { seen, comments })

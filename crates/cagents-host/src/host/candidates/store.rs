@@ -47,7 +47,7 @@ pub(super) fn database(error: impl std::fmt::Display) -> String {
     format!("Candidate store: {error}")
 }
 
-fn decode<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
     let json: String = row.get(index)?;
     serde_json::from_str(&json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
@@ -135,6 +135,7 @@ impl Store {
         .map_err(database)?;
         super::steward_store::migrate(&tx)?;
         super::item_store::migrate(&tx)?;
+        super::run_store::migrate(&tx)?;
         tx.commit().map_err(database)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(database)?;

@@ -55,6 +55,7 @@ pub enum Capability {
     AgentSettings,
     Arrange,
     CandidateItems,
+    CandidateRun,
 }
 
 impl Capability {
@@ -101,6 +102,7 @@ impl Capability {
         Self::AgentSettings,
         Self::Arrange,
         Self::CandidateItems,
+        Self::CandidateRun,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -147,6 +149,7 @@ impl Capability {
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::CandidateItems => "candidate.items.v1",
+            Self::CandidateRun => "candidate.run.v1",
         }
     }
 

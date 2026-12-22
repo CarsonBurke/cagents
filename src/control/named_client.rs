@@ -172,6 +172,23 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Runs the person's prompt on items of the Work board, or reads how such
+    /// runs went. `Ok(None)` from a daemon that predates it, which is sent
+    /// nothing.
+    pub fn candidate_run(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::candidates::runs::RunRequest,
+    ) -> Result<Option<crate::candidates::runs::RunResponse>, ControlError> {
+        use crate::terminal_ipc::named::CandidateRun;
+        if !self.supports(CandidateRun::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(CandidateRun { authority, request })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
     fn device_authority(
@@ -529,6 +546,11 @@ mod tests {
         let request = crate::candidates::items::ItemRequest::Read { items: Vec::new() };
         assert_eq!(
             client.candidate_items(Default::default(), request).unwrap(),
+            None
+        );
+        let request = crate::candidates::runs::RunRequest::List;
+        assert_eq!(
+            client.candidate_run(Default::default(), request).unwrap(),
             None
         );
         assert!(
