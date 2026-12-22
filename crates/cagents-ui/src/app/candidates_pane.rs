@@ -980,8 +980,8 @@ mod tests {
 
         app.sidebar_model.projects.push(
             SidebarProject::new(
-                crate::model::ProjectId::new(),
-                crate::model::RepositoryId::new(),
+                ProjectId::new(),
+                RepositoryId::new(),
                 "app".into(),
                 folder.path().to_owned(),
                 Vec::new(),
@@ -1000,7 +1000,7 @@ mod tests {
         let crate::model::CardKind::Chat(session) = &state.kind else {
             panic!("a chat");
         };
-        assert_eq!(session.launch.working_directory, folder.path());
+        assert_eq!(session.launch.recipe.working_directory, folder.path());
         assert_eq!(
             saved.chat_drafts[&card].trim_end(),
             "- https://github.com/me/app/pull/7"

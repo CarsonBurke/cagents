@@ -70,7 +70,7 @@ impl Cagents {
         #[cfg(test)]
         self.chat_ui.given_quotes.extend(delivered.iter().cloned());
         let context = transport::Context::capture();
-        Some(Task::future(give(context, delivered)).discard())
+        Some(cosmic::iced::Task::future(give(context, delivered)).discard())
     }
 }
 
@@ -211,7 +211,11 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let (mut app, card) = asking(project.path());
         assert_eq!(
-            chat_runtime(&app, card).session.launch.working_directory,
+            chat_runtime(&app, card)
+                .session
+                .launch
+                .recipe
+                .working_directory,
             project.path()
         );
         write(&mut app, card, "Fix these.");

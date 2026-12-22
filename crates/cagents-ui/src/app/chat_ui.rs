@@ -1634,6 +1634,8 @@ impl State {
             rejected_draft_models: _,
             copied_images: _,
             dictation: _,
+            #[cfg(test)]
+                given_quotes: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
