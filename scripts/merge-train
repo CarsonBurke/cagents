@@ -545,12 +545,15 @@ def ci_results(root, head, lanes):
                 results[lane] = PASSED
             else:
                 del results[lane]
-    if any(f"Rust {lane}" not in checks for lane in lanes):
-        # A run that waits for a runner lists no check yet, and a head just
-        # pushed no run. Without its CI it couldn't land anyway.
+    if UNKNOWN in results.values() or any(f"Rust {lane}" not in checks for lane in lanes):
+        # A run that waits for a runner, or for the one it supersedes, lists no
+        # check yet, and a head just pushed no run. It couldn't land before
+        # its CI ends anyway.
         runs = land.api(f"{repository}/actions/runs?head_sha={head}&event=pull_request&per_page=100")["workflow_runs"]
         if runs and all(run["conclusion"] for run in runs):
             results = {lane: result for lane, result in results.items() if f"Rust {lane}" in checks}
+        else:
+            results = {lane: None if result == UNKNOWN else result for lane, result in results.items()}
     return results
 
 

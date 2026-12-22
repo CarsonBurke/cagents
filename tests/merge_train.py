@@ -641,7 +641,8 @@ class Queue(Fixture):
             self.assertIn(f"- name: {step}\n", workflow)
 
     def test_a_lane_ci_has_yet_to_run_is_waited_for_and_not_run_here(self):
-        cases = (({"Rust cli": "running"}, ["success"]), ({}, [None]), ({}, []))
+        cases = (({"Rust cli": "running"}, ["success"]), ({}, [None]), ({}, []),
+                 ({"Rust cli": "late"}, ["cancelled", None]))
         for number, (checks, runs) in enumerate(cases, 3):
             with self.subTest(checks=checks, runs=runs):
                 self.pull(number, f"src/cli_{number}.rs", "cli\n")
