@@ -4144,7 +4144,19 @@ fn console(
                     .unwrap_or_else(|p| p.into_inner())
                     .claim_agent_interaction(id, None)?;
             }
+            let mode = match &command {
+                Command::SetPermissionMode { mode } => Some(mode.clone()),
+                _ => None,
+            };
+            if !matches!(command, Command::Answer { .. })
+                && continuation::arriving(host, terminal.id)
+            {
+                return Err(continuation::SETTINGS_ON_THE_WAY.into());
+            }
             handle.command(command)?;
+            if let Some(mode) = mode {
+                continuation::mode_chosen(host, terminal.id, &handle, mode);
+            }
             Ok(Reply::Console(None))
         }
         ConsoleCommand::Read {
