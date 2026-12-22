@@ -45,6 +45,11 @@ const DRAW: Duration = Duration::from_secs(20);
 /// what went wrong.
 pub fn run() -> Result<(), String> {
     let host = Host::start()?;
+    check(&host).inspect_err(|_| host.print_log())
+}
+
+fn check(host: &Host) -> Result<(), String> {
+    host.greet()?;
     let page = host.draw(1, PAGE)?;
     let empty = host.draw(2, EMPTY)?;
     for image in [&page, &empty] {
@@ -85,22 +90,39 @@ impl Host {
                 return Err(format!("start the snapshot host: {error}"));
             }
         };
-        let host = Self {
+        Ok(Self {
             channel,
             child,
             profile,
-        };
-        host.send(
+        })
+    }
+
+    fn greet(&self) -> Result<(), String> {
+        // A host that failed at once has closed its end, having said why.
+        let _ = self.send(
             &Request::Hello {
                 protocol: wire::PROTOCOL_VERSION,
                 display: None,
             },
             &[],
-        )?;
-        match host.next(Instant::now() + START)?.0 {
-            Event::Ready { .. } => Ok(host),
+        );
+        match self.next(Instant::now() + START)?.0 {
+            Event::Ready { .. } => Ok(()),
             Event::Failed { message, .. } => Err(message),
             other => Err(format!("the snapshot host answered {other:?}")),
+        }
+    }
+
+    /// Prints the end of Chromium's log, which goes with the profile.
+    fn print_log(&self) {
+        const LINES: usize = 40;
+        let Ok(log) = std::fs::read(self.profile.join("cef.log")) else {
+            return;
+        };
+        let log = String::from_utf8_lossy(&log);
+        let lines: Vec<_> = log.lines().collect();
+        for line in &lines[lines.len().saturating_sub(LINES)..] {
+            eprintln!("cef.log: {line}");
         }
     }
 
@@ -140,6 +162,9 @@ impl Host {
                 Ok(Some(received)) => return Ok((received.message, received.fds)),
                 Ok(None) => return Err("the snapshot host stopped".into()),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                // It closed its end with a request unread. What it sent
+                // before that comes next.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(error) => return Err(format!("read the snapshot host: {error}")),
             }
             if Instant::now() >= deadline {
