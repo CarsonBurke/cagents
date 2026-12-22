@@ -4151,8 +4151,31 @@ impl Cagents {
         self.account_ui.routing_blocked(current, now_ms())
     }
 
-    pub(in crate::app) fn available_routing_account(&self, current: &Account) -> Option<Account> {
-        self.account_ui.available_alternate(current, now_ms())
+    /// The account a conversation on `model` moves to from `current`.
+    pub(in crate::app) fn available_routing_account(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+    ) -> Option<Account> {
+        self.account_ui
+            .available_alternate(current, model, now_ms())
+    }
+
+    /// Why a conversation on `model` can't leave `current`, once no account
+    /// was found for it.
+    pub(in crate::app) fn no_alternate_note(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+    ) -> &'static str {
+        if model.is_some_and(|model| {
+            self.account_ui
+                .passed_over_for_model(current, model, now_ms())
+        }) {
+            account::routing::NO_ALTERNATE_LISTS_MODEL
+        } else {
+            account::routing::NO_ALTERNATE
+        }
     }
 
     pub(in crate::app) fn routing_account_available(&self, account: &Account) -> bool {
@@ -4200,12 +4223,13 @@ impl Cagents {
     pub(in crate::app) fn routing_alternate_in_order(
         &self,
         current: &Account,
+        model: Option<&str>,
         remaining: &BTreeSet<AccountId>,
         confirmed_before_timeout: Option<&BTreeSet<AccountId>>,
     ) -> Option<(Account, bool)> {
         let now = now_ms();
         let mut earlier_pending = false;
-        for candidate in self.account_ui.alternate_accounts(current) {
+        for candidate in self.account_ui.alternates_offering(current, model, now) {
             if confirmed_before_timeout.is_none_or(|ids| ids.contains(&candidate.id))
                 && self.account_ui.usage_available_for_routing(candidate, now)
             {

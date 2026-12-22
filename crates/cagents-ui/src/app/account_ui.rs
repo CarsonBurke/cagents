@@ -926,7 +926,7 @@ impl State {
     /// successful quota evidence and a nonconflicting identity.
     fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
         self.routing_blocked(current, now)
-            .then(|| self.available_alternate(current, now))
+            .then(|| self.available_alternate(current, None, now))
             .flatten()
     }
 
@@ -947,6 +947,90 @@ impl State {
         })
     }
 
+    /// [`Self::alternate_accounts`] for a conversation on `model`, without
+    /// those that don't list it where `current` or another of them does. One
+    /// that is out can't take the conversation, so its list decides nothing.
+    fn alternates_offering<'a>(
+        &'a self,
+        current: &Account,
+        model: Option<&str>,
+        now: Millis,
+    ) -> impl Iterator<Item = &'a AccountState> {
+        let alternates: Vec<_> = self.alternate_accounts(current).collect();
+        let passed_over = model.map_or_else(Vec::new, |model| {
+            let offers: Vec<_> =
+                std::iter::once(self.account_offers(current.provider, &current.id(), model, now))
+                    .chain(alternates.iter().map(|alternate| {
+                        (!self.routing_blocked(&alternate.account, now))
+                            .then(|| {
+                                self.account_offers(current.provider, &alternate.id, model, now)
+                            })
+                            .flatten()
+                    }))
+                    .collect();
+            account::observations::passed_over(&offers)
+        });
+        alternates
+            .into_iter()
+            .enumerate()
+            .filter(move |(index, _)| !passed_over.get(index + 1).copied().unwrap_or_default())
+            .map(|(_, alternate)| alternate)
+    }
+
+    /// Whether new work on `model` that cagents may route leaves `current`,
+    /// which doesn't list it, for an account that does and isn't known to be
+    /// out. The reader's default is kept whatever it lists, until it is out.
+    pub(super) fn leaves_for_model(&self, current: &Account, model: &str, now: Millis) -> bool {
+        let kept = !self.registry.automatic(current.provider)
+            && self.registry.is_default(current)
+            && !self.routing_blocked(current, now);
+        !kept
+            && self.alternate_accounts(current).any(|alternate| {
+                self.account_offers(current.provider, &alternate.id, model, now) == Some(true)
+                    && !self.routing_blocked(&alternate.account, now)
+            })
+    }
+
+    /// Whether an account with usage available was passed over because its
+    /// list leaves out `model`.
+    fn passed_over_for_model(&self, current: &Account, model: &str, now: Millis) -> bool {
+        self.alternate_accounts(current).any(|alternate| {
+            self.usage_available_for_routing(alternate, now)
+                && self.account_offers(current.provider, &alternate.id, model, now) == Some(false)
+        })
+    }
+
+    /// Whether `account`'s own list has `model`, where one recent enough to
+    /// tell has been read.
+    pub(super) fn account_offers(
+        &self,
+        provider: Provider,
+        account: &AccountId,
+        model: &str,
+        now: Millis,
+    ) -> Option<bool> {
+        self.account_catalogs
+            .get(&provider)?
+            .get(account)?
+            .offers(model, now)
+    }
+
+    /// What any account of `provider` calls `model`, or its identifier.
+    pub(super) fn model_label<'a>(&'a self, provider: Provider, model: &'a str) -> &'a str {
+        self.catalogs
+            .get(&provider)
+            .into_iter()
+            .chain(
+                self.account_catalogs
+                    .get(&provider)
+                    .into_iter()
+                    .flat_map(|catalogs| catalogs.values()),
+            )
+            .flat_map(|catalog| &catalog.models)
+            .find(|listed| listed.id == model)
+            .map_or(model, |listed| &listed.label)
+    }
+
     fn usage_available_for_routing(&self, candidate: &AccountState, now: Millis) -> bool {
         candidate.usage().present
             && !candidate.probe.usage_invalidated(now)
@@ -959,8 +1043,13 @@ impl State {
                 .is_some_and(|snapshot| account::routing::available(snapshot, now))
     }
 
-    fn available_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
-        self.alternate_accounts(current)
+    fn available_alternate(
+        &self,
+        current: &Account,
+        model: Option<&str>,
+        now: Millis,
+    ) -> Option<Account> {
+        self.alternates_offering(current, model, now)
             .filter(|candidate| self.usage_available_for_routing(candidate, now))
             .max_by(|left, right| {
                 let allowance = |candidate: &AccountState| {
@@ -3739,6 +3828,13 @@ impl State {
             state.probe.initialize_presence(true);
         }
         id
+    }
+
+    /// Makes `account` the one the reader starts new work on.
+    pub(super) fn set_default_fixture(&mut self, account: &Account) {
+        let mut registry = self.registry.clone();
+        registry.set_default(account);
+        self.set_registry(registry);
     }
 
     /// Links an account that new work in `repository` starts on.

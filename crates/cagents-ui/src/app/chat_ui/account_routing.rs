@@ -654,8 +654,25 @@ impl Cagents {
         let Some(account) = account else {
             return Task::none();
         };
+        let shown = runtime.snapshot.selected_model.clone();
+        let from = self.chat_runtime(target).and_then(|runtime| {
+            let launch = &runtime.session.launch;
+            self.chat_account(launch.provider, &launch.recipe)
+        });
         match self.select_chat_draft_account(target, &account, false) {
-            Ok(task) => task,
+            Ok(task) => {
+                if from.as_ref() != Some(&id)
+                    && let Some(runtime) = self.chat_runtime_mut(target)
+                {
+                    // A model its last account replaced is still missed here.
+                    let replaced = from
+                        .and_then(|from| runtime.moved_with_model.take_if(|(to, _)| *to == from))
+                        .map(|(_, model)| model);
+                    runtime.moved_with_model = shown.or(replaced).map(|model| (id, model));
+                    self.refresh_chat_drafts();
+                }
+                task
+            }
             Err((reason, note)) => {
                 let note = match reason {
                     SendRefusal::Starting => {
@@ -1100,7 +1117,10 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if self.available_routing_account(&current).is_some() {
+        if self
+            .available_routing_account(&current, runtime.chosen_model().id)
+            .is_some()
+        {
             return Task::none();
         }
         self.refresh_routing_accounts(&current).1
@@ -1112,7 +1132,7 @@ impl Cagents {
         mode: PromptMode,
     ) -> Option<(Account, Option<u64>, u64)> {
         let (current, runtime) = self.automatic_chat_source(target, mode)?;
-        let alternate = self.available_routing_account(&current)?;
+        let alternate = self.available_routing_account(&current, runtime.chosen_model().id)?;
         Some((
             alternate,
             (!runtime.is_draft()).then_some(runtime.snapshot.generation),
@@ -1129,7 +1149,10 @@ impl Cagents {
             return Some(Task::none());
         }
         let (current, runtime) = self.automatic_chat_source(target, mode)?;
-        if self.available_routing_account(&current).is_some() {
+        if self
+            .available_routing_account(&current, runtime.chosen_model().id)
+            .is_some()
+        {
             return None;
         }
         let mut waiting = RoutingSend {
@@ -1205,6 +1228,7 @@ impl Cagents {
         let expired = timed_out || now >= send.deadline;
         let alternate = self.routing_alternate_in_order(
             &send.source,
+            send.settings.model.as_deref(),
             &send.remaining,
             expired.then_some(&send.confirmed),
         );
@@ -1312,11 +1336,8 @@ impl Cagents {
             );
         };
         let Some((account, _)) = alternate else {
-            return self.decline_send(
-                target,
-                SendRefusal::AccountUnavailable,
-                "No other account has confirmed usage available. Your message is kept.",
-            );
+            let note = self.no_alternate_note(&send.source, send.settings.model.as_deref());
+            return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         };
         let generation = (!runtime.is_draft()).then_some(runtime.snapshot.generation);
         self.send_on_automatic_account(target, account, generation, runtime.revision, mode)
@@ -1626,16 +1647,16 @@ impl Cagents {
                 return self.decline_send(target, refusal, note);
             }
             CapacityRouteOutcome::Fallback => {
-                if current
+                if let Some(account) = current
                     .as_ref()
                     .and_then(|id| self.known_account(id))
-                    .is_some_and(|account| self.routing_account_blocked(&account))
+                    .filter(|account| self.routing_account_blocked(account))
                 {
-                    return self.decline_send(
-                        target,
-                        SendRefusal::AccountUnavailable,
-                        "No other account has confirmed usage available. Your message is kept.",
-                    );
+                    let model = self
+                        .chat_runtime(target)
+                        .and_then(|runtime| runtime.chosen_model().id);
+                    let note = self.no_alternate_note(&account, model);
+                    return self.decline_send(target, SendRefusal::AccountUnavailable, note);
                 }
                 None
             }
@@ -2747,6 +2768,64 @@ impl Cagents {
                 Arc::make_mut(&mut runtime.snapshot)
                     .models
                     .clone_from(&catalog.models);
+            }
+        }
+        self.note_unlisted_models(&accounts);
+    }
+
+    /// Says at each draft whose account doesn't list its model that it keeps
+    /// the model chosen for it, or that moving it there put the account's
+    /// default in place of one it only remembered. Either is taken back once
+    /// it no longer holds, such as when the account's list arrives. A draft
+    /// the daemon will start on an account that lists the model says nothing.
+    fn note_unlisted_models(&mut self, accounts: &HashMap<CardId, AccountId>) {
+        let now = crate::chat::now_ms().unwrap_or_default();
+        let notes: Vec<_> = accounts
+            .iter()
+            .filter_map(|(card, account)| {
+                let CardRuntime::Chat(runtime) = self.cards.get(card)? else {
+                    return None;
+                };
+                let provider = runtime.session.launch.provider;
+                let label = || {
+                    self.account_label(account)
+                        .unwrap_or_else(|| "This account".into())
+                };
+                let unlisted = match &runtime.snapshot.selected_model {
+                    Some(model) => (self
+                        .account_ui
+                        .account_offers(provider, account, model, now)
+                        == Some(false)
+                        && !(self.draft_routes_through_daemon(runtime.target)
+                            && self.known_account(account).is_some_and(|account| {
+                                self.account_ui.leaves_for_model(&account, model, now)
+                            })))
+                    .then_some((model, true)),
+                    None => runtime.replaced_model(account).map(|model| (model, false)),
+                };
+                let note = unlisted.map(|(model, kept)| {
+                    let state = composer_note::Standing::Unlisted {
+                        account: account.clone(),
+                        model: model.clone(),
+                        kept,
+                    };
+                    let named = self.account_ui.model_label(provider, model);
+                    let note = if kept {
+                        format!(
+                            "{} doesn't list {named}. Choose another model, or send to try it anyway.",
+                            label(),
+                        )
+                    } else {
+                        format!("{} doesn't list {named}, so this chat uses its default model.", label())
+                    };
+                    (state, note)
+                });
+                Some((*card, note))
+            })
+            .collect();
+        for (card, note) in notes {
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+                runtime.note_unlisted_model(note);
             }
         }
     }

@@ -3953,6 +3953,9 @@ pub(super) struct Runtime {
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.
     unlisted_preference: Option<(Provider, String, Option<String>)>,
+    /// The account the reader last moved this draft to, and the model it
+    /// showed then, so that the composer can say when that one is replaced.
+    moved_with_model: Option<(AccountId, String)>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether

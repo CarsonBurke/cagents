@@ -311,9 +311,23 @@ pub(in crate::host) fn route_chat(
             request.reasoning_effort.as_deref(),
         )
     {
+        let lacks_model = request.model.as_deref().is_some_and(|model| {
+            routing::passed_over_for_model(
+                &accounts.registry,
+                accounts.homes.as_ref(),
+                &account,
+                accounts.readings(),
+                accounts.now,
+                model,
+            )
+        });
         return Err(crate::terminal_ipc::ProtocolError::new(
             crate::terminal_ipc::ProtocolErrorCode::NotAdmitted,
-            "No other account has confirmed usage available. Your message is kept.",
+            if lacks_model {
+                routing::NO_ALTERNATE_LISTS_MODEL
+            } else {
+                routing::NO_ALTERNATE
+            },
             false,
         ));
     }
@@ -1142,6 +1156,84 @@ mod tests {
         accounts.reported(default, UsageStatus::Ok, 0.5, 1.0, accounts.now);
         assert_eq!(started("gpt-5.3-codex-spark"), other.id());
         assert_eq!(started("gpt-5.5"), default.id());
+    }
+
+    /// Work stays on the reader's default although it doesn't list the model
+    /// asked for. Once that is out, an account that lists the model is
+    /// preferred, and a chat whose other accounts lack it says so.
+    #[test]
+    fn a_model_is_looked_for_only_once_the_default_is_out() {
+        if isolated("a_model_is_looked_for_only_once_the_default_is_out").is_none() {
+            return;
+        }
+        let (host, request, _) = fixture();
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let lists = |account: &Account, models: &[&str]| {
+            let catalog = crate::account::cache::Catalog {
+                models: models
+                    .iter()
+                    .map(|id| crate::chat::Model {
+                        id: (*id).into(),
+                        label: (*id).into(),
+                        reasoning: Vec::new(),
+                    })
+                    .collect(),
+                observed_at: accounts.now,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            Cache::installation()
+                .unwrap()
+                .store_account_catalog(
+                    &account.cache_key().unwrap(),
+                    account.provider,
+                    None,
+                    crate::account::cache::CatalogObservation {
+                        probed: true,
+                        ..catalog.into()
+                    },
+                )
+                .unwrap();
+        };
+        let started = || {
+            let spec = Spec {
+                model: Some("new".into()),
+                ..spec.clone()
+            };
+            let selection = AccountSelection::installation().unwrap();
+            let agent = selection.select(&spec).unwrap().id();
+            let chat = route_chat(
+                &host,
+                &ChatAccountRoute {
+                    chat: TerminalId::new(),
+                    provider: Accounts::PROVIDER,
+                    repository: None,
+                    preferred: default.id(),
+                    model: Some("new".into()),
+                    reasoning_effort: None,
+                },
+                || false,
+                |_| Ok(()),
+            );
+            (agent, chat.map(|reply| reply.account))
+        };
+        accounts.keep(other, UsageStatus::Ok, 0.0);
+        accounts.keep(default, UsageStatus::Ok, 0.9);
+        lists(default, &["old"]);
+        lists(other, &["old", "new"]);
+        let (agent, chat) = started();
+        assert_eq!((agent, chat.unwrap()), (default.id(), default.id()));
+
+        accounts.keep(default, UsageStatus::Limited, 1.0);
+        let (agent, chat) = started();
+        assert_eq!((agent, chat.unwrap()), (other.id(), other.id()));
+
+        lists(default, &["old", "new"]);
+        lists(other, &["old"]);
+        let refused = started().1.unwrap_err();
+        assert_eq!(refused.message, routing::NO_ALTERNATE_LISTS_MODEL);
     }
 
     /// A default that was out when it was last read, too long ago to go by,
