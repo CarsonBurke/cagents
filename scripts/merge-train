@@ -41,7 +41,8 @@ head listed, provided they all land; one may rely on another. It says nothing
 about a later head. Logs stay in .git/merge-train/UNION/.
 
 Exit status: 0 landed, or every lane passed; 1 unexpected error; 2 usage;
-3 every lane passed but a change was left out; 6 a lane or the evidence build
+3 every lane passed but a change was left out; 5 the pull request is closed,
+a draft, or can't land for another such reason; 6 a lane or the evidence build
 failed; 8 the change left the queue without landing.
 """
 import argparse
@@ -77,6 +78,7 @@ SHOWN = 12
 # changes finished together share it, and at most the second after the oldest.
 GATHER, GATHER_AT_MOST = 60, 180
 POLL = 0.2
+STOPPING = 60
 FOLLOW = 5  # How often a follower looks at the recorded queue.
 LAND_RETRY = 120  # land-pr shares one GitHub read per PR in this interval.
 LAND_MINUTES = "20"
@@ -164,6 +166,7 @@ def only_train(directory):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Busy(2, "another merge train is running from this repository; wait for its report") from None
+        stop_leftovers(directory)
         yield
 
 
@@ -191,6 +194,28 @@ def holds(worktree, union):
             and not git(worktree, "status", "--porcelain").stdout.strip())
 
 
+def started_at(pid):
+    """When a process started, which tells it from a later one with its number."""
+    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def stop_leftovers(directory):
+    """Stops what a train that was killed left running, which would otherwise
+    build in the same worktree beside its successor's."""
+    path = directory / "running.json"
+    for pid, started in json.loads(path.read_text()) if path.exists() else ():
+        if started and started_at(pid) == started:
+            say("stopping a lane that the last train left running")
+            for number in (signal.SIGTERM, signal.SIGKILL):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pid, number)
+                # The gate needs a moment to cancel its build on the host.
+                deadline = time.monotonic() + STOPPING
+                while started_at(pid) == started and time.monotonic() < deadline:
+                    time.sleep(POLL)
+    path.unlink(missing_ok=True)
+
+
 def run(worktree, logs, commands, ended=lambda name, status: None):
     """Every command at once, each to its own log. The exit status of each,
     which ENDED is told as soon as it is known."""
@@ -202,6 +227,8 @@ def run(worktree, logs, commands, ended=lambda name, status: None):
                 running[name] = subprocess.Popen(command, cwd=worktree, env=environment, stdin=subprocess.DEVNULL,
                                                  stdout=log, stderr=subprocess.STDOUT,
                                                  start_new_session=True)
+        (logs.parent / "running.json").write_text(json.dumps(
+            [(process.pid, started_at(process.pid)) for process in running.values()]))
         statuses = {}
         while len(statuses) < len(running):
             for name, process in running.items():
@@ -218,6 +245,7 @@ def run(worktree, logs, commands, ended=lambda name, status: None):
                 os.killpg(process.pid, signal.SIGTERM)
         for process in running.values():
             process.wait()
+        (logs.parent / "running.json").unlink(missing_ok=True)
 
 
 DIAGNOSTIC = re.compile(r"^(?:error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
@@ -368,6 +396,9 @@ def join(root, directory, number, reviewed, by, unseen, retry):
         state["queue"].append({"number": number, "head": reviewed, "by": by, "unseen": unseen, "passed": passed,
                                "added": time.time()})
         say(f"#{number} queued at {reviewed[:12]}, reviewed according to {by}; {len(state['queue'])} in the queue")
+    if not unseen and not shows(pr.get("body")):
+        say(f"#{number} has no before and after screenshots in its description; if it reaches an interface lane it "
+            "needs them, or --nothing-visible REASON, by the time its lanes have passed")
     return None
 
 
@@ -378,9 +409,9 @@ def shows(body):
 
 
 def land_ready(root, directory, reaches):
-    """Lands each queued change whose lanes have all passed. Whether any that
-    has not landed only waits for its CI."""
-    waiting = False
+    """Lands each queued change whose lanes have all passed. Whether any did,
+    and whether any only waits for its CI."""
+    landed = waiting = False
     for entry in look(directory)["queue"]:
         number, head = entry["number"], entry["head"]
         lanes = reaches.get((number, head))
@@ -391,7 +422,8 @@ def land_ready(root, directory, reaches):
             if not shows(pr.get("body")):
                 with recorded(directory) as state:
                     leave(state, number, head, LEFT_QUEUE, "its lanes passed, but its description has no before and "
-                          "after screenshots; add them, or say --nothing-visible REASON, then add it again with --retry")
+                          "after screenshots; put them there, or say --nothing-visible REASON, and add it again with "
+                          "--retry")
                 continue
         result = subprocess.run([f"{SCRIPTS}/land-pr", str(number), "--expect-head", head, "--timeout", LAND_MINUTES],
                                 cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -403,7 +435,8 @@ def land_ready(root, directory, reaches):
         last = (result.stdout.strip().splitlines() or ["land-pr said nothing"])[-1].removeprefix("land-pr: ")
         with recorded(directory) as state:
             leave(state, number, head, LEFT_QUEUE if result.returncode else 0, last)
-    return waiting
+        landed = landed or result.returncode == 0
+    return landed, waiting
 
 
 def assemble(root, directory):
@@ -452,7 +485,7 @@ def rerun_command(worktree, lane, targets, tests):
     union it just tested nothing is compiled again."""
     task = tomllib.loads((worktree / "mise.toml").read_text())["tasks"][f"test:{lane}"]["run"][0]
     features = re.search(r"--features (\S+)", task)
-    return ["mise", "exec", "--", "scripts/cargo-lane", "test", "--locked", *lane_manifest.sentinel_test_lanes(worktree)[lane],
+    return ["mise", "exec", "--", "scripts/cargo-lane", "test", *lane_manifest.lane_arguments(worktree, [lane])[lane],
             *(["--features", features[1]] if features else []), "--no-fail-fast", *targets, "--", "--exact", *tests]
 
 
@@ -506,17 +539,18 @@ class Trial:
         return (self.logs / f"{name}.log").read_text(errors="replace")
 
     def rerun(self, lane, point, targets, tests):
-        """Which of TESTS fail at POINT. One that isn't there doesn't."""
+        """Which of TESTS fail at POINT, and how many ran. One that isn't there
+        doesn't fail."""
         name = f"{lane}-at-{point}"
         statuses = self.run(self.points[point], lambda worktree: {
             name: rerun_command(worktree, lane, targets, tests)})
         log = self.log(name)
         failed, _, compiler = failures(log)
         if compiler:
-            return set(tests), set()
+            return set(tests), len(tests)
         if statuses[name] and not set(failed) & set(tests):
             raise NoResult(f"{lane}: rerunning its failing tests ended without a result; see {self.logs}/{name}.log")
-        return set(failed) & set(tests), set(re.findall(r"^test (\S+)(?: - should panic)? \.\.\. ok$", log, re.MULTILINE))
+        return set(failed) & set(tests), sum(map(int, re.findall(r"^running (\d+) tests?$", log, re.MULTILINE)))
 
     def compiles(self, lane, point):
         name = f"{lane}-check-at-{point}"
@@ -550,11 +584,18 @@ class Trial:
             tests = [None]
             settled = first_failing(last, tests, {None: self.guess(None, lane)}, lambda point, _: set() if
                                     self.compiles(lane, point) else {None})
+            if settled[None] == 0:
+                # No test of the lane ran, so nothing aboard has passed it.
+                raise NoResult(f"{lane} doesn't compile without warnings on {land.BASE} either, at "
+                               f"{self.union['base'][:12]}")
         elif tests and targets:
             targets = [word for target in targets for word in target]
-            again, ok = self.rerun(lane, last, targets, tests)
-            passed_again = [test for test in tests if test in ok and test not in again]
-            tests = [test for test in tests if test not in passed_again]
+            again, ran = self.rerun(lane, last, targets, tests)
+            if ran < len(tests):
+                raise NoResult(f"{lane}: only {ran} of its {len(tests)} failing tests ran again; "
+                               f"see {self.logs}/{lane}-at-{last}.log")
+            passed_again = [test for test in tests if test not in again]
+            tests = [test for test in tests if test in again]
             settled = first_failing(last, tests, {test: self.guess(test, lane) for test in tests},
                                     lambda point, asked: self.rerun(lane, point, targets, asked)[0])
         else:
@@ -562,7 +603,7 @@ class Trial:
         notes = [] if compiler else [f"{lane}: {test} failed once and passed when run again" for test in passed_again]
         culprits = {}
         for item in tests:
-            what = "it doesn't compile" if item is None else f"{item} fails"
+            what = "it doesn't compile without warnings" if item is None else f"{item} fails"
             if settled[item] == 0:
                 notes.append(f"{lane}: {what} on {land.BASE} too, at {self.union['base'][:12]}")
             else:
@@ -625,8 +666,8 @@ def test_union(root, directory):
             # again unasked could go on for ever.
             with recorded(directory) as state:
                 for change in aboard:
-                    leave(state, change["number"], change["head"], LEFT_QUEUE, f"{unknown}; add it again with --retry "
-                          "to run that lane once more")
+                    leave(state, change["number"], change["head"], LEFT_QUEUE,
+                          f"{unknown}; add it again with --retry to run that lane once more")
             continue
         for note in notes:
             say(note)
@@ -650,7 +691,7 @@ def drive(root, directory, decided):
                 time.sleep(min(wait, FOLLOW))
                 continue
             try:
-                waiting = land_ready(root, directory, assemble(root, directory))
+                landed, waiting = land_ready(root, directory, assemble(root, directory))
             except (Stop, OSError, ValueError, subprocess.SubprocessError) as error:
                 # GitHub or the network, usually; every follower would meet it too.
                 failed += 1
@@ -660,6 +701,11 @@ def drive(root, directory, decided):
                 time.sleep(LAND_RETRY)
                 continue
             failed = 0
+            if landed:
+                # They are on main now, so the rest are merged onto that.
+                with recorded(directory) as state:
+                    state["union"] = None
+                continue
             if look(directory)["union"] is None:
                 if waiting:
                     time.sleep(LAND_RETRY)
@@ -703,7 +749,8 @@ def queue_main(root, argv):
     add.add_argument("--retry", action="store_true", help="queue this head again after it left the queue")
     commands.add_parser("run", help="run the train until the queue is empty")
     commands.add_parser("list", help="show the queue and the union being tested")
-    commands.add_parser("drop", help="take a pull request out of the queue").add_argument("number", type=int, metavar="PR")
+    drop = commands.add_parser("drop", help="take a pull request out of the queue")
+    drop.add_argument("number", type=int, metavar="PR")
     args = parser.parse_args(argv)
     directory = train_directory(root)
     if args.command == "list":
@@ -713,7 +760,8 @@ def queue_main(root, argv):
             aboard = any((change["number"], change["head"]) == (entry["number"], entry["head"])
                          for change in union["changes"])
             print(f"#{entry['number']} {entry['head']} by {entry['by']}, passed: "
-                  f"{', '.join(sorted(entry['passed'])) or 'nothing yet'}{', in the union' if aboard else ''}")
+                  f"{', '.join(sorted(entry['passed'])) or 'nothing yet'}{', in the union' if aboard else ''}"
+                  f"{', nothing visible: ' + entry['unseen'] if entry['unseen'] else ''}")
         for lane, result in union["lanes"].items():
             print(f"union {union['sha'][:12]} {lane}: {result or 'queued or running'}")
         return 0
@@ -734,7 +782,6 @@ def queue_main(root, argv):
               or follow(root, directory, args.number, args.reviewed))
     print(f"#{args.number} at {args.reviewed[:12]}: {result['reason']}", flush=True)
     return result["status"]
-
 
 
 def main(argv=None, root=ROOT):

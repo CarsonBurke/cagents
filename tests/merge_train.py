@@ -2,6 +2,7 @@
 """Offline contracts for scripts/merge-train: disposable Git history, a fake mise."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -300,6 +301,7 @@ if [ "$1" = exec ]; then
     tests=(); for word; do [ -z "$exact" ] || tests+=("$word"); [ "$word" != --exact ] || exact=1; done
     echo "rerun $(git rev-parse HEAD) $*" >>"$FIXTURE_ROOT/commands"
     status=0
+    [ -e "$FIXTURE_ROOT/renamed" ] || echo "running ${#tests[@]} tests"
     for test in "${tests[@]}"; do
         if says "BREAK ${test##*::}"; then status=101; failed+="    $test"$'\n'; else echo "test $test ... ok"; fi
     done
@@ -345,7 +347,7 @@ class Queue(Fixture):
         for patched in (
                 patch.object(train, "SCRIPTS", str(scripts)), patch.object(train, "GATHER", 0),
                 patch.object(train, "FOLLOW", 0.05), patch.object(train, "LAND_RETRY", 0.05),
-                patch.object(train.lane_manifest, "sentinel_test_lanes", lambda _: {"ui": ["-p", "app"]}),
+                patch.object(train.lane_manifest, "lane_arguments", lambda *_: {"ui": ["--locked", "-p", "app"]}),
                 patch.object(train.land, "origin_repository", lambda _: "o/r"),
                 patch.object(train.land, "read_pr", lambda _, number: {"head": {"sha": self.git(
                     "rev-parse", f"refs/pull/{number}/head", where=self.origin)}}),
@@ -419,9 +421,27 @@ class Queue(Fixture):
         self.git("switch", "-q", "main")
         self.queue(1, 3)
         self.assertEqual(self.run_train("run"), 0, self.output)
-        self.assertIn("ui: it doesn't compile with it", self.left(3)["reason"])
+        self.assertIn("ui: it doesn't compile without warnings with it", self.left(3)["reason"])
         self.assertEqual([line.split()[0] for line in self.lines("landed")], ["1"])
         self.assertEqual(self.lanes_run(), ["test:ui", "check:ui", "test:ui"])
+
+    def test_a_lane_main_cannot_compile_passes_nobody(self):
+        self.git("switch", "-q", "main")
+        self.commit("src/b.rs", "NOCOMPILE\n")
+        self.git("push", "-q", "origin", "main")
+        self.queue(1)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual(self.left(1)["status"], train.LEFT_QUEUE)
+        self.assertIn("doesn't compile without warnings on main either", self.left(1)["reason"])
+        self.assertEqual(self.lines("landed"), [])
+
+    def test_a_rerun_that_runs_nothing_settles_nothing(self):
+        (self.root / "flaky").touch()
+        (self.root / "renamed").touch()
+        self.queue(1)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertIn("only 0 of its 1 failing tests ran again", self.left(1)["reason"])
+        self.assertEqual(self.lines("landed"), [])
 
     def test_nobody_is_blamed_for_what_fails_on_main_or_passes_again(self):
         self.git("switch", "-q", "main")
@@ -474,11 +494,14 @@ class Queue(Fixture):
             self.assertEqual(union["lanes"], {"host": train.PASSED, "ui": None})
             with self.assertRaises(train.Busy), train.only_train(directory):
                 pass
+            leftover = json.loads((directory / "running.json").read_text())
         finally:
             running.kill()  # As a power cut would, with nothing cleaned up.
             running.wait(timeout=60)
         (self.root / "hang").unlink()
         self.assertEqual(self.add(1, self.one), 0, self.output)
+        for pid, started in leftover:  # Nor does the old lane build on beside the new one.
+            self.assertNotEqual(train.started_at(pid), started)
         self.assertEqual(sorted(self.lanes_run()), ["test:host", "test:ui", "test:ui"])
         self.assertEqual({line.split()[1] for line in self.lines("commands")}, {union["sha"]})
         self.assertEqual({line.split()[0] for line in self.lines("landed")}, {"1", "2"})

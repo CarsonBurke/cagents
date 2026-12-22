@@ -3128,42 +3128,63 @@ slot; this is not enforcement of an account-wide GitHub quota.
 
 ### Testing ready pull requests together
 
-When several pull requests are ready, test them as one instead of queueing
-every lane for each:
+Full lanes run once for all the pull requests that are ready, not once for
+each. When a reviewer has approved one, queue the exact head they read:
+
+```sh
+scripts/merge-train add 1234 --reviewed "$(git rev-parse HEAD)"
+```
+
+It follows the pull request until it lands or leaves the queue, and says why.
+Whoever follows also runs the train when nobody else does, so there is nothing
+to start or keep running. The train merges what is queued onto the current
+`origin/main`, checks that union out in `.worktrees/merge-train`, runs
+`mise run test:LANE` once for every lane the changes reach, and lands each
+change whose lanes all passed with `scripts/land-pr --expect-head`. It works
+out the lanes as `land-pr` does, and never pushes the union. It can take hours
+in the build queue, so start it in the background.
+
+`--reviewed` is your claim, recorded with your worktree's name or `--by NAME`;
+it is refused when the pull request is at another commit. A change that
+reaches an interface lane also needs its before and after screenshots in the
+description, or `--nothing-visible REASON`.
+
+Stopping `add`, or losing the machine it runs on, loses nothing. The queue, the
+union and each finished lane are in `.git/merge-train/queue.json`; the next
+`add` that is waiting carries on from there, and running yours again rejoins.
+Only one train runs at a time. `scripts/merge-train run` runs it until the
+queue is empty, `list` shows it, and `drop PR` takes one out.
+
+When a lane fails, only its failing tests run again, on the same union. One that
+passes then is reported as flaky. For the rest, the train looks for the first
+merge they fail with, starting at the change that edits the test's file, and
+the change it finds leaves the queue. A compiler error or warning is traced
+with `check:LANE`. A test that fails on `main` too is nobody's fault here. The
+others ride the next union, which skips lanes they have passed. A lane that
+ends without a verdict runs once more, then its changes leave without blame.
+
+A change that left stays out until its head moves and you add the new one, or
+`--retry` queues the same head again. One that conflicts with `main` leaves
+at once; one that conflicts only with another queued change waits for the next
+union.
+
+A lane that passes on a union counts for each head in it. One may pass only
+because another is there, so if that one then leaves, `main` can still break,
+which its [test sentinel](#watching-main-after-merges) reports. A push after
+review needs a new review and `add`; `main` moving does not.
+
+To test a set without landing it, name pull requests or local branches:
 
 ```sh
 scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/train
 ```
 
-`scripts/merge-train` merges each one's pushed head, or a local branch's, in
-the order given onto the current `origin/main`, checks the union out in
-`.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
-the changes reach. They go ahead of other builds that wait for a slot, up to
-[a limit](#building-on-another-host). The build host may still run them one after
-another, in the slot that already holds this checkout's output. It works out the lanes as
-`scripts/land-pr` does. The union is never pushed. A change that conflicts is
-left out, naming the files and which of the others edit them, and the rest go
-on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
-the worktree alone while lanes run: a lane reads its sources when its turn
-comes, and none counts if they changed.
-
-The report lists the exact head tested for each change and the result of each
-lane it reaches. For a failed lane it names the compiler errors and failing
-tests, with the changes that edit those files. Treat that as a place to look:
-one change can break another's test, and `main` may fail the same test, which
-its [test sentinel](#watching-main-after-merges) or a rerun of that one test
-tells you. Tell the owner, leave the change out and run the train again rather
-than wait for a fix.
-
-A lane that passes on the union counts as that lane for every head in the
-report, as long as they all land. One may pass only because another is there,
-so if you drop one, check whether the rest use anything it adds. Say in the PR
-that the lane ran on the integration, then land each change by itself with
-`scripts/land-pr NUMBER --expect-head SHA`. A push after the train
-needs only what its own difference calls for: nothing for a comment or a
-script, the module's tests for a contained edit, another train for the rest.
-`main` moves as they land, so build the next train rather than adding to this
-one.
+One that conflicts is left out, naming the files and which of the others edit
+them. `--merge-only` stops there, which takes seconds and compiles nothing. The
+report lists the exact head tested for each change, the result of each lane it
+reaches and, for a failure, which of the changes edit the files concerned. That
+is a place to look, not a verdict. Leave the worktree alone while lanes run: a
+lane reads its sources when its turn comes, and none counts if they changed.
 
 `--evidence TASK` also builds the union as that task's after side. Each change
 then captures its own states from it, in its own task:
@@ -3173,9 +3194,8 @@ scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs \
     pair --before origin/main --after UNION --after-from train --steps pr1234-prs.sh
 ```
 
-One train runs at a time per repository, and a full one can take hours in the
-queue, so start it in the background. Its logs stay in
-`.git/merge-train/`. Offline coverage: `python3 -I -B tests/merge_train.py`.
+Logs stay in `.git/merge-train/UNION/`. Offline coverage:
+`python3 -I -B tests/merge_train.py`.
 
 ### Landing a pull request
 
