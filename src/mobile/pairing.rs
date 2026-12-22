@@ -1369,17 +1369,21 @@ impl Pairing {
         url.into()
     }
 
-    /// Where it stands at `now`.
-    pub fn progress(&self, now: SystemTime) -> Progress {
-        if let Ok(withdrawn) = fs::read_to_string(self.directory.join(WITHDRAWN)) {
-            return if withdrawn.trim() == UNANSWERED {
+    /// Where it stands at `now`, or why that can't be read just now.
+    pub fn progress(&self, now: SystemTime) -> io::Result<Progress> {
+        let read = |name| match fs::read(self.directory.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        if let Some(withdrawn) = read(WITHDRAWN)? {
+            return Ok(if withdrawn.trim_ascii() == UNANSWERED.as_bytes() {
                 Progress::Unanswered
             } else {
                 Progress::Withdrawn
-            };
+            });
         }
-        if let Some(request) = fs::read(self.directory.join(REQUEST))
-            .ok()
+        if let Some(request) = read(REQUEST)?
             .and_then(|bytes| serde_json::from_slice::<StoredRequest>(&bytes).ok())
             .and_then(|stored| {
                 Some(Request {
@@ -1388,13 +1392,13 @@ impl Pairing {
                 })
             })
         {
-            return Progress::Requested(request);
+            return Ok(Progress::Requested(request));
         }
-        if now >= self.expires {
+        Ok(if now >= self.expires {
             Progress::Expired
         } else {
             Progress::Waiting
-        }
+        })
     }
 
     /// Authorize the phone that asked, with `command`, remove the one-time

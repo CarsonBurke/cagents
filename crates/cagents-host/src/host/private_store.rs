@@ -4,6 +4,7 @@
 //! mode keeps other users out; it doesn't tell this user's programs apart.
 
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -64,6 +65,28 @@ pub(super) fn save<T: Serialize>(path: &Path, record: &T) -> Result<(), String> 
     crate::secure_file::prepare_private_directory(directory).map_err(failed)?;
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
+    replace(directory, name, path, |file| file.write_all(&bytes)).map_err(failed)
+}
+
+/// Keeps what the file at `path` holds at `copy` too, beside it. A copy, not a
+/// link: a private file is read only while it has one name.
+pub(super) fn keep_copy(path: &Path, copy: &Path) -> io::Result<()> {
+    let (Some(directory), Some(name)) = (copy.parent(), copy.file_stem()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut from = crate::secure_file::open_existing_private_file_readonly(path)?;
+    replace(directory, name, copy, |file| {
+        io::copy(&mut from, file).map(drop)
+    })
+}
+
+/// Puts what `write` writes at `path`, whole or not at all.
+fn replace(
+    directory: &Path,
+    name: &OsStr,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let temporary = directory.join(format!(
         ".{}-{}.json",
         name.to_string_lossy(),
@@ -75,7 +98,7 @@ pub(super) fn save<T: Serialize>(path: &Path, record: &T) -> Result<(), String> 
             .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         File::open(directory)?.sync_all()
@@ -83,5 +106,5 @@ pub(super) fn save<T: Serialize>(path: &Path, record: &T) -> Result<(), String> 
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    result.map_err(failed)
+    result
 }

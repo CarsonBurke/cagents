@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -78,6 +78,14 @@ struct Source {
 
 impl Source {
     fn load(&self) -> Result<Record, String> {
+        self.load_saving(private_store::save)
+    }
+
+    /// Loads the record, having `save` keep the one it starts.
+    fn load_saving(
+        &self,
+        save: impl FnOnce(&Path, &Record) -> Result<(), String>,
+    ) -> Result<Record, String> {
         let Self { path, keys } = self;
         let record = match private_store::load(path) {
             Ok(Some(record)) => return Ok(record),
@@ -88,17 +96,19 @@ impl Source {
                 Record::adopting(&phones)
             }
             // Which phones it allowed is lost, so none is until the person
-            // allows it again.
+            // allows it again. The damaged file stays until the empty record
+            // takes its place: with no file at all, a daemon would start from
+            // `authorized_keys` as the first one did.
             Err(LoadError::Damaged(error)) => {
                 let aside = path.with_extension("damaged.json");
-                std::fs::rename(path, &aside)
+                private_store::keep_copy(path, &aside)
                     .map_err(|cause| format!("{error}, and could not be set aside: {cause}"))?;
                 tracing::warn!(%error, aside = %aside.display(), "phones must be allowed again");
                 Record::default()
             }
             Err(LoadError::Unread(error)) => return Err(error),
         };
-        private_store::save(path, &record)?;
+        save(path, &record)?;
         Ok(record)
     }
 }
@@ -279,7 +289,7 @@ impl SharedPhoneAccess {
         if !gives {
             end_bridges();
         }
-        private_store::save(&path, &next).map_err(|error| unusable(&error))?;
+        private_store::save(&path, &next).map_err(|error| unsaved(gives, &error))?;
         {
             let mut state = self.state();
             state.unsaved = false;
@@ -327,6 +337,20 @@ fn unusable(error: &str) -> ProtocolError {
         format!("cagents can't tell which phones you allowed: {error}"),
         false,
     )
+}
+
+/// Why a change wasn't kept, and what it did all the same: see
+/// [`SharedPhoneAccess::change`].
+fn unsaved(gives: bool, error: &str) -> ProtocolError {
+    let message = if gives {
+        format!("The phone isn't allowed more than before, because that couldn't be saved: {error}")
+    } else {
+        format!(
+            "The phone lost that access only until the cagents service restarts, because the \
+             change couldn't be saved. Try again. {error}"
+        )
+    };
+    ProtocolError::new(ProtocolErrorCode::Internal, message, false)
 }
 
 fn invalid(message: impl Into<String>) -> ProtocolError {

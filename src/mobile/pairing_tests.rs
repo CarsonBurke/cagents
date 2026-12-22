@@ -423,7 +423,7 @@ fn bridge(
 
 fn wait_for_request(scene: &Scene) -> Request {
     for _ in 0..500 {
-        if let Progress::Requested(request) = scene.pairing.progress(scene.now) {
+        if let Progress::Requested(request) = scene.pairing.progress(scene.now).unwrap() {
             return request;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -531,7 +531,10 @@ fn allowing_a_phone_swaps_the_one_time_key_for_the_phones_own() {
 
 fn assert_restricted_pairing(key: PublicKey) {
     let scene = scene();
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Waiting);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Waiting
+    );
     let (_input, bridge) = bridge(&scene, Some(request_line_for(&key)));
     let request = wait_for_request(&scene);
     assert_eq!(request.key, key);
@@ -616,7 +619,10 @@ fn p256_requires_the_right_curve_a_complete_point_and_no_trailing_data() {
             Err(INVALID_PHONE_KEY.into())
         );
     }
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Waiting);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Waiting
+    );
     assert_eq!(scene.keys.read().unwrap(), contents);
 }
 
@@ -647,7 +653,10 @@ fn a_phone_that_hangs_up_withdraws_its_request() {
     drop(input);
     let (reply, _) = bridge.join().unwrap();
     assert!(matches!(reply, api::PairServerLine::PairError(_)));
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Withdrawn);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Withdrawn
+    );
     scene.pairing.finish(Outcome::Cancelled).unwrap();
     assert_eq!(scene.keys.read().unwrap(), "");
     assert!(!scene.pairing.directory.exists());
@@ -658,9 +667,15 @@ fn a_request_nobody_answered_in_time_is_told_apart_from_a_phone_that_hung_up() {
     let scene = scene();
     // As the bridge leaves it when its decision window runs out.
     fs::write(scene.pairing.directory.join(WITHDRAWN), UNANSWERED).unwrap();
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Unanswered);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Unanswered
+    );
     fs::write(scene.pairing.directory.join(WITHDRAWN), "").unwrap();
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Withdrawn);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Withdrawn
+    );
 }
 
 #[test]
@@ -690,7 +705,7 @@ fn a_code_works_once_and_only_until_it_expires() {
         &mut Vec::new(),
     );
     assert_eq!(reply, pair_error(EXPIRED));
-    assert_eq!(expiring.pairing.progress(later), Progress::Expired);
+    assert_eq!(expiring.pairing.progress(later).unwrap(), Progress::Expired);
 }
 
 #[test]
@@ -710,7 +725,10 @@ fn unsupported_keys_and_malformed_requests_are_refused() {
         );
         assert!(matches!(reply, api::PairServerLine::PairError(_)));
     }
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Waiting);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Waiting
+    );
 }
 
 #[test]

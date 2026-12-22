@@ -2332,8 +2332,9 @@ mobile bridges. In a native-evidence task, a JSON file at
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
 writes, and what each may do from the fixture's daemon. A line added while
 that daemon runs shows as not allowed until **Allow…** or
-`scripts/native-evidence cli mobile allow NAME` allows it; one already there
-when it first starts is allowed what it says:
+`scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
+fingerprint as `cli mobile phones` lists it; one already there when it first
+starts is allowed what it says:
 
 ```sh
 scripts/native-evidence env sh -c 'cat >"$CAGENTS_EVIDENCE_FIXTURE/home/.cagents-fixture-mobile-host" <<EOF

@@ -153,7 +153,7 @@ pub fn unpair(
             "The phone's key is removed, but cagents may still have it as allowed. To finish, \
              run `cagents mobile remove {phone}`. {error}"
         )),
-        (Err(daemon), Err(line)) => Err(format!("The phone isn't removed. {line} {daemon}")),
+        (Err(daemon), Err(line)) => Err(format!("The phone isn't fully removed. {line} {daemon}")),
     }
 }
 

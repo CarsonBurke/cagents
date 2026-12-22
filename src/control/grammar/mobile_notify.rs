@@ -12,7 +12,7 @@ pub enum MobileCommand {
     /// can't connect until you allow it. A phone you already allowed is
     /// allowed exactly this, more or less than before.
     Allow {
-        /// The phone's name or its key's SSH fingerprint.
+        /// Its key's SSH fingerprint, or its name once it is allowed.
         phone: String,
         /// Let it follow and answer agents, but not start any.
         #[arg(long)]

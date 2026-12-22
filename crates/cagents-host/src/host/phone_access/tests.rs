@@ -219,6 +219,40 @@ fn a_damaged_record_allows_no_phone_until_the_person_allows_it_again() {
     assert_eq!(computer.connect(2, follow), Ok(Allowed::follow()));
 }
 
+/// However far a daemon got with a damaged record, the next one doesn't take
+/// its phones from `authorized_keys`.
+#[test]
+fn a_damaged_record_is_never_missing() {
+    let computer = Computer::new();
+    computer.keys.add_phone(&key(1), "Phone", FOLLOW).unwrap();
+    computer.start();
+    std::fs::write(computer.record(), "{").unwrap();
+    let refused = |client| {
+        computer.start();
+        let follow = Claim::Unnamed(Allowed::follow());
+        assert!(computer.connect(client, follow).is_err());
+    };
+    let aside = computer.record().with_extension("damaged.json");
+    let source = Source {
+        path: computer.record(),
+        keys: computer.keys.clone(),
+    };
+
+    // It can't be set aside, then can.
+    std::fs::create_dir(&aside).unwrap();
+    refused(1);
+    assert_eq!(std::fs::read_to_string(computer.record()).unwrap(), "{");
+    std::fs::remove_dir(&aside).unwrap();
+
+    // It was set aside, but the empty record wasn't saved.
+    assert!(source.load_saving(|_, _| Err("full".into())).is_err());
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{");
+    assert_eq!(std::fs::read_to_string(computer.record()).unwrap(), "{");
+    refused(2);
+    assert_ne!(std::fs::read_to_string(computer.record()).unwrap(), "{");
+    refused(3);
+}
+
 #[test]
 fn a_record_that_could_not_be_read_is_read_once_it_can_be() {
     let computer = Computer::started();
@@ -253,7 +287,11 @@ fn a_removal_that_could_not_be_saved_holds_and_is_saved_when_asked_again() {
         phone: key(1).fingerprint(),
     };
     let (reply, ended) = computer.ask(0, remove.clone());
-    assert!(reply.is_err());
+    let error = reply.unwrap_err().to_string();
+    assert!(
+        error.contains("only until the cagents service restarts"),
+        "{error}"
+    );
     assert_eq!(ended, [11]);
     let narrow = Request::Allow {
         phone: key(2).fingerprint(),
@@ -267,7 +305,8 @@ fn a_removal_that_could_not_be_saved_holds_and_is_saved_when_asked_again() {
         phone: key(3).fingerprint(),
         allowed: Allowed::follow(),
     };
-    assert!(computer.ask(0, give).0.is_err());
+    let error = computer.ask(0, give).0.unwrap_err().to_string();
+    assert!(error.contains("isn't allowed more than before"), "{error}");
     assert!(computer.connect_named(13, &key(1)).is_err());
     assert_eq!(computer.connect_named(14, &key(2)), Ok(Allowed::follow()));
     assert!(computer.connect_named(15, &key(3)).is_err());

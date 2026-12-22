@@ -78,6 +78,10 @@ again. When there is no record, the daemon starts one with the phones in
 `authorized_keys` whose lines don't name them, from before there was a record,
 each allowed what its line says.
 
+Removing a phone, or allowing it less, takes effect at once. When that can't be
+saved, the answer says so: it then holds only until the daemon restarts, so do
+it again.
+
 A line without `--phone`, from an earlier cagents or written by hand, still
 works once the person allows its phone. It says the most the phone may do:
 only following with `--mobile` alone, starting work too with `--mobile
@@ -89,10 +93,12 @@ a phone that isn't allowed all it could be.
 A cagents from before `--phone` refuses the flag, so after a downgrade a phone
 paired with it can't connect, and the older desktop doesn't list it to remove:
 remove the phone before downgrading, or remove its line from
-`authorized_keys` by hand.
+`authorized_keys` by hand. Taking out the line alone leaves the phone in the
+record, still allowed if its key is ever added back. `cagents mobile remove`
+takes it out of both, by its fingerprint if the line is already gone.
 
-So a line in `authorized_keys` isn't enough to be served, and an agent can't
-answer for the person. This isn't a boundary against a program with the
+So a line in `authorized_keys` isn't enough to be served, and cagents refuses
+to change the record for an agent's session. This isn't a boundary against a program with the
 person's full access to their files and processes: a line says which phone it
 is for without proving it, the record is an ordinary file while no daemon runs,
 and SSH itself offers such a program other ways in.

@@ -72,7 +72,8 @@ pub enum Action {
     Probed(Box<host::Status>),
     Pair,
     Started(Result<Arc<Started>, String>),
-    Progressed(Progress),
+    /// Where a pairing stood when it was read, or why it couldn't be.
+    Progressed(Arc<Started>, Result<Progress, String>),
     Allow,
     Decline,
     Cancel,
@@ -136,6 +137,9 @@ pub struct Started {
 struct Pairing {
     started: Arc<Started>,
     progress: Progress,
+    /// One reading at a time, so that an older one can't come after a newer
+    /// and pass for a change.
+    reading: bool,
     /// The one-time key's line is being removed, or has been.
     ending: bool,
 }
@@ -272,14 +276,21 @@ impl Cagents {
             }
             Action::Tick => {
                 let mut tasks = vec![self.phone_probe(false)];
-                if let Some(pairing) = &self.phone_ui.pairing
+                if let Some(pairing) = &mut self.phone_ui.pairing
                     && !pairing.ending
+                    && !pairing.reading
                 {
+                    pairing.reading = true;
                     let started = pairing.started.clone();
+                    let read = started.clone();
                     tasks.push(blocking(
-                        move || started.session.progress(SystemTime::now()),
-                        Action::Progressed,
-                        |_| Progress::Waiting,
+                        move || {
+                            read.session
+                                .progress(SystemTime::now())
+                                .map_err(|error| error.to_string())
+                        },
+                        move |progress| Action::Progressed(started, progress),
+                        Err,
                     ));
                 }
                 Task::batch(tasks)
@@ -375,6 +386,7 @@ impl Cagents {
                         self.phone_ui.pairing = Some(Pairing {
                             started,
                             progress: Progress::Waiting,
+                            reading: false,
                             ending: false,
                         });
                     }
@@ -385,13 +397,27 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Progressed(progress) => {
-                let Some(pairing) = &mut self.phone_ui.pairing else {
+            Action::Progressed(started, progress) => {
+                let Some(pairing) = self
+                    .phone_ui
+                    .pairing
+                    .as_mut()
+                    .filter(|pairing| Arc::ptr_eq(&pairing.started, &started))
+                else {
                     return Task::none();
                 };
+                pairing.reading = false;
                 if pairing.ending {
                     return Task::none();
                 }
+                let progress = match progress {
+                    Ok(progress) => progress,
+                    // It stands where it last did, and is read again shortly.
+                    Err(error) => {
+                        tracing::warn!("couldn't read how a phone pairing stands: {error}");
+                        return Task::none();
+                    }
+                };
                 // The question is about the phone it shows: one that takes
                 // that phone's place isn't what the person is answering.
                 if matches!(pairing.progress, Progress::Requested(_))
@@ -1520,14 +1546,30 @@ mod tests {
                 code: None,
             }),
             progress: Progress::Waiting,
+            reading: false,
             ending: false,
         });
-        drop(app.update_phone(Action::Progressed(request(1))));
-        drop(app.update_phone(Action::Progressed(request(1))));
-        assert!(!app.phone_ui.pairing.as_ref().unwrap().ending);
+        let started = app.phone_ui.pairing.as_ref().unwrap().started.clone();
+        let read = |app: &mut Cagents, progress| {
+            app.update_phone(Action::Progressed(started.clone(), progress))
+        };
+        // A reading under way isn't joined by another, which could end first.
+        let reading = |app: &Cagents| app.phone_ui.pairing.as_ref().unwrap().reading;
+        drop(app.update_phone(Action::Tick));
+        assert!(reading(&app));
+        let ticks = app.update_phone(Action::Tick).units();
+        drop(read(&mut app, Ok(request(1))));
+        assert!(!reading(&app));
+        assert_eq!(app.update_phone(Action::Tick).units(), ticks + 1);
+        drop(read(&mut app, Ok(request(1))));
+        // One that failed says nothing of the phone.
+        drop(read(&mut app, Err("busy".into())));
+        let pairing = app.phone_ui.pairing.as_ref().unwrap();
+        assert!(!pairing.ending);
+        assert_eq!(pairing.progress, request(1));
 
         let progress = replaced.map_or(Progress::Waiting, request);
-        drop(app.update_phone(Action::Progressed(progress)));
+        drop(read(&mut app, Ok(progress)));
         let pairing = app.phone_ui.pairing.as_ref().unwrap();
         assert!(pairing.ending);
         assert_eq!(pairing.progress, request(1));
