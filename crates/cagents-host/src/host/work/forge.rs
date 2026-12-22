@@ -134,7 +134,7 @@ impl Snapshot {
     /// The pull request a local branch is for: the one at its exact commit,
     /// else an open one, else the most recently updated.
     pub fn for_branch(&self, branch: &str, local_oid: Option<&str>) -> Option<&PullRequest> {
-        let candidates = || self.from_branch(branch);
+        let candidates = || self.of_branch(branch);
         candidates()
             .find(|pull_request| local_oid.is_some_and(|oid| pull_request.head_ref_oid == oid))
             .or_else(|| candidates().find(|pull_request| pull_request.state.0 == "OPEN"))

@@ -37,7 +37,7 @@ impl ItemRef {
     /// Names a pull request by itself, as for a page about it: one from a
     /// fork can have a branch with the name of another here, and one that is
     /// finished a branch that went on to other work. What the person did with
-    /// it is also found from the board, by its address.
+    /// it is also found from the board, as long as [`Self::of`] names it there.
     pub fn of_pull_request(address: String, head_branch: &str) -> Self {
         Self {
             project: PathBuf::new(),
@@ -48,7 +48,8 @@ impl ItemRef {
 
     /// Names `item`. A branch whose pull request is finished shows it until
     /// another is opened, though what was committed or changed there since is
-    /// other work and is named without it.
+    /// other work and is named without it. To find what was left on the pull
+    /// request it shows then, name that one by itself as well.
     pub fn of<S>(item: &cagents_repository::work::Item<S>) -> Self {
         let has_all = |pull_request: &&PullRequest| {
             (item.head.is_none() || pull_request.contains_local_head)
@@ -186,8 +187,14 @@ pub struct Comment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     /// The address of the pull request it is filed under. One left on a
-    /// branch gets the first that a poll finds open from it later. It can be another than the
-    /// item's: what still waits of an earlier one is shown with the branch.
+    /// branch gets the first from it that was still open afterwards, once a
+    /// poll finds that. It can be another than the item's: what still waits
+    /// of an earlier one is shown with the branch.
+    ///
+    /// Addresses in answers are in lower case, whatever the request said.
+    /// Compare them by [`PullRequestKey::canonical`].
+    ///
+    /// [`PullRequestKey::canonical`]: crate::github_identity::PullRequestKey::canonical
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
     /// The last time an agent was given it.
