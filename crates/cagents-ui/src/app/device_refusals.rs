@@ -256,7 +256,7 @@ impl Cagents {
     /// nothing: only for another device's pane, which nothing else on screen
     /// explains while its side panel is `collapsed`.
     pub(super) fn review_explained_in_main_area(&self, card: CardId, collapsed: bool) -> bool {
-        collapsed && self.card_elsewhere(card)
+        collapsed && self.pull_requests_elsewhere_device(card).is_some()
     }
 
     /// The device other than the primary that `card`'s pane is on.

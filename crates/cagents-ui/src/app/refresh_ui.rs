@@ -1124,11 +1124,11 @@ impl Cagents {
         let mut visible = Vec::new();
         let mut hidden = Vec::new();
         for (&card, runtime) in &self.cards {
-            let CardRuntime::PullRequests(pane) = runtime else {
+            let CardRuntime::PullRequests(_) = runtime else {
                 continue;
             };
             if let Some(project_id) = project
-                && pane.project(&self.sidebar_model) != Some(project_id)
+                && self.pull_request_project(card) != Some(project_id)
             {
                 continue;
             }

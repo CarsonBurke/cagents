@@ -1274,6 +1274,7 @@ impl Cagents {
                 .map_or(design::NAVIGATION_DEFAULT_WIDTH, f32::from),
             file_panel_collapsed: view.file_panel_collapsed,
             note: None,
+            turning: false,
         }
     }
 
@@ -1324,10 +1325,10 @@ impl Cagents {
         let Some(number) = pane.pending_number else {
             return Task::none();
         };
-        if self.card_elsewhere(card) {
+        if self.pull_requests_elsewhere_device(card).is_some() {
             return Task::none();
         }
-        let Some(project) = pane.project(&self.sidebar_model) else {
+        let Some(project) = self.pull_request_project(card) else {
             return Task::none();
         };
         let Some(target) = self.pull_request_target(project, number) else {
@@ -1381,19 +1382,21 @@ impl Cagents {
             .cards
             .iter()
             .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::PullRequests(pane)
-                    if pane.project(&self.sidebar_model) == Some(project) =>
+                CardRuntime::PullRequests(_)
+                    if self.pull_request_project(*card) == Some(project) =>
                 {
                     Some(*card)
                 }
                 _ => None,
             })
             .collect();
-        Task::batch(
+        let page = self.refresh_candidate_note();
+        let opened = Task::batch(
             waiting
                 .into_iter()
                 .map(|card| self.open_pending_pull_request(card)),
-        )
+        );
+        Task::batch([page, opened])
     }
 
     /// Shows a pull request in the review pane for its project: the open
@@ -1418,13 +1421,9 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let existing = self.durable.cards.iter().find(|card| {
-            card.existence.is_open()
-                && self.workspace.card(card.id).is_some()
-                && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
-        });
+        let existing = self.pull_requests_card(&repository, Some(number));
         let (card, created) = match existing {
-            Some(card) => (card.id, Task::none()),
+            Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
         let focus = cosmic::task::message(Message::FocusCard(card));

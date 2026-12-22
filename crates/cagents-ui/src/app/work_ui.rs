@@ -73,6 +73,7 @@ impl Cagents {
         let effect = self.work_ui.update(action);
         self.show_candidates_board();
         self.fold_worktrees_filter(false);
+        let page = self.refresh_candidate_note();
         // The candidates are read as they or the checkouts, which link to
         // them, come on screen; the poll keeps them fresh after.
         let layout_changed = shown != self.work_ui.layout();
@@ -86,10 +87,10 @@ impl Cagents {
             Task::none()
         };
         let Some(effect) = effect else {
-            return follow_up;
+            return Task::batch([page, follow_up]);
         };
         let effect = self.work_effect(effect);
-        Task::batch([follow_up, effect])
+        Task::batch([page, follow_up, effect])
     }
 
     fn work_effect(&mut self, effect: Effect) -> Task<Message> {

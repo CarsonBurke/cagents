@@ -1042,8 +1042,8 @@ impl Cagents {
         let scope = OnceCell::new();
         self.cards.iter().find_map(|(id, runtime)| {
             let blocker = self.review_checkout_blocker(*id)?;
-            let belongs = matches!(runtime, CardRuntime::PullRequests(pane)
-                if pane.project(&self.sidebar_model) == Some(project))
+            let belongs = matches!(runtime, CardRuntime::PullRequests(_)
+                if self.pull_request_project(*id) == Some(project))
                 || self
                     .card_state(*id)
                     .is_some_and(|card| self.project_owns_card_lazily(project, card, &scope));

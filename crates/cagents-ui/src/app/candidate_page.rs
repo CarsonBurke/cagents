@@ -15,10 +15,35 @@ use cosmic::app::Task;
 /// computer already has of a pull request shows at once.
 const REST: Duration = Duration::from_millis(150);
 
-/// What the page was last turned to.
-#[derive(Debug, Clone)]
+/// The pull request pane that is the list's page, saved with the window so
+/// that the list turns the same one after a restart.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Page {
     pane: CardId,
+    /// The pull request the list turned it to. Once another is open there the
+    /// pane is the person's, and the list opens a page of its own again.
+    number: Option<u64>,
+    /// What of the list it shows, once this window has turned it.
+    #[serde(skip)]
+    shown: Option<Shown>,
+}
+
+impl Page {
+    /// Whether what `pane` is on is still the list's doing, or nothing.
+    fn holds(&self, pane: &PullRequestPane) -> bool {
+        let opens = pane
+            .pending_number
+            .is_none_or(|number| self.number == Some(number));
+        let shows = !pane.review.is_open()
+            || self
+                .number
+                .is_some_and(|number| pane.review.answers_for(number));
+        opens && shows
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Shown {
     card: CardRef,
     subject: Subject,
 }
@@ -55,30 +80,14 @@ impl Cagents {
         };
         let shown = self
             .shown_page()
-            .filter(|page| page.card == card && page.subject == subject)
-            .map(|page| page.pane);
+            .filter(|(_, shown)| shown.card == card && shown.subject == subject)
+            .map(|(pane, _)| pane);
         let (pane, turned) = match shown {
             Some(pane) => (pane, Task::none()),
-            None => {
-                let Some((pane, opened)) = self.candidate_pane(&card.project) else {
-                    return Task::none();
-                };
-                let turned = match self.turn_page(pane, &card.project, &subject) {
-                    Ok(turned) => turned,
-                    // The review it is on has something it can't leave yet,
-                    // which the pane says where it may not be looked at.
-                    Err(reason) => {
-                        self.status = Some(TransientNotice::warning(reason).answering_gesture());
-                        return opened;
-                    }
-                };
-                self.candidate_page = Some(Page {
-                    pane,
-                    card,
-                    subject,
-                });
-                (pane, Task::batch([opened, turned]))
-            }
+            None => match self.turn_candidate_page(Shown { card, subject }) {
+                Ok(turned) => turned,
+                Err(stayed) => return stayed,
+            },
         };
         let at = if enter {
             cosmic::task::message(Message::FocusCard(pane))
@@ -91,22 +100,104 @@ impl Cagents {
         Task::batch([turned, at])
     }
 
+    /// Opens or turns the page for `next`, or gives what is left to do where
+    /// it can't, which the window has said.
+    fn turn_candidate_page(
+        &mut self,
+        next: Shown,
+    ) -> Result<(CardId, Task<Message>), Task<Message>> {
+        let project = next.card.project.clone();
+        let Some((pane, opened)) = self.candidate_pane(&project) else {
+            return Err(Task::none());
+        };
+        let turned = match self.turn_page(pane, &project, &next.subject) {
+            Ok(turned) => turned,
+            // The review it is on has something it can't leave yet, which
+            // the pane says where it may not be looked at.
+            Err(reason) => {
+                self.status = Some(TransientNotice::warning(reason).answering_gesture());
+                return Err(opened);
+            }
+        };
+        self.candidate_page = Some(Page {
+            pane,
+            number: match &next.subject {
+                Subject::PullRequest { number, .. } => Some(*number),
+                Subject::Note(_) => None,
+            },
+            shown: Some(next),
+        });
+        let saved = self.save_window_view_soon();
+        Ok((pane, Task::batch([opened, turned, saved])))
+    }
+
+    /// Looks again at a card the page has no pull request for: one may have
+    /// been opened since, or its project here.
+    pub(super) fn refresh_candidate_note(&mut self) -> Task<Message> {
+        let Some((_, shown)) = self.shown_page() else {
+            return Task::none();
+        };
+        if !matches!(shown.subject, Subject::Note(_)) {
+            return Task::none();
+        }
+        let card = shown.card.clone();
+        match self.candidate_subject(&card) {
+            Some(subject) if subject != shown.subject => {
+                match self.turn_candidate_page(Shown { card, subject }) {
+                    Ok((_, turned)) => turned,
+                    Err(stayed) => stayed,
+                }
+            }
+            _ => Task::none(),
+        }
+    }
+
     /// The card the page beside the list shows: none before the first, once
     /// its pane is closed, or once the person opens something else in it.
     pub(super) fn shown_candidate(&self) -> Option<&CardRef> {
-        self.shown_page().map(|page| &page.card)
+        self.shown_page().map(|(_, shown)| &shown.card)
     }
 
-    fn shown_page(&self) -> Option<&Page> {
+    /// The pane that is the list's page, while both are open and the list is
+    /// what turned it to what it is on.
+    pub(super) fn list_page(&self) -> Option<CardId> {
         let page = self.candidate_page.as_ref()?;
+        self.utility_card(&CardKind::Work)?;
         let pane = self.page_pane(page.pane)?;
-        let shows = match &page.subject {
+        page.holds(pane).then_some(page.pane)
+    }
+
+    fn shown_page(&self) -> Option<(CardId, &Shown)> {
+        let page = self.candidate_page.as_ref()?;
+        let shown = page.shown.as_ref()?;
+        let pane = self.page_pane(self.list_page()?)?;
+        let shows = match &shown.subject {
             Subject::PullRequest { source, number } => {
                 pane.repository == source.worktree && pane.review.answers_for(*number)
             }
             Subject::Note(note) => pane.note.as_ref() == Some(note),
         };
-        shows.then_some(page)
+        shows.then_some((page.pane, shown))
+    }
+
+    /// The page, where the workspace has given its slot to something else:
+    /// it is still open, only not on screen.
+    fn page_without_a_slot(&self) -> Option<CardId> {
+        let page = self.candidate_page.as_ref()?;
+        let open = self
+            .card_state(page.pane)
+            .is_some_and(|state| state.existence.is_open());
+        match self.cards.get(&page.pane) {
+            Some(CardRuntime::PullRequests(pane))
+                if self.slots_shown()
+                    && open
+                    && self.workspace.card(page.pane).is_none()
+                    && page.holds(pane) =>
+            {
+                Some(page.pane)
+            }
+            _ => None,
+        }
     }
 
     /// The pull request pane `card` is, while the strip on screen holds it.
@@ -138,12 +229,7 @@ impl Cagents {
                 link: Url::parse(&pull_request.url).ok(),
             }))
         };
-        let project = self
-            .sidebar_model
-            .projects
-            .iter()
-            .find(|project| project.repository == card.project);
-        let Some(project) = project else {
+        let Some(project) = self.project_here(&card.project) else {
             return unread(format!(
                 "Open {} in this window to read its pull requests here.",
                 item.project_name
@@ -177,27 +263,33 @@ impl Cagents {
         })
     }
 
-    /// The page's pane: the one it had, or else the pull request pane
-    /// directly after the list, or else a new one there. After a restart
-    /// that is the pane it had before.
+    /// The project of this window at `repository`: this computer's, where
+    /// another computer has one at the same path.
+    fn project_here(&self, repository: &Path) -> Option<&SidebarProject> {
+        let at = || {
+            self.sidebar_model
+                .projects
+                .iter()
+                .filter(|project| project.repository == repository)
+        };
+        at().find(|project| !self.project_elsewhere(project.id))
+            .or_else(|| at().next())
+    }
+
+    /// The page's pane: the one it had, or else a new one directly after the
+    /// list. None where the workspace has no slot left for it, which the
+    /// window has said.
     fn candidate_pane(&mut self, repository: &Path) -> Option<(CardId, Task<Message>)> {
-        let held = self
-            .candidate_page
-            .as_ref()
-            .map(|page| page.pane)
-            .filter(|pane| self.page_pane(*pane).is_some());
-        if let Some(pane) = held {
+        if let Some(pane) = self.list_page() {
             return Some((pane, Task::none()));
         }
         let list = self.utility_card(&CardKind::Work)?;
-        let beside = self
-            .workspace
-            .order()
-            .skip_while(|card| *card != list)
-            .nth(1)
-            .filter(|card| self.page_pane(*card).is_some());
-        if let Some(pane) = beside {
-            return Some((pane, Task::none()));
+        let without_a_slot = self.page_without_a_slot();
+        if self.slots_shown() && self.refuse_another_slot() {
+            return None;
+        }
+        if let Some(pane) = without_a_slot {
+            return Some((pane, self.open_slot_after(pane, list)));
         }
         let (pane, opened) = self.add_pull_requests_card_beside(repository.to_path_buf(), list);
         let room = self.make_room_beside(list, pane);
@@ -255,10 +347,14 @@ impl Cagents {
             pane.review.leave()?;
         }
         pane.review.rest_until(Instant::now() + REST);
-        if pane.repository != repository {
+        pane.turning = true;
+        let saved = self.card_state(card).map(|state| state.kind.clone());
+        if self.cards.get(&card).is_some_and(
+            |runtime| matches!(runtime, CardRuntime::PullRequests(pane) if pane.repository != repository),
+        ) {
             self.point_pull_requests_card(card, repository.to_path_buf());
         }
-        Ok(match subject {
+        let turned = match subject {
             Subject::PullRequest { source, number } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
                     pane.note = None;
@@ -268,10 +364,7 @@ impl Cagents {
                 // A list names a pull request without its description, which
                 // looking it up reads on its own, ahead of its files.
                 let open = self
-                    .sidebar_model
-                    .projects
-                    .iter()
-                    .find(|project| project.repository == source.worktree)
+                    .project_here(&source.worktree)
                     .and_then(|project| self.pull_request_target(project.id, *number))
                     .filter(|target| target.pull_request.body.is_some())
                     .map_or(Action::OpenNumber(*number), Action::Open);
@@ -289,9 +382,28 @@ impl Cagents {
                 }
                 Task::batch([source, closed])
             }
-        })
+        };
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.turning = false;
+        }
+        // One save for the turn: a shared view holds the pane's kind, and
+        // each step of it would otherwise be published.
+        if let Some(state) = self.card_state_mut(card)
+            && let CardKind::PullRequests(view) = &mut state.kind
+        {
+            view.selected_number = match subject {
+                Subject::PullRequest { number, .. } => Some(*number),
+                Subject::Note(_) => None,
+            };
+        }
+        if self.card_state(card).map(|state| &state.kind) != saved.as_ref() {
+            self.persist();
+        }
+        Ok(turned)
     }
 }
 
+#[cfg(test)]
+pub(super) use tests::listed_pull_request;
 #[cfg(test)]
 mod tests;

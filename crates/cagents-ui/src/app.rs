@@ -1626,7 +1626,9 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
-            candidate_page: None,
+            candidate_page: window_view
+                .as_ref()
+                .and_then(|view| view.candidate_page.clone()),
             agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()

@@ -301,6 +301,7 @@ impl Cagents {
                 .acknowledged_merged_worktree_notices
                 .clone(),
             slots: self.slots_ui.slots.clone(),
+            candidate_page: self.candidate_page.clone(),
         };
         // The workspace's camera is not the scope's under it.
         if !self.slots_ui.installed {

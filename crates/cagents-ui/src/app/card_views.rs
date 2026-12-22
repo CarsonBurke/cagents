@@ -59,8 +59,8 @@ impl Cagents {
                 &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             ));
         } else {
-            let heading = pane
-                .project(&self.sidebar_model)
+            let heading = self
+                .pull_request_project(id)
                 .and_then(|id| self.sidebar_model.project(id))
                 .map(|project| project.name.clone())
                 .unwrap_or_else(|| "Pull requests".to_owned());

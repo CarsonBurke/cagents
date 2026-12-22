@@ -377,6 +377,30 @@ async fn two_hundred_folder_marks_recheck_authority_for_each_of_four_chunks() {
     }
 }
 
+/// Marks already asked for are sent though the person has gone on to another
+/// pull request, whose own files they don't touch.
+#[tokio::test]
+async fn marks_on_their_way_are_sent_after_going_to_another_pull_request() {
+    use cosmic::iced::futures::StreamExt;
+    let (_dir, mut state, api) = viewed_folder_fixture(true);
+    let task = state.update(Action::SetDirectoryViewed {
+        directory: path("folder"),
+        viewed: true,
+    });
+    state.leave().unwrap();
+    drop(state.update(Action::Open(target(2))));
+    let mut stream = iced::runtime::task::into_stream(task).unwrap();
+    while let Some(action) = stream.next().await {
+        if let iced::runtime::Action::Output(action) = action {
+            drop(state.update(action));
+        }
+    }
+    assert_eq!(api.viewed.lock().unwrap().len(), 200);
+    assert_eq!(state.target().unwrap().pull_request.number, 2);
+    assert!(state.files.is_empty());
+    assert_eq!(state.notice, None);
+}
+
 #[tokio::test]
 async fn remote_head_change_between_viewed_chunks_keeps_progress_and_refuses_the_rest() {
     use cosmic::iced::futures::StreamExt;

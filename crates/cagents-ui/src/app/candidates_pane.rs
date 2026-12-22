@@ -360,13 +360,12 @@ impl Cagents {
     }
 
     /// Opens a row's work: its pull request on the page beside the list, which
-    /// takes the keyboard once it shows it, the page of what was filed from
-    /// it, or else its worktree.
+    /// takes the keyboard, the page of what was filed from it, or else its
+    /// worktree.
     fn open_candidate(&mut self, card: CardRef) -> Task<Message> {
         let item = self.work_ui.item(&card);
         if item.is_some_and(|item| item.pull_request.is_some()) {
-            let enter = self.shown_candidate() == Some(&card);
-            return self.show_candidate(card, enter);
+            return self.show_candidate(card, true);
         }
         if let Some(filed) = self.candidates_ui.filed_from(&card).map(|filed| filed.id) {
             let effects = self.candidates_ui.open_page(filed);
@@ -896,6 +895,23 @@ const GIT_FAILED: &str = "Git stopped unexpectedly";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Enter on a pull request's row goes into the page beside the list with
+    /// one press, whether or not the page shows it yet.
+    #[test]
+    fn enter_on_a_pull_request_goes_into_its_page() {
+        let (mut app, card) = crate::app::candidate_page::listed_pull_request();
+        for _ in 0..2 {
+            let entered = crate::app::tests::ready_app_messages(app.open_candidate(card.clone()));
+            let page = app.list_page().expect("the page is open");
+            assert_eq!(app.shown_candidate(), Some(&card));
+            assert!(
+                entered
+                    .iter()
+                    .any(|message| matches!(message, Message::FocusCard(card) if *card == page))
+            );
+        }
+    }
 
     /// Work filed for review has a page to read, which its row opens and
     /// leaving gives the keyboard back to.

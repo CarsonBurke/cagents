@@ -2615,7 +2615,9 @@ impl State {
         }
         self.cancellation.cancel();
         self.cancellation = CancellationToken::new();
-        self.viewed_cancellation.cancel();
+        // Marks already asked for are still sent, each batch checking that
+        // it is for the revision they were made on; what became of them is
+        // read again when the pull request is.
         self.viewed_cancellation = CancellationToken::new();
         self.generation = self.generation.wrapping_add(1);
         self.load_generation = 0;
