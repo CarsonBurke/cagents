@@ -52,7 +52,12 @@ pub fn contentless(content: &ItemContent) -> bool {
             text,
             thinking: true,
             ..
-        } => redacted(text) || !text.lines().any(|line| plain_line(line).is_some()),
+        } => {
+            redacted(text)
+                || !text
+                    .lines()
+                    .any(|line| plain_line(line, PREVIEW_CHARS).is_some())
+        }
         _ => false,
     }
 }
@@ -78,8 +83,8 @@ const ONE_LINE_SOURCE_CHARS: usize = 4096;
 ///
 /// Tabs and rows name things by such lines while they draw, so a line with
 /// nothing markdown could read differently is borrowed without parsing, and
-/// a long one is parsed only as far as any of them shows. A line made of
-/// markers alone, such as a rule, stays as written.
+/// a long one is parsed only up to a bound. A line made of markers alone,
+/// such as a rule, stays as written.
 pub fn one_line(line: &str) -> Cow<'_, str> {
     let line = line.trim();
     // Punctuation that starts no inline markup and, after a letter, no block.
@@ -96,7 +101,7 @@ pub fn one_line(line: &str) -> Cow<'_, str> {
         .nth(ONE_LINE_SOURCE_CHARS)
         .map_or(line.len(), |(end, _)| end);
     let source = &line[..end];
-    let parsed = plain_line(source);
+    let parsed = plain_line(source, ONE_LINE_SOURCE_CHARS);
     let words = parsed.as_deref().unwrap_or(source);
     let mut cut = end < line.len();
     if !cut && words.chars().nth(ONE_LINE_CHARS).is_none() && !words.contains(line_break) {
@@ -122,14 +127,15 @@ fn line_break(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-fn plain_line(line: &str) -> Option<String> {
+/// `line` without its markdown's markers, up to `limit` characters.
+fn plain_line(line: &str, limit: usize) -> Option<String> {
     if line.chars().all(|character| {
         character.is_whitespace() || matches!(character, '*' | '_' | '#' | '>' | '-' | '`')
     }) {
         return None;
     }
     let mut plain = String::new();
-    let mut remaining = PREVIEW_CHARS;
+    let mut remaining = limit;
     for event in Parser::new_ext(line.trim(), Options::ENABLE_STRIKETHROUGH) {
         match event {
             Event::Text(text) | Event::Code(text) | Event::Html(text) | Event::InlineHtml(text) => {
@@ -237,7 +243,7 @@ mod tests {
         // Plain words are borrowed as they are, however long.
         let plain = "Review the release checklist and verify its evidence. ".repeat(512);
         assert!(matches!(one_line(&plain), Cow::Borrowed(_)));
-        // Markdown is read only as far as anything shows, and says it goes on.
+        // A long line of markdown is cut, and says it goes on.
         let long = format!("Run `make check` {}", "and then the rest ".repeat(2_000));
         let shown = one_line(&long);
         assert!(shown.starts_with("Run make check and then"), "{shown}");
@@ -255,6 +261,13 @@ mod tests {
         assert!(shown.starts_with("Run cargo test --package"), "{shown}");
         assert!(!shown.contains('`') && shown.ends_with('…'), "{shown}");
         assert_eq!(shown.chars().count(), ONE_LINE_CHARS + 1);
+        // Blank and indented lines don't use up what is read, which would
+        // drop the words after them with no sign of it.
+        let indented = format!(
+            "```\nstart\n{}end\n```",
+            format!("{}\n", " ".repeat(99)).repeat(12)
+        );
+        assert_eq!(one_line(&indented), "start end");
         let address = format!("https://example.test/?query={}", "a".repeat(900));
         assert_eq!(
             one_line(&format!("Read [the guide]({address}) and report")),
