@@ -1145,6 +1145,7 @@ impl Runtime {
                 // strip that would have an empty title or repeat the lone step.
                 if self.flat_steps(turn) {
                     let mut first_id: Option<&str> = None;
+                    let mut work_line = None;
                     let mut rows: Vec<Element<'static, Message>> =
                         Vec::with_capacity(turn.steps.len() + turn.pauses.len());
                     let mut pauses = self.flat_pauses(turn).peekable();
@@ -1174,19 +1175,16 @@ impl Runtime {
                                 settings,
                             )
                         } else {
+                            work_line = step::row_line_id(self.target, &self.row_target(item));
                             self.lone_step_view(turn, item, cached, settings)
                         };
                         rows.push(scroll::item(&item.id, row));
                     }
                     push_pauses(&mut rows, turn.steps.len());
-                    let body: Element<'static, Message> = match rows.len() {
-                        0 => return widget::Space::new().into(),
-                        1 => rows.pop().unwrap(),
-                        _ => widget::column::with_children(rows)
-                            .spacing(step::GAP_XS)
-                            .width(Length::Fill)
-                            .into(),
-                    };
+                    if rows.is_empty() {
+                        return widget::Space::new().into();
+                    }
+                    let body = self.flat_view(turn, rows, work_line);
                     return match first_id {
                         Some(id) => widget::container(body).id(scroll::steps_id(id)).into(),
                         None => body,

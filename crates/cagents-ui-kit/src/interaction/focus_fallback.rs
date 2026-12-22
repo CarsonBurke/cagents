@@ -1,7 +1,8 @@
 //! Transfers keyboard focus to a fallback control when the focusable control
 //! that had it disappears from the wrapped subtree during `Tree::diff`: one
 //! control watched by its [`Id`] ([`focus_fallbacks`]), or any at all
-//! ([`region_focus_fallback`]).
+//! ([`region_focus_fallback`]). One that is only rebuilt, or drawn elsewhere
+//! in the subtree, under the same [`Id`] gets its focus back instead.
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
@@ -10,18 +11,31 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse, touch, window};
 use cosmic::{Element, Renderer, Theme};
 
+/// What can take keyboard focus from the controls of a
+/// [`region_focus_fallback`] without the reader's asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watch {
+    /// Nothing, so `content` isn't searched for the control with focus.
+    Off,
+    /// They are rebuilt in place. One no longer drawn is out of view, and
+    /// its focus goes with it.
+    Rebuilt,
+    /// They come and go.
+    Leaving,
+}
+
 /// Wraps `content` so that if any control inside it had keyboard focus and
-/// disappears on a subsequent diff, keyboard focus transfers to `fallback`
-/// instead of being dropped. For content whose controls come and go on their
-/// own, and need no [`Id`] for it.
+/// loses it on a subsequent diff, the control with its [`Id`] has focus
+/// again, wherever in `content` it now is. Where there is none, and the
+/// control was one of those that come and go, focus transfers to `fallback`
+/// instead of being dropped. A control needs no [`Id`] for that.
 ///
 /// `fallback` is the one of the diff that takes the control away. `watch`
-/// says whether controls may go: only then is `content` searched for the one
-/// with focus as each frame is drawn. A control focused while it was set
-/// still hands on when the diff that takes it clears it.
+/// goes by the frame before it: a control focused while it was set still
+/// hands on when the diff that takes it clears it.
 pub fn region_focus_fallback<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    watch: bool,
+    watch: Watch,
     fallback: Id,
 ) -> Element<'a, Message> {
     Element::new(FocusFallback {
@@ -53,8 +67,8 @@ pub fn focus_fallbacks<'a, Message: 'a>(
 struct FocusFallback<'a, Message> {
     content: Element<'a, Message>,
     pairs: Vec<(Option<Id>, Id)>,
-    /// Whether any control inside is watched, and its fallback.
-    region: Option<(bool, Id)>,
+    /// How any control inside is watched, and its fallback.
+    region: Option<(Watch, Id)>,
 }
 
 struct Watched {
@@ -65,9 +79,18 @@ struct Watched {
 }
 
 /// The control inside a watched region that has keyboard focus.
-#[derive(Clone, Copy)]
 struct Held {
+    id: Option<Id>,
     bounds: Option<Rectangle>,
+    /// Whether focus goes to the fallback once the control is gone.
+    hands_on: bool,
+}
+
+/// Where a region's focus goes if the control that had it lost it in a diff.
+struct Handover {
+    /// The control, where it is still drawn.
+    same: Option<Id>,
+    fallback: Option<Id>,
 }
 
 #[derive(Default)]
@@ -75,8 +98,8 @@ struct FocusFallbackState {
     watched: Vec<Watched>,
     pending_fallback: Option<Id>,
     held: Option<Held>,
-    /// Where focus goes if the control in `held` is gone since the diff.
-    pending_region: Option<Id>,
+    /// Set by a diff while a control was in `held`.
+    pending_region: Option<Handover>,
 }
 
 impl FocusFallbackState {
@@ -93,6 +116,8 @@ struct ProbeSources<'a> {
     watched: &'a mut [Watched],
     /// Whichever control has focus, watched by its Id or not.
     held: Option<Held>,
+    /// A control looked for by its Id, and whether it is there.
+    sought: Option<(Id, bool)>,
     offset: Vector,
     clip: Option<Rectangle>,
     entering: Option<(Vector, Rectangle)>,
@@ -103,6 +128,7 @@ impl<'a> ProbeSources<'a> {
         Self {
             watched,
             held: None,
+            sought: None,
             offset: Vector::ZERO,
             clip: None,
             entering: None,
@@ -138,11 +164,18 @@ impl Operation<()> for ProbeSources<'_> {
     ) {
         let shown = self.shown(bounds);
         if state.is_focused() {
-            self.held = Some(Held { bounds: shown });
+            self.held = Some(Held {
+                id: id.cloned(),
+                bounds: shown,
+                hands_on: false,
+            });
         }
         let Some(id) = id else {
             return;
         };
+        if let Some((sought, found)) = &mut self.sought {
+            *found |= sought == id;
+        }
         for entry in self.watched.iter_mut() {
             if entry.source.as_ref() == Some(id) {
                 entry.focused = state.is_focused();
@@ -170,11 +203,11 @@ impl Operation<()> for ProbeSources<'_> {
 impl<Message> FocusFallback<'_, Message> {
     fn refresh_source_focus(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
         let state = tree.state.downcast_mut::<FocusFallbackState>();
-        let region = self.region.as_ref().is_some_and(|(watch, _)| *watch);
-        if !region {
+        let watch = self.region.as_ref().map_or(Watch::Off, |(watch, _)| *watch);
+        if watch == Watch::Off {
             state.held = None;
         }
-        if !region && !state.watched.iter().any(|entry| entry.source.is_some()) {
+        if watch == Watch::Off && !state.watched.iter().any(|entry| entry.source.is_some()) {
             return;
         }
         for entry in &mut state.watched {
@@ -185,7 +218,10 @@ impl<Message> FocusFallback<'_, Message> {
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut probe);
-        state.held = probe.held.filter(|_| region);
+        state.held = probe.held.filter(|_| watch != Watch::Off).map(|held| Held {
+            hands_on: watch == Watch::Leaving,
+            ..held
+        });
     }
 
     /// Where a pending region's focus goes, unless a control inside still
@@ -196,16 +232,23 @@ impl<Message> FocusFallback<'_, Message> {
         layout: Layout<'_>,
         renderer: &Renderer,
     ) -> Option<Id> {
-        let target = tree
+        let Handover { same, fallback } = tree
             .state
             .downcast_mut::<FocusFallbackState>()
             .pending_region
             .take()?;
         let mut probe = ProbeSources::new(&mut []);
+        probe.sought = same.map(|id| (id, false));
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut probe);
-        probe.held.is_none().then_some(target)
+        if probe.held.is_some() {
+            return None;
+        }
+        match probe.sought {
+            Some((same, true)) => Some(same),
+            _ => fallback,
+        }
     }
 
     fn apply_pending_fallback(
@@ -298,11 +341,14 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
         }
         // Whether the control is gone shows only once the content is laid
         // out, as a list decides then which of its rows it holds.
-        state.pending_region = self
-            .region
-            .as_ref()
-            .filter(|_| state.held.is_some())
-            .map(|(_, fallback)| fallback.clone());
+        state.pending_region =
+            self.region
+                .as_ref()
+                .zip(state.held.as_ref())
+                .map(|((_, fallback), held)| Handover {
+                    same: held.id.clone(),
+                    fallback: held.hands_on.then(|| fallback.clone()),
+                });
         tree.diff_children(std::slice::from_mut(&mut self.content));
     }
 
@@ -381,7 +427,7 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
                         // press before the grip saw it. Clear `focused` for any
                         // source whose bounds did not contain the pointer.
                         let state = tree.state.downcast_mut::<FocusFallbackState>();
-                        state.held = state.held.filter(|held| {
+                        state.held = state.held.take().filter(|held| {
                             point.is_some_and(|p| held.bounds.is_some_and(|b| b.contains(p)))
                         });
                         for entry in &mut state.watched {

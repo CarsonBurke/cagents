@@ -710,6 +710,7 @@ fn control_id(toggle: &Action) -> Option<widget::Id> {
     match toggle {
         Action::ToggleTurn(target, key) => Some(step::group_line_id(*target, key)),
         Action::OpenTurn(target, key) => Some(step::earlier_line_id(*target, key)),
+        Action::Toggle(target, row) => step::row_line_id(*target, row),
         _ => None,
     }
 }
