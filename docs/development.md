@@ -1122,9 +1122,14 @@ after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
 it uses the newest checked commit. Once a main fetch is due, the test pass
 yields after its current lane and saves completed results for that revision.
-The next tick checks main before resuming that pass. A release can request
-an exact commit's tests without waiting for the window and reuse its saved
-code results. It retries lanes with infrastructure or fixture-marker refusals.
+The next tick checks main before resuming that pass. Two hours after its first
+attempt to run a lane, the pass stops giving way: it joins the ordinary build
+queue and runs its remaining lanes in one tick, and an evidence build of a
+newer tip waits for it. Main is then checked again when the pass ends, so on a
+busy host a steady run of merges can't put off a test verdict all day, and a
+compile break waits at most one pass to be reported. A release can request an
+exact commit's tests without waiting for the window and reuse its saved code
+results. It retries lanes with infrastructure or fixture-marker refusals.
 
 Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
@@ -1160,6 +1165,9 @@ counts consecutive deferrals for the same marker paths, devices and inodes
 across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
+
+An error that stops the watcher itself opens a separate issue, **Main Rust
+build sentinel: watcher error**. The next completed tick comments and closes it.
 
 Once the checks are done, the sentinel bisects any check failures and reports
 a test verdict still waiting to be sent. If the tip compiled, it then builds

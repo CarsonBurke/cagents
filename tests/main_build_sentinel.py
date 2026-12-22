@@ -1072,6 +1072,42 @@ if Path('warning-' + lane).exists():
         self.assertIsNone(sentinel.read_verdict(self.state, tips[-1]))
         self.assertNotIn("background_tests", state)
 
+    def test_a_pass_that_has_given_way_too_long_finishes_in_one_tick(self):
+        tested = self.with_evidence_tool()
+        first, *rest = sentinel.TEST_LANES
+        with self.slow_test_lanes():
+            self.tick()
+            self.assertEqual(self.recorded_tests(), [[tested, first]])
+            self.now += sentinel.TEST_PASS_YIELD_LIMIT
+            tip = self.commit("merge while the pass is overdue")
+            self.tick()
+        # The newer tip is still checked first; its evidence waits for the pass.
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], tip)
+        self.assertEqual(self.recorded_tests(), [[tested, lane] for lane in [first, *rest]])
+        self.assertTrue(sentinel.read_verdict(self.state, tested)["passed"])
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.evidence_builds(), [tested, tip])
+
+    def test_a_pass_that_becomes_overdue_between_lanes_stops_yielding(self):
+        with (self.slow_test_lanes(),
+              patch.object(sentinel, "TEST_PASS_YIELD_LIMIT", 2 * sentinel.MAIN_FETCH_INTERVAL)):
+            self.tick()
+            self.assertEqual(len(self.recorded_tests()), 1)
+            self.tick()
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+
+    def test_a_pass_deferred_onto_newer_tips_keeps_its_age_and_joins_the_queue(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
+            self.tick()
+            self.assertIsNone(sentinel.read_verdict(self.state, self.first))
+            self.now += sentinel.TEST_PASS_YIELD_LIMIT
+            tip = self.commit("merge during the deferral")
+            # One deferral is below the limit that ends yielding on its own.
+            self.tick()
+        self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
+
     def test_a_tip_is_kept_built_while_its_tests_wait_for_admission(self):
         tested = self.with_evidence_tool()
         with self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
@@ -1803,8 +1839,43 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
-        self.assertTrue(any(entry[:3] == ["issue", "comment", "42"] and "recovered" in entry[4]
-                            for entry in self.recorded()))
+        notifications = [entry for entry in self.recorded() if entry[0] == "issue"]
+        self.assertEqual([entry[1] for entry in notifications], ["list", "create", "comment", "close"])
+        self.assertIn("recovered", notifications[2][4])
+        self.assertEqual(notifications[3][2], "42")
+
+    def test_watcher_recovery_closes_the_issue_once_across_a_failed_call(self):
+        self.state.mkdir()
+        calls = []
+        failing = {"close"}
+
+        def github(path, state, *args):
+            calls.append(args[1])
+            if args[1] in failing:
+                raise sentinel.GitHubNotificationError("fixture outage")
+            return "[]" if args[1] == "list" else "https://github.com/fixture/repository/issues/42"
+
+        def status(error=None):
+            self.now += 120
+            with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
+                sentinel.report_watcher_status(self.state, "fixture/repository", error)
+
+        with patch.object(sentinel, "github", side_effect=github):
+            status(RuntimeError("first"))
+            status()
+            self.assertEqual(calls, ["list", "create", "comment", "close"])
+            # The same error returning before the close succeeded is reported again.
+            calls.clear()
+            status(RuntimeError("first"))
+            self.assertEqual(calls, ["edit", "reopen"])
+            calls.clear()
+            status()
+            failing.clear()
+            status()
+            status()
+        self.assertEqual(calls, ["comment", "close", "close"])
+        self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
+                         {"github_repository": "fixture/repository", "issue": 42})
 
     def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
         filename = "ignored-build-output"
@@ -1858,6 +1929,7 @@ if Path('warning-' + lane).exists():
         body = issue[issue.index("--body") + 1]
         self.assertIn("JSONDecodeError", body)
         self.assertIn("recovered", body)
+        self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == "issue"][-2:], ["create", "close"])
 
     def test_an_ordinary_directory_cannot_redirect_checkout_cleanup_to_the_parent(self):
         checkout = self.repo / ".worktrees/main-build-sentinel"
