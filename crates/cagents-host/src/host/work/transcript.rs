@@ -18,6 +18,8 @@ const PENDING: usize = 512;
 /// How long after its start a Codex thread forked from another may still be
 /// writing out what it copied from it.
 const COPYING_MS: u64 = 5_000;
+/// What opens the harness's note that a background task ended.
+const NOTIFICATION: &str = "<task-notification>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
@@ -47,6 +49,11 @@ enum Call {
     Shell {
         script: String,
     },
+    /// A command that went on in the background, and what it did only if a
+    /// later notification says that it worked.
+    Background {
+        script: String,
+    },
     /// Files to edit, which it does only if its result says so.
     Edit {
         paths: Vec<String>,
@@ -64,7 +71,9 @@ impl Call {
     /// request, rather than only name one.
     fn may_be_work(&self) -> bool {
         match self {
-            Call::Shell { script } => script.contains("git") || script.contains("gh"),
+            Call::Shell { script } | Call::Background { script } => {
+                script.contains("git") || script.contains("gh")
+            }
             Call::Edit { paths } => !paths.is_empty(),
             Call::Agent => false,
             Call::Tool { name, .. } => name.to_ascii_lowercase().contains("pull"),
@@ -156,7 +165,10 @@ impl Reader {
         let has = |text: &str| memchr::memmem::find(line, text.as_bytes()).is_some();
         let answers = || self.pending.keys().any(|id| has(id));
         match self.format {
-            Format::Claude => has(r#""tool_use""#) || (has(r#""tool_result""#) && answers()),
+            Format::Claude => {
+                has(r#""tool_use""#)
+                    || ((has(r#""tool_result""#) || has(NOTIFICATION)) && answers())
+            }
             Format::Codex if has(r#""item_completed""#) => {
                 (has(r#""CommandExecution""#) && (has("git") || has("gh")))
                     || (has(r#""McpToolCall""#) && has("pull"))
@@ -183,13 +195,18 @@ impl Reader {
         }
     }
 
-    /// What a shell command did or, when what was said is read too, points at.
-    fn ran(&self, script: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
-        if self.work_only {
-            pull_request_signals::work(script, output, succeeded)
-        } else {
-            pull_request_signals::command(script, output, succeeded)
+    /// What a shell command did or, when what was said is read too, points
+    /// at. `output` is `None` when it is not in the transcript.
+    fn ran(&self, script: &str, output: Option<&str>, succeeded: Option<bool>) -> Vec<Signal> {
+        let mut signals = match output {
+            Some(output) => pull_request_signals::work(script, output, succeeded),
+            None => pull_request_signals::unseen_work(script, succeeded),
+        };
+        if !self.work_only {
+            // A commit points at no pull request.
+            signals.retain(|signal| signal.relation != Relation::Edited);
         }
+        signals
     }
 
     fn remember(&mut self, id: &str, call: Call, directory: Option<&str>) {
@@ -216,7 +233,8 @@ impl Reader {
             return (Vec::new(), None);
         };
         let signals = match call {
-            Call::Shell { script } => self.ran(&script, output, succeeded),
+            Call::Shell { script } => self.ran(&script, Some(output), succeeded),
+            Call::Background { script } => self.ran(&script, None, succeeded),
             Call::Edit { paths } => {
                 // Codex doesn't always say how its patch command exited.
                 if succeeded.unwrap_or_else(|| output.contains("Success. Updated")) {
@@ -231,6 +249,47 @@ impl Reader {
             }
         };
         (signals, directory)
+    }
+
+    /// The command `id` was let go on in the background, so its result only
+    /// says that it started. One that may do work is waited for; what
+    /// another points at is known already.
+    fn moved_to_background(&mut self, id: &str) -> (Vec<Signal>, Option<String>) {
+        let Some((Call::Shell { script }, directory)) = self.pending.remove(id) else {
+            return (Vec::new(), None);
+        };
+        let works = self
+            .ran(&script, None, Some(true))
+            .iter()
+            .any(|signal| signal.relation.worked_on());
+        if works {
+            self.pending
+                .insert(id.to_owned(), (Call::Background { script }, directory));
+            return (Vec::new(), None);
+        }
+        (self.ran(&script, None, None), directory)
+    }
+
+    /// Background commands that ended, as the harness tells the model in
+    /// `text`.
+    fn notified(&mut self, text: &str, line: &mut Line<'_>) {
+        for notification in text.split(NOTIFICATION).skip(1) {
+            // What a command or an agent printed comes after these.
+            let field = |open: &str, close: &str| {
+                let (_, rest) = notification.split_once(open)?;
+                Some(rest.split_once(close)?.0.trim())
+            };
+            let (Some(id), Some(status)) = (
+                field("<tool-use-id>", "</tool-use-id>"),
+                field("<status>", "</status>"),
+            ) else {
+                continue;
+            };
+            if matches!(self.pending.get(id), Some((Call::Background { .. }, _))) {
+                let (signals, directory) = self.settle(id, "", Some(status == "completed"));
+                line.found(signals, directory.as_deref());
+            }
+        }
     }
 
     fn claude(&mut self, value: &Value, out: &mut Vec<Found>) {
@@ -251,20 +310,36 @@ impl Reader {
         let directory = value["cwd"].as_str();
         let content = &value["message"]["content"];
         match value["type"].as_str() {
+            Some("attachment") => {
+                // A notification that arrived while the model was at work.
+                if let Some(text) = value["attachment"]["prompt"].as_str() {
+                    self.notified(text, &mut line);
+                }
+            }
             Some("user") => {
                 if let Some(text) = content.as_str() {
+                    self.notified(text, &mut line);
                     line.found(self.said(text), directory);
                 }
                 for block in content.as_array().into_iter().flatten() {
                     match block["type"].as_str() {
                         Some("text") => {
-                            line.found(self.said(block["text"].as_str().unwrap_or("")), directory);
+                            let text = block["text"].as_str().unwrap_or("");
+                            self.notified(text, &mut line);
+                            line.found(self.said(text), directory);
                         }
                         Some("tool_result") => {
                             let output = block_text(&block["content"]);
-                            let succeeded = Some(block["is_error"] != true);
+                            let failed = block["is_error"] == true;
                             let id = block["tool_use_id"].as_str().unwrap_or("");
-                            let (signals, directory) = self.settle(id, &output, succeeded);
+                            let (signals, directory) = if !failed
+                                && (value["toolUseResult"]["backgroundTaskId"].is_string()
+                                    || goes_on(&output))
+                            {
+                                self.moved_to_background(id)
+                            } else {
+                                self.settle(id, &output, Some(!failed))
+                            };
                             line.found(signals, directory.as_deref());
                         }
                         _ => {}
@@ -495,6 +570,14 @@ impl Line<'_> {
     }
 }
 
+/// Whether Claude's result for a command says that it goes on in the
+/// background. A subagent's transcript has only this text to tell by.
+fn goes_on(output: &str) -> bool {
+    output.starts_with("Command running in background with ID: ")
+        || (output.starts_with("Command did not complete within its ")
+            && output.contains(" moved to the background"))
+}
+
 /// When a line was written.
 fn stamp(value: &Value) -> Option<u64> {
     let at = value["timestamp"].as_str()?.parse::<jiff::Timestamp>();
@@ -507,7 +590,7 @@ pub(super) fn prose(text: &str) -> Vec<Signal> {
     let trimmed = text.trim_start();
     if trimmed.starts_with("<command-")
         || trimmed.starts_with("<local-command")
-        || trimmed.starts_with("<task-notification>")
+        || trimmed.starts_with(NOTIFICATION)
     {
         return Vec::new();
     }

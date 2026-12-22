@@ -117,7 +117,8 @@ impl Store {
     /// The row that keeps `conversation`, whose work now belongs to its
     /// session, and whether another session had it: one that isn't `running`
     /// can't take it from another. Nothing is written when it is kept
-    /// already, as most are when the daemon starts.
+    /// already, as most are when the daemon starts. A damaged row says
+    /// nothing of whose it was, and is written anew.
     pub(in crate::host::work) fn keep_conversation(
         &mut self,
         conversation: &Conversation,
@@ -131,15 +132,17 @@ impl Store {
                  WHERE provider = ?1 AND conversation = ?2",
                 params![provider, conversation.id],
                 |row| {
-                    let kept = Conversation {
-                        provider: conversation.provider,
-                        id: conversation.id.clone(),
-                        session: parsed(row, 1)?,
-                        lineage: Lineage(parsed(row, 2)?),
-                        title: row.get(3)?,
-                        written_at_unix_ms: millis(row.get(4)?),
+                    let kept = || -> rusqlite::Result<Conversation> {
+                        Ok(Conversation {
+                            provider: conversation.provider,
+                            id: conversation.id.clone(),
+                            session: parsed(row, 1)?,
+                            lineage: Lineage(parsed(row, 2)?),
+                            title: row.get(3)?,
+                            written_at_unix_ms: millis(row.get(4)?),
+                        })
                     };
-                    Ok((row.get(0)?, kept))
+                    Ok((row.get(0)?, kept().ok()))
                 },
             )
             .optional()
@@ -148,16 +151,18 @@ impl Store {
             title: conversation
                 .title
                 .clone()
-                .or_else(|| kept.as_ref()?.1.title.clone()),
+                .or_else(|| kept.as_ref()?.1.as_ref()?.title.clone()),
             ..conversation.clone()
         };
         let taken_over = match &kept {
-            Some((id, kept))
+            Some((id, Some(kept)))
                 if *kept == conversation || (!running && kept.session != conversation.session) =>
             {
                 return Ok((*id, false));
             }
-            Some((_, kept)) => kept.session != conversation.session,
+            Some((_, Some(kept))) => kept.session != conversation.session,
+            // Its work was nobody's.
+            Some((_, None)) => true,
             None => false,
         };
         let id = tx
@@ -508,6 +513,45 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(resumed.session, Some("Fix the login page"))]
         );
+    }
+
+    #[test]
+    fn a_damaged_conversation_is_written_anew_and_keeps_its_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("work.sqlite3")).unwrap();
+        let kept = conversation("a", TerminalId::new(), 1);
+        let (row, _) = store.keep_conversation(&kept, true).unwrap();
+        store
+            .save_work(row, &BTreeMap::new(), &[touch(Relation::Pushed, 1)])
+            .unwrap();
+        let whose = |store: &mut Store| {
+            let work = store.work_on(&["github.com/me/repo#7".to_owned()]).unwrap();
+            work.iter().map(|work| work.session).collect::<Vec<_>>()
+        };
+        for damage in [
+            "session = 'nobody'",
+            "lineage = ''",
+            "session = x'00'",
+            "title = x'00'",
+            "written_at_unix_ms = 'long ago'",
+        ] {
+            store
+                .0
+                .execute(&format!("UPDATE conversations SET {damage}"), [])
+                .unwrap();
+            // Even when its session has exited, as nobody else is known.
+            assert_eq!(
+                store.keep_conversation(&kept, false).unwrap(),
+                (row, true),
+                "{damage}"
+            );
+            assert_eq!(whose(&mut store), [kept.session], "{damage}");
+            assert_eq!(
+                store.keep_conversation(&kept, false).unwrap(),
+                (row, false),
+                "{damage}"
+            );
+        }
     }
 
     #[test]

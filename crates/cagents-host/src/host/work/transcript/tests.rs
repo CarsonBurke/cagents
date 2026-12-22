@@ -93,6 +93,81 @@ fn a_failed_claude_push_with_no_report_names_nothing() {
     assert!(found.is_empty());
 }
 
+/// The harness's note that the background command `id` ended.
+fn notification(id: &str, status: &str) -> String {
+    format!(
+        "<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{id}</tool-use-id>\n\
+         <output-file>/tasks/b1.output</output-file>\n<status>{status}</status>\n\
+         <summary>Background command \"Push\" ended</summary>\n</task-notification>"
+    )
+}
+
+#[test]
+fn a_claude_command_in_the_background_did_nothing_until_it_worked() {
+    let started = "Command running in background with ID: b1. Output is being written to: \
+                   /tasks/b1.output. You will be notified when it completes.";
+    let moved = "Command did not complete within its 120s timeout and was moved to the \
+                 background (ID: b1).";
+    let mut structured = claude_result("t1", json!("Running."), false);
+    structured["toolUseResult"] = json!({"backgroundTaskId": "b1"});
+    let queued = |status: &str| {
+        json!({"type": "attachment", "attachment": {"type": "queued_command",
+            "commandMode": "task-notification", "prompt": notification("t1", status)}})
+    };
+    let said =
+        |status: &str| json!({"type": "user", "message": {"content": notification("t1", status)}});
+    let push = claude_call(
+        "t1",
+        "Bash",
+        json!({"command": "git push origin feat", "run_in_background": true}),
+    );
+    let pushed = Reference::Branch {
+        repository: None,
+        name: "feat".into(),
+    };
+    for result in [
+        claude_result("t1", json!(started), false),
+        claude_result("t1", json!(moved), false),
+        structured,
+    ] {
+        for make in [Reader::new, Reader::work_only] {
+            let mut reader = make(Format::Claude, false);
+            assert_eq!(read_with(&mut reader, &[push.clone(), result.clone()]), []);
+            // A daemon that starts now has to read the call again.
+            assert!(!reader.settled());
+            let other = notification("t2", "completed");
+            let other = json!({"type": "user", "message": {"content": other}});
+            assert_eq!(read_with(&mut reader, &[other]), []);
+            assert_eq!(
+                read_with(&mut reader, &[queued("completed")]),
+                [(pushed.clone(), Relation::Pushed, false)]
+            );
+            assert!(reader.settled());
+            assert_eq!(read_with(&mut reader, &[said("completed")]), []);
+
+            for (end, count) in [
+                (said("completed"), 1),
+                (said("failed"), 0),
+                (queued("killed"), 0),
+            ] {
+                let mut reader = make(Format::Claude, false);
+                let lines = [push.clone(), result.clone(), end];
+                assert_eq!(read_with(&mut reader, &lines).len(), count, "{lines:?}");
+                assert!(reader.settled());
+            }
+        }
+    }
+
+    // One that can do no work isn't waited for.
+    let mut reader = Reader::work_only(Format::Claude, false);
+    let tests = claude_call("t1", "Bash", json!({"command": "cargo test && git status"}));
+    read_with(
+        &mut reader,
+        &[tests, claude_result("t1", json!(started), false)],
+    );
+    assert!(reader.settled());
+}
+
 #[test]
 fn claude_edits_point_at_their_directory_s_branch() {
     let edit = claude_call(

@@ -209,6 +209,32 @@ fn a_holder_is_known_without_github() {
     assert_eq!(github.asked(), ["github.com/me/repo#7"]);
 }
 
+/// Its repository is unknown until GitHub was read, so what was done to the
+/// pull request itself can't be found, which must not read as nobody.
+#[test]
+fn a_project_github_never_answered_for_says_so() {
+    let mut daemon = Daemon::new();
+    let maker = daemon.open(Provider::Claude, FIRST);
+    append(
+        &daemon.claude(FIRST),
+        &ran(2, &daemon.login(), "gh pr edit 7 --title Later", ""),
+    );
+    daemon.turn(maker);
+    {
+        let mut shared = daemon.work.shared();
+        let tracked = shared.projects.get_mut(&daemon.repository()).unwrap();
+        tracked.snapshot = None;
+        tracked.forge = Forge::Unavailable {
+            reason: "not signed in".to_owned(),
+        };
+    }
+    let github = GitHub::with(Vec::new());
+    let shown = show(&daemon, &github, "#7").unwrap();
+    assert_eq!(shown.pull_request, Some(PullRequest::numbered(7)));
+    assert_eq!(shown.forge_error.as_deref(), Some("not signed in"));
+    assert!(github.asked().is_empty());
+}
+
 #[test]
 fn a_merged_pull_request_is_not_held_by_who_uses_its_branch_now() {
     let mut daemon = Daemon::new();
