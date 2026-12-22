@@ -1462,7 +1462,8 @@ its slot ends with its caller.
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
 pull requests. It passes builds that have waited less than that when it comes,
-and none that has waited longer. The gate tells such a lane by the
+and none that has waited longer. A place it leaves is kept like any other, from
+when it was first taken. The gate tells such a lane by the
 train's own worktree and the lock the train holds, not by a setting. The build
 `--evidence` adds starts on the build host itself and waits its ordinary turn.
 

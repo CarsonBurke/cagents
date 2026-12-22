@@ -2284,6 +2284,21 @@ fn bounded_allocation() {
         self.assertEqual(self.gate_run("check", env=env).returncode, 0)
         self.assertTrue((slots / "slot-1/src/src/main.rs").exists())
 
+    def test_a_build_of_a_running_train_says_so_to_the_build_host(self):
+        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
+                                                     register=False)
+        for command in (["add", "--all"],
+                        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "crate"],
+                        ["worktree", "add", "-q", "--detach", ".worktrees/merge-train"]):
+            self.scope.run(["git", *command], cwd=self.crate, check=True)
+        with merge_train.only_train(self.crate / ".git/merge-train"):
+            for checkout in (self.crate / ".worktrees/merge-train", self.crate):
+                result = self.scope.run([str(self.gate), "check"], cwd=checkout, env=self.remote_env(),
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        leases = (self.host_home / ".cache/cagents-offload/crate/leases.log").read_text().splitlines()
+        self.assertEqual([json.loads(lease)["train"] for lease in leases], [True, False])
+
     def test_the_admission_budget_bounds_the_wait_for_a_build_host_slot(self):
         slots = self.host_home / ".cache/cagents-offload/crate"
         held = []
