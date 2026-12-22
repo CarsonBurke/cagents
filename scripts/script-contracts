@@ -380,7 +380,6 @@ UNSCHEDULED = (
     "tests/ceditor_package_artifacts.py",
     "tests/checkout_cache_artifacts.py",
     "tests/hot-development.py",
-    "tests/linux_ui_font_exports.py",
     "tests/package_linux_artifacts.py",
     "tests/release_package_dependencies.py",
 )

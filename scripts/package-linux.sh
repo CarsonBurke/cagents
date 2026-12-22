@@ -477,8 +477,8 @@ if [ "$VARIANT" = full ]; then
 fi
 
 # Inspect the exact bytes about to enter both package formats, including
-# prebuilt/skip-strip mode. A successful link or a newer linker is not proof
-# that bundled HarfBuzz cannot interpose on the system FreeType/HarfBuzz pair.
+# prebuilt/skip-strip mode. The UI bundles neither HarfBuzz nor FreeType; a
+# dependency that did, and exported it, would interpose on the system's pair.
 if [ "$VARIANT" = full ]; then
     UI_DYNAMIC_SYMBOLS=$WORK_DIR/ui-dynamic-symbols
     UI_DYNAMIC_ERRORS=$WORK_DIR/ui-dynamic-errors
