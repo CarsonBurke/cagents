@@ -1164,6 +1164,17 @@ fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
         .collect()
 }
 
+/// The folders agents are at work in, or stand still in until the person
+/// answers them.
+pub(super) fn busy_folders(host: &SharedHost) -> Vec<(PathBuf, ActivityState)> {
+    live_sessions(host)
+        .into_iter()
+        .filter(|session| session.provider.is_some())
+        .map(|session| (session.directory, session.state))
+        .filter(|(_, state)| *state == ActivityState::Working || state.waits_on_user())
+        .collect()
+}
+
 impl Handle {
     /// A committed workspace edit changed the project rows the scanner uses.
     pub(super) fn projects_changed(&self) {
@@ -1516,7 +1527,29 @@ impl Handle {
     }
 
     fn board(&self, host: &SharedHost, scope: &Scope, fresh: bool) -> Result<Board, String> {
-        let (selected, mut shared) = self.trackable_projects(true, || self.resolve(host, scope))?;
+        self.board_among(host, fresh, || self.resolve(host, scope))
+    }
+
+    /// The board of those `repositories` that are open projects.
+    pub(super) fn board_of(
+        &self,
+        host: &SharedHost,
+        repositories: &BTreeSet<&Path>,
+    ) -> Result<Board, String> {
+        self.board_among(host, false, || {
+            let mut projects = self.resolve(host, &Scope::All)?;
+            projects.retain(|project| repositories.contains(project.repository.as_path()));
+            Ok(projects)
+        })
+    }
+
+    fn board_among(
+        &self,
+        host: &SharedHost,
+        fresh: bool,
+        resolve: impl FnMut() -> Result<Vec<ModelProject>, String>,
+    ) -> Result<Board, String> {
+        let (selected, mut shared) = self.trackable_projects(true, resolve)?;
         // Settling wakes the poller to reconsider the projects read.
         shared.read_board(&selected);
         self.settle(&selected, fresh, shared);

@@ -4,6 +4,8 @@
 mod git;
 mod item_store;
 mod items;
+mod run_store;
+pub(super) mod runs;
 mod steward_store;
 mod store;
 
@@ -35,7 +37,9 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-use super::{agent_execution, client, model::Registry, state::SharedHost, workspace};
+use super::{
+    agent_execution, client, control_gate, model::Registry, state::SharedHost, workspace,
+};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);
@@ -1393,6 +1397,27 @@ fn actor(host: &SharedHost, authority: &Authority) -> Result<Actor, ProtocolErro
             "A candidate write requires a person or a session on this daemon",
         )),
     }
+}
+
+fn require_person(host: &SharedHost, authority: &Authority) -> Result<(), ProtocolError> {
+    actor(host, authority)?
+        .require_user()
+        .map_err(permission_denied)
+}
+
+/// Admits a change that is only the person's to make, unless the daemon is
+/// about to exit.
+fn admit_person<'a>(
+    host: &'a SharedHost,
+    authority: &Authority,
+) -> Result<control_gate::Shared<'a>, ProtocolError> {
+    let admitted = host
+        .control_gate()
+        .shared_or_exit()
+        .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+    client::ensure_control_open(host)?;
+    require_person(host, authority)?;
+    Ok(admitted)
 }
 
 fn permission_denied(message: impl Into<String>) -> ProtocolError {

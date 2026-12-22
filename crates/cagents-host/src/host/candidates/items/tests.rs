@@ -17,7 +17,7 @@ use crate::{
     control::{ControlClient, ControlError},
     host::{
         candidates::tests::{close_shell, fixture, hosted_shell},
-        work,
+        client, work,
     },
     terminal_ipc::ProtocolErrorCode,
 };

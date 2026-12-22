@@ -12,14 +12,14 @@ use crate::{
         items::{Comment, ItemRecord, ItemRef, ItemRequest, Look, MAX_QUOTE_BYTES, Place},
     },
     github_identity::PullRequestKey,
-    host::{client, state::SharedHost},
+    host::state::SharedHost,
     repository::Oid,
     terminal_ipc::ProtocolError,
     work::ItemKey,
 };
 
 use super::{
-    Handle, actor, invalid, item_store::Subject, permission_denied, repository_file, store::encode,
+    Handle, admit_person, invalid, item_store::Subject, repository_file, store::encode,
     validate_text,
 };
 
@@ -108,20 +108,13 @@ impl Handle {
     ) -> Result<Vec<ItemRecord>, ProtocolError> {
         let subject = subject(item).map_err(invalid)?;
         let merged = merged(host, std::slice::from_ref(item));
-        let gate = client::control_gate(host);
-        let _admitted = gate
-            .shared_or_exit()
-            .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
-        client::ensure_control_open(host)?;
-        actor(host, authority)?
-            .require_user()
-            .map_err(permission_denied)?;
+        let _admitted = admit_person(host, authority)?;
         let record = change(&mut self.store(), &subject, &merged).map_err(invalid)?;
         Ok(vec![record])
     }
 }
 
-fn subject(item: &ItemRef) -> Result<Subject, String> {
+pub(super) fn subject(item: &ItemRef) -> Result<Subject, String> {
     let key = item.key.storage_key();
     // Only a key that reads back as itself still names the item later.
     if key.len() > MAX_NAME_BYTES
@@ -158,7 +151,7 @@ fn subject(item: &ItemRef) -> Result<Subject, String> {
 }
 
 /// The pull requests known to have merged in the items' projects.
-fn merged(host: &SharedHost, items: &[ItemRef]) -> HashSet<String> {
+pub(super) fn merged(host: &SharedHost, items: &[ItemRef]) -> HashSet<String> {
     let projects: BTreeSet<&Path> = items.iter().map(|item| item.project.as_path()).collect();
     host.services().work().map_or_else(HashSet::new, |work| {
         work.merged_pull_requests(&projects)
@@ -238,7 +231,7 @@ fn check_commit(commit: Option<&str>) -> Result<(), String> {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     crate::chat::now_ms().unwrap_or_default()
 }
 
