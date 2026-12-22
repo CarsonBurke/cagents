@@ -836,6 +836,8 @@ pub struct MutationReport {
     pub cause: String,
     /// Everything Git and its hooks printed, when `cause` leaves some out.
     pub output: Option<String>,
+    /// Git ended by itself, so cancelling afterwards didn't cause this.
+    git_exited: bool,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
 }
@@ -844,6 +846,8 @@ pub struct MutationReport {
 struct Cause {
     summary: String,
     output: Option<String>,
+    /// See [`MutationReport::git_exited`].
+    git_exited: bool,
 }
 
 /// How many lines, or failures, a summary gives before the rest are left to
@@ -855,6 +859,7 @@ impl Cause {
         Self {
             summary: reason,
             output: None,
+            git_exited: false,
         }
     }
 
@@ -885,6 +890,7 @@ impl Cause {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            git_exited: false,
         }
     }
 
@@ -893,6 +899,7 @@ impl Cause {
     fn of_process(failure: &crate::process::ProcessFailure) -> Self {
         use crate::process::ProcessFailureKind;
         let lines = failure.output_lines();
+        let git_exited = failure.kind == ProcessFailureKind::Exit;
         let mut summary: Vec<&str> = Vec::new();
         match failure.kind {
             ProcessFailureKind::Exit => {}
@@ -920,15 +927,19 @@ impl Cause {
             summary.extend(lines.first().map(String::as_str));
         }
         if summary.is_empty() {
-            return Self::said(match failure.exit_code {
-                Some(code) => format!("Git exited with status {code} without saying why."),
-                None => failure.to_string(),
-            });
+            return Self {
+                git_exited,
+                ..Self::said(match failure.exit_code {
+                    Some(code) => format!("Git exited with status {code} without saying why."),
+                    None => failure.to_string(),
+                })
+            };
         }
         let shown = summary.len() - lead;
         Self {
             summary: summary.join("\n"),
             output: (lines.len() > shown || telling.len() != lines.len()).then(|| lines.join("\n")),
+            git_exited,
         }
     }
 }
@@ -957,13 +968,18 @@ impl MutationReport {
             paths: Vec::new(),
             cause: cause.summary,
             output: cause.output,
+            git_exited: cause.git_exited,
             conflict_markers: false,
         }
     }
 
     /// The report of a mutation the user asked to cancel. One that failed
-    /// failed because of that; one that got further says so itself.
+    /// failed because of that, unless Git had already ended by itself and its
+    /// reason still stands; one that got further says so itself.
     pub fn cancelled(mut self) -> Self {
+        if self.git_exited {
+            return self;
+        }
         let outcome = match self.outcome {
             MutationReportOutcome::Failed => MutationReportOutcome::Cancelled,
             MutationReportOutcome::Uncertain => MutationReportOutcome::CancelledUncertain,
@@ -1507,20 +1523,37 @@ mod report_tests {
 
     #[test]
     fn a_cancelled_mutation_is_not_reported_as_a_failure() {
-        let commit = failed_commit("half a test run\n").cancelled();
+        let stopped = || {
+            let MutationFailure::Process(mut failure) = exited("", "half a test run\n") else {
+                unreachable!()
+            };
+            failure.kind = crate::process::ProcessFailureKind::Cancelled;
+            failure.message = "operation was cancelled".into();
+            MutationFailure::Process(failure)
+        };
+        let commit = commit_report(Ok(CommitOutcome::NotCreated { failure: stopped() }))
+            .0
+            .unwrap()
+            .cancelled();
         assert!(!commit.is_error());
         assert_eq!(commit.headline_for(None), "Commit cancelled.");
         assert!(commit.cause.is_empty() && commit.output.is_none());
 
-        let push = push_report(Ok(PushOutcome::OutcomeUnknown {
-            failure: exited("", ""),
-        }))
-        .unwrap()
-        .cancelled();
+        let push = push_report(Ok(PushOutcome::OutcomeUnknown { failure: stopped() }))
+            .unwrap()
+            .cancelled();
         assert_eq!(
             push.headline_for(None),
             "Push cancelled, but it may already have reached the remote."
         );
+
+        // Cancelled while the remote was asked what became of a push that
+        // had already failed: why it failed is still what they need.
+        let failed = push_report(Ok(PushOutcome::OutcomeUnknown {
+            failure: exited("", "fatal: the remote end hung up unexpectedly\n"),
+        }))
+        .unwrap();
+        assert_eq!(failed.clone().cancelled(), failed);
     }
 
     #[test]

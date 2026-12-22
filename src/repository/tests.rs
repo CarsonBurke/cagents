@@ -1,7 +1,7 @@
 use super::test_fixture::git::{
     FakeExecutor, exit, fake_service, launched_failure, oid, path, success, unstarted_failure,
 };
-use super::*;
+use super::{service::PushEvidence, *};
 use std::{ffi::OsStr, sync::Mutex};
 
 /// Markers open and close a block at a line's start, in every style and
@@ -2840,6 +2840,13 @@ fn a_push_is_refused_only_when_every_destination_refused_it() {
         refspec,
         Some(&one)
     ));
+    // The connection ended before the remote said what it did.
+    assert!(!push_refused_everywhere(
+        format!("To /a\n!\t{refspec}\t[remote failure] (remote failed to report status)\nDone\n")
+            .as_bytes(),
+        refspec,
+        Some(&one)
+    ));
     // Without the destinations Git pushed to, nothing can be counted.
     assert!(!push_refused_everywhere(&refused("/a"), refspec, None));
 }
@@ -2988,6 +2995,85 @@ fn an_uncertain_push_whose_remote_differs_stays_unknown() {
         .push(&publish_request(), &CancellationToken::new())
         .unwrap();
     assert!(matches!(outcome, PushOutcome::OutcomeUnknown { .. }));
+}
+
+/// What `push` says when Git exits with `code` and the remote is then found
+/// to hold `remote`.
+fn push_that_exits(code: i32, stderr: &[u8], remote: Option<ProcessOutput>) -> PushOutcome {
+    let mut responses = vec![
+        success(b""),
+        success(b""),
+        success(format!("{}\n", oid(4)).as_bytes()),
+        success(format!("{}\n", oid(4)).as_bytes()),
+        success(b"/origin\0"),
+        success(b""),
+        success(b"/origin\n"),
+        Ok(ProcessOutput {
+            stderr: stderr.to_vec(),
+            ..exit(code, b"").unwrap()
+        }),
+    ];
+    if let Some(remote) = remote {
+        responses.extend([
+            success(b"/origin\0"),
+            success(b""),
+            success(b"/origin\n"),
+            Ok(remote),
+        ]);
+    }
+    let count = responses.len();
+    let service = fake_service(responses);
+    let outcome = service
+        .push(&publish_request(), &CancellationToken::new())
+        .unwrap();
+    assert_eq!(service.executor.commands.lock().unwrap().len(), count);
+    outcome
+}
+
+#[test]
+fn a_push_its_hook_refused_is_not_pushed() {
+    let refused = b"error: failed to push some refs to '/origin'\n";
+    let other = success(format!("{}\trefs/heads/feature\n", oid(5)).as_bytes()).unwrap();
+    for remote in [other.clone(), exit(2, b"").unwrap()] {
+        assert!(matches!(
+            push_that_exits(1, refused, Some(remote)),
+            PushOutcome::NotPushed { .. }
+        ));
+    }
+    // The remote didn't say, or Git lost it and it may still be at work.
+    for (code, remote) in [(1, exit(128, b"").unwrap()), (128, other)] {
+        assert!(matches!(
+            push_that_exits(code, refused, Some(remote)),
+            PushOutcome::OutcomeUnknown { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_push_that_never_reached_the_remote_is_not_pushed_and_asks_it_nothing() {
+    for stderr in [
+        b"ssh: connect to host example.invalid port 22: Connection timed out\n\
+          fatal: Could not read from remote repository.\n\n\
+          Please make sure you have the correct access rights\n"
+            .as_slice(),
+        b"fatal: unable to access 'https://example.invalid/a.git/': Could not resolve host\n",
+        b"remote: Repository not found.\n\
+          fatal: repository 'https://example.invalid/a.git/' not found\n",
+    ] {
+        assert!(matches!(
+            push_that_exits(128, stderr, None),
+            PushOutcome::NotPushed { .. }
+        ));
+    }
+    // A `pre-push` hook's own fetch failed, then the push lost its connection.
+    let lost = b"fatal: unable to access 'https://example.invalid/b.git/': timed out\n\
+        fatal: the remote end hung up unexpectedly\n";
+    assert!(!push_never_connected(b"", lost));
+    // The first of two destinations took it.
+    assert!(!push_never_connected(
+        b"To /a\n*\trefs/heads/x:refs/heads/x\t[new branch]\nDone\n",
+        b"fatal: unable to access 'https://example.invalid/b.git/': timed out\n"
+    ));
 }
 
 #[test]
@@ -3306,15 +3392,16 @@ fn push_reconciliation_never_logs_resolved_credentials_or_lookup_stderr() {
             ],
         ] {
             let service = fake_service(responses);
-            assert!(!service.push_destinations_match(
+            let evidence = service.push_evidence(
                 Path::new("/repo"),
                 "origin",
                 &[OsString::from(&endpoint)],
                 &RemoteSideRef::parse("refs/heads/main").unwrap(),
                 &oid(4),
                 None,
-                &CancellationToken::new()
-            ));
+                &CancellationToken::new(),
+            );
+            assert_eq!(evidence, PushEvidence::Unclear);
         }
     });
     assert!(

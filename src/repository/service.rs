@@ -3,6 +3,17 @@ use super::*;
 /// How long a cancelled push may ask its remotes what they hold.
 const CANCELLED_PUSH_CHECK: Duration = Duration::from_secs(3);
 
+/// Whether the destinations of a push hold the commit it sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PushEvidence {
+    /// Every one of them.
+    Held,
+    /// Each was read, and none does.
+    Missing,
+    /// They differ, or one of them could not be read.
+    Unclear,
+}
+
 impl RepositoryService<SystemProcessExecutor> {
     /// Git on this machine. Status reads go through this process's private
     /// index copies once [`PrivateIndexes::enable`] has been called.
@@ -2417,6 +2428,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Capture errors do not prevent Git from returning a definitive result.
         let destinations =
             self.push_destinations(&request.worktree, request.target.remote(), cancellation);
+        // Whether Git finished on its own terms. Stopped, or cut off, it may
+        // have left a remote that is still taking the update.
+        let mut finished = false;
         let failure = match self.run(&command, cancellation) {
             Ok(output) if output.success => {
                 // The refspec names the branch so Git can retain first-publish
@@ -2439,12 +2453,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 });
             }
             Ok(output) => {
-                let rejected =
-                    push_refused_everywhere(&output.stdout, &refspec, destinations.as_deref());
+                // It dies with 128 when it loses the connection.
+                finished = output.exit_code == Some(1);
+                let unsent =
+                    push_refused_everywhere(&output.stdout, &refspec, destinations.as_deref())
+                        || push_never_connected(&output.stdout, &output.stderr);
                 let failure = git_failure(&command, output);
-                if rejected {
-                    // Every destination refused this exact update, so no
-                    // remote ref moved and there is nothing to reconcile.
+                if unsent {
+                    // Every destination refused this exact update or none was
+                    // reached, so no remote ref moved and there is nothing to
+                    // reconcile.
                     return Ok(PushOutcome::NotPushed {
                         failure: failure.into(),
                     });
@@ -2480,7 +2498,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let Some(destinations) = destinations else {
             return Ok(PushOutcome::OutcomeUnknown { failure });
         };
-        if self.push_destinations_match(
+        let evidence = self.push_evidence(
             &request.worktree,
             request.target.remote(),
             &destinations,
@@ -2488,11 +2506,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             &local_oid,
             limit,
             reconciliation,
-        ) {
-            Ok(pushed(local_oid))
-        } else {
-            Ok(PushOutcome::OutcomeUnknown { failure })
-        }
+        );
+        Ok(match evidence {
+            PushEvidence::Held => pushed(local_oid),
+            // Such as a `pre-push` hook's refusal, which Git reports no
+            // status for.
+            PushEvidence::Missing if finished => PushOutcome::NotPushed { failure },
+            PushEvidence::Missing | PushEvidence::Unclear => {
+                PushOutcome::OutcomeUnknown { failure }
+            }
+        })
     }
 
     /// A slash-containing argument can also name a local repository path.
@@ -2528,11 +2551,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// A configured remote may fetch from one URL and push to several others.
-    /// Every push destination must provide the exact ref as evidence. Lookup
-    /// errors remain unknown; their resolved URLs and stderr may contain
-    /// credentials, so they are neither logged nor attached to the outcome.
+    /// Every push destination must provide the exact ref, or its absence, as
+    /// evidence. Lookup errors remain unclear; their resolved URLs and stderr
+    /// may contain credentials, so they are neither logged nor attached to the
+    /// outcome.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_destinations_match(
+    pub(super) fn push_evidence(
         &self,
         worktree: &Path,
         remote: &str,
@@ -2541,35 +2565,51 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         expected: &Oid,
         limit: Option<Duration>,
         cancellation: &CancellationToken,
-    ) -> bool {
+    ) -> PushEvidence {
         let deadline = limit.map(|limit| Instant::now() + limit);
         if self
             .push_destinations(worktree, remote, cancellation)
             .as_deref()
             != Some(captured_destinations)
         {
-            return false;
+            return PushEvidence::Unclear;
         }
         let inherited_count = std::env::var_os("GIT_CONFIG_COUNT");
-        captured_destinations.iter().all(|destination| {
-            let Some(mut command) = self.push_endpoint_command(
+        // Whether `destination` holds the commit, or `None` if it didn't say.
+        let holds = |destination: &OsString| {
+            let mut command = self.push_endpoint_command(
                 worktree,
                 destination,
                 remote_ref,
                 inherited_count.as_deref(),
-            ) else {
-                return false;
-            };
+            )?;
             if let Some(deadline) = deadline {
                 command = command.timeout(deadline.saturating_duration_since(Instant::now()));
             }
-            let Ok(output) = self.executor.execute(&command, cancellation) else {
-                return false;
-            };
-            output.success
-                && matches!(parse_remote_ref_oid(&output.stdout, remote_ref),
-                    Ok(Some(oid)) if oid == *expected)
-        })
+            let output = self.executor.execute(&command, cancellation).ok()?;
+            // `--exit-code` ends with 2 when the remote answered and has no
+            // such ref.
+            if output.exit_code == Some(2) {
+                return Some(false);
+            }
+            if !output.success {
+                return None;
+            }
+            let found = parse_remote_ref_oid(&output.stdout, remote_ref).ok()?;
+            Some(found.as_ref() == Some(expected))
+        };
+        let mut agreed = None;
+        for destination in captured_destinations {
+            match holds(destination) {
+                Some(held) if agreed.is_none_or(|agreed| agreed == held) => agreed = Some(held),
+                _ => return PushEvidence::Unclear,
+            }
+        }
+        match agreed {
+            Some(true) => PushEvidence::Held,
+            Some(false) => PushEvidence::Missing,
+            None => PushEvidence::Unclear,
+        }
     }
 
     pub(super) fn push_endpoint_command(

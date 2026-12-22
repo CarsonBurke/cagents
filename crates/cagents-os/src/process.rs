@@ -722,8 +722,8 @@ impl ProcessFailure {
     }
 
     /// The line of stderr most likely to say why the process failed: Git's
-    /// `fatal:` or `error:`, or else the first that isn't what it says as it
-    /// starts. Fit to be shown: bounded, and without credentials.
+    /// `fatal:` or `error:`, or else the first that says anything of its own.
+    /// Fit to be shown: bounded, and without credentials.
     ///
     /// One line, because a process's stderr is regularly several: `gh`'s
     /// unauthenticated message alone is two sentences, and pasting a paragraph
@@ -734,19 +734,18 @@ impl ProcessFailure {
     /// nothing, the only case in which its exit status is the best there is.
     pub fn stderr_reason(&self) -> Option<String> {
         let mut first = None;
-        let mut opening = None;
+        let mut bare = None;
         for line in output::readable(&self.stderr) {
-            if line.starts_with("fatal:") || line.starts_with("error:") {
+            if output::is_git_progress(&line) || output::is_git_epilogue(&line) {
+                bare.get_or_insert(line);
+            } else if line.starts_with("fatal:") || line.starts_with("error:") {
                 first = Some(line);
                 break;
-            }
-            if output::is_git_progress(&line) {
-                opening.get_or_insert(line);
             } else {
                 first.get_or_insert(line);
             }
         }
-        let line = first.or(opening)?;
+        let line = first.or(bare)?;
         Some(output::bounded(
             line.trim_start().to_owned(),
             FAILURE_DETAIL_LIMIT,
@@ -1353,6 +1352,29 @@ mod tests {
         assert_eq!(
             worktree("").to_string(),
             "git: Preparing worktree (new branch 'n')"
+        );
+        // SSH says why, and Git only that it was SSH.
+        let ssh = |said: &str| ProcessFailure {
+            stderr: format!(
+                "{said}fatal: Could not read from remote repository.\n\n\
+                 Please make sure you have the correct access rights\n\
+                 and the repository exists.\n"
+            )
+            .into_bytes(),
+            ..failure.clone()
+        };
+        assert_eq!(
+            ssh("ssh: connect to host example.invalid port 22: Connection refused\r\n")
+                .reported_detail(),
+            "ssh: connect to host example.invalid port 22: Connection refused"
+        );
+        assert_eq!(
+            ssh("fatal: '/w/n' does not appear to be a git repository\n").reported_detail(),
+            "fatal: '/w/n' does not appear to be a git repository"
+        );
+        assert_eq!(
+            ssh("").reported_detail(),
+            "fatal: Could not read from remote repository."
         );
         assert_eq!(failure.stderr_excerpt(10), "fatal: una");
         // Every other kind is this program's to describe.
