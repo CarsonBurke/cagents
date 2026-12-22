@@ -7,6 +7,7 @@
 //! decides how a phone sees it.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,6 +20,7 @@ use cagents::{
     agent_execution::{State, directory},
     chat::{
         self,
+        claude_login::ClaudeLogin,
         command_reading::{self, Reading},
         edit_preview,
         step_title::{self, Tally},
@@ -270,6 +272,24 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .then(|| fast_mode(snapshot.fast_mode.as_ref())),
         finished: finished(snapshot, TurnOutcome::of(snapshot)),
     }
+}
+
+/// A conversation's failure as the phone says it. A phone can't sign in to an
+/// account, so a rejected Claude login names where to, in place of the
+/// provider's terminal commands.
+fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+    let login = (provider == Provider::Claude)
+        .then(|| ClaudeLogin::parse(message))
+        .flatten();
+    let Some(login) = login else {
+        return Cow::Borrowed(message);
+    };
+    let action = if login.renewed_by_sign_in() {
+        "Sign in to the account on your computer to continue."
+    } else {
+        login.action()
+    };
+    Cow::Owned(format!("{}. {action}", login.summary()))
 }
 
 /// How a settled conversation's last turn ended, `outcome` as kept since
@@ -841,6 +861,9 @@ impl Mirror {
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
+        if let Some(message) = snapshot.error.as_deref() {
+            state.error = Some(failure_text(self.provider, message).into_owned());
+        }
         self.ended = snapshot.finished_at.map(|at| match self.ended {
             Some((held, outcome)) if held == at => (at, outcome.since(snapshot)),
             _ => (at, TurnOutcome::of(snapshot)),
