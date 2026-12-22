@@ -3662,6 +3662,31 @@ impl State {
         id
     }
 
+    /// Links an account that new work in `repository` starts on.
+    pub(super) fn link_project_default_fixture(
+        &mut self,
+        provider: Provider,
+        repository: &Path,
+        home: &Path,
+    ) -> AccountId {
+        let key = uuid::Uuid::new_v4();
+        let mut registry = self.registry.clone();
+        registry
+            .link(
+                provider,
+                key,
+                home.to_path_buf(),
+                None,
+                self.homes.as_ref(),
+                1,
+            )
+            .expect("a fixture account is new");
+        let linked = Account::linked(provider, key, home.to_path_buf());
+        registry.set_project_default(repository, &linked);
+        self.set_registry(registry);
+        linked.id()
+    }
+
     /// Changes only the synthetic in-memory registry; never writes a Store.
     pub(super) fn set_fixture_label(&mut self, id: &AccountId, label: Option<&str>) {
         let account = self

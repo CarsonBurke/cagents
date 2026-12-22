@@ -39,6 +39,11 @@ impl Calendar {
         self.now
     }
 
+    /// The zone this calendar reads times in.
+    pub fn zone(&self) -> &TimeZone {
+        &self.zone
+    }
+
     /// `at` on this calendar: today, tomorrow and yesterday by name, a day in
     /// the coming week by its weekday, and any other day by its date, with the
     /// year only when it is not the current one.
