@@ -996,13 +996,18 @@ mod tests {
         );
         drop(app.open_asked(asked));
         let card = app.workspace.focused().unwrap();
-        let Some(CardRuntime::Chat(chat)) = app.cards.get(&card) else {
+        assert!(matches!(
+            app.cards.get(&card),
+            Some(CardRuntime::Chat(chat)) if chat.is_draft()
+        ));
+        let saved = app.persistent_workspace();
+        let state = saved.cards.iter().find(|state| state.id == card).unwrap();
+        let crate::model::CardKind::Chat(session) = &state.kind else {
             panic!("a chat");
         };
-        assert!(chat.is_draft());
-        assert_eq!(chat.session.cwd, folder.path());
+        assert_eq!(session.launch.cwd, folder.path());
         assert_eq!(
-            chat.composer.text().trim_end(),
+            saved.chat_drafts[&card].trim_end(),
             "- https://github.com/me/app/pull/7"
         );
         assert!(

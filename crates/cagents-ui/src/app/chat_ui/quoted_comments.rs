@@ -239,7 +239,7 @@ mod tests {
     fn comments_are_given_once_the_conversation_shows_them() {
         let project = tempfile::tempdir().unwrap();
         let (mut app, card) = asking(project.path());
-        assert_eq!(chat_runtime(&app, card).session.cwd, project.path());
+        assert_eq!(chat_runtime(&app, card).session.launch.cwd, project.path());
         write(&mut app, card, "Fix these.");
         let message = chat_runtime(&app, card).composer.text();
         assert!(message.starts_with("- https://github.com/me/app/pull/7\n"));

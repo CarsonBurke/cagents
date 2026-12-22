@@ -930,7 +930,13 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center),
         );
         let refusal = state.asked().err();
-        let ask = ui_controls::button::primary("Ask an agent")
+        // What a filter hides is left out, which the button says too.
+        let label = if hidden == 0 || listed == 0 {
+            "Ask an agent".to_owned()
+        } else {
+            format!("Ask an agent about {listed}")
+        };
+        let ask = ui_controls::button::primary(label)
             .compact()
             .on_press_maybe(
                 self.gated(Action::AskAgent)
