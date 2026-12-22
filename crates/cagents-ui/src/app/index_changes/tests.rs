@@ -133,6 +133,64 @@ fn one_refused_file_does_not_take_the_others_clicked_with_it() {
 }
 
 #[test]
+fn an_amend_keeps_to_the_commit_its_message_was_written_for() {
+    let (mut app, key) = panel();
+    let (first, second) = ("1".repeat(40), "2".repeat(40));
+    let head = |app: &mut Cagents, head: &str| {
+        app.sidebar_model.source_control.as_mut().unwrap().head_oid = Some(head.into());
+        drop(app.load_amended_message(&key));
+    };
+    head(&mut app, &first);
+    drop(app.update(Message::Sidebar(SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    })));
+    // The answer arrives while a dialog is open.
+    app.device_ui.open = true;
+    assert!(app.modal_is_open());
+    drop(
+        app.update(Message::Sidebar(SidebarAction::AmendedMessageRead {
+            key: key.clone(),
+            head: first.clone(),
+            message: Some("First".into()),
+        })),
+    );
+    app.device_ui.open = false;
+    assert_eq!(app.sidebar_state.commit_message_for(&key), "First");
+    drop(
+        app.update(Message::Sidebar(SidebarAction::CommitMessageChanged {
+            key: key.clone(),
+            message: "First, better".into(),
+        })),
+    );
+
+    head(&mut app, &second);
+    assert_eq!(app.commit_to_amend(&key).unwrap().as_str(), first);
+}
+
+#[test]
+fn a_question_about_conflict_markers_lets_the_waiting_clicks_run() {
+    let (mut app, key) = panel();
+    click(&mut app, &key, "conflicted", true);
+    click(&mut app, &key, "b", true);
+    let operation = app.source_control_mutations[&key.canonical_path].id;
+    drop(app.update(Message::StageNeedsConfirmation {
+        key: key.clone(),
+        operation,
+        selection: selection("conflicted"),
+        paths: vec![RepoPath::parse("conflicted").unwrap()],
+    }));
+    assert!(app.sidebar_state.pending_git_confirmation().is_some());
+    assert_ne!(
+        app.source_control_mutations[&key.canonical_path].id, operation,
+        "`b` is being staged"
+    );
+    assert!(waiting(&app, &key).is_empty());
+    settle(&mut app, &key, None);
+    assert!(app.source_control_mutations.is_empty());
+}
+
+#[test]
 fn a_push_keeps_stage_clicks_and_a_commit_refuses_them() {
     let (mut app, key) = panel();
     let push = app.begin_mutation(&key, MutationKind::Push, None).unwrap();

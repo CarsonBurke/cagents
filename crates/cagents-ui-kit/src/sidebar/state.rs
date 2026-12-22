@@ -1753,7 +1753,7 @@ impl SidebarState {
         if source.operation.is_some() {
             // Read for an amend, which isn't on offer now. The next commit is
             // the operation's.
-            self.drop_amended_message(&source.key);
+            self.release_amended_message(&source.key);
         }
         let prepared = source
             .operation
@@ -1781,10 +1781,12 @@ impl SidebarState {
 
     /// The commit whose message the draft for `source` now needs, once per
     /// commit: Amend is ticked and nothing was typed. A message taken from an
-    /// earlier commit, and not edited since, makes way for the new one's.
+    /// earlier commit, and not edited since, makes way for the new one's. One
+    /// the user wrote stays that earlier commit's; see
+    /// [`Self::amends_another_commit`].
     pub fn wants_amended_message(&mut self, source: &SourceControlModel) -> Option<String> {
         if source.operation.is_some() {
-            self.drop_amended_message(&source.key);
+            self.release_amended_message(&source.key);
             return None;
         }
         // The draft being committed is settled first. A read that sees the
@@ -1794,23 +1796,48 @@ impl SidebarState {
         if !draft.amend || source.mutation == Some(MutationKind::Commit) {
             return None;
         }
-        if draft
-            .amended
-            .as_ref()
-            .is_some_and(|amended| amended.head == head)
-        {
-            return None;
+        if let Some(amended) = &draft.amended {
+            let written = !draft.message.is_empty() && amended.revision != Some(draft.revision);
+            if written || amended.head == head && !amended.unread {
+                return None;
+            }
         }
         self.drop_amended_message(&source.key);
         let draft = self.commit_draft_mut_for(&source.key);
-        if !draft.message.is_empty() {
-            return None;
-        }
-        draft.amended = Some(AmendedMessage {
+        draft.amended = Some(AmendedCommit {
             head: head.to_owned(),
             revision: None,
+            unread: false,
         });
-        Some(head.to_owned())
+        draft.message.is_empty().then(|| head.to_owned())
+    }
+
+    /// The commit the draft for `key` was written to amend.
+    pub fn amended_commit(&self, key: &ActiveWorktreeKey) -> Option<&str> {
+        let draft = self.commit_draft_for(key);
+        let amended = draft.amended.as_ref().filter(|_| draft.amend)?;
+        Some(&amended.head)
+    }
+
+    /// Whether the message in the box was written to amend a commit that is
+    /// no longer the last one.
+    pub(super) fn amends_another_commit(&self, source: &SourceControlModel) -> bool {
+        source.operation.is_none()
+            && source.mutation != Some(MutationKind::Commit)
+            && self
+                .amended_commit(&source.key)
+                .is_some_and(|amended| source.head_oid.as_deref() != Some(amended))
+    }
+
+    /// Lets go of the last commit when its message isn't the user's own, for
+    /// the message of the operation in progress.
+    fn release_amended_message(&mut self, key: &ActiveWorktreeKey) {
+        let draft = self.commit_draft_for(key);
+        if draft.amended.as_ref().is_some_and(|amended| {
+            draft.message.is_empty() || amended.revision == Some(draft.revision)
+        }) {
+            self.drop_amended_message(key);
+        }
     }
 
     /// Clears a message that was read from the last commit and is still as
@@ -2227,13 +2254,18 @@ impl SidebarState {
                     Some(message) if wanted => {
                         self.fill_commit_draft_for(key, message);
                         let draft = self.commit_draft_mut_for(key);
-                        draft.amended = Some(AmendedMessage {
+                        draft.amended = Some(AmendedCommit {
                             head: head.clone(),
                             revision: Some(draft.revision),
+                            unread: false,
                         });
                     }
                     // The next read of the worktree asks for it again.
-                    None if wanted => self.commit_draft_mut_for(key).amended = None,
+                    None if wanted => {
+                        if let Some(amended) = &mut self.commit_draft_mut_for(key).amended {
+                            amended.unread = true;
+                        }
+                    }
                     _ => {}
                 }
             }

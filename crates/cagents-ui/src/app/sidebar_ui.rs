@@ -960,12 +960,7 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     message,
                 };
-                // An agent may have committed since the panel last read.
-                let amends = self
-                    .source_control_model(&key)
-                    .filter(|_| amend)
-                    .and_then(|source| source.head_oid.as_deref())
-                    .and_then(|head| crate::repository::Oid::parse_object(head).ok());
+                let amends = self.commit_to_amend(&key).filter(|_| amend);
                 self.mutation_task(
                     key,
                     operation,

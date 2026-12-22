@@ -3288,6 +3288,7 @@ fn changes_footer<'a>(
     // Git refuses to amend in the middle of a merge, cherry-pick or rebase,
     // so a ticked Amend waits until the operation is over.
     let amending = draft.amend && source.operation.is_none();
+    let amends_another = amending && state.amends_another_commit(source);
     let continuing = source.commits_by_continuing();
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
@@ -3298,7 +3299,7 @@ fn changes_footer<'a>(
         && (if continuing {
             source.conflict_count() == 0 && !source.has_unstaged_changes()
         } else if amending {
-            source.head_oid.is_some() && source.conflict_count() == 0
+            source.head_oid.is_some() && source.conflict_count() == 0 && !amends_another
         } else {
             source.has_commit_content()
         });
@@ -3459,6 +3460,8 @@ fn changes_footer<'a>(
             Some(OperationKind::Revert) => "Commit to conclude the revert",
             _ => "Commit to conclude the merge",
         }
+    } else if amends_another {
+        "The last commit has changed"
     } else if !can_commit && amending && source.head_oid.is_none() {
         "No commit to amend"
     } else {
@@ -3489,14 +3492,21 @@ fn changes_footer<'a>(
     if has_subject {
         column = column.push(commit_input);
     }
-    if amending && source.head_is_pushed() {
+    let warning = if amends_another {
+        Some(
+            "The last commit has changed since you began this message. To amend the new one, untick Amend and tick it again.",
+        )
+    } else {
+        (amending && source.head_is_pushed()).then_some(
+            "The last commit is already pushed. After amending it, a normal push will be refused.",
+        )
+    };
+    if let Some(warning) = warning {
         column = column.push(
-            design::caption(
-                "The last commit is already pushed. After amending it, a normal push will be refused.",
-            )
-            .class(theme::Text::Custom(design::warning_text))
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .width(Length::Fill),
+            design::caption(warning)
+                .class(theme::Text::Custom(design::warning_text))
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill),
         );
     }
     // Amending needs a commit; an unborn branch has none to offer, and Git

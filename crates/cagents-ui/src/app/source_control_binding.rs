@@ -735,6 +735,19 @@ impl Cagents {
         })
     }
 
+    /// The commit the draft for `key` amends. An agent may have made another
+    /// since, which the message wasn't written for.
+    pub(super) fn commit_to_amend(
+        &self,
+        key: &ActiveWorktreeKey,
+    ) -> Option<crate::repository::Oid> {
+        let head = self.sidebar_state.amended_commit(key).or_else(|| {
+            self.source_control_model(key)
+                .and_then(|source| source.head_oid.as_deref())
+        })?;
+        crate::repository::Oid::parse_object(head).ok()
+    }
+
     /// Reads the last commit's message for a draft that is to amend it and
     /// has none of its own.
     pub(super) fn load_amended_message(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
@@ -752,28 +765,18 @@ impl Cagents {
             return Task::none();
         };
         let key = key.clone();
-        let request = RepositoryRequest::CommitMessage {
-            worktree: key.canonical_path.clone(),
-            oid,
-        };
+        let worktree = key.canonical_path.clone();
         cosmic::task::future(async move {
-            let read = tokio::task::spawn_blocking(move || {
-                cagents_source_control::answer_repository(request, &CancellationToken::default())?
-                    .into_commit_message()
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
-            let message = match read {
-                Ok(message) => Some(message.trim_end().to_owned()),
-                // Asking such a device again would not help. The box stays
-                // empty, for the user to write in.
-                Err(error) if crate::repository::predates_request(&error) => Some(String::new()),
-                Err(error) => {
+            let read = tokio::task::spawn_blocking(move || read_commit_message(worktree, oid))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let message = read
+                .map(|message| message.trim_end().to_owned())
+                .inspect_err(|error| {
                     tracing::warn!(%error, "could not read the message of the commit to amend");
-                    None
-                }
-            };
+                })
+                .ok();
             Message::Sidebar(SidebarAction::AmendedMessageRead { key, head, message })
         })
     }
@@ -1023,6 +1026,29 @@ impl Cagents {
         });
         Task::batch([run, slow])
     }
+}
+
+/// The message of the commit at `oid`, as far as a device that predates being
+/// asked for it can tell: its history joins the lines of a wrapped subject.
+fn read_commit_message(worktree: PathBuf, oid: crate::repository::Oid) -> Result<String, String> {
+    let ask =
+        |request| cagents_source_control::answer_repository(request, &CancellationToken::default());
+    match ask(RepositoryRequest::CommitMessage {
+        worktree: worktree.clone(),
+        oid: oid.clone(),
+    }) {
+        Err(error) if crate::repository::predates_request(&error) => {}
+        reply => return reply?.into_commit_message(),
+    }
+    let commits = ask(RepositoryRequest::History(HistoryRequest {
+        worktree,
+        revision: HistoryRevision::Object { oid },
+        page: 0,
+        path: None,
+    }))?
+    .into_history()?;
+    let commit = commits.into_iter().next().ok_or("the commit is gone")?;
+    Ok(format!("{}\n\n{}", commit.subject, commit.body))
 }
 
 /// Shows `running` in one panel's `source`.

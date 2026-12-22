@@ -3007,18 +3007,21 @@ struct CommitDraft {
     /// draft adopted it, with the revision it was adopted at. A draft still
     /// at that revision is Git's text rather than the user's.
     adopted: Option<(String, u64)>,
-    /// The last commit's message, read for this draft to amend it.
-    amended: Option<AmendedMessage>,
+    /// What this draft amends, while Amend is ticked.
+    amended: Option<AmendedCommit>,
 }
 
-/// The message of the commit an amending draft replaces.
+/// The commit an amending draft replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AmendedMessage {
-    /// The commit it was asked of.
+struct AmendedCommit {
+    /// The last commit when the draft was begun for it. A message written for
+    /// this one must not end up on another.
     head: String,
-    /// The revision the draft took it at: a draft still there holds Git's
-    /// text rather than the user's. `None` until the message has been read.
+    /// The revision the draft took this commit's own message at: a draft
+    /// still there holds Git's text rather than the user's.
     revision: Option<u64>,
+    /// Its message couldn't be read, and is worth asking for again.
+    unread: bool,
 }
 
 /// The exact ordered roots the projection owns, borrowed on a cache hit.

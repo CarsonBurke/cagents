@@ -942,8 +942,8 @@ pub struct MutationReport {
     pub output: Option<String>,
     /// Git ended by itself, so cancelling afterwards didn't cause this.
     git_exited: bool,
-    /// Git was asked to do several things at once and did none, perhaps
-    /// because of only one of them.
+    /// Git turned the request down, perhaps because of only one of the paths
+    /// it named.
     pub refused: bool,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
@@ -1416,16 +1416,9 @@ pub fn mutation_report(
                 MutationFailure::Path { path, .. } => (vec![path.clone()], false),
                 _ => (Vec::new(), false),
             };
-            let refused = match &failure {
-                MutationFailure::Rejected { .. } | MutationFailure::Path { .. } => true,
-                MutationFailure::Process(failure) => {
-                    failure.kind == crate::process::ProcessFailureKind::Exit
-                }
-                _ => false,
-            };
             Some(MutationReport {
                 paths,
-                refused,
+                refused: refused_by_git(&failure),
                 conflict_markers,
                 ..MutationReport::new(
                     operation,
@@ -1434,16 +1427,32 @@ pub fn mutation_report(
                 )
             })
         }
-        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport::new(
-            operation,
-            MutationReportOutcome::Uncertain,
-            Cause::of(&failure),
-        )),
+        Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
+            // As `git add` does for a sparse checkout.
+            refused: refused_by_git(&failure),
+            ..MutationReport::new(
+                operation,
+                MutationReportOutcome::Uncertain,
+                Cause::of(&failure),
+            )
+        }),
         Err(error) => Some(MutationReport::new(
             operation,
             MutationReportOutcome::Failed,
             Cause::said(error),
         )),
+    }
+}
+
+/// Whether Git, or a check made for it, looked at the request and said no.
+fn refused_by_git(failure: &crate::repository::MutationFailure) -> bool {
+    use crate::repository::MutationFailure;
+    match failure {
+        MutationFailure::Rejected { .. } | MutationFailure::Path { .. } => true,
+        MutationFailure::Process(failure) => {
+            failure.kind == crate::process::ProcessFailureKind::Exit
+        }
+        _ => false,
     }
 }
 

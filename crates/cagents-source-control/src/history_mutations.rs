@@ -294,7 +294,8 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if amend && amends.is_some() && amends != before.as_ref() {
             return Ok(CommitOutcome::NotCreated {
                 failure: MutationFailure::Rejected {
-                    reason: "The branch has a different last commit now, so it wasn’t amended. Check its message, then try again.".into(),
+                    reason: "The branch has a different last commit now, so nothing was amended."
+                        .into(),
                 },
             });
         }
