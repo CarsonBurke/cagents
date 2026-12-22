@@ -1769,7 +1769,7 @@ mod tests {
                     given: Some(Given {
                         revision: 0,
                         at_unix_ms: 4_000,
-                        session: Some(crate::model::TerminalId(id)),
+                        session: Some(id.into()),
                     }),
                 },
             ],

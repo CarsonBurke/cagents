@@ -16,7 +16,6 @@ use crate::{
     },
     control::{ControlClient, ControlError},
     host::candidates::tests::{close_shell, fixture, hosted_shell},
-    model::TerminalId,
     terminal_ipc::ProtocolErrorCode,
 };
 
@@ -396,7 +395,7 @@ fn a_given_comment_waits_again_only_once_it_says_something_new() {
             .collect();
         let request = ItemRequest::Give {
             comments,
-            session: Some(TerminalId(Uuid::from_u128(session))),
+            session: Some(Uuid::from_u128(session).into()),
         };
         let answer = desk
             .candidates()
@@ -407,7 +406,10 @@ fn a_given_comment_waits_again_only_once_it_says_something_new() {
         let comments = desk.record(&item).comments;
         let comment = comments.into_iter().find(|it| it.id == id).unwrap();
         let to = comment.given.and_then(|given| given.session);
-        (to.map(|session| session.0.as_u128()), comment.waits())
+        (
+            to.map(|session| Uuid::from(session).as_u128()),
+            comment.waits(),
+        )
     };
     let reword = |id, revision, text: &str| {
         desk.ask(ItemRequest::Reword {

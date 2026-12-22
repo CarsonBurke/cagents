@@ -434,7 +434,7 @@ mod tests {
             (
                 ItemRequest::Give {
                     comments: vec![GivenComment { id, revision: 0 }],
-                    session: Some(TerminalId(id)),
+                    session: Some(id.into()),
                 },
                 serde_json::json!({"give": {
                     "comments": [{"id": id_json, "revision": 0}],
