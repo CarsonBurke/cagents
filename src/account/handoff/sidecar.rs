@@ -6,10 +6,11 @@ use super::{STAGED_PREFIX, Temporary, open_directory, open_transcript, prepare_c
 use crate::fs_safety::{self, FileRevision, ResolveError};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Seek},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// How much of two files is compared at a time.
@@ -20,14 +21,30 @@ const COMPARED: u64 = 64 * 1024;
 pub(super) struct Sidecar {
     source: PathBuf,
     destination: PathBuf,
-    copies: BTreeMap<PathBuf, Copied>,
+    files: BTreeMap<PathBuf, Compared>,
+}
+
+/// A file, and the one in its place on the alternate account, as they were
+/// when they were compared, which tells whether either changed since.
+struct Compared {
+    original: Revision,
+    place: Option<Revision>,
+    /// The copy to publish, unless the file already there stays.
+    copy: Option<Copied>,
+}
+
+type Revision = (FileRevision, u64);
+
+fn revision(metadata: &fs::Metadata) -> Revision {
+    (FileRevision::from_metadata(metadata), metadata.len())
 }
 
 struct Copied {
     temporary: Temporary,
-    /// The file when it was copied, which tells whether it changed since.
-    original: (FileRevision, u64),
     modified: SystemTime,
+    /// The name for the file it replaces, where that has something this one
+    /// lacks.
+    sets_aside: Option<OsString>,
 }
 
 impl Copied {
@@ -44,24 +61,32 @@ impl Sidecar {
         let mut sidecar = Self {
             source: transcript.with_extension(""),
             destination: destination.with_extension(""),
-            copies: BTreeMap::new(),
+            files: BTreeMap::new(),
         };
         sidecar.update()?;
         Ok(sidecar)
     }
 
     /// Publishes the files as the closed conversation left them. They replace
-    /// older ones that an earlier stay left on that account.
+    /// older ones that an earlier stay left on that account; a transcript with
+    /// something the new one lacks is kept beside it.
     pub(super) fn publish(mut self) -> io::Result<()> {
         self.update()?;
         let mut directories = BTreeSet::new();
-        for (file, copied) in &self.copies {
+        for (file, copied) in self.copies() {
             let parent = copied.temporary.parent()?;
             // A reopened conversation shows the subagents that worked last, and
             // the next switch tells by it what this one copied. Until now the
             // copy's own age told the sweep that it isn't abandoned.
             copied.open(&parent)?.set_modified(copied.modified)?;
             let name = file.file_name().expect("a listed file has a name");
+            if let Some(aside) = &copied.sets_aside {
+                match fs_safety::rename_new_within(&parent, name, aside) {
+                    // Kept already, under a name made of when it was written.
+                    Err(error) if error.is_already_exists() => {}
+                    result => result.map_err(io::Error::other)?,
+                }
+            }
             fs_safety::rename_within(&parent, copied.temporary.name(), name)
                 .map_err(io::Error::other)?;
             directories.extend(
@@ -85,9 +110,16 @@ impl Sidecar {
         Ok(())
     }
 
-    /// Copies each file that is new or has changed since it was copied, unless
-    /// the alternate account has it already, or a newer one. A file this user
-    /// may not read stays behind: the conversation goes on without it.
+    fn copies(&self) -> impl Iterator<Item = (&PathBuf, &Copied)> {
+        self.files
+            .iter()
+            .filter_map(|(file, compared)| Some((file, compared.copy.as_ref()?)))
+    }
+
+    /// Compares each file that is new here, or changed on either account since
+    /// it was compared, and copies it unless the one already there stays. A
+    /// file this user may not read stays behind: the conversation goes on
+    /// without it.
     fn update(&mut self) -> io::Result<()> {
         let source = match open_directory(&self.source) {
             Ok(source) => source,
@@ -100,12 +132,12 @@ impl Sidecar {
                     error
                 };
                 stay_behind(&self.source, error)?;
-                self.copies.clear();
+                self.files.clear();
                 return Ok(());
             }
         };
         let files = files(source.path())?;
-        self.copies.retain(|file, _| files.contains(file));
+        self.files.retain(|file, _| files.contains(file));
         let mut copied = Vec::new();
         for file in files {
             let opened = fs_safety::open_beneath(&source, &file);
@@ -123,44 +155,64 @@ impl Sidecar {
                         };
                         stay_behind(&self.source.join(&file), io::Error::new(kind, error))?;
                     }
-                    self.copies.remove(&file);
+                    self.files.remove(&file);
                     continue;
                 }
             };
             let metadata = original.metadata()?;
-            let state = (FileRevision::from_metadata(&metadata), metadata.len());
+            let state = revision(&metadata);
+            let place = self.destination.join(&file);
+            let there = placed(&place)?;
+            let taken = there.as_ref().map(revision);
             if self
-                .copies
+                .files
                 .get(&file)
-                .is_some_and(|copied| copied.original == state)
+                .is_some_and(|compared| compared.original == state && compared.place == taken)
             {
                 continue;
             }
-            self.copies.remove(&file);
-            let place = self.destination.join(&file);
-            if is_current(&place, &mut original, &metadata)? {
-                continue;
-            }
+            self.files.remove(&file);
+            let sets_aside = match there {
+                None => None,
+                Some(there) => match judge(&place, &there, &mut original, &metadata)? {
+                    Judgement::Stays => {
+                        self.files.insert(
+                            file,
+                            Compared {
+                                original: state,
+                                place: taken,
+                                copy: None,
+                            },
+                        );
+                        continue;
+                    }
+                    Judgement::Replaced => None,
+                    Judgement::SetAside => Some(aside(&place, &there)?),
+                },
+            };
             original.rewind()?;
             let (temporary, _, mut copy) = prepare_copy(&place, false)?;
             // On Linux this shares the blocks where the file system can.
             io::copy(&mut original, &mut copy)?;
             copied.push(file.clone());
-            self.copies.insert(
+            self.files.insert(
                 file,
-                Copied {
-                    temporary,
+                Compared {
                     original: state,
-                    modified: metadata.modified()?,
+                    place: taken,
+                    copy: Some(Copied {
+                        temporary,
+                        modified: metadata.modified()?,
+                        sets_aside,
+                    }),
                 },
             );
         }
         self.sweepable(&copied)?;
         // Once all are written: the first sync then writes most of what the
         // others would each have waited for.
-        for file in copied {
-            let copied = &self.copies[&file];
-            copied.open(&copied.temporary.parent()?)?.sync_all()?;
+        for (_, copy) in self.copies().filter(|(file, _)| copied.contains(file)) {
+            copy.open(&copy.temporary.parent()?)?.sync_all()?;
         }
         Ok(())
     }
@@ -193,48 +245,94 @@ fn stay_behind(path: &Path, error: io::Error) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `place` already holds what the alternate account needs of
-/// `original`. A copy keeps the time its original was written, so one of the
-/// same time and length is that copy. A newer file has to hold everything the
-/// original does: it is the older one where it was left here while its newer
-/// version stayed on the other account.
-fn is_current(place: &Path, original: &mut fs::File, metadata: &fs::Metadata) -> io::Result<bool> {
-    let Ok(mut kept) = open_transcript(place) else {
-        return Ok(false);
+/// The file in `place`. Whatever else is there gives way to the copy.
+fn placed(place: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(place) {
+        Ok(entry) => Ok(entry.is_file().then_some(entry)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// What becomes of the file already in a copy's place.
+#[derive(Debug, PartialEq, Eq)]
+enum Judgement {
+    Stays,
+    Replaced,
+    SetAside,
+}
+
+/// What becomes of `there`, the file in `place`, now that `original` moves to
+/// that account. A copy keeps the time its original was written, so one of the
+/// same time and length is that copy. Otherwise the one that holds all of the
+/// other goes on: either can be the newer one and yet hold less, because it
+/// was copied or restored to its account, or because it was left there while
+/// the conversation went on under the other.
+fn judge(
+    place: &Path,
+    there: &fs::Metadata,
+    original: &mut fs::File,
+    metadata: &fs::Metadata,
+) -> io::Result<Judgement> {
+    let (written, source) = (there.modified()?, metadata.modified()?);
+    if written == source && there.len() == metadata.len() {
+        return Ok(Judgement::Stays);
+    }
+    let newer = written > source;
+    // Claude only adds to a transcript. It writes other files anew, so of
+    // those an older one is out of date whatever it holds.
+    let transcript = place.extension() == Some(OsStr::new("jsonl"));
+    if !newer && !transcript {
+        return Ok(Judgement::Replaced);
+    }
+    let contents = match open_transcript(place) {
+        Ok(mut kept) => compare(&mut kept, original)?,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Contents::Differ,
+        Err(error) => return Err(error),
     };
-    let entry = kept.metadata()?;
-    if !entry.is_file() {
-        return Ok(false);
-    }
-    let (written, source) = (entry.modified()?, metadata.modified()?);
-    if written <= source {
-        return Ok(written == source && entry.len() == metadata.len());
-    }
-    // An account's files can also be newer because they were copied or
-    // restored there, and then not whole.
-    Ok(match compare(&mut kept, original)? {
-        Compared::Holds => true,
-        Compared::Lacks => false,
+    Ok(match contents {
+        Contents::Whole => Judgement::Stays,
+        Contents::Beginning => Judgement::Replaced,
         // Each account has something the other doesn't. What Claude wrote
-        // last stays, and the older file is still where it was.
-        Compared::Differs => {
-            tracing::warn!(path = %place.display(), "A file beside a moved conversation differs from the newer one already there, which stays");
-            true
+        // last goes on, and the older file is kept where it is.
+        Contents::Differ => {
+            tracing::warn!(path = %place.display(), stays = newer, "A file beside a moved conversation differs from the one already there; the newer one is used and both are kept");
+            if newer {
+                Judgement::Stays
+            } else {
+                Judgement::SetAside
+            }
         }
     })
 }
 
-/// What `kept` is to `original`.
-#[derive(Debug, PartialEq, Eq)]
-enum Compared {
-    /// All of it, or more.
-    Holds,
-    /// Only its beginning.
-    Lacks,
-    Differs,
+/// The name `there`, the file in `place`, is kept under. Claude looks for a
+/// transcript by its whole name, so it doesn't take this one for another
+/// subagent's.
+fn aside(place: &Path, there: &fs::Metadata) -> io::Result<OsString> {
+    let written = there
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut name = place
+        .file_name()
+        .expect("a listed file has a name")
+        .to_owned();
+    name.push(format!(".replaced-{}", written.as_nanos()));
+    Ok(name)
 }
 
-fn compare(kept: &mut fs::File, original: &mut fs::File) -> io::Result<Compared> {
+/// What the file already there has of the one that moves.
+#[derive(Debug, PartialEq, Eq)]
+enum Contents {
+    /// All of it, or more.
+    Whole,
+    /// Only its beginning.
+    Beginning,
+    Differ,
+}
+
+fn compare(kept: &mut fs::File, original: &mut fs::File) -> io::Result<Contents> {
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     loop {
         ours.clear();
@@ -243,13 +341,13 @@ fn compare(kept: &mut fs::File, original: &mut fs::File) -> io::Result<Compared>
         original.by_ref().take(COMPARED).read_to_end(&mut theirs)?;
         let shared = ours.len().min(theirs.len());
         if ours[..shared] != theirs[..shared] {
-            return Ok(Compared::Differs);
+            return Ok(Contents::Differ);
         }
         if ours.len() < theirs.len() {
-            return Ok(Compared::Lacks);
+            return Ok(Contents::Beginning);
         }
         if theirs.len() < ours.len() || theirs.is_empty() {
-            return Ok(Compared::Holds);
+            return Ok(Contents::Whole);
         }
     }
 }
@@ -463,7 +561,8 @@ mod tests {
         }
 
         accounts.write(&accounts.transcript, "subagents/agent-b2.jsonl", "new\n");
-        let copied: Vec<_> = accounts.stage().copies.into_keys().collect();
+        let staged = accounts.stage();
+        let copied: Vec<_> = staged.copies().map(|(file, _)| file).collect();
         assert_eq!(
             copied,
             [Path::new("subagents/agent-b2.jsonl")],
@@ -504,18 +603,74 @@ mod tests {
         );
     }
 
-    /// Both accounts went on with it. The move doesn't stop for that, and
-    /// loses neither.
+    /// Both accounts went on with it. A move doesn't stop for that, and none
+    /// loses either, however often the conversation changes accounts.
     #[test]
-    fn a_newer_file_that_differs_stays_and_the_other_is_kept() {
+    fn a_transcript_both_accounts_went_on_with_loses_neither_there_nor_back() {
         let accounts = Accounts::new();
         let file = "subagents/agent-a1.jsonl";
         let age = Duration::from_secs(3600);
         let original = accounts.write_earlier(&accounts.transcript, file, "one\ntwo\n", age);
         accounts.write(&accounts.destination, file, "one\nother\n");
+        let written = fs::metadata(&original).unwrap().modified().unwrap();
+        let written = written.duration_since(UNIX_EPOCH).unwrap().as_nanos();
         accounts.stage().publish().unwrap();
         assert_eq!(accounts.moved(), contents(&[(file, "one\nother\n")]));
-        assert_eq!(fs::read_to_string(original).unwrap(), "one\ntwo\n");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "one\ntwo\n");
+
+        let back = Accounts {
+            transcript: accounts.destination.clone(),
+            destination: accounts.transcript.clone(),
+            _root: accounts._root,
+        };
+        let aside = format!("{file}.replaced-{written}");
+        let both = contents(&[(file, "one\nother\n"), (&aside, "one\ntwo\n")]);
+        back.stage().publish().unwrap();
+        assert_eq!(back.moved(), both);
+        // The next move finds the same there and leaves it.
+        assert_eq!(back.stage().copies().count(), 0);
+    }
+
+    /// A restored or cut short original is not better for being newer.
+    #[test]
+    fn an_older_transcript_that_holds_more_than_the_original_stays() {
+        let accounts = Accounts::new();
+        let file = "subagents/agent-a1.jsonl";
+        let age = Duration::from_secs(3600);
+        accounts.write(&accounts.transcript, file, "one\n");
+        accounts.write_earlier(&accounts.destination, file, "one\ntwo\n", age);
+        accounts.stage().publish().unwrap();
+        assert_eq!(accounts.moved(), contents(&[(file, "one\ntwo\n")]));
+    }
+
+    /// What is there counts as it is when the copies take their places.
+    #[test]
+    fn a_file_that_grew_there_after_the_copy_was_made_stays() {
+        let accounts = Accounts::new();
+        let file = "subagents/agent-a1.jsonl";
+        accounts.write(&accounts.transcript, file, "one\n");
+        let staged = accounts.stage();
+        accounts.write(&accounts.destination, file, "one\ntwo\n");
+        staged.publish().unwrap();
+        assert_eq!(accounts.moved(), contents(&[(file, "one\ntwo\n")]));
+    }
+
+    /// Nothing says that it holds less, so it isn't given up.
+    #[test]
+    fn a_newer_file_that_cannot_be_read_stays() {
+        let accounts = Accounts::new();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let file = "subagents/agent-a1.jsonl";
+        let age = Duration::from_secs(3600);
+        accounts.write_earlier(&accounts.transcript, file, "one\n", age);
+        let kept = accounts.write(&accounts.destination, file, "one\ntwo\n");
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o0)).unwrap();
+        accounts.stage().publish().unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(accounts.moved(), contents(&[(file, "one\ntwo\n")]));
     }
 
     #[test]
@@ -577,7 +732,8 @@ mod tests {
             age,
         );
         let staged = accounts.stage();
-        let copy = &staged.copies[Path::new("subagents/agent-a1.jsonl")].temporary;
+        let (_, copied) = staged.copies().next().unwrap();
+        let copy = &copied.temporary;
         let made = fs::metadata(&copy.path).unwrap().modified().unwrap();
         assert!(made.elapsed().unwrap() < Duration::from_secs(3600));
     }

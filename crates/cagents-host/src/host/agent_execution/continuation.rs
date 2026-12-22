@@ -73,7 +73,11 @@ const SETTLING: Duration = Duration::from_secs(1);
 const CLOSE_WAIT: Duration = Duration::from_secs(60);
 
 /// Why a conversation takes no message in a mode it wasn't in before.
-const MODE_NOT_RESTORED: &str = "The permission mode this conversation had could not be set again after it changed accounts. Choose a permission mode, then send again.";
+const MODE_NOT_RESTORED: &str = "This conversation's permission mode could not be set after it changed accounts. Choose a permission mode, then send again.";
+/// Why a conversation takes no settings while it is about to be given the ones
+/// it had.
+pub(in crate::host) const SETTINGS_ON_THE_WAY: &str =
+    "The conversation is changing accounts. Change its settings once it has.";
 
 #[derive(Default)]
 pub(super) struct Continuations {
@@ -89,8 +93,9 @@ struct State {
     /// The accounts each conversation left, and when each is back.
     left: BTreeMap<Lineage, BTreeMap<AccountId, u64>>,
     /// The permission mode each conversation, by its ID with its provider,
-    /// had when its process closed, until the next one has it. That starts in
-    /// the mode the conversation was launched with, which can allow more.
+    /// had when its process closed, or was given since, until the next process
+    /// has it. That starts in the mode the conversation was launched with,
+    /// which can allow more.
     modes: BTreeMap<String, String>,
     moving: Option<Moving>,
 }
@@ -159,6 +164,12 @@ struct Moving {
 impl Moving {
     fn carries(&self, chat: TerminalId) -> bool {
         self.source == chat || self.successor == Some(chat)
+    }
+
+    /// Whether `instance` is the process the conversation leaves. The next one
+    /// can have the same ID.
+    fn leaves(&self, instance: uuid::Uuid) -> bool {
+        self.turn.instance == instance
     }
 }
 
@@ -1350,13 +1361,13 @@ pub(super) fn owed_mode(
     if continuations.state().modes.is_empty() {
         return None;
     }
-    let conversation = conversation(host, chat)?;
+    let (conversation, instance) = conversation(host, chat)?;
     let shown = handle.permission_mode();
     let mut state = continuations.state();
     if state
         .moving
         .as_ref()
-        .is_some_and(|moving| moving.source == chat)
+        .is_some_and(|moving| moving.leaves(instance))
     {
         return None;
     }
@@ -1398,9 +1409,15 @@ pub(super) fn restored(
     Ok(())
 }
 
-/// The person chose the permission mode of `chat`, in place of the one it had
-/// before it changed accounts.
-pub(in crate::host) fn mode_chosen(host: &SharedHost, chat: TerminalId) {
+/// The person chose the permission mode of `chat`, which takes the place of
+/// the one it had before it changed accounts. Its provider can refuse this one
+/// too, so it is owed until the process has it.
+pub(in crate::host) fn mode_chosen(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+    mode: String,
+) {
     let Some(courier) = host.services().mailbox() else {
         return;
     };
@@ -1408,23 +1425,48 @@ pub(in crate::host) fn mode_chosen(host: &SharedHost, chat: TerminalId) {
     if continuations.state().modes.is_empty() {
         return;
     }
-    if let Some(conversation) = conversation(host, chat) {
-        let mut state = continuations.state();
-        // A move reads the mode itself just before it closes the original.
-        if state.moving.as_ref().is_some_and(|it| it.source == chat) {
-            return;
-        }
-        if state.modes.remove(&conversation).is_some() {
-            drop(state);
-            courier.wake();
-        }
+    let Some((conversation, instance)) = conversation(host, chat) else {
+        return;
+    };
+    let mut state = continuations.state();
+    // A move reads the mode itself just before it closes the original.
+    if state.moving.as_ref().is_some_and(|it| it.leaves(instance)) {
+        return;
+    }
+    let Some(owed) = state.modes.get_mut(&conversation) else {
+        return;
+    };
+    owed.clone_from(&mode);
+    drop(state);
+    // Mail that waits for the mode goes out once the process has it, which
+    // nothing else tells the courier.
+    let (host, handle) = (Arc::downgrade(host), handle.clone());
+    let waiting = std::thread::Builder::new()
+        .name("chat-mode".into())
+        .spawn(move || {
+            let given = until(CONFIRM, &handle, |snapshot| {
+                snapshot.permission_mode.as_ref() == Some(&mode)
+            });
+            if given.is_some()
+                && let Some(host) = host.upgrade()
+            {
+                mailbox::wake(&host);
+            }
+        });
+    if let Err(error) = waiting {
+        tracing::warn!(%chat, %error, "mail that waits for a permission mode goes out later");
     }
 }
 
-/// The ID `chat`'s conversation has with its provider.
-fn conversation(host: &SharedHost, chat: TerminalId) -> Option<String> {
+/// The ID `chat`'s conversation has with its provider, and the process it
+/// runs in.
+fn conversation(host: &SharedHost, chat: TerminalId) -> Option<(String, uuid::Uuid)> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    state.chats.get(&chat)?.current_session().launch.session_id
+    let record = state.chats.get(&chat)?;
+    Some((
+        record.current_session().launch.session_id?,
+        record.execution_instance(),
+    ))
 }
 
 /// Whether a conversation is on its way to another account.

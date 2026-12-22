@@ -57,9 +57,8 @@ pub(super) fn chat_command(
         chat::Command::SetModel { .. } | chat::Command::SetPermissionMode { .. }
     ) && super::super::agent_execution::continuation::arriving(host, chat_id)
     {
-        // It is about to be given the settings it had, over these.
         return Err(unavailable(
-            "The conversation is changing accounts. Change its settings once it has.",
+            super::super::agent_execution::continuation::SETTINGS_ON_THE_WAY,
         ));
     }
     let deliveries = delivery.and_then(|_| host.services().chat_deliveries());
@@ -153,7 +152,10 @@ pub(super) fn chat_command(
         chat::Command::SetModel { model, reasoning } => Some((model.clone(), reasoning.clone())),
         _ => None,
     };
-    let sets_mode = matches!(command, chat::Command::SetPermissionMode { .. });
+    let set_mode = match &command {
+        chat::Command::SetPermissionMode { mode } => Some(mode.clone()),
+        _ => None,
+    };
     let outcome = if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
@@ -210,8 +212,8 @@ pub(super) fn chat_command(
             unavailable(String::from(error))
         }
     })?;
-    if sets_mode {
-        super::super::agent_execution::continuation::mode_chosen(host, chat_id);
+    if let Some(mode) = set_mode {
+        super::super::agent_execution::continuation::mode_chosen(host, chat_id, &handle, mode);
     }
     if let Some((model, reasoning)) = set_model {
         super::super::agent_execution::settings::sync_session_model_settings(

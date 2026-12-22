@@ -323,7 +323,12 @@ while IFS= read -r frame; do
               printf '{"type":"system","subtype":"task_started","task_id":"limited-agent","tool_use_id":"limited-child","task_type":"local_agent"}\n'
               ;;
           esac
-          printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Nov 8, 8am (America/Vancouver)","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$session"
+          limit="You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)"
+          case "$frame" in
+            # As Codex reports a turn it refused before it began.
+            *USAGE_LIMIT_BEFORE_TURN*) limit='Codex RPC error: usage limit reached' ;;
+          esac
+          printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$limit" "$session"
           case "$frame" in
             *LIMIT_BEHIND_SUBAGENT*)
               attempts=0

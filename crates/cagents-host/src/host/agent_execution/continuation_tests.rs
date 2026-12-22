@@ -492,13 +492,22 @@ fn a_waiting_conversation_reads_an_account_again_after_its_reset() {
 /// A turn that never began left no message in the conversation to go on with.
 #[test]
 fn a_turn_refused_before_it_began_is_not_carried_on() {
-    assert!(refused_before_it_began(Some(
-        "Codex RPC error: You've hit your usage limit."
-    )));
-    assert!(!refused_before_it_began(Some(
-        "You've hit your usage limit."
-    )));
-    assert!(!refused_before_it_began(None));
+    if isolated("host::agent_execution::continuation::tests::a_turn_refused_before_it_began_is_not_carried_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.run_out_with("USAGE_LIMIT_BEFORE_TURN");
+    chat.settled();
+    let id = chat.chat.id;
+    assert!(
+        chat.continuations()
+            .continuations()
+            .state()
+            .stops
+            .contains_key(&id),
+        "it is a limit that stopped it"
+    );
+    chat.assert_stays(1);
 }
 
 /// A subagent that still works would end with the process it works in.
@@ -923,15 +932,14 @@ fn a_move_that_fails_reopens_the_conversation_where_it_was() {
 }
 
 /// A process that can't be given the permission mode the conversation had
-/// takes no message, nor mail, until the person chooses a mode.
+/// takes no message, nor mail, until it has one the person chose.
 #[test]
 fn nothing_runs_in_the_launch_mode_where_the_one_it_had_is_refused() {
     if isolated("host::agent_execution::continuation::tests::nothing_runs_in_the_launch_mode_where_the_one_it_had_is_refused").is_some() {
         return;
     }
-    let chat = Limited::held("1", |accounts, _| {
-        refuse_modes(&accounts.other);
-    });
+    let chat = Limited::held("1", |_, _| {});
+    let refusal = refuse_modes(&chat.accounts.other);
     chat.choose_mode(chat.chat.id, "plan");
     chat.run_out();
     let successor = chat.assert_moved();
@@ -946,13 +954,27 @@ fn nothing_runs_in_the_launch_mode_where_the_one_it_had_is_refused() {
     assert!(super::super::begin_courier_work(&chat.host, successor, &handle).is_none());
     assert_eq!(chat.prompts().len(), 1);
 
-    chat.command(
-        successor,
-        Command::SetPermissionMode {
-            mode: "acceptEdits".into(),
-        },
+    // The provider can refuse that one too, after it was asked.
+    let choose = || {
+        chat.command(
+            successor,
+            Command::SetPermissionMode {
+                mode: "acceptEdits".into(),
+            },
+        );
+    };
+    choose();
+    assert_eq!(
+        send().map(drop).map_err(String::from),
+        Err(MODE_NOT_RESTORED.into())
     );
-    send().map_err(String::from).unwrap().finish(false);
+    assert!(super::super::begin_courier_work(&chat.host, successor, &handle).is_none());
+
+    std::fs::remove_file(refusal).unwrap();
+    choose();
+    let work = send().map_err(String::from).unwrap();
+    assert_eq!(handle.permission_mode().as_deref(), Some("acceptEdits"));
+    work.finish(false);
     super::super::begin_courier_work(&chat.host, successor, &handle)
         .unwrap()
         .finish(false);
@@ -971,15 +993,31 @@ fn a_conversation_reopened_after_a_failed_move_has_the_mode_it_had() {
     });
     chat.choose_mode(chat.chat.id, "plan");
     let refusal = refuse_modes(&chat.accounts.default);
+    let left = Turn::of(&chat.host, chat.chat.id).unwrap();
     chat.run_out();
     chat.settled();
     let running = chat.running();
     let [(reopened, _)] = running.as_slice() else {
         panic!("one process runs the conversation: {running:?}");
     };
-    assert_ne!(*reopened, chat.chat.id);
+    assert_eq!(*reopened, chat.chat.id, "a direct process keeps its ID");
     let handle = chat.handle(*reopened);
     assert_ne!(handle.permission_mode().as_deref(), Some("plan"));
+    // While the move still ends, mail for that ID is no longer for the process
+    // that had the mode.
+    let courier = chat.continuations();
+    let moving = |moving| courier.continuations().state().moving = moving;
+    moving(Some(Moving {
+        source: *reopened,
+        turn: left,
+        successor: None,
+        closed: false,
+        ends: false,
+        wrote: false,
+        done: Arc::default(),
+    }));
+    assert!(super::super::begin_courier_work(&chat.host, *reopened, &handle).is_none());
+    moving(None);
     std::fs::remove_file(refusal).unwrap();
     let work = super::super::admit_chat_input(&chat.host, *reopened, &handle)
         .map_err(String::from)
