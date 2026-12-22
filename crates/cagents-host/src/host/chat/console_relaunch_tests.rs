@@ -89,12 +89,24 @@ fn closing_a_held_agent_ends_its_hold_and_its_provider() {
     run_case(Some("unpair"), false, WayOut::Close);
 }
 
+/// Its helper leaves no receipt when it is killed, so the Close settles what
+/// is left of it, and with that the hold.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_whose_helper_died_ends_its_hold() {
+    run_case(Some("unpair"), false, WayOut::CloseDead);
+}
+
 /// How an agent whose console could not reconnect stops being held.
 #[derive(Clone, Copy, PartialEq)]
 enum WayOut {
     Restart,
     Reopen,
     Close,
+    CloseDead,
 }
 
 /// Only the agent whose console failed waits: the daemon is Ready, its
@@ -611,7 +623,13 @@ while True:
             assert!(intent.replacement_holder.is_none());
         }
     }
-    if crash.is_some() && way_out == WayOut::Close {
+    if crash.is_some() && matches!(way_out, WayOut::Close | WayOut::CloseDead) {
+        if way_out == WayOut::CloseDead {
+            for process in [&identity.record.holder, &identity.record.root] {
+                super::retained_resolution_tests::stop_fixture_process(process);
+                wait(|| !process.is_current(), "the killed helper stayed alive");
+            }
+        }
         super::super::agent_execution::process(
             &successor,
             crate::agent_execution::Authority::default(),

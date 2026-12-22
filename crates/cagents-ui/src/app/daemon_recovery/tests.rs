@@ -3,8 +3,8 @@ use crate::{
     close_proof::{CONTINUED, agent_close_can_release, open_agent_refusal, unadopted_refusal},
     model::{HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalId},
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
-        ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
+        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     },
 };
 use std::{
@@ -136,23 +136,31 @@ fn discovery_in(
             },
         )
         .unwrap();
-        // Recovery is read-only: it lists, and a press asks whether the
-        // daemon admits it, but no Spawn, Attach, Shutdown, or Input
-        // reaches this connection. A returned plan must use a fresh handle.
+        // Recovery lists, and a press asks whether the daemon admits it and
+        // to reconnect the terminal if it is a held agent's console, which
+        // none here is. No Spawn, Shutdown, or Input reaches this
+        // connection, and a returned plan must use a fresh handle.
         while let Some(request) = read_frame::<ClientEnvelope>(&mut stream).unwrap() {
             assert_eq!(request.proof, Some(proof.clone()));
-            let response = match request.request {
-                // A daemon lists in identity order.
-                ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
-                    terminals: {
-                        let mut terminals = terminals.clone();
-                        terminals.sort_by_key(|terminal| terminal.session.id);
-                        terminals
+            let message = match request.request {
+                ClientRequest::Attach { terminal_id, .. } => {
+                    ServerMessage::Error(not_found(terminal_id))
+                }
+                request => ServerMessage::Response {
+                    response: match request {
+                        // A daemon lists in identity order.
+                        ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
+                            terminals: {
+                                let mut terminals = terminals.clone();
+                                terminals.sort_by_key(|terminal| terminal.session.id);
+                                terminals
+                            },
+                            complete: true,
+                        },
+                        ClientRequest::StartupState => ServerResponse::StartupState(state.clone()),
+                        other => panic!("recovery sent {other:?}"),
                     },
-                    complete: true,
                 },
-                ClientRequest::StartupState => ServerResponse::StartupState(state.clone()),
-                other => panic!("recovery sent {other:?}"),
             };
             write_frame(
                 &mut stream,
@@ -160,7 +168,7 @@ fn discovery_in(
                     version: PROTOCOL_VERSION,
                     request_id: Some(request.request_id),
                     proof: proof.clone(),
-                    message: ServerMessage::Response { response },
+                    message,
                 },
             )
             .unwrap();
@@ -169,6 +177,14 @@ fn discovery_in(
             accept_within(&listener);
         }
     })
+}
+
+fn not_found(terminal: TerminalId) -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalNotFound,
+        format!("terminal {terminal} does not exist"),
+        false,
+    )
 }
 
 fn hosted(session: &TerminalSession) -> TerminalDescriptor {
@@ -1439,8 +1455,9 @@ fn exact_omp_session_filepath_protects_an_orphan_writer() {
     );
 }
 
-/// What a Close proof sees. It only ever reads: Spawn, Attach, Input or any
-/// close request panics here instead.
+/// What a Close proof sees. It only ever reads: Spawn, Input or any close
+/// request panics here instead. A pane's Open or Retry also asks a ready
+/// daemon to reconnect the terminal it did not list.
 #[derive(Default)]
 struct Inventory {
     terminals: Vec<TerminalDescriptor>,
@@ -1453,6 +1470,9 @@ struct Inventory {
     retained: Option<String>,
     /// What it lists once it has answered that it is ready.
     listed_once_ready: Option<Vec<TerminalDescriptor>>,
+    /// The console of an agent it holds, listed once asked to reconnect it,
+    /// or why that fails.
+    held: Option<Result<TerminalDescriptor, String>>,
     /// Owner authentication connects once before and once after the scan.
     owner_probes: usize,
 }
@@ -1469,8 +1489,23 @@ fn inventory(
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         while let Some(request) = read_frame::<ClientEnvelope>(&mut stream).unwrap() {
-            let message = ServerMessage::Response {
-                response: match request.request {
+            let mut replayed = None;
+            let answer = match request.request {
+                ClientRequest::Attach { terminal_id, .. } => match inventory.held.take() {
+                    Some(Ok(console)) => {
+                        assert_eq!(console.session.id, terminal_id);
+                        inventory.terminals.push(console.clone());
+                        replayed = Some(terminal_id);
+                        Ok(ServerResponse::Attached { terminal: console })
+                    }
+                    Some(Err(reason)) => Err(ProtocolError::new(
+                        ProtocolErrorCode::TerminalUnavailable,
+                        reason,
+                        false,
+                    )),
+                    None => Err(not_found(terminal_id)),
+                },
+                request => Ok(match request {
                     ClientRequest::Connect { .. } => ServerResponse::Connected {
                         proof: proof.clone(),
                         resumed: Vec::new(),
@@ -1478,6 +1513,7 @@ fn inventory(
                     ClientRequest::BuildInfo => ServerResponse::BuildInfo {
                         version: "fixture".into(),
                     },
+                    ClientRequest::Detach { .. } => ServerResponse::Detached,
                     ClientRequest::StartupState => {
                         use crate::terminal::ipc::StartupState;
                         ServerResponse::StartupState(if inventory.recovery_only {
@@ -1520,18 +1556,35 @@ fn inventory(
                         },
                     ),
                     other => panic!("a Close proof sent {other:?}"),
-                },
+                }),
             };
-            write_frame(
-                &mut stream,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request.request_id),
-                    proof: proof.clone(),
-                    message,
-                },
-            )
-            .unwrap();
+            let message = match answer {
+                Ok(response) => ServerMessage::Response { response },
+                Err(error) => ServerMessage::Error(error),
+            };
+            let mut send = |request_id, message| {
+                write_frame(
+                    &mut stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id,
+                        proof: proof.clone(),
+                        message,
+                    },
+                )
+                .unwrap();
+            };
+            send(Some(request.request_id), message);
+            if let Some(terminal_id) = replayed {
+                send(
+                    None,
+                    ServerMessage::Synchronized {
+                        terminal_id,
+                        generation: 0,
+                        event_sequence: 0,
+                    },
+                );
+            }
         }
         for _ in 0..inventory.owner_probes {
             accept_within(&listener);
@@ -1832,6 +1885,40 @@ fn every_path_that_would_rely_on_a_restoring_daemon_says_it_is_restoring() {
     let result = reconcile_at(saved.clone(), true, &socket, directory.path());
     server.join().unwrap();
     assert_eq!(result.unwrap().session.id, saved.id);
+    // The console of a held agent is listed once the press has the daemon
+    // reconnect it. When that fails, the pane says what the daemon says.
+    let failure = "Reopen its pane to reconnect it: the console did not start";
+    for reconnects in [true, false] {
+        for retry in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let saved = session(directory.path(), &proof("current"));
+            let (server, socket) = served(
+                directory.path(),
+                Inventory {
+                    held: Some(if reconnects {
+                        Ok(hosted(&saved))
+                    } else {
+                        Err(failure.into())
+                    }),
+                    ..Default::default()
+                },
+            );
+            let result = if retry {
+                reconcile_at(saved.clone(), true, &socket, directory.path())
+                    .map(|recovered| recovered.session.id)
+            } else {
+                let mut client = ControlClient::connect(&socket).unwrap();
+                hosted_proving_absence(&saved, &mut client).map(|_| saved.id)
+            };
+            server.join().unwrap();
+            let expected = if reconnects {
+                Ok(saved.id)
+            } else {
+                Err(failure.to_owned())
+            };
+            assert_eq!(result, expected, "retry {retry}");
+        }
+    }
     // Once restored, a Retry without a proof goes ahead.
     let directory = tempfile::tempdir().unwrap();
     let saved = saved_shell(directory.path(), false);

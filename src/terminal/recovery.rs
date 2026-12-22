@@ -6,7 +6,7 @@ use crate::{
     close_proof::{
         NOTHING_STARTED, survivor_refusal, unfinished_check_refusal, unreadable_retry_refusal,
     },
-    control::ControlClient,
+    control::{ControlClient, ControlError},
     model::{
         HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
         agent_recovery::reopens_unconfirmed_conversation,
@@ -101,6 +101,18 @@ pub fn admitted(state: StartupState) -> Result<(), String> {
 /// [`admitted`], asked of a connected daemon.
 pub fn ensure_admitted(client: &mut ControlClient) -> Result<(), String> {
     admitted(client.startup_state().map_err(|error| error.to_string())?)
+}
+
+/// Has a ready daemon reconnect `source` if it is the console of an agent it
+/// holds, so that listing again shows it. Nothing else is attached or started.
+pub fn reconnect_held(client: &mut ControlClient, source: &TerminalSession) -> Result<(), String> {
+    client
+        .reconnect_held_console(source.id)
+        .map_err(|error| match error {
+            // The daemon's own words say how to end the hold.
+            ControlError::Remote { message, .. } => message,
+            error => error.to_string(),
+        })
 }
 
 pub fn list_terminals_for_source(
@@ -263,6 +275,12 @@ pub trait Inventory {
     fn host_proof(&self) -> &HostSessionProof;
     fn for_source(&mut self, source: &TerminalSession) -> Result<Vec<TerminalDescriptor>, String>;
     fn require_ready(&mut self) -> Result<(), String>;
+    /// Reconnects `source` if it is the console of an agent the daemon holds,
+    /// so that the next read shows it. Only a person's press asks for that; a
+    /// read-only pass leaves it held.
+    fn reconnect(&mut self, _source: &TerminalSession) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl Inventory for ControlClient {
@@ -276,6 +294,10 @@ impl Inventory for ControlClient {
 
     fn require_ready(&mut self) -> Result<(), String> {
         ensure_admitted(self)
+    }
+
+    fn reconnect(&mut self, source: &TerminalSession) -> Result<(), String> {
+        reconnect_held(self, source)
     }
 }
 
@@ -296,9 +318,11 @@ pub fn inspect(
     // reached as before. One it doesn't list may be among those still being
     // restored, and the replacement a press would go on to ask for is refused
     // until then, so the press says that, and reads the inventory again once
-    // the daemon is ready.
+    // the daemon is ready. Nor is the console of a held agent listed until it
+    // reconnects, which the press asks for.
     if explicit_retry && reached(session, &expected, &proof, &terminals)?.is_none() {
         inventory.require_ready()?;
+        inventory.reconnect(session)?;
         terminals = inventory.for_source(session)?;
     }
     match reached(session, &expected, &proof, &terminals)? {

@@ -617,13 +617,22 @@ fn refusal_beside_held(hold: Hold<'_>) -> ProtocolError {
             reason,
             ..
         }) => format!(
-            "An agent's console could not reconnect, and its work is still running. Reopen its pane to reconnect it, or run `cagents agent close {agent}` to end it, then try again: {reason}"
+            "An agent's console could not reconnect, and the agent may still be working. Reopen its pane to reconnect it, or run `cagents agent close {agent}` to end it, then try again: {reason}"
         ),
         Hold::Agent(HeldAgent { reason, .. }) => format!(
-            "An agent's console could not reconnect, and its work is still running. Reopen its pane to reconnect it, or close it, then try again: {reason}"
+            "An agent's console could not reconnect, and the agent may still be working. Reopen its pane to reconnect it, or close it, then try again: {reason}"
         ),
     };
     ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, false)
+}
+
+/// Says that reconnecting the console of `held` failed for `reason`, and what
+/// else ends its hold.
+pub(super) fn still_held(held: &HeldAgent, reason: String) -> ProtocolError {
+    refusal_beside_held(Hold::Agent(&HeldAgent {
+        reason,
+        ..held.clone()
+    }))
 }
 
 /// Refuses to start or adopt `id` again while it is held by itself.

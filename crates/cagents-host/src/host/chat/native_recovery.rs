@@ -314,16 +314,23 @@ pub(in crate::host) fn reconnect_held_agent(
         source
     };
     let Err(failure) = restore_with_policy_for_start(host, 0, &source, None, true) else {
+        // Prompts sent to it meanwhile are still queued.
+        super::super::agent_execution::mailbox::wake(host);
         return Ok(());
     };
-    // The hold explains the failure and how to end it, and says not to ask
-    // again at once. Without one, another request got there first.
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    super::super::recovery_admission::admit_original(&state, id)?;
+    // Another request is reconnecting or closing it, or already did.
+    if state.chat_spawning.contains_key(&id) || state.native_closing.contains_key(&id) {
+        return Err(failure);
+    }
     if state.chats.contains_key(&id) {
         return Ok(());
     }
-    Err(failure)
+    // Asking again at once would fail the same way, so this says how to end
+    // the hold as well as what failed.
+    Err(state.held_agent(id).map_or(failure.clone(), |held| {
+        super::super::recovery_admission::still_held(held, failure.message)
+    }))
 }
 
 fn restore_with_policy(

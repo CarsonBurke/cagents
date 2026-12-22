@@ -55,6 +55,10 @@ impl Inventory for RecoveryInventory<'_> {
     fn require_ready(&mut self) -> Result<(), String> {
         recovery::admitted(self.host.startup_state())
     }
+
+    fn reconnect(&mut self, source: &TerminalSession) -> Result<(), String> {
+        crate::host::chat::reconnect_held_agent(self.host, source.id).map_err(|error| error.message)
+    }
 }
 
 fn unavailable(message: impl Into<String>) -> ProtocolError {
