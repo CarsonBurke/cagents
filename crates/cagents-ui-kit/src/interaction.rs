@@ -1033,6 +1033,18 @@ pub fn window_input<'a, Message: 'a>(
     .into()
 }
 
+/// Where `event` presses, by mouse or touch, for an overlay told `cursor`:
+/// `None` when it is no press, or one on something raised over the overlay.
+pub(crate) fn press_position(event: &Event, cursor: mouse::Cursor) -> Option<Point> {
+    let at = cursor.position()?;
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(at),
+        // A finger's place is its own, whatever the pointer's.
+        Event::Touch(cosmic::iced::touch::Event::FingerPressed { position, .. }) => Some(*position),
+        _ => None,
+    }
+}
+
 /// Whether the last press a [`notes_input`] surface saw was the pointer's
 /// or a finger's, rather than a key's.
 pub fn pointer_pressed_last() -> bool {

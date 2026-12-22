@@ -1534,3 +1534,135 @@ fn surface_popover_frames_dismiss_on_escape_with_or_without_focus() {
         }
     }
 }
+
+/// A pane is not passed a press that a widget before it, such as the
+/// sidebar, took, as a layer beneath another isn't. The press closes what is
+/// open in the pane all the same, once, and does what it would.
+#[test]
+fn a_press_the_popovers_pane_never_sees_closes_it() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse};
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Pressed {
+        Beside,
+        Chosen,
+        Closed,
+        Placed,
+    }
+
+    let close = || {
+        Close::new(Pressed::Closed, widget::Id::new("opener"), |_| {
+            Pressed::Closed
+        })
+    };
+    let anchor = || iced::widget::Space::new().width(20).height(20);
+    let choice = || {
+        widget::button::custom(iced::widget::Space::new().width(60).height(20))
+            .on_press(Pressed::Chosen)
+    };
+    type Build<'a> = Box<dyn Fn(bool) -> Element<'static, Pressed> + 'a>;
+    let kinds: [(&str, Build<'_>); 6] = [
+        (
+            "a popover",
+            Box::new(|open| {
+                popover(
+                    anchor(),
+                    open.then(|| choice().into()),
+                    widget::popover::Position::Bottom,
+                    close(),
+                )
+            }),
+        ),
+        (
+            "a popover placed by its anchor",
+            Box::new(|open| {
+                scrolling_popover(
+                    anchor(),
+                    open.then(|| choice().into()),
+                    widget::popover::Position::Bottom,
+                    close().placed_by_anchor([widget::Id::new("toggle")]),
+                )
+            }),
+        ),
+        (
+            "a menu",
+            Box::new(|open| {
+                popover_menu(
+                    anchor(),
+                    open.then(|| vec![menu_item("Copy", None, Some(Pressed::Chosen))]),
+                    widget::popover::Position::Point(Point::ORIGIN),
+                    close(),
+                )
+            }),
+        ),
+        (
+            "a popover drawn as its own surface",
+            Box::new(|open| {
+                surface_popover(
+                    anchor(),
+                    open.then(|| {
+                        Box::new(|_| Pressed::Placed) as Box<dyn Fn(iced::Rectangle) -> Pressed>
+                    }),
+                    close(),
+                )
+            }),
+        ),
+        (
+            "a menu drawn as its own surface",
+            Box::new(|open| menu_anchor(anchor(), open.then_some(Pressed::Closed))),
+        ),
+        (
+            "the composer's menu",
+            Box::new(|open| {
+                crate::interaction::composer_popover(
+                    anchor(),
+                    open.then(|| choice().into()),
+                    Pressed::Closed,
+                )
+            }),
+        ),
+    ];
+    let beside = Point::new(370.0, 280.0);
+    let mut renderer = headless_renderer();
+    for (kind, build) in kinds {
+        for open in [true, false] {
+            let element = iced::widget::stack![
+                widget::container(build(open)).padding(100),
+                widget::container(
+                    widget::button::custom(iced::widget::Space::new().width(60).height(40))
+                        .padding(0)
+                        .on_press(Pressed::Beside),
+                )
+                .align_right(400)
+                .align_bottom(300),
+            ];
+            let mut ui = UserInterface::build(
+                element,
+                Size::new(400.0, 300.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: beside }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(beside),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages.retain(|message| *message != Pressed::Placed);
+            let expected: &[Pressed] = if open {
+                &[Pressed::Closed, Pressed::Beside]
+            } else {
+                &[Pressed::Beside]
+            };
+            assert_eq!(messages, expected, "{kind}, open: {open}");
+        }
+    }
+}

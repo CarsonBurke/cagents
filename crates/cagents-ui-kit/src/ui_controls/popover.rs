@@ -226,6 +226,7 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
         opener: None,
         closes: Outside::Menu,
         holds_keys: true,
+        in_window: false,
         placed: None,
     })
 }
@@ -334,6 +335,7 @@ pub fn surface_popover<'a, Message: Clone + 'a>(
         opener: Some(close.opener),
         closes: close.closes,
         holds_keys: false,
+        in_window: false,
         placed,
     })
 }
@@ -427,6 +429,7 @@ pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
         opener: None,
         closes: Outside::BeyondAnchor,
         holds_keys: false,
+        in_window: false,
         placed,
     })
 }
@@ -1050,6 +1053,11 @@ fn only_child(layout: iced::advanced::Layout<'_>) -> iced::advanced::Layout<'_> 
 /// refused it: every press it sees is outside the popover. COSMIC's test
 /// spares the whole anchor instead, which for a menu opened at a point on a
 /// terminal is the whole terminal, so a click beside the menu left it open.
+///
+/// It does not see every press outside, though: a pane is not passed one that
+/// a widget before it, such as the sidebar, took. Its [`OutsidePress`]
+/// overlay sees those, and answers all but the presses on the anchor, which
+/// only the window's tree can tell from its toggles.
 struct Dismissal<'a, Message> {
     content: Element<'a, Message>,
     /// The message that closes the open popover; `None` while it is closed.
@@ -1064,31 +1072,37 @@ struct Dismissal<'a, Message> {
     /// goes on, so a key held down when the menu opened, such as a modifier,
     /// is let go of in the content too.
     holds_keys: bool,
+    /// Whether the popover is drawn in this window, as the overlay of
+    /// `content`, rather than as a surface of its own.
+    in_window: bool,
     /// For a popover drawn as its own surface, told where the anchor is
     /// laid out, in the window's coordinates, while it is open: see
     /// [`surface_popover`].
     placed: Option<Box<dyn Fn(iced::Rectangle) -> Message + 'a>>,
 }
 
-/// What a [`Dismissal`] holding keys keeps: the keys it held the presses of
-/// and hasn't seen let go, and where its anchor was laid out while the menu
-/// was open.
+/// What a [`Dismissal`] keeps between events.
 #[derive(Default)]
-struct HeldKeys(
-    Vec<iced::keyboard::key::Physical>,
-    Option<iced::Rectangle>,
+struct DismissalState {
+    /// The keys it held the presses of and hasn't seen let go.
+    held: Vec<iced::keyboard::key::Physical>,
+    /// Where the anchor of a menu holding keys was laid out while open.
+    menu_at: Option<iced::Rectangle>,
     /// Where a [`surface_popover`]'s anchor was last said to be.
-    Option<iced::Rectangle>,
+    placed_at: Option<iced::Rectangle>,
     /// Whether a surface that took the keyboard over it, such as the command
     /// palette, asked the open popover to close.
-    crate::interaction::Raised,
-);
+    raised: crate::interaction::Raised,
+    /// The presses [`OutsidePress`] closed the popover for that the window's
+    /// tree is still to see: the overlay sees a whole batch of events first.
+    answered: usize,
+}
 
-impl HeldKeys {
+impl DismissalState {
     /// Whether the anchor of a menu `open` has moved from where it was laid
     /// out at `bounds`, so a menu placed beside it no longer is.
     fn moved(&mut self, bounds: iced::Rectangle, open: bool) -> bool {
-        let before = std::mem::replace(&mut self.1, open.then_some(bounds));
+        let before = std::mem::replace(&mut self.menu_at, open.then_some(bounds));
         open && before.is_some_and(|before| before != bounds)
     }
 
@@ -1102,22 +1116,22 @@ impl HeldKeys {
         match event {
             iced::Event::Keyboard(Event::KeyPressed { physical_key, .. }) => {
                 if !open {
-                    self.0.retain(|key| key != physical_key);
+                    self.held.retain(|key| key != physical_key);
                     return false;
                 }
-                if !self.0.contains(physical_key) {
-                    self.0.push(*physical_key);
+                if !self.held.contains(physical_key) {
+                    self.held.push(*physical_key);
                 }
                 true
             }
             iced::Event::Window(iced::window::Event::Unfocused) => {
-                self.0.clear();
+                self.held.clear();
                 false
             }
             iced::Event::Keyboard(Event::KeyReleased { physical_key, .. }) => {
-                let held = self.0.len();
-                self.0.retain(|key| key != physical_key);
-                self.0.len() != held
+                let held = self.held.len();
+                self.held.retain(|key| key != physical_key);
+                self.held.len() != held
             }
             _ => false,
         }
@@ -1158,6 +1172,123 @@ impl<Message> Dismissal<'_, Message> {
             Event::Mouse(mouse::Event::ButtonPressed(_))
                 | Event::Touch(touch::Event::FingerPressed { .. })
         )
+    }
+}
+
+/// Closes an open popover on a press outside it, whatever that press lands
+/// on, from over the window: every overlay sees a press before the window's
+/// tree does, where a widget that takes it can keep it from the popover's
+/// [`Dismissal`]. The press goes on to do what it would.
+struct OutsidePress<'a, Message> {
+    /// The popover, or, when it is drawn as its own surface, whatever its
+    /// anchor raises, such as a tooltip.
+    content: Option<iced::advanced::overlay::Element<'a, Message, cosmic::Theme, cosmic::Renderer>>,
+    outside: &'a Message,
+    /// Whether `content` is the popover, so a press on it is not outside.
+    in_window: bool,
+    /// The anchor in the window, whose presses are left to the [`Dismissal`].
+    anchor: Option<iced::Rectangle>,
+    answered: &'a mut usize,
+}
+
+impl<Message: Clone> iced::advanced::Overlay<Message, cosmic::Theme, cosmic::Renderer>
+    for OutsidePress<'_, Message>
+{
+    fn layout(
+        &mut self,
+        renderer: &cosmic::Renderer,
+        bounds: iced::Size,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_mut()
+            .map(|content| content.as_overlay_mut().layout(renderer, bounds))
+            .unwrap_or_default()
+    }
+
+    fn update(
+        &mut self,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+    ) {
+        if let Some(content) = &mut self.content {
+            content
+                .as_overlay_mut()
+                .update(event, layout, cursor, renderer, clipboard, shell);
+        }
+        // No cursor means the press is on an overlay the popover raised.
+        let beyond = |at: iced::Point| {
+            !(self.in_window && layout.bounds().contains(at))
+                && !self.anchor.is_some_and(|anchor| anchor.contains(at))
+        };
+        if crate::interaction::press_position(event, cursor).is_some_and(beyond) {
+            shell.publish(self.outside.clone());
+            *self.answered += 1;
+        }
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+    ) {
+        if let Some(content) = &self.content {
+            content
+                .as_overlay()
+                .draw(renderer, theme, style, layout, cursor);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content
+            .as_ref()
+            .map_or(iced::mouse::Interaction::None, |content| {
+                content
+                    .as_overlay()
+                    .mouse_interaction(layout, cursor, renderer)
+            })
+    }
+
+    fn operate(
+        &mut self,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        if let Some(content) = &mut self.content {
+            content
+                .as_overlay_mut()
+                .operate(layout, renderer, operation);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        self.content
+            .as_mut()?
+            .as_overlay_mut()
+            .overlay(layout, renderer)
+    }
+
+    fn index(&self) -> f32 {
+        self.content
+            .as_ref()
+            .map_or(1.0, |content| content.as_overlay().index())
     }
 }
 
@@ -1208,11 +1339,11 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
     for Dismissal<'_, Message>
 {
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        iced::advanced::widget::tree::Tag::of::<HeldKeys>()
+        iced::advanced::widget::tree::Tag::of::<DismissalState>()
     }
 
     fn state(&self) -> iced::advanced::widget::tree::State {
-        iced::advanced::widget::tree::State::new(HeldKeys::default())
+        iced::advanced::widget::tree::State::new(DismissalState::default())
     }
 
     fn children(&self) -> Vec<iced::advanced::widget::Tree> {
@@ -1220,10 +1351,13 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
     }
 
     fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        if self.outside.is_none() {
+            tree.state.downcast_mut::<DismissalState>().answered = 0;
+        }
         // A popover that closed is told afresh where its anchor is when it
         // opens again, however soon.
         if self.placed.is_none() {
-            tree.state.downcast_mut::<HeldKeys>().2 = None;
+            tree.state.downcast_mut::<DismissalState>().placed_at = None;
         }
         tree.diff_children(std::slice::from_mut(&mut self.content));
     }
@@ -1255,7 +1389,7 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
         if self.outside.is_some() {
-            tree.state.downcast_mut::<HeldKeys>().3.offer(
+            tree.state.downcast_mut::<DismissalState>().raised.offer(
                 layout.bounds(),
                 self.opener.as_ref(),
                 operation,
@@ -1280,13 +1414,19 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         // Asked to close by what took its place, it closes as a press
         // outside closes it; its opener doesn't take the keyboard back from
         // what did.
-        if tree.state.downcast_mut::<HeldKeys>().3.take()
+        if tree.state.downcast_mut::<DismissalState>().raised.take()
             && let Some(outside) = &self.outside
         {
             shell.publish(outside.clone());
         }
         let over_anchor = cursor.is_over(layout.bounds());
-        let reported = &mut tree.state.downcast_mut::<HeldKeys>().2;
+        let answered = Self::is_press(event) && {
+            let presses = &mut tree.state.downcast_mut::<DismissalState>().answered;
+            let answered = *presses > 0;
+            *presses = presses.saturating_sub(1);
+            answered
+        };
+        let reported = &mut tree.state.downcast_mut::<DismissalState>().placed_at;
         match &self.placed {
             Some(placed) => {
                 // A scrollable lays its content out where it would be
@@ -1301,7 +1441,7 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
             None => *reported = None,
         }
         if self.holds_keys {
-            let held = tree.state.downcast_mut::<HeldKeys>();
+            let held = tree.state.downcast_mut::<DismissalState>();
             // A menu drawn as its own surface stays where it was placed:
             // once what it was opened on moves, it closes.
             if held.moved(layout.bounds(), self.outside.is_some())
@@ -1317,7 +1457,9 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         if let Some(outside) = &self.outside {
             match &self.closes {
                 Outside::Menu if Self::closes_menu(event, over_anchor) => {
-                    shell.publish(outside.clone());
+                    if !answered {
+                        shell.publish(outside.clone());
+                    }
                     // The press on the surface the menu was opened on only
                     // closes it, as a native menu's dismissing click does.
                     // Over a surface that asks for its own menu, a right
@@ -1331,10 +1473,10 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
                 }
                 // The surface's own presses never reach the window, so
                 // every press beyond the anchor is outside it.
-                Outside::BeyondAnchor if Self::is_press(event) && !over_anchor => {
+                Outside::BeyondAnchor if Self::is_press(event) && !answered && !over_anchor => {
                     shell.publish(outside.clone());
                 }
-                Outside::BesideToggles(toggles) if Self::is_press(event) => {
+                Outside::BesideToggles(toggles) if Self::is_press(event) && !answered => {
                     // A toggle's own press closes it as it releases.
                     let on_toggle = over_anchor
                         && cursor.position().is_some_and(|point| {
@@ -1413,13 +1555,25 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
     {
-        self.content.as_widget_mut().overlay(
+        let content = self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
             renderer,
             viewport,
             translation,
-        )
+        );
+        let Some(outside) = &self.outside else {
+            return content;
+        };
+        Some(iced::advanced::overlay::Element::new(Box::new(
+            OutsidePress {
+                content,
+                outside,
+                in_window: self.in_window,
+                anchor: (self.closes != Outside::Menu).then(|| layout.bounds() + translation),
+                answered: &mut tree.state.downcast_mut::<DismissalState>().answered,
+            },
+        )))
     }
 
     fn a11y_nodes(
@@ -1784,6 +1938,7 @@ fn framed<'a, Message: Clone + 'static>(
         opener: Some(opener),
         closes,
         holds_keys: false,
+        in_window: true,
         placed: None,
     })
 }
