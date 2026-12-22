@@ -6820,11 +6820,11 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
             "first@invalid is out until Saturday at 12:00, so",
         ),
         // Unknown, or already past by the time it is read.
-        (None, "first@invalid is out.", "first@invalid is out, so"),
+        (None, "first@invalid was out.", "first@invalid was out, so"),
         (
             Some(now_ms),
-            "first@invalid is out.",
-            "first@invalid is out, so",
+            "first@invalid was out.",
+            "first@invalid was out, so",
         ),
     ] {
         let notice = out(until);
@@ -6843,7 +6843,7 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
     let signed_out = make(RoutingReason::SelectedAccount, RouteCause::SignedOut);
     assert_eq!(
         signed_out.summary_with(&calendar),
-        "Started on second@invalid. first@invalid isn't signed in."
+        "Started on second@invalid. first@invalid wasn't signed in."
     );
     let default = make(RoutingReason::SelectedAccount, RouteCause::Default);
     assert_eq!(
@@ -6878,13 +6878,13 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
     let unavailable = make(RoutingReason::SelectedAccount, RouteCause::Unavailable);
     assert_eq!(
         unavailable.summary_with(&calendar),
-        "Started on second@invalid. first@invalid can't take this conversation right now."
+        "Started on second@invalid. first@invalid couldn't take this conversation."
     );
     let mut unnamed = out(None);
     unnamed.previous_label = None;
     assert_eq!(
         unnamed.summary_with(&calendar),
-        "Started on second@invalid. The other account is out."
+        "Started on second@invalid. The other account was out."
     );
 
     // Defensive variants (PaceSurplus, MissingUsage, SelectedAccount, UserOverride)
@@ -6984,6 +6984,7 @@ fn routed_draft_installs_toggles_dismisses_and_clears_routing_notice() {
     let default = app.known_account(&alternate).unwrap();
     app.choose_accounts_for_test(|registry| registry.set_default(&default));
     report_codex_quota(&mut app, &alternate, false);
+    report_codex_quota(&mut app, &initial_account, true);
     send_and_route(
         &mut app,
         shown_target,
@@ -8477,6 +8478,21 @@ fn a_sole_account_that_is_out_still_sends() {
     assert_eq!(runtime.composer.text().trim(), "");
 }
 
+/// The provider's own sign-in isn't another account until someone uses it.
+#[test]
+fn a_new_chat_on_the_only_account_someone_uses_is_sent() {
+    let (mut app, card, target) = draft_app();
+    let only = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let default = app.known_account(&only).unwrap();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default));
+    report_codex_quota(&mut app, &only, false);
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("Hello"));
+    assert!(!app.draft_routes_through_daemon(target));
+    // Used too, it is.
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+    assert!(app.draft_routes_through_daemon(target));
+}
+
 #[test]
 fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -9102,6 +9118,53 @@ fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_setti
         assert!(moved.starts_with("Continued on "), "{moved}");
         assert!(moved.ends_with(" is out."), "{moved}");
     }
+}
+
+/// The message that asked for the move goes to the conversation on its new
+/// account, once, without the person sending it again.
+#[test]
+fn a_message_goes_once_to_the_conversation_on_its_new_account() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    app.persist();
+    flush_session(&app);
+    let original = chat_runtime(&app, card).session.clone();
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle(), "nothing goes to the original");
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    let switch = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
+    let moved = handle.session();
+    assert_ne!(moved.id, original.id);
+    let task = app.update(Message::ChatUi(Action::Ready(
+        switch,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle.clone()))))),
+    )));
+    drop(app.update(account_commit_reply(task)));
+
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, moved);
+    assert!(Arc::ptr_eq(runtime.handle().unwrap(), &handle));
+    let sent = runtime.commands.in_flight().expect("the message is sent");
+    assert_eq!(
+        sent.sent.as_deref().map(str::trim),
+        Some("Keep this message")
+    );
+    let id = sent.id;
+    assert_eq!(runtime.commands.waiting(), 0);
+    assert!(runtime.composer.text().trim().is_empty());
+
+    let target = runtime.target;
+    drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none(), "it went once");
+    assert_eq!(runtime.commands.waiting(), 0);
+    assert!(runtime.queued.is_none());
+    assert!(runtime.composer.text().trim().is_empty());
 }
 
 /// The cancel of the send waiting at `card` for its automatic account

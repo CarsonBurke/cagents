@@ -7332,6 +7332,7 @@ fn fixture_accounts() -> ChatAccounts<'static> {
         choosable: true,
         choices: Default::default(),
         held: None,
+        stands_in: None,
     }
 }
 
@@ -7908,6 +7909,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 choosable,
                 choices: Default::default(),
                 held: None,
+                stands_in: None,
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");

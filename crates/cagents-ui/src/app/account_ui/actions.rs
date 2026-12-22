@@ -4013,16 +4013,14 @@ impl Cagents {
         self.account_ui.new_work_account(provider, now_ms())
     }
 
-    /// Whether a new conversation of `provider` has more than one listed
-    /// account the daemon could route it to. OMP keeps its own logins.
+    /// Whether a new conversation of `provider` has another account the
+    /// daemon could route it to while its own is out. OMP keeps its own
+    /// logins.
     pub(in crate::app) fn routes_new_chats(&self, provider: Provider) -> bool {
         provider != Provider::Omp
             && self
                 .account_ui
-                .of(provider)
-                .filter(|state| self.account_ui.listed(state))
-                .nth(1)
-                .is_some()
+                .another_account(&self.account_ui.chosen_account(provider))
     }
 
     /// Whether no account of `provider` was chosen for the project that
@@ -4448,6 +4446,7 @@ impl Cagents {
         if !choosable && gauge.is_none() {
             return None;
         }
+        let held = self.account_held_by(provider, recipe);
         Some(ChatAccounts {
             current: current.map_or("Other home", |current| current.label.as_str()),
             gauge,
@@ -4456,7 +4455,10 @@ impl Cagents {
                 accounts: &offered.accounts,
                 current: running,
             },
-            held: self.account_held_by(provider, recipe),
+            held,
+            stands_in: current
+                .filter(|_| held.is_none())
+                .and_then(|current| self.starts_new_work(provider)?.stands_in(&current.id)),
         })
     }
 
