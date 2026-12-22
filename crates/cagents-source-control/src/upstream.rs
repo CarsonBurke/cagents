@@ -60,7 +60,8 @@ pub fn pull<E: ProcessExecutor>(
             operation.noun()
         ));
     }
-    if repository.symbolic_head(worktree, cancellation)? != Some(branch.full_ref()) {
+    let head = repository.symbolic_head(worktree, cancellation)?;
+    if head.is_none_or(|head| head.as_str() != branch.full_ref()) {
         return refused(format!("{} is no longer checked out.", branch.as_str()));
     }
     match fetch(repository, worktree, remote, cancellation)? {
