@@ -362,7 +362,55 @@ fn a_quiet_push_falls_back_to_its_arguments_only_when_it_worked() {
         )
         .is_empty()
     );
-    assert!(command("git push --delete origin feat", "", Some(true)).is_empty());
+}
+
+#[test]
+fn deleting_a_branch_is_not_a_push_of_it() {
+    let deleted = "To github.com:o/r.git\n - [deleted]         feat\n";
+    for script in [
+        "git push --delete origin feat",
+        "git push -d origin feat",
+        "git push -fd origin feat",
+        "git push origin :feat",
+        "git push origin +:feat",
+        "git push origin :refs/heads/feat",
+    ] {
+        for output in ["", deleted] {
+            assert_eq!(work(script, output, Some(true)), [], "{script}: {output}");
+        }
+    }
+    // What the same push sends is still sent.
+    assert_eq!(
+        of(&work("git push -q origin :old feat", "", Some(true))),
+        [(branch(None, "feat"), Relation::Pushed)]
+    );
+}
+
+#[test]
+fn a_command_whose_output_nobody_saw_did_what_its_exit_status_covers() {
+    let pushed = [(branch(None, "feat"), Relation::Pushed)];
+    for script in [
+        "git push origin feat",
+        "cargo test && git push origin feat",
+        "cargo test; git push origin feat",
+        "git push origin feat && echo done",
+        "bash -lc 'git push origin feat'",
+    ] {
+        assert_eq!(of(&unseen_work(script, Some(true))), pushed, "{script}");
+        for succeeded in [Some(false), None] {
+            assert_eq!(unseen_work(script, succeeded), [], "{script}");
+        }
+    }
+    for script in [
+        "git push origin feat; echo done",
+        "git push origin feat || true",
+        "git push origin feat 2>&1 | tail -1",
+        "git push origin feat &",
+        "bash -lc 'git push origin feat; echo done'",
+        "bash -lc 'git push origin feat' | cat",
+    ] {
+        assert_eq!(unseen_work(script, Some(true)), [], "{script}");
+    }
 }
 
 #[test]
@@ -774,6 +822,47 @@ fn forge_tools_create_update_and_name_pull_requests() {
         )),
         vec![(key("o", "r", 11), Relation::Created)]
     );
+    // The description it repeats links to others.
+    let input = r#"{"owner":"o","repo":"r","body":"After https://github.com/o/r/pull/9"}"#;
+    for output in [
+        r#"{"body":"After https://github.com/o/r/pull/9 and https://github.com/o/r/pull/10",
+            "url":"https://api.github.com/repos/o/r/pulls/11",
+            "html_url":"https://github.com/o/r/pull/11"}"#,
+        r#"{"id":"1","url":"https://github.com/o/r/pull/11"}"#,
+        r#"{"pull_request":{"html_url":"https://github.com/o/r/pull/11"},
+            "body":"After https://github.com/o/r/pull/9"}"#,
+        "Created https://github.com/o/r/pull/11\n\nAfter https://github.com/o/r/pull/9",
+    ] {
+        assert_eq!(
+            of(&tool(
+                "mcp__github__create_pull_request",
+                input,
+                output,
+                Some(true)
+            )),
+            vec![
+                (key("o", "r", 9), Relation::Mentioned),
+                (key("o", "r", 11), Relation::Created),
+            ],
+            "{output}"
+        );
+    }
+    // Which of these is new can't be told, and here none is.
+    for output in [
+        "https://github.com/o/r/pull/10 https://github.com/o/r/pull/11",
+        "After https://github.com/o/r/pull/9",
+    ] {
+        assert_eq!(
+            of(&tool(
+                "mcp__github__create_pull_request",
+                input,
+                output,
+                Some(true)
+            )),
+            vec![(key("o", "r", 9), Relation::Mentioned)],
+            "{output}"
+        );
+    }
     assert_eq!(
         of(&tool(
             "mcp__github__merge_pull_request",
