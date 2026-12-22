@@ -17,6 +17,13 @@ use crate::{
 use std::path::{Path, PathBuf};
 
 const WINDOW: u64 = 1;
+/// A command that ran, and its result, as Claude keeps them.
+const TOOL_RAN: &str = concat!(
+    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"make release"}}]}}"#,
+    "\n",
+    r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"released"}]}}"#,
+    "\n",
+);
 
 /// A conversation a window shows, on the reader's default account, which a
 /// provider that refuses `USAGE_LIMIT` as used up runs.
@@ -129,7 +136,7 @@ impl Limited {
     }
 
     /// The conversation's turn ends as its account runs out, with its history
-    /// where Claude keeps it.
+    /// where Claude keeps it. A command had run by then.
     fn run_out(&self) {
         self.run_out_with("USAGE_LIMIT");
     }
@@ -140,7 +147,7 @@ impl Limited {
         eventually("the provider becoming ready", || handle.is_ready());
         let history = self.history(&self.accounts.default);
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
-        std::fs::write(history, "{}\n").unwrap();
+        std::fs::write(history, TOOL_RAN).unwrap();
         self.prompt(self.chat.id, prompt);
         eventually("the account running out", || {
             handle
@@ -275,6 +282,11 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
         "{asked}"
     );
     assert!(!asked.contains("example.invalid"), "{asked}");
+    // It has the result of the command that ran, and isn't given the message
+    // that ran it again.
+    let history = std::fs::read_to_string(chat.history(&chat.accounts.other)).unwrap();
+    assert!(history.starts_with(TOOL_RAN), "{history}");
+    assert!(!asked.contains("USAGE_LIMIT"), "{asked}");
     let handle = chat.handle(successor);
     eventually("the work ending", || handle.is_idle());
     let snapshot = handle.snapshot(None).unwrap();
