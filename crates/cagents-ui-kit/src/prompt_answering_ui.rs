@@ -53,8 +53,8 @@ pub struct SessionReview {
 pub enum PromptReview {
     /// It answers the prompt unless the person does first.
     Answers,
-    /// It won't answer this prompt: it left it for the person, didn't decide
-    /// it in time, or found it waiting when it was turned on.
+    /// It won't answer this prompt: it left it for the person, its run
+    /// failed, or it found it waiting when it was turned on.
     Left,
     /// Answering is turned off for the session.
     Off,

@@ -267,12 +267,13 @@ impl Registry {
         settle_in(&self.db, session, request, at_ms)
     }
 
-    /// The prompts settled within `retention_ms` of `now_ms`.
+    /// The prompts settled within `retention_ms` of `now_ms`, and whether
+    /// that is all of them: false when one kept can't be read.
     pub(crate) fn settled_prompts(
         &self,
         now_ms: u64,
         retention_ms: u64,
-    ) -> Result<Vec<Settled>, String> {
+    ) -> Result<(Vec<Settled>, bool), String> {
         let oldest = now_ms.saturating_sub(retention_ms) as i64;
         self.db
             .execute(
@@ -289,7 +290,8 @@ impl Registry {
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
-        Ok(rows
+        let kept = rows.len();
+        let settled: Vec<Settled> = rows
             .into_iter()
             .filter_map(|(session, at_ms, record)| {
                 Some(Settled {
@@ -298,7 +300,9 @@ impl Registry {
                     at_ms: u64::try_from(at_ms).ok()?,
                 })
             })
-            .collect())
+            .collect();
+        let complete = settled.len() == kept;
+        Ok((settled, complete))
     }
 
     pub(crate) fn prompt_opt_outs(&self) -> Result<Vec<TerminalId>, String> {

@@ -60,6 +60,7 @@ const STALLED_AFTER: Duration = Duration::from_secs(6 * 60);
 /// How often a run is checked for progress.
 const PROGRESS_SAMPLE: Duration = Duration::from_secs(30);
 const STALLED: &str = "The automation's run stopped responding";
+const TAKEN_OVER: &str = "You took over the automation's session";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
     let handle = Handle(Arc::new(Inner {
@@ -136,7 +137,8 @@ struct Work {
     armed: BTreeMap<Uuid, u64>,
     /// Whether it has looked at the sessions since the daemon started. An
     /// automation already on at the first look was on before, so a prompt
-    /// that waited across the restart unsettled is still its own.
+    /// that waited across the restart unsettled is still its own. Also set
+    /// when what was settled before the restart can't be read.
     looked: bool,
     /// The run each automation has in flight, and when it last made progress.
     watches: BTreeMap<Uuid, Watch>,
@@ -268,18 +270,22 @@ impl Handle {
                 .settled_prompts(now, SETTLED_RETENTION_MS)
         });
         match restored {
-            Ok(settled) => self
-                .work()
-                .ledger
-                .restore(settled.into_iter().map(|prompt| {
+            Ok((settled, complete)) => {
+                let mut work = self.work();
+                work.ledger.restore(settled.into_iter().map(|prompt| {
                     (
                         (prompt.session, prompt.request.id.clone()),
                         prompt.request,
                         prompt.at_ms,
                     )
-                })),
+                }));
+                // Without all of them it can't tell which waiting prompts
+                // were left for the person, so all of them stay theirs.
+                work.looked = !complete;
+            }
             Err(error) => {
                 tracing::warn!(%error, "cannot read the permission prompts already settled");
+                self.work().looked = true;
             }
         }
         loop {
@@ -460,6 +466,8 @@ impl Handle {
                 ) {
                     Ok(Some(turn)) => work.ledger.begin(owner, turn),
                     Ok(None) => {}
+                    // An update confirmed meanwhile holds it as above.
+                    Err(_) if agent_execution::mailbox::defers_for_update(host) => break,
                     Err(error) => {
                         tracing::warn!(%error, automation = %owner, "an automation could not start answering prompts");
                         let by = By {
@@ -856,11 +864,16 @@ impl Handle {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             registry.automation_chat_detached(agent)? || registry.agent_is_interactive(agent)?
         };
-        let closed = if taken_over {
-            Err("You took over the automation's session".to_owned())
-        } else {
+        let close = || {
             agent_execution::close_owned(host, &Origin::Automation { id: owner }, agent, None)
                 .map(drop)
+        };
+        let (closed, reason) = if taken_over {
+            (Err(TAKEN_OVER.to_owned()), TAKEN_OVER)
+        } else {
+            // One that failed partway, as on a busy store, is finished by
+            // the next.
+            (close().or_else(|_| close()), STALLED)
         };
         let now = now()?;
         let mut work = self.work();
@@ -883,7 +896,7 @@ impl Handle {
             match work.ledger.claim(key, expected, now) {
                 Claim::Current => {
                     keep_settled(registry, &[(key.clone(), expected.clone())], now);
-                    record(registry, &failed(key, expected, STALLED, by, now));
+                    record(registry, &failed(key, expected, reason, by, now));
                 }
                 Claim::Settled => {}
                 Claim::Gone => record(registry, &superseded(key, expected, by, now)),
@@ -895,7 +908,7 @@ impl Handle {
             let (_, waiting) = work.ledger.disarm(owner, now);
             keep_settled(registry, &waiting, now);
             for (key, request) in &waiting {
-                record(registry, &failed(key, request, STALLED, by, now));
+                record(registry, &failed(key, request, reason, by, now));
             }
         }
         Ok(())
@@ -988,7 +1001,7 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
         .collect();
     let registry_guard = registry.lock().unwrap_or_else(|p| p.into_inner());
     let answerers = registry_guard.prompt_answerers()?;
-    let settled = registry_guard.settled_prompts(now, SETTLED_RETENTION_MS)?;
+    let (settled, _) = registry_guard.settled_prompts(now, SETTLED_RETENTION_MS)?;
     let mut sessions = Vec::new();
     if !answerers.is_empty() && !live.is_empty() {
         let opt_outs: BTreeSet<TerminalId> =
@@ -1044,8 +1057,9 @@ fn stalled(
             .or_insert_with(|| Watch::new(firing, now));
         let mut agent = None;
         let hung = watch.stalled(now, |after| {
-            // A run still queued for a free slot, or being wound up, has
-            // nothing to hang: it counts as progress.
+            // A run still queued for a free slot has nothing to hang: it
+            // counts as progress. One that ended is watched until it is
+            // wound up, since the next can't start before.
             let Some(running) = running_agent(registry, firing) else {
                 return Some(after.unwrap_or_default());
             };
@@ -1072,7 +1086,7 @@ fn stalled(
     stalled
 }
 
-/// The agent running `firing` now.
+/// The agent of `firing`'s run, once it has one.
 fn running_agent(
     registry: &agent_execution::SharedRegistry,
     firing: Uuid,
@@ -1080,9 +1094,6 @@ fn running_agent(
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let firing = registry.automation_firing(firing).ok()?;
     let run = registry.agent_run(firing.run?).ok()?;
-    if !firing.state.is_active() || run.state.is_terminal() {
-        return None;
-    }
     registry.agent(run.agent).ok()
 }
 

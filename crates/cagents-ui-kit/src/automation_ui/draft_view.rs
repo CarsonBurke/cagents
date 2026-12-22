@@ -268,8 +268,8 @@ impl Draft {
         .width(Length::Fill);
         if self.advanced && self.answers_prompts() {
             // Its agent reads conversation anyone could have put words in, so
-            // it never writes or stops to ask, and a precheck would spend the
-            // minute a prompt waits.
+            // it never writes or stops to ask, and a precheck would only keep
+            // the prompt waiting.
             fields = fields.push(form_section(
                 "Execution",
                 "Fixed for an automation that answers prompts",

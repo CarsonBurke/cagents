@@ -56,8 +56,8 @@ impl Cagents {
     }
 }
 
-/// How often a waiting prompt's status is read again: well within the
-/// minute an automation has to decide it.
+/// How often a waiting prompt's status is read again while an automation
+/// decides it.
 const REFRESH: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
