@@ -3747,8 +3747,11 @@ REMOTE_TOOL = """
                record > "$task/target-$2/evidence-arguments"
                if [ "${4:-}" = --executables ]; then
                    printf '%s\\n' "$5" > "$task/executables-$2"
-                   cat "$5"/* > "$task/took-$2"
-                   rm -r "$5"
+                   case $5 in
+                       # Another task's build is copied; a staged upload is moved.
+                       */target-after/dev-runtime) ;;
+                       *) cat "$5"/* > "$task/took-$2"; rm -r "$5" ;;
+                   esac
                fi ;;
         cli) printf '%s\\n' "$*" > "$task/cli" ;;
     esac
@@ -4420,6 +4423,63 @@ class RemoteEvidence(unittest.TestCase):
         self.assertTrue(any(call.startswith(f"build before {self.remote_repository}/.worktrees/cev-mytask-before "
                                             f"--executables {self.remote_task}/upload-before.")
                             for call in self.tool_calls()))
+
+    def held_build(self, task: str, revision: str) -> Path:
+        """Another task on the host whose after side was built from REVISION."""
+        target = self.remote_home / ".local/state/cev" / task / "target-after"
+        (target / "dev-runtime").mkdir(parents=True)
+        (target / "evidence-source").write_text(
+            "\n".join(["/checkout", "zig", "cargo", revision, "tree", "lane browserless"]) + "\n")
+        return target / "dev-runtime"
+
+    def test_a_side_takes_another_tasks_build_of_its_commit(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "new\n"})
+        head = self.git(checkout, "rev-parse", "HEAD")
+        held = self.held_build("train", head)
+        self.run_tool("build", "after", "HEAD", "--from", "train", cwd=checkout)
+        self.assertFalse((self.logs / "gate").exists())
+        built = self.remote_repository / ".worktrees" / "cev-mytask-after"
+        self.assertEqual(self.tool_calls()[-1], f"build after {built} --executables {held}")
+        self.assertIn(f"after\t{checkout}\t{head}\t{head}", (self.task / "sources.tsv").read_text())
+        # A retry uses this task's copy, whatever the other task holds by then.
+        shutil.rmtree(held.parent)
+        self.run_tool("build", "after", "HEAD", "--from", "train", cwd=checkout)
+        self.assertEqual(self.tool_calls()[-1], f"build after {built}")
+
+    def test_a_build_of_another_commit_is_not_taken(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "new\n"})
+        head = self.git(checkout, "rev-parse", "HEAD")
+        self.held_build("train", "0" * 40)
+        for task, holds in (("train", "0" * 40), ("missing", "nothing")):
+            with self.subTest(task=task):
+                result = self.run_tool("build", "after", str(checkout), "--from", task, check=False)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"{task} on buildhost holds {holds}, not a finished after build of {head}",
+                              result.stderr)
+        self.assertFalse((self.logs / "gate").exists())
+        self.assertFalse((self.logs / "remote-tool").exists())
+
+    def test_only_another_tasks_browserless_build_can_be_named(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "new\n"})
+        for arguments in (("--from",), ("--from", "../x"), ("--from", "mytask"),
+                          ("--from", "train", "--integrated")):
+            with self.subTest(arguments=arguments):
+                result = self.run_tool("build", "after", str(checkout), *arguments, check=False)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse((self.logs / "ssh").exists())
+
+    def test_a_pair_takes_only_its_after_side_from_another_task(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
+        held = self.held_build("train", self.git(after, "rev-parse", "HEAD"))
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot home\n")
+        self.run_tool("pair", "--before", str(before), "--after", str(after), "--after-from", "train",
+                      "--steps", str(steps))
+        builds = [call for call in self.tool_calls() if call.startswith("build")]
+        self.assertTrue(builds[0].endswith(f"cev-mytask-after --executables {held}"), builds)
+        self.assertIn(f"cev-mytask-before --executables {self.remote_task}/upload-before.", builds[1])
+        self.assertTrue((self.task / "shots" / "after-home.webp").exists())
 
     def test_sides_built_from_the_tool_keep_their_own_sources(self) -> None:
         (self.tool / "src.rs").write_text("before\n")
