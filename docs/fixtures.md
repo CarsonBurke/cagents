@@ -567,6 +567,12 @@ file contents and use distinctive new text. The fixture drops the reply
 once it has seen those bytes in a request and on disk, then removes the
 marker so the editor can reconnect and read the file.
 
+To drop files on the app, run
+[`tests/fixtures/file-drag-source.py`](../tests/fixtures/file-drag-source.py)
+on the session's compositor with the `file://` URIs to offer, and `drive drag`
+from its **Drag files** label. Dropped on a chat in a device window, a file goes to
+the device's upload store under `devices/fixture-device/`.
+
 To hold a project open that the daemon has already admitted, as a registry
 busy with other work would, create `.cagents-fixture-hold-project-open` in the
 `HOME` of the daemon the window uses: the fixture's own, or
