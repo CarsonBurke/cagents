@@ -594,7 +594,7 @@ fn fixture(protocol: u16) -> PathBuf {
 }
 
 /// The recorded layout of `protocol`. This crate's own tests prove the current
-/// protocol's recording equal to what its types decode.
+/// protocol's recording equal to what its types decode, type names included.
 pub fn recorded(protocol: u16) -> Shapes {
     let path = fixture(protocol);
     let text = std::fs::read_to_string(&path)

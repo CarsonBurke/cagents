@@ -26,7 +26,7 @@ const RETIRED_CHANNEL_WORK: [(&str, &[&str]); 3] = [
 #[test]
 fn every_older_client_is_proven_against_its_recorded_format() {
     // The shared library's `this_protocols_wire_format_is_recorded` proves this
-    // equal to what the types decode.
+    // equal to what the types decode, including the type names used below.
     let current = recorded(PROTOCOL_VERSION);
     for client in OLDER_CLIENTS {
         assert_eq!(

@@ -321,6 +321,19 @@ fn this_protocols_wire_format_is_recorded() {
          prove or retire each OlderClient:\n{}",
         changed.join("\n")
     );
+    // `differences` ignores type names, but the exceptions made for older
+    // clients are looked up by them, and the daemon's proof reads this
+    // recording rather than the types.
+    let names = |shapes: &Shapes| shapes.containers.keys().cloned().collect::<BTreeSet<_>>();
+    assert!(
+        recorded == current,
+        "the wire format is unchanged, but protocol {PROTOCOL_VERSION}'s recording names its \
+         types differently. Record it again with {RECORD}=1; PROTOCOL_VERSION stays. Only one \
+         of the two has: {:?}",
+        names(&recorded)
+            .symmetric_difference(&names(&current))
+            .collect::<Vec<_>>()
+    );
 }
 
 /// The lifecycle contract with a source of `protocol`: the frozen variants,
