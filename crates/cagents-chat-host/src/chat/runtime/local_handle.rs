@@ -2128,6 +2128,15 @@ impl LocalHandle {
             .background_tasks
     }
 
+    /// See [`super::super::Snapshot::latest`].
+    pub(crate) fn latest(&self) -> Arc<super::super::latest::Latest> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest
+            .clone()
+    }
     /// See [`super::super::Snapshot::background_commands`].
     pub(crate) fn background_commands(&self) -> Vec<String> {
         self.0

@@ -4,11 +4,13 @@ use std::{collections::BTreeMap, path::Path};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use super::{Entry, Left, State};
-use crate::model::TerminalId;
+use crate::{chat::latest::Latest, model::TerminalId};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 /// How long a chat nobody settled or went back to keeps its fact.
 const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// How long a chat nobody asked anything of keeps its latest exchange.
+const LATEST_KEPT_MS: u64 = 180 * 24 * 60 * 60 * 1000;
 
 pub(super) struct Store(Connection);
 
@@ -63,8 +65,8 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(failed("it was created by a newer cagents version"));
         }
-        if version < SCHEMA_VERSION {
-            tx.execute_batch(&format!(
+        if version < 1 {
+            tx.execute_batch(
                 "CREATE TABLE unfinished (
                      session TEXT PRIMARY KEY NOT NULL,
                      provider TEXT NOT NULL,
@@ -72,10 +74,26 @@ impl Store {
                      state TEXT NOT NULL,
                      commands TEXT NOT NULL,
                      changed_at_unix_ms INTEGER NOT NULL
-                 ) WITHOUT ROWID;
-                 PRAGMA user_version={SCHEMA_VERSION};"
-            ))
+                 ) WITHOUT ROWID;",
+            )
             .map_err(failed)?;
+        }
+        if version < 2 {
+            tx.execute_batch(
+                "CREATE TABLE latest (
+                     session TEXT PRIMARY KEY NOT NULL,
+                     asked TEXT NOT NULL,
+                     answered TEXT NOT NULL,
+                     started_at_unix_ms INTEGER,
+                     finished_at_unix_ms INTEGER,
+                     changed_at_unix_ms INTEGER NOT NULL
+                 ) WITHOUT ROWID;",
+            )
+            .map_err(failed)?;
+        }
+        if version < SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(failed)?;
         }
         tx.commit().map_err(failed)?;
         Ok(Self(connection))
@@ -143,9 +161,72 @@ impl Store {
         Ok(entries)
     }
 
+    /// What each chat was last asked and answered.
+    pub(super) fn load_latest(&mut self, now: u64) -> Result<Vec<(TerminalId, Latest)>, String> {
+        self.0
+            .execute(
+                "DELETE FROM latest WHERE changed_at_unix_ms < ?1",
+                params![stored(now.saturating_sub(LATEST_KEPT_MS))],
+            )
+            .map_err(failed)?;
+        let mut statement = self
+            .0
+            .prepare(
+                "SELECT session, asked, answered, started_at_unix_ms, finished_at_unix_ms
+                 FROM latest",
+            )
+            .map_err(failed)?;
+        let time = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Latest {
+                        asked: row.get(1)?,
+                        answered: row.get(2)?,
+                        started_at: time(row.get(3)?),
+                        finished_at: time(row.get(4)?),
+                    },
+                ))
+            })
+            .map_err(failed)?;
+        let mut all = Vec::new();
+        for row in rows {
+            let (session, latest) = row.map_err(failed)?;
+            if let Ok(session) = session.parse() {
+                all.push((session, latest));
+            }
+        }
+        Ok(all)
+    }
+
     /// Remembers each chat as given, or forgets it.
-    pub(super) fn write(&mut self, changes: &[(TerminalId, Option<Entry>)]) -> Result<(), String> {
+    pub(super) fn write(
+        &mut self,
+        changes: &[(TerminalId, Option<Entry>)],
+        latest: &[(TerminalId, Latest)],
+        now: u64,
+    ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
+        for (session, latest) in latest {
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO latest
+                     (session, asked, answered, started_at_unix_ms, finished_at_unix_ms,
+                      changed_at_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .and_then(|mut insert| {
+                insert.execute(params![
+                    session.to_string(),
+                    latest.asked,
+                    latest.answered,
+                    latest.started_at.map(stored),
+                    latest.finished_at.map(stored),
+                    stored(now),
+                ])
+            })
+            .map_err(failed)?;
+        }
         for (session, entry) in changes {
             let Some(entry) = entry else {
                 tx.prepare_cached("DELETE FROM unfinished WHERE session = ?1")

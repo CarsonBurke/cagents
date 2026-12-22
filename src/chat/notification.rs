@@ -219,6 +219,16 @@ impl Preview {
         }
     }
 
+    /// The latest live prompt's label, in the words of the person or named by
+    /// who else sent it. Empty until one is known.
+    pub fn asked(&self) -> &str {
+        if self.pending_receipt.is_some() {
+            ""
+        } else {
+            &self.topic
+        }
+    }
+
     /// Bounded response text for a live outcome.
     pub fn response(&self, error: Option<&str>, kind: Kind) -> String {
         if matches!(kind, Kind::Failed | Kind::Interrupted) {

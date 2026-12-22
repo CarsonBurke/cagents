@@ -6375,6 +6375,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::SideAnswer(_)
             | Update::Schedule { .. }
             | Update::BackgroundCommands(_)
+            | Update::Latest(_)
             | Update::LoginVerificationFinished { .. }
             | Update::Execution { .. } => None,
         })

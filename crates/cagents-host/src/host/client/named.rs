@@ -7,13 +7,13 @@ use crate::terminal_ipc::named::{
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
-    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatUnfinished,
-    ChatUnfinishedReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatLatest,
+    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    ChatPendingRequestsReply, ChatUnfinished, ChatUnfinishedReply, MobileSessions, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -331,6 +331,19 @@ fn dispatch(
                 .map(|unfinished| unfinished.serve(host, request))
                 .unwrap_or_default();
             reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
+        }
+        Some(ChatLatest::CAPABILITY) => {
+            let ChatLatest(request) = payload::<ChatLatest>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // The words of every chat, which only what may read the window's
+            // notifications of them may read.
+            admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+            let answer = host
+                .services()
+                .unfinished()
+                .map(|record| record.latest_since(request));
+            reply::<ChatLatest>(frame, proof, ChatLatestReply(answer), Vec::new())
         }
         Some(ChatAccountRoute::CAPABILITY) => {
             let request = payload::<ChatAccountRoute>(frame)?;

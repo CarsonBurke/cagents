@@ -570,6 +570,10 @@ pub enum Update {
     /// reads a retained helper's from its resident metadata.
     #[serde(skip)]
     BackgroundCommands(Vec<String>),
+    /// The chat was asked something, or came to rest; see
+    /// [`super::Snapshot::latest`]. For the daemon alone, as the commands are.
+    #[serde(skip)]
+    Latest(Arc<super::latest::Latest>),
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {

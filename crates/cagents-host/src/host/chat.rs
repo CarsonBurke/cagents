@@ -841,6 +841,12 @@ fn changed_for_instance(
                 }
                 return;
             }
+            Update::Latest(latest) => {
+                if let Some(record) = host.services().unfinished() {
+                    record.latest(id, latest);
+                }
+                return;
+            }
             _ => {}
         }
         if matches!(update, Update::Activity { .. }) {

@@ -400,6 +400,7 @@ impl Server {
         let background_tasks = state.background_tasks;
         let background_commands = state.background_commands.clone();
         let worked_at_exit = state.worked_at_exit;
+        let latest = state.latest.clone();
         let schedule_pending_until = state.schedule.pending_until();
         let schedule = state.schedule.outline();
         let stops_schedule = state.capabilities.stops_schedule;
@@ -490,6 +491,7 @@ impl Server {
             background_tasks: Some(background_tasks),
             background_commands,
             worked_at_exit,
+            latest,
             schedule_pending_until,
             schedule,
             stops_schedule,

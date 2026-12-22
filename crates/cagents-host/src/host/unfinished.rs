@@ -20,6 +20,7 @@
 //! a `ChatStream` and holds neither those, a registry nor a watcher. SQLite
 //! is the writer thread's alone.
 
+mod latest;
 mod store;
 
 use std::{
@@ -359,6 +360,7 @@ struct Shared {
 #[derive(Default)]
 struct Inner {
     record: Record,
+    latest: latest::Exchanges,
     /// Something changed since the writer last looked.
     pending: bool,
     closed: bool,
@@ -399,12 +401,14 @@ impl Handle {
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
         let mut store = store::Store::open(path)?;
         let entries = store.load(now())?;
+        let latest = latest::Exchanges::restored(store.load_latest(now())?);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {
                     entries,
                     ..Record::default()
                 },
+                latest,
                 ..Inner::default()
             }),
             changed: Condvar::new(),
@@ -429,7 +433,7 @@ impl Handle {
 
     fn write_loop(&self, mut store: store::Store) {
         loop {
-            let (changes, closed) = {
+            let (changes, latest, closed) = {
                 let mut inner = self
                     .0
                     .changed
@@ -444,17 +448,22 @@ impl Handle {
                         (id, entry.cloned())
                     })
                     .collect();
-                (changes, inner.closed)
+                let latest = inner.latest.take_unwritten();
+                (changes, latest, inner.closed)
             };
-            if !changes.is_empty()
-                && let Err(error) = store.write(&changes)
+            if !(changes.is_empty() && latest.is_empty())
+                && let Err(error) = store.write(&changes, &latest, now())
             {
-                tracing::warn!(%error, "could not remember which chats are at work");
+                tracing::warn!(%error, "could not remember what chats are doing");
                 // Tried again with the next change.
-                self.lock()
+                let mut inner = self.lock();
+                inner
                     .record
                     .unwritten
                     .extend(changes.into_iter().map(|(id, _)| id));
+                inner
+                    .latest
+                    .write_again(latest.into_iter().map(|(id, _)| id));
             }
             if closed {
                 return;
@@ -511,9 +520,38 @@ impl Handle {
         self.change(|record| record.not_stopping(id));
     }
 
+    fn exchange(&self, change: impl FnOnce(&mut latest::Exchanges)) {
+        let mut inner = self.lock();
+        change(&mut inner.latest);
+        if inner.latest.has_unwritten() {
+            inner.pending = true;
+            drop(inner);
+            self.0.changed.notify_one();
+        }
+    }
+
+    /// `id` was asked something, or came to rest. Nothing is announced: a
+    /// client that lists agents reads what changed along with their states.
+    pub(super) fn latest(&self, id: TerminalId, latest: &crate::chat::latest::Latest) {
+        self.exchange(|exchanges| exchanges.observe(id, latest));
+    }
+
+    /// The agent in terminal `id` is in `state`, all its screen can tell.
+    pub(super) fn terminal(&self, id: TerminalId, state: ActivityState) {
+        self.exchange(|exchanges| exchanges.terminal(id, state, now()));
+    }
+
+    pub(super) fn latest_since(
+        &self,
+        request: crate::chat::latest::Request,
+    ) -> crate::chat::latest::Reply {
+        self.lock().latest.since(request.since)
+    }
+
     /// The chat left the daemon's list.
     #[must_use = "a change is announced to the windows"]
     pub(super) fn removed(&self, id: TerminalId) -> bool {
+        self.lock().latest.left(id);
         self.change_chat(id, |record| {
             record.removed(id);
             false
@@ -667,6 +705,10 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
         return;
     };
     let handle = record.handle();
+    unfinished.exchange(|exchanges| {
+        exchanges.listed(id);
+        exchanges.observe(id, &handle.latest());
+    });
     if handle.is_ending() || handle.is_read_only_history() {
         return;
     }

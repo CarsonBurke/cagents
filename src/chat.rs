@@ -15,6 +15,7 @@ pub mod draft_permission;
 pub mod edit_preview;
 pub mod failure;
 pub mod fresh;
+pub mod latest;
 pub mod managed_permission;
 pub mod notification;
 pub mod permission_mode;
@@ -1236,6 +1237,10 @@ pub struct Snapshot {
     /// Off the client wire for the same reason as the count.
     #[serde(skip)]
     pub worked_at_exit: Option<bool>,
+    /// What it was last asked and answered, as this process saw it. Off the
+    /// client wire for the same reason as the commands.
+    #[serde(skip)]
+    pub latest: std::sync::Arc<latest::Latest>,
     /// Whether the provider takes commands, so that what waits to be sent
     /// can wait for it rather than for a refusal.
     pub ready: bool,

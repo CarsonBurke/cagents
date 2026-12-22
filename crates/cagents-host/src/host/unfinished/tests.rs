@@ -359,8 +359,39 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     chat.ends(false);
     let mut store = store::Store::open(&path).unwrap();
     let entry = chat.0.entries.get(&chat.1.id).cloned();
-    store.write(&[(chat.1.id, entry)]).unwrap();
+    store.write(&[(chat.1.id, entry)], &[], NOW).unwrap();
     let day = 24 * 60 * 60 * 1000;
     assert_eq!(store.load(NOW + 29 * day).unwrap().len(), 1);
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
+}
+
+/// A daemon restart keeps what each chat was asked and answered, for when
+/// the chat is listed again.
+#[test]
+fn the_latest_exchange_outlives_the_daemon() {
+    use crate::chat::latest::Latest;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chats.sqlite3");
+    let chat = session(None).id;
+    let latest = Latest {
+        asked: "Rank the results".into(),
+        answered: "Recency wins.".into(),
+        started_at: Some(1),
+        finished_at: Some(2),
+    };
+    let first = {
+        let (handle, writer) = Handle::at(&path).unwrap();
+        handle.latest(chat, &latest);
+        drop(writer);
+        handle.latest_since(Default::default())
+    };
+    assert_eq!(first.chats.len(), 1);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let since = |mark| handle.latest_since(crate::chat::latest::Request { since: Some(mark) });
+    let restarted = since(first.mark);
+    assert!(restarted.all, "another daemon's count means nothing here");
+    assert!(restarted.chats.is_empty());
+    handle.exchange(|exchanges| exchanges.listed(chat));
+    let listed = since(restarted.mark);
+    assert_eq!(listed.chats[0].latest, latest);
 }
