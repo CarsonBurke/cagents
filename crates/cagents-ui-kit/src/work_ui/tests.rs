@@ -63,6 +63,10 @@ fn item(branch: &str, project: &str) -> Item {
         derived: Column::InProgress,
         pinned: false,
         head_comparison: None,
+        subject: None,
+        summary: None,
+        size: None,
+        record: Default::default(),
     }
 }
 
@@ -525,6 +529,9 @@ fn scope_and_query_filter_cards_and_a_closed_project_leaves_scope() {
         review: None,
         updated_at: String::new(),
         read: None,
+        size: None,
+        created_at: None,
+        mergeable: None,
     });
     watched(
         &mut state,
@@ -1036,6 +1043,9 @@ fn an_open_pull_request_says_its_checks_and_review_as_named_glyphs() {
         review: Some(crate::work::Review::ChangesRequested),
         updated_at: String::new(),
         read: None,
+        size: None,
+        created_at: None,
+        mergeable: None,
     };
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let described = |pull_request: &PullRequest| {
@@ -1198,6 +1208,9 @@ fn a_list_row_leads_with_its_pull_request_and_marks_what_needs_the_user() {
         // Read a moment before the board was generated, so its state
         // is current.
         read: Some(crate::work::Read::new("reader", 1_000)),
+        size: None,
+        created_at: None,
+        mergeable: None,
     });
     card.head_comparison = Some(crate::work::HeadComparison {
         unpushed: Some(true),
@@ -1361,6 +1374,63 @@ fn a_detached_checkout_is_called_by_its_folder() {
     assert_eq!(title(&card), "Detached HEAD");
 }
 
+/// Without a pull request, a card leads with what its first commit or its
+/// agent says the work is, and names its branch or folder beneath it.
+#[test]
+fn a_card_leads_with_the_words_its_commits_or_its_agent_have_for_it() {
+    let mut state = State::default();
+    let mut card = item("feat/search", "atlas");
+    connected(&mut state, 1, board(vec![card.clone()]));
+    let (texts, _) = card_words(&state, &card);
+    assert_eq!(texts[..2], ["feat/search", "atlas"], "{texts:?}");
+
+    card.sessions = vec![crate::work::Session {
+        title: Some("Search ranking".into()),
+        ..session(1, Some(crate::agent::Provider::Claude), ActivityState::Idle)
+    }];
+    let (texts, _) = card_words(&state, &card);
+    assert_eq!(texts[..2], ["Search ranking", "feat/search · atlas"]);
+
+    card.subject = Some("Rank search results by recency".into());
+    connected(&mut state, 2, board(vec![card.clone()]));
+    for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
+        assert_eq!(texts[0], "Rank search results by recency", "{texts:?}");
+        assert!(
+            texts.contains(&"feat/search · atlas".to_owned()),
+            "{texts:?}"
+        );
+        assert!(
+            names.iter().any(|name| name
+                == "Open Rank search results by recency, feat/search, Branch, In progress"),
+            "{names:?}"
+        );
+    }
+    for query in ["recency", "feat/search"] {
+        state.update(Action::Filter(SearchEvent::Input(query.into())));
+        assert_eq!(state.visible().count(), 1, "{query}");
+    }
+
+    // A checkout on no branch still says so.
+    card.key = ItemKey::Worktree("/repos/atlas/.worktrees/try".into());
+    card.branch = None;
+    card.worktree = Some(crate::work::Worktree {
+        path: "/repos/atlas/.worktrees/try".into(),
+        primary: false,
+        locked: false,
+        created_at_unix_ms: None,
+    });
+    card.sessions[0].state = ActivityState::Working;
+    let (texts, _) = card_words(&state, &card);
+    assert_eq!(
+        texts[..2],
+        ["Rank search results by recency", "try · atlas"]
+    );
+    assert_eq!(
+        open_name(&card, Holds::default()),
+        "Open Rank search results by recency, try, detached HEAD, An agent is working, In progress"
+    );
+}
+
 /// A card leads with its pull request's title, as its list row does, and
 /// names its number, branch and project quietly beneath it, with its age.
 #[test]
@@ -1379,6 +1449,9 @@ fn a_card_leads_with_its_pull_request_like_its_list_row() {
         review: None,
         updated_at: String::new(),
         read: None,
+        size: None,
+        created_at: None,
+        mergeable: None,
     });
     connected(&mut state, 1, board(vec![card.clone()]));
     let (texts, _) = card_words(&state, &card);
@@ -1418,6 +1491,9 @@ fn a_cards_pull_request_state_lapses_with_its_projects_last_poll() {
         review: None,
         updated_at: String::new(),
         read: None,
+        size: None,
+        created_at: None,
+        mergeable: None,
     });
     let mut synced = (*board(vec![card.clone()])).clone();
     synced.projects[0].forge = Forge::Synced {
@@ -1477,6 +1553,9 @@ fn cached_branch_lookup_is_not_extended_by_project_sync_but_same_credential_obse
         review: Some(crate::work::Review::Approved),
         updated_at: "2026-12-01T00:00:01Z".into(),
         read: Some(Read::new("me", first_read)),
+        size: None,
+        created_at: None,
+        mergeable: None,
     };
     card.pull_request = Some(pr.clone());
     let mut synced = (*board(vec![card.clone()])).clone();
@@ -1825,6 +1904,9 @@ fn board_frame_workload() {
                     review: reviews[index % reviews.len()],
                     updated_at: String::new(),
                     read: None,
+                    size: None,
+                    created_at: None,
+                    mergeable: None,
                 });
                 // Sorted, labelled and laid out as one layered mark
                 // per card or row.
