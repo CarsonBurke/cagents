@@ -522,6 +522,7 @@ fn dispatch(
                 ItemRequest::Comment { .. }
                 | ItemRequest::Reword { .. }
                 | ItemRequest::Remove { .. }
+                | ItemRequest::Give { .. }
                 | ItemRequest::Seen { .. } => {
                     candidate_writer(host, client_id, &request.authority)?
                 }

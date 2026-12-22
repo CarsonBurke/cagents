@@ -5,7 +5,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
 
 use crate::{
-    candidates::items::{Comment, ItemRecord, ItemRef, Look, Place},
+    candidates::items::{Comment, Given, GivenComment, ItemRecord, ItemRef, Look, Place},
+    model::TerminalId,
     work::ItemKey,
 };
 
@@ -73,7 +74,10 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              at_ms INTEGER NOT NULL,
              text TEXT,
              place TEXT,
-             revision INTEGER NOT NULL DEFAULT 0
+             revision INTEGER NOT NULL DEFAULT 0,
+             given_revision INTEGER,
+             given_at_ms INTEGER,
+             given_session TEXT
          );
          CREATE INDEX IF NOT EXISTS item_comments_item
              ON item_comments(project, key, sequence);
@@ -134,10 +138,10 @@ impl Store {
         record(self.connection(), item)
     }
 
-    /// The items that have comments, each with those filed under exactly its
-    /// names: as many as fit in `max_bytes`, and at least one, that come
+    /// The items that have comments that wait, each with those filed under
+    /// exactly its names: as many as fit in `max_bytes`, and at least one, that come
     /// after `after` in the order they are kept.
-    pub(super) fn commented_items(
+    pub(super) fn waiting_items(
         &self,
         after: Option<&Subject>,
         max_items: usize,
@@ -146,10 +150,11 @@ impl Store {
         let mut statement = self
             .connection()
             .prepare_cached(
-                "SELECT id, at_ms, text, place, revision, project, key,
-                        coalesce(pull_request, '')
+                "SELECT id, at_ms, text, place, revision,
+                        given_revision, given_at_ms, given_session,
+                        project, key, coalesce(pull_request, '')
                  FROM item_comments
-                 WHERE text IS NOT NULL
+                 WHERE text IS NOT NULL AND given_revision IS NOT revision
                    AND (?1 IS NULL
                         OR (project, key, coalesce(pull_request, '')) > (?1, ?2, ?3))
                  ORDER BY project, key, coalesce(pull_request, ''), sequence",
@@ -167,9 +172,9 @@ impl Store {
         let mut size = 0;
         while let Some(row) = rows.next().map_err(database)? {
             let names: (String, String, String) = (
-                row.get(5).map_err(database)?,
-                row.get(6).map_err(database)?,
-                row.get(7).map_err(database)?,
+                row.get(8).map_err(database)?,
+                row.get(9).map_err(database)?,
+                row.get(10).map_err(database)?,
             );
             let comment = comment(row)?;
             size += encode(&comment)?.len();
@@ -289,6 +294,38 @@ impl Store {
                 Ok(())
             }
         })
+    }
+
+    /// Counts each of `comments` as given to `session`, unless it says
+    /// something else by now or another got it first.
+    pub(super) fn give_comments(
+        &mut self,
+        comments: &[GivenComment],
+        session: Option<TerminalId>,
+        at_unix_ms: u64,
+    ) -> Result<()> {
+        let session = session.map(|session| session.to_string());
+        let (tx, revision) = self.begin_tx()?;
+        let before = tx.total_changes();
+        for comment in comments {
+            tx.execute(
+                "UPDATE item_comments
+                 SET given_revision=revision, given_at_ms=?3, given_session=?4
+                 WHERE id=?1 AND revision=?2 AND text IS NOT NULL
+                   AND given_revision IS NOT revision",
+                params![
+                    comment.id.to_string(),
+                    comment.revision,
+                    at_unix_ms,
+                    session
+                ],
+            )
+            .map_err(database)?;
+        }
+        if tx.total_changes() > before {
+            commit_change(tx, revision)?;
+        }
+        Ok(())
     }
 
     /// Keeps a look, unless there was a later one.
@@ -460,7 +497,9 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
         .map_err(database)?;
     let mut statement = db
         .prepare_cached(
-            "SELECT id, at_ms, text, place, revision, pull_request FROM item_comments
+            "SELECT id, at_ms, text, place, revision,
+                    given_revision, given_at_ms, given_session, pull_request
+             FROM item_comments
              WHERE ((project=?1 AND key IN (?2, ?3)) OR pull_request=?4) AND text IS NOT NULL
              ORDER BY sequence",
         )
@@ -475,12 +514,16 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
         .map_err(database)?;
     let mut comments = Vec::new();
     while let Some(row) = rows.next().map_err(database)? {
-        let left_on: Option<String> = row.get(5).map_err(database)?;
+        let comment = comment(row)?;
+        let left_on: Option<String> = row.get(8).map_err(database)?;
+        let left_on = left_on.filter(|left_on| item.pull_request.as_ref() != Some(left_on));
+        // Of what was said about an earlier one, only what waits still matters.
+        if left_on.is_some() && !comment.waits() {
+            continue;
+        }
         comments.push(Comment {
-            earlier_pull_request: left_on
-                .filter(|left_on| item.pull_request.as_ref() != Some(left_on))
-                .and_then(|left_on| address(&left_on)),
-            ..comment(row)?
+            earlier_pull_request: left_on.and_then(|left_on| address(&left_on)),
+            ..comment
         });
     }
     Ok(ItemRecord {
@@ -491,7 +534,7 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
 }
 
 /// The comment in the first columns of `row`: its ID, time, text, place and
-/// revision.
+/// revision, and of the last time it was given its revision, time and session.
 fn comment(row: &Row<'_>) -> Result<Comment> {
     let id: String = row.get(0).map_err(database)?;
     let place: Option<String> = row.get(3).map_err(database)?;
@@ -508,6 +551,17 @@ fn comment(row: &Row<'_>) -> Result<Comment> {
             })
         }),
         earlier_pull_request: None,
+        given: match row.get(5).map_err(database)? {
+            Some(revision) => Some(Given {
+                revision,
+                at_unix_ms: row.get(6).map_err(database)?,
+                session: row
+                    .get::<_, Option<String>>(7)
+                    .map_err(database)?
+                    .and_then(|session| session.parse().ok()),
+            }),
+            None => None,
+        },
     })
 }
 

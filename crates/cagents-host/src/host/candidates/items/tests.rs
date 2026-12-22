@@ -12,10 +12,11 @@ use crate::{
     agent_execution::Presenter,
     candidates::{
         MAX_TEXT_BYTES,
-        items::{Lines, Side, Spot},
+        items::{GivenComment, Lines, Side, Spot},
     },
     control::{ControlClient, ControlError},
     host::candidates::tests::{close_shell, fixture, hosted_shell},
+    model::TerminalId,
     terminal_ipc::ProtocolErrorCode,
 };
 
@@ -380,7 +381,7 @@ fn every_item_with_comments_can_be_listed() {
     // An answer holds whole items, and one at least.
     let store = desk.candidates();
     let page = |after: Option<&Subject>, items, bytes| {
-        let page = store.store().commented_items(after, items, bytes);
+        let page = store.store().waiting_items(after, items, bytes);
         page.unwrap()
             .iter()
             .map(|record| record.comments.len())
@@ -390,6 +391,75 @@ fn every_item_with_comments_can_be_listed() {
     assert_eq!(page(None, 100, 1), [2]);
     let first = subject(&items[0]).unwrap();
     assert_eq!(page(Some(&first), 100, 1), [2]);
+}
+
+/// Two messages can hold the same comment, and it can be changed while one is
+/// sent. It is the first one's, and what nobody was told keeps waiting.
+#[test]
+fn a_given_comment_waits_again_only_once_it_says_something_new() {
+    let desk = Desk::new();
+    let item = desk.pull_request(7);
+    let [one, two] = ["One", "Two"].map(|text| desk.comment(&item, text));
+    let give = |session: u128, comments: &[(Uuid, u32)]| {
+        let comments = comments
+            .iter()
+            .map(|(id, revision)| GivenComment {
+                id: *id,
+                revision: *revision,
+            })
+            .collect();
+        let request = ItemRequest::Give {
+            comments,
+            session: Some(TerminalId(Uuid::from_u128(session))),
+        };
+        let answer = desk
+            .candidates()
+            .process_items(&desk.host, Authority::default(), request);
+        assert_eq!(answer.unwrap(), []);
+    };
+    let given = |id: Uuid| {
+        let comments = desk.record(&item).comments;
+        let comment = comments.into_iter().find(|it| it.id == id).unwrap();
+        let to = comment.given.and_then(|given| given.session);
+        (to.map(|session| session.0.as_u128()), comment.waits())
+    };
+    let reword = |id, revision, text: &str| {
+        desk.ask(ItemRequest::Reword {
+            item: item.clone(),
+            id,
+            revision,
+            text: text.into(),
+        })
+        .unwrap();
+    };
+
+    // The second comment is changed before the message with it is accepted.
+    reword(two, 0, "Two, but");
+    give(1, &[(one, 0), (two, 0), (Uuid::new_v4(), 0)]);
+    assert_eq!(given(one), (Some(1), false));
+    assert_eq!(given(two), (None, true));
+    assert_eq!(desk.commented()[0].1, ["Two, but"]);
+
+    // Another message with both, and the first one's request again.
+    give(2, &[(one, 0), (two, 1)]);
+    let revision = desk.revision();
+    give(1, &[(one, 0), (two, 0)]);
+    assert_eq!(desk.revision(), revision);
+    assert_eq!(given(one), (Some(1), false));
+    assert_eq!(given(two), (Some(2), false));
+    assert!(desk.commented().is_empty());
+    // Dealt with there, so the next pull request shows neither.
+    assert!(desk.comments(&desk.pull_request(8)).is_empty());
+
+    // Changed after it was given, it waits just as if changed before.
+    reword(one, 0, "One more");
+    desk.restart();
+    assert_eq!(given(one), (Some(1), true));
+    assert_eq!(desk.comments(&desk.pull_request(8)), ["One more"]);
+    give(3, &[(one, 1)]);
+    assert_eq!(given(one), (Some(3), false));
+    desk.remove(&item, one, 1).unwrap();
+    assert_eq!(desk.comments(&item), ["Two, but"]);
 }
 
 /// A place that can't be read, as after a downgrade or damage, costs only
@@ -617,7 +687,7 @@ fn an_item_needs_a_name_that_finds_it_again() {
         let items = vec![item.clone(); count];
         desk.candidates().read_items(&items)
     };
-    let most = usize::from(MAX_LIMIT);
+    let most = MAX_ITEMS;
     assert_eq!(read(most).unwrap().len(), most);
     assert!(read(most + 1).is_err());
 }
@@ -682,6 +752,10 @@ fn only_the_person_writes() {
             head: None,
             at_unix_ms: None,
         },
+        ItemRequest::Give {
+            comments: vec![GivenComment { id, revision: 0 }],
+            session: None,
+        },
         ItemRequest::Remove {
             item: item.clone(),
             id,
@@ -736,7 +810,7 @@ fn only_the_person_writes() {
             .unwrap(),
         kept
     );
-    let [_, _, _, remove] = writes;
+    let [_, _, _, _, remove] = writes;
     let after = candidates
         .process_items(&host, from_the_shell(true), remove)
         .unwrap();

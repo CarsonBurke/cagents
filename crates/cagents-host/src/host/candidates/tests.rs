@@ -241,7 +241,7 @@ fn list_filters_before_paging_through_closed_history() {
 const USER: ClientId = 1;
 const AGENT: ClientId = 2;
 
-pub(super) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
+pub(in crate::host) fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
     let temp = tempfile::Builder::new()
         .prefix("cagents-candidates-")
         .tempdir_in("/var/tmp")

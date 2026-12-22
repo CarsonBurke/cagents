@@ -4,12 +4,11 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     agent_execution::Authority,
-    candidates::{
-        MAX_LIMIT,
-        items::{Comment, ItemRecord, ItemRef, ItemRequest, Look, MAX_QUOTE_BYTES, Place},
+    candidates::items::{
+        Comment, ItemRecord, ItemRef, ItemRequest, Look, MAX_ITEMS, MAX_QUOTE_BYTES, Place,
     },
     github_identity::PullRequestKey,
-    host::{client, state::SharedHost},
+    host::{client, control_gate, state::SharedHost},
     repository::Oid,
     terminal_ipc::ProtocolError,
     work::ItemKey,
@@ -47,7 +46,7 @@ impl Handle {
             ItemRequest::Waiting { after } => {
                 let after = after.as_ref().map(subject).transpose().map_err(invalid)?;
                 self.store()
-                    .commented_items(after.as_ref(), usize::from(MAX_LIMIT), MAX_REPLY_BYTES)
+                    .waiting_items(after.as_ref(), MAX_ITEMS, MAX_REPLY_BYTES)
                     .map_err(invalid)
             }
             ItemRequest::Comment {
@@ -77,6 +76,13 @@ impl Handle {
                     store.remove_comment(item, id, revision, now_ms())
                 })
             }
+            ItemRequest::Give { comments, session } => {
+                let _admitted = admit_person(host, &authority)?;
+                self.store()
+                    .give_comments(&comments, session, now_ms())
+                    .map_err(invalid)?;
+                Ok(Vec::new())
+            }
             ItemRequest::Seen {
                 item,
                 head,
@@ -96,8 +102,8 @@ impl Handle {
     }
 
     fn read_items(&self, items: &[ItemRef]) -> Result<Vec<ItemRecord>, String> {
-        if items.len() > usize::from(MAX_LIMIT) {
-            return Err(format!("Read at most {MAX_LIMIT} candidates at once"));
+        if items.len() > MAX_ITEMS {
+            return Err(format!("Read at most {MAX_ITEMS} candidates at once"));
         }
         let subjects = items.iter().map(subject).collect::<Result<Vec<_>, _>>()?;
         let store = self.store();
@@ -124,14 +130,7 @@ impl Handle {
         change: impl FnOnce(&mut super::store::Store, &Subject) -> Result<ItemRecord, String>,
     ) -> Result<Vec<ItemRecord>, ProtocolError> {
         let subject = subject(item).map_err(invalid)?;
-        let gate = client::control_gate(host);
-        let _admitted = gate
-            .shared_or_exit()
-            .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
-        client::ensure_control_open(host)?;
-        actor(host, authority)?
-            .require_user()
-            .map_err(|_| permission_denied(NOT_THE_PERSON.into()))?;
+        let _admitted = admit_person(host, authority)?;
         let record = change(&mut self.store(), &subject).map_err(invalid)?;
         // The board may have moved on from what the person was shown.
         if let Some(work) = host.services().work() {
@@ -206,6 +205,22 @@ pub(in crate::host) struct Opened {
     pub(in crate::host) until_unix_ms: u64,
 }
 
+/// Admits a change that is only the person's to make, unless the daemon is
+/// about to exit.
+fn admit_person<'a>(
+    host: &'a SharedHost,
+    authority: &Authority,
+) -> Result<control_gate::Shared<'a>, ProtocolError> {
+    let admitted = client::control_gate(host)
+        .shared_or_exit()
+        .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
+    client::ensure_control_open(host)?;
+    actor(host, authority)?
+        .require_user()
+        .map_err(|_| permission_denied(NOT_THE_PERSON))?;
+    Ok(admitted)
+}
+
 fn subject(item: &ItemRef) -> Result<Subject, String> {
     let key = item.key.storage_key();
     // Only a key that reads back as itself still names the item later.
@@ -264,6 +279,7 @@ fn new_comment(id: uuid::Uuid, text: String, place: Option<Place>) -> Result<Com
         revision: 0,
         place: place.map(check_place).transpose()?,
         earlier_pull_request: None,
+        given: None,
     })
 }
 

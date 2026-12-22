@@ -7,11 +7,17 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::work::{ItemKey, PullRequest, PullRequestState};
+use crate::{
+    model::TerminalId,
+    work::{ItemKey, PullRequest, PullRequestState},
+};
 
 /// How much of what a comment is about is kept with it, in bytes: what the
 /// lines said, or what describes the picture. The daemon cuts what is longer.
 pub const MAX_QUOTE_BYTES: usize = 4 * 1024;
+
+/// How many items one request can name, which is more than a list shows.
+pub const MAX_ITEMS: usize = 500;
 
 /// Names an item of the board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,12 +77,13 @@ impl ItemRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemRequest {
-    /// At most [`super::MAX_LIMIT`] items. Refused when their records don't
+    /// At most [`MAX_ITEMS`] items. Refused when their records don't
     /// fit in one reply, which takes thousands of comments; a single item's
     /// always do.
     Read { items: Vec<ItemRef> },
-    /// The items that have comments, on the board or not: a branch leaves it
-    /// once its pull request is finished, with whatever is left on it. The
+    /// The items that have comments that wait, on the board or not: a branch
+    /// leaves it once its pull request is finished, with whatever is left on
+    /// it. The
     /// answer has a record for each, with its [`ItemRecord::item`] and only
     /// the comments filed under exactly that. It holds as many as fit; ask
     /// again `after` the last of them until none are left.
@@ -108,6 +115,17 @@ pub enum ItemRequest {
         item: ItemRef,
         id: Uuid,
         revision: u32,
+    },
+    /// An agent was given these comments, to be sent once the message with
+    /// them was accepted. One that was changed since its revision keeps
+    /// waiting, as nobody was given what it says now, and one that an agent
+    /// has already stays that one's. So it can be sent again. Answered with
+    /// no records.
+    Give {
+        comments: Vec<GivenComment>,
+        /// The chat or terminal that got them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<TerminalId>,
     },
     /// The person has seen the item, to be sent when they open it. Changes
     /// nothing when they looked at it later than this.
@@ -158,6 +176,34 @@ pub struct Comment {
     /// left, if it is in another or in none now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_pull_request: Option<String>,
+    /// The last time an agent was given it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<Given>,
+}
+
+impl Comment {
+    /// Whether no agent was given what it says now.
+    pub fn waits(&self) -> bool {
+        self.given
+            .as_ref()
+            .is_none_or(|given| given.revision != self.revision)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Given {
+    /// What it said then; see [`Comment::revision`].
+    pub revision: u32,
+    pub at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<TerminalId>,
+}
+
+/// A comment as an agent was told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenComment {
+    pub id: Uuid,
+    pub revision: u32,
 }
 
 fn is_zero(revision: &u32) -> bool {
@@ -376,6 +422,16 @@ mod tests {
                 }}),
             ),
             (
+                ItemRequest::Give {
+                    comments: vec![GivenComment { id, revision: 0 }],
+                    session: Some(TerminalId(id)),
+                },
+                serde_json::json!({"give": {
+                    "comments": [{"id": id_json, "revision": 0}],
+                    "session": id_json
+                }}),
+            ),
+            (
                 ItemRequest::Waiting { after: None },
                 serde_json::json!({"waiting": {}}),
             ),
@@ -411,6 +467,7 @@ mod tests {
                 "revision": 2,
                 "place": {"kind": "added_later", "any": [1]},
                 "earlier_pull_request": "https://github.com/me/app/pull/6",
+                "given": {"revision": 1, "at_unix_ms": 6, "added_later": 1},
                 "added_later": 1
             }],
             "added_later": {}
@@ -427,6 +484,11 @@ mod tests {
                     revision: 2,
                     place: Some(Place::Other),
                     earlier_pull_request: Some("https://github.com/me/app/pull/6".into()),
+                    given: Some(Given {
+                        revision: 1,
+                        at_unix_ms: 6,
+                        session: None,
+                    }),
                 }],
             }
         );
