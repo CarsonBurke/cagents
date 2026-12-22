@@ -3065,9 +3065,11 @@ the order given onto the current `origin/main`, checks the union out in
 `.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
 the changes reach. The build host may still run them one after another, in the
 slot that already holds this checkout's output. It works out the lanes as
-`scripts/land-pr` does. The union is never pushed. A change that conflicts is left out, naming the
-files and which of the others edit them, and the rest go on. `--merge-only`
-stops there, which takes seconds and compiles nothing.
+`scripts/land-pr` does. The union is never pushed. A change that conflicts is
+left out, naming the files and which of the others edit them, and the rest go
+on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
+the worktree alone while lanes run: a lane reads its sources when its turn
+comes, and none counts if they changed.
 
 The report lists the exact head tested for each change and the result of each
 lane it reaches. For a failed lane it names the compiler errors and failing
@@ -3078,8 +3080,10 @@ tells you. Tell the owner, leave the change out and run the train again rather
 than wait for a fix.
 
 A lane that passes on the union counts as that lane for every head in the
-report. Say in the PR that it ran on the integration, then land each change by
-itself with `scripts/land-pr NUMBER --expect-head SHA`. A push after the train
+report, as long as they all land. One may pass only because another is there,
+so if you drop one, check whether the rest use anything it adds. Say in the PR
+that the lane ran on the integration, then land each change by itself with
+`scripts/land-pr NUMBER --expect-head SHA`. A push after the train
 needs only what its own difference calls for: nothing for a comment or a
 script, the module's tests for a contained edit, another train for the rest.
 `main` moves as they land, so build the next train rather than adding to this

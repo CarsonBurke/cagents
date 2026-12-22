@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,15 +20,19 @@ import script_loader
 train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train")
 
 # `mise trust`, or `mise run test:LANE`: prints what the fixture says that
-# lane prints and fails if it says anything, and records where it ran.
+# lane prints and fails if it says anything, and records what it ran on. The
+# fixture can make it hang, with a child as a build has, or edit the worktree.
 FAKE_MISE = r"""#!/bin/bash
 [ "$1" = run ] || exit 0
 lane=${2#test:}
-printf '%s %s\n' "$lane" "$(git rev-parse HEAD)" >>"$FIXTURE_ROOT/ran"
 if [ -e "$FIXTURE_ROOT/hang" ]; then
-    trap 'echo "$lane" >>"$FIXTURE_ROOT/stopped"; exit 143' TERM
-    while :; do sleep 0.05; done
+    hang() { trap 'echo "$1" >>"$FIXTURE_ROOT/stopped"; exit 143' TERM; for _ in {1..600}; do sleep 0.1; done; }
+    hang child &
+    printf '%s %s\n' "$lane" "$CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS" >>"$FIXTURE_ROOT/ran"
+    hang "$lane"
 fi
+printf '%s %s\n' "$lane" "$(git rev-parse HEAD)" >>"$FIXTURE_ROOT/ran"
+[ ! -e "$FIXTURE_ROOT/meddle" ] || . "$FIXTURE_ROOT/meddle"
 [ ! -e "$FIXTURE_ROOT/$lane.out" ] || { cat "$FIXTURE_ROOT/$lane.out"; exit 101; }
 """
 
@@ -144,8 +149,39 @@ class MergeTrain(unittest.TestCase):
         self.git("switch", "-q", "main")
         self.assertEqual(self.run_train("1", "3", "2"), train.LEFT_OUT, self.output)
         self.assertRegex(self.output, r"#3 \w+: LEFT OUT, conflicts in\n +src/a.rs \(edited by #1\)")
+        self.assertIn(f"on main {self.main[:12]}", self.output)
         self.assertIn("2 of 3 changes", self.output)
         self.assertIn(f"#2 {self.two}: host passed", self.output)
+
+    def test_a_conflict_with_main_alone_says_so(self):
+        self.git("switch", "-q", "main")
+        self.commit("src/ä.rs", "main\n")
+        self.git("push", "-q", "origin", "main")
+        self.pull(3, "src/ä.rs", "another\n")
+        self.assertEqual(self.run_train("3"), train.LEFT_OUT, self.output)
+        self.assertIn("src/ä.rs (edited by main since)", self.output)
+        self.assertEqual(self.ran(), {})
+
+    def test_a_change_reaches_the_lanes_of_where_main_moved_its_files(self):
+        self.commit("src/b.rs", "".join(f"line {number}\n" for number in range(20)))
+        self.git("push", "-q", "origin", "main")
+        self.main = self.git("rev-parse", "main")
+        edited = self.pull(3, "src/b.rs", "".join(f"line {number}\n" for number in range(19)) + "edited\n")
+        self.git("switch", "-q", "main")
+        self.git("mv", "src/b.rs", "src/a_moved.rs")
+        self.git("commit", "-q", "-m", "move")
+        self.git("push", "-q", "origin", "main")
+        self.assertEqual(self.run_train("3"), 0, self.output)
+        self.assertIn(f"#3 {edited}: host passed, ui passed", self.output)
+
+    def test_no_lane_counts_if_the_worktree_changed_while_they_ran(self):
+        for meddling in ("echo edited >src/a.rs", "git commit -q --allow-empty -m other"):
+            with self.subTest(meddling=meddling):
+                (self.root / "meddle").write_text(meddling + "\n")
+                self.assertEqual(self.run_train("1"), 1, self.output)
+                self.assertIn("none of them counts", self.output)
+                self.assertNotIn(self.one, self.output)
+                self.git("reset", "-q", "--hard", where=self.repo / ".worktrees/merge-train")
 
     def test_a_failure_names_errors_and_tests_and_who_edits_them(self):
         (self.root / "ui.out").write_text(COMPILE_ERROR)
@@ -192,10 +228,24 @@ class MergeTrain(unittest.TestCase):
         self.assertEqual(self.run_train("1"), 0, self.output)
         self.assertEqual(self.run_train("2"), 0, self.output)
         worktree = self.repo / ".worktrees/merge-train"
-        self.assertEqual(self.git("rev-parse", "HEAD", where=worktree), self.ran()["host"])
+        union = self.ran()["host"]
+        self.assertEqual(self.git("show", f"{union}:src/c.rs"), "two")
+        self.assertEqual(self.git("show", f"{union}:src/a.rs"), "one")
         (worktree / "src/a.rs").write_text("edited\n")
         self.assertEqual(self.run_train("1"), 2, self.output)
         self.assertIn("uncommitted changes", self.output)
+
+    def test_a_deleted_worktree_is_made_again_and_a_leftover_folder_is_refused(self):
+        self.assertEqual(self.run_train("1"), 0, self.output)
+        worktree = self.repo / ".worktrees/merge-train"
+        shutil.rmtree(worktree)
+        self.assertEqual(self.run_train("1"), 0, self.output)
+        shutil.rmtree(worktree)
+        (worktree / "target").mkdir(parents=True)
+        self.assertEqual(self.run_train("1"), 2, self.output)
+        self.assertIn("is not a Git worktree", self.output)
+        # Git run there would have acted on the caller's checkout.
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "main")
 
     def test_bad_requests_run_nothing(self):
         for arguments in (("missing",), ("1", "1"), ("1", "--lanes", "gui"), ("1", "--lanes", "")):
@@ -209,10 +259,12 @@ class MergeTrain(unittest.TestCase):
 
     def test_stopping_it_stops_its_builds_and_a_second_train_waits_its_turn(self):
         (self.root / "hang").touch()
+        # A caller that ignores HUP, as nohup does, keeps ignoring it.
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import script_loader, signal; from pathlib import Path\n"
                 "train = script_loader.load_repo_script(sys.argv[2], 'scripts/merge-train', name='merge_train')\n"
                 "train.land.touched_lanes = lambda *_: {'ui'}\n"
-                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
+                "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+                "train.end_on_signals()\n"
                 "sys.exit(train.main(['1'], root=Path(sys.argv[3])))\n")
         running = subprocess.Popen([sys.executable, "-B", "-c", code, str(ROOT / "scripts"), str(ROOT), str(self.repo)],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -220,12 +272,19 @@ class MergeTrain(unittest.TestCase):
             deadline = time.monotonic() + 60
             while not self.ran() and time.monotonic() < deadline:
                 time.sleep(0.05)
+            self.assertEqual(self.ran(), {"ui": train.BUILD_SECONDS})
             self.assertEqual(self.run_train("2"), 2, self.output)
             self.assertIn("another merge train is running", self.output)
+            # Only the worktree is one train's at a time.
+            self.assertEqual(self.run_train("2", "--merge-only"), 0, self.output)
+            running.send_signal(signal.SIGHUP)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                running.wait(timeout=0.5)
         finally:
             running.send_signal(signal.SIGTERM)
-            running.wait(timeout=60)
-        self.assertEqual((self.root / "stopped").read_text().split(), ["ui"])
+            status = running.wait(timeout=60)
+        self.assertEqual(status, 128 + signal.SIGTERM)
+        self.assertEqual(sorted((self.root / "stopped").read_text().split()), ["child", "ui"])
 
 
 if __name__ == "__main__":

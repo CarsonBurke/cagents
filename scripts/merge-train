@@ -18,8 +18,9 @@ errors and failing tests, and which of the changes edit those files. That is a
 place to look, not a verdict: a change can break another's test, and main may
 fail the same one. Logs stay in .git/merge-train/UNION/.
 
-A lane passing here counts as passing for each head listed, so land them with
-`scripts/land-pr PR --expect-head SHA`. It says nothing about a later head.
+A lane passing here counts as passing for each head listed, provided they all
+land; one may rely on another. Land each with `scripts/land-pr PR --expect-head
+SHA`. It says nothing about a later head.
 
 Exit status: 0 every lane passed, 1 unexpected error, 2 usage, 3 every lane
 passed but a change was left out, 6 a lane or the evidence build failed.
@@ -70,27 +71,33 @@ class Change:
         base = git(root, "merge-base", MAIN, self.head, check=False)
         if base.returncode:
             raise Stop(2, f"{name} shares no history with {land.BASE}")
-        base = base.stdout.strip()
-        self.files = set(filter(None, git(root, "diff", "--no-renames", "--name-only", "-z",
-                                          base, self.head).stdout.split("\0")))
-        self.lanes = land.touched_lanes(root, base, self.head)
+        self.files, self.lanes = set(), set()
+        self.reaches(root, base.stdout.strip(), self.head)
+
+    def reaches(self, root, before, after):
+        """Adds the files and lanes the change touches between two commits:
+        its own, and those it touches once merged, as in a file main moved."""
+        self.files.update(filter(None, git(root, "diff", "--no-renames", "--name-only", "-z",
+                                           before, after).stdout.split("\0")))
+        self.lanes |= land.touched_lanes(root, before, after)
 
 
-def merge(root, changes):
-    """The union commit, what is in it, and what conflicts with it."""
-    union = git(root, "rev-parse", f"{MAIN}^{{commit}}").stdout.strip()
+def merge(root, union, changes):
+    """The commit with CHANGES on top of UNION, what is in it, and what
+    conflicts with it."""
     aboard, left_out = [], []
     for change in changes:
-        result = git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages", union, change.head,
+        result = git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", union, change.head,
                      check=False)
+        tree, *files = result.stdout.split("\0")
         if result.returncode == 1:
-            left_out.append((change, sorted(set(result.stdout.splitlines()[1:]))))
+            left_out.append((change, sorted(set(filter(None, files)))))
             continue
         if result.returncode:
             raise Stop(1, f"git merge-tree failed: {result.stderr.strip()}")
-        tree = result.stdout.split()[0]
-        union = git(root, "commit-tree", tree, "-p", union, "-p", change.head,
-                    "-m", f"Merge {change.name} at {change.head}").stdout.strip()
+        before, union = union, git(root, "commit-tree", tree, "-p", union, "-p", change.head,
+                                   "-m", f"Merge {change.name} at {change.head}").stdout.strip()
+        change.reaches(root, before, union)
         aboard.append(change)
     return union, aboard, left_out
 
@@ -119,13 +126,24 @@ def check_out(root, main_checkout, union):
     """The train's own worktree, at UNION. Kept, so its build slots stay warm."""
     worktree = main_checkout / ".worktrees/merge-train"
     if not worktree.exists():
-        git(root, "worktree", "add", "--quiet", "--detach", str(worktree), union)
+        # Forced, in case it was deleted without telling Git.
+        git(root, "worktree", "add", "--quiet", "--force", "--detach", str(worktree), union)
         subprocess.run(["mise", "trust", "--quiet"], cwd=worktree, check=True)
+    elif not (worktree / ".git").is_file():
+        # Git there would act on the checkout around it.
+        raise Stop(2, f"{worktree} is not a Git worktree; remove it")
     elif git(worktree, "status", "--porcelain").stdout.strip():
         raise Stop(2, f"{worktree} has uncommitted changes; a train tests only what was merged")
     else:
         git(worktree, "checkout", "--quiet", "--detach", union)
     return worktree
+
+
+def holds(worktree, union):
+    """Whether the worktree is still exactly UNION. The gate reads its sources
+    when a lane's turn comes, so an edit meanwhile is what the lane built."""
+    return (git(worktree, "rev-parse", "HEAD").stdout.strip() == union
+            and not git(worktree, "status", "--porcelain").stdout.strip())
 
 
 def run(worktree, logs, commands):
@@ -171,9 +189,9 @@ def problems(root, union, log, changes):
     return list(dict.fromkeys(lines))
 
 
-def report(root, union, aboard, left_out, lanes, statuses, logs):
+def report(root, base, union, aboard, left_out, statuses, logs):
     failed = [name for name, status in statuses.items() if status]
-    print(f"\nUnion {union}, {len(aboard)} of {len(aboard) + len(left_out)} changes")
+    print(f"\nUnion {union} on {land.BASE} {base[:12]}, {len(aboard)} of {len(aboard) + len(left_out)} changes")
     for change in aboard:
         results = [f"{lane} {'FAILED' if statuses[lane] else 'passed'}" if lane in statuses else f"{lane} not run"
                    for lane in sorted(change.lanes)]
@@ -181,7 +199,7 @@ def report(root, union, aboard, left_out, lanes, statuses, logs):
     for change, files in left_out:
         print(f"  {change.name} {change.head}: LEFT OUT, conflicts in")
         for path in files:
-            print(f"      {path} ({blame(aboard, path)})")
+            print(f"      {path} (edited by {', '.join(editors(aboard, path)) or f'{land.BASE} since'})")
     for name in failed:
         log = logs / f"{name}.log"
         found = problems(root, union, log.read_text(errors="replace"), aboard)
@@ -198,25 +216,29 @@ def report(root, union, aboard, left_out, lanes, statuses, logs):
 def train(root, names, chosen, evidence, merge_only):
     common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
     directory = common / "merge-train"
-    with only_train(directory):
-        git(root, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{land.BASE}:{MAIN}")
-        union, aboard, left_out = merge(root, [Change(root, name) for name in names])
-        lanes = sorted(chosen if chosen is not None else set().union(*(change.lanes for change in aboard)))
-        logs = directory / union[:12]
-        commands = {}
-        if aboard and not merge_only:
-            commands = {lane: ["mise", "run", f"test:{lane}"] for lane in lanes}
-            if evidence:
-                host = os.environ.get("CAGENTS_EVIDENCE_REMOTE") or "fw16"
-                commands["evidence"] = ["scripts/native-evidence", "--remote", host, "--task", str(evidence),
-                                        "build", "after", union]
-        statuses = {}
-        if commands:
+    git(root, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{land.BASE}:{MAIN}")
+    base = git(root, "rev-parse", f"{MAIN}^{{commit}}").stdout.strip()
+    union, aboard, left_out = merge(root, base, [Change(root, name) for name in names])
+    lanes = sorted(chosen if chosen is not None else set().union(*(change.lanes for change in aboard)))
+    logs = directory / union[:12]
+    commands = {}
+    if aboard and not merge_only:
+        commands = {lane: ["mise", "run", f"test:{lane}"] for lane in lanes}
+        if evidence:
+            host = os.environ.get("CAGENTS_EVIDENCE_REMOTE") or "fw16"
+            commands["evidence"] = ["scripts/native-evidence", "--remote", host, "--task", str(evidence),
+                                    "build", "after", union]
+    statuses = {}
+    if commands:
+        with only_train(directory):
             worktree = check_out(root, common.parent, union)
             logs.mkdir(exist_ok=True)
             say(f"{union} runs {', '.join(commands)}; logs in {logs}")
             statuses = run(worktree, logs, commands)
-        return report(root, union, aboard, left_out, lanes, statuses, logs)
+            if not holds(worktree, union):
+                raise Stop(1, f"{worktree} changed while the lanes ran, so what they built is unknown and none of "
+                              f"them counts; run the train again. Logs are in {logs}")
+    return report(root, base, union, aboard, left_out, statuses, logs)
 
 
 def main(argv=None, root=ROOT):
@@ -243,11 +265,18 @@ def main(argv=None, root=ROOT):
         return 1
 
 
-if __name__ == "__main__":
-    def terminated(number, _frame):
+def end_on_signals():
+    """Lets a signal unwind the train, which stops its lanes. One the caller
+    ignores, as nohup ignores HUP, stays ignored."""
+    def ended(number, _frame):
         raise SystemExit(128 + number)
-    signal.signal(signal.SIGTERM, terminated)
-    signal.signal(signal.SIGHUP, terminated)
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, ended)
+
+
+if __name__ == "__main__":
+    end_on_signals()
     try:
         sys.exit(main())
     except KeyboardInterrupt:
