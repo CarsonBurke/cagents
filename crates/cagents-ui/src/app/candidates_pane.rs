@@ -1020,6 +1020,29 @@ mod tests {
             project: filed.project.clone(),
             key: crate::work::ItemKey::Branch(filed.branch.clone()),
         };
+        // The list waits for the board, though this branch has no card there.
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(crate::work_ui::Action::Watched(
+            generation,
+            crate::work_ui::Watch::Board {
+                version: crate::work_ui::BoardVersion {
+                    daemon: Arc::new(crate::model::HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    }),
+                    revision: 1,
+                },
+                board: Arc::new(crate::work::Board {
+                    generated_at_unix_ms: 1_000,
+                    stale_after_days: 7,
+                    projects: Vec::new(),
+                    items: Vec::new(),
+                    linear_unavailable: None,
+                }),
+                first: true,
+            },
+        )));
         let ticket = app.candidates_ui.reading_ticket().expect("a read");
         drop(app.update_candidates_ui(Action::Listed(
             ticket,
