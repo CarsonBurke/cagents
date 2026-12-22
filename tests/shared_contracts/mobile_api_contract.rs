@@ -1337,6 +1337,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 Call::WorkOptions {
                     project: "/home/person/shop/.git".into(),
                     worktree: None,
+                    fresh: false,
                 },
             ),
         ),
@@ -1347,6 +1348,18 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 Call::WorkOptions {
                     project: "/home/person/shop/.git".into(),
                     worktree: Some("feature/invoices".into()),
+                    fresh: false,
+                },
+            ),
+        ),
+        (
+            "work.options with the current models",
+            request(
+                70,
+                Call::WorkOptions {
+                    project: "/home/person/shop/.git".into(),
+                    worktree: None,
+                    fresh: true,
                 },
             ),
         ),

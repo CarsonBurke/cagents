@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
+    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
@@ -260,6 +260,55 @@ fn dispatch(
             let encoded =
                 serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
+        }
+        Some(AccountModels::CAPABILITY) => {
+            use crate::account::{cache::Cache, home::Homes, registry::Store};
+
+            let request = payload::<AccountModels>(frame)?;
+            let gate = control_gate(host);
+            let shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::DeviceOperation {
+                    operation: device_service::Operation::AccountsRead,
+                },
+            )?;
+            let invalid =
+                |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+            let registry = Store::installation()
+                .ok_or_else(|| invalid("The account registry is unavailable".into()))?
+                .load()
+                .map_err(|error| invalid(error.to_string()))?;
+            if registry.is_newer() {
+                return Err(invalid(
+                    "The account registry needs a newer cagents version".into(),
+                ));
+            }
+            // An account being added or removed is only left out: the others
+            // still list their models.
+            let accounts = registry
+                .accounts(Homes::installation().as_ref())
+                .into_iter()
+                .filter(|account| {
+                    !account.is_brokered()
+                        && request.accounts.contains(&account.id())
+                        && super::super::account_lifecycle::ensure_paths(
+                            host,
+                            account.resolved_home(),
+                        )
+                        .is_ok()
+                })
+                .collect();
+            // As for a usage read, nothing waits while the CLIs answer.
+            drop(shared);
+            let listed = super::super::account_refresh::run_foreground(
+                host,
+                super::super::account_refresh::list_models(accounts, Cache::installation()),
+            )?;
+            let encoded =
+                serde_json::to_string(&listed).map_err(|error| invalid(error.to_string()))?;
+            reply::<AccountModels>(frame, proof, encoded, Vec::new())
         }
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             let arrangement = payload::<crate::workspace_model::arrange::Arrangement>(frame)?;

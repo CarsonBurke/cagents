@@ -1238,7 +1238,8 @@ impl Cagents {
 
     /// Looks up what `account` can choose from now, for a draft about to
     /// choose. The cache answers while its list is recent and came from the
-    /// CLI now installed; otherwise the CLI is asked.
+    /// CLI now installed; otherwise the CLI is asked. A device's daemon does
+    /// the same with its own cache and CLIs.
     pub(in crate::app) fn read_account_models(&mut self, account: Account) -> Task<Message> {
         let id = account.id();
         let provider = account.provider;
@@ -1259,48 +1260,25 @@ impl Cagents {
             return Task::none();
         }
         let device = crate::device::is_remote();
-        if device
-            && self
-                .account_ui
-                .account_catalogs
-                .get(&provider)
-                .and_then(|catalogs| catalogs.get(&id))
-                .is_some_and(|catalog| {
-                    now.saturating_sub(catalog.observed_at) < schedule::STALE_AFTER
-                })
-        {
-            return Task::none();
-        }
         let cache = self.account_ui.cache.clone();
         if !device && cache.is_none() || !self.account_ui.models_reading.insert(id.clone()) {
             return Task::none();
         }
         cosmic::task::future(async move {
             let listed = if device {
+                let id = id.clone();
                 tokio::task::spawn_blocking(move || {
-                    match crate::device_service::request(
-                        crate::device_service::Operation::AccountProbe {
-                            account,
-                            force: false,
-                        },
-                    ) {
-                        Ok(crate::device_service::Reply::AccountProbe(value)) => {
-                            match serde_json::from_value(value) {
-                                Ok(Outcome::Answered { catalog, .. }) => catalog,
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
+                    crate::device_service::request_account_models(&id)
                 })
                 .await
-                .unwrap_or_default()
+                .map_err(|error| error.to_string())
+                .and_then(|listed| listed)
             } else {
-                probe::read_models(account, cache)
-                    .await
-                    .inspect_err(|error| tracing::debug!(%error, "account models not read"))
-                    .ok()
+                probe::read_models(account, cache).await.map(Some)
             };
+            let listed = listed
+                .inspect_err(|error| tracing::debug!(%error, "account models not read"))
+                .unwrap_or_default();
             Message::AccountUi(Action::ModelsRead(id, provider, listed))
         })
     }

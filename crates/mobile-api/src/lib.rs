@@ -354,12 +354,17 @@ pub enum Call {
     /// What the person can start in an open project, by [`Project::id`]:
     /// answered with [`StartOptions`] in the reply's `start`. The permission
     /// modes are those allowed in its `worktree`, by [`Channel::worktree`]'s
-    /// name, or in its main checkout. Under [`Feature::StartWork`].
+    /// name, or in its main checkout. With `fresh`, the computer first asks
+    /// the providers' CLIs for the models that are out of date, which can
+    /// take a while; a bridge that predates it answers with what it has.
+    /// Under [`Feature::StartWork`].
     #[serde(rename = "work.options")]
     WorkOptions {
         project: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fresh: bool,
     },
     /// Make a linked worktree of an open Git project on a new `branch`, from
     /// the main checkout's current commit, in the project's managed worktree
