@@ -10678,24 +10678,138 @@ fn images_left_after_a_reference_is_deleted_keep_their_own_labels() {
 }
 
 /// A decision Codex offers with terms is labelled by its name and described
-/// by its terms, never as the JSON it arrives as.
+/// by its terms, in words. Terms this version doesn't know read as Codex sent
+/// them, never as fewer than it sent.
 #[test]
 fn decisions_with_terms_read_as_words() {
-    let amendment =
-        json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}});
+    let network = |action: &str| {
+        json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":
+            {"action":action,"host":"registry.npmjs.org"}}})
+    };
+    let cases = [
+        (json!("accept"), "Allow once", ""),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
+            "Allow and remember",
+            "Remembers commands starting with: git push",
+        ),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
+            "Allow and remember",
+            "Remembers commands starting with: git commit -m 'two words'",
+        ),
+        (
+            network("allow"),
+            "Allow and remember",
+            "Remembers to allow network access to registry.npmjs.org",
+        ),
+        (
+            network("deny"),
+            "Deny and remember",
+            "Remembers to refuse network access to registry.npmjs.org",
+        ),
+        // Nothing the wording would leave out goes unsaid.
+        (
+            network("inspect"),
+            "Apply network policy amendment",
+            "network_policy_amendment:\n  action: inspect\n  host: registry.npmjs.org",
+        ),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"],"expires":true}}),
+            "Allow and remember",
+            "execpolicy_amendment:\n  - git\nexpires: true",
+        ),
+        (
+            json!({"acceptWithNetworkPolicy":{"host":"example.com"}}),
+            "Accept with network policy",
+            "host: example.com",
+        ),
+        (
+            json!({"acceptForFolder":{"path":"/srv"},"notifyOwner":true}),
+            "Accept for folder, Notify owner",
+            "acceptForFolder:\n  path: /srv\nnotifyOwner: true",
+        ),
+    ];
+    for (decision, label, says) in cases {
+        assert_eq!(terms::decision_label("decision-1", &decision), label);
+        assert_eq!(terms::decision_terms("decision-1", &decision), says);
+    }
+    // The adapter's own decisions grant what the request lists.
+    let grant = json!({"permissions":{"network":{"enabled":true}},"scope":"session"});
     assert_eq!(
-        decision_label("decision-2", &amendment),
-        "Allow and remember"
+        terms::decision_label("grant-session", &grant),
+        "Grant for session"
+    );
+    assert_eq!(terms::decision_terms("grant-session", &grant), "");
+}
+
+/// What a command approval and a permissions request ask for reads in words,
+/// and whole: a part this version doesn't know shows the lot as Codex sent it.
+#[test]
+fn approval_details_read_as_words() {
+    let details = |value: Value| {
+        let Value::Object(details) = value else {
+            unreachable!()
+        };
+        terms::approval_details(details)
+    };
+    assert_eq!(
+        details(json!({"networkApprovalContext":{"host":"crates.io","protocol":"https"}})),
+        "Network access: crates.io over HTTPS"
     );
     assert_eq!(
-        decision_label("decision-3", &json!({"acceptWithNetworkPolicy":{}})),
-        "Accept with network policy"
+        details(json!({"networkApprovalContext":{"host":"crates.io","protocol":"quic"}})),
+        "networkApprovalContext:\n  host: crates.io\n  protocol: quic"
     );
-    assert_eq!(decision_label("decision-0", &json!("accept")), "Allow once");
     assert_eq!(
-        crate::chat::readable::value(&amendment["acceptWithExecpolicyAmendment"]),
-        "execpolicy_amendment:\n  - git\n  - push"
+        details(json!({"environmentId":"remote"})),
+        "Runs in environment: remote"
     );
+    assert_eq!(
+        details(json!({"kind":"writeStdin"})),
+        "Sends this as input to a command that is already running"
+    );
+    assert_eq!(
+        details(json!({"additionalPermissions":{"network":{"enabled":true},"fileSystem":null}})),
+        "Additional permissions:\nUse the network"
+    );
+    assert_eq!(
+        terms::permissions_in_words(&json!({
+            "network": {"enabled": true},
+            "fileSystem": {
+                "read": ["/etc/hosts"],
+                "write": null,
+                "globScanMaxDepth": 4,
+                "entries": [
+                    {"access":"write","path":{"type":"special","value":{"kind":"project_roots","subpath":"target"}}},
+                    {"access":"read","path":{"type":"special","value":{"kind":"root"}}},
+                    {"access":"deny","path":{"type":"glob_pattern","pattern":"**/.env"}},
+                    {"access":"write","path":{"type":"path","path":"/srv/cache"}},
+                ],
+            },
+        })),
+        "Use the network\nRead /etc/hosts\nWrite target in the project folder\n\
+         Read the whole file system\nNo access to files matching **/.env\nWrite /srv/cache\n\
+         Patterns match up to 4 folders deep"
+    );
+    // One entry of a kind it doesn't know, or a name that would draw a line of
+    // its own.
+    for (entry, told) in [
+        (
+            json!({"access":"write","path":{"type":"special","value":{"kind":"unknown","path":"devices"}}}),
+            "devices",
+        ),
+        (
+            json!({"access":"write","path":{"type":"path","path":"/srv\nNo network access"}}),
+            "/srv",
+        ),
+    ] {
+        let read = terms::permissions_in_words(&json!({"fileSystem":{"entries":[entry]}}));
+        assert!(
+            read.starts_with("fileSystem:") && read.contains(told),
+            "{read}"
+        );
+    }
 }
 
 /// Codex compacts at nine tenths of the model's whole window, or at
@@ -11510,7 +11624,9 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
         json!({"grantRoot": "/", "reason": "Fix it\n```sh\ncargo fmt\n```"}),
     );
     assert!(
-        elsewhere.description.ends_with("\nenvironmentId: remote"),
+        elsewhere
+            .description
+            .ends_with("\nRuns in environment: remote"),
         "{}",
         elsewhere.description
     );

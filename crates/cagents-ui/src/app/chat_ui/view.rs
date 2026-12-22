@@ -3000,6 +3000,26 @@ fn keep_planning(request: &chat::Request) -> Option<&chat::Choice> {
         .find(|choice| stake(choice) == Stake::Refuse)
 }
 
+/// The answer that sends the note a refusal can carry.
+fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
+    request
+        .actions
+        .iter()
+        .find(|choice| choice.id == chat::DENY && request.takes_denial_note())
+}
+
+/// Whether the reader has written the note only a refusal sends.
+fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
+    answers
+        .get(&(request.id.clone(), chat::DENIAL_NOTE.to_owned()))
+        .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
+}
+
+/// The box a refusal's note is written in.
+pub(super) fn denial_note_id(target: Target, request: &str) -> widget::Id {
+    card_control_id(target.card, &format!("chat-denial-note-{request}"))
+}
+
 /// Enter submits a question form, never a permission, consent, or fieldless
 /// yes/no confirmation. The latter has no edited answer to submit deliberately.
 ///
@@ -4016,6 +4036,69 @@ fn feedback_view<'a>(
         .into()
 }
 
+/// The note a refusal carries: why, or what to do instead. Enter refuses with
+/// it and never allows, and does nothing while there is nothing to send.
+fn denial_note_view<'a>(
+    target: Target,
+    context: &AnswerContext,
+    request: &'a chat::Request,
+    field: &'a chat::Field,
+    answers: &'a Answers,
+    available: bool,
+) -> Element<'a, Message> {
+    let typed = answers
+        .get(&(request.id.clone(), field.id.clone()))
+        .and_then(|values| values.first())
+        .map(String::as_str)
+        .unwrap_or("");
+    let (request_id, field_id) = (request.id.clone(), field.id.clone());
+    let refuse = noted_refusal(request)
+        .filter(|_| available && denial_noted(request, answers))
+        .map(|choice| {
+            let refuse = action(Action::Answer(Box::new(AnswerSubmission {
+                target,
+                host: context.host.clone(),
+                session: context.session,
+                request: request.clone(),
+                action: choice.id.clone(),
+            })));
+            move |_: String| refuse.clone()
+        });
+    widget::column::with_children(vec![
+        design::caption(field.label.as_str())
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
+        widget::row::with_children(vec![
+            crate::ui_controls::field::text(field.description.as_str(), typed)
+                .id(denial_note_id(target, &request.id))
+                .name(field.label.as_str())
+                .width(Length::Fill)
+                .on_input_maybe(available.then_some(move |value| {
+                    action(Action::Field(
+                        target,
+                        request_id.clone(),
+                        field_id.clone(),
+                        value,
+                    ))
+                }))
+                .on_submit_maybe(refuse)
+                .into(),
+            crate::ui_controls::button::quiet("Remove note")
+                .on_press_maybe(
+                    available
+                        .then(|| action(Action::DenialNote(target, request.id.clone(), false))),
+                )
+                .into(),
+        ])
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center)
+        .into(),
+    ])
+    .spacing(step::GAP_XS)
+    .width(Length::Fill)
+    .into()
+}
+
 /// Whether `press` sends what should change about a plan: as Enter sends
 /// from the composer, Ctrl+Enter always and Enter alone when `enter_sends`;
 /// Shift+Enter is always a new line.
@@ -4402,6 +4485,7 @@ fn answers_view<'a>(
     context: &AnswerContext,
     request: &'a chat::Request,
     answers: &Answers,
+    noting: bool,
     available: bool,
     surface: RequestSurface,
 ) -> Element<'a, Message> {
@@ -4417,18 +4501,27 @@ fn answers_view<'a>(
         .into();
     }
     // Once the reader says what a plan should change, keeping it planning
-    // is what sends that, and approving it would drop it.
+    // is what sends that, and approving it would drop it. A note written for
+    // a refusal makes that the answer Enter gives; allowing sends no note.
     let revised = plan_revised(request, answers);
     let primary = if revised {
         keep_planning(request)
+    } else if noting && denial_noted(request, answers) {
+        noted_refusal(request)
     } else {
         primary_answer(request)
     }
     .map(|choice| &choice.id);
+    // Beside the refusal it extends. The permissions popover has keys of its
+    // own for moving between answers, so a note is written here, in the
+    // conversation, which stays in view beneath it.
+    let note = noted_refusal(request)
+        .filter(|_| !noting && surface != RequestSurface::Permissions)
+        .map(|choice| &choice.id);
     widget::row::with_children(
         ordered_answers(request)
             .into_iter()
-            .map(|choice| {
+            .flat_map(|choice| {
                 let dropped = revised && chat::plan_approval_mode(&choice.id).is_some();
                 let message = (available && !dropped).then_some(action(Action::Answer(Box::new(
                     AnswerSubmission {
@@ -4456,7 +4549,7 @@ fn answers_view<'a>(
                         control.into()
                     }
                 };
-                if choice.description.is_empty() {
+                let control = if choice.description.is_empty() {
                     control
                 } else {
                     // Providers put the whole payload a decision sends in
@@ -4465,7 +4558,16 @@ fn answers_view<'a>(
                     // wants it without being in the way of one who does
                     // not.
                     crate::interaction::tooltip(control, choice.description.as_str())
-                }
+                };
+                let note =
+                    (note == Some(&choice.id)).then(|| {
+                        crate::ui_controls::button::quiet("Deny with a note")
+                            .on_press_maybe(available.then(|| {
+                                action(Action::DenialNote(target, request.id.clone(), true))
+                            }))
+                            .into()
+                    });
+                std::iter::once(control).chain(note)
             })
             .collect::<Vec<_>>(),
     )

@@ -1098,6 +1098,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             &answer_context,
             &request,
             &answers,
+            false,
             None,
             true,
             RequestSurface::Transcript,
@@ -1241,6 +1242,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         &answer_context,
         &request,
         &answers,
+        false,
         None,
         true,
         RequestSurface::Transcript,
@@ -1269,7 +1271,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         .collect();
     assert_eq!(names, [question, "plain"]);
 
-    // This view denies without a note, so it offers no box for one.
+    // A refusal can carry a note, whose box waits to be asked for.
     let approval = chat::Request {
         kind: chat::RequestKind::Approval,
         id: "run".into(),
@@ -1278,19 +1280,36 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         fields: vec![field(chat::DENIAL_NOTE, vec![], false)],
         actions: vec![choice("allow"), choice(chat::DENY)],
     };
-    let mut element = request_view(
-        target,
-        &answer_context,
-        &approval,
-        &answers,
-        None,
-        true,
-        RequestSurface::Transcript,
-        None,
-    );
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
-    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    assert!(inputs.0.is_empty(), "{:?}", inputs.0);
+    for noting in [false, true] {
+        let mut element = request_view(
+            target,
+            &answer_context,
+            &approval,
+            &answers,
+            noting,
+            None,
+            true,
+            RequestSurface::Transcript,
+            None,
+        );
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+        let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+        assert_eq!(inputs.0.len(), usize::from(noting), "{:?}", inputs.0);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let buttons: Vec<_> = a11y_nodes(&nodes)
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+            .filter_map(|node| node.node().label())
+            .collect();
+        let expected = if noting {
+            ["Remove note", "deny", "allow"]
+        } else {
+            ["deny", "Deny with a note", "allow"]
+        };
+        assert_eq!(buttons, expected);
+    }
 }
 
 #[test]
@@ -1322,6 +1341,7 @@ fn pending_request_title_is_live_in_the_conversation_only() {
             &answer_context,
             &request,
             &answers,
+            false,
             None,
             false,
             surface,

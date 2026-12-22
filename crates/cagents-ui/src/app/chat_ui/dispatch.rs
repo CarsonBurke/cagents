@@ -4089,6 +4089,33 @@ impl Cagents {
                     }
                 }
             }
+            Action::DenialNote(target, request, open) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                if open {
+                    if !runtime
+                        .snapshot
+                        .requests
+                        .iter()
+                        .any(|candidate| candidate.id == request && candidate.takes_denial_note())
+                    {
+                        return Task::none();
+                    }
+                    let written_in = view::denial_note_id(target, &request);
+                    runtime.denial_notes.insert(request);
+                    return iced::widget::operation::focus(written_in).map(cosmic::Action::App);
+                }
+                runtime.denial_notes.remove(&request);
+                runtime
+                    .answers
+                    .remove(&(request, chat::DENIAL_NOTE.to_owned()));
+                return iced::widget::operation::focus(card_control_id(
+                    target.card,
+                    "chat-composer",
+                ))
+                .map(cosmic::Action::App);
+            }
             Action::Choice(target, request, field, value) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(schema) = runtime
@@ -4129,19 +4156,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
                 };
-                let answers = submission
-                    .request
-                    .fields
-                    .iter()
-                    .map(|field| chat::Answer {
-                        field: field.id.clone(),
-                        values: runtime
-                            .answers
-                            .get(&(request_id.clone(), field.id.clone()))
-                            .cloned()
-                            .unwrap_or_default(),
-                    })
-                    .collect();
+                let answers = runtime.answers_with(&submission.request, &submission.action);
                 let command = Command::Answer {
                     request_id: request_id.clone(),
                     action: submission.action,
