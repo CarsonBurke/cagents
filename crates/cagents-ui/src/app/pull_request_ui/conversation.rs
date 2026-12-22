@@ -1150,9 +1150,10 @@ struct RowParts<'a> {
     /// What the row's name says of the pull request beyond its marks: its
     /// size, and how old its state is.
     number_detail: Vec<String>,
-    /// What the subtitle says on hover: the pull request's details, or the
-    /// worktree's uncommitted changes in full.
-    faint_tip: Option<String>,
+    /// What the second line's counts say on hover: them in words and how old
+    /// the pull request's state is, or the worktree's uncommitted changes in
+    /// full.
+    counts_tip: Option<String>,
     /// What the label says on hover: the worktree's folder.
     label_tip: Option<String>,
     /// Glyphs that give way to opening the pull request on hover.
@@ -1254,40 +1255,34 @@ fn row_parts<'a>(
                 None => format!("{name}, state unknown"),
             };
             // The branch and folder are said on hover of the name, and the
-            // pull request's size and staleness on hover of its subtitle; a
-            // row without a subtitle says them all on its name. Tooltips open
-            // below the row, so neither covers the other's text. The branch
-            // need not be the pull request's: a rework of someone else's is
-            // on a branch of its own.
+            // pull request's size and staleness on hover of its counts; a row
+            // without counts says them all on its name. Each mark says its
+            // own, so no part of the row opens two tooltips. The branch need
+            // not be the pull request's: a rework of someone else's is on a
+            // branch of its own.
             let folder = worktree.map(|worktree| match &worktree.branch {
                 Some(branch) => format!("Branch {branch}\n{}", folder(&worktree.path)),
                 None => folder(&worktree.path),
             });
             let lapsed = state.is_none() && last_state.is_some();
-            let mut number_detail = pull_request_detail(list, row, lapsed);
-            number_detail.splice(
-                0..0,
-                head_marks(row, worktree)
-                    .into_iter()
-                    .map(|mark| mark.label().to_owned()),
-            );
-            // Keep the capitalized hover-only lapsed notice out of
-            // `number_detail`, which `RowParts::described` appends after
-            // `spoken` (already carrying the lowercase lapsed sentence).
-            let mut tip_detail = number_detail.clone();
-            if lapsed {
-                tip_detail.push(holds.lapsed_words(last_state));
-            }
+            let number_detail = pull_request_detail(list, row, lapsed);
+            let files = files(row)
+                .filter(|count| *count > 0)
+                .map(|count| (count, files_said(count, false)));
+            // `RowParts::described` says the files, and a lapsed state in its
+            // own words, so neither is in `number_detail`.
+            let tip_detail = files
+                .iter()
+                .map(|(_, said)| said.clone())
+                .chain(number_detail.iter().cloned())
+                .chain(lapsed.then(|| holds.lapsed_words(last_state)))
+                .collect::<Vec<_>>();
             let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
-            let has_subtitle = subtitle_number.is_some() || subtitle_diff.is_some();
-            let (label_tip, faint_tip) = if has_subtitle {
+            let (label_tip, counts_tip) = if subtitle_diff.is_some() || files.is_some() {
                 (folder, joined(tip_detail))
             } else {
                 (joined(folder.into_iter().chain(tip_detail).collect()), None)
             };
-            let files = files(row)
-                .filter(|count| *count > 0)
-                .map(|count| (count, files_said(count, false)));
             RowParts {
                 // The row's spoken name already says the state, so the
                 // glyph says it in words on hover only.
@@ -1308,7 +1303,7 @@ fn row_parts<'a>(
                 subtitle_diff,
                 files,
                 number_detail,
-                faint_tip,
+                counts_tip,
                 label_tip,
                 marks: pull_request_marks(row, worktree, evidence_confirmed),
                 uncommitted: worktree.and_then(uncommitted),
@@ -1340,7 +1335,7 @@ fn row_parts<'a>(
                 subtitle_diff,
                 files: changed.map(|count| (u64::from(count), files_said(u64::from(count), true))),
                 number_detail: Vec::new(),
-                faint_tip: uncommitted(worktree),
+                counts_tip: uncommitted(worktree),
                 label_tip: Some(folder(&worktree.path)),
                 marks: Vec::new(),
                 uncommitted: uncommitted(worktree),
@@ -1381,19 +1376,13 @@ fn work_row<'a>(
         subtitle_number,
         subtitle_diff,
         files,
-        faint_tip,
+        counts_tip,
         label_tip,
         marks,
         uncommitted,
         uncommitted_mark,
         ..
     } = parts;
-    // The tooltips sit on the name and the second line rather than the
-    // whole row, so neither covers the other's text.
-    let tipped = |element: Element<'a, Action>, tip: Option<String>| match tip {
-        Some(tip) => crate::interaction::tooltip(element, tip),
-        None => element,
-    };
     let label = tipped(crate::ui_controls::row_label(name), label_tip);
     // A pull request's worktree marks its uncommitted changes after the
     // pull request's own marks, left of the number, so hover actions never
@@ -1405,8 +1394,7 @@ fn work_row<'a>(
             said,
         ));
     }
-    let subtitle = subtitle(subtitle_diff, files, marks, subtitle_number)
-        .map(|subtitle| tipped(subtitle, faint_tip));
+    let subtitle = subtitle(subtitle_diff, files, counts_tip, marks, subtitle_number);
     let press = match work {
         Work::PullRequest { row, .. } => open(row),
         Work::Worktree(worktree) => Some(Action::OpenChanges {
@@ -1535,24 +1523,34 @@ fn menu_items(menu: &[MenuEntry]) -> Vec<widget::menu::Tree<Action>> {
     widget::menu::items(&HashMap::new(), entries)
 }
 
-/// A Work row's second line: the lines changed, the files glyph and count,
-/// the status marks, then, pushed to the far end, the pull request's
-/// number. `None` when there is nothing to put on it.
+/// `element`, saying `tip` on hover when there is one.
+fn tipped<'a>(element: impl Into<Element<'a, Action>>, tip: Option<String>) -> Element<'a, Action> {
+    match tip {
+        Some(tip) => crate::interaction::tooltip(element, tip),
+        None => element.into(),
+    }
+}
+
+/// A Work row's second line: the lines changed and the files glyph and
+/// count, which say `tip` on hover, the status marks, each with a tooltip of
+/// its own, then, pushed to the far end, the pull request's number. `None`
+/// when there is nothing to put on it.
 fn subtitle<'a>(
     diff: Option<String>,
     files: Option<(u64, String)>,
+    tip: Option<String>,
     marks: Vec<(Element<'a, Action>, String)>,
     number: Option<String>,
 ) -> Option<Element<'a, Action>> {
     if diff.is_none() && files.is_none() && marks.is_empty() && number.is_none() {
         return None;
     }
-    let mut line: Vec<Element<'a, Action>> = Vec::with_capacity(marks.len() + 4);
+    let mut counts: Vec<Element<'a, Action>> = Vec::with_capacity(2);
     if let Some(diff) = diff {
-        line.push(crate::ui_controls::change_counts(&diff));
+        counts.push(crate::ui_controls::change_counts(&diff));
     }
     if let Some((count, _)) = files {
-        line.push(
+        counts.push(
             widget::row::with_children(vec![
                 crate::ui_controls::passive_icon(Icon::Files.handle(), design::COMPACT_ICON_SIZE),
                 crate::ui_controls::FadeText::caption(count.to_string())
@@ -1563,6 +1561,13 @@ fn subtitle<'a>(
             .align_y(Alignment::Center)
             .into(),
         );
+    }
+    let mut line: Vec<Element<'a, Action>> = Vec::with_capacity(marks.len() + 3);
+    if !counts.is_empty() {
+        let counts = widget::row::with_children(counts)
+            .spacing(space::S)
+            .align_y(Alignment::Center);
+        line.push(tipped(counts, tip));
     }
     line.extend(marks.into_iter().map(|(mark, _)| mark));
     line.push(iced::widget::Space::new().width(Length::Fill).into());

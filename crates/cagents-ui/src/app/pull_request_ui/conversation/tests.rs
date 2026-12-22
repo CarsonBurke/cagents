@@ -1171,6 +1171,10 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         additions: 8,
         deletions: 17,
     });
+    checked_out.head_comparison = Some(crate::work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: None,
+    });
     let work = Work::PullRequest {
         row: &draft,
         worktree: Some(&checked_out),
@@ -1191,19 +1195,20 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         Some("+120 −30"),
         "LOC counts sit on the second line"
     );
-    // The branch and folder are on the title's hover, the pull
-    // request's size on its number's.
+    // The branch and folder are on the title's hover and the counts' words
+    // on theirs, which leaves each mark to its own tooltip.
     assert_eq!(
         parts.label_tip.as_deref(),
         Some("Branch repo/fix-cache\n/repo/fix-cache")
     );
     assert_eq!(
-        parts.faint_tip.as_deref(),
-        Some("+120 −30 lines in the pull request")
+        parts.counts_tip.as_deref(),
+        Some("4 files changed\n+120 −30 lines in the pull request")
     );
     assert!(parts.uncommitted_mark, "its worktree's changes are a mark");
-    const DRAWN: &str = "4 files changed, Checks: 1 running, Review required, \
-         2 uncommitted changes, +8 −17, +120 −30 lines in the pull request";
+    const DRAWN: &str = "4 files changed, Commits not pushed to the pull request, \
+         Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, \
+         +120 −30 lines in the pull request";
     assert_eq!(
         parts.described(false, false),
         format!("Show Change 9, draft, #9, {DRAWN}")
@@ -1299,7 +1304,7 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
         listed.files,
         Some((1, "1 file with uncommitted changes".to_owned()))
     );
-    assert_eq!(listed.faint_tip.as_deref(), Some("1 uncommitted change"));
+    assert_eq!(listed.counts_tip.as_deref(), Some("1 uncommitted change"));
     assert!(!listed.uncommitted_mark);
     assert!(
         parts
@@ -1684,5 +1689,15 @@ fn expired_checks_are_no_longer_listed_and_the_name_says_the_lapse_once() {
         described.matches("not confirmed since").count(),
         1,
         "{described}"
+    );
+    // It draws no counts to point at, so its name says it on hover.
+    assert_eq!(parts.counts_tip, None);
+    assert!(
+        parts
+            .label_tip
+            .as_deref()
+            .is_some_and(|tip| tip.starts_with("Open as of ")),
+        "{:?}",
+        parts.label_tip
     );
 }
