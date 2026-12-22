@@ -18918,7 +18918,6 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                         subject: None,
                         summary: None,
                         size: None,
-                        record: Default::default(),
                     }],
                     linear_unavailable: None,
                 }),

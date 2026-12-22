@@ -654,7 +654,6 @@ pub(super) mod tests {
             subject: Some(subject.to_owned()),
             summary: None,
             size: None,
-            record: Default::default(),
         }
     }
 
