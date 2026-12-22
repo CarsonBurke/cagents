@@ -150,14 +150,20 @@ fn a_prompt_whose_runs_keep_failing_waits_longer_each_time() {
         assert!(due_at(&ledger, A, now + wait - 1).is_empty());
         now += wait;
     }
-    // A run on another prompt works, and this one's fails again: now its own
-    // doing, it is left for the person.
-    ledger.recovered(A, now);
-    let turn = start_at(&mut ledger, A, now);
-    let (_, key, expected) = &turn.prompts[0];
-    assert!(ledger.retrying().is_empty(), "it is being decided");
-    ledger.end_turn(A);
-    assert!(!ledger.retry(key, expected, now), "tried often enough");
+    // Runs on other prompts work, and this one's still fail: now its own
+    // doing, it is soon left for the person.
+    for failure in 1..=MAX_OWN_FAILURES {
+        ledger.recovered(A, now);
+        let turn = start_at(&mut ledger, A, now);
+        assert!(ledger.retrying().is_empty(), "it is being decided");
+        let (_, key, expected) = &turn.prompts[0];
+        ledger.end_turn(A);
+        let again = ledger.retry(key, expected, now);
+        assert_eq!(again, failure < MAX_OWN_FAILURES, "failure {failure}");
+        now += 1_000;
+    }
+    let key = &(session, "r1".to_owned());
+    let expected = &prompt;
     assert_eq!(ledger.claim(key, expected, now), Claim::Current);
     // One settled, or replaced by another request of its ID, isn't tried.
     assert!(!ledger.retry(key, expected, now));

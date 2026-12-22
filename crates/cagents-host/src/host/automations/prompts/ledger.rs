@@ -26,10 +26,13 @@ pub(super) type Key = (TerminalId, String);
 pub(in crate::host::automations) const SETTLED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// How long prompts wait after each failed run before their next, and the last
-/// for every one after. A prompt is given up only once it has failed through
-/// all of them while others were decided, so an outage of any length costs none
-/// of them its answer.
+/// for every one after.
 const RETRY_AFTER_MS: [u64; 3] = [60 * 1000, 5 * 60 * 1000, 25 * 60 * 1000];
+
+/// How many runs may fail on a prompt right after one on others worked before
+/// it is left for the person. Only those are held against it, so an outage
+/// however long costs no prompt its answer.
+const MAX_OWN_FAILURES: usize = 3;
 
 #[derive(Debug, Clone)]
 struct Tracked {
@@ -39,8 +42,12 @@ struct Tracked {
     reviewing: bool,
     /// How many turns deciding it hung, failed or could not be started.
     failures: usize,
-    /// Whether another turn has worked since the last of them, so that the
-    /// next is the prompt's own doing.
+    /// When the last of them was.
+    failed_ms: u64,
+    /// How many of them followed a turn that worked, and so are likely the
+    /// prompt's own doing.
+    own_failures: usize,
+    /// Whether a turn has worked since the last of them.
     others_decided: bool,
 }
 
@@ -158,6 +165,8 @@ impl Ledger {
                 seen_ms: now_ms,
                 reviewing: false,
                 failures: 0,
+                failed_ms: 0,
+                own_failures: 0,
                 others_decided: false,
             });
         }
@@ -189,7 +198,8 @@ impl Ledger {
     /// A prompt whose turn failed waits a while, then is decided alone:
     /// whichever made the turn fail takes no other with it. It takes its place
     /// among the new ones by when it became ready again, so the two take
-    /// turns and neither starves the other. The least tried goes first.
+    /// turns and neither starves the other. The one tried longest ago goes
+    /// first.
     pub(super) fn due(&self, now_ms: u64) -> BTreeMap<Uuid, Vec<(Key, chat::Request)>> {
         let mut owners: BTreeMap<Uuid, Vec<(&Key, &Tracked)>> = BTreeMap::new();
         for (key, tracked) in &self.prompts {
@@ -203,7 +213,10 @@ impl Ledger {
         owners
             .into_iter()
             .filter_map(|(owner, mut waiting)| {
-                waiting.sort_by_key(|(key, tracked)| (tracked.failures, tracked.seen_ms, *key));
+                waiting.sort_by_key(|(key, tracked)| {
+                    let failed = tracked.failures > 0;
+                    (failed, tracked.failed_ms, tracked.seen_ms, *key)
+                });
                 let new = waiting.partition_point(|(_, tracked)| tracked.failures == 0);
                 let ready = self.retries.get(&owner).copied().unwrap_or(0);
                 let retries = new < waiting.len()
@@ -274,7 +287,7 @@ impl Ledger {
 
     /// Gives a prompt whose turn hung, failed or could not be started back to
     /// its automation, to decide alone after a while. False when it no longer
-    /// waits, or is given up as [`RETRY_AFTER_MS`] says.
+    /// waits, or reached [`MAX_OWN_FAILURES`].
     pub(super) fn retry(&mut self, key: &Key, request: &chat::Request, now_ms: u64) -> bool {
         let Some(tracked) = self
             .prompts
@@ -283,17 +296,15 @@ impl Ledger {
         else {
             return false;
         };
-        let longest = RETRY_AFTER_MS.len() - 1;
-        let wait = RETRY_AFTER_MS[tracked.failures.min(longest)];
+        let wait = RETRY_AFTER_MS[tracked.failures.min(RETRY_AFTER_MS.len() - 1)];
         let ready = self.retries.entry(tracked.owner).or_default();
         *ready = (*ready).max(now_ms.saturating_add(wait));
-        if tracked.failures > longest && tracked.others_decided {
-            return false;
-        }
-        tracked.reviewing = false;
         tracked.failures += 1;
-        tracked.others_decided = false;
-        true
+        tracked.failed_ms = now_ms;
+        tracked.own_failures += usize::from(std::mem::take(&mut tracked.others_decided));
+        let again = tracked.own_failures < MAX_OWN_FAILURES;
+        tracked.reviewing &= !again;
+        again
     }
 
     /// Takes up `owner`'s failed prompts without waiting any longer, one of
