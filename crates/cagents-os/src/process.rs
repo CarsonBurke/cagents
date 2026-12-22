@@ -233,6 +233,9 @@ pub const SIGKILL: i32 = 9;
 /// holding the child's stdout or stderr, and the caller of a mutation holds
 /// that repository's mutation lock for the whole call.
 pub const CLEANUP_GRACE: Duration = Duration::from_millis(500);
+/// How long a command that has exited waits for output from a process it left
+/// behind, when only the ends of that output are kept.
+const LINGERING_OUTPUT: Duration = Duration::from_secs(2);
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 pub const DEFAULT_STDERR_LIMIT: usize = 4 * 1024 * 1024;
@@ -680,42 +683,6 @@ impl std::error::Error for ProcessFailure {}
 pub const FAILURE_DETAIL_LIMIT: usize = 200;
 
 impl ProcessFailure {
-    /// The process's own first word on why it failed: the first non-empty line
-    /// of stderr, trimmed and bounded.
-    ///
-    /// A status code alone is not something anyone can act on, and everything
-    /// that is — a GraphQL error naming the repository `gh` could not resolve,
-    /// a missing scope, a rate limit, `fatal: not a git repository` — the
-    /// process writes here. `None` means the process said nothing at all,
-    /// which is the only case in which the exit status is the best there is.
-    ///
-    /// One line, because a process's stderr is regularly several: `gh`'s
-    /// unauthenticated message alone is two sentences, and pasting a paragraph
-    /// into a one-line notice shows the user neither.
-    ///
-    /// A method on the failure rather than a free function per caller: the
-    /// `gh` surface and the `git` surface had a character-for-character
-    /// identical copy each, with a bound apiece that nothing kept equal.
-    ///
-    /// Raw, and it stays raw: this answers what the process wrote, not what a
-    /// notice should say. Whether those words describe the fault at all
-    /// depends on [`Self::kind`], and that judgement lives in
-    /// [`Self::reported_detail`] - a caller reading stderr to recognise a
-    /// sentence it knows, as `github::is_no_checks` does, must not have that
-    /// judgement applied behind its back.
-    ///
-    /// The bound is taken at a character boundary, because stderr is arbitrary
-    /// bytes and `char_indices().nth(n)` yields the start of the (n+1)-th
-    /// character - never the middle of one.
-    pub fn stderr_line(&self) -> Option<String> {
-        let text = String::from_utf8_lossy(&self.stderr);
-        let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-        Some(match line.char_indices().nth(FAILURE_DETAIL_LIMIT) {
-            Some((index, _)) => format!("{}\u{2026}", &line[..index]),
-            None => line.to_owned(),
-        })
-    }
-
     /// What to report about this failure, in whichever words actually describe
     /// it.
     ///
@@ -751,8 +718,55 @@ impl ProcessFailure {
         if self.kind != ProcessFailureKind::Exit {
             return None;
         }
-        let line = output::readable(&self.stderr).next()?;
+        self.stderr_reason()
+    }
+
+    /// The line of stderr most likely to say why the process failed: Git's
+    /// `fatal:` or `error:`, or else the first that isn't what it says as it
+    /// starts. Fit to be shown: bounded, and without credentials.
+    ///
+    /// One line, because a process's stderr is regularly several: `gh`'s
+    /// unauthenticated message alone is two sentences, and pasting a paragraph
+    /// into a one-line notice shows the user neither.
+    ///
+    /// Whether it describes the fault at all depends on [`Self::kind`], which
+    /// [`Self::reported_detail`] judges. `None` means the process said
+    /// nothing, the only case in which its exit status is the best there is.
+    pub fn stderr_reason(&self) -> Option<String> {
+        let mut first = None;
+        let mut opening = None;
+        for line in output::readable(&self.stderr) {
+            if line.starts_with("fatal:") || line.starts_with("error:") {
+                first = Some(line);
+                break;
+            }
+            if output::is_git_progress(&line) {
+                opening.get_or_insert(line);
+            } else {
+                first.get_or_insert(line);
+            }
+        }
+        let line = first.or(opening)?;
         Some(output::bounded(line, FAILURE_DETAIL_LIMIT))
+    }
+
+    /// The start of stderr as one log entry of at most `limit` characters,
+    /// without credentials.
+    pub fn stderr_excerpt(&self, limit: usize) -> String {
+        let mut excerpt = String::new();
+        for line in output::readable(&self.stderr) {
+            if !excerpt.is_empty() {
+                excerpt.push('\n');
+            }
+            excerpt.push_str(&line);
+            if excerpt.len() >= limit {
+                break;
+            }
+        }
+        if let Some((end, _)) = excerpt.char_indices().nth(limit) {
+            excerpt.truncate(end);
+        }
+        excerpt
     }
 
     /// Everything the process printed that is kept, stdout then stderr, as
@@ -1266,8 +1280,15 @@ fn output_limit_message(
     }
 }
 
+/// The start of `output`, in whole lines: half an address would hide that the
+/// rest of it is a password.
 fn failure_excerpt(mut output: Vec<u8>) -> Vec<u8> {
-    output.truncate(FAILURE_EXCERPT_LIMIT);
+    if output.len() > FAILURE_EXCERPT_LIMIT {
+        output.truncate(FAILURE_EXCERPT_LIMIT);
+        if let Some(end) = output.iter().rposition(|byte| *byte == b'\n') {
+            output.truncate(end + 1);
+        }
+    }
     output
 }
 
@@ -1313,6 +1334,24 @@ mod tests {
         assert_eq!(failure.to_string(), format!("git: {said}"));
         assert_eq!(failure.reported_detail(), said);
         assert_eq!(failure.output_lines(), ["progress", said]);
+        // Git says what it is about to do before it says why it couldn't.
+        let worktree = |rest: &str| ProcessFailure {
+            stderr: format!("Preparing worktree (new branch 'n')\n{rest}").into_bytes(),
+            ..failure.clone()
+        };
+        assert_eq!(
+            worktree("fatal: '/w/n' already exists\n").to_string(),
+            "git: fatal: '/w/n' already exists"
+        );
+        assert_eq!(
+            worktree("setup: npm is not installed\n").to_string(),
+            "git: setup: npm is not installed"
+        );
+        assert_eq!(
+            worktree("").to_string(),
+            "git: Preparing worktree (new branch 'n')"
+        );
+        assert_eq!(failure.stderr_excerpt(10), "fatal: una");
         // Every other kind is this program's to describe.
         let timed_out = ProcessFailure {
             kind: ProcessFailureKind::TimedOut,

@@ -2512,10 +2512,10 @@ const HISTORY_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd
 /// oversize object still reports its true size before being rejected.
 const BATCH_HEADER_SLACK: usize = 4096;
 
-/// Characters of a failed Git command's output carried into the log. Room
+/// Characters of a failed Git command's standard error carried into the log. Room
 /// for Git's own `fatal:` line and the hint under it, far short of the
 /// megabytes a failing command is allowed to print.
-const LOG_OUTPUT_EXCERPT: usize = 512;
+const LOG_STDERR_EXCERPT: usize = 512;
 
 /// The failure for a Git command that ran and exited non-zero.
 ///
@@ -2544,16 +2544,12 @@ pub fn log_git_failure(command: &CommandSpec, failure: &ProcessFailure) {
         return;
     }
     let argv = argv_summary(command);
-    let mut excerpt = failure.output_lines().join("\n");
-    if let Some((end, _)) = excerpt.char_indices().nth(LOG_OUTPUT_EXCERPT) {
-        excerpt.truncate(end);
-    }
     tracing::warn!(
         argv = %argv,
         kind = ?failure.kind,
         status = ?failure.exit_code,
         signal = ?failure.signal,
-        output = %excerpt,
+        stderr = %failure.stderr_excerpt(LOG_STDERR_EXCERPT),
         "git command failed"
     );
 }

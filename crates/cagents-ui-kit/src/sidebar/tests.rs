@@ -6105,6 +6105,65 @@ fn group_mutations_cover_folded_files_and_preserve_rename_halves() {
 }
 
 #[test]
+fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
+    let renderer = headless_renderer();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot());
+    let mut state = panel_state(&panel_model());
+    let shows = |source: &SourceControlModel, state: &SidebarState| {
+        let mut model = panel_model();
+        model.source_control = Some(source.clone());
+        (
+            accessible_names(&renderer, git_panel(&model, state, 380.0, false)),
+            frame_enter_presses(&renderer, git_panel(&model, state, 380.0, false)),
+        )
+    };
+    let cancels = |actions: &[SidebarAction]| {
+        actions
+            .iter()
+            .any(|action| matches!(action, SidebarAction::CancelMutation { .. }))
+    };
+
+    source.set_mutation(Some(MutationKind::Commit));
+    assert!(!cancels(&shows(&source, &state).1), "most end at once");
+    source.set_mutation_wait(MutationWait::Long { cancellable: true });
+    let (names, actions) = shows(&source, &state);
+    assert!(
+        names.iter().any(|name| name == "Cancel the commit"),
+        "{names:?}"
+    );
+    assert!(cancels(&actions));
+    source.set_mutation_wait(MutationWait::Cancelling);
+    assert!(!cancels(&shows(&source, &state).1), "once is enough");
+    source.set_mutation_wait(MutationWait::Long { cancellable: false });
+    assert!(!cancels(&shows(&source, &state).1));
+
+    source.set_mutation(None);
+    source.set_error(Some(MutationProblem {
+        headline: "Commit could not be created.".into(),
+        cause: "format failed".into(),
+        output: Some("license passed\nformat failed".into()),
+    }));
+    let (_, actions) = shows(&source, &state);
+    let toggle = actions
+        .iter()
+        .find(|action| matches!(action, SidebarAction::ToggleGitOutput { .. }))
+        .expect("the rest of the output is one press away");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, SidebarAction::CopyGitOutput { .. }))
+    );
+    assert!(!state.git_output_shown);
+    state.apply(toggle);
+    assert!(state.git_output_shown);
+    let (names, _) = shows(&source, &state);
+    assert!(
+        names.iter().any(|name| name == "Hide Git output"),
+        "{names:?}"
+    );
+}
+
+#[test]
 fn project_reorder_preserves_new_projects_and_handles_forward_moves() {
     let projects = (1..=4)
         .map(|id| {

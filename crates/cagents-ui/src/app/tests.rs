@@ -13214,6 +13214,94 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
     assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
 }
 
+/// Cancel reaches the hook that is running, not only the panel's state.
+#[tokio::test]
+async fn cancelling_from_the_panel_stops_the_running_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_path_buf();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    std::fs::write(root.join("file"), "one\n").unwrap();
+    git(&["add", "file"]);
+    git(&["commit", "-qm", "first"]);
+    std::fs::write(root.join("file"), "two\n").unwrap();
+    git(&["add", "file"]);
+    let hook = root.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch .git/hook-ran\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let operation = app
+        .begin_mutation(&key, MutationKind::Commit, None)
+        .unwrap();
+    let task = app.mutation_task(
+        key.clone(),
+        operation,
+        MutationOperation::Commit,
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: root.clone(),
+                message: "second".into(),
+            },
+            amend: false,
+        },
+        |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
+    );
+    let mut messages = iced::runtime::task::into_stream(task).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                messages.next().await
+            else {
+                continue;
+            };
+            match message {
+                Message::SourceControlMutationSlow { .. } => {
+                    drop(app.update(message));
+                    while !root.join(".git/hook-ran").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    drop(app.update(Message::Sidebar(SidebarAction::CancelMutation {
+                        key: key.clone(),
+                    })));
+                }
+                Message::SourceControlMutated { report, .. } => break report,
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("cancelling ends the commit");
+    assert_eq!(
+        report.unwrap().outcome,
+        sidebar::MutationReportOutcome::Cancelled
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert!(!root.join(".git/index.lock").exists());
+}
+
 #[test]
 fn git_commit_completion_preserves_later_edits_and_settles_parked_drafts() {
     let mut app = context_inspector_test_app(false);

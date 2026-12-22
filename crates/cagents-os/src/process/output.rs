@@ -29,6 +29,22 @@ pub(super) fn readable(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         .filter(|line| !matches!(line.trim(), "" | "remote:"))
 }
 
+/// Whether Git printed `line` to say what it is doing, rather than why it
+/// stopped.
+pub(super) fn is_git_progress(line: &str) -> bool {
+    [
+        "Preparing worktree (",
+        "Cloning into ",
+        "Updating files:",
+        "HEAD is now at ",
+        "Switched to ",
+        "From ",
+        "To ",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+}
+
 pub(super) fn bounded(line: String, limit: usize) -> String {
     match line.char_indices().nth(limit) {
         Some((index, _)) => format!("{}\u{2026}", &line[..index]),
@@ -99,12 +115,15 @@ pub(super) struct Ends {
     dropped: bool,
 }
 
+/// Stands for the bytes [`Ends`] dropped.
+const DROPPED: &[u8] = b"[some output not kept]\n";
+
 impl Ends {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             head: Vec::new(),
             tail: std::collections::VecDeque::new(),
-            half: limit / 2,
+            half: limit.saturating_sub(DROPPED.len()) / 2,
             dropped: false,
         }
     }
@@ -131,7 +150,7 @@ impl Ends {
         if dropped {
             let whole = head.iter().rposition(|byte| *byte == b'\n');
             head.truncate(whole.map_or(0, |end| end + 1));
-            head.extend_from_slice(b"[some output not kept]\n");
+            head.extend_from_slice(DROPPED);
             tail.find(|byte| *byte == b'\n');
         }
         head.extend(tail);
@@ -172,7 +191,7 @@ mod tests {
 
     #[test]
     fn a_cut_never_leaves_part_of_a_line() {
-        let mut ends = Ends::new(64);
+        let mut ends = Ends::new(80);
         ends.push(b"first line\nhttps://user:");
         ends.push(&b"x".repeat(500));
         ends.push(b"secret@example.invalid\nlast line\n");

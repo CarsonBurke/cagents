@@ -1,5 +1,8 @@
 use super::*;
 
+/// How long a cancelled push may ask its remotes what they hold.
+const CANCELLED_PUSH_CHECK: Duration = Duration::from_secs(3);
+
 impl RepositoryService<SystemProcessExecutor> {
     /// Git on this machine. Status reads go through this process's private
     /// index copies once [`PrivateIndexes::enable`] has been called.
@@ -2465,7 +2468,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // The push may have completed at the remote before the local process
         // died, so the remote's own ref is consulted under a fresh token —
         // reconciliation has to run even when the original token is cancelled.
-        let reconciliation = CancellationToken::new();
+        // Someone who cancelled is waiting for it, perhaps because the remote
+        // doesn't answer, so then it gets only a moment. Until then they still
+        // can cancel, which leaves the outcome unknown.
+        let fresh = CancellationToken::new();
+        let (reconciliation, limit) = if cancellation.is_cancelled() {
+            (&fresh, Some(CANCELLED_PUSH_CHECK))
+        } else {
+            (cancellation, None)
+        };
         let Some(destinations) = destinations else {
             return Ok(PushOutcome::OutcomeUnknown { failure });
         };
@@ -2475,7 +2486,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             &destinations,
             &destination,
             &local_oid,
-            &reconciliation,
+            limit,
+            reconciliation,
         ) {
             Ok(pushed(local_oid))
         } else {
@@ -2519,6 +2531,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Every push destination must provide the exact ref as evidence. Lookup
     /// errors remain unknown; their resolved URLs and stderr may contain
     /// credentials, so they are neither logged nor attached to the outcome.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_destinations_match(
         &self,
         worktree: &Path,
@@ -2526,8 +2539,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         captured_destinations: &[OsString],
         remote_ref: &RemoteSideRef,
         expected: &Oid,
+        limit: Option<Duration>,
         cancellation: &CancellationToken,
     ) -> bool {
+        let deadline = limit.map(|limit| Instant::now() + limit);
         if self
             .push_destinations(worktree, remote, cancellation)
             .as_deref()
@@ -2537,7 +2552,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         let inherited_count = std::env::var_os("GIT_CONFIG_COUNT");
         captured_destinations.iter().all(|destination| {
-            let Some(command) = self.push_endpoint_command(
+            let Some(mut command) = self.push_endpoint_command(
                 worktree,
                 destination,
                 remote_ref,
@@ -2545,6 +2560,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ) else {
                 return false;
             };
+            if let Some(deadline) = deadline {
+                command = command.timeout(deadline.saturating_duration_since(Instant::now()));
+            }
             let Ok(output) = self.executor.execute(&command, cancellation) else {
                 return false;
             };

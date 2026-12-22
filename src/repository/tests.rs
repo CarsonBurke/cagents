@@ -2893,6 +2893,10 @@ fn an_uncertain_push_whose_remote_matches_is_reconciled_as_pushed() {
         }
     );
     let commands = service.executor.commands.lock().unwrap();
+    assert!(
+        commands[11].timeout.unwrap() <= Duration::from_secs(3),
+        "someone who cancelled is waiting for this"
+    );
     let count: u32 = commands[11].environment[OsStr::new("GIT_CONFIG_COUNT")]
         .to_str()
         .unwrap()
@@ -3308,6 +3312,7 @@ fn push_reconciliation_never_logs_resolved_credentials_or_lookup_stderr() {
                 &[OsString::from(&endpoint)],
                 &RemoteSideRef::parse("refs/heads/main").unwrap(),
                 &oid(4),
+                None,
                 &CancellationToken::new()
             ));
         }

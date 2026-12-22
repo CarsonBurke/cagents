@@ -314,6 +314,11 @@ pub(super) fn execute(
     let mut wait_error = None;
     loop {
         let now = Instant::now();
+        // What a hook left in the background can hold the output open for as
+        // long as it lives. The command itself is over.
+        if spec.keeps_output_ends && status.is_some() && !termination_started {
+            cleanup_deadline.get_or_insert(now + LINGERING_OUTPUT);
+        }
         if terminal_kind.is_none() {
             terminal_kind = if cancellation.is_cancelled() {
                 Some(ProcessFailureKind::Cancelled)
@@ -401,7 +406,7 @@ pub(super) fn execute(
         let next_deadline = if termination_started {
             term_deadline.or(cleanup_deadline)
         } else {
-            deadline
+            deadline.into_iter().chain(cleanup_deadline).min()
         };
         #[cfg(any(feature = "host", feature = "ui"))]
         let next_deadline = if checkout_input.is_some() && !termination_started && status.is_none()
@@ -955,9 +960,24 @@ mod tests {
             .execute(&command, &CancellationToken::new())
             .unwrap();
         assert_eq!(output.exit_code, Some(1));
-        assert!(output.stderr.len() <= FAILURE_EXCERPT_LIMIT + 64);
+        assert!(output.stderr.len() <= FAILURE_EXCERPT_LIMIT);
         assert!(output.stderr.starts_with(b"first\nnoise\n"));
         assert!(output.stderr.ends_with(b"last\n"));
+    }
+
+    #[test]
+    fn a_process_a_hook_left_running_does_not_hold_its_command() {
+        let command = CommandSpec::new("/bin/sh")
+            .args(["-c", "sleep 60 & echo done"])
+            .keep_output_ends()
+            .without_timeout();
+        let started = Instant::now();
+        let output = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, b"done\n");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
