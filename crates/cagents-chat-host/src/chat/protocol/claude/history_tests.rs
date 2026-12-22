@@ -627,7 +627,7 @@ fn a_reopened_conversation_pins_only_a_plan_its_last_turn_changed() {
             written("t-2"),
             answer("Landed"),
         ]),
-        [landed.clone()]
+        std::slice::from_ref(&landed)
     );
     // Stopping the turn, or a compaction in the middle of it, starts no
     // other one.
