@@ -254,10 +254,9 @@ fn a_row_shows_its_glyph_until_it_is_pointed_at_checked_or_has_the_keyboard() {
 }
 
 #[test]
-fn a_group_keeps_its_picture_until_its_mark_is_pointed_at() {
+fn a_group_keeps_its_picture_until_its_mark_is_pointed_at_or_some_of_it_is_checked() {
     let mut window = Window::new(SHOWN);
     window.rows.hover = false;
-    window.rows.first = CheckState::Mixed;
     window.point(200.0, 10.0);
     assert!(
         window.shows_glyph(0),
@@ -265,6 +264,9 @@ fn a_group_keeps_its_picture_until_its_mark_is_pointed_at() {
     );
     window.point(10.0, 10.0);
     assert!(!window.shows_glyph(0));
+    window.rows.first = CheckState::Mixed;
+    window.point(200.0, 400.0);
+    assert!(!window.shows_glyph(0), "a dash, wherever the pointer is");
     assert_eq!(window.announced()[0].toggled(), Some(Toggled::Mixed));
 }
 
