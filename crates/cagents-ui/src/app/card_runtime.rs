@@ -13,6 +13,7 @@ use crate::browser::{BrowserHandle, BrowserLifecycle, InputMethodState};
 use crate::location::SanitizedLocation;
 use crate::model::{CardId, CardKind, ProjectId, WorkspaceDestination};
 use crate::pull_request_review;
+use crate::repository::CancellationToken;
 use crate::repository_widget::RepositoryRuntime;
 use crate::sidebar::{self, SidebarAction};
 use crate::ui_controls::Icon;
@@ -613,11 +614,13 @@ pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceD
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct SourceControlMutation {
     pub(super) id: uuid::Uuid,
     pub(super) kind: MutationKind,
     pub(super) commit_revision: Option<u64>,
+    pub(super) cancellation: CancellationToken,
+    pub(super) wait: sidebar::MutationWait,
 }
 
 /// Focus that the pointer passing over a pane gave it. The person has not

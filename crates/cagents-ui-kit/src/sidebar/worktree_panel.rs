@@ -131,7 +131,8 @@ pub fn worktree_sidebar_with_body<'a, M: 'a>(
         navigation,
         sidebar_pane_width(width),
     );
-    let notices: Element<'a, SidebarAction> = source_control_notices(source).into();
+    let notices: Element<'a, SidebarAction> =
+        source_control_notices(state, source, modal_open, PanelScope::Standalone).into();
     // The body sits between the sidebar's own header and footer, so each of
     // those maps on its own; the mapper is shared rather than cloned.
     let map = std::rc::Rc::new(map);
@@ -689,16 +690,152 @@ fn lists_changed_files(source: &SourceControlModel, tab: ChangesTab) -> bool {
 /// icon slot so a background read or mutation cannot move the body. Why a
 /// branch can't be pushed is not one: the push control says so, disabled,
 /// in the views that offer pushing.
+///
+/// A mutation that is taking a while is one, with its Cancel: it is what the
+/// user is waiting for, and its outcome takes the same place.
 fn source_control_notices<'a>(
+    state: &'a SidebarState,
     source: &'a SourceControlModel,
+    modal_open: bool,
+    scope: PanelScope,
 ) -> cosmic::iced::widget::Column<'a, SidebarAction, cosmic::Theme, cosmic::Renderer> {
     widget::column::with_capacity(3)
         .spacing(space::XS)
-        .push(slot(source.error.as_deref().map(|error| {
-            design::caption(error)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .into()
+        .push(slot(running_mutation(source, modal_open, scope)))
+        .push(slot(source.error.as_ref().map(|problem| {
+            mutation_problem(state, source, problem, modal_open, scope)
         })))
+}
+
+/// The running mutation and its Cancel, once it has kept the user waiting.
+fn running_mutation<'a>(
+    source: &'a SourceControlModel,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Option<Element<'a, SidebarAction>> {
+    let kind = source.mutation?;
+    let cancelling = source.mutation_wait == MutationWait::Cancelling;
+    let cancellable = match source.mutation_wait {
+        MutationWait::Brief => return None,
+        MutationWait::Long { cancellable } => cancellable,
+        MutationWait::Cancelling => true,
+    };
+    let label = if cancelling {
+        "Cancelling…"
+    } else {
+        kind.progress_label()
+    };
+    let key = &source.key;
+    Some(
+        widget::row::with_capacity(2)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .push(design::caption(label).width(Length::Fill))
+            .push_maybe(cancellable.then(|| {
+                crate::ui_controls::button::secondary("Cancel")
+                    .compact()
+                    .name(match kind {
+                        MutationKind::Push => "Cancel the push",
+                        MutationKind::Commit => "Cancel the commit",
+                        _ => "Cancel the Git operation",
+                    })
+                    .id(scope.entity("panel.mutation.cancel", key.worktree_id))
+                    .on_press_maybe(gated(
+                        SidebarAction::CancelMutation { key: key.clone() },
+                        modal_open || cancelling,
+                    ))
+            }))
+            .into(),
+    )
+}
+
+/// The tallest the whole of Git's output is drawn before it scrolls.
+const GIT_OUTPUT_HEIGHT: f32 = 240.0;
+
+/// What went wrong and why, with everything Git printed one press away.
+fn mutation_problem<'a>(
+    state: &'a SidebarState,
+    source: &'a SourceControlModel,
+    problem: &'a MutationProblem,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    use cosmic::iced::widget::text::Wrapping;
+    let key = &source.key;
+    let mut column = widget::column::with_capacity(4)
+        .spacing(space::XXS)
+        .width(Length::Fill)
+        .push(
+            design::caption(&*problem.headline)
+                .font(design::title_font())
+                .wrapping(Wrapping::Word),
+        );
+    if !problem.cause.is_empty() {
+        column = column.push(
+            widget::selectable_text(&*problem.cause)
+                .size(design::TEXT_CAPTION)
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+        );
+    }
+    if let Some(output) = &problem.output {
+        let shown = state.git_output_shown;
+        column = column.push(
+            widget::row::with_capacity(3)
+                .align_y(Alignment::Center)
+                .push(
+                    crate::ui_controls::button::disclosure(
+                        "Show Git output",
+                        "Hide Git output",
+                        shown,
+                    )
+                    .compact()
+                    .id(scope.entity("panel.git-output", key.worktree_id))
+                    .on_press_maybe(gated(
+                        SidebarAction::ToggleGitOutput { key: key.clone() },
+                        modal_open,
+                    )),
+                )
+                .push(widget::Space::new().width(Length::Fill))
+                .push(
+                    crate::ui_controls::icon_button(Icon::Copy, "Copy Git output")
+                        .dense()
+                        .id(scope.entity("panel.git-output.copy", key.worktree_id))
+                        .on_press_maybe(gated(
+                            SidebarAction::CopyGitOutput { key: key.clone() },
+                            modal_open,
+                        )),
+                ),
+        );
+        if shown {
+            column = column.push(
+                widget::container(widget::scrollable(
+                    widget::container(
+                        widget::selectable_text(&**output)
+                            .size(design::TEXT_CAPTION)
+                            .font(cosmic::iced::Font::MONOSPACE)
+                            .wrapping(Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    )
+                    .padding(space::S)
+                    .width(Length::Fill),
+                ))
+                .max_height(GIT_OUTPUT_HEIGHT)
+                .width(Length::Fill)
+                .class(theme::Container::custom(|theme| {
+                    cosmic::iced::widget::container::Style {
+                        background: Some(cosmic::iced::Background::Color(design::raised(theme))),
+                        border: cosmic::iced::Border {
+                            radius: design::RADIUS_S.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })),
+            );
+        }
+    }
+    column.into()
 }
 
 /// What a worktree panel shows beneath its header and navigation, before
@@ -732,9 +869,10 @@ fn panel_parts<'a>(
 ) -> PanelParts<'a> {
     let chrome = &source.chrome;
     let key = &source.key;
-    let mut notices = source_control_notices(source);
-    let has_notices =
-        source.error.is_some() || matches!(source.data_state, SidebarDataState::Error(_));
+    let mut notices = source_control_notices(state, source, modal_open, scope);
+    let has_notices = source.error.is_some()
+        || (source.busy() && source.mutation_wait != MutationWait::Brief)
+        || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {
         // A read usually finishes within a frame or two, and a caption that
         // says "loading" for that long is a flash of text where the files

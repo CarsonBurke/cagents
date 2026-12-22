@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::claude::queued_prompt;
 
 /// A peer delivery as parsed, before its harness framing is removed.
 #[derive(Default)]
@@ -736,29 +737,11 @@ pub(super) fn promote_queued_peer_attachment(frame: &mut Value) -> bool {
     true
 }
 
-/// Whether `record` is a `queued_command` attachment holding a message the
-/// reader sent while a turn was under way. Claude Code records one it takes
-/// into the running turn only this way, never as a `user` record.
-pub(super) fn has_queued_reader_message(record: &Value) -> bool {
-    let attachment = &record["attachment"];
-    string(record, "type") == "attachment"
-        && string(attachment, "type") == "queued_command"
-        && string(attachment, "commandMode") == "prompt"
-        && string(&attachment["origin"], "kind") == "human"
-        && attachment["isMeta"] != true
-        && match &attachment["prompt"] {
-            Value::String(text) => !text.trim().is_empty(),
-            Value::Array(blocks) => !blocks.is_empty(),
-            _ => false,
-        }
-}
-
 /// The UUID the reader's queued message was sent with, which names it live;
 /// its attachment has another.
 pub(super) fn queued_reader_source(record: &Value) -> Option<&str> {
-    has_queued_reader_message(record)
-        .then(|| record["attachment"]["source_uuid"].as_str())
-        .flatten()
+    queued_prompt(record)
+        .and_then(|_| record["attachment"]["source_uuid"].as_str())
         .filter(|id| !id.is_empty())
 }
 
@@ -766,7 +749,7 @@ pub(super) fn queued_reader_source(record: &Value) -> Option<&str> {
 /// the `user` frame it was sent as, under the UUID it was sent with, so that
 /// it is the same item live and reopened.
 fn promote_queued_reader_message(frame: &mut Value) -> bool {
-    if !has_queued_reader_message(frame) {
+    if queued_prompt(frame).is_none() {
         return false;
     }
     if let Some(source) = queued_reader_source(frame).map(str::to_owned) {
