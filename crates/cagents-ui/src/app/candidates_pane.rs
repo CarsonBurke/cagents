@@ -7,7 +7,11 @@
 use super::work_ui::transport;
 use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
-use crate::candidates::{self as wire, CandidateId, Request, Response};
+use crate::candidates::{
+    self as wire, CandidateId, Request, Response,
+    items::{ItemRecord, ItemRef, ItemRequest, MAX_ITEMS},
+    quoted,
+};
 use crate::candidates_ui::{
     Action, Dismissals, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
@@ -325,6 +329,8 @@ impl Cagents {
                 move |result| Action::Listed(ticket, result),
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
+            Effect::ReadAsked(items) => self.read_asked(items),
+            Effect::OpenAsked(items) => self.open_asked(items),
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
                 ids,
@@ -353,6 +359,52 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Reads the comments on what an agent is to be asked about.
+    fn read_asked(&mut self, items: Vec<ItemRef>) -> Task<Message> {
+        candidates_read(
+            super::request_failure::Activity::ViewCandidates,
+            move |client, authority| {
+                let mut asked = Vec::with_capacity(items.len());
+                for some in items.chunks(MAX_ITEMS) {
+                    let request = ItemRequest::Read {
+                        items: some.to_vec(),
+                    };
+                    // A daemon too old to keep comments has none.
+                    let mut records = client
+                        .candidate_items(authority.clone(), request)?
+                        .unwrap_or_default()
+                        .into_iter();
+                    asked.extend(
+                        some.iter()
+                            .map(|item| (item.clone(), records.next().unwrap_or_default())),
+                    );
+                }
+                Ok(asked)
+            },
+            Action::AskedRead,
+        )
+    }
+
+    /// Opens a new chat in the project of `items` that names them and quotes
+    /// the comments that wait on them, for the person to say what to do.
+    fn open_asked(&mut self, items: Vec<(ItemRef, ItemRecord)>) -> Task<Message> {
+        let folder = items.first().and_then(|(first, _)| {
+            self.sidebar_model
+                .projects
+                .iter()
+                .find(|project| project.repository == first.project)
+                .map(super::worktree_ui::project_main_checkout)
+        });
+        let Some(folder) = folder else {
+            self.status = Some(TransientNotice::warning(
+                "The project was closed, so no chat was opened.",
+            ));
+            return Task::none();
+        };
+        let (text, quoted) = quoted::draft(&items);
+        self.open_quoting_chat(folder, &text, quoted)
     }
 
     /// Opens a row's work where the window reads it today: its open pull

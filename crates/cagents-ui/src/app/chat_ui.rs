@@ -197,6 +197,7 @@ pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
 pub(in crate::app) use pending_admission::same_conversation;
 mod permissions;
 mod preparation;
+mod quoted_comments;
 mod prompt;
 mod prose;
 #[cfg(test)]
@@ -1367,6 +1368,9 @@ pub(super) struct State {
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
+    /// The chats whose quoted comments the daemon is being told of, or could
+    /// not be.
+    giving_comments: HashMap<CardId, quoted_comments::Giving>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
     /// the saved window held, until their draft opens again.
@@ -1487,6 +1491,7 @@ impl Default for State {
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
+            giving_comments: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
             peer_started: HashMap::new(),
@@ -1559,6 +1564,7 @@ impl State {
     /// silently leaking entries for closed cards.
     pub(super) fn discard_card_entries(&mut self, card: CardId) {
         let Self {
+            giving_comments,
             channel_names,
             opening_names,
             admission_holds,
@@ -1633,6 +1639,7 @@ impl State {
         opening_names.retain(|(entry_card, _), _| *entry_card != card);
         folded_queues.retain(|target| target.card != card);
         admission_holds.remove(&card);
+        giving_comments.remove(&card);
         view_refusals.remove(&card);
         default_chats.remove(&card);
         peer_started.remove(&card);

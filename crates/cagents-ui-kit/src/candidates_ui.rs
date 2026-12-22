@@ -36,7 +36,10 @@ use rows::{Counts, Figures, Filter, Line, Listing, Row, Standing};
 
 use crate::{
     agent::{ActivityState, Provider},
-    candidates::{Candidate, CandidateId, Revision, State as CandidateState},
+    candidates::{
+        Candidate, CandidateId, Revision, State as CandidateState,
+        items::{ItemRecord, ItemRef},
+    },
     design,
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
@@ -283,6 +286,11 @@ pub enum Action {
     /// Selects every row listed.
     SelectAll,
     ClearSelection,
+    /// Opens a chat about what is selected, or else about the row under the
+    /// keyboard.
+    AskAgent,
+    /// The person's comments on what is asked about.
+    AskedRead(Result<Vec<(ItemRef, ItemRecord)>, String>),
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
     /// The person confirmed dismissing these candidates.
@@ -321,7 +329,7 @@ impl Action {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Self::Listed(..) | Self::Answer(..) | Self::Dismissed { .. }
+            Self::Listed(..) | Self::AskedRead(_) | Self::Answer(..) | Self::Dismissed { .. }
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 
@@ -361,6 +369,11 @@ pub enum Effect {
     List(Ticket, Option<Revision>),
     /// What only a candidate's page asks for.
     Page(page::Effect),
+    /// Read the person's comments on these, answering [`Action::AskedRead`].
+    ReadAsked(Vec<ItemRef>),
+    /// Open a new chat in the project of these, with a draft that names them
+    /// and quotes the comments that wait.
+    OpenAsked(Vec<(ItemRef, ItemRecord)>),
     /// Ask the person to confirm dismissing these, with what goes with them,
     /// answering [`Action::DismissConfirmed`].
     ConfirmDismiss(Vec<Candidate>),
@@ -438,6 +451,8 @@ pub struct State {
     cursor: Option<Cursor>,
     /// The work picked to act on together.
     selection: Selection,
+    /// Whether the comments on what an agent is asked about are being read.
+    asking: bool,
     /// Whether the daemon is dismissing what was selected; more waits.
     dismissing: bool,
     /// The keyboard's modifiers as a row is clicked, which the application
@@ -820,6 +835,41 @@ impl State {
             Action::ClearSelection => {
                 self.selection.clear();
                 Vec::new()
+            }
+            Action::AskAgent => {
+                self.menu = None;
+                if self.asking {
+                    return Vec::new();
+                }
+                match self.asked() {
+                    Ok(rows) if rows.is_empty() => Vec::new(),
+                    Ok(rows) => {
+                        let items = rows.into_iter().map(|row| self.item_ref(row)).collect();
+                        self.asking = true;
+                        vec![Effect::ReadAsked(items)]
+                    }
+                    Err(refusal) => vec![Effect::Notice {
+                        text: refusal,
+                        details: None,
+                        warning: true,
+                    }],
+                }
+            }
+            Action::AskedRead(read) => {
+                // The view was left and its state let go of meanwhile.
+                if !std::mem::take(&mut self.asking) {
+                    return Vec::new();
+                }
+                vec![match read {
+                    Ok(items) => Effect::OpenAsked(items),
+                    // A draft without them would look as if there were none.
+                    Err(error) => Effect::Notice {
+                        text: "Couldn't read your comments, so no chat was opened. Try again."
+                            .to_owned(),
+                        details: Some(error),
+                        warning: true,
+                    },
+                }]
             }
             Action::DismissSelected => {
                 self.menu = None;
@@ -1274,6 +1324,53 @@ impl State {
             .collect()
     }
 
+    /// How the daemon knows a row's work.
+    fn item_ref(&self, row: &Row) -> ItemRef {
+        let item = self
+            .board
+            .as_ref()
+            .and_then(|board| board.items.get(row.item?));
+        item.map_or_else(
+            || ItemRef {
+                project: row.card.project.clone(),
+                key: row.card.key.clone(),
+                pull_request: None,
+                worktree: None,
+            },
+            ItemRef::of,
+        )
+    }
+
+    /// What an agent is to be asked about: the rows selected that are on
+    /// screen, or, with none selected, the one under the keyboard. An agent
+    /// works in one project, so more than one is refused, with the reason.
+    fn asked(&self) -> Result<Vec<&Row>, String> {
+        let rows = if self.selection.is_empty() {
+            match self.current() {
+                Some((_, Line::Row(row))) => vec![&self.rows[row]],
+                _ => return Ok(Vec::new()),
+            }
+        } else {
+            self.selected_rows()
+        };
+        let Some(first) = rows.first() else {
+            return Err("Every selected row is hidden by the filters.".to_owned());
+        };
+        let project = &first.card.project;
+        if rows.iter().any(|row| row.card.project != *project) {
+            return Err(
+                "An agent works in one project. Select rows from only one to ask about them."
+                    .to_owned(),
+            );
+        }
+        if !self.facts.projects.contains_key(project) {
+            return Err(
+                "Its project isn't open here. Add the project to ask an agent about it.".to_owned(),
+            );
+        }
+        Ok(rows)
+    }
+
     /// The selected work that was filed for review and is in a state
     /// `admits`, in the list's order.
     fn targets(&self, admits: fn(&CandidateState) -> bool) -> Vec<&Candidate> {
@@ -1394,7 +1491,13 @@ impl State {
     /// Escape goes back and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
-        let Event::KeyPressed { key, modifiers, .. } = event else {
+        let Event::KeyPressed {
+            key,
+            modified_key,
+            modifiers,
+            ..
+        } = event
+        else {
             return None;
         };
         if self.menu.is_some() || (self.page.is_none() && !self.ready()) {
@@ -1438,6 +1541,10 @@ impl State {
             } else {
                 Action::Step(step)
             });
+        }
+        // Many keyboards have the slash on another key's Shift.
+        if matches!(modified_key.as_ref(), Key::Character("/")) {
+            return Some(Action::AskAgent);
         }
         match key {
             Key::Character(" ") => Some(Action::ToggleCurrent),

@@ -983,6 +983,7 @@ impl Cagents {
                 });
             }
             Action::Ready(target, ready) => return self.handle_chat_ready(target, ready),
+            Action::CommentsGiven(card, given) => self.comments_given(card, given),
             Action::ChatCloseAccepted(target, handoff) => {
                 return self.background_close_accepted(target, handoff);
             }

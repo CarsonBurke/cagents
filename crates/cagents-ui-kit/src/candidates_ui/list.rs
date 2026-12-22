@@ -914,6 +914,20 @@ impl<'a> View<'a> {
                 .spacing(space::XS)
                 .align_y(Alignment::Center),
         );
+        let refusal = state.asked().err();
+        let ask = ui_controls::button::primary("Ask an agent")
+            .compact()
+            .on_press_maybe(
+                self.gated(Action::AskAgent)
+                    .filter(|_| refusal.is_none() && !state.asking),
+            );
+        toolbar = toolbar.push(match refusal {
+            Some(refusal) => ask.disabled_reason(refusal).into(),
+            None => tooltip(
+                ask,
+                RichTip::new("Start a chat with these and your comments on them").shortcut("/"),
+            ),
+        });
         let dismissable = state.targets(rows::is_open).len();
         if state.dismissing {
             toolbar = toolbar.push(

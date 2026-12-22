@@ -174,6 +174,11 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_draft_models"),
         &ordered_map_json(&models)?,
     )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_draft_comments"),
+        &ordered_map_json(&state.chat_draft_comments)?,
+    )?;
     let waiting = state
         .chat_waiting_messages
         .iter()

@@ -2493,6 +2493,10 @@ pub struct WorkspaceState {
     /// The model and effort each unstarted chat's draft shows, keyed by its card.
     #[serde(default)]
     pub chat_draft_models: HashMap<CardId, ChatDraftModel>,
+    /// The comments on the board's work that a chat's draft quotes, keyed by
+    /// its card, until the conversation shows the message that carries them.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_draft_comments: HashMap<CardId, Vec<crate::candidates::quoted::QuotedItem>>,
     /// The messages each chat's provider held in its queue when this was
     /// saved. A provider that does not come back takes its queue with it, so
     /// a reopened conversation returns these to its composer, unsent.
@@ -2643,6 +2647,7 @@ impl Default for WorkspaceState {
             chat_draft_attachments: HashMap::new(),
             chat_draft_deliveries: HashMap::new(),
             chat_draft_models: HashMap::new(),
+            chat_draft_comments: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             chat_update_held: HashMap::new(),
             recovered_chat_prompts: Vec::new(),

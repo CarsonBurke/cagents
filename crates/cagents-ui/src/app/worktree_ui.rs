@@ -1094,6 +1094,7 @@ fn scope_descriptor(
         chat_draft_attachments: HashMap::new(),
         chat_draft_deliveries: HashMap::new(),
         chat_draft_models: HashMap::new(),
+        chat_draft_comments: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
         recovered_chat_prompts: Vec::new(),

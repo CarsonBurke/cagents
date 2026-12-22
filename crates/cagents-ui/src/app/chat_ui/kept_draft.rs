@@ -801,6 +801,11 @@ impl Cagents {
                 *recipient = Some(card);
             }
         }
+        if self.durable.chat_draft_comments.contains_key(&source) {
+            let comments = &mut Arc::make_mut(&mut self.durable).chat_draft_comments;
+            let quoted = comments.remove(&source).expect("checked above");
+            comments.insert(card, quoted);
+        }
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&source) {
             self.chat_ui.draft_attachments.insert(card, attachments);
         }
