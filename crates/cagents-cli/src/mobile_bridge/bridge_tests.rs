@@ -2,7 +2,10 @@ use super::*;
 use std::time::Duration;
 
 /// A pairing that allows everything the bridge serves.
-const ALL: Scope = Scope { start_work: true };
+const ALL: Scope = Scope {
+    start_work: true,
+    operate: true,
+};
 
 fn hello(api_min: u32, api_max: u32) -> api::Hello {
     api::Hello {
@@ -65,6 +68,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "multiple_images",
             "step_titles",
             "terminal_history",
+            "terminal_input",
             "answer_unwatched",
         ])
     );
@@ -100,16 +104,31 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
 }
 
 #[test]
-fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
-    let welcome = welcome(api::API_VERSION, Scope { start_work: false }, None, true);
-    assert!(!welcome.features.contains(&api::Feature::StartWork));
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
-    let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
-    assert_eq!(line["withheld"], serde_json::json!(["start_work"]));
-    let allowed = super::welcome(api::API_VERSION, ALL, None, true);
+fn a_phone_is_told_what_it_was_not_allowed() {
+    let told = |start_work, operate| {
+        let scope = Scope {
+            start_work,
+            operate,
+        };
+        let welcome = welcome(api::API_VERSION, scope, None, true);
+        for feature in &welcome.withheld {
+            assert!(!welcome.features.contains(feature), "{feature:?}");
+        }
+        let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
+        line.get("withheld").cloned()
+    };
+    assert_eq!(
+        told(false, false),
+        Some(serde_json::json!(["start_work", "terminal_input"]))
+    );
+    assert_eq!(
+        told(true, false),
+        Some(serde_json::json!(["terminal_input"]))
+    );
+    assert_eq!(told(true, true), None);
+    let allowed = welcome(api::API_VERSION, ALL, None, true);
     assert!(allowed.features.contains(&api::Feature::StartWork));
-    let line = serde_json::to_value(api::ServerLine::Welcome(allowed)).unwrap();
-    assert!(line.get("withheld").is_none());
+    assert!(allowed.features.contains(&api::Feature::TerminalInput));
 }
 
 #[test]

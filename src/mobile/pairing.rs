@@ -35,7 +35,7 @@ use cagents_mobile_api::pairing as api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::access::{Ability, Allowed, Claim};
+use super::access::{Allowed, Claim};
 use crate::digest::hex;
 
 /// How long a pairing code works.
@@ -477,7 +477,7 @@ fn claim(line: &Line<'_>) -> Option<Claim> {
     if runs_bridge(&words, &["--mobile"]) {
         Some(Claim::Unnamed(Allowed::follow()))
     } else if runs_bridge(&words, &["--mobile", START_WORK]) {
-        Some(Claim::Unnamed([Ability::StartWork].into_iter().collect()))
+        Some(Claim::Unnamed(Allowed::start_work()))
     } else {
         let phone = words.last()?;
         runs_bridge(&words, &["--mobile", PHONE, phone]).then(|| Claim::Phone(phone.clone()))

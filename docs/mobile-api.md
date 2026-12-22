@@ -12,7 +12,7 @@ API version 1 covers:
 - the computer's sessions and their activity, including delegated agents;
 - the person's unacknowledged notifications;
 - following a native chat as it streams, and loading its earlier history;
-- following the live screen of a terminal agent in read-only mode;
+- following the live screen of a terminal agent;
 - sending, steering or queueing a message, interrupting a turn, and answering
   approvals and questions.
 
@@ -21,7 +21,7 @@ its [features](#features). On computers with `conversation_details`, a client
 can also read saved command and tool output, reported file diffs and stored
 images, and send an image with a message; with `multiple_images`, several
 images with one message. With `terminal_history`, it can read what a terminal
-agent printed above its screen.
+agent printed above its screen, and with `terminal_input`, type into one.
 
 ## Connecting
 
@@ -48,8 +48,9 @@ running.
 
 That line lets the key run the bridge; it doesn't allow the phone anything.
 The daemon keeps which phones the person allowed, by key fingerprint, and how
-much: to follow and answer agents, or also to start work, as [Starting
-work](#starting-work) describes. It changes that only for the person: when
+much: to follow and answer agents, or also to [start work](#starting-work) and
+[type into terminal agents](#typing-into-a-terminal), which can run any command
+on the computer. It changes that only for the person: when
 they pair a phone, answer for one in the desktop's phone menu, or run one of
 these in their own terminal:
 
@@ -61,13 +62,14 @@ cagents mobile remove PHONE
 
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
-`authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
-`start_work` in `withheld` (see [Features](#features)). When the person allows
+`authorized_keys` names another phone. A phone that may not do all of it is
+served the rest: its welcome lists `start_work` or `terminal_input` in
+`withheld` (see [Features](#features)). When the person allows
 a phone more or less, or removes it, the bridges it has open say goodbye and
 exit; the next connection is served what the person allows by then.
 
 The record is `phone-access.json` in the data directory. It names each thing a
-phone may do beyond following and answering, such as `start_work`, and has
+phone may do beyond following and answering, such as `start_work` and `type_in_terminals`, and has
 only what the question the person answered told them of: when cagents learns to
 let phones do more, no phone may until the person is asked again. A name this
 cagents doesn't know is kept and allows nothing. The daemon reads the record
@@ -213,7 +215,7 @@ The server chooses the newest version both speak:
 
 ```json
 {"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"]}
-{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"],"withheld":["start_work"]}
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"],"withheld":["start_work","terminal_input"]}
 ```
 
 When they share none, the server answers with an `unsupported_api` error
@@ -245,6 +247,7 @@ Decide by features, never by comparing `server_version`.
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
+| `terminal_input` | `terminal.key`, `terminal.paste` and `terminal.choose`, and a `terminal_screen`'s `prompt`: typing into a watched terminal agent and answering what it asks. Only for a phone allowed to; see [Typing into a terminal](#typing-into-a-terminal). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -264,11 +267,11 @@ Decide by features, never by comparing `server_version`.
   before `features`. It is true exactly when `features` lists
   `conversation_details`. Later features are only in `features`.
 - `withheld` lists features this computer serves but this phone's pairing
-  doesn't allow, so they aren't in `features`: today only `start_work`, for
-  a phone paired before the person was asked about starting work. Its ops
-  are refused with `not_allowed`. Where the person would look for the
-  control, say that the computer's phone menu allows it, as does pairing the
-  phone again. An absent `withheld` withholds nothing.
+  doesn't allow, so they aren't in `features`: `start_work` and
+  `terminal_input`, for a phone paired before the person was asked about them
+  or allowed only to follow. Their ops are refused with `not_allowed`. Where the
+  person would look for the control, say that the computer's phone menu allows
+  it, as does pairing the phone again. An absent `withheld` withholds nothing.
 
 A change that adds a feature adds its name to `Feature` in
 `crates/mobile-api`, to the bridge's list once it serves all of it, to this
@@ -299,7 +302,7 @@ The error `message` is written for the person and can be shown as is. The
 | `unsupported_api` | No common API version. |
 | `unknown_op` | This server doesn't know the op; it is older than the app. |
 | `not_found` | The session or request no longer exists. |
-| `not_watching` | The op needs `conversation.watch` first. |
+| `not_watching` | The op needs `conversation.watch` first, or `terminal.watch` for a terminal. |
 | `not_watchable` | This watch operation cannot follow the session. |
 | `not_allowed` | The daemon refused the action. |
 | `unavailable` | The daemon couldn't do it now; it may work later. |
@@ -324,6 +327,9 @@ Detail requests return one page in the request's `ok` reply.
 | `terminal.watch` | `session` | Follows a listed terminal agent's live screen. Starting a watch replaces the previous terminal watch on this connection. |
 | `terminal.unwatch` | `session` | Stops following that terminal if it is the current watch. |
 | `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
+| `terminal.key` | `session`, `key`, `ctrl`, `alt`, `shift` | Presses a key in the watched terminal. See [Typing into a terminal](#typing-into-a-terminal). |
+| `terminal.paste` | `session`, `text`, `submit` | Pastes text into the watched terminal, and presses Enter after it with `submit`. |
+| `terminal.choose` | `session`, `prompt`, `number` | Answers the question the watched terminal's `prompt` describes. |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
 | `conversation.load_earlier` | `session` | Extends the window to older items. |
@@ -857,8 +863,8 @@ shell text during that transition.
 `terminal_ended` means the terminal can no longer be followed. Show its
 `message` alongside the last received screen. If the provider leaves the
 terminal, the watch can end before the daemon observes an exit status.
-The API offers no terminal input or resizing. Conversation commands still apply
-only to watched native chats.
+The API offers no resizing. Conversation commands still apply only to watched
+native chats.
 
 #### What is above the screen
 
@@ -890,6 +896,42 @@ oldest.
 {"type":"request","id":67,"op":"terminal.history","params":{"session":"0b5f…"}}
 {"type":"ok","id":67,"history":{"columns":80,"lines":["Running tests","  3 passed"],"above":"412-80-8-9f86d081884c7d65"}}
 {"type":"request","id":68,"op":"terminal.history","params":{"session":"0b5f…","above":"412-80-8-9f86d081884c7d65"}}
+```
+
+#### Typing into a terminal
+
+On a computer with the `terminal_input` feature, from a phone allowed to (see
+[Connecting](#connecting)), the person can type into the terminal the phone
+watches. Whatever they type runs as them, exactly as at the desktop's keyboard,
+so this can do anything on the computer.
+
+Input goes only to the watched terminal, only after its first screen, and only
+while the agent it was opened for runs there: once the agent leaves, the shell
+beneath takes nothing from a phone, and the request fails with `not_watching`.
+An `ok` says the terminal was given the input, not what the program made of it;
+the next screens show that.
+
+- `terminal.key` presses one key: `enter`, `escape`, `tab`, `backspace`,
+  `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `page_up`,
+  `page_down`, or `{"character":"c"}` for what types a character. `ctrl`, `alt`
+  and `shift` hold those keys with it, so `{"character":"c"}` with `ctrl` is
+  Ctrl+C. A control character by itself is refused.
+- `terminal.paste` pastes `text`, up to 1 MiB of UTF-8, as the desktop does.
+  With `submit`, Enter follows it, unless the paste is refused. A program that
+  doesn't mark pastes would enter each line on its own, so text of several lines
+  is refused there with `bad_request`; Claude Code and Codex mark them.
+- While the agent waits and the screen shows a numbered list of answers with a
+  pointer at one, `terminal_screen` has a `prompt`: its `id` and `choices`,
+  each with its `number` and `label`. `terminal.choose` answers it by that `id`
+  and `number`. It is refused with `bad_request` once the terminal asks
+  something else, even with the same answers, so a late tap never approves what
+  the person hasn't read. The question itself is in the screen's `lines`: show
+  them with the answers. A `waiting` screen without a `prompt` asks in a way the
+  computer doesn't recognise; its keys still work.
+
+```json
+{"type":"event","event":"terminal_screen","data":{"session":"0b5f…","activity":"waiting","columns":80,"rows":4,"lines":[" Do you want to proceed?"," ❯ 1. Yes","   2. No",""],"prompt":{"id":"5e0f3a9c1d7b2846","choices":[{"number":1,"label":"Yes"},{"number":2,"label":"No"}]}}}
+{"type":"request","id":64,"op":"terminal.choose","params":{"session":"0b5f…","prompt":"5e0f3a9c1d7b2846","number":2}}
 ```
 
 ### Starting work

@@ -1,9 +1,11 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.allowTypingHint
 import dev.cagents.mobile.client.diffHint
 import dev.cagents.mobile.client.fullOutputHint
 import dev.cagents.mobile.client.photoHint
+import dev.cagents.mobile.client.typingHint
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.Welcome
@@ -42,5 +44,7 @@ class FeaturesTest {
         assertEquals("Diffs need a newer cagents on workstation", diffHint("workstation"))
         assertEquals("Update cagents on workstation to send photos.", photoHint("workstation"))
         assertEquals("Update cagents on this computer to do this.", unknownOpHint(""))
+        assertEquals("To type here, update cagents on workstation.", typingHint("workstation"))
+        assertEquals("To type here, allow it on workstation, under its phone icon.", allowTypingHint("workstation"))
     }
 }

@@ -1270,6 +1270,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 lines: vec!["Running tests".into(), "  3 passed".into()],
                 clipped: false,
                 earlier: false,
+                prompt: None,
             })),
         ),
         (
@@ -1696,6 +1697,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 lines: vec!["  3 passed".into()],
                 clipped: false,
                 earlier: true,
+                prompt: None,
             })),
         ),
         (
@@ -1731,6 +1733,97 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     ..Reply::default()
                 },
             }),
+        ),
+        (
+            "welcome terminal input",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::TerminalInput],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "event terminal_screen with a question",
+            event(Event::TerminalScreen(TerminalScreen {
+                session: session(),
+                activity: Activity::Waiting,
+                last_output_at: Some(1_700_000_000_000),
+                columns: 80,
+                rows: 4,
+                lines: vec![
+                    " Do you want to proceed?".into(),
+                    " ❯ 1. Yes".into(),
+                    "   2. No".into(),
+                    "".into(),
+                ],
+                clipped: false,
+                earlier: false,
+                prompt: Some(TerminalPrompt {
+                    id: "5e0f3a9c1d7b2846".into(),
+                    choices: vec![
+                        TerminalChoice {
+                            number: 1,
+                            label: "Yes".into(),
+                        },
+                        TerminalChoice {
+                            number: 2,
+                            label: "No".into(),
+                        },
+                    ],
+                }),
+            })),
+        ),
+        (
+            "terminal.key",
+            request(
+                61,
+                Call::PressTerminalKey {
+                    session: session(),
+                    key: TerminalKey::Escape,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+            ),
+        ),
+        (
+            "terminal.key with a modifier",
+            request(
+                62,
+                Call::PressTerminalKey {
+                    session: session(),
+                    key: TerminalKey::Character('c'),
+                    ctrl: true,
+                    alt: false,
+                    shift: false,
+                },
+            ),
+        ),
+        (
+            "terminal.paste",
+            request(
+                63,
+                Call::PasteTerminal {
+                    session: session(),
+                    text: "Run the tests again.\nThen commit.".into(),
+                    submit: true,
+                },
+            ),
+        ),
+        (
+            "terminal.choose",
+            request(
+                64,
+                Call::ChooseInTerminal {
+                    session: session(),
+                    prompt: "5e0f3a9c1d7b2846".into(),
+                    number: 2,
+                },
+            ),
         ),
         (
             "event closing",

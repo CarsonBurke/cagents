@@ -24,8 +24,8 @@ data class Welcome(
     val push: PushOffer? = null,
     /**
      * The capabilities the computer serves but this phone's pairing doesn't
-     * allow, such as [Feature.StartWork] for a phone paired before the person
-     * was asked about it; pairing the phone again allows them.
+     * allow, such as [Feature.TerminalInput] for a phone paired before the
+     * person was asked about it; the person allows them on the computer.
      */
     val withheld: Set<String> = emptySet(),
 ) {
@@ -33,7 +33,7 @@ data class Welcome(
     fun supports(feature: Feature): Boolean =
         feature.wire in features || (feature == Feature.ConversationDetails && conversationDetails)
 
-    /** Whether the computer serves [feature] but not to this phone, until it is paired again. */
+    /** Whether the computer serves [feature] but not to this phone, until the person allows it there. */
     fun withholds(feature: Feature): Boolean = feature.wire in withheld && !supports(feature)
 }
 
@@ -83,6 +83,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Reading what a watched terminal agent printed above its screen, and [TerminalScreen.earlier]. */
     TerminalHistory("terminal_history"),
+
+    /** Typing into a watched terminal agent, and [TerminalScreen.prompt]: answering what it asks. */
+    TerminalInput("terminal_input"),
 }
 
 /**
@@ -185,6 +188,8 @@ data class TerminalScreen(
     val clipped: Boolean = false,
     /** Whether [Call.ReadTerminalHistory] has rows above these. */
     val earlier: Boolean = false,
+    /** The question the agent waits on, when the computer recognises its list of answers on screen. */
+    val prompt: TerminalPrompt? = null,
 )
 
 /**
@@ -194,6 +199,18 @@ data class TerminalScreen(
  */
 @Serializable
 data class TerminalHistory(val columns: Int, val lines: List<String> = emptyList(), val above: String? = null)
+
+/** A question with a numbered list of answers, as a terminal agent shows one; the screen's own rows hold the question. */
+@Serializable
+data class TerminalPrompt(
+    /** Names this question to [Call.ChooseInTerminal]: another question, even one with the same answers, has another. */
+    val id: String,
+    val choices: List<TerminalChoice> = emptyList(),
+)
+
+/** One answer of a [TerminalPrompt], with the [number] and [label] the screen gives it. */
+@Serializable
+data class TerminalChoice(val number: Int, val label: String)
 
 @Serializable
 data class TerminalEnded(

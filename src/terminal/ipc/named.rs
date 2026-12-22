@@ -3250,7 +3250,7 @@ mod tests {
             Request::List,
             Request::Allow {
                 phone: phone(),
-                allowed: Allowed::asked(),
+                allowed: Allowed::start_work(),
             },
             Request::Remove { phone: phone() },
             Request::Connect {
@@ -3266,7 +3266,7 @@ mod tests {
                 allowed: Allowed::follow(),
             }]),
             Reply::Recorded,
-            Reply::Connected(Allowed::asked()),
+            Reply::Connected(Allowed::start_work()),
         ];
         let recording = serde_json::json!({
             "feature": feature.name(),

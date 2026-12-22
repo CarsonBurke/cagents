@@ -15,9 +15,13 @@ What it does:
   stay as you left them. Tapping a channel opens it.
 - **Channels.** A channel's sessions as tabs, in the computer's order, as
   the desktop shows them, opening on the one that needs you. A chat tab is
-  its conversation; a terminal agent's tab shows its screen as it changes,
-  read-only. **Earlier output**, at the top of that screen, reads up through
-  what it printed before, and **Latest** goes back.
+  its conversation; a terminal agent's tab shows its screen as it changes.
+- **Terminal agents.** Type into one from its tab: tap an answer to the
+  question on its screen, write a message, or press the keys a phone's
+  keyboard lacks, such as Esc, the arrows and Ctrl. **Earlier output**, at the
+  top of the screen, reads up through what it printed before, and **Latest**
+  goes back. A phone paired before you were asked about typing shows the screen
+  read-only until you allow it on the computer, under its phone icon.
 - **Attention.** What waits for your answer, then runs that failed, then
   those that finished. A request whose line says all of it is answered on its
   card, such as Allow once or Deny for a short command. The rest open over
@@ -131,7 +135,7 @@ by hand instead**:
    and append it to `~/.ssh/authorized_keys` there:
 
    ```text
-   command="/home/you/.local/bin/cagents daemon bridge --mobile --start-work",restrict ssh-ed25519 AAAA... cagents-phone
+   command="/home/you/.local/bin/cagents daemon bridge --mobile --full",restrict ssh-ed25519 AAAA... cagents-phone
    ```
 
    The command must be the absolute path of the installed `cagents`. With
@@ -145,8 +149,9 @@ by hand instead**:
    cagents mobile allow SHA256:...
    ```
 
-   It can then read your conversations, answer approvals, send messages and
-   start agents in your projects. With `--follow-only`, it can't start any.
+   It can then read your conversations, answer approvals, send messages, start
+   agents in your projects and type into their terminals, which can run any
+   command. With `--follow-only`, it can't start any or type into terminals.
 4. Tap **Connect**. On first connection the app shows the computer's host key
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.
@@ -367,6 +372,9 @@ starting it. Each emulator belongs to the task named by
 act only on that owner's emulator. It runs with its own adb server on a port
 the default one does not scan, so it never reaches a phone or the user's adb
 server, and its systemd scope is capped at 4 GiB and emptied when it ends.
+
+To see what a phone allowed only to follow shows, give
+`mobile-pair-fixture start` `--follow-only`.
 
 The scene has chats waiting on an approval and on a question, one at work
 that streams its answer on `stream`, finished and failed ones, and terminal

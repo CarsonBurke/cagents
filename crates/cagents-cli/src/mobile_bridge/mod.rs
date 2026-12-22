@@ -53,7 +53,7 @@ use cagents::{
     control::{ControlClient, ControlError},
     mobile::access::{self, Ability, Allowed, Claim},
     model::TerminalId,
-    terminal::ipc::MobileWatch,
+    terminal::{KeyModifiers, ipc::MobileWatch},
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -76,12 +76,15 @@ pub struct Scope {
     /// It may start work: create worktrees and channels and start agents in
     /// open projects.
     pub start_work: bool,
+    /// It may act on the computer itself: type into terminal agents.
+    pub operate: bool,
 }
 
 impl From<Allowed> for Scope {
     fn from(allowed: Allowed) -> Self {
         Self {
             start_work: allowed.allows(Ability::StartWork),
+            operate: allowed.allows(Ability::TypeInTerminals),
         }
     }
 }
@@ -90,9 +93,10 @@ impl Scope {
     /// Refuses a call the person hasn't allowed this phone. Every call passes here
     /// before anything is asked of the daemon.
     fn admit(self, call: &api::Call) -> Result<(), api::Error> {
-        let allowed = match call.access() {
-            api::Access::Read | api::Access::Attend | api::Access::Direct => true,
-            api::Access::StartWork => self.start_work,
+        let (allowed, to) = match call.access() {
+            api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
+            api::Access::StartWork => (self.start_work, "start work"),
+            api::Access::Operate => (self.operate, "type into terminals"),
         };
         if allowed {
             return Ok(());
@@ -100,19 +104,22 @@ impl Scope {
         Err(api::Error {
             open_url: None,
             code: api::ErrorCode::NotAllowed,
-            message: "This phone isn't allowed to start work on this computer. Allow it \
-                      from the phone menu in cagents there."
-                .into(),
+            message: format!(
+                "This phone isn't allowed to {to} on this computer. Allow it from the phone \
+                 menu in cagents there."
+            ),
         })
     }
 
     /// The features [`FEATURES`] lists that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
-        if self.start_work {
-            Vec::new()
-        } else {
-            vec![api::Feature::StartWork]
-        }
+        [
+            (self.start_work, api::Feature::StartWork),
+            (self.operate, api::Feature::TerminalInput),
+        ]
+        .into_iter()
+        .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
+        .collect()
     }
 }
 
@@ -318,6 +325,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::MultipleImages,
     api::Feature::StepTitles,
     api::Feature::TerminalHistory,
+    api::Feature::TerminalInput,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -860,6 +868,35 @@ impl Bridge {
                     .map_err(Failure::Refused)?;
                 Ok(Answered::Later)
             }
+            api::Call::PressTerminalKey {
+                session,
+                key,
+                ctrl,
+                alt,
+                shift,
+            } => {
+                let modifiers = KeyModifiers {
+                    control: ctrl,
+                    alt,
+                    shift,
+                    ..KeyModifiers::default()
+                };
+                let input = terminal::Input::key(key, modifiers).map_err(Failure::Refused)?;
+                self.type_into(id, &session, input)
+            }
+            api::Call::PasteTerminal {
+                session,
+                text,
+                submit,
+            } => {
+                let input = terminal::Input::paste(text, submit).map_err(Failure::Refused)?;
+                self.type_into(id, &session, input)
+            }
+            api::Call::ChooseInTerminal {
+                session,
+                prompt,
+                number,
+            } => self.type_into(id, &session, terminal::Input::Choose { prompt, number }),
             api::Call::RefreshReadCheckpoint { session } => self.to_conversation(
                 &session,
                 conversation::Command::RefreshReadCheckpoint { id },
@@ -1072,6 +1109,22 @@ impl Bridge {
             })?,
         );
         Ok(())
+    }
+
+    /// Hand `input` to the terminal this phone watches; its watch answers.
+    fn type_into(
+        &self,
+        id: u64,
+        session: &str,
+        input: terminal::Input,
+    ) -> Result<Answered, Failure> {
+        let session = parse_session(session)?;
+        self.terminal
+            .as_ref()
+            .filter(|watch| watch.session == session)
+            .ok_or_else(|| Failure::Refused(terminal::not_watching()))?
+            .input(id, input);
+        Ok(Answered::Later)
     }
 
     /// Send `command` to a watched conversation; its watch answers.

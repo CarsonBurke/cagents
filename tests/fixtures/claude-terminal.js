@@ -26,9 +26,9 @@
 //                         reads a terminal's working or waiting state from it
 //   claude PROMPT         starts on PROMPT. When CONFIG/fixture-terminal-turns.json
 //                         holds a turn for it, the pane shows that turn's tool
-//                         calls and stays working, or stops at its permission
-//                         prompt waiting, until the process ends; see
-//                         docs/chat-composer-fixture.md
+//                         calls and stays working until the process ends, or
+//                         waits at its permission prompt until it is answered;
+//                         see docs/chat-composer-fixture.md
 'use strict';
 
 const { spawnSync } = require('child_process');
@@ -295,7 +295,7 @@ function exit(status) {
     if (process.stdin.isTTY) {
         process.stdin.setRawMode(false);
     }
-    out('\n');
+    out('\x1b[?2004l\n');
     process.exit(status);
 }
 
@@ -521,12 +521,15 @@ function drawTurn(text, turn) {
         }
         out(row(''));
         out(row('Do you want to proceed?'));
-        const options = ['1. Yes', `2. Yes, and don't ask again for ${turn.permission.always}`, '3. No, and tell Claude what to do differently (esc)'];
-        options.forEach((option, index) => {
-            const shown = clip(option, inner - 5);
-            out(row(`${index === 0 ? accent('❯') : ' '} ${index === 0 ? accent(shown) : shown}`, `  ${shown}`));
+        permissionOptions(turn).forEach((option, index) => {
+            const shown = clip(`${index + 1}. ${option}`, inner - 5);
+            out(row(`${index === pointed ? accent('❯') : ' '} ${index === pointed ? accent(shown) : shown}`, `  ${shown}`));
         });
         out(`${accent(`╰${'─'.repeat(inner)}╯`)}\n`);
+        return;
+    }
+    if (!turn.spinner) {
+        prompt();
         return;
     }
     // The status drops its hint before it would wrap, as Claude Code's does.
@@ -536,6 +539,39 @@ function drawTurn(text, turn) {
     prompt();
 }
 
+const permissionOptions = (turn) => ['Yes', `Yes, and don't ask again for ${turn.permission.always}`,
+    'No, and tell Claude what to do differently (esc)'];
+
+function redrawTurn() {
+    out('\x1b[2J\x1b[H');
+    banner();
+    drawTurn(activeTurn.text, activeTurn.turn);
+}
+
+// Ends a turn at its permission prompt as answering it does: the command
+// runs or is refused, and Claude Code is back at its input box.
+function answerPermission(option) {
+    const { text, turn } = activeTurn;
+    const allowed = option < 2;
+    const { command, result, reply: said } = turn.permission;
+    const steps = [...(turn.steps || []), { tool: 'Bash', args: command,
+        result: allowed ? result || '(No output)' : 'Interrupted · What should Claude do instead?' }];
+    if (allowed) {
+        steps.push({ text: said || 'Done.' });
+        append({
+            type: 'assistant',
+            message: { role: 'assistant', model: 'fixture', content: [{ type: 'text', text: said || 'Done.' }] },
+        });
+    }
+    activeTurn.turn = { title: turn.title, steps };
+    redrawTurn();
+    activeTurn = null;
+    status = 'idle';
+    publish();
+}
+
+// Which answer the permission prompt points at.
+let pointed = 0;
 let activeTurn = null;
 // Starts the scripted turn for TEXT, if there is one: busy at once, or idle
 // and then waiting, so cagents sees the wait arrive as it would a real one.
@@ -556,7 +592,10 @@ function startTurn(text) {
         }, 960).unref();
     }
     if (turn.permission) {
+        pointed = 0;
+        const asked = activeTurn;
         setTimeout(() => {
+            if (activeTurn !== asked) return;
             status = 'waiting';
             publish();
         }, 3000);
@@ -639,11 +678,31 @@ for (const signal of ['SIGHUP', 'SIGTERM']) {
 }
 readline.emitKeypressEvents(process.stdin);
 process.stdin.setRawMode(true);
+// Pastes come marked, so one of several lines stays one prompt.
+out('\x1b[?2004h');
+let pasting = false;
 process.stdin.on('keypress', (sequence, key = {}) => {
     if (key.ctrl && (key.name === 'c' || key.name === 'd')) {
         exit(0);
     }
     if (activeTurn) {
+        const { turn } = activeTurn;
+        if (!turn.permission) return;
+        const options = permissionOptions(turn).length;
+        if (key.name === 'up' || key.name === 'down') {
+            pointed = Math.max(0, Math.min(options - 1, pointed + (key.name === 'up' ? -1 : 1)));
+            redrawTurn();
+        } else if (key.name === 'return') {
+            answerPermission(pointed);
+        } else if (key.name === 'escape') {
+            answerPermission(options - 1);
+        } else if (sequence >= '1' && sequence <= String(options)) {
+            answerPermission(Number(sequence) - 1);
+        }
+        return;
+    }
+    if (key.name === 'paste-start' || key.name === 'paste-end') {
+        pasting = key.name === 'paste-start';
         return;
     }
     if (picker) {
@@ -660,7 +719,10 @@ process.stdin.on('keypress', (sequence, key = {}) => {
         }
         return;
     }
-    if (key.name === 'return' || key.name === 'enter') {
+    if (pasting && (key.name === 'return' || key.name === 'enter')) {
+        line += '\n';
+        out('\n  ');
+    } else if (key.name === 'return' || key.name === 'enter') {
         const text = line.trim();
         line = '';
         submit(text);
@@ -680,9 +742,7 @@ process.stdout.on('resize', () => {
     if (picker) {
         drawPicker();
     } else if (activeTurn) {
-        out('\x1b[2J\x1b[H');
-        banner();
-        drawTurn(activeTurn.text, activeTurn.turn);
+        redrawTurn();
     } else if (!line) {
         // Scrollback drawn for the old width goes too, as Claude Code clears it.
         out('\x1b[2J\x1b[3J\x1b[H');

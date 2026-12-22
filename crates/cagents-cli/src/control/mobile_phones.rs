@@ -57,6 +57,9 @@ fn words(allowed: Option<&Allowed>) -> String {
     } else {
         "follows and answers agents".to_owned()
     };
+    if allowed.allows(Ability::TypeInTerminals) {
+        words.push_str(", and types into their terminals, which can run any command");
+    }
     let unknown: Vec<_> = allowed
         .names()
         .filter(|name| !Ability::ALL.iter().any(|known| known.name() == *name))
@@ -239,7 +242,7 @@ mod tests {
             list(&paired, &recorded).data,
             json!({ "phones": [
                 { "name": "Pixel 9", "phone": mine.fingerprint(), "allowed": null },
-                { "name": null, "phone": stray.fingerprint(), "allowed": ["start_work"] },
+                { "name": null, "phone": stray.fingerprint(), "allowed": ["start_work", "type_in_terminals"] },
             ]})
         );
         assert_eq!(list(&[], &[]).data, json!({ "phones": [] }));

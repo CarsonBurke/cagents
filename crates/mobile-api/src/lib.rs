@@ -185,6 +185,41 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         above: Option<String>,
     },
+    /// Press a key in the terminal agent this connection watches, held with
+    /// the modifiers given. Under [`Feature::TerminalInput`].
+    #[serde(rename = "terminal.key")]
+    PressTerminalKey {
+        session: String,
+        key: TerminalKey,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ctrl: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        alt: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shift: bool,
+    },
+    /// Paste `text` into the terminal agent this connection watches, as the
+    /// desktop pastes it: a program that asked for pastes to be marked gets
+    /// it whole, line breaks and all, and any other is refused more than one
+    /// line, as each would be entered on its own. `submit` presses Enter after
+    /// it. Under [`Feature::TerminalInput`].
+    #[serde(rename = "terminal.paste")]
+    PasteTerminal {
+        session: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submit: bool,
+    },
+    /// Choose an entry of the [`TerminalScreen::prompt`] whose `id` is
+    /// `prompt`. The computer refuses it once the terminal shows another, so
+    /// that an answer never goes to a question the person hasn't seen. Under
+    /// [`Feature::TerminalInput`].
+    #[serde(rename = "terminal.choose")]
+    ChooseInTerminal {
+        session: String,
+        prompt: String,
+        number: u8,
+    },
     /// Send a fresh presentation and its checkpoint without reopening the watch.
     #[serde(rename = "conversation.read_checkpoint")]
     RefreshReadCheckpoint { session: String },
@@ -434,6 +469,9 @@ impl Call {
         "terminal.watch",
         "terminal.unwatch",
         "terminal.history",
+        "terminal.key",
+        "terminal.paste",
+        "terminal.choose",
         "conversation.read_checkpoint",
         "conversation.read",
         "conversation.load_earlier",
@@ -503,6 +541,9 @@ impl Call {
             | Self::CreateWorktree { .. }
             | Self::CreateChannel { .. }
             | Self::StartSession { .. } => Access::StartWork,
+            Self::PressTerminalKey { .. }
+            | Self::PasteTerminal { .. }
+            | Self::ChooseInTerminal { .. } => Access::Operate,
         }
     }
 }
@@ -523,6 +564,9 @@ pub enum Access {
     /// Starts new work: a worktree, a channel or an agent, and what there is
     /// to start. Under [`Feature::StartWork`].
     StartWork,
+    /// Acts on the computer itself as the person, not through an agent: types
+    /// into its terminals.
+    Operate,
 }
 
 /// How a message reaches a conversation that is already working.
@@ -727,6 +771,11 @@ pub enum Feature {
     /// The `terminal.history` op and [`TerminalScreen::earlier`]: reading what
     /// a watched terminal agent printed above its screen.
     TerminalHistory,
+    /// The `terminal.key`, `terminal.paste` and `terminal.choose` ops, which
+    /// type into a watched terminal agent, and [`TerminalScreen::prompt`].
+    /// Only a phone allowed to may: the computer otherwise lists it in
+    /// [`Welcome::withheld`].
+    TerminalInput,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -1158,6 +1207,50 @@ pub struct TerminalScreen {
     /// the whole screen itself keeps none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier: bool,
+    /// The question the agent waits on, when the computer recognises its list
+    /// of answers on screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<TerminalPrompt>,
+}
+
+/// A question with a numbered list of answers, as a terminal agent shows one.
+/// The screen's own rows hold the question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPrompt {
+    /// Names this question to [`Call::ChooseInTerminal`]: another question,
+    /// even one with the same answers, has another.
+    pub id: String,
+    pub choices: Vec<TerminalChoice>,
+}
+
+/// One answer of a [`TerminalPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalChoice {
+    /// What the screen numbers it.
+    pub number: u8,
+    /// As the screen words it.
+    pub label: String,
+}
+
+/// A key on a terminal's keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalKey {
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    /// A key by the character it types, without Ctrl or Alt: `c` for Ctrl+C.
+    Character(char),
 }
 
 /// Rows a terminal printed, from top to bottom, as they stood when read.
