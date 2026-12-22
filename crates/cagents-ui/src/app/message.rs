@@ -71,6 +71,11 @@ pub enum Message {
         /// must keep it, because the text is the user's work.
         committed: bool,
     },
+    /// A commit, push or sequence step has kept the user waiting.
+    SourceControlMutationSlow {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+    },
     /// A stage Git was not asked to run, because conflicted paths in it still
     /// hold conflict markers. The mutation ends as if it reported nothing,
     /// and the user is asked whether to mark them resolved regardless.

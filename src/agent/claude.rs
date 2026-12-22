@@ -5,10 +5,34 @@ use std::path::PathBuf;
 
 #[cfg(feature = "host")]
 pub mod attribution;
+#[cfg(feature = "host")]
+pub mod subagent_cache;
 
 pub const PLUGIN_DIRS_ENV: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 pub const REPORT_PLUGIN_ENV: &str = "CAGENTS_CONVERSATION_PLUGIN";
 const REPORT_PLUGIN_NAME: &str = "terminal-conversation-reports";
+
+/// How long Claude Code keeps the prompt cache of a session's subagents.
+pub const SUBAGENT_CACHE_ENV: &str = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL";
+/// Repeats the value cagents gave [`SUBAGENT_CACHE_ENV`] by default, to tell
+/// it from one the person set.
+pub const SUBAGENT_CACHE_DEFAULT_ENV: &str = "CAGENTS_SUBAGENT_CACHE_DEFAULT";
+
+/// The variables to drop from a session's environment before anything else
+/// takes it for the person's configuration: cagents' own subagent cache
+/// default, which the next launch decides again. A value changed since is
+/// the person's, and stays.
+pub(crate) fn defaulted_subagent_cache<V: PartialEq>(
+    value: impl Fn(&str) -> Option<V>,
+) -> &'static [&'static str] {
+    match value(SUBAGENT_CACHE_DEFAULT_ENV) {
+        None => &[],
+        default if default == value(SUBAGENT_CACHE_ENV) => {
+            &[SUBAGENT_CACHE_ENV, SUBAGENT_CACHE_DEFAULT_ENV]
+        }
+        Some(_) => &[SUBAGENT_CACHE_DEFAULT_ENV],
+    }
+}
 
 #[cfg(feature = "host")]
 pub(crate) fn report_plugin_path() -> Result<PathBuf, crate::daemon::PlatformError> {
@@ -544,6 +568,27 @@ pub(crate) fn root_input(value: &serde_json::Value) -> bool {
     has_input
 }
 
+/// The content of a message the reader sent while a turn was under way, when
+/// `record` is one. Claude Code records a message it takes into the running
+/// turn only as a `queued_command` attachment, never as a `user` record.
+/// That includes one cagents delivered from another session, which looks no
+/// different here, as it doesn't among `user` records.
+pub fn queued_prompt(record: &serde_json::Value) -> Option<&serde_json::Value> {
+    let attachment = &record["attachment"];
+    let prompt = &attachment["prompt"];
+    (record["type"] == "attachment"
+        && attachment["type"] == "queued_command"
+        && attachment["commandMode"] == "prompt"
+        && attachment["origin"]["kind"] == "human"
+        && attachment["isMeta"] != true
+        && match prompt {
+            serde_json::Value::String(text) => !text.trim().is_empty(),
+            serde_json::Value::Array(blocks) => !blocks.is_empty(),
+            _ => false,
+        })
+    .then_some(prompt)
+}
+
 #[cfg(any(feature = "ui", feature = "host"))]
 /// `content` after the `Another Claude session sent a message:` line the
 /// harness introduces a peer's envelope with, where there is one.
@@ -667,6 +712,31 @@ mod tests {
     use std::os::unix::{ffi::OsStringExt, fs::symlink};
 
     const SESSION: &str = "d1ffb0e0-d588-478a-94e4-be7d954d3c5b";
+
+    #[test]
+    fn only_an_unchanged_subagent_cache_default_is_dropped() {
+        let default = SUBAGENT_CACHE_DEFAULT_ENV;
+        for (lifetime, marker, dropped) in [
+            (None, None, &[][..]),
+            // The person's own, even where it asks for the same hour.
+            (Some("1h"), None, &[]),
+            (Some("1h"), Some("1h"), &[SUBAGENT_CACHE_ENV, default]),
+            // Changed or removed inside the session.
+            (Some("5m"), Some("1h"), &[default]),
+            (None, Some("1h"), &[default]),
+        ] {
+            let environment = |name: &str| match name {
+                SUBAGENT_CACHE_ENV => lifetime,
+                SUBAGENT_CACHE_DEFAULT_ENV => marker,
+                name => panic!("read {name}"),
+            };
+            assert_eq!(
+                defaulted_subagent_cache(environment),
+                dropped,
+                "{lifetime:?} {marker:?}"
+            );
+        }
+    }
 
     fn project(config: &Path, cwd: &Path) -> PathBuf {
         config.join("projects").join(

@@ -386,6 +386,7 @@ struct Finders {
     user: Field,
     assistant: Field,
     text: Field,
+    queued: Field,
     tool_result: memmem::Finder<'static>,
     titles: [memmem::Finder<'static>; 4],
     title_types: [Field; 2],
@@ -408,6 +409,7 @@ impl Finders {
             user: Field::new("type", "user"),
             assistant: Field::new("type", "assistant"),
             text: Field::new("type", "text"),
+            queued: Field::new("type", "queued_command"),
             tool_result: memmem::Finder::new(b"\"tool_result\""),
             titles: [
                 memmem::Finder::new(b"\"custom-title\""),
@@ -461,7 +463,9 @@ impl<'a> Records<'a> {
                 .any(|field| field.within(line));
         match self.provider {
             Provider::Claude => {
-                let user = self.finder.user.within(line) && !has(&self.finder.tool_result);
+                let queued = self.finder.queued.within(line);
+                let user =
+                    queued || self.finder.user.within(line) && !has(&self.finder.tool_result);
                 let reply = self.finder.assistant.within(line) && self.finder.text.within(line);
                 if reply && declared {
                     self.scan.found.replies += 1;
@@ -648,8 +652,14 @@ impl<'a> Records<'a> {
     }
 
     fn claude_prompt(&mut self, value: &Value) {
-        if value["type"] != "user"
-            || value["isMeta"] == true
+        let content = if value["type"] == "user" {
+            &value["message"]["content"]
+        } else if let Some(prompt) = crate::agent::claude::queued_prompt(value) {
+            prompt
+        } else {
+            return;
+        };
+        if value["isMeta"] == true
             || value["isSidechain"] == true
             || value["isCompactSummary"] == true
             || self.scan.identity.as_ref().is_none_or(Option::is_none)
@@ -659,7 +669,6 @@ impl<'a> Records<'a> {
         if let Some(branch) = text(&value["gitBranch"]) {
             self.scan.found.branch = Some(branch);
         }
-        let content = &value["message"]["content"];
         if let Some(prompt) =
             content_text(content).and_then(|text| clean_prompt(Provider::Claude, &text))
         {
@@ -1037,6 +1046,43 @@ mod tests {
         assert_eq!(
             summary.title().as_deref(),
             Some("Fix the token refresh race")
+        );
+    }
+
+    /// Claude Code records a message steered into a running turn as an
+    /// attachment, in the same shape as a peer's and its own.
+    #[test]
+    fn a_message_steered_into_a_claude_turn_is_the_users() {
+        let queued = |origin: &str, prompt: Value| {
+            json!({"type":"attachment","sessionId":ID,"cwd":"/work/api","gitBranch":"fix-auth","attachment":{
+                "type":"queued_command","commandMode":"prompt","origin":{"kind":origin},"prompt":prompt}})
+        };
+        let mut subagent = queued("human", json!("Subagent work"));
+        subagent["isSidechain"] = json!(true);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.jsonl");
+        write(
+            &path,
+            &[
+                claude_user(json!("Fix the token refresh race")),
+                claude_reply("I traced it to the retry path."),
+                queued("human", json!("Leave the clock alone")),
+                queued(
+                    "human",
+                    json!([{"type":"text","text":"Match this log"},{"type":"image","source":{}}]),
+                ),
+                queued("peer", json!("The build is green")),
+                subagent,
+                claude_reply("Done; the test fails before the fix."),
+            ],
+        );
+        let scan = read(Provider::Claude, &path, None);
+        let summary = scan.summary().unwrap();
+        assert_eq!((summary.prompts, summary.replies), (3, 2));
+        assert_eq!(summary.last_prompt.as_deref(), Some("Match this log"));
+        assert_eq!(
+            summary.asked,
+            "Fix the token refresh race\nLeave the clock alone\nMatch this log"
         );
     }
 

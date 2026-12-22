@@ -15374,6 +15374,47 @@ fn a_single_queued_message_is_one_line() {
     );
 }
 
+/// The mark for a message's files gives way to the row's controls, so what
+/// the row says first names them. A message of files alone has them for its
+/// title.
+#[test]
+fn a_queued_message_names_its_files_beside_its_controls() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Check the build".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    message.attachments = vec![chat::Attachment::file("/work/build.log")];
+    snapshot.queued_messages = vec![message];
+    let says = |runtime: &Runtime, expected: &str| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        assert!(
+            names.iter().any(|name| name == "Remove from the queue"),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    };
+    says(
+        &runtime,
+        "Next turn. Sent when this turn ends. With 1 file: build.log",
+    );
+
+    let message = &mut Arc::make_mut(&mut runtime.snapshot).queued_messages[0];
+    message
+        .attachments
+        .push(chat::Attachment::file("/work/notes.txt"));
+    says(
+        &runtime,
+        "Next turn. Sent when this turn ends. With 2 files: build.log, notes.txt",
+    );
+
+    Arc::make_mut(&mut runtime.snapshot).queued_messages[0]
+        .text
+        .clear();
+    says(&runtime, "Next turn. Sent when this turn ends");
+}
+
 /// Rows are numbered only while every message goes the same way, so a number
 /// is always a place in the order they go.
 #[test]

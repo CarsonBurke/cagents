@@ -50,6 +50,12 @@ name keeps its connection: saving the same name with another host or executable
 is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
+A profile can also have a `carrier`, whose `kind` says what the connection runs
+over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
+kind this version connects with: a profile a newer version saved for another kind
+stays in the file and the list, and connecting to it asks you to update cagents
+rather than trying SSH.
+
 ```console
 cagents ui
 cagents --device build-host ui
