@@ -81,6 +81,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** [Item.step], [FileChange.preview] and [ConversationState.finished]: steps named as the desktop names them. */
     StepTitles("step_titles"),
 
+    /** Reading what a watched terminal agent printed above its screen, and [TerminalScreen.earlier]. */
+    TerminalHistory("terminal_history"),
+
     /** Choosing a new agent's model, reasoning effort and account: [StartOffer.models] and [StartProvider.accounts]. */
     StartChoices("start_choices"),
 }
@@ -183,7 +186,17 @@ data class TerminalScreen(
     val rows: Int,
     val lines: List<String> = emptyList(),
     val clipped: Boolean = false,
+    /** Whether [Call.ReadTerminalHistory] has rows above these. */
+    val earlier: Boolean = false,
 )
+
+/**
+ * Rows a terminal printed, from top to bottom, as they stood when read. While
+ * there are more, [above] is where these start: what [Call.ReadTerminalHistory]
+ * takes to read the rows that end there.
+ */
+@Serializable
+data class TerminalHistory(val columns: Int, val lines: List<String> = emptyList(), val above: String? = null)
 
 @Serializable
 data class TerminalEnded(

@@ -24,6 +24,7 @@ mod overview;
 mod presence;
 mod push;
 mod terminal;
+mod terminal_history;
 mod translate;
 mod work;
 
@@ -238,6 +239,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::StartWork,
     api::Feature::MultipleImages,
     api::Feature::StepTitles,
+    api::Feature::TerminalHistory,
     api::Feature::StartChoices,
 ];
 
@@ -534,13 +536,7 @@ impl Outbox {
     pub fn ok(&self, id: u64) {
         self.send(api::ServerLine::Ok {
             id,
-            page: None,
-            commands: None,
-            session: None,
-            start: None,
-            worktree: None,
-            channel: None,
-            agent: None,
+            reply: api::Reply::default(),
         });
     }
 
@@ -776,6 +772,16 @@ impl Bridge {
                     drop(self.terminal.take());
                 }
                 Ok(Answered::Now)
+            }
+            api::Call::ReadTerminalHistory { session, above } => {
+                let session = parse_session(&session)?;
+                self.terminal
+                    .as_mut()
+                    .filter(|watch| watch.session == session)
+                    .ok_or_else(terminal::not_followed)
+                    .and_then(|watch| watch.read_history(id, above.as_deref()))
+                    .map_err(Failure::Refused)?;
+                Ok(Answered::Later)
             }
             api::Call::RefreshReadCheckpoint { session } => self.to_conversation(
                 &session,
@@ -1161,7 +1167,10 @@ impl Bridge {
                 // soon as it does.
                 drop(slot);
                 match done {
-                    Ok(done) => outbox.send(done.reply(id)),
+                    Ok(done) => outbox.send(api::ServerLine::Ok {
+                        id,
+                        reply: done.reply(),
+                    }),
                     Err(error) => outbox.error(Some(id), error),
                 }
             })

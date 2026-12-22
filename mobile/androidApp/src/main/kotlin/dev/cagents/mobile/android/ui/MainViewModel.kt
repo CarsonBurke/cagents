@@ -43,6 +43,7 @@ import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SendMode
+import dev.cagents.mobile.protocol.TerminalHistory
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -439,6 +440,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Stops following [session]'s terminal, unless another has taken its place. */
     fun unwatchTerminal(session: String) = controller.unwatchTerminal(session)
+
+    /**
+     * Reads the newest rows of the terminal followed or those [above] a page
+     * read before. One of [read] and [refused] hears of it: with why, and
+     * whether those rows are gone from the terminal for good.
+     */
+    fun readTerminalHistory(session: String, above: String?, read: (TerminalHistory) -> Unit, refused: (String, gone: Boolean) -> Unit) {
+        viewModelScope.launch {
+            var gone = false
+            failureOf({ e ->
+                gone = e is RequestFailed && e.code == ErrorCode.NotFound
+                explain(e)
+            }) { read(controller.readTerminalHistory(session, above)) }?.let { refused(it, gone) }
+        }
+    }
 
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
     suspend fun readConversation(session: String, checkpoint: String) =
