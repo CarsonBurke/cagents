@@ -2428,9 +2428,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Capture errors do not prevent Git from returning a definitive result.
         let destinations =
             self.push_destinations(&request.worktree, request.target.remote(), cancellation);
-        // Whether Git finished on its own terms. Stopped, or cut off, it may
-        // have left a remote that is still taking the update.
-        let mut finished = false;
+        // Whether Git ended by itself with no sign that it sent anything. Else
+        // a remote may still be taking the update.
+        let mut unattempted = false;
         let failure = match self.run(&command, cancellation) {
             Ok(output) if output.success => {
                 // The refspec names the branch so Git can retain first-publish
@@ -2453,17 +2453,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 });
             }
             Ok(output) => {
-                // It dies with 128 when it loses the connection, or reports a
-                // remote that never said what it did.
-                const SILENT: &[u8] = b"[remote failure]";
-                finished = output.exit_code == Some(1)
-                    && !output
-                        .stdout
-                        .windows(SILENT.len())
-                        .any(|window| window == SILENT);
+                unattempted = !push_may_have_sent(
+                    &output.stdout,
+                    &output.stderr,
+                    &refspec,
+                    destinations.as_deref(),
+                );
                 let unsent =
                     push_refused_everywhere(&output.stdout, &refspec, destinations.as_deref())
-                        || push_never_connected(&output.stdout, &output.stderr);
+                        || unattempted && push_never_connected(&output.stderr);
+                // Git dies with another status when it loses a connection over SSH.
+                unattempted &= output.exit_code == Some(1);
                 let failure = git_failure(&command, output);
                 if unsent {
                     // Every destination refused this exact update or none was
@@ -2517,7 +2517,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             PushEvidence::Held => pushed(local_oid),
             // Such as a `pre-push` hook's refusal, which Git reports no
             // status for.
-            PushEvidence::Missing if finished => PushOutcome::NotPushed { failure },
+            PushEvidence::Missing if unattempted => PushOutcome::NotPushed { failure },
             PushEvidence::Missing | PushEvidence::Unclear => {
                 PushOutcome::OutcomeUnknown { failure }
             }

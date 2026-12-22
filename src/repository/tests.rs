@@ -3051,13 +3051,51 @@ fn a_push_its_hook_refused_is_not_pushed() {
     for (code, stdout, remote) in [
         (1, b"".as_slice(), exit(128, b"").unwrap()),
         (128, b"", other.clone()),
-        (1, silent, other),
+        (1, silent, other.clone()),
     ] {
         assert!(matches!(
             push_that_exits(code, stdout, refused, Some(remote)),
             PushOutcome::OutcomeUnknown { .. }
         ));
     }
+    // What Git prints when a proxy gives up on a server that is still
+    // applying the push, which the remote's refs don't show yet.
+    let gave_up = b"error: RPC failed; HTTP 504 curl 22 The requested URL returned error: 504\n\
+        send-pack: unexpected disconnect while reading sideband packet\n\
+        fatal: the remote end hung up unexpectedly\n";
+    for (stdout, stderr) in [
+        (b"Done\n".as_slice(), gave_up.as_slice()),
+        (b"", gave_up),
+        (b"Done\n", refused),
+    ] {
+        assert!(matches!(
+            push_that_exits(1, stdout, stderr, Some(other.clone())),
+            PushOutcome::OutcomeUnknown { .. }
+        ));
+    }
+}
+
+/// One of a remote's push URLs may have taken an update that another
+/// refused, and then been pushed to by someone else.
+#[test]
+fn a_push_to_several_urls_may_have_sent_what_its_output_leaves_out() {
+    let refspec = "refs/heads/x:refs/heads/x";
+    let may_have_sent = |stdout: &[u8], urls: &[&str]| {
+        let urls: Vec<OsString> = urls.iter().map(OsString::from).collect();
+        push_may_have_sent(stdout, b"", refspec, Some(&urls))
+    };
+    let accepted = b"To /a\n*\trefs/heads/x:refs/heads/x\t[new branch]\nhook failed\n";
+    assert!(may_have_sent(accepted, &["/a", "/b"]));
+    let noisy = [
+        b"testing\n",
+        crate::process::OUTPUT_DROPPED,
+        b"hook failed\n",
+    ]
+    .concat();
+    assert!(may_have_sent(&noisy, &["/a", "/b"]));
+    assert!(!may_have_sent(&noisy, &["/a"]), "its report would be last");
+    // A hook's own words are not Git's report.
+    assert!(!may_have_sent(b"To skip the tests, ask first\n", &["/a"]));
 }
 
 #[test]
@@ -3079,12 +3117,7 @@ fn a_push_that_never_reached_the_remote_is_not_pushed_and_asks_it_nothing() {
     // A `pre-push` hook's own fetch failed, then the push lost its connection.
     let lost = b"fatal: unable to access 'https://example.invalid/b.git/': timed out\n\
         fatal: the remote end hung up unexpectedly\n";
-    assert!(!push_never_connected(b"", lost));
-    // The first of two destinations took it.
-    assert!(!push_never_connected(
-        b"To /a\n*\trefs/heads/x:refs/heads/x\t[new branch]\nDone\n",
-        b"fatal: unable to access 'https://example.invalid/b.git/': timed out\n"
-    ));
+    assert!(!push_never_connected(lost));
 }
 
 #[test]

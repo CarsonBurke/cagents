@@ -7,6 +7,9 @@ mod image;
 #[cfg(target_os = "macos")]
 pub mod inspect;
 mod output;
+/// The line that stands for what a command run with
+/// [`CommandSpec::keep_output_ends`] printed and wasn't kept.
+pub use output::DROPPED as OUTPUT_DROPPED;
 mod poll;
 pub mod stat;
 #[cfg(target_os = "macos")]
@@ -723,6 +726,7 @@ impl ProcessFailure {
 
     /// The line of stderr most likely to say why the process failed: Git's
     /// `fatal:` or `error:`, or else the first that says anything of its own.
+    /// SSH warns before it gives its reason, so of what it said the last.
     /// Fit to be shown: bounded, and without credentials.
     ///
     /// One line, because a process's stderr is regularly several: `gh`'s
@@ -734,15 +738,21 @@ impl ProcessFailure {
     /// nothing, the only case in which its exit status is the best there is.
     pub fn stderr_reason(&self) -> Option<String> {
         let mut first = None;
+        let mut last = None;
         let mut bare = None;
         for line in output::readable(&self.stderr) {
+            if line.starts_with(output::UNREADABLE_REMOTE) && last.is_some() {
+                first = last;
+                break;
+            }
             if output::is_git_progress(&line) || output::is_git_epilogue(&line) {
                 bare.get_or_insert(line);
             } else if line.starts_with("fatal:") || line.starts_with("error:") {
                 first = Some(line);
                 break;
             } else {
-                first.get_or_insert(line);
+                first.get_or_insert_with(|| line.clone());
+                last = Some(line);
             }
         }
         let line = first.or(bare)?;
@@ -1369,6 +1379,14 @@ mod tests {
             "ssh: connect to host example.invalid port 22: Connection refused"
         );
         assert_eq!(
+            ssh(
+                "Warning: Permanently added 'example.invalid' (ED25519) to the list of known hosts.\r\n\
+                 git@example.invalid: Permission denied (publickey).\r\n"
+            )
+            .reported_detail(),
+            "git@example.invalid: Permission denied (publickey)."
+        );
+        assert_eq!(
             ssh("fatal: '/w/n' does not appear to be a git repository\n").reported_detail(),
             "fatal: '/w/n' does not appear to be a git repository"
         );
@@ -1386,6 +1404,14 @@ mod tests {
             }
             .reported_detail(),
             "vendor/a: permission denied"
+        );
+        assert_eq!(
+            ProcessFailure {
+                stderr: b"fatal: run_command returned non-zero status for vendor/a\n.\n".to_vec(),
+                ..failure.clone()
+            }
+            .reported_detail(),
+            "fatal: run_command returned non-zero status for vendor/a"
         );
         assert_eq!(failure.stderr_excerpt(10), "fatal: una");
         // Every other kind is this program's to describe.

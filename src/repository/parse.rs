@@ -1298,33 +1298,62 @@ pub(super) fn push_refused_everywhere(
     })
 }
 
-/// Whether a failed push's output shows that Git never reached a remote, so
-/// that nothing was sent.
+/// Whether a failed push may have sent a destination the update, as far as
+/// its output tells.
+///
+/// Git's exit status doesn't: a connection lost over HTTP ends with 1, as a
+/// `pre-push` hook's refusal does, and the server may still apply what it was
+/// sent. But the hook runs first, so Git then prints neither a status for the
+/// ref nor `Done`, and says nothing of the connection. A hook that prints one
+/// of these itself only makes the outcome less certain.
+pub(super) fn push_may_have_sent(
+    stdout: &[u8],
+    stderr: &[u8],
+    refspec: &str,
+    destinations: Option<&[OsString]>,
+) -> bool {
+    // What one destination reported follows its hook's output, so it is kept.
+    // An earlier one's may be among what is left out.
+    let several = destinations.is_none_or(|destinations| destinations.len() != 1);
+    let dropped = crate::process::OUTPUT_DROPPED.trim_ascii_end();
+    stdout.split(|byte| *byte == b'\n').any(|line| {
+        line == b"Done"
+            || line.split(|byte| *byte == b'\t').nth(1) == Some(refspec.as_bytes())
+            || several && line == dropped
+    }) || stderr.split(|byte| *byte == b'\n').any(|line| {
+        [
+            b"error: RPC failed".as_slice(),
+            b"send-pack: unexpected disconnect",
+            b"fatal: the remote end hung up unexpectedly",
+        ]
+        .iter()
+        .any(|start| line.starts_with(start))
+            || several && line == dropped
+    })
+}
+
+/// Whether a failed push that shows no sign of having sent anything, by
+/// [`push_may_have_sent`], says that Git never reached the remote.
 ///
 /// Git ends with one of these when it can't read what refs the remote has,
 /// which it does before it sends anything; a connection lost later ends with
-/// another message. A push that reached one of several destinations first
-/// reports it under a `To` header.
-pub(super) fn push_never_connected(stdout: &[u8], stderr: &[u8]) -> bool {
-    let reached = stdout
+/// another message.
+pub(super) fn push_never_connected(stderr: &[u8]) -> bool {
+    stderr
         .split(|byte| *byte == b'\n')
-        .any(|line| line.starts_with(b"To "));
-    !reached
-        && stderr
-            .split(|byte| *byte == b'\n')
-            .rfind(|line| line.starts_with(b"fatal: "))
-            .is_some_and(|line| {
-                [
-                    b"fatal: Could not read from remote repository.".as_slice(),
-                    b"fatal: unable to access '",
-                    b"fatal: Authentication failed for '",
-                    b"fatal: could not read Username for '",
-                    b"fatal: could not read Password for '",
-                ]
-                .iter()
-                .any(|start| line.starts_with(start))
-                    || line.starts_with(b"fatal: repository '") && line.ends_with(b"' not found")
-            })
+        .rfind(|line| line.starts_with(b"fatal: "))
+        .is_some_and(|line| {
+            [
+                b"fatal: Could not read from remote repository.".as_slice(),
+                b"fatal: unable to access '",
+                b"fatal: Authentication failed for '",
+                b"fatal: could not read Username for '",
+                b"fatal: could not read Password for '",
+            ]
+            .iter()
+            .any(|start| line.starts_with(start))
+                || line.starts_with(b"fatal: repository '") && line.ends_with(b"' not found")
+        })
 }
 
 /// Classifies raw bytes without ever decoding them lossily.

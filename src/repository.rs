@@ -23,8 +23,9 @@ mod parse;
 use parse::split_once_space;
 use parse::{
     BatchObject, SYMLINK_MODE, classify_bytes, file_inventory_digest, measure_untracked,
-    merge_diff_numstat, nul_fields, parse_batch_blobs, parse_index_paths, push_never_connected,
-    push_refused_everywhere, read_worktree_side, remote_records, repo_path_field, snapshot_digest,
+    merge_diff_numstat, nul_fields, parse_batch_blobs, parse_index_paths, push_may_have_sent,
+    push_never_connected, push_refused_everywhere, read_worktree_side, remote_records,
+    repo_path_field, snapshot_digest,
 };
 pub use parse::{
     GITLINK_MODE, IndexEntry, NumstatRecord, TreeEntry, line_change_counts, merge_numstat,
