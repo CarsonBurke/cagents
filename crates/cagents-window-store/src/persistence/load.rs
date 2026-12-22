@@ -465,13 +465,6 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace chat draft models", &value))
         .transpose()?
         .unwrap_or_default(),
-        chat_draft_comments: metadata(
-            connection,
-            &format!("workspace:{id}:navigation:chat_draft_comments"),
-        )?
-        .map(|value| from_json("workspace chat draft comments", &value))
-        .transpose()?
-        .unwrap_or_default(),
         chat_waiting_messages: metadata(
             connection,
             &format!("workspace:{id}:navigation:chat_waiting_messages"),

@@ -202,6 +202,10 @@ impl Cagents {
         self.reconcile_chat_failure_presentations();
         // A refusal said in this update answers the draft as it left it.
         self.settle_composer_notes();
+        let task = match self.give_quoted_comments() {
+            Some(give) => Task::batch([task, give]),
+            None => task,
+        };
         if let Some(target) = closed_refresh {
             self.sync_closed_chat_draft(target.card);
             if !matches!(self.chat_ui.phases.get(&target.card),
@@ -983,7 +987,6 @@ impl Cagents {
                 });
             }
             Action::Ready(target, ready) => return self.handle_chat_ready(target, ready),
-            Action::CommentsGiven(card, given) => self.comments_given(card, given),
             Action::ChatCloseAccepted(target, handoff) => {
                 return self.background_close_accepted(target, handoff);
             }

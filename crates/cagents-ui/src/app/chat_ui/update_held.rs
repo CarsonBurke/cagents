@@ -378,6 +378,11 @@ impl Runtime {
     fn finish_restored_prompts(&mut self, arrived: bool) -> Settled {
         self.restored_wait = None;
         if arrived {
+            for followup in &self.followups {
+                if followup.restored == Some(Restored::Unchecked) {
+                    self.commands.note_delivered(&followup.text);
+                }
+            }
             self.followups
                 .retain(|followup| followup.restored != Some(Restored::Unchecked));
             let _ = self.present();

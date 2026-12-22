@@ -749,17 +749,6 @@ impl Cagents {
         if chat_draft_models != self.durable.chat_draft_models {
             Arc::make_mut(&mut self.durable).chat_draft_models = chat_draft_models;
         }
-        // A closed draft keeps what it quotes for as long as it can reopen.
-        let quotes = |card: &CardId| {
-            open_cards.contains(card)
-                || self.chat_ui.drafts.contains_key(card)
-                || self.durable.kept_chat_drafts.contains_key(card)
-        };
-        if !self.durable.chat_draft_comments.keys().all(&quotes) {
-            let mut comments = self.durable.chat_draft_comments.clone();
-            comments.retain(|card, _| quotes(card));
-            Arc::make_mut(&mut self.durable).chat_draft_comments = comments;
-        }
         if chat_draft_attachments != self.durable.chat_draft_attachments {
             Arc::make_mut(&mut self.durable).chat_draft_attachments = chat_draft_attachments;
         }

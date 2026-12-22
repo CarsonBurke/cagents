@@ -438,7 +438,6 @@ impl Cagents {
                     // starts goes once the conversation shows it.
                     self.next_chat_command(target),
                     self.dispatch_queued(target),
-                    self.give_carried_comments(target.card),
                     self.resume_history_navigation(target),
                     // An open Files changed panel follows the edits.
                     self.follow_chat_changes(target, FollowChanges::Changed),

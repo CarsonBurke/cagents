@@ -126,9 +126,6 @@ pub enum Action {
     /// finished for a card which could no longer hold it.
     Retired(Target, Result<(), String>),
     FirstSendRollbackRead(Target, bool, Result<FirstSendWorkspace, String>),
-    /// Whether the daemon was told which comments this card's conversation
-    /// was given.
-    CommentsGiven(CardId, Result<(), String>),
     ChatCloseAccepted(Target, background_close::CloseHandoff),
     ChatCloseOutcome(
         Target,
@@ -827,7 +824,6 @@ impl Action {
             Self::RetainedCopyCommitted(..) => "RetainedCopyCommitted",
             Self::Retired(..) => "Retired",
             Self::FirstSendRollbackRead(..) => "FirstSendRollbackRead",
-            Self::CommentsGiven(..) => "CommentsGiven",
             Self::ChatCloseAccepted(..) => "ChatCloseAccepted",
             Self::ChatCloseOutcome(..) => "ChatCloseOutcome",
             Self::ChatCloseAcknowledgementsFinished { .. } => "ChatCloseAcknowledgementsFinished",
@@ -1158,7 +1154,6 @@ impl Action {
                 | Self::UnnamedAgentEnded(..)
                 | Self::Retired(..)
                 | Self::FirstSendRollbackRead(..)
-                | Self::CommentsGiven(..)
                 | Self::ChatCloseAccepted(..)
                 | Self::ChatCloseOutcome(..)
                 | Self::ChatCloseAcknowledgementsFinished { .. }

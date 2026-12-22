@@ -1481,14 +1481,16 @@ impl Runtime {
             if matches!(&echo, DraftEcho::Repeat(delivery) if !delivery.matches_draft(&composer)) {
                 return;
             }
-            match &echo {
+            let rest = match &echo {
                 DraftEcho::First => (composer.trim() == message.trim()).then(String::new),
                 DraftEcho::Latest | DraftEcho::Repeat(_) => {
                     leading(&composer, message).map(|rest| rest.trim_end().to_owned())
                 }
-            }
+            };
+            rest.map(|rest| (message.to_owned(), rest))
         };
-        if let Some(rest) = repeated {
+        if let Some((message, rest)) = repeated {
+            self.commands.note_delivered(&message);
             self.replace_draft(text_editor::Content::with_text(&rest));
             self.draft_echo_settled = true;
         }

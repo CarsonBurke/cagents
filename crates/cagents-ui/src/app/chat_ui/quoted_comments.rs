@@ -1,242 +1,213 @@
 //! A chat about some of the board's work, whose draft quotes the comments the
-//! person left on it. The daemon hears that an agent was given a comment only
-//! once the conversation shows a message that carries it, so a draft that is
-//! closed, a send that fails and a restart all leave it waiting.
+//! person left on it, and telling the daemon which of them an agent has. That
+//! is decided from the messages conversations take, never from a draft: one
+//! that is closed, fails to send or is lost leaves its comments waiting, and
+//! one that is moved, restored or pasted elsewhere needs no following.
 use super::*;
 use crate::{
     app::work_ui::transport,
     candidates::{
-        items::{GivenComment, ItemRequest},
+        items::{GivenComment, ItemRecord, ItemRequest},
         quoted,
     },
     model::TerminalId,
 };
 
-/// How long after the daemon could not be told before it is told again.
-const RETRY: Duration = Duration::from_secs(30);
-
-/// Telling the daemon which comments a conversation was given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Giving {
-    Sent,
-    FailedAt(Instant),
-}
+/// How long to wait before each attempt to tell the daemon. It has just taken
+/// the message, so only a restart of it is worth waiting out. Comments nobody
+/// could be told of go on waiting, which costs a second look at them.
+const ATTEMPTS: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
 
 impl Cagents {
     /// Opens a new conversation in `directory` with `text` as its draft and
-    /// the caret after it. `quoted` is what of the text quotes comments.
-    pub(in crate::app) fn open_quoting_chat(
+    /// the caret after it.
+    pub(in crate::app) fn open_chat_with_draft(
         &mut self,
         directory: PathBuf,
         text: &str,
-        quoted: Vec<quoted::QuotedItem>,
     ) -> Task<Message> {
         let (card, task) =
             self.open_new_native_chat(self.preferred_chat_provider(), Some(directory), false);
-        let Some(CardRuntime::Chat(runtime)) = card.and_then(|card| self.cards.get_mut(&card))
-        else {
-            return task;
-        };
-        let card = runtime.target.card;
-        let mut composer = text_editor::Content::with_text(text);
-        composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        runtime.replace_draft(composer);
-        if !quoted.is_empty() {
-            Arc::make_mut(&mut self.durable)
-                .chat_draft_comments
-                .insert(card, quoted);
+        if let Some(CardRuntime::Chat(runtime)) = card.and_then(|card| self.cards.get_mut(&card)) {
+            let mut composer = text_editor::Content::with_text(text);
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            runtime.replace_draft(composer);
+            self.persist();
         }
-        self.persist();
         task
     }
 
-    /// Which of the comments `card`'s draft quoted the conversation now shows
-    /// as sent, for the daemon to be told of, and the session that has them.
-    fn carried_comments(&mut self, card: CardId) -> Option<(Vec<GivenComment>, TerminalId)> {
-        let quoted = self.durable.chat_draft_comments.get(&card)?;
-        match self.chat_ui.giving_comments.get(&card) {
-            Some(Giving::Sent) => return None,
-            Some(Giving::FailedAt(at)) if at.elapsed() < RETRY => return None,
-            Some(Giving::FailedAt(_)) | None => {}
-        }
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
-            return None;
-        };
-        let snapshot = &runtime.snapshot;
-        let mut sent = false;
-        let comments: Vec<_> = user_messages(snapshot)
-            .inspect(|_| sent = true)
-            .flat_map(|(_, message)| quoted::carried(quoted, message))
-            .collect();
-        if !comments.is_empty() {
-            return Some((comments, runtime.session.id));
-        }
-        // What was sent first carries none of them, and nothing is still on
-        // its way: the person took them out, so they wait.
-        if sent
-            && !snapshot.has_earlier
-            && !snapshot.busy
-            && runtime.queued.is_none()
-            && runtime.commands.is_idle()
-            && runtime.commands.unconfirmed().is_empty()
-        {
-            self.forget_quoted_comments(card);
-            self.persist();
-        }
-        None
-    }
-
-    /// Tells the daemon which of the comments `card`'s draft quoted an agent
-    /// has now.
-    pub(super) fn give_carried_comments(&mut self, card: CardId) -> Task<Message> {
-        let Some((comments, session)) = self.carried_comments(card) else {
-            return Task::none();
-        };
-        self.chat_ui.giving_comments.insert(card, Giving::Sent);
-        let context = transport::Context::capture();
-        cosmic::task::future(async move {
-            let given = tokio::task::spawn_blocking(move || {
-                let mut client = context
-                    .connect_for(
-                        false,
-                        transport::Purpose::Mutation,
-                        request_failure::Activity::ChangeCandidates,
-                    )
-                    .map_err(|error| error.to_string())?;
-                // A daemon too old to keep comments has none to be told of.
-                client
-                    .candidate_items(
-                        context.authority(),
-                        ItemRequest::Give {
-                            comments,
-                            session: Some(session),
-                        },
-                    )
-                    .map(drop)
-                    .map_err(|error| error.to_string())
+    /// The messages conversations took since this was last asked that may
+    /// quote comments, each with the session that has it.
+    fn delivered_quotes(&mut self) -> Vec<(String, TerminalId)> {
+        let shown = self.cards.values_mut().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => Some(runtime.as_mut()),
+            _ => None,
+        });
+        let parked = self.chat_ui.parked.values_mut().map(Box::as_mut);
+        shown
+            .chain(parked)
+            .flat_map(|runtime| {
+                let session = runtime.session.id;
+                let delivered = runtime.commands.take_delivered();
+                delivered.into_iter().map(move |message| (message, session))
             })
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()));
-            Message::ChatUi(Action::CommentsGiven(card, given))
-        })
+            .collect()
     }
 
-    pub(super) fn comments_given(&mut self, card: CardId, given: Result<(), String>) {
+    /// Tells the daemon which comments the messages just taken gave an agent.
+    pub(super) fn give_quoted_comments(&mut self) -> Option<Task<Message>> {
+        let delivered = self.delivered_quotes();
+        if delivered.is_empty() {
+            return None;
+        }
+        let context = transport::Context::capture();
+        Some(Task::future(give(context, delivered)).discard())
+    }
+}
+
+async fn give(context: transport::Context, delivered: Vec<(String, TerminalId)>) {
+    let delivered = Arc::new(delivered);
+    for wait in ATTEMPTS {
+        tokio::time::sleep(wait).await;
+        let (context, delivered) = (context.clone(), delivered.clone());
+        let given = tokio::task::spawn_blocking(move || give_now(&context, &delivered)).await;
         match given {
-            Ok(()) => {
-                self.forget_quoted_comments(card);
-                self.persist();
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not record which comments an agent was given");
             }
             Err(error) => {
-                // They wait until it is told, which costs nothing but a
-                // second look at them.
                 tracing::warn!(%error, "could not record which comments an agent was given");
-                self.chat_ui
-                    .giving_comments
-                    .insert(card, Giving::FailedAt(Instant::now()));
+                return;
             }
         }
     }
+}
 
-    /// Lets go of what `card`'s draft quoted.
-    pub(super) fn forget_quoted_comments(&mut self, card: CardId) {
-        self.chat_ui.giving_comments.remove(&card);
-        if self.durable.chat_draft_comments.contains_key(&card) {
-            Arc::make_mut(&mut self.durable)
-                .chat_draft_comments
-                .remove(&card);
+fn give_now(
+    context: &transport::Context,
+    delivered: &[(String, TerminalId)],
+) -> Result<(), String> {
+    let mut client = context.connect_for(
+        false,
+        transport::Purpose::Mutation,
+        request_failure::Activity::ChangeCandidates,
+    )?;
+    give_through(delivered, |request| {
+        client
+            .candidate_items(context.authority(), request)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Finds what of `delivered` quotes comments that wait and gives them, through
+/// `request`, which answers nothing where the daemon is too old to keep any.
+fn give_through(
+    delivered: &[(String, TerminalId)],
+    mut request: impl FnMut(ItemRequest) -> Result<Option<Vec<ItemRecord>>, String>,
+) -> Result<(), String> {
+    let mut waiting: Vec<ItemRecord> = Vec::new();
+    loop {
+        let after = waiting.last().and_then(|record| record.item.clone());
+        let Some(more) = request(ItemRequest::Waiting { after })? else {
+            return Ok(());
+        };
+        if more.is_empty() {
+            break;
+        }
+        waiting.extend(more);
+    }
+    for (message, session) in delivered {
+        let comments: Vec<GivenComment> = quoted::carried(&waiting, message);
+        if !comments.is_empty() {
+            request(ItemRequest::Give {
+                comments,
+                session: Some(*session),
+            })?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{
-        attach_start, chat_runtime, chat_runtime_mut, fixture_handle, submit, write,
-    };
+    use super::super::tests::{attach_start, chat_runtime, chat_runtime_mut, submit, write};
     use super::*;
-    use crate::candidates::items::{Comment, ItemRecord, ItemRef};
+    use crate::candidates::items::{Comment, ItemRef};
     use uuid::Uuid;
 
-    fn about(number: u32, comments: &[(u128, &str)]) -> (ItemRef, ItemRecord) {
+    fn about(number: u32, id: u128, text: &str) -> (ItemRef, ItemRecord) {
         let item = ItemRef {
             project: "/app/.git".into(),
             key: crate::work::ItemKey::Branch(format!("fix-{number}")),
             pull_request: Some(format!("https://github.com/me/app/pull/{number}")),
-            worktree: None,
         };
-        let comments = comments
-            .iter()
-            .map(|(id, text)| Comment {
-                id: Uuid::from_u128(*id),
-                at_unix_ms: 1,
-                text: (*text).into(),
-                revision: 2,
-                place: None,
-                earlier_pull_request: None,
-                given: None,
-            })
-            .collect();
-        (
-            item,
-            ItemRecord {
-                comments,
-                ..ItemRecord::default()
-            },
-        )
+        let comment = Comment {
+            id: Uuid::from_u128(id),
+            at_unix_ms: 1,
+            text: text.into(),
+            revision: 2,
+            place: None,
+            head: None,
+            pull_request: item.pull_request.clone(),
+            given: None,
+        };
+        let record = ItemRecord {
+            item: Some(item.clone()),
+            comments: vec![comment],
+            ..ItemRecord::default()
+        };
+        (item, record)
+    }
+
+    fn work() -> [(ItemRef, ItemRecord); 2] {
+        [about(7, 1, "Sort these"), about(8, 2, "Too long")]
     }
 
     /// A window with a chat opened about two pull requests with a comment
     /// each.
     fn asking(directory: &Path) -> (Cagents, CardId) {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (text, quoted) =
-            quoted::draft(&[about(7, &[(1, "Sort these")]), about(8, &[(2, "Too long")])]);
-        drop(app.open_quoting_chat(directory.to_owned(), &text, quoted));
+        drop(app.open_chat_with_draft(directory.to_owned(), &quoted::draft(&work())));
         let card = app.workspace.focused().unwrap();
         assert!(chat_runtime(&app, card).is_draft(), "nothing is sent yet");
         (app, card)
     }
 
-    /// The conversation as it shows once the provider has `said`.
-    fn show(app: &mut Cagents, card: CardId, said: &[&str]) {
-        let mut snapshot = (*fixture_handle(app, card, Some("asked")).snapshot()).clone();
-        snapshot.generation = chat_runtime(app, card).snapshot.generation + 1;
-        snapshot.items = said
-            .iter()
-            .enumerate()
-            .map(|(index, text)| {
-                Arc::new(chat::Item {
-                    id: format!("u-{index}").into(),
-                    role: chat::Role::User,
-                    at: None,
-                    started_at: None,
-                    content: ItemContent::Text {
-                        text: (*text).into(),
-                        thinking: false,
-                        phase: chat::Phase::Final,
-                    },
-                })
-            })
-            .collect();
-        super::super::show_chat_snapshot_for_test(app, card, snapshot);
+    /// The conversation's next publication, as the daemon sends it.
+    fn publish(app: &mut Cagents, card: CardId, change: impl FnOnce(&mut Snapshot)) {
+        let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+        snapshot.generation += 1;
+        change(&mut snapshot);
+        chat_runtime_mut(app, card).install_snapshot(Arc::new(snapshot), None);
     }
 
-    fn given(app: &mut Cagents, card: CardId) -> Option<Vec<u128>> {
-        app.carried_comments(card).map(|(comments, session)| {
-            assert_eq!(session, chat_runtime(app, card).session.id);
-            assert!(comments.iter().all(|comment| comment.revision == 2));
-            comments
-                .iter()
-                .map(|comment| comment.id.as_u128())
-                .collect()
-        })
+    /// Answers the command in flight as the provider does.
+    fn answer(app: &mut Cagents, card: CardId, result: Result<(), String>) {
+        let runtime = chat_runtime(app, card);
+        let (target, id) = (runtime.target, runtime.commands.in_flight().unwrap().id);
+        // Handled past the wrapper that takes what was delivered.
+        drop(app.handle_chat_ui_inner(Action::CommandFinished(target, id, result)));
+    }
+
+    fn delivered(app: &mut Cagents) -> Vec<String> {
+        app.delivered_quotes()
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect()
     }
 
     /// The person's words go after the links and comments, and all of it is
-    /// the message, which is what counts as giving the comments.
+    /// the message, which gives the comments once the conversation took it.
     #[test]
-    fn comments_are_given_once_the_conversation_shows_them() {
+    fn a_first_message_delivers_its_quotes_once_it_is_taken() {
         let project = tempfile::tempdir().unwrap();
         let (mut app, card) = asking(project.path());
         assert_eq!(
@@ -247,54 +218,105 @@ mod tests {
         let message = chat_runtime(&app, card).composer.text();
         assert!(message.starts_with("- https://github.com/me/app/pull/7\n"));
         assert!(message.trim_end().ends_with("  > Too long\n\nFix these."));
-        assert_eq!(given(&mut app, card), None, "a draft gives nothing");
 
         submit(&mut app, card);
-        assert_eq!(given(&mut app, card), None, "nor does pressing Send");
+        assert!(delivered(&mut app).is_empty(), "pressing Send isn't enough");
         attach_start(&mut app, card, Some("asked"));
-        assert_eq!(given(&mut app, card), None, "nor does the agent starting");
-
-        show(&mut app, card, &[&message]);
-        assert_eq!(given(&mut app, card), Some(vec![1, 2]));
-        drop(app.give_carried_comments(card));
-        assert_eq!(given(&mut app, card), None, "it is being told");
-
-        // The daemon could not be told, so it is told again later.
-        app.comments_given(card, Err("Restarting".into()));
-        assert_eq!(given(&mut app, card), None);
-        assert!(app.durable.chat_draft_comments.contains_key(&card));
-        app.chat_ui.giving_comments.insert(
-            card,
-            Giving::FailedAt(Instant::now().checked_sub(RETRY).unwrap()),
+        assert!(delivered(&mut app).is_empty(), "nor is the agent starting");
+        answer(&mut app, card, Ok(()));
+        let session = chat_runtime(&app, card).session.id;
+        assert_eq!(
+            app.delivered_quotes(),
+            [(message.trim_end().to_owned(), session)]
         );
-        assert_eq!(given(&mut app, card), Some(vec![1, 2]));
-        app.comments_given(card, Ok(()));
-        assert!(app.durable.chat_draft_comments.is_empty());
-        assert_eq!(given(&mut app, card), None);
+        assert!(delivered(&mut app).is_empty(), "taken once");
     }
 
     #[test]
-    fn a_comment_taken_out_of_the_draft_waits() {
+    fn a_first_message_that_fails_delivers_nothing() {
         let project = tempfile::tempdir().unwrap();
-        for (kept, carries) in [
-            (
-                "- https://github.com/me/app/pull/8\n  Comment:\n  > Too long\n",
-                Some(vec![2]),
-            ),
-            ("Never mind the comments", None),
-        ] {
-            let (mut app, card) = asking(project.path());
-            chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(kept));
-            submit(&mut app, card);
-            attach_start(&mut app, card, Some("asked"));
-            // Still on its way, so what it carries isn't known.
-            assert_eq!(given(&mut app, card), None);
-            assert!(app.durable.chat_draft_comments.contains_key(&card));
+        let (mut app, card) = asking(project.path());
+        submit(&mut app, card);
+        attach_start(&mut app, card, Some("asked"));
+        answer(&mut app, card, Err("The provider stopped".into()));
+        assert!(delivered(&mut app).is_empty());
+        let draft = app.persistent_workspace().chat_drafts[&card].clone();
+        assert!(quoted::quotes_comments(&draft), "it is all still there");
+    }
 
-            show(&mut app, card, &[kept]);
-            let runtime = chat_runtime_mut(&mut app, card);
-            preparation::drain_fixture(runtime);
-            assert_eq!(given(&mut app, card), carries);
+    /// A later message counts once its turn begins, also while its pane is
+    /// hidden and shows no messages; one whose turn fails first comes back
+    /// to the composer and gives nothing.
+    #[test]
+    fn a_later_message_delivers_its_quotes_once_its_turn_begins() {
+        let project = tempfile::tempdir().unwrap();
+        for (visible, begins) in [(true, true), (false, true), (true, false)] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = super::super::tests::live_chat_in(
+                &mut app,
+                Provider::Claude,
+                project.path(),
+                Some("asked"),
+            );
+            let text = quoted::draft(&work());
+            chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&text));
+            submit(&mut app, card);
+            answer(&mut app, card, Ok(()));
+            assert!(delivered(&mut app).is_empty(), "its turn is to begin");
+            chat_runtime(&app, card)
+                .visible
+                .store(visible, std::sync::atomic::Ordering::Relaxed);
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = begins;
+                snapshot.turn_generation += u64::from(begins);
+                snapshot.error = (!begins).then(|| "Overloaded".into());
+            });
+            let delivered = delivered(&mut app);
+            if begins {
+                assert_eq!(delivered, [text.trim_end()], "visible {visible}");
+            } else {
+                assert!(delivered.is_empty());
+                let composer = chat_runtime(&app, card).composer.text();
+                assert_eq!(composer.trim_end(), text.trim_end());
+            }
         }
+    }
+
+    /// The daemon is asked what waits, page by page, and told of what the
+    /// message carries of it. One it can't be asked about is an error, so it
+    /// is asked again.
+    #[test]
+    fn the_daemon_is_told_of_the_waiting_comments_a_message_carries() {
+        let session = TerminalId::new();
+        let message = quoted::draft(&work());
+        let without = message.replacen("  > Too long\n", "", 1);
+        for (message, ids) in [(message, vec![1, 2]), (without, vec![1])] {
+            let mut given = Vec::new();
+            let mut pages = work().map(|(_, record)| record).to_vec();
+            let result = give_through(&[(message, session)], |request| match request {
+                ItemRequest::Waiting { after } => {
+                    assert_eq!(after.is_none(), pages.len() == 2);
+                    Ok(Some(if pages.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![pages.remove(0)]
+                    }))
+                }
+                ItemRequest::Give {
+                    comments,
+                    session: to,
+                } => {
+                    assert_eq!(to, Some(session));
+                    assert!(comments.iter().all(|comment| comment.revision == 2));
+                    given.extend(comments.iter().map(|comment| comment.id.as_u128()));
+                    Ok(Some(Vec::new()))
+                }
+                other => panic!("{other:?}"),
+            });
+            assert_eq!((result, given), (Ok(()), ids));
+        }
+        let failed = give_through(&[], |_| Err("Restarting".into()));
+        assert_eq!(failed, Err("Restarting".into()));
+        assert_eq!(give_through(&[], |_| Ok(None)), Ok(()));
     }
 }

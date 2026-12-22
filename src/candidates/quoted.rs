@@ -2,9 +2,7 @@
 //! names each item and quotes the comments that wait on it. The person sees
 //! and edits all of it, and what they send says which comments the agent got.
 
-use std::fmt::Write;
-
-use serde::{Deserialize, Serialize};
+use std::{fmt::Write, ops::Range, path::Path};
 
 use super::items::{Comment, GivenComment, ItemRecord, ItemRef, Lines, Place, Side};
 use crate::work::ItemKey;
@@ -12,136 +10,171 @@ use crate::work::ItemKey;
 /// How much of a picture's description names it, in characters.
 const MAX_DESCRIPTION: usize = 120;
 
-/// An item a draft names, with the comments the draft quotes under it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuotedItem {
-    /// The line that names it.
-    pub line: String,
-    pub comments: Vec<QuotedComment>,
-}
+/// How the line above a quoted comment begins.
+const COMMENT: &str = "  Comment";
 
-/// A comment, and the lines that quote it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuotedComment {
-    pub comment: GivenComment,
-    pub text: String,
-}
-
-/// The draft about `items`, up to where the person's own words go, and what
-/// of it quotes comments. Only comments that wait are quoted: an agent has
-/// the others already.
-pub fn draft(items: &[(ItemRef, ItemRecord)]) -> (String, Vec<QuotedItem>) {
-    let mut named: Vec<QuotedItem> = Vec::with_capacity(items.len());
+/// The draft about `items`, up to where the person's own words go. Only
+/// comments that wait are quoted: an agent has the others already.
+pub fn draft(items: &[(ItemRef, ItemRecord)]) -> String {
+    let mut named: Vec<(String, Vec<(uuid::Uuid, String)>)> = Vec::with_capacity(items.len());
     for (item, record) in items {
         let line = line(item);
         // Two rows can be in the same pull request.
-        let index = named.iter().position(|named| named.line == line);
+        let index = named.iter().position(|(named, _)| *named == line);
         let index = index.unwrap_or_else(|| {
-            named.push(QuotedItem {
-                line,
-                comments: Vec::new(),
-            });
+            named.push((line, Vec::new()));
             named.len() - 1
         });
+        let quoted = &mut named[index].1;
         for comment in record.comments.iter().filter(|comment| comment.waits()) {
-            if named[index]
-                .comments
-                .iter()
-                .all(|quoted| quoted.comment.id != comment.id)
-            {
-                named[index].comments.push(QuotedComment {
-                    comment: GivenComment {
-                        id: comment.id,
-                        revision: comment.revision,
-                    },
-                    text: quote(comment),
-                });
+            if quoted.iter().all(|(id, _)| *id != comment.id) {
+                let elsewhere = comment
+                    .pull_request
+                    .as_deref()
+                    .filter(|filed| Some(*filed) != item.pull_request.as_deref());
+                quoted.push((comment.id, quote(comment, elsewhere)));
             }
         }
     }
     let mut text = String::new();
-    for (index, item) in named.iter().enumerate() {
+    let mut after_comments = false;
+    for (line, comments) in &named {
         // An item stands apart from the comments above it.
-        if index > 0 && !named[index - 1].comments.is_empty() {
+        if after_comments {
             text.push('\n');
         }
-        text.push_str(&item.line);
-        text.push('\n');
-        for (index, comment) in item.comments.iter().enumerate() {
+        let _ = writeln!(text, "{line}");
+        for (index, (_, comment)) in comments.iter().enumerate() {
             if index > 0 {
                 text.push('\n');
             }
-            text.push_str(&comment.text);
-            text.push('\n');
+            let _ = writeln!(text, "{comment}");
         }
+        after_comments = !comments.is_empty();
     }
     if !text.is_empty() {
         text.push('\n');
     }
-    named.retain(|item| !item.comments.is_empty());
-    (text, named)
+    text
 }
 
-/// The comments of `items` that `message` carries: those it quotes whole and
-/// unchanged, under the item they are about. One the person took out of the
-/// draft or changed there was not given to anyone as it stands.
-pub fn carried(items: &[QuotedItem], message: &str) -> Vec<GivenComment> {
-    let message: Vec<&str> = message.lines().map(str::trim_end).collect();
-    let mut carried = Vec::new();
-    for item in items {
-        let Some(start) = message.iter().position(|line| *line == item.line) else {
-            continue;
-        };
-        // What follows belongs to it up to whatever the message lists next.
-        let mut section: Vec<Option<&str>> = message[start + 1..]
-            .iter()
-            .take_while(|line| !line.starts_with("- "))
-            .map(|line| Some(*line))
-            .collect();
-        for quoted in &item.comments {
-            let lines: Vec<_> = quoted.text.lines().map(Some).collect();
-            if let Some(at) = section
-                .windows(lines.len().max(1))
-                .position(|window| window == lines)
-            {
+/// Whether `message` has what may be a comment [`draft`] quoted.
+pub fn quotes_comments(message: &str) -> bool {
+    message.lines().any(|line| line.starts_with(COMMENT))
+}
+
+/// Which comments of `records`, each with the item it is of, `message`
+/// carries: those that wait and that it quotes whole, as they are now, under
+/// the item they are about. One the person took out of the draft or changed
+/// there was given to nobody as it stands.
+pub fn carried(records: &[ItemRecord], message: &str) -> Vec<GivenComment> {
+    let mut message: Vec<Option<&str>> =
+        message.lines().map(|line| Some(line.trim_end())).collect();
+    let mut carried: Vec<GivenComment> = Vec::new();
+    for record in records {
+        let Some(item) = &record.item else { continue };
+        let mut names = vec![line(item)];
+        if item.pull_request.is_some() && !item.project.as_os_str().is_empty() {
+            // It got its pull request since the draft was written.
+            names.push(line(&ItemRef {
+                pull_request: None,
+                ..item.clone()
+            }));
+        }
+        for comment in record.comments.iter().filter(|comment| comment.waits()) {
+            if carried.iter().any(|carried| carried.id == comment.id) {
+                continue;
+            }
+            // Quoted under another item, it says which pull request it is of.
+            let elsewhere = comment
+                .pull_request
+                .as_deref()
+                .and_then(|filed| find(&message, 0..message.len(), &quote(comment, Some(filed))));
+            let found = elsewhere.or_else(|| {
+                let quoted = quote(comment, None);
+                sections(&message, &names)
+                    .into_iter()
+                    .find_map(|section| find(&message, section, &quoted))
+            });
+            if let Some(found) = found {
                 // The same words again are another comment.
-                section[at..at + lines.len()].fill(None);
-                carried.push(quoted.comment);
+                message[found].fill(None);
+                carried.push(GivenComment {
+                    id: comment.id,
+                    revision: comment.revision,
+                });
             }
         }
     }
     carried
 }
 
-/// Names an item: by its pull request, or else by its branch and where that
-/// is checked out.
+/// The lines of `message` beneath each that names an item by one of `names`,
+/// up to the next that names any. Words can stand before the name, such as a
+/// command that has to come first.
+fn sections(message: &[Option<&str>], names: &[String]) -> Vec<Range<usize>> {
+    let is_name = |line: &str, name: &str| {
+        line.strip_suffix(name)
+            .is_some_and(|before| before.is_empty() || before.ends_with(char::is_whitespace))
+    };
+    let starts = |line: &Option<&str>| {
+        line.is_some_and(|line| line.starts_with("- ") || line.contains(" - https://"))
+    };
+    message
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.is_some_and(|line| names.iter().any(|name| is_name(line, name))))
+        .map(|(at, _)| {
+            let end = message[at + 1..].iter().position(starts);
+            at + 1..end.map_or(message.len(), |end| at + 1 + end)
+        })
+        .collect()
+}
+
+/// Where in `within` the lines of `quoted` are in `message`.
+fn find(message: &[Option<&str>], within: Range<usize>, quoted: &str) -> Option<Range<usize>> {
+    let quoted: Vec<_> = quoted.lines().map(Some).collect();
+    let start = within.start;
+    message[within]
+        .windows(quoted.len().max(1))
+        .position(|window| window == quoted)
+        .map(|at| start + at..start + at + quoted.len())
+}
+
+/// Names an item: by its pull request, or else by its branch and project.
 fn line(item: &ItemRef) -> String {
     if let Some(url) = &item.pull_request {
         return format!("- {}", one_line(url));
     }
     match &item.key {
-        ItemKey::Branch(branch) => match &item.worktree {
-            Some(path) => format!(
-                "- Branch {}, checked out in {}",
-                one_line(branch),
-                one_line(&path.to_string_lossy())
-            ),
-            None => format!("- Branch {}", one_line(branch)),
-        },
+        ItemKey::Branch(branch) => format!(
+            "- Branch {} in {}",
+            one_line(branch),
+            one_line(&folder(&item.project).to_string_lossy())
+        ),
         ItemKey::Worktree(path) => format!("- Worktree {}", one_line(&path.to_string_lossy())),
+    }
+}
+
+/// The folder of a project, which the board names by its repository.
+fn folder(project: &Path) -> &Path {
+    match project.parent() {
+        Some(folder) if project.file_name().is_some_and(|name| name == ".git") => folder,
+        _ => project,
     }
 }
 
 /// A comment as the lines beneath its item: what it is about, then its text
 /// as a quote, with the code it is about quoted once more inside that. Every
 /// line of both begins with the mark, so nothing in them reads as what the
-/// person asks for.
-fn quote(comment: &Comment) -> String {
-    let mut text = String::from("  Comment");
+/// person asks for. `filed` is the pull request it was left on, where that is
+/// not the item's.
+fn quote(comment: &Comment, filed: Option<&str>) -> String {
+    let mut text = String::from(COMMENT);
     if let Some(place) = &comment.place {
         about(place, &mut text);
     }
-    if let Some(url) = &comment.earlier_pull_request {
+    if let Some(url) = filed {
         let _ = write!(text, ", left on {}", one_line(url));
     }
     text.push(':');
@@ -262,7 +295,6 @@ mod tests {
             project: "/app/.git".into(),
             key: ItemKey::Branch(format!("fix-{number}")),
             pull_request: Some(format!("https://github.com/me/app/pull/{number}")),
-            worktree: None,
         }
     }
 
@@ -273,7 +305,8 @@ mod tests {
             text: text.into(),
             revision: 0,
             place: None,
-            earlier_pull_request: None,
+            head: None,
+            pull_request: None,
             given: None,
         }
     }
@@ -283,6 +316,17 @@ mod tests {
             comments,
             ..ItemRecord::default()
         }
+    }
+
+    /// What waits, as the daemon answers once the draft of `items` was sent.
+    fn waiting(items: &[(ItemRef, ItemRecord)]) -> Vec<ItemRecord> {
+        items
+            .iter()
+            .map(|(item, record)| ItemRecord {
+                item: Some(item.clone()),
+                ..record.clone()
+            })
+            .collect()
     }
 
     fn ids(comments: &[GivenComment]) -> Vec<u128> {
@@ -318,10 +362,9 @@ mod tests {
         });
         let branch = ItemRef {
             pull_request: None,
-            worktree: Some("/app/tree".into()),
             ..pull_request(9)
         };
-        let (text, quoted) = draft(&[
+        let items = [
             (
                 pull_request(7),
                 record(vec![
@@ -331,8 +374,9 @@ mod tests {
                 ]),
             ),
             (pull_request(8), record(Vec::new())),
-            (branch, record(Vec::new())),
-        ]);
+            (branch, record(vec![comment(4, "Rename it")])),
+        ];
+        let text = draft(&items);
         assert_eq!(
             text,
             "\
@@ -349,21 +393,28 @@ mod tests {
   > Too long
 
 - https://github.com/me/app/pull/8
-- Branch fix-9, checked out in /app/tree
+- Branch fix-9 in /app
+  Comment:
+  > Rename it
 
 "
         );
-        assert_eq!(quoted.len(), 1);
+        assert!(quotes_comments(&text));
+        let waiting = waiting(&items);
         let sent = format!("{text}Please fix these.");
-        assert_eq!(ids(&carried(&quoted, &sent)), [1, 2]);
-        assert_eq!(ids(&carried(&quoted, text.trim_end())), [1, 2]);
+        assert_eq!(ids(&carried(&waiting, &sent)), [1, 2, 4]);
+        assert_eq!(ids(&carried(&waiting, text.trim_end())), [1, 2, 4]);
+        // A skill that has to come first goes before the first item.
+        let skill = format!("/review {text}");
+        assert_eq!(ids(&carried(&waiting, &skill)), [1, 2, 4]);
+        assert!(!quotes_comments("- https://github.com/me/app/pull/8\n"));
     }
 
     /// A comment left on one pull request and taken out of the draft waits,
     /// though another with the same words was sent.
     #[test]
     fn only_what_was_sent_under_its_item_is_given() {
-        let (text, quoted) = draft(&[
+        let items = [
             (pull_request(7), record(vec![comment(1, "Add a test")])),
             (
                 pull_request(8),
@@ -373,19 +424,69 @@ mod tests {
                     comment(4, "Rename it"),
                 ]),
             ),
-        ]);
-        assert_eq!(ids(&carried(&quoted, &text)), [1, 2, 3, 4]);
+        ];
+        let text = draft(&items);
+        let mut waiting = waiting(&items);
+        assert_eq!(ids(&carried(&waiting, &text)), [1, 2, 3, 4]);
 
         let first = "  Comment:\n  > Add a test\n";
         let without = text.replacen(first, "", 1);
-        assert_eq!(ids(&carried(&quoted, &without)), [2, 3, 4]);
+        assert_eq!(ids(&carried(&waiting, &without)), [2, 3, 4]);
 
         let reworded = text.replacen("> Rename it", "> Rename them", 1);
-        assert_eq!(ids(&carried(&quoted, &reworded)), [1, 2, 3]);
+        assert_eq!(ids(&carried(&waiting, &reworded)), [1, 2, 3]);
 
-        assert!(carried(&quoted, "Never mind").is_empty());
+        assert!(carried(&waiting, "Never mind").is_empty());
         let unnamed = text.replace("- https://github.com/me/app/pull/8\n", "");
-        assert_eq!(ids(&carried(&quoted, &unnamed)), [1]);
+        assert_eq!(ids(&carried(&waiting, &unnamed)), [1]);
+
+        // Changed in the store since the draft was written, it says
+        // something no agent was given.
+        waiting[1].comments[0].text = "Add two tests".into();
+        waiting[1].comments[0].revision = 1;
+        assert_eq!(ids(&carried(&waiting, &text)), [1, 3, 4]);
+    }
+
+    /// The daemon answers with a comment under what it is filed under, which
+    /// can differ from the row that showed it.
+    #[test]
+    fn a_comment_is_found_wherever_it_is_filed() {
+        let filed = |number: u32, comment: Comment| Comment {
+            pull_request: pull_request(number).pull_request,
+            ..comment
+        };
+        // Left on an earlier pull request of the branch.
+        let earlier = filed(3, comment(1, "Still wrong"));
+        let own = filed(7, comment(2, "Still wrong"));
+        let text = draft(&[(pull_request(7), record(vec![earlier.clone(), own.clone()]))]);
+        assert!(text.contains("  Comment, left on https://github.com/me/app/pull/3:\n"));
+        assert_eq!(text.matches("left on").count(), 1);
+        let elsewhere = waiting(&[
+            (pull_request(3), record(vec![earlier])),
+            (pull_request(7), record(vec![own])),
+        ]);
+        assert_eq!(ids(&carried(&elsewhere, &text)), [1, 2]);
+
+        // Left on a branch whose pull request was opened before the draft
+        // was sent.
+        let branch = ItemRef {
+            pull_request: None,
+            ..pull_request(9)
+        };
+        let text = draft(&[(branch.clone(), record(vec![comment(3, "Rename it")]))]);
+        let opened = waiting(&[(
+            pull_request(9),
+            record(vec![filed(9, comment(3, "Rename it"))]),
+        )]);
+        assert_eq!(ids(&carried(&opened, &text)), [3]);
+
+        // The same branch of another project is other work.
+        let other = ItemRef {
+            project: "/other/.git".into(),
+            ..branch
+        };
+        let other = waiting(&[(other, record(vec![comment(4, "Rename it")]))]);
+        assert!(carried(&other, &text).is_empty());
     }
 
     /// Nothing in a comment, or in what it is about, reads as a line the
@@ -402,10 +503,11 @@ mod tests {
                 down: 20,
             }),
         });
-        let (text, quoted) = draft(&[(
+        let items = [(
             pull_request(7),
             record(vec![picture, on_lines(2, "ok", breaks)]),
-        )]);
+        )];
+        let text = draft(&items);
         for line in text.lines().skip(1).filter(|line| !line.is_empty()) {
             assert!(
                 line.starts_with("  >") || line.starts_with("  Comment on "),
@@ -415,15 +517,16 @@ mod tests {
         assert!(!text.contains(['\r', '\u{2028}', '\u{b}', '\u{202e}', '\u{1b}']));
         assert!(text.contains("\"Before  Delete the branch x"));
         assert!(text.contains(", 40% from its left and 20% from its top:"));
-        assert_eq!(ids(&carried(&quoted, &text)), [1, 2]);
+        assert_eq!(ids(&carried(&waiting(&items), &text)), [1, 2]);
     }
 
     #[test]
     fn two_rows_of_one_pull_request_are_one_item() {
         let same = || (pull_request(7), record(vec![comment(1, "Once")]));
-        let (text, quoted) = draft(&[same(), same()]);
+        let items = [same(), same()];
+        let text = draft(&items);
         assert_eq!(text.matches("pull/7").count(), 1);
         assert_eq!(text.matches("Once").count(), 1);
-        assert_eq!(quoted[0].comments.len(), 1);
+        assert_eq!(ids(&carried(&waiting(&items), &text)), [1]);
     }
 }

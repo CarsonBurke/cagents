@@ -2240,6 +2240,7 @@ impl Cagents {
                     runtime.prepare_local_prompt();
                 }
             } else {
+                runtime.commands.note_delivered(&text);
                 runtime.remember_with_attachments(text, attachments);
             }
         }

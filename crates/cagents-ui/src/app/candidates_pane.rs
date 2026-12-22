@@ -403,8 +403,7 @@ impl Cagents {
             ));
             return Task::none();
         };
-        let (text, quoted) = quoted::draft(&items);
-        self.open_quoting_chat(folder, &text, quoted)
+        self.open_chat_with_draft(folder, &quoted::draft(&items))
     }
 
     /// Opens a row's work where the window reads it today: its open pull
@@ -970,7 +969,6 @@ mod tests {
             project: folder.path().to_owned(),
             key: crate::work::ItemKey::Branch("fix/seam".into()),
             pull_request: Some("https://github.com/me/app/pull/7".into()),
-            worktree: None,
         };
         let asked = vec![(item, ItemRecord::default())];
         let before = app.workspace.order().count();
@@ -1005,10 +1003,6 @@ mod tests {
         assert_eq!(
             saved.chat_drafts[&card].trim_end(),
             "- https://github.com/me/app/pull/7"
-        );
-        assert!(
-            app.durable.chat_draft_comments.is_empty(),
-            "nothing is quoted"
         );
     }
 

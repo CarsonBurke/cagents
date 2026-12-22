@@ -20,6 +20,7 @@ impl Purpose {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::app) struct Context {
     authority: Authority,
     remote: bool,

@@ -158,7 +158,6 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_draft_attachments: HashMap::new(),
         chat_draft_deliveries: HashMap::new(),
         chat_draft_models: HashMap::new(),
-        chat_draft_comments: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
         recovered_chat_prompts: Vec::new(),
@@ -3052,46 +3051,6 @@ fn chat_draft_models_are_saved_for_unstarted_chats_and_absent_keys_read_empty() 
                 .is_empty()
         );
     }
-}
-
-#[test]
-fn what_a_draft_quotes_is_saved_and_an_absent_key_reads_empty() {
-    use crate::candidates::{items::GivenComment, quoted};
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("draft-comments.sqlite3");
-    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
-    let (mut workspace, _) = agent_workspace(crate::agent::Provider::Claude);
-    let quoted = vec![quoted::QuotedItem {
-        line: "- https://github.com/me/app/pull/7".into(),
-        comments: vec![quoted::QuotedComment {
-            comment: GivenComment {
-                id: uuid::Uuid::from_u128(1),
-                revision: 3,
-            },
-            text: "  Comment:\n  > Sort these".into(),
-        }],
-    }];
-    workspace
-        .chat_draft_comments
-        .insert(workspace.cards[0].id, quoted);
-    SaveLane::default().save(&store, &workspace).unwrap();
-    drop(store);
-    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
-    let saved = store.load_workspace(workspace.id, None).unwrap().unwrap();
-    assert_eq!(saved.chat_draft_comments, workspace.chat_draft_comments);
-    store
-        .lock_inner()
-        .unwrap()
-        .connection
-        .execute(
-            "DELETE FROM metadata WHERE key LIKE '%:navigation:chat_draft_comments'",
-            [],
-        )
-        .unwrap();
-    drop(store);
-    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
-    let older = store.load_workspace(workspace.id, None).unwrap().unwrap();
-    assert!(older.chat_draft_comments.is_empty());
 }
 
 #[test]

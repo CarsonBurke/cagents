@@ -24,6 +24,7 @@
 //! started yet refuses. Should the turn end or never begin meanwhile, a
 //! message waiting for it is sent as a message of its own.
 use super::*;
+use crate::candidates::quoted;
 use std::collections::VecDeque;
 
 /// How long a model or permission mode the provider took reads as chosen
@@ -314,6 +315,8 @@ pub(super) struct Outgoing {
     /// Whether the conversation shows it already, though the provider has
     /// yet to answer for it.
     arrived: bool,
+    /// Whether it is noted among [`Commands::take_delivered`].
+    noted: bool,
     /// Its place among what the reader wrote, which orders it with the held
     /// follow-ups when both come back to the composer.
     pub(super) written: u64,
@@ -355,6 +358,7 @@ impl Outgoing {
             generation: 0,
             busy_seen: false,
             arrived: false,
+            noted: false,
             written: 0,
             stopped: false,
             delivery: chat::DeliveryKey::new_v4(),
@@ -397,6 +401,14 @@ impl Outgoing {
                 && !snapshot.busy)
             || (items && snapshot.has_later && snapshot.turn_generation > self.turns)
             || snapshot.exited
+    }
+
+    /// Whether `snapshot` shows that the conversation has this message, which
+    /// the provider took: the turn it was to start began, or it settled other
+    /// than by the conversation's end.
+    fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
+        (self.in_transcript() && snapshot.turn_generation > self.turns)
+            || (!snapshot.exited && self.settled_by(snapshot, items))
     }
 
     /// Whether `snapshot`, `waited` out [`TURN_PATIENCE`] since the provider
@@ -547,6 +559,9 @@ pub(super) struct Commands {
     /// command that sent each, until the conversation shows them or the
     /// reader lets them go. They hold nothing else up.
     unconfirmed: Vec<Unconfirmed>,
+    /// Messages that quote comments and that the conversation has, until
+    /// [`Self::take_delivered`] takes them.
+    delivered: Vec<String>,
 }
 
 /// A message the provider may or may not have taken.
@@ -577,6 +592,19 @@ pub(super) struct Dispatch {
 }
 
 impl Commands {
+    /// Notes that the conversation has the reader's message `text`, for the
+    /// comments it quotes. Few messages quote any, and no other is kept.
+    pub(super) fn note_delivered(&mut self, text: &str) {
+        if quoted::quotes_comments(text) {
+            self.delivered.push(text.to_owned());
+        }
+    }
+
+    /// Takes the messages noted as delivered since this was last asked.
+    pub(super) fn take_delivered(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.delivered)
+    }
+
     /// Whether nothing is on its way to the provider, nor waiting to go.
     pub(super) fn is_idle(&self) -> bool {
         self.in_flight.is_none() && self.waiting.is_empty()
@@ -916,7 +944,14 @@ impl Commands {
     /// be lost. The conversation lets go of it once it shows it, and it can
     /// no longer be sent again over another connection.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
-        self.settling.clear();
+        for settling in std::mem::take(&mut self.settling) {
+            // The provider took it, and it does not come back.
+            if let Effect::Outgoing(outgoing) = settling.effect
+                && !outgoing.noted
+            {
+                self.note_delivered(outgoing.prompt.text());
+            }
+        }
         let pending = self
             .in_flight
             .take()
@@ -986,6 +1021,12 @@ impl Commands {
                 Effect::Outgoing(mut outgoing) => {
                     let waited = settling.accepted.elapsed() >= TURN_PATIENCE;
                     let quiet = outgoing.quiet_in(snapshot, waited);
+                    if !outgoing.noted
+                        && (outgoing.reached(snapshot, items) || (quiet && !outgoing.stopped))
+                    {
+                        outgoing.noted = true;
+                        self.note_delivered(outgoing.prompt.text());
+                    }
                     if outgoing.settled_by(snapshot, items) || (quiet && !outgoing.stopped) {
                     } else if outgoing.failed_in(snapshot, waited) || quiet {
                         settled.failed.push(outgoing);
@@ -999,10 +1040,14 @@ impl Commands {
                 }
             }
         }
-        let unconfirmed = self.unconfirmed.len();
-        self.unconfirmed
-            .retain(|unconfirmed| !unconfirmed.outgoing.seen_in(snapshot, items));
-        settled.changed = self.settling.len() != before || self.unconfirmed.len() != unconfirmed;
+        let (seen, unconfirmed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unconfirmed)
+            .into_iter()
+            .partition(|unconfirmed| unconfirmed.outgoing.seen_in(snapshot, items));
+        self.unconfirmed = unconfirmed;
+        for unconfirmed in &seen {
+            self.note_delivered(unconfirmed.outgoing.prompt.text());
+        }
+        settled.changed = self.settling.len() != before || !seen.is_empty();
         if let Some(outgoing) = self
             .in_flight
             .as_mut()
@@ -1012,6 +1057,8 @@ impl Commands {
         {
             outgoing.arrived = true;
             settled.changed = true;
+            let text = outgoing.prompt.text().to_owned();
+            self.note_delivered(&text);
         }
         settled
     }
