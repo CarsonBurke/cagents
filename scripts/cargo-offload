@@ -128,6 +128,8 @@ RUN_READY = b"cargo-offload-ready\n"
 # What `--hold` gives the command it runs: the build host, the slot it holds
 # there and the checkout it holds it for, and a lock it keeps while it does.
 HELD = "CAGENTS_BUILD_OFFLOAD_HELD"
+INSTEAD_OF_HELD = ("run this build outside that command, or run the command with "
+                   "`cargo-gate exec` without --hold, under which each build leases its own slot")
 # The most incremental compilation state, in GiB, each slot on the build host
 # keeps unless CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB says otherwise; see
 # INCREMENTAL_BUDGET in the agent.
@@ -1771,13 +1773,17 @@ def retire(base, keep, mine):
     longest, while more than `keep` slots under `base` have some, and returns
     that slot. When the disk is short this costs one checkout its output where
     a trim would cost every one its incremental state. Never `mine`, nor a
-    slot a lease or a command holds, by the locks trim_free takes."""
+    slot a lease or a command holds, by the locks trim_free takes. While what
+    an emptied slot had is still being removed, that slot is returned and no
+    other emptied: its space is yet to come back."""
     filled = []
     for index in slot_indices(base):
         slot = os.path.join(base, f"slot-{index}")
         if os.path.isdir(os.path.join(slot, "src", "target")):
             with contextlib.suppress(OSError):
                 filled.append((os.stat(os.path.join(slot, "owner")).st_mtime_ns, slot))
+        elif evicted_left(slot):
+            return slot
     for _, slot in sorted(filled) if len(filled) > keep else ():
         if slot == mine:
             continue
@@ -1786,9 +1792,12 @@ def retire(base, keep, mine):
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
             evict(slot, os.path.join(slot, "src", "target"))
-            # It is no longer filling, so its room is another's to take.
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(slot, "made"))
+            # It is no longer filling, so its room is another's to take, and
+            # its checkout has nothing there to come back to: it gets a slot
+            # as any other without one does.
+            for name in ("made", "owner"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(slot, name))
             return slot
     return None
 
@@ -2590,7 +2599,8 @@ if command == "lease":
     pressed = free() < pressure_floor(base, floor)
     retired = retire(base, slots + slots // 2, slot) if pressed else None
     if retired is not None and free() - floor >= TRIM_ALONGSIDE:
-        # That is room enough for now; the others keep what they have.
+        # The space comes back as the removal goes on, and there is enough
+        # until then; the others keep what they have.
         pressed = False
     trimmed = [slot]
     # The trim goes on while the caller sends the sources, which it leaves
@@ -3585,6 +3595,7 @@ class Offload:
         serve this build, a slot of its own is refused: the held one would
         stand idle while this waited, and enough such builds would hold every
         slot, each waiting for one more."""
+        instead = INSTEAD_OF_HELD
         try:
             held = json.loads(self.environment.get(HELD) or "null")
             if not isinstance(held, dict):
@@ -3594,7 +3605,7 @@ class Offload:
             return None
         except OSError as error:
             raise Refusal("this runs inside a command that may hold a build slot, but its lock "
-                          f"could not be read: {error}") from None
+                          f"could not be read: {error}; {instead}") from None
         try:
             if os.fstat(descriptor).st_uid != os.getuid():
                 return None
@@ -3604,8 +3615,6 @@ class Offload:
             pass
         finally:
             os.close(descriptor)
-        instead = ("run this build outside that command, or run the command with "
-                   "`cargo-gate exec` without --hold, under which each build leases its own slot")
         if held.get("host") != self.host:
             raise Refusal(f"this runs inside a command that holds a build slot on {held.get('host')}, "
                           f"and would wait for one on {self.host} too; {instead}")
@@ -3632,7 +3641,8 @@ class Offload:
         except FileNotFoundError:
             return None
         except OSError as error:
-            raise Refusal(f"could not take a turn in the build slot this command holds: {error}") from None
+            raise Refusal(f"could not take a turn in the build slot this command holds: {error}; "
+                          f"{INSTEAD_OF_HELD}") from None
         with builds:
             # One build at a time in the slot, as a lease of its own would be.
             deadline = admission_deadline(self.environment)

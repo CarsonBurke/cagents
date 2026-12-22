@@ -1503,10 +1503,12 @@ again recompiles much less. A checkout with no slot of its own gets an empty or
 new one, up to `CAGENTS_BUILD_REMOTE_WORKSPACES` (default 24) with build
 output, as long as another 50 GiB fits above twice the floor after the same
 reservations. Otherwise it takes over the slot leased least recently. When the
-disk falls below twice the floor, each lease first empties the slot leased
+disk falls below twice the floor, a lease first empties the slot leased
 least recently, while more than one and a half times
-`CAGENTS_BUILD_REMOTE_SLOTS` have output; only if that leaves too little does
-it trim every slot nobody holds.
+`CAGENTS_BUILD_REMOTE_SLOTS` have output, and no other is emptied until that
+one's space is back. An emptied slot is no longer its checkout's. The lease
+trims every slot nobody holds only when no slot can be emptied, or when less
+than 16 GiB is free beyond the floor.
 
 Builds also take the host's memory shares and share its CPUs
 through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
@@ -1699,7 +1701,8 @@ rebuilt; an example's output whose unit has gone goes once as idle. From 1.100, 
 `build/<package>/<hash>/` directory holding its fingerprint and outputs, and
 goes in one rename. It skips this where the file system keeps no access times. Below twice the host's floor, the larger of
 `CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB` and the [guard's](#compilation-jobs-and-shared-build-directories)
-default, a slot keeps a quarter of the budget, its dependencies are looked
+default, when no other slot can be emptied or less than 16 GiB is free beyond
+the floor, a slot keeps a quarter of the budget, its dependencies are looked
 through at once, and the lease does the same to every other slot no lease
 holds, under that slot's locks; it holds their lease locks shared, which no
 lease, admission or hold takes for a running build. A crate whose session a `rustc` holds stays,
@@ -1719,8 +1722,8 @@ session a new name, so the lease can look up sessions it has already measured
 in the slot's `incremental-sizes` file. With at least 16 GiB free beyond the
 floor, the lease trims its slot while the caller sends the sources, and the
 command starts Cargo only once that trim has ended (the slot's `trimming`
-lock); below twice the floor, a process of its own, which outlasts a short
-build, trims the other free slots meanwhile.
+lock); if the other free slots are to be trimmed too, a process of its own,
+which outlasts a short build, does it meanwhile.
 Nearer the floor it trims first, as whether the build fits depends on it; a
 lease that then takes over 5 seconds says it is trimming the slot.
 
