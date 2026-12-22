@@ -45,12 +45,13 @@ const HELD: &str = "The update couldn't reopen every conversation, so cagents is
 /// How the reader ends a hold. A pane may learn of it after the window's
 /// retained notice is gone, so it carries the same steps. In a window showing
 /// `device` they name it: run where the window is, the command would stop this
-/// computer's daemon instead.
+/// computer's daemon instead, while it is this window that has to reopen.
 fn held_steps(device: Option<&str>) -> String {
-    let place = device.map_or_else(String::new, |device| format!(" on {device}"));
-    format!(
-        "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\"{place} and reopen cagents."
-    )
+    let stop = device.map_or_else(
+        || "run \"cagents daemon stop\" and reopen cagents".to_owned(),
+        |device| format!("run \"cagents daemon stop\" on {device} and reopen cagents here"),
+    );
+    format!("To end the hold, let the held sessions finish or close them, then {stop}.")
 }
 
 /// The name of the device this window shows, if it isn't this computer.
@@ -461,7 +462,9 @@ mod tests {
             UpdateWait::Held.admission(None).1,
         ] {
             assert!(
-                text.contains("run \"cagents daemon stop\" on recovery-test and reopen cagents."),
+                text.contains(
+                    "run \"cagents daemon stop\" on recovery-test and reopen cagents here."
+                ),
                 "{text}"
             );
         }
@@ -554,7 +557,7 @@ mod tests {
     fn the_steps_for_ending_a_hold_name_the_device_the_window_shows() {
         assert_eq!(
             held_steps(Some("build-host")),
-            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents."
+            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents here."
         );
         assert_eq!(
             held_steps(None),
