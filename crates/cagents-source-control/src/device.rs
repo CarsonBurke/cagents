@@ -278,6 +278,10 @@ impl DeadlineExecutor {
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
+            // A pull still has local work to do once it has fetched.
+            RepositoryRequest::Fetch { .. } | RepositoryRequest::Pull { .. } => {
+                (Duration::from_secs(110), Duration::from_secs(75))
+            }
             // A review's operation may page through several reads.
             RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
             _ => return None,

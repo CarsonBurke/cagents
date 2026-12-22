@@ -1823,6 +1823,19 @@ pub struct PushRequest {
     pub target: PushTarget,
 }
 
+/// How a pull joins a branch with an upstream that has moved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullHow {
+    /// The branch has nothing of its own, so it moves to its upstream. Git
+    /// refuses if that is no longer so.
+    FastForward,
+    /// Replays the branch's own commits on top of its upstream.
+    Rebase,
+    /// Records a merge of the upstream into the branch.
+    Merge,
+}
+
 /// Why a mutation failed or its result could not be confirmed, keeping the raw evidence.
 ///
 /// Tagged `failure`, not `kind`: a process failure carries its own `kind`,

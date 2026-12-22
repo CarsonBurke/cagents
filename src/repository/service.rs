@@ -1364,7 +1364,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if prune {
             command = command.arg("--prune");
         }
-        let command = command.args(["--", remote]);
+        // How long it takes is the network's to say, as with a push.
+        let command = self.running_hooks(command.args(["--", remote]));
         execute(&command)?.require_success(&command.program)?;
         Ok(())
     }
