@@ -17,8 +17,8 @@ use cosmic::{Element, Renderer, Theme};
 pub enum Watch {
     /// Nothing, so `content` isn't searched for the control with focus.
     Off,
-    /// They are rebuilt in place. One no longer drawn is out of view, and
-    /// its focus goes with it.
+    /// They are rebuilt in place. One no longer drawn, because it is out of
+    /// view or became another kind of row, loses its focus.
     Rebuilt,
     /// They come and go.
     Leaving,
