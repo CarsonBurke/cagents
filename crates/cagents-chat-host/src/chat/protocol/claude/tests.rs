@@ -19622,6 +19622,54 @@ fn native_attribution_uses_the_exact_spawn_environment() {
 }
 
 #[test]
+fn a_chat_asks_for_the_subagent_cache_default_unless_its_launch_decides() {
+    use crate::agent::claude::SUBAGENT_CACHE_ENV;
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let chat = crate::model::LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().to_path_buf(),
+        environment: [("HOME".into(), directory.path().display().to_string())].into(),
+        unset_environment: Default::default(),
+    };
+    let lifetime_with = |recipe: &crate::model::LaunchRecipe, exported: Option<&str>| {
+        let mut spec = ProcessSpec::from(recipe);
+        // The helper that starts the provider receives these already applied.
+        spec.withhold_environment();
+        spec.unset_environment.clear();
+        apply_subagent_cache(&mut spec, recipe, |name| {
+            (Some(name) == exported).then(|| "1".into())
+        });
+        spec.environment.remove(SUBAGENT_CACHE_ENV)
+    };
+    let lifetime = |recipe: &crate::model::LaunchRecipe| lifetime_with(recipe, None);
+    assert_eq!(lifetime(&chat).as_deref(), Some("1h"));
+
+    // The chat doesn't receive these, but they are still the person's choice.
+    for name in ["ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"] {
+        assert_eq!(lifetime_with(&chat, Some(name)), None, "{name}");
+    }
+    // Anything else it doesn't receive has no say in what it runs with.
+    assert_eq!(
+        lifetime_with(&chat, Some("ANTHROPIC_BASE_URL")).as_deref(),
+        Some("1h")
+    );
+
+    let mut chosen = chat.clone();
+    chosen
+        .environment
+        .insert(SUBAGENT_CACHE_ENV.into(), "5m".into());
+    assert_eq!(lifetime(&chosen).as_deref(), Some("5m"));
+    // Withheld, so the environment alone no longer shows a choice.
+    chosen.unset_environment.insert(SUBAGENT_CACHE_ENV.into());
+    assert_eq!(lifetime(&chosen), None);
+
+    let mut settled = chat;
+    settled.arguments = vec![r#"--settings={"subagentPromptCacheTtl":"5m"}"#.into()];
+    assert_eq!(lifetime(&settled), None);
+}
+
+#[test]
 fn attribution_launch_scans_exact_native_option_values() {
     let directory = tempfile::tempdir().unwrap();
     let launch = Launch {

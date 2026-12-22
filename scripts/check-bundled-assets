@@ -5,9 +5,9 @@ cagents installs some assets, such as its skill, into provider homes, and
 upgrades an installed copy in place only when it matches a revision it once
 bundled. Each asset therefore keeps an append-only list of the SHA-256 of
 every revision it shipped, the last being the current file. A Rust test
-enforces this, but GitHub CI compiles no Rust, so an edit to the asset that
-forgot its hash (#5797, #5823) reached main unnoticed. This check reads the
-same list without compiling.
+enforces this too, but when GitHub CI compiled no Rust an edit to the asset
+that forgot its hash (#5797, #5823) reached main unnoticed. This check reads
+the same list without compiling.
 """
 
 import argparse

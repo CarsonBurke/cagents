@@ -4167,6 +4167,39 @@ fn turned_off_providers_merge_per_key_and_keep_unknown_ones() {
 }
 
 #[test]
+fn usage_history_choices_merge_per_provider_and_start_unchosen() {
+    use crate::agent::Provider;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    // A file from before the setting names no choice.
+    let mut legacy = toml::Value::try_from(AppSettings::default()).unwrap();
+    legacy.as_table_mut().unwrap().remove("usage_history");
+    let base: AppSettings = legacy.try_into().unwrap();
+    assert_eq!(base.usage_history_shown(Provider::Claude), None);
+    save(&path, &base).unwrap();
+
+    // Two windows each choose for a different provider from the same base.
+    let mut claude = base.clone();
+    claude.set_usage_history_shown(Provider::Claude, Some(false));
+    save_merged(&path, &base, &claude).unwrap();
+    let mut codex = base.clone();
+    codex.set_usage_history_shown(Provider::Codex, Some(true));
+    save_merged(&path, &base, &codex).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), Some(false));
+    assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
+    assert_eq!(saved.usage_history_shown(Provider::Antigravity), None);
+
+    // Taking one back leaves the other.
+    let mut unchosen = saved.clone();
+    unchosen.set_usage_history_shown(Provider::Claude, None);
+    save_merged(&path, &saved, &unchosen).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), None);
+    assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
+}
+
+#[test]
 fn chosen_permission_modes_survive_a_save_and_merge_per_provider() {
     use crate::agent::Provider;
     let directory = tempfile::tempdir().unwrap();

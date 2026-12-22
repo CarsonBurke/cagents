@@ -343,7 +343,7 @@ impl History {
             }
             // A manual compaction's output repeats the summary shown above it.
             let queued_peer = top_level && has_queued_peer_delivery(&value);
-            let queued_reader = top_level && has_queued_reader_message(&value);
+            let queued_reader = top_level && crate::agent::claude::queued_prompt(&value).is_some();
             let queued_notice = top_level
                 && value["type"] == "attachment"
                 && (recorded_notice || queued_peer || queued_reader);

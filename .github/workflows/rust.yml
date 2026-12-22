@@ -1,0 +1,143 @@
+name: Rust
+
+# Builds, lints and tests the Rust lanes scripts/rust-ci covers. The other
+# lanes, and every measurement, still run on the build host.
+on:
+  pull_request:
+  # A merge train tests its union, which is no pull request, by pushing it to a
+  # merge-train/ branch and dispatching this there. Only someone who can write
+  # to the repository can do either.
+  workflow_dispatch:
+    inputs:
+      lanes:
+        description: The lanes to run, separated by commas
+        required: true
+        type: string
+      sha:
+        description: The commit to test, which must be the branch's own
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push supersedes a pull request's run. A dispatched run waits for,
+  # and replaces, no other.
+  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  RUSTUP_AUTO_INSTALL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+# Every job checks out the event's own commit: for a pull request, its merge
+# result. Nothing here has a secret, or writes a cache. Each lane is one job
+# that decides for itself whether it has to run, since a job to plan them and
+# another to sum them up would each wait for a runner of their own.
+jobs:
+  lane:
+    name: Rust ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [cli, editor]
+    # At most five jobs of a lane run at once over all pull requests, and the
+    # rest queue: releases, Pages and the script contracts share the runners.
+    # Consecutive runs take consecutive places, by their number's last digit.
+    # A merge train's union, which several pull requests wait for, queues
+    # behind none of them.
+    concurrency:
+      group: >-
+        rust-${{ matrix.lane }}-${{
+        github.event_name == 'workflow_dispatch' && github.run_id ||
+        (endsWith(github.run_number, '0') || endsWith(github.run_number, '5')) && 'a' ||
+        (endsWith(github.run_number, '1') || endsWith(github.run_number, '6')) && 'b' ||
+        (endsWith(github.run_number, '2') || endsWith(github.run_number, '7')) && 'c' ||
+        (endsWith(github.run_number, '3') || endsWith(github.run_number, '8')) && 'd' || 'e' }}
+      queue: max
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # When the lane has nothing to test, every later step is skipped and the
+      # job passes. A plan that fails, or answers anything else, fails the job.
+      - name: Decide whether the lane has to run
+        id: plan
+        env:
+          LANES: ${{ inputs.lanes }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          needed=$(python3 -I -B scripts/rust-ci plan ${{ matrix.lane }} --event "$GITHUB_EVENT_NAME" --lanes "$LANES" --sha "$SHA")
+          printf 'commit=%s needed=%s\n' "$(git rev-parse HEAD)" "$needed"
+          case $needed in true|false) ;; *) exit 1 ;; esac
+          printf 'needed=%s\n' "$needed" >> "$GITHUB_OUTPUT"
+
+      - name: Choose where the logs go
+        if: steps.plan.outputs.needed == 'true'
+        run: printf 'RUST_CI_OUT=%s\n' "$RUNNER_TEMP/rust-ci" >> "$GITHUB_ENV"
+
+      - name: Install native build and test dependencies
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --yes --no-install-recommends \
+            bubblewrap libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
+            libgbm-dev libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev xdg-utils
+
+      - name: Install the pinned toolchain
+        if: steps.plan.outputs.needed == 'true'
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      # The tests start services under a user manager, and sandbox processes in
+      # user namespaces, which Ubuntu otherwise refuses to unconfined programs.
+      - name: Start a user session for the tests
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          runtime=/run/user/$(id -u)
+          for _ in $(seq 40); do [ -S "$runtime/bus" ] && break; sleep 0.5; done
+          test -S "$runtime/bus"
+          sudo install -d -m 755 -o "$USER" /var/tmp/ct
+          install -d -m 700 /var/tmp/ct/t
+          printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+
+      - name: Download crates
+        if: steps.plan.outputs.needed == 'true'
+        run: cargo fetch --locked
+
+      - name: Build and lint
+        if: steps.plan.outputs.needed == 'true'
+        run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
+
+      - name: Test
+        if: steps.plan.outputs.needed == 'true'
+        run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
+
+      - name: Record the verdict
+        if: always() && steps.plan.outputs.needed == 'true'
+        run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }}
+
+      # Losing the logs is not a reason to fail a lane that passed.
+      - name: Keep the verdict and logs
+        if: always() && steps.plan.outputs.needed == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rust-ci/
+          retention-days: 3
+
+      - name: Verify the source remains unchanged
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code

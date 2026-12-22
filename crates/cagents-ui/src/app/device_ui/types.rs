@@ -132,6 +132,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::AmendChanged { .. }
         | SidebarAction::Commit { .. }
         | SidebarAction::Push { .. }
+        | SidebarAction::CancelMutation { .. }
+        | SidebarAction::ToggleGitOutput { .. }
+        | SidebarAction::CopyGitOutput { .. }
         | SidebarAction::OpenPublish { .. }
         | SidebarAction::PublishRemoteChanged { .. }
         | SidebarAction::PublishBranchChanged { .. }

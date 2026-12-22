@@ -1984,7 +1984,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
 }
 
 /// A heading folds its accounts away, and shows their history above
-/// them on request.
+/// them once there is some or on request.
 #[test]
 fn a_heading_folds_its_accounts_and_shows_their_history() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -2034,7 +2034,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         let state = &app.account_ui;
         state.name(state.account(&id).unwrap(), false)
     };
-    // History is shown on request, not by default.
+    // With no history to show, it takes no room until asked for.
     let shown = texts(&app, 1_400.0);
     assert!(!shown.contains(&unavailable), "{shown:?}");
     assert!(shown.contains(&account_name(&app)), "{shown:?}");
@@ -2074,6 +2074,10 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
             "width {width}: {shown:?}"
         );
     }
+    assert_eq!(
+        app.settings.usage_history_shown(Provider::Claude),
+        Some(true)
+    );
     // Folded, the heading stays and its accounts go.
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     let folded = texts(&app, 1_400.0);
@@ -2085,4 +2089,112 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     assert!(!folded.contains(&unavailable), "{folded:?}");
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
+    // Putting an empty history away is no choice to hide what comes later.
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(!texts(&app, 1_400.0).contains(&unavailable));
+    assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
+}
+
+/// A provider with usage history shows it without being asked, even when
+/// none of it falls in the chart's range, until the person hides it: a choice
+/// kept in the settings, for that provider alone.
+#[test]
+fn usage_history_shows_by_default_until_hidden() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut other = crate::app::tests::context_inspector_test_app(false);
+    for app in [&mut app, &mut other] {
+        app.settings_path = Some(path.clone());
+        app.settings_write_blocked = false;
+    }
+    // One cagents added stays listed while its CLI is missing.
+    app.account_ui.add_managed_fixture(Provider::Claude, 8802);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.4,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let inputs = [Provider::Claude, Provider::Codex]
+        .map(|provider| forecast::Input {
+            id: Account::system(provider).id(),
+            name: provider.label().into(),
+            cache_key: None,
+            account: Account::system(provider),
+            snapshot: Some(snapshot.clone()),
+            listed: true,
+            enabled: true,
+            signed_in: true,
+        })
+        .into();
+    let mut forecasts = forecast::compute_from_remote_result(
+        inputs,
+        Ok(Some(Default::default())),
+        &forecast::Forecasts::default(),
+        now,
+        forecast::ChartRange::ThreeDays,
+    );
+    for forecast in forecasts.providers.values_mut() {
+        forecast.chart = None;
+        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+    }
+    app.account_ui.forecasts = Arc::new(forecasts);
+    let shows = |app: &Cagents, provider| {
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+            .iter()
+            .any(|text| text.contains("No readings in the last"))
+    };
+    assert!(shows(&app, Provider::Claude));
+    assert!(shows(&app, Provider::Codex));
+
+    let control = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        accessible(
+            group(app, Provider::Claude, &layout, None),
+            iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0),
+        )
+        .iter()
+        .any(|(name, _, _)| *name == format!("{} usage history", Provider::Claude.label()))
+    };
+    // The control is there exactly where there is history in view to hide:
+    // not under a folded heading, nor for a CLI that went missing.
+    assert!(control(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    assert!(!control(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    app.account_ui.installed.insert(Provider::Claude, false);
+    assert!(!control(&app));
+    assert!(!shows(&app, Provider::Claude));
+    app.account_ui.installed.insert(Provider::Claude, true);
+
+    let task = app.update(Message::AccountUi(Action::History(Provider::Claude)));
+    crate::app::tests::settle_settings_task(&mut app, task);
+    let saved = crate::settings::load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), Some(false));
+    // Another open window takes the choice, and its own saves keep it.
+    drop(other.update(Message::SharedPreferencesObserved {
+        generation: other.settings_persistence.ack_generation,
+        settings: Box::new(saved),
+    }));
+    for settings in [&other.settings, &*other.settings_persistence.base] {
+        assert_eq!(settings.usage_history_shown(Provider::Claude), Some(false));
+    }
+    assert!(!shows(&app, Provider::Claude));
+    assert!(shows(&app, Provider::Codex));
+    assert_eq!(
+        app.settings.usage_history_shown(Provider::Claude),
+        Some(false)
+    );
+    assert_eq!(app.settings.usage_history_shown(Provider::Codex), None);
+
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(shows(&app, Provider::Claude));
 }

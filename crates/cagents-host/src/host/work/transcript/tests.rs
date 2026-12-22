@@ -114,6 +114,23 @@ fn claude_edits_point_at_their_directory_s_branch() {
 }
 
 #[test]
+fn a_message_steered_into_a_claude_turn_mentions_what_it_names() {
+    let queued = |origin: &str, text: &str| {
+        json!({"type": "attachment", "attachment": {"type": "queued_command",
+            "commandMode": "prompt", "origin": {"kind": origin}, "prompt": text}})
+    };
+    let found = read(
+        Format::Claude,
+        false,
+        &[
+            queued("human", "Look at #6 too"),
+            queued("coordinator", "Internal note about #7"),
+        ],
+    );
+    assert_eq!(found, vec![(bare(6, &[]), Relation::Mentioned, false)]);
+}
+
+#[test]
 fn harness_text_and_reads_are_not_mentions() {
     let found = read(
         Format::Claude,

@@ -78,6 +78,21 @@
             android:exported="false"
             android:noHistory="true"
             android:theme="@android:style/Theme.NoDisplay" />
+        <!-- Give a notification's answer: the receiver from the shade, the
+             activity where the person may have to be asked for first, with
+             nothing of its own to show. Not exported, so no other app can
+             answer an agent. In a task of its own, it leaves the person
+             where they were. -->
+        <receiver
+            android:name=".push.AnswerReceiver"
+            android:exported="false" />
+        <activity
+            android:name=".push.AnswerActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Cagents.Over" />
         <!-- Hears that the person swiped an agent's notification or their
              bundle away. Not exported: only the app's own notifications
              reach it. -->
