@@ -1807,8 +1807,8 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     }
     let (glyph, detail) = timing.mark();
     let detail = ends.reason.unwrap_or(Cow::Borrowed(detail));
-    // The controls take the place of the words on when it goes, for a screen
-    // reader too, so the glyph says them.
+    // The controls take the place of the words on when it goes and of the
+    // files' count, for a screen reader too, so the glyph says them.
     let said: Cow<'_, str> = match &ends.status {
         Some(status) => format!("{status}. {detail}").into(),
         None => detail.clone(),
@@ -1816,6 +1816,17 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     let said = match ends.place {
         Some(place) => format!("{place}. {said}").into(),
         None => said,
+    };
+    // A message of files alone is titled by them.
+    let marks_files = !attachments.is_empty() && !text.is_empty();
+    let said = if marks_files {
+        let count = attachments.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        // Some of the reasons are whole sentences.
+        let said = said.trim_end_matches('.');
+        format!("{said}. With {count} {noun}: {files}").into()
+    } else {
+        said
     };
     let glyph: Element<'_, Message> = match (ends.place, glyph) {
         (Some(place), Some(_)) => design::caption(place.to_string()).into(),
@@ -1828,7 +1839,7 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     let lead = crate::interaction::tooltip(crate::ui_controls::labelled(glyph, said), detail);
     debug_assert!(text.len() <= QUEUE_PREVIEW_BYTES);
     let mut marks: Vec<Element<'_, Message>> = Vec::new();
-    if !attachments.is_empty() && !text.is_empty() {
+    if marks_files {
         marks.push(crate::interaction::tooltip(
             widget::row::with_children(vec![
                 crate::ui_controls::passive_icon(Icon::Attachment, design::COMPACT_ICON_SIZE),
