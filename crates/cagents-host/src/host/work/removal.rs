@@ -91,18 +91,11 @@ impl Handle {
                 // and holds off a daemon upgrade or shutdown until Git is done.
                 reservation.read_undisturbed(|| {
                     let save = keep == Keep::Snapshot;
-                    snapshot = confirm_content(
-                        request,
-                        &removal.token,
-                        save,
-                        snapshot.take(),
-                        cancellation,
-                    )
-                    .map_err(|error| match error {
-                        ContentError::Changed => CHANGED.into(),
-                        error => error.to_string(),
-                    })?;
-                    Ok(())
+                    confirm_content(request, &removal.token, save, &mut snapshot, cancellation)
+                        .map_err(|error| match error {
+                            ContentError::Changed => CHANGED.into(),
+                            error => error.to_string(),
+                        })
                 })
             },
             true,
@@ -270,23 +263,24 @@ impl Handle {
 }
 
 /// Confirms under the removal's locks that the worktree still matches
-/// `token`, saving its unsaved content as it does when `save` asks, unless
-/// this removal already `taken` it: a snapshot holds what `token` binds.
+/// `token`, saving its unsaved content in `taken` as it does when `save` asks,
+/// unless this removal already has: a snapshot holds what `token` binds.
 fn confirm_content(
     request: &worktree_content::Request,
     token: &str,
     save: bool,
-    taken: Option<worktree_content::Snapshot>,
+    taken: &mut Option<worktree_content::Snapshot>,
     cancellation: &CancellationToken,
-) -> Result<Option<worktree_content::Snapshot>, ContentError> {
+) -> Result<(), ContentError> {
     if save && taken.is_none() {
-        return analysis::snapshot(request, token, cancellation).map(Some);
+        *taken = Some(analysis::snapshot(request, token, cancellation)?);
+        return Ok(());
     }
     let inspection = analysis::inspect_again(request, taken.as_ref(), cancellation)?;
     if inspection.token.as_deref() != Some(token) {
         return Err(ContentError::Changed);
     }
-    Ok(taken)
+    Ok(())
 }
 
 fn compact_removed_view(host: &SharedHost, repository: &Path, path: &Path) -> Result<(), String> {

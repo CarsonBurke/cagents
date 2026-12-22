@@ -378,10 +378,11 @@ impl Reservation {
 
     /// Runs `read`, which reads what the worktree holds, again for as long as
     /// a process is found there right after it: what that process wrote may
-    /// not have been read. One gone by then is not seen. For a deletion a person confirmed in a window.
-    /// `windows` hold only the directories they show open, which ends with
-    /// the deletion. Sessions just closed and a window's own Git reads get a
-    /// while to leave.
+    /// not have been read. One gone by then is not seen.
+    ///
+    /// For a deletion a person confirmed in a window: `windows` hold only the
+    /// directories they show open, which ends with the deletion. Sessions just
+    /// closed and a window's own Git reads get a while to leave.
     pub(super) fn read_undisturbed_beside(
         &self,
         windows: &[crate::instance::VerifiedWindow],

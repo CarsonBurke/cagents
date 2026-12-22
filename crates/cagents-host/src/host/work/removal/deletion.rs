@@ -416,10 +416,17 @@ pub(in crate::host) fn delete(
     let worktree = match removed {
         Ok(worktree) => worktree,
         Err(_) if content_changed => {
-            return Ok(changed(if sessions.is_empty() {
+            let reason = if sessions.is_empty() {
                 CONTENT_CHANGED
             } else {
                 CLOSED_THEN_CHANGED
+            };
+            return Ok(changed(&match &snapshot {
+                Some(snapshot) => format!(
+                    "{reason} What it held before is saved in {}.",
+                    snapshot.refname
+                ),
+                None => reason.into(),
             }));
         }
         Err(error) => {
