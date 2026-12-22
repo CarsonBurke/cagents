@@ -77,38 +77,17 @@ const PORTAL: &str = "org.freedesktop.portal.Desktop";
 async fn show_validated_file_in_file_manager(
     file: &std::fs::File,
 ) -> Result<Handoff, cagents::transcript_location::Unavailable> {
-    use cosmic::iced::futures::StreamExt;
-
-    let handed = async {
-        let connection = zbus::Connection::session().await?;
-        let mut owners = zbus::fdo::DBusProxy::new(&connection)
-            .await?
-            .receive_name_owner_changed_with_args(&[(0, PORTAL)])
-            .await?;
-        let portal_left = async move {
-            while let Some(change) = owners.next().await {
-                if change.args().is_ok_and(|args| args.new_owner().is_none()) {
-                    return;
-                }
-            }
-        };
-        hand_to_portal(&connection, file, portal_left).await
-    };
-    handed
+    hand_to_portal(file)
         .await
         .map_err(|_| cagents::transcript_location::Unavailable::DesktopUnavailable)
 }
 
-/// Asks the portal on `connection` to show the folder of `file`. It replies
-/// to the call once it has taken the request, and signals its outcome later.
-/// `ashpd` waits for both together, which can't tell a chooser left open from
-/// a portal that never answered.
+/// Asks the portal to show the folder of `file`. It replies to the call once
+/// it has taken the request, and signals its outcome later. `ashpd` waits for
+/// both together, which can't tell a chooser left open from a portal that
+/// never answered.
 #[cfg(target_os = "linux")]
-async fn hand_to_portal(
-    connection: &zbus::Connection,
-    file: &std::fs::File,
-    portal_left: impl Future<Output = ()> + Send + 'static,
-) -> zbus::Result<Handoff> {
+async fn hand_to_portal(file: &std::fs::File) -> zbus::Result<Handoff> {
     use std::collections::HashMap;
 
     use cagents::transcript_location::Unavailable;
@@ -116,16 +95,17 @@ async fn hand_to_portal(
     use zbus::zvariant::{Fd, OwnedObjectPath, OwnedValue, Value};
 
     const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+    let connection = zbus::Connection::session().await?;
+    let sender = connection
+        .unique_name()
+        .ok_or_else(|| zbus::Error::Failure("the session bus gave no name".into()))?
+        .trim_start_matches(':')
+        .replace('.', "_");
     let token = format!("cagents_{}", uuid::Uuid::new_v4().simple());
-    // Only a private connection, as in a test, has no name of its own.
-    let sender = connection.unique_name().map_or_else(
-        || "client".to_owned(),
-        |name| name.trim_start_matches(':').replace('.', "_"),
-    );
     // The outcome can follow the reply at once, so listen for it first, at the
     // path the portal derives from this connection and token.
     let mut outcomes = zbus::Proxy::new(
-        connection,
+        &connection,
         PORTAL,
         format!("{DESKTOP}/request/{sender}/{token}"),
         "org.freedesktop.portal.Request",
@@ -133,9 +113,13 @@ async fn hand_to_portal(
     .await?
     .receive_signal("Response")
     .await?;
+    let mut owners = zbus::fdo::DBusProxy::new(&connection)
+        .await?
+        .receive_name_owner_changed_with_args(&[(0, PORTAL)])
+        .await?;
     let options = HashMap::from([("handle_token", Value::from(token))]);
     zbus::Proxy::new(
-        connection,
+        &connection,
         PORTAL,
         DESKTOP,
         "org.freedesktop.portal.OpenURI",
@@ -143,6 +127,16 @@ async fn hand_to_portal(
     .await?
     .call::<_, _, OwnedObjectPath>("OpenDirectory", &("", Fd::from(file), options))
     .await?;
+    // Requests go with the process that took them, even when another takes
+    // its name. The call itself may have started the portal, which had no
+    // owner before that.
+    let portal_left = async move {
+        while let Some(change) = owners.next().await {
+            if change.args().is_ok_and(|args| args.old_owner().is_some()) {
+                return;
+            }
+        }
+    };
     Ok(Handoff(Box::pin(async move {
         let outcome = tokio::select! {
             biased;
@@ -779,120 +773,138 @@ async fn run_opener(mut opener: tokio::process::Command) -> Result<(), OpenFailu
 mod tests {
     use super::*;
 
-    /// Stands in for the portal at the other end of a private connection: it
-    /// takes one folder, then waits to be told what became of it.
+    /// Stands in for the desktop portal. It takes a folder and leaves its
+    /// chooser open, saying which request that is.
     #[cfg(target_os = "linux")]
-    async fn portal() -> (zbus::Connection, tokio::task::JoinHandle<PortalRequest>) {
-        use cosmic::iced::futures::StreamExt;
-
-        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
-        let guid = zbus::Guid::generate();
-        let (client, server) = tokio::join!(
-            zbus::connection::Builder::unix_stream(ours).p2p().build(),
-            zbus::connection::Builder::unix_stream(theirs)
-                .server(guid)
-                .unwrap()
-                .p2p()
-                .build(),
-        );
-        let server = server.unwrap();
-        let mut calls = zbus::MessageStream::from(&server);
-        let taken = tokio::spawn(async move {
-            while let Some(Ok(call)) = calls.next().await {
-                let header = call.header();
-                if header.member().map(|member| member.as_str()) != Some("OpenDirectory") {
-                    continue;
-                }
-                let body = call.body();
-                let (_, _, options): (
-                    String,
-                    zbus::zvariant::OwnedFd,
-                    std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-                ) = body.deserialize().unwrap();
-                let token = String::try_from(options["handle_token"].clone()).unwrap();
-                let path = zbus::zvariant::OwnedObjectPath::try_from(format!(
-                    "/org/freedesktop/portal/desktop/request/client/{token}"
-                ))
-                .unwrap();
-                server.reply(&header, &path).await.unwrap();
-                return PortalRequest { server, path };
-            }
-            panic!("the portal was never asked to open the folder");
-        });
-        (client.unwrap(), taken)
+    struct Portal {
+        taken: tokio::sync::mpsc::UnboundedSender<(u64, zbus::zvariant::OwnedObjectPath)>,
     }
 
     #[cfg(target_os = "linux")]
-    struct PortalRequest {
-        server: zbus::Connection,
-        path: zbus::zvariant::OwnedObjectPath,
-    }
+    #[zbus::interface(name = "org.freedesktop.portal.OpenURI", crate = "ashpd::zbus")]
+    impl Portal {
+        async fn open_directory(
+            &self,
+            _parent: &str,
+            file: zbus::zvariant::OwnedFd,
+            options: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+        ) -> zbus::zvariant::OwnedObjectPath {
+            use std::os::unix::fs::MetadataExt;
 
-    #[cfg(target_os = "linux")]
-    impl PortalRequest {
-        async fn answer(&self, code: u32) {
-            let results = std::collections::HashMap::<String, zbus::zvariant::OwnedValue>::new();
-            self.server
-                .emit_signal(
-                    None::<&str>,
-                    &self.path,
-                    "org.freedesktop.portal.Request",
-                    "Response",
-                    &(code, results),
-                )
-                .await
+            let file = std::fs::File::from(std::os::fd::OwnedFd::from(file));
+            let sender = header.sender().unwrap().trim_start_matches(':');
+            let token = <&str>::try_from(&options["handle_token"]).unwrap();
+            let request = zbus::zvariant::OwnedObjectPath::try_from(format!(
+                "/org/freedesktop/portal/desktop/request/{}/{token}",
+                sender.replace('.', "_"),
+            ))
+            .unwrap();
+            self.taken
+                .send((file.metadata().unwrap().ino(), request.clone()))
                 .unwrap();
+            request
         }
+    }
+
+    /// Runs `body` on a session bus of its own, with a portal on it and what
+    /// that takes.
+    #[cfg(target_os = "linux")]
+    fn with_portal<Body: Future<Output = ()>>(
+        case: &str,
+        body: impl FnOnce(
+            zbus::Connection,
+            tokio::sync::mpsc::UnboundedReceiver<(u64, zbus::zvariant::OwnedObjectPath)>,
+        ) -> Body,
+    ) {
+        let case = format!("{}::{case}", module_path!());
+        if cagents::test_fixture::private_session_bus_case(&case, &[]) {
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (taken, requests) = tokio::sync::mpsc::unbounded_channel();
+                let portal = zbus::connection::Builder::session()
+                    .unwrap()
+                    .name(PORTAL)
+                    .unwrap()
+                    .serve_at("/org/freedesktop/portal/desktop", Portal { taken })
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                body(portal, requests).await;
+            });
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn is_settled(settled: &mut (impl Future + Unpin)) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(50), settled)
+            .await
+            .is_ok()
     }
 
     /// The folder is handed over while its chooser is still open, however long
     /// that stays so, and only a chooser that failed is a failure.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_folder_is_handed_over_before_its_chooser_is_answered() {
+    #[test]
+    fn a_folder_is_handed_over_before_its_chooser_is_answered() {
         use cagents::transcript_location::Unavailable;
+        use std::os::unix::fs::MetadataExt;
 
-        for (code, outcome) in [
-            (0, Ok(())),
-            (1, Ok(())),
-            (2, Err(Unavailable::DesktopUnavailable)),
-        ] {
-            let (client, taken) = portal().await;
-            let file = tempfile::tempfile().unwrap();
-            let handoff = hand_to_portal(&client, &file, std::future::pending())
-                .await
-                .unwrap();
-            let request = taken.await.unwrap();
-            let mut settled = Box::pin(handoff.settled());
-            assert!(
-                std::future::poll_fn(|context| std::task::Poll::Ready(
-                    settled.as_mut().poll(context).is_pending()
-                ))
-                .await,
-                "nobody has answered the chooser"
-            );
-            request.answer(code).await;
-            assert_eq!(settled.await, outcome, "the portal answered {code}");
-        }
+        with_portal(
+            "a_folder_is_handed_over_before_its_chooser_is_answered",
+            async |portal, mut requests| {
+                for (code, outcome) in [
+                    (0_u32, Ok(())),
+                    (1, Ok(())),
+                    (2, Err(Unavailable::DesktopUnavailable)),
+                ] {
+                    let file = tempfile::tempfile().unwrap();
+                    let handoff = show_validated_file_in_file_manager(&file).await.unwrap();
+                    let (taken, request) = requests.recv().await.unwrap();
+                    assert_eq!(taken, file.metadata().unwrap().ino());
+                    let mut settled = Box::pin(handoff.settled());
+                    assert!(!is_settled(&mut settled).await, "nobody has answered");
+                    let results = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
+                    portal
+                        .emit_signal(
+                            None::<&str>,
+                            &request,
+                            "org.freedesktop.portal.Request",
+                            "Response",
+                            &(code, results),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(settled.await, outcome, "the portal answered {code}");
+                }
+            },
+        );
     }
 
-    /// A portal that goes away after taking the folder never answers.
+    /// A portal that goes away after taking the folder never answers, and
+    /// neither does the one that takes its place.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_portal_that_leaves_ends_the_wait() {
-        let (client, taken) = portal().await;
-        let file = tempfile::tempfile().unwrap();
-        let (leave, left) = tokio::sync::oneshot::channel::<()>();
-        let handoff = hand_to_portal(&client, &file, async move {
-            let _ = left.await;
-        })
-        .await
-        .unwrap();
-        let _request = taken.await.unwrap();
-        leave.send(()).unwrap();
-        assert_eq!(
-            handoff.settled().await,
-            Err(cagents::transcript_location::Unavailable::DesktopUnavailable)
+    #[test]
+    fn a_portal_that_leaves_ends_the_wait() {
+        with_portal(
+            "a_portal_that_leaves_ends_the_wait",
+            async |portal, mut requests| {
+                let file = tempfile::tempfile().unwrap();
+                let handoff = show_validated_file_in_file_manager(&file).await.unwrap();
+                requests.recv().await.unwrap();
+                let mut settled = Box::pin(handoff.settled());
+                assert!(!is_settled(&mut settled).await, "nobody has answered");
+                portal.close().await.unwrap();
+                let unavailable = cagents::transcript_location::Unavailable::DesktopUnavailable;
+                assert_eq!(settled.await, Err(unavailable));
+                // With no portal left, the folder isn't taken at all.
+                assert!(show_validated_file_in_file_manager(&file).await.is_err());
+            },
         );
     }
 

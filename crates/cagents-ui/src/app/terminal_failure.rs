@@ -1542,7 +1542,10 @@ impl Cagents {
             Action::RevealFailed(card, error) => {
                 // The folder was handed over, so the action is already usable
                 // again and the transcript still there.
-                if self.card_state(card).is_some() {
+                if self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+                {
                     self.status = Some(TransientNotice::warning(error.to_string()));
                 }
                 Task::none()
