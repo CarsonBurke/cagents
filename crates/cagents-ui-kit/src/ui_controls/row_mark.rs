@@ -2,9 +2,10 @@
 //!
 //! At rest a row shows what it is: a branch, a pull request, a project's
 //! picture. The checkbox's [`tile`] takes that place while the pointer is over
-//! the row, while the keyboard is on the mark, and for as long as the row is
-//! checked, so a long list isn't a column of empty boxes, and nothing moves
-//! as they come and go. Assistive technology always finds a checkbox there.
+//! the row, while the keyboard is on the mark, and for as long as the row, or
+//! some of its group, is checked. So a long list isn't a column of empty
+//! boxes, and nothing moves as they come and go. Assistive technology always
+//! finds a checkbox there.
 //!
 //! What a press has to hit is not the tile but the row's leading edge, from
 //! its top to its bottom. Held, the press goes on down the list and reaches
@@ -147,9 +148,7 @@ impl<Message> RowMark<'_, Message> {
         let access = self.access();
         let over = access == Access::Ready && cursor.is_over(bounds);
         let hovered = access == Access::Ready && self.region.as_ref().is_some_and(Region::hovered);
-        // A group partly selected keeps its picture, which says which group
-        // it is while its count says how much of it is selected.
-        let checked = self.state == CheckState::Checked;
+        let checked = self.state != CheckState::Unchecked;
         (over || hovered || checked || state.focus.held()).then_some(Look {
             state: self.state,
             access,
