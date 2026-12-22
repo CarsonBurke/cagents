@@ -138,7 +138,7 @@ def source_key(arguments, slot, dep_info):
             value = next(given, "")
         name = value.removeprefix("-C").removeprefix("--extern=")
         if (word.startswith("-L") or name.startswith("incremental=")
-                or word.startswith("--remap-path-prefix=")):
+                or word.startswith(("--remap-path-prefix=", "-Zthreads="))):
             continue
         if word.startswith("--extern"):
             value = name.partition("=")[0]

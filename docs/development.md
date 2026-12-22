@@ -1531,8 +1531,8 @@ build that took over the place in line of its checkout's earlier one; its
 
 For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
 `cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry
-`phases`; a hold's are the sums over its commands. `lanes` names the
-isolated graphs they built. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
+`phases`. A hold's times are the sums over its commands, and its `status` is
+the last one's. `lanes` names the isolated graphs they built. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
 covers host preparation before the command, including the wait for a slot
 trim. `share_wait_ms` is memory admission after the lease and is independent
 of the own-slot wait in `leases.log`. `conditional_shares` counts extra shares

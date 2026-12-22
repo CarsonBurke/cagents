@@ -58,7 +58,10 @@ def completed_cohort(rows):
         "build": durations(phases, lambda row: row.get("build_ms"), 1000),
         "preferred_routes": sum(row.get("preferred_route") is True for row in rows),
         "exact_foreign_routes": sum(row.get("warm_route") is True for row in rows),
-        "confirmed_fresh_by_probe": sum(row.get("probe_fresh") is True for row in phases),
+        # One of a hold's builds being fresh doesn't make the hold so.
+        "confirmed_fresh_by_probe": sum(
+            row["phases"].get("probe_fresh") is True for row in rows
+            if isinstance(row.get("phases"), dict) and not str(row.get("kind")).startswith("hold")),
         "exact_foreign_routes_confirmed_fresh_by_probe": sum(
             row.get("warm_route") is True and isinstance(row.get("phases"), dict)
             and row["phases"].get("probe_fresh") is True for row in rows),

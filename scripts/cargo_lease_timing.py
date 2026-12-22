@@ -36,7 +36,7 @@ STORE_OUTCOMES = {"hit", "miss", "kept", "refused"}
 COMPILES = "compiles.jsonl"
 COMPILES_BYTES = 16 * 1024 * 1024
 LANE = "CAGENTS_BUILD_LANE"
-LANES = ("cli", "host", "ui")
+LANES = ("cli", "host", "ui", "cef")
 MODES = {"test", "lib", "bin", "build-script", "proc-macro"}
 POLL_SECONDS = 0.2
 POLL_NS = int(POLL_SECONDS * 1_000_000_000)
@@ -190,6 +190,7 @@ def summarize(path):
             blockers.add(values[0])
         elif event == "lane":
             lanes.add(values[0])
+            run.clear()  # Another command, whether or not the last one's tests ended.
         elif event in REPEATED:
             summary[event] = summary.get(event, 0) + values[0]
         elif event in BYTES:
@@ -221,7 +222,8 @@ def summarize(path):
 
 
 def lane(arguments):
-    """The lane a Cargo command builds, as scripts/cargo-gate tells it."""
+    """The lane a Cargo command builds, as scripts/cargo-gate tells it, and
+    apart from those the browser host, which the gate counts as `cli`."""
     found, selecting = "cli", False
     for argument in arguments:
         if argument == "--":
@@ -239,6 +241,8 @@ def lane(arguments):
             names = ""
         selecting = not selecting and argument in ("--features", "-F", "--bin", "--package", "-p")
         for name in re.split(r"[,\s]+", names):
+            if name == "cagents-browser":
+                return "cef"
             if name.rpartition("/")[2] == "ui" or name.startswith("cagents-ui"):
                 return "ui"
             if name.rpartition("/")[2] == "host" or name in (
@@ -259,7 +263,11 @@ def record_compile(slot, row):
         finally:
             os.close(fd)
         if os.stat(path).st_size >= COMPILES_BYTES:
-            os.replace(path, path.with_name(COMPILES + ".old"))
+            with open(path.with_name(COMPILES + ".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Another slot may just have done it.
+                if os.stat(path).st_size >= COMPILES_BYTES:
+                    os.replace(path, path.with_name(COMPILES + ".old"))
 
 
 def option(arguments, name):

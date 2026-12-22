@@ -88,11 +88,24 @@ class LeaseTiming(unittest.TestCase):
             timing.record(self.journal, "run_finished_ns", finished * 10**9)
         self.assertEqual(timing.summarize(self.journal),
                          {"version": 1, "sync_ms": 15, "run_ms": 7000, "lanes": ["cli", "host"]})
+        # Tests that were cancelled don't count until the next command ends.
+        for event, value in (("lane", "ui"), ("run_started_ns", 20 * 10**9), ("lane", "ui"),
+                             ("run_finished_ns", 90 * 10**9)):
+            timing.record(self.journal, event, value)
+        self.assertEqual(timing.summarize(self.journal)["run_ms"], 7000)
+
+    def test_a_full_record_takes_the_place_of_the_one_before_it(self):
+        with patch.object(timing, "COMPILES_BYTES", 40):
+            for unit in range(4):
+                timing.record_compile(self.slot / "slot-0", {"unit": unit, "text": "x" * 10})
+        self.assertEqual((self.slot / "compiles.jsonl.old").read_text().count("\n"), 2)
+        self.assertFalse((self.slot / "compiles.jsonl").exists())
 
     def test_a_commands_lane_is_what_the_gate_takes_it_for(self):
         for command, lane in (("test --locked --package cagents --features cagents/ui", "ui"),
                               ("clippy -p cagents-ui-kit", "ui"), ("check --all-features", "ui"),
                               ("build --features=cagents/host --bin cagentsd", "host"),
+                              ("clippy --package cagents-browser --features cef", "cef"),
                               ("test -pcagents-chat-host", "host"), ("test --package cagents-cli", "cli"),
                               ("test --package cagents -- --features ui", "cli")):
             self.assertEqual(timing.lane(command.split()), lane, command)
