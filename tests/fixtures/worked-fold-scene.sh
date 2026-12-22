@@ -155,8 +155,9 @@ steer() {
     evidence drive type "$1" >/dev/null
     evidence drive key ctrl+Return >/dev/null
     sleep 2
-    # Sent, the words are in the transcript and the composer is empty again.
-    if [ -z "$(find_text "$1")" ] || ! steering_composer >/dev/null; then
+    # Sent, the words wait above the composer for the turn's next step, and it
+    # is empty again. Reading them there can miss the first word's letters too.
+    if [ -z "$(find_text "${1#* }")" ] || ! steering_composer >/dev/null; then
         printf '%s\n' 'worked-fold-scene: the steer was not sent' >&2
         return 1
     fi
