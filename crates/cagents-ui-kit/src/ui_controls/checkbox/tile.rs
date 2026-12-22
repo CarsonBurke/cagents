@@ -333,6 +333,10 @@ mod tests {
 
     const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
     const PHASES: [f32; 5] = [0.0, 0.125, 0.4, 0.5, 0.875];
+    /// How many of a pixel's 255 levels rounding can turn, where a curve
+    /// covers part of it: one of the renderer's sixteen samples. An edge an
+    /// eighth of a pixel off is twice that.
+    const ROUNDING: u8 = 16;
 
     fn look(state: CheckState, pointer: Pointer) -> Look {
         Look {
@@ -386,7 +390,10 @@ mod tests {
             .chunks_exact(side as usize * 4)
             .map(|row| row.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect())
             .collect();
-        let mark = |pixel: &[u8; 3]| *pixel != GROUND;
+        let mark = |pixel: &[u8; 3]| {
+            let turned = pixel.iter().zip(GROUND).map(|(a, b)| a.abs_diff(b));
+            turned.max() > Some(ROUNDING)
+        };
         let drawn: Vec<_> = rows.iter().filter(|row| row.iter().any(mark)).collect();
         let first = |row: &&Vec<[u8; 3]>| row.iter().position(mark);
         let last = |row: &&Vec<[u8; 3]>| row.iter().rposition(mark);
@@ -476,10 +483,8 @@ mod tests {
                             (still.len(), still[0].len()),
                             "{look:?} of {side} at {scale}, scrolled {phase}"
                         );
-                        // Rounding, where a curve covers part of a pixel. An
-                        // edge an eighth of a pixel off is 32 levels.
                         assert!(
-                            apart <= Some(8),
+                            apart <= Some(ROUNDING),
                             "{look:?} of {side} at {scale}, scrolled {phase}: {apart:?}"
                         );
                     }
