@@ -226,7 +226,8 @@ their previous account.
 While the account of a Claude or Codex chat is exhausted or signed out, its
 next message moves it to another, unless that account was chosen for the chat
 or its project. A line above the composer says which account the chat started
-or continued on when that is not the one you would expect, and why. An agent's
+or continued on when that is not the one you would expect, and why. A clone of
+such a chat starts on an account with usage left too. An agent's
 conversation is a chat too, and naming an account at its launch chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
 account or it is on the provider's default. An agent's conversation that old
