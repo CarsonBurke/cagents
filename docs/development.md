@@ -3638,10 +3638,11 @@ scripts/native-evidence stop
   or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
   side already holds on the host instead of compiling. It takes only a
   finished browserless build of exactly SOURCE's commit, made without compiler
-  settings such as `RUSTFLAGS`, and refuses any other, so an integration of several changes is built once and each change
-  captured from it in a task of its own, with its own steps and fixture, up to
-  as many at once as there are native slots. Say in the PR that the After
-  images show that integration rather than the branch alone.
+  settings such as `RUSTFLAGS`, and refuses any other. An integration of
+  several changes is then built once and each change captured from it in a
+  task of its own, with its own steps and fixture, up to as many at once as
+  there are native slots. Say in the PR that the After images show that
+  integration rather than the branch alone.
 - **One tool.** Both sides run the `native-evidence` and synthetic provider of
   the checkout you run it from, copied to `.worktrees/cev-TASK-tool`, as a local
   run would. Each side has its own source checkout on the host, including

@@ -744,7 +744,7 @@ $locked_prelude"'
             producer=$HOME/.local/state/cev/$4/target-after
             held=$(sed -n 4p "$producer/evidence-source" 2>/dev/null) || held=
             if [ "$held" = "$2" ]; then
-                digest=$(sha256sum <"$producer/evidence-arguments" 2>/dev/null) || digest=none
+                digest=$(sha256sum 2>/dev/null <"$producer/evidence-arguments") || digest=none
                 echo "producer ${digest%% *} $producer/dev-runtime"
             else
                 echo "other ${held:-nothing}"
@@ -790,7 +790,7 @@ $locked_prelude"'
     esac
     # Another task's build is taken only if this one would have built the same:
     # its commit, from the same arguments, without compiler settings. A retry
-    # finds its own copy, even once the other task has moved on.
+    # uses its own copy, even once the other task has moved on.
     if [ -n "$from" ]; then
         expected=$(build_arguments "$source_checkout" "$source_commit" | sha256sum | cut -d' ' -f1)
         producer=$(sed -n "s/^producer $expected //p" <<<"$answer")
@@ -806,7 +806,9 @@ $locked_prelude"'
     # The host's side may already hold exactly this; its build then checks
     # that in full and compiles nothing, so neither does this one.
     if [ -n "$from" ]; then
-        [ -z "$producer" ] || options=(--executables "$producer")
+        # Its own copy is left alone, so a retry can't lose it to a change in
+        # the other task's build midway.
+        [ "$current" = "$expected" ] || options=(--executables "$producer")
     elif [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ] &&
         [ -n "$current" ] && [ "$current" = "$(build_record "$source_checkout" | sha256sum | cut -d' ' -f1)" ]; then
         printf 'the %s side on %s is already built from %s\n' "$side" "$host" "$source_commit"

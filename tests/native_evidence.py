@@ -4444,9 +4444,12 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(self.tool_calls()[-1], f"build after {built} --executables {held}")
         self.assertIn(f"after\t{checkout}\t{head}\t{head}", (self.task / "sources.tsv").read_text())
         # A retry uses this task's copy, whatever the other task holds by then.
-        shutil.rmtree(held.parent)
-        self.run_tool("build", "after", "HEAD", "--from", "train", cwd=checkout)
-        self.assertEqual(self.tool_calls()[-1], f"build after {built}")
+        for holding in (True, False):
+            with self.subTest(holding=holding):
+                if not holding:
+                    shutil.rmtree(held.parent)
+                self.run_tool("build", "after", "HEAD", "--from", "train", cwd=checkout)
+                self.assertEqual(self.tool_calls()[-1], f"build after {built}")
 
     def test_a_build_of_another_commit_is_not_taken(self) -> None:
         checkout = self.checkout("after", {"src.rs": "new\n"})
@@ -4472,9 +4475,17 @@ class RemoteEvidence(unittest.TestCase):
                 result = self.run_tool("build", "after", str(checkout), "--from", "train", check=False, extra=extra)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertIn(message, result.stderr)
-        # This task's own measured build is replaced by the plain one it asks for.
+        # Nor does this task's own measured build stand in for the plain one it
+        # asks for: that one replaces it, and without it nothing is built.
         self.run_tool("build", "after", str(checkout), extra=measured)
         shutil.rmtree(held.parent)
+        def builds() -> list[str]:
+            return [call for call in self.tool_calls() if call.startswith("build ")]
+        before = builds()
+        result = self.run_tool("build", "after", str(checkout), "--from", "train", check=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("train on buildhost holds nothing", result.stderr)
+        self.assertEqual(builds(), before)
         held = self.held_build("train", head)
         self.run_tool("build", "after", str(checkout), "--from", "train")
         self.assertTrue(self.tool_calls()[-1].endswith(f"--executables {held}"), self.tool_calls()[-1])
