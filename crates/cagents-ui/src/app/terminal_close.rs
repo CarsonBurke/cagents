@@ -251,6 +251,16 @@ fn exited_target_matches(intent: &CloseIntent, state: Option<&CardState>) -> boo
 }
 
 impl Cagents {
+    /// Where the open question takes the keyboard back.
+    pub(super) fn terminal_close_focus(&self) -> Option<widget::Id> {
+        let intent = self.terminal_close_state.intent.as_ref()?;
+        Some(
+            intent
+                .question()
+                .initial_focus_if(!intent.pending, cancel_id(), confirm_id()),
+        )
+    }
+
     /// Runs after every update, because not every way a close ends reports back:
     /// a retained chat's close can fail, or a pane can be refused at commit, with
     /// nothing left to tell the queue. Without this the workspace's only removal

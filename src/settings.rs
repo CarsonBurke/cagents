@@ -802,8 +802,8 @@ impl From<EditorSyntaxTheme> for SyntaxTheme {
 }
 
 /// A routine question the person may choose not to be asked again: its
-/// action is common and what it ends can be reopened. Questions about
-/// something that can't be undone are not listed, so they always ask.
+/// action is common, and it touches no files. Questions about losing work or
+/// files are not listed, so they always ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Confirmation {
     /// Closing a chat that may still be working; its conversation stays in
@@ -811,10 +811,22 @@ pub enum Confirmation {
     StopWorkingChat,
     /// Closing a terminal whose processes are still running.
     CloseActiveTerminal,
+    /// Deleting a channel, which closes its conversations and terminals.
+    DeleteChannel,
+    /// Removing a project from cagents; its files stay.
+    RemoveProject,
+    /// Deleting several channels, or removing several projects, at once.
+    DeleteSidebarSelection,
 }
 
 impl Confirmation {
-    pub const ALL: [Self; 2] = [Self::StopWorkingChat, Self::CloseActiveTerminal];
+    pub const ALL: [Self; 5] = [
+        Self::StopWorkingChat,
+        Self::CloseActiveTerminal,
+        Self::DeleteChannel,
+        Self::RemoveProject,
+        Self::DeleteSidebarSelection,
+    ];
 
     /// The question's stable name: its key under `[confirmations]`, and in
     /// widget ids. The terminal question is stored in the older top-level
@@ -824,6 +836,9 @@ impl Confirmation {
         match self {
             Self::StopWorkingChat => "stop_working_chat",
             Self::CloseActiveTerminal => "close_active_terminal",
+            Self::DeleteChannel => "delete_channel",
+            Self::RemoveProject => "remove_project",
+            Self::DeleteSidebarSelection => "delete_sidebar_selection",
         }
     }
 }
