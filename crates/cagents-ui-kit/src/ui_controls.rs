@@ -46,6 +46,8 @@ mod reserved;
 mod responsive;
 mod row_end;
 pub use row_end::{RowEnd, RowFill, row_end};
+mod row_mark;
+pub use row_mark::{MarkSweep, RowMark, SweptMarks, mark_sweep, row_mark};
 pub mod segmented;
 pub mod select;
 mod shrinkable;
