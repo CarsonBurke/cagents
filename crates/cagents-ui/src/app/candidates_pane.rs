@@ -368,6 +368,9 @@ impl Cagents {
                 crate::ui_controls::reveal_near_top(control, widget::Id::new(LIST_ID), KEPT_ABOVE)
                     .map(cosmic::Action::App)
             }
+            Effect::LeaveKeyboardOn(row) => {
+                crate::interaction::leave_keyboard_on(row).map(cosmic::Action::App)
+            }
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
@@ -424,7 +427,8 @@ impl Cagents {
     }
 
     /// Opens a row's work where the window reads it today: its open pull
-    /// request, the page of what was filed from it, or else its worktree.
+    /// request, the page of what was filed from it, its worktree, or a
+    /// pull request that is all that is left of it.
     fn open_candidate(&mut self, card: CardRef) -> Task<Message> {
         let item = self
             .work_ui
@@ -432,11 +436,19 @@ impl Cagents {
             .and_then(|board| board.items.iter().find(|item| card.names(item)));
         let pull_request = item
             .and_then(|item| item.pull_request.as_ref())
-            .filter(|pull_request| pull_request.state == crate::work::PullRequestState::Open)
-            .map(|pull_request| Destination::PullRequest {
-                number: pull_request.number,
-                url: pull_request.url.clone(),
+            .map(|pull_request| {
+                let open = pull_request.state == crate::work::PullRequestState::Open;
+                let destination = Destination::PullRequest {
+                    number: pull_request.number,
+                    url: pull_request.url.clone(),
+                };
+                (open, destination)
             });
+        let (pull_request, closed) = match pull_request {
+            Some((true, open)) => (Some(open), None),
+            Some((false, closed)) => (None, Some(closed)),
+            None => (None, None),
+        };
         let filed = self.candidates_ui.filed_from(&card).map(|filed| filed.id);
         if pull_request.is_none()
             && let Some(filed) = filed
@@ -449,10 +461,11 @@ impl Cagents {
                     .collect::<Vec<_>>(),
             );
         }
-        let destination = pull_request.or_else(|| {
+        let worktree = || {
             let worktree = item?.worktree.as_ref()?;
             Some(Destination::Worktree(worktree.path.clone()))
-        });
+        };
+        let destination = pull_request.or_else(worktree).or(closed);
         match destination {
             Some(destination) => {
                 self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
