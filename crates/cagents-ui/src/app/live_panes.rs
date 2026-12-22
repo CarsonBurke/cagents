@@ -187,7 +187,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn identities(subscription: Subscription<Message>) -> Vec<u64> {
@@ -229,7 +229,8 @@ mod tests {
         }
     }
 
-    fn open_work_on(layout: crate::work_ui::Layout) -> (Cagents, CardId) {
+    /// A window whose focused pane is Work, on `layout`.
+    pub(in crate::app) fn open_work_on(layout: crate::work_ui::Layout) -> (Cagents, CardId) {
         let mut app = super::super::tests::context_inspector_test_app(false);
         app.settings.candidates_enabled = true;
         app.refresh_ui.focused = true;

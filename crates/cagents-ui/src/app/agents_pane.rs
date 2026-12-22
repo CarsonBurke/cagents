@@ -169,3 +169,48 @@ fn now_ms() -> u64 {
             elapsed.as_millis().min(u64::MAX as u128) as u64
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::live_panes::tests::open_work_on;
+    use super::super::tests::KeyPress;
+    use super::*;
+    use crate::work_ui::Layout;
+
+    /// Escape is the view's own only while it has a search to clear.
+    fn searching(app: &Cagents) -> bool {
+        let escape = KeyPress::named(keyboard::key::Named::Escape).event();
+        app.agents_ui.key(&escape).is_some()
+    }
+
+    fn send(app: &mut Cagents, event: keyboard::Event, captured: bool) {
+        drop(app.update(Message::KeyEvent { event, captured }));
+    }
+
+    #[test]
+    fn typing_searches_the_agents_only_where_the_view_has_the_keyboard() {
+        let letter = || {
+            let mut event = KeyPress::character("r").event();
+            if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+                *text = Some("r".into());
+            }
+            event
+        };
+
+        let (mut app, _) = open_work_on(Layout::Agents);
+        send(&mut app, letter(), true);
+        assert!(!searching(&app), "a field took the letter");
+        send(&mut app, letter(), false);
+        assert!(searching(&app));
+        send(
+            &mut app,
+            KeyPress::named(keyboard::key::Named::Escape).event(),
+            false,
+        );
+        assert!(!searching(&app));
+
+        let (mut app, _) = open_work_on(Layout::Board);
+        send(&mut app, letter(), false);
+        assert!(!searching(&app), "another view of the pane is on screen");
+    }
+}
