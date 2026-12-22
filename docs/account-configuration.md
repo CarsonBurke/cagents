@@ -229,7 +229,8 @@ or its project. A line above the composer says which account the chat started
 or continued on when that is not the one you would expect, and why. An agent's
 conversation is a chat too, and naming an account at its launch chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
-account or it is on the provider's default.
+account or it is on the provider's default. An agent's conversation that old
+stays put when you write in it.
 
 When the account runs out during a turn, the chat does not wait for that
 message. It moves to an account with usage left and is asked once to finish the
@@ -262,9 +263,9 @@ unsent message and original saved conversation. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
 
 The history of a Claude conversation is its transcript and the directory
-Claude keeps beside it, so on the new account it can still message its earlier
-subagents and you can still open them. Codex saves each subagent as a thread of
-its own, and those stay in the original home.
+Claude keeps beside it, which holds its subagents, so you can still open them
+on the new account. Codex saves each subagent as a thread of its own, and those
+stay in the original home.
 
 Device windows read quota and account configuration from their selected
 daemon, save account preferences there, and run sign-in on that device.

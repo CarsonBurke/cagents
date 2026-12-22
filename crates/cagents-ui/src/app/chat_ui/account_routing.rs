@@ -1709,6 +1709,18 @@ impl Cagents {
         // is read again.
         let cause = self
             .account_out(&previous, model.id, model.reasoning)
+            .or_else(|| {
+                let limit = runtime
+                    .usage_limit
+                    .as_ref()
+                    .filter(|_| runtime.reported_account_limit())?;
+                Some(RouteCause::Out {
+                    until: limit
+                        .resets_at
+                        .and_then(|at| u64::try_from(at).ok())
+                        .map(|at| at.saturating_mul(1000)),
+                })
+            })
             .unwrap_or(RouteCause::Unavailable);
         Some(AccountRouteNotice {
             moved: true,

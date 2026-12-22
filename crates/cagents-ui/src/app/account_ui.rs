@@ -2713,6 +2713,14 @@ impl StartsNewWork {
         }
     }
 
+    /// Why new work starts on `id` in place of the reader's default, where
+    /// it does.
+    fn stands_in(&self, id: &AccountId) -> Option<&'static str> {
+        (self.default.is_some() && self.chose(id))
+            .then(|| self.tag(id))?
+            .map(|(_, why)| why)
+    }
+
     /// `id`'s tag on a row whose check already marks it as where new work
     /// starts: nothing for a default the reader set, which the check says,
     /// but why it is another account, which it does not.
@@ -3439,6 +3447,9 @@ pub(super) struct ChatAccounts<'a> {
     /// What keeps the conversation on this account, or None where it goes
     /// on under another one while this is out.
     pub held: Option<HeldBy>,
+    /// Why a new conversation starts on this account, where it takes the
+    /// place of the reader's default.
+    pub stands_in: Option<&'static str>,
 }
 
 fn missing_device_cli(provider: Provider, device: &str) -> String {

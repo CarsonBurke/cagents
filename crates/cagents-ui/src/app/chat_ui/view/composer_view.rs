@@ -972,6 +972,10 @@ impl Runtime {
                 accounts.current.to_owned(),
             ))
         };
+        let tip = match accounts.stands_in.filter(|_| self.is_draft()) {
+            Some(why) => tip.note(why),
+            None => tip,
+        };
         let anchor = crate::interaction::tooltip_above(anchor, usage(tip));
         let choices = open.then(|| {
             // Past a handful, the accounts are quicker named than found: a
