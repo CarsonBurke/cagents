@@ -242,16 +242,21 @@ class Verdicts(unittest.TestCase):
     def test_a_lane_that_was_not_judged_has_no_result(self):
         self.assertEqual(ci.verdict(SHA, "cli", self.out / "missing")["step"], "setup")
         killed = BROKEN + "  process didn't exit successfully: `clippy-driver` (signal: 9, SIGKILL: kill)\n"
-        linker = "error: linking with `cc` failed: signal: 9 (SIGKILL)\n"
+        driver = "error: linking with `cc` failed: signal: 9 (SIGKILL)\n"
+        linker = "  = note: collect2: fatal error: ld terminated with signal 9 [Killed]\n"
         disk = "error: failed to write target/debug/a.rlib: No space left on device (os error 28)\n"
         for steps, step in (((None, None), "setup"), ((None, None, "   Compiling cagents"), "build"), ((2, None), "build"),
-                            ((101, None, killed), "build"), ((101, None, linker), "build"), ((101, None, disk), "build"),
+                            ((101, None, killed), "build"), ((101, None, driver), "build"), ((101, None, linker), "build"),
+                            ((101, None, disk), "build"),
                             ((0, None), "tests"), ((0, 2, WARNED, CLOSING), "tests"), ((0, 1, WARNED), "tests")):
             with self.subTest(steps=steps):
                 self.assertEqual(self.judged(*steps), ("none", step))
 
     def test_a_lane_that_does_not_compile_names_the_errors(self):
         self.assertEqual(self.judged(101, None, BROKEN), ("failed", "build"))
+        for quoted in ("No space left on device", "signal: 9"):
+            for sign in "|~+-":
+                self.assertEqual(self.judged(101, None, BROKEN + f'7 {sign}     fail("{quoted}");\n'), ("failed", "build"))
         self.assertEqual(self.verdict(101, None, BROKEN)["diagnostics"],
                          [{"level": "error", "message": "mismatched types", "path": "src/a.rs", "line": 7}])
 
@@ -293,6 +298,8 @@ class Workflow(unittest.TestCase):
     def test_it_runs_for_pull_requests_and_dispatches_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
         self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["pull_request", "workflow_dispatch"])
+        # A filter would leave some heads without a run, which land-pr refuses.
+        self.assertRegex(triggers, r"(?m)^  pull_request:\n(?:  #.*\n)*  workflow_dispatch:\n")
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)

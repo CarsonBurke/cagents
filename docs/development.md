@@ -2623,6 +2623,15 @@ after it starts, and its log says `needed=false`. A newer push cancels the older
 run. `scripts/land-pr` also waits for a run that has listed no check yet, as one
 does while the run it supersedes is ending.
 
+`scripts/land-pr` refuses a pull request when its merge with the current `main`
+needs a lane CI has not run on its head: the head was last pushed before CI
+covered the lane, say, or the pull request was retargeted. Closing and reopening
+it starts the lanes at the same head, so a review of that head still stands:
+
+```sh
+gh pr close NUMBER -R CarsonBurke/cagents && gh pr reopen NUMBER -R CarsonBurke/cagents
+```
+
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
