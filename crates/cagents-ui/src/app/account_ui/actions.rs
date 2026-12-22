@@ -245,7 +245,7 @@ impl Cagents {
                     .map(|account| (account.provider, account.id(), account.cache_key()))
                     .collect();
                 let account_catalogs = account_catalogs(
-                    cache
+                    &cache
                         .as_ref()
                         .map(|cache| cache.account_catalogs(now))
                         .unwrap_or_default(),
@@ -1558,7 +1558,7 @@ impl Cagents {
                 self.account_ui
                     .apply_discovered_presence(&restored, &snapshot.installed, true);
                 let account_catalogs = account_catalogs(
-                    snapshot.account_catalogs,
+                    &snapshot.account_catalogs,
                     self.account_ui.accounts.iter().map(|state| {
                         (
                             state.account.provider,

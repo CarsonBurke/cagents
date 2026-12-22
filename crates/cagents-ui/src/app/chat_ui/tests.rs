@@ -27873,6 +27873,26 @@ fn a_draft_regains_the_remembered_model_when_its_account_lists_it() {
     drop(app.update(read(system.id(), list(&["old", "new"]))));
     app.refresh_chat_drafts();
     assert_eq!(chat_runtime(&app, card).snapshot.selected_model, None);
+
+    // Nor does a remembered model that a launch refused, or one replaced
+    // while the draft waited for its account to list it.
+    for refused in [true, false] {
+        let listed: &[&str] = if refused { &["old", "new"] } else { &["old"] };
+        drop(app.update(read(system.id(), list(listed))));
+        drop(app.remember_chat_model(provider, Some("new".into()), None));
+        if refused {
+            app.reject_draft_model(provider, "new");
+        }
+        let card = draft_chat_for_provider(&mut app, provider);
+        assert_eq!(chat_runtime(&app, card).snapshot.selected_model, None);
+        drop(app.remember_chat_model(provider, Some("old".into()), None));
+        drop(app.update(read(system.id(), list(&["old", "new"]))));
+        assert_eq!(
+            chat_runtime(&app, card).snapshot.selected_model,
+            None,
+            "refused: {refused}"
+        );
+    }
 }
 
 /// Opening the picker looks each offered account up once, however often it

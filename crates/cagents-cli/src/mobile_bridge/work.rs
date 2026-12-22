@@ -531,12 +531,12 @@ impl Accounts {
             system_homes: field(snapshot, "system_homes").unwrap_or_default(),
             catalogs: field(snapshot, "catalogs").unwrap_or_default(),
             account_catalogs: {
-                let mut listed: BTreeMap<String, CatalogObservation> =
+                let listed: BTreeMap<String, CatalogObservation> =
                     field(snapshot, "account_catalogs").unwrap_or_default();
                 field::<BTreeMap<AccountId, String>>(snapshot, "cache_keys")
                     .unwrap_or_default()
                     .into_iter()
-                    .filter_map(|(id, key)| Some((id, listed.remove(&key)?)))
+                    .filter_map(|(id, key)| Some((id, listed.get(&key)?.clone())))
                     .collect()
             },
             signed_out: field(snapshot, "signed_out").unwrap_or_default(),

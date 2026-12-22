@@ -1,5 +1,21 @@
 use super::*;
 
+/// The model and effort last chosen for `provider`, unless a launch in this
+/// window has refused that model since.
+fn remembered_model<'a>(
+    settings: &'a AppSettings,
+    rejected: &HashMap<Provider, String>,
+    provider: Provider,
+) -> Option<(&'a str, Option<&'a str>)> {
+    settings
+        .chat_model_preference(provider)
+        .filter(|(model, _)| {
+            rejected
+                .get(&provider)
+                .is_none_or(|refused| refused != model)
+        })
+}
+
 impl Cagents {
     /// Whether the focused chat has a menu or picker open; see
     /// [`Runtime::has_open_menu`]. Only the focused pane counts: a menu is
@@ -565,18 +581,14 @@ impl Cagents {
         let models = catalog
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
-        let (model, reasoning) = self
-            .settings
-            .chat_model_preference(provider)
-            .filter(|(model, _)| {
-                self.chat_ui
-                    .rejected_draft_models
-                    .get(&provider)
-                    .is_none_or(|rejected| rejected.as_str() != *model)
-            })
-            .map_or((None, None), |(model, reasoning)| {
-                supported_draft_preference(provider, catalog, model, reasoning)
-            });
+        let (model, reasoning) = remembered_model(
+            &self.settings,
+            &self.chat_ui.rejected_draft_models,
+            provider,
+        )
+        .map_or((None, None), |(model, reasoning)| {
+            supported_draft_preference(provider, catalog, model, reasoning)
+        });
         draft_snapshot(
             provider,
             models,
@@ -586,8 +598,8 @@ impl Cagents {
     }
 
     /// The remembered model and effort that a new draft shown as `snapshot`
-    /// left out. [`Self::refresh_chat_drafts`] brings them back once the
-    /// draft's account lists the model.
+    /// left out because its account doesn't list the model.
+    /// [`Self::refresh_chat_drafts`] brings them back once it does.
     pub(super) fn unlisted_preference(
         &self,
         provider: Provider,
@@ -596,9 +608,12 @@ impl Cagents {
         if snapshot.selected_model.is_some() {
             return None;
         }
-        self.settings
-            .chat_model_preference(provider)
-            .map(|(model, reasoning)| (provider, model.to_owned(), reasoning.map(str::to_owned)))
+        remembered_model(
+            &self.settings,
+            &self.chat_ui.rejected_draft_models,
+            provider,
+        )
+        .map(|(model, reasoning)| (provider, model.to_owned(), reasoning.map(str::to_owned)))
     }
 
     /// A specific launch can refuse a model its provider offers elsewhere.
@@ -2722,6 +2737,7 @@ impl Cagents {
             })
             .collect();
         let catalogs = &self.account_ui;
+        let settings = &self.settings;
         let checkpoints = &self.chat_ui.draft_checkpoints;
         let rejected = &self.chat_ui.rejected_draft_models;
         for (card, runtime) in &mut self.cards {
@@ -2744,14 +2760,25 @@ impl Cagents {
             let follows = !runtime.draft_model_chosen
                 && runtime.queued.is_none()
                 && !checkpoints.contains_key(&runtime.target.card);
+            // One refused or replaced since the draft left it out is no
+            // longer what the reader wants here, even if listed again.
+            if follows
+                && runtime
+                    .unlisted_preference
+                    .as_ref()
+                    .is_some_and(|(wanted_by, model, _)| {
+                        *wanted_by != provider
+                            || remembered_model(settings, rejected, provider)
+                                .is_none_or(|(remembered, _)| remembered != model)
+                    })
+            {
+                runtime.unlisted_preference = None;
+            }
             let wanted = match &current {
                 (Some(model), reasoning) => Some((model.clone(), reasoning.clone())),
                 (None, _) => runtime
                     .unlisted_preference
                     .clone()
-                    .filter(|(wanted_by, model, _)| {
-                        *wanted_by == provider && rejected.get(&provider) != Some(model)
-                    })
                     .map(|(_, model, reasoning)| (model, reasoning)),
             };
             let available = match wanted {

@@ -1624,13 +1624,17 @@ type AccountCatalogs = BTreeMap<Provider, BTreeMap<AccountId, CatalogObservation
 
 /// The lists the cache keeps by account key, by the account each belongs to.
 fn account_catalogs<'a>(
-    mut cached: BTreeMap<String, CatalogObservation>,
+    cached: &BTreeMap<String, CatalogObservation>,
     accounts: impl IntoIterator<Item = (Provider, AccountId, Option<&'a str>)>,
 ) -> AccountCatalogs {
     let mut catalogs = AccountCatalogs::new();
     for (provider, id, key) in accounts {
-        if let Some(catalog) = key.and_then(|key| cached.remove(key)) {
-            catalogs.entry(provider).or_default().insert(id, catalog);
+        // Accounts that share a home share its list.
+        if let Some(catalog) = key.and_then(|key| cached.get(key)) {
+            catalogs
+                .entry(provider)
+                .or_default()
+                .insert(id, catalog.clone());
         }
     }
     catalogs
