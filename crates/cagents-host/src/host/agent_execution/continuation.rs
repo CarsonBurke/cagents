@@ -1347,7 +1347,7 @@ pub(in crate::host) fn closed_wherever(host: &SharedHost, chat: TerminalId) -> b
 
 /// Closes `session`, where a conversation arrived that was closed on its way.
 fn close_arrived(host: &SharedHost, session: &chat::Session) {
-    let closed = mailbox::with_open_control(host, || {
+    let closed: Result<(), String> = mailbox::with_open_control(host, || {
         let target = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let Some(record) = state.chats.get(&session.id) else {
