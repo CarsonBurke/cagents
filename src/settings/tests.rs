@@ -76,6 +76,20 @@ fn editor_find_options_round_trip_with_disabled_language_servers() {
 }
 
 #[test]
+fn description_sections_start_folded_and_the_choice_survives_a_restart() {
+    let mut old = toml::Value::try_from(AppSettings::default()).unwrap();
+    old.as_table_mut()
+        .unwrap()
+        .remove("expand_description_sections");
+    let mut settings: AppSettings = old.try_into().unwrap();
+    assert!(!settings.expand_description_sections);
+
+    settings.expand_description_sections = true;
+    let restored: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+    assert!(restored.expand_description_sections);
+}
+
+#[test]
 fn account_usage_display_defaults_to_left_and_round_trips_both_choices() {
     let defaults = AppSettings::default();
     assert_eq!(defaults.account_usage_display, AccountUsageDisplay::Left);

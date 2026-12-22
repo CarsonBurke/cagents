@@ -200,6 +200,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor. When it is off, you scroll sideways |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
+| `expand_description_sections` | boolean | `false` | Whether the sections of a pull request's description start open instead of folded to a line each. The description's **Expand all sections** and **Collapse all sections** button sets it |
 | `editor_find_options` | table | all options `false` | Persisted Find matching options; see the three fields below |
 | `editor_find_options.case_sensitive` | boolean | `false` | Match case in the native editor Find strip |
 | `editor_find_options.regex` | boolean | `false` | Interpret Find queries as bounded regular expressions |
