@@ -354,6 +354,11 @@ finish
 """
 # Squash-merges onto the fixture's origin, as the real one does on GitHub.
 LAND = r"""#!/bin/bash
+if [[ " $* " = *" --dry-run "* ]]; then
+    echo "$1" >>"$FIXTURE_ROOT/checked"
+    [ -s "$FIXTURE_ROOT/deny-$1" ] || { echo "land-pr: dry run: checks passed"; exit 0; }
+    sed 1d "$FIXTURE_ROOT/deny-$1"; exit "$(head -1 "$FIXTURE_ROOT/deny-$1")"
+fi
 echo "$*" >>"$FIXTURE_ROOT/landings"
 if [ -s "$FIXTURE_ROOT/refuse-$1" ]; then
     status=$(head -1 "$FIXTURE_ROOT/refuse-$1"); sed 1d "$FIXTURE_ROOT/refuse-$1"; rm "$FIXTURE_ROOT/refuse-$1"
@@ -516,12 +521,12 @@ class Queue(Fixture):
         self.queue(3, 4)
         landing = train.attempt_landing
 
-        def meanwhile(root, directory, entry):
+        def meanwhile(root, directory, entry, *options):
             if entry["number"] == 3:
                 train.queue_main(root, ["drop", "4"])
                 with self.assertRaisesRegex(train.Stop, "landing now"):
                     train.queue_main(root, ["drop", "3"])
-            return landing(root, directory, entry)
+            return landing(root, directory, entry, *options)
 
         self.patch(train, "attempt_landing", meanwhile)
         self.assertEqual(self.run_train("run"), 0, self.output)
@@ -556,7 +561,7 @@ class Queue(Fixture):
         self.addCleanup(other.kill)
         claim = [[other.pid, train.started_at(other.pid)]]
 
-        def taken(root, directory, entry):
+        def taken(root, directory, entry, *options):
             with train.recorded(directory) as state:
                 train.queued(state, 3)["landing"] = claim
             return False
@@ -643,13 +648,13 @@ class Queue(Fixture):
     def test_a_change_waiting_only_for_ci_does_not_run_others_lanes(self):
         landing, looks = train.attempt_landing, []
 
-        def slow_ci(root, directory, entry):
+        def slow_ci(root, directory, entry, *options):
             if not looks:
                 self.queue(late)  # Joins once a union has passed what the first needs,
                 if entry["number"] == 3:
                     train.assemble(root, directory)  # or was left by a train that was killed.
             looks.append(entry["number"])
-            return len(looks) < 4 or landing(root, directory, entry)
+            return len(looks) < 4 or landing(root, directory, entry, *options)
 
         self.pull(3, "docs/three.md", "three\n")
         self.pull(4, "src/late.rs", "late\n")
@@ -791,6 +796,70 @@ class Queue(Fixture):
         tested = [line.split() for line in self.lines("commands") if line.startswith("test:")]
         self.assertEqual(sorted(name for name, _ in tested), ["test:host", "test:ui", "test:ui"])
         self.assertTrue(self.holds(tested[-1][1], "src/c.rs"))
+
+    def test_none_of_a_group_lands_unless_all_of_it_would(self):
+        self.pull(3, "src/three.rs", "three\n")
+        (self.root / "deny-3").write_text(
+            "6\nland-pr: dry run: CI on 123: Suites; would merge 123 as:\n\nthree (#3)\n\nIts body\n")
+        self.ride(2, 3)
+        self.assertLeft(3, train.LEFT_QUEUE, "CI on 123: Suites")
+        self.assertNotIn("Its body", self.left(3)["reason"])
+        self.assertEqual((self.landed(), self.commands()), ([2], ["test:host", "test:host"]))
+        unions = [line.split()[1] for line in self.lines("commands")]
+        self.assertEqual([self.holds(union, "src/three.rs") for union in unions], [True, False])
+        self.assertNotIn("No lane has run on that combination", self.output)
+
+    def test_a_landing_claims_all_it_was_tested_with(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.queue(2, 3)
+        real, tried = train.attempt_landing, []
+
+        def attempt(root, directory, entry, *options):
+            for number in (2, 3):
+                if train.queued(train.look(directory), number):
+                    tried.append(number)
+                    with self.assertRaisesRegex(train.Stop, "landing now"):
+                        train.queue_main(root, ["drop", str(number)])
+            return real(root, directory, entry, *options)
+
+        self.patch(train, "attempt_landing", attempt)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual((self.landed(), tried), ([2, 3], [2, 3, 2, 3, 2, 3, 3]))
+
+    def test_a_group_waits_while_one_of_it_cannot_land_yet(self):
+        self.pull(3, "src/three.rs", "three\n")
+        denied = self.root / "deny-3"
+        denied.write_text("7\nland-pr: dry run: waiting; would merge 123 as:\n")
+        self.queue(2, 3)
+        real, waited = train.attempt_landing, []
+
+        def attempt(root, directory, entry, *options):
+            again = real(root, directory, entry, *options)
+            if again:
+                waited.append(self.landed())
+                if len(waited) == 2:
+                    denied.unlink()
+            return again
+
+        self.patch(train, "attempt_landing", attempt)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual((waited, self.landed(), self.commands()), ([[], []], [2, 3], ["test:host"]))
+
+    def test_a_refusal_after_another_landed_says_what_main_holds(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.pull(4, "src/four.rs", "four\n")
+        (self.root / "refuse-3").write_text("5\nland-pr: protocol 9 is taken\n")
+        self.ride(2, 3, 4)
+        self.assertLeft(3, train.LEFT_QUEUE, "protocol 9 is taken")
+        note = "main now holds #2 without #3, which they were tested with. No lane has run on that combination"
+        self.assertIn(note, self.output)
+        for number in (2, 3, 4):
+            self.assertEqual(self.left(number)["notes"], [note])
+        # The one behind it doesn't follow until the lane has run on what main holds now.
+        self.assertEqual((self.landed(), self.commands()), ([2, 4], ["test:host", "test:host"]))
+        again = self.lines("commands")[1].split()[1]
+        self.assertEqual([self.holds(again, path) for path in ("src/c.rs", "src/three.rs", "src/four.rs")],
+                         [True, False, True])
 
     def test_tests_that_ran_beside_a_warning_still_count(self):
         self.pull(3, "src/a_warns.rs", "WARN\n")

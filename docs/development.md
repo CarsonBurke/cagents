@@ -3170,7 +3170,8 @@ When a lane fails, only its failing tests run again, on the same union. One that
 passes then is reported as flaky. For the rest, the train looks for the first
 merge they fail with, starting at the change that edits the test's file, and
 the change it finds leaves the queue. A compiler error or warning is traced by
-building what the lane builds; the tests that ran beside a warning still count. A test that fails on `main` too is nobody's fault
+building what the lane builds. The tests that ran beside a warning say only
+which tests to trace: the lane still has to pass without that change. A test that fails on `main` too is nobody's fault
 here. The others ride the next union, which runs only what they still need. Only
 Cargo's complete account of a failure counts. A crashed test binary, a lost
 build host or a commit that doesn't compile says nothing about a test. A lane
@@ -3184,10 +3185,12 @@ union.
 
 A lane that passes on a union counts for each head in it that reaches the lane,
 for as long as the others that do have landed or are still queued. If one
-leaves, the lane runs again without it. Changes tested together land once all of
-them can, one after another. `land-pr` can still refuse one after another has
-landed, and `main` may have moved since the union was made; its
-[test sentinel](#watching-main-after-merges) reports what breaks that way. A
+leaves, the lane runs again without it, whatever took it out. Changes tested
+together land one after another, once all of them have passed and `land-pr
+--dry-run` would let each of them. If one is refused even then, `add` says which
+changes `main` now holds without it, and the rest run its lanes again. `main`
+may also have moved since the union was made. Its
+[test sentinel](#watching-main-after-merges) reports what breaks either way. A
 push after review needs a new review and `add`; `main` moving does not.
 
 If `add` itself is broken, or a fix for a `main` that doesn't compile can't pass

@@ -22,7 +22,9 @@ A failed lane's failing tests run again on the same union, then at points
 along the order its changes were merged in, until the first change they fail
 with is known. That one leaves the queue, and the others ride the next union.
 Whatever a change passed with one that left runs again without it. Other passes
-stand for the same head, and changes tested together land once all of them can.
+stand for the same head. Changes tested together land one after another, once
+land-pr's own checks would let all of them; `add` says so if one is refused
+even then, because main holds the ones before it without it.
 Only Cargo's own complete account of a failure counts: a crash, a lost build host
 or a commit that doesn't compile says nothing about a test.
 
@@ -99,6 +101,8 @@ CI_LANES = {"cli", "editor"}
 # The steps of that check's job that judge the lane.
 CI_STEPS = ("Build and lint", "Test")
 MERGED = "it is merged already"
+UNSHOWN = ("its description has no before and after screenshots; put them there, or say --nothing-visible REASON, "
+           "and add it with --retry")
 CODE_FAILURE = 101  # Cargo's status when a test fails or code doesn't compile.
 
 
@@ -447,9 +451,18 @@ def leave(state, number, head, status, reason):
     if entry is None:
         return
     state["queue"].remove(entry)
-    state["left"][str(number)] = {"head": head, "status": status, "reason": reason, "passed": entry["passed"],
-                                  "notes": entry["notes"], "at": int(time.time())}
+    left = {"head": head, "status": status, "reason": reason, "passed": entry["passed"], "notes": entry["notes"],
+            "at": int(time.time())}
     say(f"#{number} {'landed' if status == 0 else 'left the queue'}: {reason}")
+    beside = {other: one for other, one in state["left"].items() if one["status"] == 0
+              and any([number, head] in found["with"] for found in one["passed"].values())}
+    if status and beside:
+        note = (f"{land.BASE} now holds {' and '.join(f'#{other}' for other in sorted(beside, key=int))} without "
+                f"#{number}, which they were tested with. No lane has run on that combination")
+        say(note)
+        for one in (left, *beside.values(), *state["queue"]):
+            one["notes"].append(note)
+    state["left"][str(number)] = left
 
 
 def join(root, directory, args):
@@ -482,8 +495,8 @@ def join(root, directory, args):
         left = state["left"].pop(str(number), None)
         state["queue"].append({
             "number": number, "head": reviewed, "by": args.by, "unseen": args.unseen, "options": options,
-            "passed": left["passed"] if left and left["head"] == reviewed else {}, "lanes": None, "ci": [],
-            "notes": [], "errors": 0, "landing": [], "added": time.time()})
+            "passed": left["passed"] if left and left["head"] == reviewed else {}, "lanes": None, "visible": None,
+            "ci": [], "notes": [], "errors": 0, "landing": [], "added": time.time()})
         say(f"#{number} queued at {reviewed[:12]}, reviewed according to {args.by}; {len(state['queue'])} in the queue")
     if not args.unseen and not shows(pr.get("body")):
         say(f"#{number} has no before and after screenshots in its description; if it changes an interface it needs "
@@ -546,13 +559,13 @@ def is_merged(root, number, head):
     return bool(pr.get("merged")) and pr["head"]["sha"] == head
 
 
-def withdraw(root, directory, number, head, reason):
-    """Takes a change that can't land out of the queue, unless a landing is
-    under way, or was cut off after it had merged. Whether to look again."""
+def withdraw(root, directory, number, head, reason, claimed=False):
+    """Takes a change that can't land out of the queue, unless another process
+    is landing it, or was cut off after it had merged. Whether to look again."""
     merged = is_merged(root, number, head)
     with recorded(directory) as state:
         entry = queued(state, number, head)
-        if entry and landing(entry):
+        if entry and landing(entry) and not claimed:
             return True
         leave(state, number, head, 0 if merged else LEFT_QUEUE, MERGED if merged else reason)
     return False
@@ -611,11 +624,9 @@ def land_one(root, directory, number, head):
     entry = queued(look(directory), number, head)
     if entry is None:
         return False
-    visible = change.lanes & VISIBLE or any(path.startswith(VISIBLE_FOLDERS) for path in change.files)
-    if visible and not entry["unseen"]:
-        if not shows(land.api(f"repos/{land.origin_repository(root)}/pulls/{number}").get("body")):
-            return withdraw(root, directory, number, head, "its description has no before and after screenshots; put "
-                            "them there, or say --nothing-visible REASON, and add it with --retry")
+    visible = bool(change.lanes & VISIBLE) or any(path.startswith(VISIBLE_FOLDERS) for path in change.files)
+    if unshown(root, number, visible and not entry["unseen"]):
+        return withdraw(root, directory, number, head, UNSHOWN)
     ask = (change.lanes & CI_LANES) - set(passes(look(directory), entry))
     results = ci_results(root, head, ask) if ask else {}
     ended = {result: ", ".join(f"Rust {lane}" for lane in sorted(results) if results[lane] == result)
@@ -624,7 +635,7 @@ def land_one(root, directory, number, head):
         entry = queued(state, number, head)
         if entry is None:
             return False
-        entry["lanes"] = sorted(change.lanes)
+        entry["lanes"], entry["visible"] = sorted(change.lanes), visible
         entry["passed"].update({lane: {"on": "CI", "with": []} for lane, result in results.items() if result == PASSED})
         entry["ci"] = sorted(lane for lane, result in results.items() if result is None)
         if ended[BROKE]:
@@ -637,26 +648,53 @@ def land_one(root, directory, number, head):
             return False
         if waits_for_union(state, entry):
             return False
-        if landing(entry) or not ready(state, entry):
+        beside = together(state, entry)
+        if any(map(landing, beside)) or not ready(state, entry):
             return True
-        entry["landing"] = [me()]
+        group = []
+        for one in state["queue"]:
+            if one in beside:
+                one["landing"] = [me()]
+                group.append(dict(one))
     try:
-        return attempt_landing(root, directory, entry)
+        return land_together(root, directory, group)
     finally:
-        # Held until here, so that nobody drops or lands it while this one
+        # Held until here, so that nobody drops or lands one while this process
         # still finds out how its landing ended.
         with recorded(directory) as state:
-            entry = queued(state, number, head)
-            if entry and me() in entry["landing"]:
-                entry["landing"] = []
+            for one in group:
+                entry = queued(state, one["number"], one["head"])
+                if entry and me() in entry["landing"]:
+                    entry["landing"] = []
 
 
-def attempt_landing(root, directory, entry):
-    """Runs land-pr for a change this process has claimed. Whether to try again."""
+def unshown(root, number, visible):
+    """Whether a visible change's description lacks its screenshots."""
+    return visible and not shows(land.api(f"repos/{land.origin_repository(root)}/pulls/{number}").get("body"))
+
+
+def land_together(root, directory, group):
+    """Lands the changes this process has claimed, in turn, if land-pr's own
+    checks would let every one of them land. Whether to try again."""
+    if len(group) > 1:
+        for entry in group:
+            if unshown(root, entry["number"], entry["visible"] and not entry["unseen"]):
+                return withdraw(root, directory, entry["number"], entry["head"], UNSHOWN, claimed=True)
+            if (again := attempt_landing(root, directory, entry, "--dry-run")) is not None:
+                return again
+    for entry in group:
+        if (again := attempt_landing(root, directory, entry)) is not None:
+            return again
+    return False
+
+
+def attempt_landing(root, directory, entry, *options):
+    """Runs land-pr for a change this process has claimed. None if it landed,
+    or with --dry-run would; else whether to try again."""
     number, head = entry["number"], entry["head"]
     process = subprocess.Popen(
-        [f"{SCRIPTS}/land-pr", str(number), "--expect-head", head, "--timeout", LAND_MINUTES, *entry["options"]],
-        cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        [f"{SCRIPTS}/land-pr", str(number), "--expect-head", head, "--timeout", LAND_MINUTES, *entry["options"],
+         *options], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         start_new_session=True)
     try:
         with recorded(directory) as state:
@@ -668,12 +706,16 @@ def attempt_landing(root, directory, entry):
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait()
-    print(output, end="", flush=True)
     status = process.returncode
+    if options and status == 0:
+        return None
+    print(output, end="", flush=True)
     lines = output.strip().splitlines() or ["land-pr said nothing"]
     # Its last message, with any lines that belong to it.
     start = max((at for at, line in enumerate(lines) if line.startswith("land-pr: ")), default=len(lines) - 1)
     reason = "\n".join(lines[start:]).removeprefix("land-pr: ")
+    if reason.startswith("dry run: "):  # The message it would merge with follows.
+        reason = lines[start].removeprefix("land-pr: dry run: ").partition("; would merge ")[0]
     if status == land.TIMED_OUT or status and "another landing of" in reason:
         return True
     # A landing that was cut off may have merged it.
@@ -685,7 +727,7 @@ def attempt_landing(root, directory, entry):
             entry["errors"] += 1  # GitHub or the network, usually.
             return True
         leave(state, number, head, LEFT_QUEUE if status else 0, reason)
-    return False
+    return False if status else None
 
 
 def assemble(root, directory, unreadable=()):

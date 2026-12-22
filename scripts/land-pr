@@ -32,8 +32,9 @@ it leaves, or one built on the host directly, the host's pruner reclaims once
 it has gone unused for a week.
 
 Exit status: 0 merged (with --dry-run: nothing found in the way, though CI may
-still be running), 1 unexpected error, 2 usage, 3 conflicts with main, 4 the
-head moved, 5 refused, 6 CI failed, 7 CI did not finish in time.
+still be running unless --expect-head names the head), 1 unexpected error,
+2 usage, 3 conflicts with main, 4 the head moved, 5 refused, 6 CI failed, 7 CI
+did not finish in time.
 """
 import argparse
 import collections
@@ -1234,6 +1235,9 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                     detail = f"CI on {head[:12]}: " + (f"moved to {detail[:12]}" if verdict == "moved" else detail)
                 say(f"dry run: {detail}; would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
+                # Whether that exact head could land now is what naming it asks.
+                if verdict == "wait" and expect_head is not None:
+                    return TIMED_OUT
                 return DRY_RUN_STATUS.get(verdict, 0)
             verdict, detail = wait_for_ci(root, repository, number, target, since, deadline, superseded)
             if verdict == "green":
