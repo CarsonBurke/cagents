@@ -380,6 +380,27 @@ fn the_list_has_one_page_in_each_strip_it_is_used_in() {
     assert_eq!(pull_request_cards(&app).len(), 2);
 }
 
+/// Coming back to a strip that has its page, the list goes directly before
+/// it, wherever the keyboard was, so that its rows turn what is in view.
+#[test]
+fn the_list_comes_back_to_the_page_it_left() {
+    let (mut app, list) = listing(1600.0);
+    let project = app.sidebar_model.projects[0].id;
+    drop(app.show_candidate(card(HERE, "seven"), false));
+    let left = page(&app);
+    drop(app.update(open_pull_request(project, 8)));
+    let far = app.workspace.order().last().unwrap();
+    assert_ne!(far, left);
+    drop(app.update(Message::CloseCard(list)));
+    drop(app.update(Message::CommitClose(list)));
+    drop(app.update(Message::FocusCard(far)));
+
+    drop(app.open_utility_card(CardKind::Work));
+    let list = app.utility_card(&CardKind::Work).unwrap();
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [list, left, far]);
+    assert_eq!(app.list_page(), Some(left));
+}
+
 /// The list is of this computer's work wherever it is open: its page keeps
 /// the pull request it is on when it is filed in another computer's channel,
 /// though that one has a project at the same path.
