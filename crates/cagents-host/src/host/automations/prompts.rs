@@ -31,7 +31,7 @@ use uuid::Uuid;
 pub(super) use self::ledger::SETTLED_RETENTION_MS;
 use self::ledger::{Claim, Key, Ledger, Routed, Turn};
 use crate::{
-    agent_execution::{HostedSession, Origin, Run, State},
+    agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
         Firing, PromptScope, Request, Response,
         prompts::{self as shared, Coverage, Decision, Left, Outcome, Status},
@@ -1087,10 +1087,7 @@ fn stalled(
 }
 
 /// The agent of `firing`'s run, once it has one.
-fn running_agent(
-    registry: &agent_execution::SharedRegistry,
-    firing: Uuid,
-) -> Option<agent_execution::Agent> {
+fn running_agent(registry: &agent_execution::SharedRegistry, firing: Uuid) -> Option<Agent> {
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let firing = registry.automation_firing(firing).ok()?;
     let run = registry.agent_run(firing.run?).ok()?;
