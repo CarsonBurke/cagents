@@ -156,9 +156,8 @@ if [[ $TIMINGS == true ]] && ! git -C "$ROOT_DIR" grep -Fq CAGENTS_RELEASE_CARGO
     fail 'the selected source does not support Cargo unit timings'
 fi
 # A source-only export must not silently omit submodule contents.
-while read -r mode type object path; do
-    [[ $mode != 160000 ]] || fail 'source ref contains submodules; source-only export is unsupported'
-done < <(git -C "$ROOT_DIR" ls-tree -r "$SOURCE_COMMIT")
+submodules=$(git -C "$ROOT_DIR" ls-tree -r "$SOURCE_COMMIT" | sed -n '/^160000 /p')
+[[ -z $submodules ]] || fail 'source ref contains submodules; source-only export is unsupported'
 
 open_release_cache
 [[ ! -L $OUTPUT ]] || fail 'output directory must not be a symlink'
