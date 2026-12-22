@@ -975,6 +975,7 @@ fn a_draft_image_still_loading_stays_closed_once_another_image_opens() {
             path: "/fixture/image.png".into(),
             description: "Generated image".into(),
             reference: None,
+            steered: false,
         };
         let mut cached = CachedItem::new(&content, runtime.syntax_theme);
         cached.image = Some(iced::widget::image::Handle::from_rgba(

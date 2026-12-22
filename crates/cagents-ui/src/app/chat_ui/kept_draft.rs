@@ -1423,6 +1423,7 @@ mod tests {
                     path: String::new(),
                     description: "Previous attachment".into(),
                     reference: None,
+                    steered: false,
                 },
             }),
         ];
