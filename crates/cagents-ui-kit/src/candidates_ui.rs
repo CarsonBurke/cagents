@@ -1427,7 +1427,7 @@ impl State {
             Line::Row(row) => Some(&self.rows[*row])
                 .filter(|row| row.selectable())
                 .map(|row| &row.card),
-            Line::Project(_) | Line::Fold(_) => None,
+            Line::Group(_) | Line::Fold(_) => None,
         };
         let Some(from) = self.selection.sweeping_from() else {
             return row(&self.lines[to]);

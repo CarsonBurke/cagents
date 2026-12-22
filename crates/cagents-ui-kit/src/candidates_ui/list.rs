@@ -1367,7 +1367,7 @@ impl<'a> Entry<'a> {
         self.pull_request
             .as_ref()
             .filter(|known| known.confirmed)?
-            .pull_request
+            .pull_request?
             .review
     }
 
