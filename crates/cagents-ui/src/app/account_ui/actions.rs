@@ -2273,8 +2273,18 @@ impl Cagents {
                     self.account_ui.table.confirm_in_use = self.cards_on_account(&id);
                     self.account_ui.table.menu = Some(id.clone());
                     self.account_ui.table.confirm_remove = Some(id.clone());
-                    return dialog_ui::Question::ForgetHome
-                        .focus(table::forget_cancel_id(&id), table::forget_confirm_id(&id));
+                    let removable = self
+                        .account_ui
+                        .account(&id)
+                        .is_some_and(|state| state.account.can_forget());
+                    return iced::widget::operation::focus(
+                        dialog_ui::Question::ForgetHome.initial_focus_if(
+                            removable,
+                            table::forget_cancel_id(&id),
+                            table::forget_confirm_id(&id),
+                        ),
+                    )
+                    .map(cosmic::Action::App);
                 }
                 Task::none()
             }

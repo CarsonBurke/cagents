@@ -49,6 +49,12 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
         self
     }
 
+    /// Gives up on the command after this long rather than the usual time.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.command = self.command.timeout(timeout);
+        self
+    }
+
     pub fn output_limits(mut self, stdout: usize, stderr: usize) -> Self {
         self.command = self.command.output_limits(stdout, stderr);
         self

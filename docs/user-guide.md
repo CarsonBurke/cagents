@@ -564,8 +564,12 @@ button in the sidebar opens it as a pane, and `cagents work` reads it from the
 command line.
 
 The pane shows one column per state below, or every card in one list newest
-first. The scope menu narrows it to one project, and search matches branches,
-projects, worktree paths, pull request titles and numbers, and Linear tickets.
+first. A card is called what its work does: its pull request's title, else the
+subject of its branch's first commit, else what the agent there calls it. Its
+branch is on the line beneath, and is the title only while nothing describes
+the work. The scope menu narrows the pane to one project, and search matches
+titles, branches, projects, worktree paths, pull request numbers and Linear
+tickets.
 The daemon pushes each changed board to open panes, so a commit, an edited file
 or a merged pull request moves its card on its own. While the pane is in view
 GitHub is checked every 30 seconds, and every pass while a check is running;
@@ -640,7 +644,7 @@ is the first of these that applies:
 | **Active** | An agent there is working or waiting |
 | **Landed** | Its pull request merged and nothing local remains beyond it: its status read clean, and it is at the merged head, behind it, or already in the default branch. A candidate for removal |
 | **Active** | The last local activity was within three hours |
-| **Stale** | No activity for `work_stale_after_days` days (default 7) |
+| **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
 | **In progress** | Everything else: commits, changes, drafts and closed drafts |
 
@@ -1804,6 +1808,9 @@ and path so the producer can supply a concrete supported image.
   newest one back to edit. Escape in the composer interrupts active
   work when no picker is open. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
+- Drop files anywhere on a chat, or choose them from the composer's **+** menu,
+  to attach them. In a device window, files from this computer are sent to the
+  device first. A folder can't be sent there, so the composer names it as left out.
 - Type `@` to search tracked files by name. Attachment chips show the file name,
   offer removal, and reveal the full path on hover. Up on the first line
   recalls earlier prompts, including restored conversation history, once

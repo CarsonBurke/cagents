@@ -83,6 +83,7 @@ pub(super) fn serve(
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
+        || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
     {
         match CustodyReply::new(host, client_id) {
             Ok(reply) => Some(reply),
@@ -911,6 +912,53 @@ fn dispatch(
                     reply::<Request>(frame, proof, Reply::Removed, Vec::new())
                 }
             }
+        }
+        Some(crate::worktree_deletion::Request::CAPABILITY) => {
+            use super::super::work::removal::deletion;
+            use crate::worktree_deletion::{Reply, Request};
+            let request = payload::<Request>(frame)?;
+            // Admitted as the Work board's plan and removal: only a person
+            // deletes a worktree.
+            let baseline = ClientRequest::Work(match &request {
+                Request::Review { .. } => crate::work::Request::RemovalPlan {
+                    scope: crate::work::Scope::All,
+                    item: String::new(),
+                    fetch: false,
+                },
+                Request::Delete(confirmed) => {
+                    crate::work::Request::Remove(Box::new(crate::work::Removal {
+                        scope: crate::work::Scope::All,
+                        item: String::new(),
+                        token: confirmed.token.clone(),
+                        keep: crate::work::Keep::Snapshot,
+                        delete_branch: confirmed.delete_branch,
+                    }))
+                }
+            });
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            let gate = control_gate(host);
+            let shared = gate.shared();
+            admit_shared_request(host, client_id, &baseline)?;
+            // Reading the content can take minutes, and the reservation a
+            // deletion installs takes the exclusive gate.
+            drop(shared);
+            let outcome = match request {
+                Request::Review { repository, path } => {
+                    deletion::review(host, client_id, &repository, &path)
+                        .map(|review| Reply::Reviewed(Box::new(review)))
+                }
+                Request::Delete(confirmed) => {
+                    let outcome = deletion::delete(host, client_id, &confirmed);
+                    // Wake retention even on partial failure after sessions closed.
+                    crate::daemon::wake();
+                    outcome
+                }
+            };
+            let outcome = outcome.map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+            })?;
+            reply::<Request>(frame, proof, outcome, Vec::new())
         }
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             use device_service::file_upload::TerminalFilePart;

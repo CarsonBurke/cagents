@@ -43,6 +43,8 @@ const REPOSITORY_FOR: Duration = Duration::from_secs(60 * 60);
 /// Checks GitHub doesn't date are read again at least this often while
 /// someone reads the project, such as a rerun of a finished check.
 const RELIST_WATCHED: Duration = Duration::from_secs(5 * 60);
+/// How many readings in a row wait for GitHub to say what merges cleanly.
+const MERGES_SETTLE_IN: u8 = 3;
 const RELIST_UNWATCHED: Duration = Duration::from_secs(30 * 60);
 /// A probe GitHub refused, such as for a repository with issues disabled, is
 /// asked again after this.
@@ -326,6 +328,7 @@ impl Memory {
                 read_at,
                 pull_requests: snapshot.pull_requests.clone(),
                 failed_check_pages: HashSet::new(),
+                unsettled_merges: u8::from(snapshot.pull_requests.iter().any(merge_unsettled)),
                 viewer: validator.viewer.clone(),
                 probe: Probe::from_etag(validator.etag.clone()),
                 probed_at: None,
@@ -432,6 +435,10 @@ struct Listing {
     pull_requests: Vec<PullRequest>,
     /// Page failures inform refresh cadence only and are never persisted.
     failed_check_pages: HashSet<u64>,
+    /// How many readings in a row GitHub was still working out whether some
+    /// open pull request merges cleanly. Reading that is what sets it to work,
+    /// and the answer moves nothing the probe watches.
+    unsettled_merges: u8,
     /// Who `@me` was, whose pull requests the probe asks about.
     viewer: String,
     probe: Probe,
@@ -463,6 +470,44 @@ impl Listing {
             pull_request.checks_settling(!self.failed_check_pages.contains(&pull_request.number))
         })
     }
+
+    /// Whether GitHub should know by the next poll what it was still working
+    /// out. One that never says is not asked again before the listing is old.
+    fn merges_settling(&self) -> bool {
+        (1..=MERGES_SETTLE_IN).contains(&self.unsettled_merges)
+    }
+
+    /// Follows `previous`, whose answers on merging stand for the same commits
+    /// while GitHub works them out again, as it does once the base moves.
+    fn follow(&mut self, previous: &Self) {
+        if self.unsettled_merges == 0 {
+            return;
+        }
+        self.unsettled_merges = previous.unsettled_merges.saturating_add(1);
+        let known = previous
+            .pull_requests
+            .iter()
+            .filter(|known| known.merges_cleanly().is_some())
+            .map(|known| (known.number, known))
+            .collect::<BTreeMap<_, _>>();
+        for pull_request in &mut self.pull_requests {
+            if merge_unsettled(pull_request)
+                && let Some(known) = known.get(&pull_request.number)
+                && known.head_ref_oid == pull_request.head_ref_oid
+            {
+                pull_request.mergeable.clone_from(&known.mergeable);
+            }
+        }
+    }
+}
+
+/// Whether GitHub is still working out if a pull request merges cleanly.
+fn merge_unsettled(pull_request: &PullRequest) -> bool {
+    pull_request.state.0 == "OPEN"
+        && pull_request
+            .mergeable
+            .as_ref()
+            .is_some_and(|mergeable| mergeable.0 == "UNKNOWN")
 }
 
 impl Listing {
@@ -735,8 +780,9 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         for (head, answer) in ask.into_iter().zip(answers) {
             let found = match answer {
                 crate::github::BranchPullRequest::Found(mut found) => {
+                    found.summarize();
                     if let Some((_, _, Some((held, _)))) = memory.others.get(&head.branch) {
-                        keep_checks(&mut found, held);
+                        keep_details(&mut found, held);
                     }
                     Some((*found, read))
                 }
@@ -817,23 +863,30 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
     }
 }
 
-/// Leaves `found`, which only sums up its checks, the list `held` has of them
-/// while they are the same commit's and come to the same, until they are read
-/// again. A list that lacks some could lack the one that failed, which only
-/// the summary would then say.
-fn keep_checks(found: &mut PullRequest, held: &PullRequest) {
+/// Leaves `found`, a branch's answer, what `held` has beyond it until that is
+/// read again: what its description says, and the list of its checks while
+/// they are the same commit's and come to the same. A list that lacks some
+/// could lack the one that failed, which only the summary would then say.
+fn keep_details(found: &mut PullRequest, held: &PullRequest) {
+    if found.number != held.number {
+        return;
+    }
+    if found.summary.is_none() {
+        found.summary.clone_from(&held.summary);
+    }
     let summed = found
         .check_summaries()
         .first()
         .map(|check| check.state.clone());
     if lacks_checks(found)
-        && found.number == held.number
         && found.head_ref_oid == held.head_ref_oid
         && summed.is_some()
         && summed == held.status_check_state
         && !held.has_unlisted_checks()
     {
-        found.status_check_rollup = held.status_check_rollup.clone();
+        found
+            .status_check_rollup
+            .clone_from(&held.status_check_rollup);
     }
 }
 
@@ -934,6 +987,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
         && freshness != Freshness::Fresh
         && previous.at.elapsed() < relist_after(freshness)
         && !previous.checks_settling()
+        && !previous.merges_settling()
     {
         previous.probe = probe.clone();
         let pull_requests = previous.pull_requests.clone();
@@ -957,6 +1011,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
             Ok((read.pull_requests, None, None))
         }
         Ok(mut read) => {
+            read.follow(&previous);
             // A validator is for one viewer's pull requests, and one read
             // that shows what the probe saw.
             if read.viewer != previous.viewer
@@ -1036,10 +1091,12 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
     if cancellation.is_cancelled() {
         return Err("GitHub listing was cancelled".to_owned().into());
     }
+    let pull_requests = merge(read.all, read.open);
     Ok(Listing {
         at: Instant::now(),
         read_at,
-        pull_requests: merge(read.all, read.open),
+        unsettled_merges: u8::from(pull_requests.iter().any(merge_unsettled)),
+        pull_requests,
         failed_check_pages: read.failed_check_pages,
         viewer: read.viewer,
         probe,
@@ -1189,6 +1246,7 @@ mod tests {
                 let answer = if checks {
                     let mut open = node(value.parse().unwrap(), &format!("open-{value}"), "OPEN");
                     open["__typename"] = "PullRequest".into();
+                    open["body"] = "What it does. The rest of it.".into();
                     open["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {
                     "state": "FAILURE", "contexts": {
                         "totalCount": 2, "pageInfo": {"hasNextPage": false}, "nodes": [
@@ -1286,6 +1344,9 @@ mod tests {
         for number in 2..8 {
             let open = &snapshot.others[&format!("open-{number}")];
             assert_eq!(open.check_summaries().len(), 2);
+            // Of its description, only what a card says is kept.
+            assert_eq!(open.summary.as_deref(), Some("What it does."));
+            assert_eq!(open.body, None);
         }
         // Finished ones stand however long; the open ones and the branch
         // without one are asked again once theirs expire.
@@ -1435,6 +1496,8 @@ mod tests {
         updated: std::sync::Mutex<String>,
         lagging: std::sync::atomic::AtomicBool,
         pending: std::sync::atomic::AtomicBool,
+        /// Whether the pull request merges, as GitHub puts it.
+        mergeable: std::sync::Mutex<&'static str>,
         /// How the probe fails, if it does: a status line.
         probe_fails: std::sync::Mutex<Option<&'static str>>,
         listing_fails: std::sync::atomic::AtomicBool,
@@ -1458,6 +1521,7 @@ mod tests {
                 updated: std::sync::Mutex::new(FIRST.into()),
                 lagging: false.into(),
                 pending: false.into(),
+                mergeable: std::sync::Mutex::new("MERGEABLE"),
                 probe_fails: Default::default(),
                 listing_fails: false.into(),
                 cancel_after_listing: false.into(),
@@ -1538,6 +1602,7 @@ mod tests {
                 let listed = self.listed.lock().unwrap().clone();
                 let mut open =
                     serde_json::to_value(pull_request(1, "feature", "a", "OPEN", &listed)).unwrap();
+                open["mergeable"] = (*self.mergeable.lock().unwrap()).into();
                 let mut contexts = serde_json::json!({"nodes": [
                     {"__typename": "CheckRun", "name": "ci", "status": checks, "conclusion": "SUCCESS"}
                 ]});
@@ -1662,6 +1727,54 @@ mod tests {
                 "a check seen running still calls for a fast refresh",
             );
         });
+    }
+
+    /// GitHub works out whether a pull request merges cleanly only once asked,
+    /// again after its base moves, and the probe doesn't see the answer.
+    #[test]
+    fn a_merge_github_is_working_out_is_asked_about_again_a_few_times() {
+        let forge = Forge::new();
+        let gh = GitHubService::new("gh", forge.clone());
+        let repository = key("me");
+        let cancellation = CancellationToken::new();
+        let mut memory = Memory::default();
+        let mut poll = |freshness| {
+            let key = ListingKey {
+                repository: repository.clone(),
+                credential: crate::github_status::credential_fingerprint().unwrap(),
+            };
+            memory.listings.listing_mut(&key, |listing| {
+                listing.probed_at = Some(Instant::now().checked_sub(PROBE_FOR).unwrap());
+            });
+            let (pull_requests, ..) =
+                listing(&gh, &repository, &mut memory, freshness, &cancellation).unwrap();
+            (forge.take(), pull_requests[0].merges_cleanly())
+        };
+        let says = |mergeable| *forge.mergeable.lock().unwrap() = mergeable;
+
+        says("UNKNOWN");
+        assert_eq!(poll(Freshness::Watched), (vec!["listing"], None));
+        says("CONFLICTING");
+        assert_eq!(
+            poll(Freshness::Watched),
+            (vec!["probe", "listing"], Some(false))
+        );
+        assert_eq!(poll(Freshness::Watched), (vec!["probe"], Some(false)));
+
+        // Until GitHub knows better its last answer stands, and one that never
+        // comes is not waited for every poll.
+        says("UNKNOWN");
+        assert_eq!(
+            poll(Freshness::Fresh),
+            (vec!["probe", "listing"], Some(false))
+        );
+        for _ in 0..MERGES_SETTLE_IN {
+            assert_eq!(
+                poll(Freshness::Watched),
+                (vec!["probe", "listing"], Some(false))
+            );
+        }
+        assert_eq!(poll(Freshness::Watched), (vec!["probe"], Some(false)));
     }
 
     #[test]
@@ -2123,6 +2236,7 @@ mod tests {
                 .map(|&(number, updated)| pull_request(number, "a", "a", "OPEN", updated))
                 .collect(),
             failed_check_pages: HashSet::new(),
+            unsettled_merges: 0,
             viewer: "me".into(),
             probed_at: Some(Instant::now()),
             failed: None,
@@ -2357,6 +2471,7 @@ mod tests {
         };
         let mut held = with(vec![check("a", "SUCCESS"), check("b", "FAILURE")], "a");
         held.status_check_state = Some(RemoteValue("FAILURE".into()));
+        held.summary = Some("What it does.".into());
         for (state, head, listed) in [
             ("FAILURE", "a", 2),
             // It now comes to something else, or is another commit's.
@@ -2364,8 +2479,9 @@ mod tests {
             ("FAILURE", "b", 1),
         ] {
             let mut found = with(vec![check("All checks", state)], head);
-            keep_checks(&mut found, &held);
+            keep_details(&mut found, &held);
             assert_eq!(found.check_summaries().len(), listed);
+            assert_eq!(found.summary, held.summary);
             assert!(lacks_checks(&found), "it is still to be read again");
         }
         // The failure is among those not listed, so the summary says it.
@@ -2373,7 +2489,7 @@ mod tests {
         partial.status_check_state = held.status_check_state.clone();
         partial.status_check_count = Some(2);
         let mut found = with(vec![check("All checks", "FAILURE")], "a");
-        keep_checks(&mut found, &partial);
+        keep_details(&mut found, &partial);
         assert_eq!(found.check_summaries()[0].state.0, "FAILURE");
     }
 

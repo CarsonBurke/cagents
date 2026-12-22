@@ -51,7 +51,7 @@ required-features = ["engine"]
 name = "agent_pdfs"
 required-features = ["engine"]
 [dependencies]
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 # Zeroes every buffer that held an imported cookie's value.

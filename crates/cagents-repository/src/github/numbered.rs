@@ -151,9 +151,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
         self.read_numbered(repository, numbers, false, timeout, cancellation)
     }
 
-    /// As [`Self::view_numbered`], with every check of each pull request and
-    /// one request per [`PULL_REQUEST_CHECKS_BATCH`] numbers. It always asks
-    /// GitHub: a shared answer may be from a read that listed no checks.
+    /// As [`Self::view_numbered`], with every check of each pull request, the
+    /// first sentence of its description and one request per
+    /// [`PULL_REQUEST_CHECKS_BATCH`] numbers. It always asks GitHub: a shared
+    /// answer may be from a read that listed no checks.
     pub fn view_numbered_with_checks(
         &self,
         repository: &GitHubRepoKey,
@@ -384,7 +385,10 @@ fn decode_numbered(
                 decode_branch_pull_request(node, repository)
             };
             match found {
-                Ok(found) if found.number == number => Numbered::PullRequest(Box::new(found)),
+                Ok(mut found) if found.number == number => {
+                    found.summarize();
+                    Numbered::PullRequest(Box::new(found))
+                }
                 _ => Numbered::Unanswered,
             }
         }
@@ -601,6 +605,8 @@ mod tests {
             .map(|number| {
                 let mut pull = pull_request(number, "OPEN");
                 pull.as_object_mut().unwrap().remove("headRef");
+                pull["body"] = "What it does. The rest of it.".into();
+                pull["createdAt"] = "2025-12-31T00:00:00Z".into();
                 pull["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {
                     "state": "FAILURE",
                     "contexts": {"totalCount": 2, "pageInfo": {"hasNextPage": false}, "nodes": [
@@ -631,6 +637,11 @@ mod tests {
             let checks = found.check_summaries();
             assert_eq!(checks.len(), 2, "{checks:?}");
             assert_eq!(checks[0].state.0, "FAILURE");
+            // Answers are held and shared, so of a description only what a
+            // card says of it.
+            assert_eq!(found.summary.as_deref(), Some("What it does."));
+            assert_eq!(found.body, None);
+            assert_eq!(found.created_at.as_deref(), Some("2025-12-31T00:00:00Z"));
         }
         assert!(matches!(&answers[11], Numbered::Issue(issue) if issue.number == 12));
         // Before, each was its own `gh pr view`.
