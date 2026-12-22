@@ -98,23 +98,20 @@ pub(super) struct Stopped {
 
 impl Stopped {
     /// How a run that waited to go on, or was sent to and never started,
-    /// ends once it won't.
-    pub(super) fn end(self, state: State, result: ResultSummary, forgone: bool) -> ResultSummary {
+    /// ends once it won't. Its provider had its prompt and may have worked on
+    /// it, so what `result` says of a cancelled prompt, that it was never
+    /// sent, is true only of the one to carry it on and gives way to what
+    /// stopped the run.
+    pub(super) fn end(self, state: State, result: ResultSummary) -> ResultSummary {
         let mut ended = self.result;
-        match state {
-            State::Failed if self.prompt.is_some() => {
-                let reason = result.diagnostic.unwrap_or_default();
-                let reason = reason.trim().trim_end_matches('.');
-                ended.diagnostic = Some(if reason.is_empty() {
-                    NOT_CARRIED_ON.into()
-                } else {
-                    format!("{NOT_CARRIED_ON}: {reason}")
-                });
-            }
-            State::Cancelled if !forgone && result.diagnostic.is_some() => {
-                ended.diagnostic = result.diagnostic;
-            }
-            _ => {}
+        if state == State::Failed && self.prompt.is_some() {
+            let reason = result.diagnostic.unwrap_or_default();
+            let reason = reason.trim().trim_end_matches('.');
+            ended.diagnostic = Some(if reason.is_empty() {
+                NOT_CARRIED_ON.into()
+            } else {
+                format!("{NOT_CARRIED_ON}: {reason}")
+            });
         }
         ended
     }

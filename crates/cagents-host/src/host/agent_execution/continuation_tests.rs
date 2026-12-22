@@ -11,7 +11,7 @@ use super::{
 use crate::{
     account::{UsageStatus, routing::AUTOMATIC_MARKER},
     agent_execution::{
-        Authority, Control, Destination, Operation, Reply, Run, State as RunState, Submit,
+        Accepted, Authority, Control, Destination, Operation, Reply, Run, State as RunState, Submit,
     },
     host::client::process_request,
     model::{AgentId, LaunchRecipe},
@@ -854,6 +854,47 @@ fn an_agents_run_fails_where_every_account_is_out() {
     agent.assert_failed_at_the_limit(run);
     agent.chat.settled();
     agent.chat.assert_stays(2);
+}
+
+/// Taking back the prompt that carries a run on, as a Stop does while its
+/// provider gets ready, doesn't make a run that already worked one that was
+/// never sent.
+#[test]
+fn a_run_stopped_before_it_goes_on_keeps_what_the_limit_left() {
+    if isolated("host::agent_execution::continuation::tests::a_run_stopped_before_it_goes_on_keeps_what_the_limit_left").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let host = &agent.chat.host;
+    let run = agent.stopped_and_undecided();
+    let control = host.lock().unwrap().control_gate.clone();
+    let gate = super::super::agent_gate(host, agent.agent);
+    let mut dispatch = gate.lock().unwrap();
+    {
+        // As its dispatcher does, once the conversation has another account.
+        let registry = registry(host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let chat = agent.chat.chat.id;
+        assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+        let accepted = Accepted {
+            agent: registry.agent(agent.agent).unwrap(),
+            run: registry.agent_run(run).unwrap(),
+            created: true,
+        };
+        assert!(registry.claim_agent_dispatch(&accepted, now()).unwrap());
+    }
+    *dispatch = Some(super::super::Undelivered {
+        run,
+        admission: Some(control.shared().retain(std::sync::Arc::clone(&control))),
+    });
+    assert!(super::super::withdraw_undelivered(host, &mut dispatch, Some(run)).unwrap());
+    *dispatch = None;
+    drop(dispatch);
+    let ended = run_ended(host, run);
+    assert_eq!(ended.state, RunState::Cancelled);
+    let said = ended.result.diagnostic.unwrap();
+    assert!(said.contains("hit your weekly limit"), "{said}");
+    assert_eq!(agent.chat.prompts().len(), 2);
 }
 
 #[test]

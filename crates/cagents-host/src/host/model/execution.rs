@@ -3432,12 +3432,23 @@ impl Registry {
                     let returned = unsent
                         && run.provider_key.is_none()
                         && super::mailbox::return_run_message_in(&tx, run.id)?;
+                    // One waiting to go on past a usage limit was sent before,
+                    // so it ends as that stopped it, not as unsent.
+                    let limited =
+                        if run.state == State::Accepted && (unsent || end == ProcessEnd::Closed) {
+                            limits::stopped(&tx, run.id)?
+                        } else {
+                            None
+                        };
                     // Teardown was confirmed, so this is a deliberate stop, not
                     // lost evidence (`Interrupted`). Cancelled leaves the agent
                     // free to take new work; nothing resends this prompt.
                     run.state = State::Cancelled;
                     if pending.is_some() {
                         run.result.diagnostic = Some("The provider was retired before its launch could be bound; no prompt was submitted".into());
+                    } else if let Some(limited) = limited {
+                        changed = true;
+                        run.result = limited.end(State::Cancelled, ResultSummary::default());
                     } else if end == ProcessEnd::Stopped && unsent {
                         changed = true;
                         run.result.diagnostic = Some(
@@ -4315,7 +4326,7 @@ fn apply_run_update(
                 State::Failed | State::Cancelled if limited.is_some() => (
                     state,
                     match limited {
-                        Some(limited) => limited.end(state, result, forgone),
+                        Some(limited) => limited.end(state, result),
                         None => result,
                     },
                 ),

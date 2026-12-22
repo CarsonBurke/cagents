@@ -172,6 +172,67 @@ fn an_interrupt_ends_a_run_a_limit_stopped() {
     }
 }
 
+/// Its provider had its prompt and may have changed files, so however it is
+/// stopped it never reads as one that was not sent, which would invite its
+/// owner to send the work again.
+#[test]
+fn a_run_a_limit_stopped_never_ends_as_unsent() {
+    for sent in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, _queued) = stopped_at_limit(&mut registry, &spawn, 5);
+        let run = head.run.id;
+        if sent {
+            let chat = chat(&registry, run);
+            assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            assert!(claim(&mut registry, run, 6));
+        }
+        let revision = registry.agent_run(run).unwrap().revision;
+        registry
+            .update_agent_run(
+                run,
+                revision,
+                Update::Finished {
+                    state: State::Cancelled,
+                    result: ResultSummary {
+                        diagnostic: Some(
+                            "Cancelled before the provider received the prompt".into(),
+                        ),
+                        ..Default::default()
+                    },
+                },
+                7,
+            )
+            .unwrap();
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, State::Cancelled);
+        assert_eq!(ended.result, limited());
+        assert!(ended.provider_key.is_some());
+    }
+}
+
+/// Closing the agent keeps what its stopped run had done and why it stopped.
+#[test]
+fn closing_an_agent_ends_its_run_as_the_limit_stopped_it() {
+    for sent in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+        let run = head.run.id;
+        if sent {
+            let chat = chat(&registry, run);
+            assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            assert!(claim(&mut registry, run, 6));
+        }
+        let source = registry.agent(head.agent.id).unwrap().session.unwrap();
+        assert!(registry.retire_agent_process(&source, 7).unwrap());
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, State::Cancelled);
+        assert_eq!(ended.result, limited());
+        let behind = registry.agent_run(queued).unwrap();
+        assert_eq!(behind.state, State::Cancelled);
+        assert_eq!(behind.result, ResultSummary::default());
+    }
+}
+
 /// An account someone chose for the agent is kept, and so is a person's hold
 /// on what it does next: neither run waits.
 #[test]
