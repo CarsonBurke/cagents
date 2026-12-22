@@ -120,3 +120,134 @@ impl Shared {
         Arc::make_mut(&mut self.sizes).retain(|span, _| spans.contains(span));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::host::work::{
+        own::{Commit, OwnCommits},
+        scan,
+    };
+
+    #[test]
+    fn work_without_a_size_is_measured_last_touched_first() {
+        let card = |branch: &str, touched: u64, state: Option<&str>| {
+            let mut card = serde_json::json!({
+                "project": "/repo/.git",
+                "project_name": "repo",
+                "key": {"branch": branch},
+                "branch": branch,
+                "worktree": null,
+                "head": {"oid": branch, "committed_at_unix_ms": null},
+                "comparison": {"base": "origin/main", "ahead": 1, "behind": 0},
+                "dirty": null,
+                "pull_request": null,
+                "linear": null,
+                "sessions": [],
+                "last_activity": {"at_unix_ms": touched, "source": "commit"},
+                "error": null,
+                "column": "in_progress",
+                "derived": "in_progress",
+                "pinned": false
+            });
+            if let Some(state) = state {
+                card["pull_request"] = serde_json::json!({
+                    "number": 7,
+                    "title": "Seven",
+                    "url": "https://github.com/me/repo/pull/7",
+                    "state": state,
+                    "draft": false,
+                    "head_oid": branch,
+                    "contains_local_head": true,
+                    "checks": null,
+                    "review": null,
+                    "updated_at": "",
+                    "size": {"additions": 1, "deletions": 1, "files": 1}
+                });
+            }
+            serde_json::from_value::<crate::work::Item>(card).unwrap()
+        };
+        let items = vec![
+            card("old", 1, None),
+            card("measured", 2, None),
+            card("unreadable", 3, None),
+            card("new", 4, None),
+            // GitHub counts an open pull request, a merged one is no longer
+            // work, and neither is what everything lands on.
+            card("open", 5, Some("open")),
+            card("merged", 6, Some("merged")),
+            card("main", 7, None),
+        ];
+        let own = OwnCommits::read(
+            None,
+            "base",
+            items
+                .iter()
+                .map(|item| (item.branch.as_deref().unwrap(), true))
+                .collect(),
+            |heads| {
+                let commit = Commit {
+                    parents: vec!["base".into()],
+                    subject: "Change".into(),
+                    summary: None,
+                };
+                Ok::<_, String>(
+                    heads
+                        .iter()
+                        .map(|head| ((*head).to_owned(), commit.clone()))
+                        .collect(),
+                )
+            },
+        );
+        let sizes = Sizes::from([
+            (
+                own.of("measured").unwrap().span.clone(),
+                Some(Size::default()),
+            ),
+            (own.of("unreadable").unwrap().span.clone(), None),
+        ]);
+        let mut board = Board {
+            generated_at_unix_ms: 0,
+            stale_after_days: 7,
+            projects: vec![crate::work::Project {
+                repository: "/repo/.git".into(),
+                name: "repo".into(),
+                root: None,
+                base: Some("origin/main".into()),
+                scanned_at_unix_ms: None,
+                scan_error: None,
+                forge: crate::work::Forge::NotGitHub,
+            }],
+            items,
+            linear_unavailable: None,
+        };
+        // As a card that was measured says for itself.
+        board.items[1].size = Some(Size::default());
+        let local = scan::Local {
+            own,
+            ..scan::Local::default()
+        };
+        let asked = unmeasured(
+            &board,
+            &[ProjectView {
+                repository: Path::new("/repo/.git"),
+                name: "repo",
+                local: Some(&local),
+                scan_error: None,
+                forge: &crate::work::Forge::NotGitHub,
+                snapshot: None,
+            }],
+            &sizes,
+        );
+        assert_eq!(
+            asked
+                .iter()
+                .map(|commits| commits.span.head.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "old"]
+        );
+        assert!(asked.iter().all(|commits| commits.base == "base"));
+    }
+}

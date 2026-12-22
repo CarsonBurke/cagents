@@ -271,32 +271,122 @@ fn polling_handle() -> Handle {
     Handle::idle(Weak::new())
 }
 
+fn git(root: &Path, arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Scans all of `repository`, which `handle` tracks, as a worker would.
+fn scan_fully(handle: &Handle, repository: &Path) {
+    let job = {
+        let mut shared = handle.shared();
+        let tracked = shared.projects.get_mut(repository).unwrap();
+        tracked.scans_started += 1;
+        Job {
+            repository: repository.to_owned(),
+            id: tracked.id,
+            previous: tracked.local.clone(),
+            change: full_change(),
+            full: true,
+            in_use: Arc::default(),
+            hints: tracked.hints.clone(),
+            sequence: tracked.scans_started,
+        }
+    };
+    let result = scan::scan(scan::Input {
+        id: job.id,
+        repository: &job.repository,
+        previous: job.previous.as_deref(),
+        change: &job.change,
+        full: job.full,
+        in_use: &job.in_use,
+        hints: &job.hints,
+        now_unix_ms: now_unix_ms(),
+        cancellation: &handle.0.cancellation,
+    });
+    handle.publish(job, result);
+}
+
+/// A board waits for no measuring: a card says what its work does at once,
+/// and how much that is on a later board, which watchers are sent.
+#[test]
+fn cards_are_measured_after_the_board_that_lacks_their_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let linked = directory.path().join("linked");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, ["init", "-q", "-b", "main"]);
+    git(&root, ["commit", "-q", "--allow-empty", "-m", "initial"]);
+    let checkout = linked.to_str().unwrap();
+    git(&root, ["worktree", "add", "-q", "-b", "cache", checkout]);
+    std::fs::write(linked.join("cache.txt"), "kept\nkept\n").unwrap();
+    git(&linked, ["add", "."]);
+    git(&linked, ["commit", "-q", "-m", "Add a cache"]);
+
+    let repository = root.join(".git");
+    let handle = polling_handle();
+    handle.shared().track(&repository, "repo", 0, None).forge = Forge::NotGitHub;
+    scan_fully(&handle, &repository);
+    let host = super::super::service::test_host();
+    let selected = [test_project(repository.to_str().unwrap())];
+    let card = || {
+        let board = handle.assemble(&host, &selected);
+        assert_eq!(board.items.len(), 1);
+        board.items.into_iter().next().unwrap()
+    };
+    let unmeasured = card();
+    assert_eq!(unmeasured.title(), "Add a cache");
+    assert_eq!(unmeasured.size(), None);
+
+    let observed = handle.0.publisher.observe().unwrap();
+    let worker = std::thread::spawn({
+        let handle = handle.clone();
+        move || handle.size_loop()
+    });
+    handle.0.publisher.wait(observed, Duration::from_secs(30));
+    assert_eq!(
+        card().size(),
+        Some(crate::work::Size {
+            additions: 2,
+            deletions: 0,
+            files: 1,
+        })
+    );
+    assert!(handle.0.unmeasured.pop().is_none(), "measured once");
+
+    // The branch moves on: its old size goes once its new one is known.
+    git(&linked, ["commit", "-q", "--allow-empty", "-m", "Again"]);
+    scan_fully(&handle, &repository);
+    let observed = handle.0.publisher.observe().unwrap();
+    assert_eq!(card().size(), None);
+    handle.0.publisher.wait(observed, Duration::from_secs(30));
+    assert_eq!(card().size().map(|size| size.files), Some(1));
+    assert_eq!(handle.shared().sizes.len(), 1);
+    handle.0.unmeasured.stop();
+    worker.join().unwrap();
+}
+
 #[cfg(target_os = "linux")] // Writes on-disk ref names that APFS rejects.
 fn non_utf8_branch_work_cards(previous_scan: bool) {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-
-    fn git(root: &Path, arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> String {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-            ])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(arguments)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    }
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("repo");
@@ -318,35 +408,7 @@ fn non_utf8_branch_work_cards(previous_scan: bool) {
     let repository = root.join(".git");
     let handle = polling_handle();
     handle.shared().track(&repository, "repo", 0, None).forge = Forge::NotGitHub;
-    let refresh = || {
-        let job = {
-            let mut shared = handle.shared();
-            let tracked = shared.projects.get_mut(&repository).unwrap();
-            tracked.scans_started += 1;
-            Job {
-                repository: repository.clone(),
-                id: tracked.id,
-                previous: tracked.local.clone(),
-                change: full_change(),
-                full: true,
-                in_use: Arc::default(),
-                hints: tracked.hints.clone(),
-                sequence: tracked.scans_started,
-            }
-        };
-        let result = scan::scan(scan::Input {
-            id: job.id,
-            repository: &job.repository,
-            previous: job.previous.as_deref(),
-            change: &job.change,
-            full: job.full,
-            in_use: &job.in_use,
-            hints: &job.hints,
-            now_unix_ms: now_unix_ms(),
-            cancellation: &handle.0.cancellation,
-        });
-        handle.publish(job, result);
-    };
+    let refresh = || scan_fully(&handle, &repository);
     if previous_scan {
         refresh();
         assert!(handle.shared().projects[&repository].local.is_some());

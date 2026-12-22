@@ -378,7 +378,11 @@ mod tests {
         let mut checked = node(2, "OPEN");
         checked["reviewDecision"] = "APPROVED".into();
         checked["additions"] = 7.into();
+        checked["deletions"] = 2.into();
         checked["changedFiles"] = 3.into();
+        checked["createdAt"] = "2026-11-10T00:00:00Z".into();
+        checked["mergeable"] = "CONFLICTING".into();
+        checked["body"] = "## Summary\n\nSays what broke. And why.\n\nMore.".into();
         checked["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
             {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
              "checkSuite": {"workflowRun": {"workflow": {"name": "Build"}}}},
@@ -428,6 +432,23 @@ mod tests {
         );
         assert_eq!(listing.open[0].additions, Some(7));
         assert_eq!(listing.open[0].changed_files, Some(3));
+        // Of its description, only what that says first is kept.
+        assert_eq!(listing.open[0].summary.as_deref(), Some("Says what broke."));
+        assert_eq!(listing.open[0].body, None);
+        assert_eq!(listing.open[1].summary, None);
+        let carded = listing.open[0].to_work(true);
+        assert_eq!(
+            carded.size,
+            Some(crate::work::Size {
+                additions: 7,
+                deletions: 2,
+                files: 3,
+            })
+        );
+        assert_eq!(carded.created_at.as_deref(), Some("2026-11-10T00:00:00Z"));
+        assert_eq!(carded.mergeable, Some(false));
+        let carded = listing.open[1].to_work(true);
+        assert_eq!((carded.size, carded.mergeable), (None, None));
         assert_eq!(listing.open[1].status_check_rollup, Some(vec![]));
         assert_eq!(
             listing.all.iter().map(|pr| pr.number).collect::<Vec<_>>(),

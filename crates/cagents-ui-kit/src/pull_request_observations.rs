@@ -513,6 +513,12 @@ mod tests {
                 ..Default::default()
             }),
             review: Some(Review::Approved),
+            size: Some(crate::work::Size {
+                additions: 3,
+                deletions: 1,
+                files: 4,
+            }),
+            mergeable: Some(true),
             ..row(URL, PullRequestState::Open, 1, 1)
         };
         let listed = conversation_row(own.clone(), detail.to_vec());
@@ -553,6 +559,8 @@ mod tests {
             let board = shown(&seen, &own);
             assert_eq!(board.checks, own.checks.filter(|_| checks));
             assert_eq!(board.review, own.review.filter(|_| review));
+            assert_eq!(board.size, own.size.filter(|_| lines));
+            assert_eq!(board.mergeable, own.mergeable.filter(|_| checks));
             let inspector = seen.conversation_row(&listed).unwrap();
             assert_eq!(
                 inspector.checks.as_slice(),

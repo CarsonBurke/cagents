@@ -350,6 +350,57 @@ mod tests {
     }
 
     #[test]
+    fn work_goes_by_the_best_words_anyone_has_for_it() {
+        let mut card = item();
+        card.key = ItemKey::Branch("fix/redirect".into());
+        assert_eq!(card.words(), None);
+        assert_eq!(card.title(), "fix/redirect");
+        let titled = |provider, title: &str| Session {
+            provider,
+            title: Some(title.into()),
+            ..session(ActivityState::Idle)
+        };
+        // A shell's title is where it is, not what the work is.
+        card.sessions = vec![titled(None, "~/repo")];
+        assert_eq!(card.words(), None);
+        card.sessions
+            .push(titled(Some(crate::agent::Provider::Claude), "Redirects"));
+        assert_eq!(card.title(), "Redirects");
+        card.subject = Some("fix: keep the query on a redirect".into());
+        assert_eq!(card.title(), "fix: keep the query on a redirect");
+        card.record.filed = Some(Filed {
+            id: uuid::Uuid::nil(),
+            title: "Keep the query on a redirect".into(),
+        });
+        assert_eq!(card.title(), "Keep the query on a redirect");
+        card.pull_request = Some(PullRequest {
+            title: "Redirects keep their query".into(),
+            ..pull_request(PullRequestState::Merged, false)
+        });
+        assert_eq!(card.title(), "Redirects keep their query");
+    }
+
+    #[test]
+    fn an_open_pull_request_counts_its_own_changes() {
+        let size = |additions| {
+            Some(Size {
+                additions,
+                ..Size::default()
+            })
+        };
+        let mut card = item();
+        card.size = size(3);
+        assert_eq!(card.size(), size(3));
+        card.pull_request = Some(pull_request(PullRequestState::Open, false));
+        assert_eq!(card.size(), size(3), "GitHub has not said");
+        card.pull_request.as_mut().unwrap().size = size(5);
+        assert_eq!(card.size(), size(5));
+        // Commits made after it merged are not in it.
+        card.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+        assert_eq!(card.size(), size(3));
+    }
+
+    #[test]
     fn candidates_are_open_pull_requests_and_work_nothing_else_has() {
         let project = Project {
             repository: "/repo/.git".into(),

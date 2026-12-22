@@ -1103,6 +1103,62 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_goes_by_the_commits_it_adds_and_is_read_again_only_when_it_moves() {
+        let fixture = fixture();
+        let rev = |revision: &str| {
+            git(&fixture.root, &["rev-parse", revision])
+                .trim()
+                .to_owned()
+        };
+        let subject = |local: &Local, revision: &str| {
+            local
+                .own
+                .of(&rev(revision))
+                .and_then(|own| own.subject.clone())
+        };
+        let everything = git_watch::Change {
+            membership: true,
+            topology: true,
+            references: true,
+            ..Default::default()
+        };
+        let first = run(&fixture, None, &everything);
+        assert_eq!(subject(&first, "feature").as_deref(), Some("two"));
+        assert_eq!(subject(&first, "main"), None);
+        let again = run(&fixture, Some(&first), &everything);
+        assert!(Arc::ptr_eq(&first.own, &again.own));
+
+        // A checkout of an earlier commit is no branch, so the branch still
+        // goes by its first.
+        std::fs::write(fixture.linked.join("README"), "three\n").unwrap();
+        git(&fixture.linked, &["commit", "-q", "-am", "three"]);
+        let looking = fixture.root.with_file_name("looking");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                looking.to_str().unwrap(),
+                "feature^",
+            ],
+        );
+        // Its pull request's branches go too, or they would end where it was.
+        git(&fixture.root, &["branch", "-D", "mine", "theirs"]);
+        let moved = run(&fixture, Some(&again), &everything);
+        assert_eq!(subject(&moved, "feature").as_deref(), Some("two"));
+        assert_eq!(subject(&moved, "feature^").as_deref(), Some("two"));
+
+        // One built on it goes by what it adds.
+        git(&looking, &["switch", "-q", "-c", "stacked", "feature"]);
+        git(&looking, &["commit", "-q", "--allow-empty", "-m", "four"]);
+        let stacked = run(&fixture, Some(&moved), &everything);
+        assert_eq!(subject(&stacked, "stacked").as_deref(), Some("four"));
+        assert_eq!(subject(&stacked, "feature").as_deref(), Some("two"));
+    }
+
+    #[test]
     fn an_open_pull_request_contains_a_branch_it_is_ahead_of() {
         let fixture = fixture();
         let rev = |revision: &str| {

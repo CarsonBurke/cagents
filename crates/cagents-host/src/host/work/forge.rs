@@ -1110,6 +1110,7 @@ mod tests {
                 self.0.lock().unwrap().push("view".into());
                 let mut open = node(2, "open", "OPEN");
                 open["headRepositoryOwner"] = serde_json::json!({"login": "me"});
+                open["body"] = "What it does. The rest of it.".into();
                 open["statusCheckRollup"] = serde_json::json!([
                     {"__typename": "StatusContext", "context": "a", "state": "SUCCESS"},
                     {"__typename": "StatusContext", "context": "b", "state": "FAILURE"},
@@ -1189,8 +1190,14 @@ mod tests {
         let (requests, snapshot) = poll(&mut memory);
         assert_eq!(requests, ["lookup 12", "view"]);
         assert_eq!(snapshot.others.len(), 61);
-        // The open one is read with each of its checks.
+        // The open one is read with each of its checks, and of its
+        // description only what a card says.
         assert_eq!(snapshot.others["open"].check_summaries().len(), 2);
+        assert_eq!(
+            snapshot.others["open"].summary.as_deref(),
+            Some("What it does.")
+        );
+        assert_eq!(snapshot.others["open"].body, None);
         // Finished ones stand however long; the open one and the branch
         // without one are asked again once theirs expire.
         for (at, ..) in memory.others.values_mut() {

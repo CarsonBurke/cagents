@@ -610,6 +610,131 @@ mod tests {
     }
 
     #[test]
+    fn commits_parse_with_their_parents_and_what_their_message_says_first() {
+        let output = format!(
+            "{A}\0{B} {B}\0Merge\tmain\0\0\n\
+             {B}\0\0{}\0Why it does. And how.\n\nMore.\n\0\n",
+            "long ".repeat(100)
+        );
+        let commits = parse_commits(output.as_bytes()).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].0, A);
+        assert_eq!(commits[0].1.parents, [B, B]);
+        assert_eq!(commits[0].1.subject, "Mergemain");
+        assert_eq!(commits[0].1.summary, None);
+        assert_eq!(commits[1].1.parents, <[String; 0]>::default());
+        assert_eq!(commits[1].1.subject.chars().count(), SUBJECT_CHARS);
+        assert_eq!(commits[1].1.summary.as_deref(), Some("Why it does."));
+        assert!(parse_commits(b"").unwrap().is_empty());
+        assert!(parse_commits(format!("{A}\0{B}\0cut\0\n").as_bytes()).is_err());
+    }
+
+    /// Exercises the real Git commands on a branch that adds, renames and
+    /// deletes, and that has since merged what landed on the default branch.
+    #[test]
+    fn a_branch_s_own_commits_are_read_and_measured_from_where_it_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=Test", "-c", "user.email=me@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(arguments)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let write = |name: &str, content: &[u8]| fs::write(root.join(name), content).unwrap();
+        let numbered = |lines: std::ops::Range<u32>| {
+            lines
+                .map(|line| format!("line {line}\n"))
+                .collect::<String>()
+        };
+        git(&["init", "-q"]);
+        write("moved.txt", numbered(0..20).as_bytes());
+        write("shared.txt", b"one\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let fork = git(&["rev-parse", "HEAD"]);
+
+        git(&["switch", "-q", "-c", "cache"]);
+        write("cache.txt", b"kept\nkept\n");
+        git(&["add", "."]);
+        git(&[
+            "commit",
+            "-q",
+            "-m",
+            "Add a cache",
+            "-m",
+            "Answers are kept. And more.",
+        ]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["mv", "moved.txt", "renamed.txt"]);
+        write("renamed.txt", numbered(0..19).as_bytes());
+        write("picture.png", b"\0\x01\x02");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "Move it"]);
+        let second = git(&["rev-parse", "HEAD"]);
+
+        git(&["switch", "-q", "main"]);
+        write("shared.txt", b"one\ntwo\n");
+        git(&["commit", "-q", "-am", "landed since"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "-q", "cache"]);
+        git(&["merge", "-q", "--no-edit", "main"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let service = RepositoryService::system("git");
+        let census = Census::new(&service);
+        let cancellation = CancellationToken::new();
+        // A head Git was never sent costs the others nothing.
+        let commits = census
+            .commits_beyond(root, &base, &[&head, A], &cancellation)
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            commits.keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([&first, &second, &head])
+        );
+        assert_eq!(commits[&first].parents, [fork]);
+        assert_eq!(commits[&first].subject, "Add a cache");
+        assert_eq!(
+            commits[&first].summary.as_deref(),
+            Some("Answers are kept.")
+        );
+        assert_eq!(commits[&head].parents, [second.clone(), base.clone()]);
+
+        // What the default branch gained is not the branch's, a rename is one
+        // file, and a picture has no lines.
+        let size = |head: &str| census.size_beyond(root, &base, head, &cancellation);
+        assert_eq!(
+            size(&head).unwrap(),
+            Size {
+                additions: 2,
+                deletions: 1,
+                files: 3,
+            }
+        );
+        assert_eq!(size(&head).unwrap(), size(&second).unwrap());
+        assert_eq!(size(&base).unwrap(), Size::default());
+        assert!(size(A).is_err());
+    }
+
+    #[test]
     fn ref_batches_cover_every_ref_in_order() {
         let refs = (0..5000)
             .map(|index| OsString::from(format!("refs/heads/branch-{index:05}")))
