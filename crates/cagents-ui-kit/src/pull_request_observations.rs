@@ -703,6 +703,10 @@ mod tests {
                     derived: crate::work::Column::InReview,
                     pinned: false,
                     head_comparison,
+                    subject: None,
+                    summary: None,
+                    size: None,
+                    record: crate::work::Record::default(),
                 }],
                 linear_unavailable: None,
             })
