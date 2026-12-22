@@ -29,6 +29,8 @@ pub struct TextInput<'a, Message> {
     on_input: Option<Rc<dyn Fn(String) -> Message + 'a>>,
     on_focus: Option<Message>,
     combobox: Option<Combobox>,
+    /// Whether what stands before the text is more than a picture.
+    leading_controls: bool,
 }
 
 /// What a field that keeps focus while its keys move a highlight says of
@@ -77,6 +79,85 @@ impl State {
 }
 
 impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
+    /// The field itself, as assistive technology reads it.
+    fn field_nodes(&self, layout: Layout<'_>, tree: &Tree) -> A11yTree {
+        use widget::text_input::cursor;
+        let own = tree.state.downcast_ref::<State>();
+        let state = tree.children[0]
+            .state
+            .downcast_ref::<widget::text_input::State>();
+        let mut node = Node::new(if self.secret {
+            Role::PasswordInput
+        } else if self.combobox.is_some() {
+            Role::EditableComboBox
+        } else {
+            Role::TextInput
+        });
+        if let Some(Combobox { listbox, active }) = &self.combobox {
+            node.set_expanded(true);
+            node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
+            if let Some(active) = active {
+                node.set_active_descendant(A11yId::from(active.clone()).into());
+            }
+        }
+        node.set_label(self.name.as_ref());
+        node.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
+        if self.on_input.is_none() {
+            node.set_disabled();
+            node.set_read_only();
+        } else {
+            node.add_action(Action::Focus);
+            node.add_action(Action::SetValue);
+            if !self.private {
+                node.add_action(Action::ReplaceSelectedText);
+                node.add_action(Action::SetTextSelection);
+            }
+        }
+        if self.private {
+            return A11yTree::leaf(node, own.id.clone());
+        }
+        let text = state.tracked_value.to_string();
+        let (anchor, focus) = match state.cursor().state(&state.tracked_value) {
+            cursor::State::Index(index) => (index, index),
+            cursor::State::Selection { start, end } => (start, end),
+        };
+        // A secret never reaches any accessibility property or child, even
+        // when the caller opts to reveal its visual representation elsewhere.
+        let exposed = if self.secret {
+            "•".repeat(text.graphemes(true).count())
+        } else {
+            text.clone()
+        };
+        let anchor = if self.secret {
+            anchor
+        } else {
+            grapheme_to_character(&text, anchor)
+        };
+        let focus = if self.secret {
+            focus
+        } else {
+            grapheme_to_character(&text, focus)
+        };
+        node.set_value(exposed.clone());
+        node.set_text_selection(TextSelection {
+            anchor: TextPosition {
+                node: own.run_node_id(),
+                character_index: anchor,
+            },
+            focus: TextPosition {
+                node: own.run_node_id(),
+                character_index: focus,
+            },
+        });
+        let mut run = Node::new(Role::TextRun);
+        run.set_value(exposed.clone());
+        run.set_character_lengths(character_lengths(&exposed));
+        run.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
+        A11yTree::node_with_child_tree(
+            A11yNode::new(node, own.id.clone()),
+            A11yTree::leaf(run, own.run_id.clone()),
+        )
+    }
     pub fn new(name: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, str>>) -> Self {
         let name = name.into();
         let value = value.into();
@@ -90,6 +171,7 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
             on_input: None,
             on_focus: None,
             combobox: None,
+            leading_controls: false,
         }
     }
     /// The search field of a picker that keeps keyboard focus while its
@@ -186,6 +268,12 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
     pub fn leading_icon(mut self, icon: Element<'a, Message>) -> Self {
         self.inner = self.inner.leading_icon(icon);
         self
+    }
+    /// [`Self::leading_icon`] for controls that stand before the text: they
+    /// are announced before the field, and Tab reaches them there.
+    pub fn leading_controls(mut self, controls: Element<'a, Message>) -> Self {
+        self.leading_controls = true;
+        self.leading_icon(controls)
     }
     pub fn trailing_icon(mut self, icon: Element<'a, Message>) -> Self {
         self.inner = self.inner.trailing_icon(icon);
@@ -372,83 +460,16 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
             translation,
         )
     }
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
-        use widget::text_input::cursor;
-        let own = tree.state.downcast_ref::<State>();
-        let state = tree.children[0]
-            .state
-            .downcast_ref::<widget::text_input::State>();
-        let mut node = Node::new(if self.secret {
-            Role::PasswordInput
-        } else if self.combobox.is_some() {
-            Role::EditableComboBox
-        } else {
-            Role::TextInput
-        });
-        if let Some(Combobox { listbox, active }) = &self.combobox {
-            node.set_expanded(true);
-            node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
-            if let Some(active) = active {
-                node.set_active_descendant(A11yId::from(active.clone()).into());
-            }
-        }
-        node.set_label(self.name.as_ref());
-        node.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
-        if self.on_input.is_none() {
-            node.set_disabled();
-            node.set_read_only();
-        } else {
-            node.add_action(Action::Focus);
-            node.add_action(Action::SetValue);
-            if !self.private {
-                node.add_action(Action::ReplaceSelectedText);
-                node.add_action(Action::SetTextSelection);
-            }
-        }
-        if self.private {
-            return A11yTree::leaf(node, own.id.clone());
-        }
-        let text = state.tracked_value.to_string();
-        let (anchor, focus) = match state.cursor().state(&state.tracked_value) {
-            cursor::State::Index(index) => (index, index),
-            cursor::State::Selection { start, end } => (start, end),
-        };
-        // A secret never reaches any accessibility property or child, even
-        // when the caller opts to reveal its visual representation elsewhere.
-        let exposed = if self.secret {
-            "•".repeat(text.graphemes(true).count())
-        } else {
-            text.clone()
-        };
-        let anchor = if self.secret {
-            anchor
-        } else {
-            grapheme_to_character(&text, anchor)
-        };
-        let focus = if self.secret {
-            focus
-        } else {
-            grapheme_to_character(&text, focus)
-        };
-        node.set_value(exposed.clone());
-        node.set_text_selection(TextSelection {
-            anchor: TextPosition {
-                node: own.run_node_id(),
-                character_index: anchor,
-            },
-            focus: TextPosition {
-                node: own.run_node_id(),
-                character_index: focus,
-            },
-        });
-        let mut run = Node::new(Role::TextRun);
-        run.set_value(exposed.clone());
-        run.set_character_lengths(character_lengths(&exposed));
-        run.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
-        A11yTree::node_with_child_tree(
-            A11yNode::new(node, own.id.clone()),
-            A11yTree::leaf(run, own.run_id.clone()),
-        )
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> A11yTree {
+        let field = self.field_nodes(layout, tree);
+        let controls = self
+            .leading_controls
+            .then(|| {
+                self.inner
+                    .leading_a11y_nodes(layout, &tree.children[0], cursor)
+            })
+            .flatten();
+        A11yTree::join(controls.into_iter().chain([field]))
     }
     fn update(
         &mut self,

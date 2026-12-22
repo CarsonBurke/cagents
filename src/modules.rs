@@ -153,6 +153,7 @@ pub mod work;
 pub mod worktree_cleanup;
 use cagents_os::worktree_protection;
 pub use cagents_repository::worktree_content;
+pub mod worktree_deletion;
 pub mod worktree_setup;
 pub use terminal::ipc as terminal_ipc;
 /// The shared half of the sidebar model. Ungated: the CLI mutates it, the

@@ -218,3 +218,15 @@ a URL; `Response::url()` keeps upstream's `Option` signature.
 
 `crates/ceditor/src/app/portal_dialog_tests.rs` drives both portal dialogs
 against a fake `org.freedesktop.portal.FileChooser` on a private session bus.
+
+# A text input's leading element can hold controls
+
+`TextInput` drew its `leading_icon` but passed it no events and no
+operations, so a button there ignored every press and Tab. It now updates and
+operates the leading element before the text, as it already updated the
+trailing one, and `leading_a11y_nodes` returns what it holds for the
+application's own field to announce. cagents' Candidates filter keeps the
+conversation it is narrowed to there, with a button that lets it go.
+
+`ui_controls::field::tests::controls_before_the_text_are_pressed_reached_and_announced`
+in `crates/cagents-ui-kit` covers it.

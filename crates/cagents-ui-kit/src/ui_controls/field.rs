@@ -62,7 +62,7 @@ pub fn search_within<'a, Message: Clone + 'static>(
     value: impl Into<Cow<'a, str>>,
     chip: impl Into<Element<'a, Message>>,
 ) -> TextInput<'a, Message> {
-    search(placeholder, value).leading_icon(
+    search(placeholder, value).leading_controls(
         widget::row::with_children(vec![
             super::icon_slot(widget::icon(Icon::Search.handle()).size(design::ROW_ICON_SIZE)),
             widget::container(chip).height(LINE_HEIGHT).into(),
@@ -239,6 +239,77 @@ pub fn editor<'a, Message: Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Controls before a field's text act like any others: a press reaches
+    /// them and not the field, Tab stops on them first, and assistive
+    /// technology finds them outside the field.
+    #[test]
+    fn controls_before_the_text_are_pressed_reached_and_announced() {
+        use crate::ui_controls::accessibility_probe::{
+            control_bounds, focusable_bounds, headless_renderer,
+        };
+        use iced::advanced::{Shell, clipboard, layout, widget::Tree};
+        use iced::{Event, Point, Rectangle, Size, mouse};
+
+        #[derive(Debug, Clone, PartialEq)]
+        enum Said {
+            Everything,
+            Typed(String),
+        }
+        let field = || -> Element<'static, Said> {
+            search_within(
+                "Filter",
+                "",
+                widget::button::custom(widget::Space::new().width(20).height(10))
+                    .name("Show everything")
+                    .id(widget::Id::new("show-everything"))
+                    .padding(0)
+                    .on_press(Said::Everything),
+            )
+            .id(widget::Id::new("filter"))
+            .on_input(Said::Typed)
+            .into()
+        };
+        let controls = control_bounds(field(), 300.0);
+        let [(first, cross), (second, whole)] = &controls[..] else {
+            panic!("{controls:?}");
+        };
+        assert_eq!([first, second], ["Show everything", "Filter"]);
+        assert!(whole.contains(cross.center()), "{controls:?}");
+        let stops = focusable_bounds(field(), 300.0, &["show-everything", "filter"]);
+        assert_eq!(stops["show-everything"], *cross);
+
+        let mut element = field();
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let size = Size::new(300.0, 100.0);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let mut press = |at: Point| {
+            let mut said = Vec::new();
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    layout::Layout::new(&node),
+                    mouse::Cursor::Available(at),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut said),
+                    &Rectangle::with_size(size),
+                );
+            }
+            said
+        };
+        assert_eq!(press(cross.center()), [Said::Everything]);
+        assert!(press(Point::new(250.0, whole.center_y())).is_empty());
+    }
 
     /// A multiline form field is drawn in the field's shape and insets, and
     /// fades scrolled text into its own background unless a caller says

@@ -18,6 +18,7 @@ import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.AnswerTurns
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
@@ -28,6 +29,7 @@ import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
+import dev.cagents.mobile.client.answerFailure
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.pairAgainToStartWork
@@ -37,6 +39,7 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SendMode
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -441,7 +444,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Answers a request; [done] says whether the computer took it. Once it
      * has, [settled] is kept for the transcript, as long as the computer
-     * that shows is still the one it was answered on.
+     * that shows is still the one it was answered on. The conversation is
+     * followed until then, though the person may leave it meanwhile: the
+     * computer drops an answer whose conversation is let go.
      */
     fun answer(
         session: String,
@@ -453,13 +458,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         done: (Boolean) -> Unit,
     ) {
         val changes = remote.value.computerChanges
+        openConversation(session)
         act(
             onSuccess = {
+                closeConversation(session)
                 settled?.let { settledRequests.add(it, changes) }
                 done(true)
             },
-            onFailure = { done(false) },
+            onFailure = {
+                closeConversation(session)
+                done(false)
+            },
+            explain = { answerFailure(it, computer()) },
         ) { controller.answer(session, request, action, answers, note) }
+    }
+
+    private val _answering = MutableStateFlow<Map<Answering, String>>(emptyMap())
+
+    /** The answers given from Attention that are under way: the label of each. */
+    internal val answering: StateFlow<Map<Answering, String>> = _answering.asStateFlow()
+
+    /** The computer takes one answer from a list at a time, so one tapped meanwhile waits its turn. */
+    private val answerTurns = AnswerTurns()
+
+    /**
+     * Gives [answer] to the request [entry] leads with, once: its card waits
+     * until the computer takes the request away, or says why it didn't take
+     * the answer.
+     */
+    internal fun answer(entry: AttentionEntry, answer: QuickAnswer) {
+        val session = entry.session?.id ?: return
+        val request = entry.request ?: return
+        val key = Answering.of(entry) ?: return
+        fun waits(shown: Attention) = shown.inbox.needsYou.any { Answering.of(it) == key }
+        // As of the computer it shows from: a card of the last computer's,
+        // tapped as a switch lands, answers nothing.
+        if (!waits(attention.value)) return
+        var claimed = false
+        _answering.update { under ->
+            claimed = key !in under
+            if (claimed) under + (key to answer.label) else under
+        }
+        if (!claimed) return
+        viewModelScope.launch {
+            try {
+                // One answered elsewhere, or the last computer's, while this waited its turn asks nothing any more.
+                val given = answerTurns.take { if (waits(attention.value)) controller.answer(session, request, answer) }
+                if (!given) return@launch
+                // The list follows; a card still there after that can be answered again.
+                withTimeoutOrNull(ANSWER_SETTLES) { attention.first { shown -> !waits(shown) } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _messages.send(answerFailure(e, computer()))
+            } finally {
+                _answering.update { it - key }
+            }
+        }
     }
 
     /** The New channel or New tab sheet showing, by its sheet's ID, kept across rotation. */
@@ -553,10 +608,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun act(
         onSuccess: () -> Unit = {},
         onFailure: () -> Unit = {},
+        explain: (Exception) -> String = ::explain,
         block: suspend () -> Unit,
     ) = viewModelScope.launch {
         val failure = try {
-            failureOf(block)
+            failureOf(explain, block)
         } catch (e: CancellationException) {
             onFailure()
             throw e
@@ -571,26 +627,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Runs [block] and says what went wrong, for the person; null when it worked. */
-    private suspend fun failureOf(block: suspend () -> Unit): String? = try {
+    private suspend fun failureOf(explain: (Exception) -> String = ::explain, block: suspend () -> Unit): String? = try {
         block()
         null
-    } catch (e: RequestFailed) {
-        if (e.code == ErrorCode.UnknownOp) {
-            unknownOpHint(settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) })
-        } else {
-            e.message ?: "The computer refused."
-        }
-    } catch (e: ConnectionLost) {
-        "Not connected to the computer. Try again once it reconnects."
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        e.message ?: "That didn't work."
+        explain(e)
+    }
+
+    private fun explain(e: Exception): String = when {
+        e is RequestFailed && e.code == ErrorCode.UnknownOp -> unknownOpHint(computer())
+        e is RequestFailed -> e.message ?: "The computer refused."
+        e is ConnectionLost -> "Not connected to the computer. Try again once it reconnects."
+        else -> e.message ?: "That didn't work."
+    }
+}
+
+/** A request answered from Attention: a token tells one session's requests apart, not two sessions'. */
+internal data class Answering(val session: String, val token: String) {
+    companion object {
+        fun of(entry: AttentionEntry): Answering? {
+            return Answering(entry.session?.id ?: return null, entry.request?.token ?: return null)
+        }
     }
 }
 
 /** How long a started agent waits to be listed before its channel stops showing it as starting. */
 private val STARTING_WAIT = 30.seconds
+
+/** How long an answered request may take to leave the list. */
+private val ANSWER_SETTLES = 10.seconds
 
 /** How many notices Clear all acknowledges at once, so a long section doesn't flood the connection. */
 private const val ACKNOWLEDGING_AT_ONCE = 4

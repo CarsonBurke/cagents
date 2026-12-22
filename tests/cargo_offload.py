@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import textwrap
 import time
 import tomllib
@@ -1758,6 +1759,42 @@ fn bounded_allocation() {
         self.assertEqual(self.leases(log), 1)
         self.assertFalse((slots / "slot-1").exists())
 
+    def test_a_hold_frees_its_slot_once_its_limit_is_up_while_its_command_goes_on(self):
+        lock = self.host_home / ".cache/cagents-offload/crate/slot-0/lock"
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "3"}
+        result = self.gate_run("exec", "--hold", "sh", "-c",
+                               'flock "$1" true && echo freed', "sh", str(lock), env=env)
+        self.assertEqual((result.returncode, result.stdout), (0, "freed\n"), result.stderr)
+
+    def test_a_waiting_build_shows_it_is_there_and_lines_up_again_if_it_could_not(self):
+        script = self.gate.parent / "cargo-offload"
+        source = script.read_text()
+        slot = self.host_home / ".cache/cagents-offload/crate/slot-0"
+        slot.mkdir(parents=True)
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1",
+                                   "CAGENTS_BUILD_REMOTE_RETRY_SECONDS": "1"}
+        for sign, outcome in ((0.5, "waiting for a build slot"), (60, "had not heard from this build")):
+            with self.subTest(sign=sign), open(slot / "lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                script.write_text(source.replace("CALLER_SILENCE = 180\nCALLER_SIGN = 30\n",
+                                                 f"CALLER_SILENCE = 4\nCALLER_SIGN = {sign}\n"))
+                self.assertNotEqual(script.read_text(), source)
+                build = self.scope.popen([str(self.gate), "check"], cwd=self.crate, env=env,
+                                         stderr=subprocess.PIPE, text=True)
+                waiting = offload.Lines(build.stderr)
+                said = []
+                while outcome not in "\n".join(said):
+                    said.append(waiting.next(HANG_GUARD))
+                if sign < 4:
+                    # Long enough to have been taken for gone.
+                    with self.assertRaises(TimeoutError):
+                        waiting.next(7)
+                    self.assertIsNone(build.poll())
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertEqual(build.wait(timeout=120), 0, said)
+                grants = (slot.parent / "leases.log").read_text().splitlines()
+                self.assertEqual(json.loads(grants[-1])["returned"], sign > 4)
+
     def test_a_build_leases_its_own_slot_once_a_hold_has_ended_or_is_not_its_checkouts(self):
         log = self.root / "requests"
         lock = self.root / "runtime" / "cagents-hold-ended" / "lock"
@@ -2258,7 +2295,9 @@ fn bounded_allocation() {
             held.append(lock)
         # The budget also covers the gate's setup, so it leaves a slow start room
         # to reach the wait it bounds.
-        env = self.remote_env() | {"CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS": "10"}
+        # The limit on what runs in a slot does not count the wait for one.
+        env = self.remote_env() | {"CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS": "10",
+                                   "CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "1"}
         # The slots stay held and without a budget the gate waits for ever, so
         # returning at all, timed out, shows the budget ended the wait.
         result = self.gate_run("check", env=env)
@@ -2911,11 +2950,11 @@ class RemoteRun(unittest.TestCase):
             yield scope.name
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
-              tree=None, kind="", alongside=None, prelude=""):
+              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
-            compiles, encoded,
+            compiles, encoded, place, str(limit),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
             | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
@@ -3355,6 +3394,189 @@ class RemoteRun(unittest.TestCase):
                 waits.next(1.5)
             line.close()
             self.assertEqual(json.loads(waits.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+
+    def in_line(self, base, *checkouts):
+        """A held slot, and the line of builds that wait for it."""
+        lock = self.hold(base, 0)
+        waiting = []
+        for ahead, checkout in enumerate(checkouts):
+            lease, lines = self.lease(base, slots=1, place=checkout)
+            self.assertEqual(lines.next(HANG_GUARD), f"wait line {ahead}" if ahead else "wait")
+            waiting.append((lease, lines))
+        return lock, waiting
+
+    def leave(self, lease):
+        lease.stdin.close()
+        self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def assert_granted(self, lines):
+        self.assertTrue(lines.next(HANG_GUARD).startswith("slot "))
+
+    def test_a_checkout_that_comes_back_takes_its_place_in_line_again(self):
+        with self.slots() as base:
+            lock, [first, second, third] = self.in_line(base, "first", "second", "third")
+            self.leave(second[0])
+            again, lines = self.lease(base, slots=1, place="second")
+            self.assertEqual(lines.next(HANG_GUARD), "wait line 1")
+            lock.close()
+            self.assert_granted(first[1])
+            self.leave(first[0])
+            self.assert_granted(lines)
+            with self.assertRaises(TimeoutError):
+                third[1].next(1)
+            self.leave(again)
+            self.assert_granted(third[1])
+            self.leave(third[0])
+            grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertEqual([grant["returned"] for grant in grants], [False, True, False])
+            # Each place ends with the lease it waited for.
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_a_place_in_line_is_not_kept_for_long_or_for_a_build_that_gives_way(self):
+        for checkout, away in (("second", offload.PLACE_KEPT + 1), ("", 0)):
+            with self.subTest(checkout=checkout), self.slots() as base:
+                lock, [first, second, third] = self.in_line(base, "first", checkout, "third")
+                self.leave(second[0])
+                left = time.time() - away
+                for place in Path(base, "waiting").iterdir():
+                    if place.name != ".lock":
+                        os.utime(place, (left, left))
+                again, lines = self.lease(base, slots=1, place=checkout)
+                self.assertEqual(lines.next(HANG_GUARD), "wait line 2")
+                for lease, _ in (first, third):
+                    self.leave(lease)
+                self.leave(again)
+                lock.close()
+
+    def test_two_builds_of_a_checkout_each_have_their_place(self):
+        with self.slots() as base:
+            lock, waiting = self.in_line(base, "same", "same", "other")
+            for lease, _ in waiting[:2]:
+                self.leave(lease)
+            for ahead in (0, 1):
+                lease, lines = self.lease(base, slots=1, place="same")
+                self.assertEqual(lines.next(HANG_GUARD), f"wait line {ahead}" if ahead else "wait")
+            lock.close()
+
+    def test_a_place_is_kept_after_the_checkouts_earlier_build_was_granted(self):
+        with self.slots() as base:
+            lock, [first, other, second, last] = self.in_line(base, "same", "other", "same", "last")
+            lock.close()
+            self.assert_granted(first[1])
+            self.leave(second[0])
+            again, lines = self.lease(base, slots=1, place="same")
+            self.assertEqual(lines.next(HANG_GUARD), "wait line 1")
+            self.leave(first[0])
+            self.assert_granted(other[1])
+            self.leave(other[0])
+            self.assert_granted(lines)
+            self.leave(again)
+            self.assert_granted(last[1])
+
+    def test_a_place_outlasts_a_wait_outside_the_line(self):
+        agent = {"__name__": "agent"}
+        source = offload.REMOTE_AGENT
+        source = source[source.index("class Place:"):source.index("def repair_incremental(")]
+        exec("import contextlib, fcntl, hashlib, os, time\n"
+             f"PLACE_KEPT = {offload.PLACE_KEPT}\n" + source, agent)
+        with self.slots() as base:
+            aside, other = agent["Place"](base, "aside"), agent["Place"](base, "other")
+            aside.enter()
+            other.enter()
+            aside.step_out()
+            # A build of the same checkout meanwhile has a place of its own.
+            sibling = agent["Place"](base, "aside")
+            sibling.enter()
+            self.assertFalse(sibling.returned)
+            self.assertGreater(sibling.since, other.since)
+            sibling.step_out()
+            aside.leave()
+            again = agent["Place"](base, "aside")
+            again.enter()
+            self.assertEqual((again.returned, again.since), (True, aside.since))
+            again.step_out()
+            other.step_out()
+
+    def test_a_wait_for_a_build_that_was_granted_does_not_become_one_for_its_checkouts_next(self):
+        """Between reading the line and waiting for the build ahead, that one
+        may get its slot and its checkout's next build line up."""
+        with self.slots() as base:
+            lock, [first] = self.in_line(base, "first")
+            paused = Path(base, "paused")
+            go = Path(base, "go")
+            waiter, lines = self.lease(base, slots=1, place="second", prelude=textwrap.dedent(f"""
+                import builtins, os, time
+                def open(path, *arguments, _open=builtins.open, **options):
+                    # It looks at the build ahead as it gets in line, to
+                    # count who is ahead, and then to wait for it.
+                    if "/waiting/" in str(path) and not os.path.basename(path).startswith("."):
+                        open.looks[path] = open.looks.get(path, 0) + 1
+                        if open.looks[path] == 3:
+                            _open({str(paused)!r}, "w").close()
+                            while not os.path.exists({str(go)!r}):
+                                time.sleep(0.05)
+                    return _open(path, *arguments, **options)
+                open.looks = dict()
+                """))
+            self.assertEqual(lines.next(HANG_GUARD), "wait line 1")
+            wait_until(paused.exists)
+            lock.close()
+            self.assert_granted(first[1])
+            after, after_lines = self.lease(base, slots=1, place="first")
+            self.assertEqual(after_lines.next(HANG_GUARD), "wait line 1")
+            go.touch()
+            self.leave(first[0])
+            while (line := lines.next(HANG_GUARD)).startswith("wait"):
+                pass
+            self.assertTrue(line.startswith("slot "))
+            self.leave(waiter)
+            self.assert_granted(after_lines)
+
+    def test_a_lease_ends_at_its_limit_however_its_caller_does(self):
+        with self.slots() as base:
+            lock = self.hold(base, 0)
+            lease, lines = self.lease(base, slots=1, limit=3)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            # The wait for the slot does not count.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                lease.wait(timeout=5)
+            lock.close()
+            self.assert_granted(lines)
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), offload.EXPIRED)
+
+    def test_a_build_whose_caller_is_gone_leaves_the_line(self):
+        silent = offload.REMOTE_AGENT.replace(f", {offload.PLACE_KEPT}, {offload.CALLER_SILENCE}\n",
+                                              f", {offload.PLACE_KEPT}, 5\n")
+        with self.slots() as base:
+            lock, [first] = self.in_line(base, "first")
+            with patch.object(offload, "REMOTE_AGENT", silent), patch.object(offload, "CALLER_SIGN", 0.5):
+                # Its connection stays open, as when its host lost power.
+                gone, line = self.lease(base, slots=1, place="gone")
+                self.assertEqual(line.next(HANG_GUARD), "wait line 1")
+                calling, lines = self.lease(base, slots=1, place="calling")
+                threading.Thread(target=offload.Offload.show_signs, args=(calling,), daemon=True).start()
+                self.assertEqual(gone.wait(timeout=HANG_GUARD), 0)
+                self.leave(first[0])
+                lock.close()
+                # It may find the first one's end of the line still closing.
+                while (line := lines.next(HANG_GUARD)).startswith("wait"):
+                    pass
+                self.assertTrue(line.startswith("slot "))
+            # A lease is not a wait: it lasts while its connection does.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                calling.wait(timeout=7)
+            self.leave(calling)
+
+    def test_without_places_builds_wait_in_the_order_they_arrive(self):
+        with self.slots() as base:
+            Path(base, "waiting").write_text("not a directory")
+            lock = self.hold(base, 0)
+            waiting = [self.lease(base, slots=1) for _ in range(2)]
+            for _, lines in waiting:
+                self.assertEqual(lines.next(HANG_GUARD), "wait")
+            lock.close()
+            for lease, lines in waiting:
+                self.leave(lease)
 
     def recorded_holds(self, base, moved, stayed, count=20):
         """A record of leases held for `moved` seconds in another checkout's

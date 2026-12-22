@@ -190,7 +190,7 @@ fun ConversationScreen(
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
-                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, above) {
+                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, snackbar, above) {
                         follow = true
                     }
                 }
@@ -466,6 +466,7 @@ private fun BottomPanel(
     connected: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
+    snackbar: SnackbarHostState,
     above: () -> Dp,
     onSent: () -> Unit,
 ) {
@@ -500,20 +501,11 @@ private fun BottomPanel(
                     directory = directory,
                     features = DecisionFeatures.of(caps),
                     enabled = connected,
-                    onAnswer = { request, action, answers, note, done ->
-                        val settled = requests.firstOrNull { it.id == request }?.let { pending ->
-                            val choice = pending.actions.firstOrNull { it.id == action } ?: return@let null
-                            SettledRequest.of(
-                                session, Decision(pending, directory), choice, answers, note,
-                                after = conversation.items.lastOrNull()?.id,
-                                at = System.currentTimeMillis(),
-                            )
-                        }
-                        vm.answer(session, request, action, answers, note, settled, done)
-                    },
+                    onAnswer = answering(vm, conversation, directory),
                     onReply = { decisions.replying = true },
                     // Only for a request that can't be answered here: otherwise deciding is how the wait ends.
                     onStop = { vm.interrupt(session); Unit }.takeIf { state.busy && connected },
+                    snackbar = snackbar,
                     above = above,
                 )
                 return@Column
@@ -537,6 +529,23 @@ private fun BottomPanel(
         }
     }
 }
+
+/**
+ * How a decision sheet answers one of [conversation]'s requests: on the
+ * computer, and kept for its transcript once the computer took it.
+ */
+internal fun answering(vm: MainViewModel, conversation: Conversation, directory: String?): DecisionAnswer =
+    { request, action, answers, note, done ->
+        val settled = conversation.state.requests.firstOrNull { it.id == request }?.let { pending ->
+            val choice = pending.actions.firstOrNull { it.id == action } ?: return@let null
+            SettledRequest.of(
+                conversation.session, Decision(pending, directory), choice, answers, note,
+                after = conversation.items.lastOrNull()?.id,
+                at = System.currentTimeMillis(),
+            )
+        }
+        vm.answer(conversation.session, request, action, answers, note, settled, done)
+    }
 
 /**
  * What waits for the running turn to end. Where the provider can, each
