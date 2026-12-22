@@ -1,0 +1,25 @@
+[package]
+name = "ssh-over-iroh"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# Not a member of the product workspace: nothing here may change its graph.
+[workspace]
+
+[features]
+relay = ["dep:iroh-relay"]
+
+[dependencies]
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+iroh-relay = { version = "1.7", default-features = false, features = ["server", "tls-ring"], optional = true }
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "signal", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
