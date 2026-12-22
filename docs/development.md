@@ -2579,9 +2579,10 @@ A pull request runs the covered lanes its merge result changes something in, by
 the rule `scripts/land-pr` uses, or both when it changes the workflow itself.
 Each lane is one job and one check, `Rust cli` or `Rust editor`, that runs what
 `mise run test:LANE` runs, so it also fails on a warning from the workspace's
-crates. A lane the change can't affect passes within seconds, and its log says
-`needed=false`. A newer push cancels the older run. `scripts/land-pr` also waits for a run that has listed no check yet,
-as one does while the run it supersedes is ending.
+crates. A lane the change can't affect builds nothing: its job passes seconds
+after it starts, and its log says `needed=false`. A newer push cancels the older
+run. `scripts/land-pr` also waits for a run that has listed no check yet, as one
+does while the run it supersedes is ending.
 
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
@@ -2598,7 +2599,8 @@ gh workflow run rust.yml -R CarsonBurke/cagents --ref merge-train/NAME -f lanes=
 ```
 
 The run is refused unless that branch is at exactly SHA, and the branch must
-contain the workflow.
+contain the workflow. The job of a lane you didn't name passes without running
+anything, so take each lane's result from its own `verdict.json`.
 
 #### Script contracts
 

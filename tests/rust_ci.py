@@ -1,5 +1,7 @@
 #!/usr/bin/python3
 """Contracts for scripts/rust-ci and the workflow that runs it; nothing here compiles Rust."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -84,6 +86,18 @@ class Planning(unittest.TestCase):
             with self.subTest(**refused), self.assertRaises(ci.Refused):
                 self.dispatch(**refused)
 
+    def test_the_plan_prints_only_its_answer(self):
+        for wanted, printed in ((True, "true\n"), (False, "false\n")):
+            with self.subTest(wanted=wanted), mock.patch.object(ci, "needed", return_value=wanted) as asked, \
+                    contextlib.redirect_stdout(io.StringIO()) as shown:
+                self.assertEqual(ci.main(["plan", "cli", "--event", "e", "--lanes", "l", "--sha", SHA]), 0)
+                self.assertEqual(shown.getvalue(), printed)
+                asked.assert_called_once_with(ci.ROOT, "cli", "e", "l", SHA, os.environ)
+        with mock.patch.object(ci, "needed", side_effect=ci.Refused("no")), \
+                contextlib.redirect_stdout(io.StringIO()) as shown, contextlib.redirect_stderr(io.StringIO()):
+            self.assertNotEqual(ci.main(["plan", "cli", "--event", "e"]), 0)
+            self.assertEqual(shown.getvalue(), "")
+
     def test_any_other_event_is_refused(self):
         for event in ("push", "pull_request_target"):
             with self.subTest(event=event), self.assertRaises(ci.Refused):
@@ -138,7 +152,9 @@ class Running(unittest.TestCase):
                 driver = Path(home, "bin/clippy-driver")
                 driver.write_text("")
                 driver.chmod(0o755)
-                self.assertEqual(ci.lane_environment()["RUSTC_WORKSPACE_WRAPPER"], str(driver))
+                environment = ci.lane_environment()
+                self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
+                self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")
 
     def test_a_lane_only_the_build_host_runs_is_refused(self):
         with self.assertRaises(ci.Refused):
@@ -192,6 +208,7 @@ BROKEN = """\
 error: could not compile `cagents` (lib) due to 1 previous error
 """
 WARNED = "warning: unused variable: `x`\n --> src/a.rs:7:9\n"
+CLOSING = "cargo-lane: 1 warning from the workspace's crates (src/a.rs:7); main's build check fails on them\n"
 
 
 class Verdicts(unittest.TestCase):
@@ -225,8 +242,11 @@ class Verdicts(unittest.TestCase):
     def test_a_lane_that_was_not_judged_has_no_result(self):
         self.assertEqual(ci.verdict(SHA, "cli", self.out / "missing")["step"], "setup")
         killed = BROKEN + "  process didn't exit successfully: `clippy-driver` (signal: 9, SIGKILL: kill)\n"
+        linker = "error: linking with `cc` failed: signal: 9 (SIGKILL)\n"
+        disk = "error: failed to write target/debug/a.rlib: No space left on device (os error 28)\n"
         for steps, step in (((None, None), "setup"), ((None, None, "   Compiling cagents"), "build"), ((2, None), "build"),
-                            ((101, None, killed), "build"), ((0, None), "tests"), ((0, 2, WARNED), "tests")):
+                            ((101, None, killed), "build"), ((101, None, linker), "build"), ((101, None, disk), "build"),
+                            ((0, None), "tests"), ((0, 2, WARNED, CLOSING), "tests"), ((0, 1, WARNED), "tests")):
             with self.subTest(steps=steps):
                 self.assertEqual(self.judged(*steps), ("none", step))
 
@@ -252,7 +272,10 @@ class Verdicts(unittest.TestCase):
             self.assertIn("harness `-p cagents-os --lib`", ci.summary(found))
 
     def test_a_lane_only_warnings_fail_says_so(self):
-        self.assertEqual(self.judged(0, 1, WARNED, "test result: ok. 3 passed; 0 failed\n"), ("failed", "lint"))
+        self.assertIn("from the workspace's crates\"", (ROOT / "scripts/cargo-lane").read_text())
+        # Whether or not the warning is one whose place can be read.
+        for warning in (WARNED, "warning: two\nlines\n"):
+            self.assertEqual(self.judged(0, 1, warning, "test result: ok. 3 passed; 0 failed\n" + CLOSING), ("failed", "lint"))
 
 
 def steps():
@@ -288,7 +311,8 @@ class Workflow(unittest.TestCase):
 
     def test_every_covered_lane_has_a_job(self):
         self.assertEqual(re.findall(r"^  (\w+):\n    name:", WORKFLOW, re.MULTILINE), ["lane"])
-        self.assertIn(f"        lane: [{', '.join(ci.LANES)}]\n", WORKFLOW)
+        self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n"
+                      f"        lane: [{', '.join(ci.LANES)}]\n    #", WORKFLOW)
         self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
 
     def test_a_failed_step_fails_its_lane(self):
@@ -299,6 +323,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(WORKFLOW.count("continue-on-error"), 1)
         self.assertIn("continue-on-error: true", steps()["Keep the verdict and logs"])
         self.assertNotIn("|| true", WORKFLOW)
+        # GitHub's own shell stops a step at its first failed command.
+        self.assertNotIn("shell:", WORKFLOW)
 
     def test_only_the_plan_can_excuse_a_lane_from_running(self):
         needed = "steps.plan.outputs.needed == 'true'"
@@ -317,7 +343,7 @@ class Workflow(unittest.TestCase):
             fake, output = Path(scratch, "python3"), Path(scratch, "output")
             environment = {"PATH": f"{scratch}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output), "LANES": "cli; x",
                            "GITHUB_EVENT_NAME": "workflow_dispatch", "SHA": SHA}
-            for answer, status in (("true", 0), ("false", 0), ("", 2)):
+            for answer, status in (("true", 0), ("false", 0), ("", 2), ("true", 2), ("", 0), ("yes", 0), ("false x", 0)):
                 with self.subTest(answer=answer, status=status):
                     fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {scratch}/called\necho {answer}\nexit {status}\n')
                     fake.chmod(0o755)
@@ -325,8 +351,9 @@ class Workflow(unittest.TestCase):
                     result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c",
                                              step_script("Decide whether the lane has to run")],
                                             env=environment, cwd=ROOT, capture_output=True, text=True)
-                    self.assertEqual(result.returncode == 0, status == 0, result.stderr)
-                    self.assertEqual(output.read_text(), "" if status else f"needed={answer}\n")
+                    accepted = status == 0 and answer in ("true", "false")
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                    self.assertEqual(output.read_text(), f"needed={answer}\n" if accepted else "")
                     self.assertEqual(Path(scratch, "called").read_text().splitlines(),
                                      ["-I", "-B", "scripts/rust-ci", "plan", "cli", "--event", "workflow_dispatch",
                                       "--lanes", "cli; x", "--sha", SHA])

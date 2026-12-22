@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
 
       # When the lane has nothing to test, every later step is skipped and the
-      # job passes. A plan that fails, fails the job.
+      # job passes. A plan that fails, or answers anything else, fails the job.
       - name: Decide whether the lane has to run
         id: plan
         env:
@@ -72,6 +72,7 @@ jobs:
         run: |
           needed=$(python3 -I -B scripts/rust-ci plan ${{ matrix.lane }} --event "$GITHUB_EVENT_NAME" --lanes "$LANES" --sha "$SHA")
           printf 'commit=%s needed=%s\n' "$(git rev-parse HEAD)" "$needed"
+          case $needed in true|false) ;; *) exit 1 ;; esac
           printf 'needed=%s\n' "$needed" >> "$GITHUB_OUTPUT"
 
       - name: Choose where the logs go

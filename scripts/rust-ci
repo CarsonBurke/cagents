@@ -23,8 +23,9 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
 
   sha, lane      the commit checked out, and the lane
   result         `passed`, `failed` or `none`. `none` means the lane was not
-                 judged, as when setup failed, the job was cancelled or the
-                 compiler was killed: run it again, and blame no change
+                 judged, as when setup failed, the job was cancelled, or the
+                 machine killed the compiler or ran out of disk: run it again,
+                 and blame no change
   step           the step that decided it: null, `setup`, `build`, `tests`,
                  or `lint` when only warnings failed the lane
   diagnostics    [{level, message, path, line}] from the compiler
@@ -142,9 +143,13 @@ FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
 # Cargo says this of a harness that ended other than by reporting failed tests.
 CRASHED = "process didn't exit successfully"
-# How Cargo ends when a compile or a test failed; cargo-lane, when only the
-# workspace's own warnings did.
-CARGO_FAILED, WARNED = 101, 1
+# How Cargo ends when a compile or a test failed.
+CARGO_FAILED = 101
+# How cargo-lane ends when only the workspace's own warnings failed the lane.
+WARNED = re.compile(r"^cargo-lane: \d+ warnings? from the workspace's crates", re.MULTILINE)
+# Cargo reports these, the machine's failures, like code that does not compile:
+# a compiler or linker killed for its memory, and a full disk.
+EXHAUSTED = re.compile(r"signal: 9\b|No space left on device")
 
 
 def read(path):
@@ -182,28 +187,25 @@ def ended(out, step):
         return None
 
 
-def judge(build, test, build_log, diagnosed):
+def judge(build, test, build_log, test_log):
     """The lane's result, and the step that decided it."""
     if build is None:
         return "none", "build" if build_log else "setup"
     if build:
-        # Cargo reports a compiler the machine ran out of memory for like one
-        # that rejected the code.
-        rejected = build == CARGO_FAILED and "signal: 9, SIGKILL" not in build_log
+        rejected = build == CARGO_FAILED and not EXHAUSTED.search(build_log)
         return ("failed" if rejected else "none"), "build"
     if test == 0:
         return "passed", None
-    if test == WARNED and diagnosed:
+    if test == 1 and WARNED.search(test_log):
         return "failed", "lint"
     return ("failed" if test == CARGO_FAILED else "none"), "tests"
 
 
 def verdict(sha, lane, out):
-    build_log = read(out / "build.log")
-    diagnosed = diagnostics(build_log)
-    result, step = judge(ended(out, "build"), ended(out, "test"), build_log, diagnosed)
-    tests, targets = failures(read(out / "test.log"))
-    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnosed,
+    build_log, test_log = read(out / "build.log"), read(out / "test.log")
+    result, step = judge(ended(out, "build"), ended(out, "test"), build_log, test_log)
+    tests, targets = failures(test_log)
+    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
             "failed_tests": tests, "failed_targets": targets}
 
 

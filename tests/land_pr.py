@@ -263,18 +263,19 @@ class LandTests(unittest.TestCase):
         (self.root / "runs.json").write_text(json.dumps(list(answers)))
 
     @staticmethod
-    def workflow_run(name, status="completed", conclusion="success", number=1):
+    def workflow_run(name, status="completed", conclusion="success", number=1, branch="feature"):
         return {"workflow_id": sum(map(ord, name)), "name": name, "run_number": number, "status": status,
-                "conclusion": conclusion}
+                "conclusion": conclusion, "head_branch": branch}
 
     def test_a_workflow_with_no_check_yet_is_waited_for(self):
         # Its run stays pending while the push it supersedes is still ending,
         # and until it starts a job GitHub lists no check for it.
         scripts = self.workflow_run("Script contracts")
         self.runs([scripts, self.workflow_run("Rust", "pending", None)], "refused",
-                  [scripts, self.workflow_run("Rust", "in_progress", None)], [scripts, self.workflow_run("Rust")])
+                  [scripts, self.workflow_run("Rust", "in_progress", None)],
+                  [scripts, self.workflow_run("Rust", "completed", None)], [scripts, self.workflow_run("Rust")])
         self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(len(self.sleeps), 3)
+        self.assertEqual(len(self.sleeps), 4)
         self.assertIn("waiting for Rust", self.output)
         self.assertIsNotNone(self.merged())
 
@@ -289,6 +290,10 @@ class LandTests(unittest.TestCase):
     def test_a_later_run_of_a_workflow_on_the_head_supersedes_an_earlier_one(self):
         self.runs([self.workflow_run("Rust", number=2), self.workflow_run("Rust", conclusion="cancelled")])
         self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_another_branch_at_the_head_hides_no_run(self):
+        self.runs([self.workflow_run("Rust", conclusion="failure"), self.workflow_run("Rust", number=2, branch="other")])
+        self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
 
     def test_a_dry_run_says_which_workflow_is_still_to_finish(self):
         self.runs([self.workflow_run("Rust", "queued", None)])
