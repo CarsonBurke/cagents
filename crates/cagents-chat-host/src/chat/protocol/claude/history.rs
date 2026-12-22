@@ -150,7 +150,7 @@ impl History {
         id: &str,
         tool_bytes_limit: usize,
         tool_count_limit: usize,
-        stops: Vec<StopReceipt>,
+        mut stops: Vec<StopReceipt>,
         through: Option<u64>,
     ) -> Result<Self, super::super::SetupError> {
         use std::io::BufRead as _;
@@ -540,7 +540,8 @@ impl History {
             })
             .collect();
         queued_sources.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut seen_sources = HashSet::new();
+        // The attachment showing each source's message.
+        let mut shown_sources = HashMap::new();
         for (_, attachment_uuid, source_uuid) in queued_sources {
             let duplicate_of_message = retracted.contains(&source_uuid)
                 || nodes
@@ -549,9 +550,19 @@ impl History {
             if let Some(node) = nodes.get_mut(&attachment_uuid)
                 && !node.message
                 && node.visible
-                && (duplicate_of_message || !seen_sources.insert(source_uuid))
             {
-                node.visible = false;
+                if duplicate_of_message || shown_sources.contains_key(&source_uuid) {
+                    node.visible = false;
+                } else {
+                    shown_sources.insert(source_uuid, attachment_uuid);
+                }
+            }
+        }
+        // A stop is anchored to messages by the UUIDs they had live, which
+        // for one Claude Code queued is its source's.
+        for anchor in stops.iter_mut().flat_map(|stop| &mut stop.anchors) {
+            if let Some(attachment) = shown_sources.get(anchor) {
+                anchor.clone_from(attachment);
             }
         }
         let mut leaf: Option<&str> = None;

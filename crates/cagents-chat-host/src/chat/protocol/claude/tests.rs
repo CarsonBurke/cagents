@@ -21901,3 +21901,44 @@ fn a_reopened_steer_is_placed_from_its_turn_and_shown_once() {
         ]
     );
 }
+
+/// A stop whose turn Claude Code recorded no end for shows after the steer it
+/// followed, whose saved record has another UUID than it had live.
+#[test]
+fn a_reopened_stop_follows_the_steer_it_came_after() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    let mut transcript = tempfile::tempfile().unwrap();
+    let mut steer = queued_reader_message("q-steer", "steer", json!("Use this one"));
+    steer["parentUuid"] = json!("work");
+    for frame in [
+        json!({"type":"user","uuid":"prompt","parentUuid":null,"message":{"content":"Begin"}}),
+        json!({"type":"assistant","uuid":"work","parentUuid":"prompt",
+            "message":{"content":[{"type":"text","text":"Working."}]}}),
+        steer,
+    ] {
+        writeln!(transcript, "{frame}").unwrap();
+    }
+    transcript.rewind().unwrap();
+    let mut history = History::index_for_start(
+        transcript,
+        SESSION,
+        4096,
+        16,
+        vec![StopReceipt {
+            id: "saved-stop".into(),
+            anchors: vec!["steer".into(), "work".into(), "prompt".into()],
+        }],
+    )
+    .unwrap();
+    let page = history.page().unwrap();
+    let step = Claude::default().replay_history_page(&page).unwrap();
+    let ids: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(item) => Some(item.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["prompt:0", "work:0", "steer:0", "saved-stop"]);
+}
