@@ -18,19 +18,19 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn daemon_eof_relaunches_only_the_console_and_keeps_its_running_turn() {
-    run_case(None, false);
+    run_case(None, false, WayOut::Restart);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn ready_rollback_restarts_only_the_source_console_and_keeps_its_running_turn() {
-    run_case(None, true);
+    run_case(None, true, WayOut::Restart);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn interrupted_rollback_recovers_the_exact_unpaired_console_from_its_journal() {
-    run_case(Some("unpair"), true);
+    run_case(Some("unpair"), true, WayOut::Restart);
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn interrupted_rollback_recovers_the_exact_unpaired_console_from_its_journal() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_a_crash_after_unpair_ack() {
-    run_case(Some("unpair"), false);
+    run_case(Some("unpair"), false, WayOut::Restart);
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn console_replacement_recovers_a_crash_after_unpair_ack() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_spawn_before_its_holder_receipt_is_saved() {
-    run_case(Some("spawn"), false);
+    run_case(Some("spawn"), false, WayOut::Restart);
 }
 
 #[test]
@@ -57,7 +57,131 @@ fn console_replacement_recovers_spawn_before_its_holder_receipt_is_saved() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_pair_ack_before_registry_commit() {
-    run_case(Some("pair"), false);
+    run_case(Some("pair"), false, WayOut::Restart);
+}
+
+/// Opening its pane is how a person brings a held agent back without
+/// restarting anything.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_reconnects_its_console() {
+    run_case(Some("unpair"), false, WayOut::Reopen);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_pairs_the_console_it_already_started() {
+    run_case(Some("spawn"), false, WayOut::Reopen);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_ends_its_hold_and_its_provider() {
+    run_case(Some("unpair"), false, WayOut::Close);
+}
+
+/// How an agent whose console could not reconnect stops being held.
+#[derive(Clone, Copy, PartialEq)]
+enum WayOut {
+    Restart,
+    Reopen,
+    Close,
+}
+
+/// Only the agent whose console failed waits: the daemon is Ready, its
+/// accepted run is still its provider's, and nothing else is refused.
+fn assert_only_the_agent_is_held(
+    host: &SharedHost,
+    registry: &super::super::agent_execution::SharedRegistry,
+    root: &Path,
+    id: TerminalId,
+    agent: crate::agent_execution::AgentId,
+    run: crate::model::RunId,
+) {
+    use crate::terminal_ipc::StartupState;
+    let request = super::super::client::process_request;
+    assert_eq!(host.startup_state(), StartupState::Ready);
+    {
+        let state = host.lock().unwrap();
+        assert!(state.startup_recovery().is_none());
+        assert_eq!(state.held_agent(id).unwrap().agent, Some(agent));
+    }
+    let retained = retained_actor::retained_runs(host);
+    registry
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(2, &retained)
+        .unwrap();
+    assert_eq!(
+        registry.lock().unwrap().agent_run(run).unwrap().state,
+        State::Running,
+        "a console failure must not interrupt the run its provider still owns"
+    );
+
+    host.lock().unwrap().register_client(7);
+    let shell = |id| {
+        crate::terminal_ipc::TerminalDescriptor::relaunchable(
+            id,
+            LaunchRecipe {
+                program: "/bin/sh".into(),
+                arguments: vec!["-c".into(), "exec sleep 1000".into()],
+                working_directory: root.join("project"),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            None,
+        )
+        .session
+    };
+    let healthy = TerminalId::new();
+    let spawn = |id| ClientRequest::Spawn {
+        session: shell(id),
+        options: Default::default(),
+    };
+    request(host, 7, spawn(healthy)).unwrap();
+    request(
+        host,
+        7,
+        ClientRequest::Input {
+            terminal_id: healthy,
+            bytes: b"typed".to_vec(),
+        },
+    )
+    .unwrap();
+    request(
+        host,
+        7,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: healthy,
+        },
+    )
+    .unwrap();
+
+    // The console and its conversation share this ID, which its relaunch owns.
+    let refused = request(host, 7, spawn(id)).unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains(&format!("cagents agent close {agent}")),
+        "{}",
+        refused.message
+    );
+    assert!(!refused.retryable);
+    let project = ModelEdit::CloseProject {
+        repository: root.join("project"),
+    };
+    let refused =
+        request(host, 7, ClientRequest::ApplyWorkspaceEdit { edit: project }).unwrap_err();
+    assert!(refused.message.contains("console could not reconnect"));
 }
 
 fn wait(mut ready: impl FnMut() -> bool, message: &str) {
@@ -73,7 +197,7 @@ fn executable(path: &Path, source: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn run_case(crash: Option<&'static str>, rollback: bool) {
+fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     use crate::upgrade::handoff::{Phase, Store};
 
     if crate::retained_fixture::run_isolated() {
@@ -452,9 +576,10 @@ while True:
             successor
                 .lock()
                 .unwrap()
-                .startup_recovery()
+                .held_agent(id)
                 .unwrap()
-                .to_owned()
+                .reason
+                .clone()
         } else {
             super::native_recovery::restore(&successor, 0, &before).unwrap_err()
         };
@@ -462,15 +587,13 @@ while True:
             error.contains("fixture crash"),
             "expected crash after {point}, got: {error}"
         );
-        assert!(successor.lock().unwrap().startup_recovery().is_some());
-        assert_eq!(
-            registry
-                .lock()
-                .unwrap()
-                .agent_run(accepted.run.id)
-                .unwrap()
-                .state,
-            State::Running
+        assert_only_the_agent_is_held(
+            &successor,
+            &registry,
+            &root,
+            id,
+            accepted.agent.id,
+            accepted.run.id,
         );
         assert!(identity.record.root.is_current());
         if rollback {
@@ -487,6 +610,32 @@ while True:
             assert_eq!(intent.closed_holder, pair);
             assert!(intent.replacement_holder.is_none());
         }
+    }
+    if crash.is_some() && way_out == WayOut::Close {
+        super::super::agent_execution::process(
+            &successor,
+            crate::agent_execution::Authority::default(),
+            crate::agent_execution::Operation::Close(accepted.agent.id),
+        )
+        .unwrap();
+        assert!(successor.lock().unwrap().held_agent(id).is_none());
+        assert!(!successor.lifecycle().holds_originals());
+        wait(
+            || !identity.record.root.is_current(),
+            "closing the held agent left its provider running",
+        );
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .agent(accepted.agent.id)
+                .unwrap()
+                .closed
+        );
+        drop((notifications, successor, lease));
+        return;
+    }
+    if crash.is_some() && way_out == WayOut::Restart {
         let previous_view = successor
             .lock()
             .unwrap()
@@ -526,12 +675,25 @@ while True:
         let unattached = store.unattached().unwrap();
         assert!(unattached.is_empty(), "{unattached:?}");
         assert!(successor.lock().unwrap().startup_recovery().is_none());
+    } else if way_out == WayOut::Reopen {
+        super::super::client::process_request(
+            &successor,
+            7,
+            ClientRequest::Attach {
+                terminal_id: id,
+                after_generation: None,
+                after_event_sequence: None,
+            },
+        )
+        .unwrap();
     } else {
         let request = Handle::inspect_remote(&identity.record, current.clone())
             .unwrap()
             .source;
         super::native_recovery::restore(&successor, 0, &request).unwrap();
     }
+    assert!(successor.lock().unwrap().held_agent(id).is_none());
+    assert!(!successor.lifecycle().holds_originals());
     let retained = retained_actor::retained_runs(&successor);
     registry
         .lock()
@@ -606,7 +768,7 @@ while True:
         matches!(&saved.kind, CardKind::Terminal(view) if view.id == id && view.launch.program == matched_cli.display().to_string())
     );
     assert!(!registry.lock().unwrap().has_console_relaunch(id).unwrap());
-    let expected_views = if matches!(crash, Some("spawn" | "pair")) {
+    let expected_views = if matches!(crash, Some("spawn" | "pair")) && way_out == WayOut::Restart {
         2
     } else {
         1

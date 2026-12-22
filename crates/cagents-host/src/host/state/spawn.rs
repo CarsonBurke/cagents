@@ -471,7 +471,11 @@ pub(super) fn start_terminal_view_owned_reserved(
     }
     let recovery = {
         let state = shared.lock().unwrap_or_else(|p| p.into_inner());
-        super::super::recovery_admission::admit_original(&state, session.id)?;
+        if transition.is_some_and(|transition| transition.replaces_console(session.id)) {
+            super::super::recovery_admission::admit_console(&state, session.id)?;
+        } else {
+            super::super::recovery_admission::admit_original(&state, session.id)?;
+        }
         // A terminal admitted as independent of recovery's originals starts
         // beside them, as a fresh conversation does.
         state

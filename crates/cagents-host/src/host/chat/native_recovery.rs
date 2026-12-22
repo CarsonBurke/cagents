@@ -286,6 +286,46 @@ pub(super) fn restore_with_admission_for_start(
     restore_with_policy_for_start(host, client, source, admission, false)
 }
 
+/// Tries the console of the held agent `id` once more, for whoever opens its
+/// pane or conversation. Does nothing for an ID no agent is held under.
+///
+/// Its helper was authenticated when the hold began, so an unavailable-history
+/// floor does not prevent authenticating it again. Nothing is launched but the
+/// console it is owed.
+pub(in crate::host) fn reconnect_held_agent(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<(), ProtocolError> {
+    if !host.lifecycle().holds_originals() {
+        return Ok(());
+    }
+    let source = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // One attached to be closed is recovered as any unfinished close is.
+        if state.chats.contains_key(&id) {
+            return Ok(());
+        }
+        let Some(source) = state
+            .held_agent(id)
+            .and_then(|held| held.sources.last().cloned())
+        else {
+            return Ok(());
+        };
+        source
+    };
+    let Err(failure) = restore_with_policy_for_start(host, 0, &source, None, true) else {
+        return Ok(());
+    };
+    // The hold explains the failure and how to end it, and says not to ask
+    // again at once. Without one, another request got there first.
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    super::super::recovery_admission::admit_original(&state, id)?;
+    if state.chats.contains_key(&id) {
+        return Ok(());
+    }
+    Err(failure)
+}
+
 fn restore_with_policy(
     host: &SharedHost,
     client: ClientId,
@@ -480,7 +520,7 @@ fn restore_reserved(
     });
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     match &result {
-        Ok(_) => state.native_adoption_failures.clear(source.id),
+        Ok(_) => state.settle_native_adoption(source.id),
         Err(reason) => state.native_adoption_failures.remember(
             source.id,
             failure_sources.unwrap_or_default(),

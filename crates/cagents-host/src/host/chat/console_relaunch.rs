@@ -64,6 +64,38 @@ fn detached(proof: &HostSessionProof) -> TerminalContinuity {
     }
 }
 
+/// Holds the agent of the conversation `id` by itself after its console could
+/// not reconnect. A console failure cannot turn retained provider work into an
+/// unproven run, so the startup sweep keeps leaving what its helper owns alone.
+pub(super) fn hold(
+    host: &SharedHost,
+    id: TerminalId,
+    sources: Vec<Session>,
+    runs: Option<Vec<crate::model::RunId>>,
+    reason: &str,
+) {
+    let agent = super::super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_for_session(id)
+        })
+        .ok()
+        .flatten()
+        .map(|agent| agent.id);
+    tracing::warn!(session = %id, %reason, "an agent's console could not reconnect; only that agent is held");
+    host.lock().unwrap_or_else(|p| p.into_inner()).hold_agent(
+        id,
+        super::super::state::HeldAgent {
+            agent,
+            reason: reason.to_owned(),
+            sources,
+            runs,
+        },
+    );
+}
+
 /// Only the helper's exact execution-console pairing and a durable agent
 /// binding authorize this operation. Merely recognizing console argv does not.
 pub(super) fn prepare(
@@ -421,9 +453,17 @@ pub(super) fn prepare(
         }))
     })();
     if let Err(error) = &result {
-        // A console failure cannot turn retained provider work into an
-        // unproven run. Stop startup before its blanket interruption sweep.
-        host.lock().unwrap_or_else(|p| p.into_inner()).retain_startup_recovery(format!("The console view could not reconnect; its provider and accepted work remain retained: {error}"));
+        // This handle's own evidence still names the runs, where a second
+        // inspection by the caller might not be answered.
+        let mut sources = previous.to_vec();
+        sources.extend([source.clone(), requested.clone()]);
+        hold(
+            host,
+            requested.id,
+            sources,
+            Some(handle.retained_runs()),
+            error,
+        );
     }
     result
 }

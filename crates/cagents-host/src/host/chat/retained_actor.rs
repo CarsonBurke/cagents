@@ -2228,21 +2228,29 @@ fn restore_actor_for_start(
         replacing.map_or(CloseAuthority::Source, CloseAuthority::Attachment),
     );
     if let Err(error) = &result {
-        let console = publish_snapshot
-            && Handle::inspect_remote(&owner, proof.clone()).is_ok_and(|inspection| {
-                inspection.state.owns_work
-                    && !inspection.state.completed
-                    && !inspection.state.close.closing
-                    && !inspection.state.close.exited
-                    && inspection
-                        .execution_console
-                        .as_ref()
-                        .and_then(crate::agent_execution::console_agent)
-                        .is_some()
-            });
+        let inspection = publish_snapshot
+            .then(|| Handle::inspect_remote(&owner, proof.clone()).ok())
+            .flatten();
+        let console = inspection.as_ref().is_some_and(|inspection| {
+            inspection.state.owns_work
+                && !inspection.state.completed
+                && !inspection.state.close.closing
+                && !inspection.state.close.exited
+                && inspection
+                    .execution_console
+                    .as_ref()
+                    .and_then(crate::agent_execution::console_agent)
+                    .is_some()
+        });
         let pending = pending_console_relaunch(host, client, requested.id);
         if publish_snapshot && (console || pending) {
-            host.lock().unwrap_or_else(|p| p.into_inner()).retain_startup_recovery(format!("The retained agent's console could not reconnect; its provider and accepted work remain owned: {error}"));
+            let (mut sources, runs) = inspection.map_or_else(Default::default, |inspection| {
+                let mut sources = inspection.previous_sources;
+                sources.push(inspection.source);
+                (sources, Some(inspection.state.retained_runs))
+            });
+            sources.push(requested.clone());
+            super::console_relaunch::hold(host, requested.id, sources, runs, &error.to_string());
         }
     }
     result
@@ -2664,7 +2672,12 @@ fn restore_actor_inner(
             .insert(id, identity.instance);
         state.chat_presentation.set_has_deferred_native(true);
     }
-    state.native_adoption_failures.clear(id);
+    if publish_snapshot {
+        state.settle_native_adoption(id);
+    } else {
+        // An attachment made to close it settles nothing until it has closed.
+        state.native_adoption_failures.clear(id);
+    }
     state.inventory_changed();
     drop(state);
     drop(retired);
@@ -3406,7 +3419,7 @@ fn remove_closed_resident(
         {
             state.native_actor_startups.remove(&source.id);
         }
-        state.native_adoption_failures.clear(source.id);
+        state.settle_native_adoption(source.id);
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(source.id),
@@ -3640,7 +3653,7 @@ fn close_verified_unattached(
         if pair.is_some() {
             state.retire_terminal(requested.id);
         }
-        state.native_adoption_failures.clear(requested.id);
+        state.settle_native_adoption(requested.id);
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(requested.id),
