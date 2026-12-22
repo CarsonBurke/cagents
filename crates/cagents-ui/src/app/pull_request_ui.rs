@@ -1834,12 +1834,14 @@ mod tests {
         );
         assert!(app.workspace_open(chat), "its changes are read while shown");
 
-        app.sidebar_model.source_control = Some(SourceControlModel::ready(
-            fix.clone(),
-            &test_support::snapshot(),
-        ));
-        let read = app.review_read_changes(&fix);
-        assert_eq!(opened_change(read, chat), Some(fix.clone()));
+        let read = |snapshot| {
+            Some(
+                SourceControlModel::ready(fix.clone(), &snapshot).built_from(snapshot.into(), None),
+            )
+        };
+        app.sidebar_model.source_control = read(test_support::snapshot());
+        let opened = app.review_read_changes(&fix);
+        assert_eq!(opened_change(opened, chat), Some(fix.clone()));
         assert_eq!(app.pull_request_inspector.unread_review, None);
         // Read already, they open at once, on every press.
         for _ in 0..2 {
@@ -1851,7 +1853,7 @@ mod tests {
         let mut clean = test_support::snapshot();
         clean.status.entries.clear();
         clean.status.dirty = Default::default();
-        app.sidebar_model.source_control = Some(SourceControlModel::ready(fix, &clean));
+        app.sidebar_model.source_control = read(clean);
         let pressed = app.handle_pull_request_ui(open());
         assert_eq!(opened_change(pressed, chat), None);
         assert_eq!(app.pull_request_inspector.unread_review, None);
