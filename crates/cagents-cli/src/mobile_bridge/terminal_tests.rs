@@ -35,7 +35,7 @@ fn row(text: &str) -> Arc<RowSnapshot> {
     })
 }
 
-fn frame(generation: u64, rows: &[&str]) -> RenderSnapshot {
+pub(in crate::mobile_bridge) fn frame(generation: u64, rows: &[&str]) -> RenderSnapshot {
     RenderSnapshot {
         generation,
         columns: 80,
@@ -101,7 +101,7 @@ fn screen_keeps_grid_spacing_and_masks_invisible_cells() {
     );
 }
 
-fn next_line(lines: &Lines) -> api::ServerLine {
+pub(in crate::mobile_bridge) fn next_line(lines: &Lines) -> api::ServerLine {
     match lines
         .outgoing
         .recv_timeout(WAIT)
@@ -122,8 +122,8 @@ fn next_screen(lines: &Lines) -> api::TerminalScreen {
     screen
 }
 
-struct FakeDaemon {
-    stream: UnixStream,
+pub(in crate::mobile_bridge) struct FakeDaemon {
+    pub(in crate::mobile_bridge) stream: UnixStream,
     proof: HostSessionProof,
 }
 
@@ -132,7 +132,11 @@ impl FakeDaemon {
         read_frame(&mut self.stream).unwrap().expect("a request")
     }
 
-    fn send(&mut self, request_id: Option<u64>, message: ServerMessage) {
+    pub(in crate::mobile_bridge) fn send(
+        &mut self,
+        request_id: Option<u64>,
+        message: ServerMessage,
+    ) {
         write_frame(
             &mut self.stream,
             &ServerEnvelope {
@@ -145,12 +149,12 @@ impl FakeDaemon {
         .unwrap();
     }
 
-    fn reply(&mut self, request_id: u64, response: ServerResponse) {
+    pub(in crate::mobile_bridge) fn reply(&mut self, request_id: u64, response: ServerResponse) {
         self.send(Some(request_id), ServerMessage::Response { response });
     }
 }
 
-fn proof() -> HostSessionProof {
+pub(in crate::mobile_bridge) fn proof() -> HostSessionProof {
     HostSessionProof {
         host_session_id: HostSessionId::new("session"),
         boot_id: BootId::new("boot"),
@@ -286,23 +290,13 @@ fn the_phone_acknowledges_at_most_ten_frames_a_second_and_never_strands_the_last
     assert!(acknowledgement.due.try_recv().is_err());
 }
 
-#[test]
-fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("daemon.sock");
-    let listener = cagents::descriptor::bind(&socket).unwrap();
-    let session = TerminalId::new();
-    let proof = proof();
-    let (outbox, lines) = Outbox::new();
-    let _watch = Watch::start(1, session, socket, proof.clone(), outbox).unwrap();
-    let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
-    lookup.reply(request, listed_terminal(session));
-    assert!(
-        read_frame::<ClientEnvelope>(&mut lookup.stream)
-            .unwrap()
-            .is_none()
-    );
-    let (stream, _) = cagents::descriptor::accept(&listener).unwrap();
+pub(in crate::mobile_bridge) fn accept_watch(
+    listener: &UnixListener,
+    proof: HostSessionProof,
+    session: TerminalId,
+    state: ActivityState,
+) -> FakeDaemon {
+    let (stream, _) = cagents::descriptor::accept(listener).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut daemon = FakeDaemon { stream, proof };
     let connect = daemon.receive();
@@ -320,10 +314,7 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
     );
     terminal.attached = true;
     terminal.event_sequence = 2;
-    terminal.agent_activity = Some(cagents::agent::Activity::new(
-        Provider::Claude,
-        ActivityState::Working,
-    ));
+    terminal.agent_activity = Some(cagents::agent::Activity::new(Provider::Claude, state));
     daemon.reply(
         connect.request_id,
         ServerResponse::Connected {
@@ -338,6 +329,26 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
             if terminal_id == session
     ));
     daemon.reply(visible.request_id, ServerResponse::Accepted);
+    daemon
+}
+
+#[test]
+fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = cagents::descriptor::bind(&socket).unwrap();
+    let session = TerminalId::new();
+    let proof = proof();
+    let (outbox, lines) = Outbox::new();
+    let _watch = Watch::start(1, session, socket, proof.clone(), outbox).unwrap();
+    let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
+    lookup.reply(request, listed_terminal(session));
+    assert!(
+        read_frame::<ClientEnvelope>(&mut lookup.stream)
+            .unwrap()
+            .is_none()
+    );
+    let mut daemon = accept_watch(&listener, proof, session, ActivityState::Working);
 
     // The descriptor describes the current agent. Older activity events
     // replayed ahead of the grid must not replace it or end this watch.
@@ -515,12 +526,22 @@ fn stopping_during_open_answers_once_and_fences_a_late_screen() {
         pending: PendingScreen::default(),
         outbox,
     };
-    let watch = Watch {
+    let mut watch = Watch {
         session,
         _stop: stop,
         lookup: WatchSocket::default(),
         publisher: publisher.clone(),
+        history: None,
+        socket: PathBuf::new(),
+        proof: proof(),
     };
+    // Nothing above it is read before it is known to be an agent's.
+    for (above, code) in [
+        (None, api::ErrorCode::Unavailable),
+        (Some("nowhere"), api::ErrorCode::BadRequest),
+    ] {
+        assert_eq!(watch.read_history(4, above).unwrap_err().code, code);
+    }
     drop(watch);
     publisher.screen(screen(
         session,
