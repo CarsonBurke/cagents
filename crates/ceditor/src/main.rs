@@ -207,3 +207,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     drop(instance);
     Ok(())
 }
+
+fn hosted_probe() -> u32 {
+    "not a number"
+}
