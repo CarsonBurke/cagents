@@ -94,9 +94,10 @@ say("Reports now carry a chart, drawn with the Noto Sans the worker image instal
 ask("Thanks. Which reports get one?")
 say("All of them: every report goes through `post_report`.")
 
-path = config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", project) / f"{session}.jsonl"
+path = require_fixture_home("CLAUDE_CONFIG_DIR", config / "projects"
+                            / re.sub(r"[^A-Za-z0-9]", "-", project) / f"{session}.jsonl")
 path.parent.mkdir(parents=True, exist_ok=True)
-with require_fixture_home("CLAUDE_CONFIG_DIR", path).open("w") as transcript:
+with path.open("w") as transcript:
     for entry in records:
         transcript.write(json.dumps(entry) + "\n")
     transcript.write(json.dumps({"type": "custom-title", "sessionId": session,
