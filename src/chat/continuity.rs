@@ -1,9 +1,11 @@
 use super::*;
+use crate::account::routing::Hold;
 
 /// Account recovery changes only account selection. It never changes the
 /// provider, conversation, executable, working directory, or launch options.
 /// Runtime identities and daemon-allocated listener paths may be refreshed,
-/// and a launch that recorded no account choice may start to record one.
+/// a launch that recorded no account choice may start to record one, and one
+/// that was free to move may be kept on an account someone chose for it.
 pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     if source.id == replacement.id
         || source.launch.session_id.is_none()
@@ -30,9 +32,12 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     let original = &mut original.launch.recipe;
     let candidate = &mut candidate.launch.recipe;
     let marker = crate::account::routing::AUTOMATIC_MARKER;
-    if !original.environment.contains_key(marker) {
-        // Launched before the choice was kept. Its account alone told how
-        // firmly it held to that account, which the other account cannot.
+    let chosen = Hold::recorded(candidate) == Some(Hold::Pinned);
+    if chosen || !original.environment.contains_key(marker) {
+        // Either someone chose the other account for it, or it was launched
+        // before the choice was kept. Then its account alone told how firmly
+        // it held to that account, which the other account cannot.
+        original.environment.remove(marker);
         candidate.environment.remove(marker);
     }
     if source.launch.provider == Provider::Antigravity {
