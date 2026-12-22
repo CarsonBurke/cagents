@@ -568,8 +568,30 @@ where
         )
     }
 
+    /// Where what stands before the text is laid out.
+    fn leading_layout<'b>(&self, layout: Layout<'b>) -> Option<Layout<'b>> {
+        self.leading_icon.as_ref()?;
+        let offset = layout.virtual_offset();
+        let leading = self.text_layout(layout).children().nth(1)?;
+        Some(leading.with_virtual_offset(offset))
+    }
+
+    /// The accessible nodes of the controls that stand before the text.
+    #[cfg(feature = "a11y")]
+    pub fn leading_a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> Option<iced_accessibility::A11yTree> {
+        let layout = self.leading_layout(layout)?;
+        let tree = tree.children.first()?;
+        let leading = self.leading_icon.as_ref()?;
+        Some(leading.as_widget().a11y_nodes(layout, tree, cursor))
+    }
+
     /// Get the layout node of the actual text input
-    fn text_layout<'b>(&'a self, layout: Layout<'b>) -> Layout<'b> {
+    fn text_layout<'b>(&self, layout: Layout<'b>) -> Layout<'b> {
         if self.dnd_icon {
             layout
         } else if self.label.is_some() {
@@ -843,6 +865,18 @@ where
         renderer: &crate::Renderer,
         operation: &mut dyn Operation,
     ) {
+        let leading_layout = self.leading_layout(layout);
+        if let Some(((leading, tree), layout)) = self
+            .leading_icon
+            .as_mut()
+            .zip(tree.children.first_mut())
+            .zip(leading_layout)
+        {
+            leading
+                .as_widget_mut()
+                .operate(tree, layout, renderer, operation);
+        }
+
         operation.container(Some(&self.id), layout.bounds());
         let state = tree.state.downcast_mut::<State>();
 
@@ -946,6 +980,29 @@ where
                     state.is_read_only = true;
                     shell.publish((on_edit)(f.focused));
                 }
+            }
+        }
+
+        // Controls before the text come first, as they do for Tab.
+        let leading_layout = self.leading_layout(layout);
+        if let Some(((leading, tree), layout)) = self
+            .leading_icon
+            .as_mut()
+            .zip(tree.children.first_mut())
+            .zip(leading_layout)
+        {
+            leading.as_widget_mut().update(
+                tree,
+                event,
+                layout,
+                cursor_position,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if shell.is_event_captured() {
+                return;
             }
         }
 
