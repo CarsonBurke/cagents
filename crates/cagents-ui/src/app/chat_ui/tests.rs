@@ -9104,7 +9104,7 @@ fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_setti
             .expect("the move is said in the conversation")
             .summary();
         assert!(moved.starts_with("Continued on "), "{moved}");
-        assert!(moved.ends_with(" is out."), "{moved}");
+        assert!(moved.ends_with(" was out."), "{moved}");
     }
 }
 
