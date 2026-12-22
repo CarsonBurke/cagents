@@ -982,6 +982,8 @@ fn work_steered_twice_stays_open_until_the_reader_moves_on() {
     assert!(!folded(&runtime, "p2"), "p2 began the turn under way");
     assert!(!folded(&runtime, "s2"), "s2 steered the turn under way");
     // Once the agent is done, the turn is one the reader has yet to leave.
+    items.pop();
+    items.push(command("c7", chat::ToolStatus::Succeeded, 89_000));
     let (runtime, _handle) = prepared_runtime_for_test(&items);
     assert!(folded(&runtime, "p1"));
     assert!(!folded(&runtime, "p2"));
@@ -1504,7 +1506,7 @@ fn long_exchange(n: usize) -> Vec<chat::Item> {
     }
     items.push(says(
         &format!("a-{n}"),
-        &(0..12)
+        &(0..26)
             .map(|at| format!("Paragraph {at} of what change {n} did, and why it holds."))
             .collect::<Vec<_>>()
             .join("\n\n"),
@@ -1661,6 +1663,12 @@ fn work_a_reader_at_the_end_has_in_view_leaves_only_past_the_top() {
             .cloned()
             .collect()
     };
+    let work = format!("c5-{newest}");
+    let seen = reader.places();
+    assert!(
+        seen.iter().any(|(id, ..)| *id == work),
+        "its last work is in view: {seen:?}"
+    );
     reader.lives_on(|what, before, after| {
         let (before, after) = (finished(before), finished(after));
         // What follows carries the exchange up as one, and nothing in it
@@ -1685,6 +1693,7 @@ fn work_a_reader_at_the_end_has_in_view_leaves_only_past_the_top() {
         }
     });
     // Carried out of view, it has folded.
-    assert!(finished(&reader.places()).is_empty());
+    let left = finished(&reader.places());
+    assert!(left.is_empty(), "{left:?}");
     assert!(reader.folded(newest));
 }
