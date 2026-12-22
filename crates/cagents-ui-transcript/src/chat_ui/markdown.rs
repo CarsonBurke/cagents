@@ -234,11 +234,11 @@ impl Content {
         // A syntax-free single-line paragraph cannot change interpretation
         // while more ordinary text arrives. Delimiters/newlines return to the
         // CommonMark path, including markers split across provider deltas.
-        // A colon can make the word being written a bare reference that
-        // `linked` turns into a link, so that word is parsed again.
+        // The word being written can become a bare reference that `linked`
+        // turns into a link, so that word is parsed again.
         if self.open_plain
             && markdown.chars().all(plain_character)
-            && !markdown.contains(':')
+            && !may_reference(&self.state.leftover, markdown)
             && matches!(self.items.back().map(Arc::as_ref), Some(Item::Paragraph(_)))
         {
             let suffix = visible_suffix(markdown, &mut self.pending_spaces);
@@ -394,12 +394,7 @@ impl Content {
             .next()
             .is_some_and(char::is_alphabetic)
             && self.state.leftover.chars().all(plain_character)
-            && !self
-                .state
-                .leftover
-                .rsplit(' ')
-                .next()
-                .is_some_and(|word| word.contains(':'))
+            && !may_reference(&self.state.leftover, "")
             && matches!(self.items.back().map(Arc::as_ref), Some(Item::Paragraph(text)) if text.is_plain_source(rendered_source));
 
         // A reference destination/title may grow, disappear, or be shadowed
@@ -639,6 +634,19 @@ fn plain_character(ch: char) -> bool {
             ch,
             ' ' | '.' | ',' | ':' | ';' | '?' | '!' | '/' | '(' | ')' | '=' | '+' | '-'
         )
+}
+
+/// Whether `appended`, which can finish the last word of `text`, has a word
+/// that [`linked`] could turn into a link: one with a position or a scheme, a
+/// folder, or an extension.
+fn may_reference(text: &str, appended: &str) -> bool {
+    let start = text.rfind(' ').map_or(0, |space| space + 1);
+    let mut after_dot = false;
+    text[start..].chars().chain(appended.chars()).any(|ch| {
+        let extension = after_dot && ch.is_ascii_alphabetic();
+        after_dot = ch == '.';
+        extension || matches!(ch, ':' | '/')
+    })
 }
 
 /// Only a zero-indented top-level fence is fast-pathed. Nested/indented
@@ -3403,7 +3411,7 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
                 && !KNOWN_FILE_NAMES.contains(&name)
                 && !(matches!(extension, "js" | "ts")
                     && stem.starts_with(|ch: char| ch.is_ascii_lowercase())
-                    && !SCRIPT_PROJECTS.contains(&root));
+                    && !SCRIPT_PROJECTS.contains(&stem));
             let known = if code {
                 FILE_EXTENSIONS.contains(&extension) && !member
             } else {
