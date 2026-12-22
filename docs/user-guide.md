@@ -280,6 +280,9 @@ The Source control and Files views:
   stage or unstage during a push, or while others are being staged, wait their
   turn instead.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
+  With a changed file focused, `Space` stages or unstages it and `Delete` asks
+  whether to discard its changes. When a file leaves the list, the next one takes
+  the focus.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for

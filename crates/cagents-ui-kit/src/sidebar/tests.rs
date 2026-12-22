@@ -6171,6 +6171,168 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
     );
 }
 
+/// The panel over several states, keeping its widgets' state between them as
+/// the window does.
+struct PanelKeys {
+    renderer: cosmic::Renderer,
+    state: SidebarState,
+    tree: Option<Tree>,
+}
+
+impl PanelKeys {
+    /// Presses each of `keys` in turn on what `source` shows and returns what
+    /// they asked for. `focus`, when given, first gets the keyboard.
+    fn press(
+        &mut self,
+        source: &SourceControlModel,
+        focus: Option<Id>,
+        keys: &[cosmic::iced::keyboard::Key],
+    ) -> Vec<SidebarAction> {
+        use cosmic::iced::advanced::{Shell, clipboard, mouse, widget::operation};
+        use cosmic::iced::{Event, Rectangle, keyboard};
+
+        let mut model = panel_model();
+        model.source_control = Some(source.clone());
+        let mut element = git_panel(&model, &self.state, 380.0, false);
+        let mut tree = self
+            .tree
+            .take()
+            .unwrap_or_else(|| Tree::new(element.as_widget()));
+        tree.diff(element.as_widget_mut());
+        let viewport = Rectangle::with_size(Size::new(380.0, 4_000.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &self.renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        if let Some(id) = focus {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &self.renderer,
+                &mut operation::focusable::focus::<()>(id),
+            );
+        }
+        let mut messages = Vec::new();
+        for key in keys {
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &self.renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        self.tree = Some(tree);
+        messages
+    }
+
+    fn ids(&self) -> Vec<Id> {
+        fn collect(tree: &Tree, into: &mut Vec<Id>) {
+            into.extend(tree.id.clone());
+            for child in &tree.children {
+                collect(child, into);
+            }
+        }
+        let mut ids = Vec::new();
+        collect(self.tree.as_ref().unwrap(), &mut ids);
+        ids
+    }
+}
+
+#[test]
+fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
+    use cosmic::iced::keyboard::{Key, key::Named};
+
+    let files = |staged: &[&str], unstaged: &[&str]| {
+        let mut snapshot = snapshot();
+        let entry = |path: &&str, area| changed(repo_path(path), area, ChangeKind::Modified, None);
+        snapshot.status.entries = staged
+            .iter()
+            .map(|path| entry(path, ChangeArea::Staged))
+            .chain(
+                unstaged
+                    .iter()
+                    .map(|path| entry(path, ChangeArea::Unstaged)),
+            )
+            .collect();
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let space = [Key::Character(" ".into())];
+    let delete = [Key::Named(Named::Delete)];
+    let toggled = |actions: Vec<SidebarAction>| {
+        actions
+            .into_iter()
+            .map(|action| match action {
+                SidebarAction::Stage { selection, .. } => ("stage", selection[0].path.clone()),
+                SidebarAction::Unstage { selection, .. } => ("unstage", selection[0].path.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut source = files(&[], &["a.rs", "b.rs", "c.rs"]);
+    let mut panel = PanelKeys {
+        renderer: headless_renderer(),
+        state: panel_state(&panel_model()),
+        tree: None,
+    };
+    assert!(panel.press(&source, None, &space).is_empty());
+    let first = panel
+        .ids()
+        .into_iter()
+        .find(|id| {
+            panel
+                .press(&source, Some(id.clone()), &[Key::Named(Named::Enter)])
+                .iter()
+                .any(|action| {
+                    matches!(action, SidebarAction::OpenChange { path, .. }
+                        if *path == repo_path("a.rs"))
+                })
+        })
+        .expect("the first file's row takes the keyboard");
+    assert_eq!(
+        toggled(panel.press(&source, Some(first), &space)),
+        [("stage", repo_path("a.rs"))]
+    );
+
+    // Git has the file, so its row answers no key, and keeps the keyboard.
+    source.set_mutation(Some(MutationKind::Stage));
+    let mut clicks = IndexClicks::default();
+    clicks.extend(false, [repo_path("a.rs")]);
+    source.set_index_clicks(Some(Arc::new(clicks)));
+    assert!(panel.press(&source, None, &space).is_empty());
+    assert!(panel.press(&source, None, &delete).is_empty());
+
+    // It has left for a section that wasn't there, and the next takes its
+    // place under the keyboard.
+    let source = files(&["a.rs"], &["b.rs", "c.rs"]);
+    assert_eq!(
+        toggled(panel.press(&source, None, &space)),
+        [("stage", repo_path("b.rs"))]
+    );
+    let source = files(&["a.rs", "b.rs"], &["c.rs"]);
+    let asked = panel.press(&source, None, &delete);
+    assert!(
+        matches!(&*asked, [SidebarAction::RequestDiscard { request, .. }]
+            if request.tracked.len() == 1 && request.tracked[0].path == repo_path("c.rs")),
+        "{asked:?}"
+    );
+}
+
 #[test]
 fn rows_take_clicks_behind_a_running_stage_and_show_the_ones_already_made() {
     let mut snapshot = snapshot();

@@ -2336,6 +2336,9 @@ fn changes_section<'a>(
             );
         }
     }
+    // Keyed, so the first staged file bringing its section leaves the keyboard
+    // on the file it was on in the section below.
+    let mut sections = Vec::with_capacity(source.groups().len());
     for group in source.groups() {
         // A collapsed untracked group remains discoverable because its
         // snapshot omits the walk. Hide a measured empty group instead of
@@ -2360,7 +2363,9 @@ fn changes_section<'a>(
             .align_y(Alignment::Center)
             .into()
         });
-        column = column.push(panel_section(
+        let mut identity = [0; 32];
+        identity[0] = group.area as u8;
+        let section = panel_section(
             &source.key,
             section,
             scope.id(
@@ -2389,6 +2394,13 @@ fn changes_section<'a>(
                     change_group_view(state, source, group, modal_open, scope)
                 }
             },
+        );
+        sections.push((identity, section));
+    }
+    if !sections.is_empty() {
+        column = column.push(crate::interaction::keyed_list_rows_with_spacing(
+            sections,
+            space::XS,
         ));
     }
     column.into()
@@ -2731,8 +2743,17 @@ fn change_row_view<'a>(
         modal_open,
     );
     let commands = row_commands_scoped(source, area, row, modal_open, scope);
+    let on_key = |key| {
+        commands
+            .iter()
+            .find(|command| command.key == Some(key))
+            .and_then(|command| command.action.clone())
+    };
+    let identity = RowInteraction::change(identity, on_key(TOGGLE_STAGED_KEY), on_key(DISCARD_KEY));
     if commands.is_empty() {
-        return identity;
+        // The row keeps its shape while Git has it, or it would lose the
+        // keyboard to the change and Space would stage one file, not the next.
+        return RowInteraction::actions(identity, cosmic::iced::widget::Space::new().into(), 0.0);
     }
     let actions = widget::container(
         widget::row::with_children(commands.into_iter().map(IconCommand::into_element))
@@ -2762,6 +2783,10 @@ fn change_row_view<'a>(
 }
 
 const CHANGE_STATUS_WIDTH: f32 = 100.0;
+
+/// The keys a changed file's row answers, as its commands' tips name them.
+const TOGGLE_STAGED_KEY: &str = "Space";
+const DISCARD_KEY: &str = "Delete";
 
 fn semantic_caption<'a>(
     label: impl Into<Cow<'a, str>> + 'a,
@@ -2797,12 +2822,15 @@ pub(super) struct IconCommand<'a> {
     pub(super) name: &'a str,
     /// `None` while a dialog is on screen; see [`gated`].
     pub(super) action: Option<SidebarAction>,
+    /// The key that does the same while the row has the keyboard.
+    pub(super) key: Option<&'static str>,
     pub(super) id: Id,
 }
 
 impl<'a> IconCommand<'a> {
     fn into_element(self) -> Element<'a, SidebarAction> {
-        panel_icon_action(self.icon, self.name, self.action, self.id)
+        let tip = crate::interaction::TipBody::from(self.name).shortcut(self.key);
+        panel_icon_action(self.icon, tip, self.action, self.id)
     }
 }
 
@@ -2846,6 +2874,7 @@ fn group_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: None,
             id: scope.id(&chrome.unstage_all_id, "panel.group.unstage", &suffix),
         });
     } else {
@@ -2860,6 +2889,7 @@ fn group_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: None,
             id: scope.id(&chrome.stage_all_id, "panel.group.stage", &suffix),
         });
     }
@@ -2875,6 +2905,7 @@ fn group_commands_scoped<'a>(
                 },
                 modal_open || source.busy(),
             ),
+            key: None,
             id: scope.id(&chrome.discard_all_id, "panel.group.discard", &suffix),
         });
     }
@@ -2980,6 +3011,7 @@ fn row_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: Some(TOGGLE_STAGED_KEY),
             id: scope.id(&chrome.unstage_id, "panel.change.unstage", &suffix),
         });
     } else {
@@ -2993,6 +3025,7 @@ fn row_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: Some(TOGGLE_STAGED_KEY),
             id: scope.id(&chrome.stage_id, "panel.change.stage", &suffix),
         });
     }
@@ -3007,6 +3040,7 @@ fn row_commands_scoped<'a>(
                 },
                 modal_open || source.busy(),
             ),
+            key: Some(DISCARD_KEY),
             id: scope.id(&chrome.discard_id, "panel.change.discard", &suffix),
         });
     }
@@ -3907,13 +3941,25 @@ pub fn discard_confirmation_dialog(
     let tracked = pending.tracked_count();
     let untracked = pending.untracked_count();
     let mut detail = Vec::with_capacity(2);
-    if tracked > 0 {
+    // One file is named: from the keyboard, the row that was focused may be
+    // hard to tell behind the dialog.
+    if let ([file], []) = (&*pending.request.tracked, &*pending.request.untracked) {
+        detail.push(format!(
+            "{} will be restored from the index",
+            file.path.as_path().display()
+        ));
+    } else if tracked > 0 {
         detail.push(format!(
             "{tracked} tracked {} will be restored from the index",
             if tracked == 1 { "path" } else { "paths" }
         ));
     }
-    if untracked > 0 {
+    if let ([], [file]) = (&*pending.request.tracked, &*pending.request.untracked) {
+        detail.push(format!(
+            "{} will be deleted from the worktree",
+            file.as_path().display()
+        ));
+    } else if untracked > 0 {
         detail.push(format!(
             "{untracked} untracked {} will be deleted from the worktree",
             if untracked == 1 { "file" } else { "files" }

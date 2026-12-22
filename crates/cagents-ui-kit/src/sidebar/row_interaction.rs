@@ -176,6 +176,15 @@ enum Kind {
     Actions {
         reserve: f32,
     },
+    /// A changed file's own button, without the commands drawn over it.
+    /// Each key does what the row's command of that name does, and nothing
+    /// while that command is unavailable.
+    Change {
+        /// Space: stages the file, or unstages it.
+        toggle: Option<SidebarAction>,
+        /// Delete: asks whether to discard the file's changes.
+        discard: Option<SidebarAction>,
+    },
 }
 
 /// How near a drag must come to the list's top or bottom to scroll it.
@@ -391,6 +400,19 @@ impl<'a> RowInteraction<'a> {
         })
     }
 
+    /// `row` answers Space with `toggle` and Delete with `discard` while it
+    /// has the keyboard.
+    pub(super) fn change(
+        row: Element<'a, SidebarAction>,
+        toggle: Option<SidebarAction>,
+        discard: Option<SidebarAction>,
+    ) -> Element<'a, SidebarAction> {
+        Element::new(Self {
+            children: vec![row],
+            kind: Kind::Change { toggle, discard },
+        })
+    }
+
     fn capture_viewport_origin(&self, layout: Layout<'_>) {
         if let Kind::FilteredScroll { viewport, .. } = &self.kind {
             // The scrollable is this wrapper's direct child. Its viewport
@@ -407,6 +429,7 @@ impl<'a> RowInteraction<'a> {
             Kind::Selectable { .. }
                 | Kind::WorktreeDisclosure { .. }
                 | Kind::Actions { .. }
+                | Kind::Change { .. }
                 | Kind::Search { .. }
         )
     }
@@ -422,7 +445,7 @@ impl<'a> RowInteraction<'a> {
             Kind::WorktreeDisclosure { project, .. } => {
                 focus.1 = Some(super::worktree_group_focus_id(project))
             }
-            Kind::Actions { .. } => {}
+            Kind::Actions { .. } | Kind::Change { .. } => {}
             Kind::Search { .. } => focus.1 = Some(super::search_focus_id()),
             _ => return,
         }
@@ -834,6 +857,31 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             shell.publish(SidebarAction::ToggleWorktrees(project));
             shell.capture_event();
             return;
+        }
+        if let Kind::Change { toggle, discard } = &self.kind
+            && state.focused
+            && let Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat: false,
+                ..
+            }) = event
+            && modifiers.is_empty()
+        {
+            // A held key acts once: the row under the focus changes as files
+            // leave the list, so a repeat would run on into the next ones.
+            let action = match key {
+                keyboard::Key::Character(space) if space.as_str() == " " => toggle,
+                keyboard::Key::Named(
+                    keyboard::key::Named::Delete | keyboard::key::Named::Backspace,
+                ) => discard,
+                _ => &None,
+            };
+            if let Some(action) = action {
+                shell.publish(action.clone());
+                shell.capture_event();
+                return;
+            }
         }
         if let Kind::Selectable {
             row,
