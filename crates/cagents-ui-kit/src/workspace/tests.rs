@@ -3449,3 +3449,26 @@ fn delayed_scroll_feedback_does_not_interrupt_camera_but_manual_scroll_does() {
     assert!(!workspace.camera().is_animating());
     assert_eq!(workspace.camera().offset(), manual_offset);
 }
+
+/// A pane shown beside the focused one comes into view without taking the
+/// focus, and never at the price of the pane being read.
+#[test]
+fn a_pane_revealed_beside_the_focused_one_leaves_it_in_view() {
+    let mut workspace = workspace_with_widths(&[CardWidth::Fixed(500.0); 4], 1_000.0);
+    let panes = workspace.order().collect::<Vec<_>>();
+    workspace.focus(panes[1]).unwrap();
+    workspace.native_scroll(0.0, 1_000.0);
+
+    workspace.reveal_beside_focused(panes[2]);
+    assert_eq!(workspace.camera().target(), 500.0);
+    assert_eq!(workspace.focused(), Some(panes[1]));
+
+    workspace.reveal_beside_focused(panes[3]);
+    assert_eq!(
+        workspace.camera().target(),
+        500.0,
+        "the last pane doesn't fit beside the focused one"
+    );
+    workspace.reveal_beside_focused(panes[2]);
+    assert_eq!(workspace.camera().target(), 500.0);
+}

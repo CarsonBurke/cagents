@@ -5096,6 +5096,8 @@ pub struct ScriptedApi {
     pub submitted: std::sync::Mutex<Vec<crate::github::SubmitReviewRequest>>,
     pub context: std::sync::Mutex<Option<ReviewContext>>,
     pub context_calls: std::sync::atomic::AtomicUsize,
+    /// The pull requests looked up by their number.
+    pub lookups: std::sync::Mutex<Vec<u64>>,
     pub page: std::sync::Mutex<Option<crate::github::PullRequestFilePage>>,
     pub batch_calls: std::sync::atomic::AtomicUsize,
     pub replies: std::sync::Mutex<Vec<crate::github::ReplyToThreadRequest>>,
@@ -5116,6 +5118,7 @@ impl ScriptedApi {
             submitted: std::sync::Mutex::new(Vec::new()),
             context: Default::default(),
             context_calls: Default::default(),
+            lookups: Default::default(),
             page: Default::default(),
             batch_calls: Default::default(),
             replies: Default::default(),
@@ -5150,10 +5153,11 @@ impl GitHubReviewApi for ScriptedApi {
 
     fn pull_request(
         &self,
-        _key: &PullRequestKey,
+        key: &PullRequestKey,
         _cancellation: &CancellationToken,
     ) -> Result<PullRequest, crate::github::GitHubError> {
-        unreachable!("tests install targets directly")
+        self.lookups.lock().unwrap().push(key.number);
+        Ok(crate::github::fixture_pull_request(key.number))
     }
     fn pull_request_page(
         &self,

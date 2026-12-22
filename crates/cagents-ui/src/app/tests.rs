@@ -18479,7 +18479,7 @@ pub(super) fn pull_request_test_app(numbers: &[u64]) -> (Cagents, ProjectId) {
     (app, project)
 }
 
-fn pull_request_cards(app: &Cagents) -> Vec<(CardId, Option<u64>)> {
+pub(super) fn pull_request_cards(app: &Cagents) -> Vec<(CardId, Option<u64>)> {
     app.durable
         .cards
         .iter()
@@ -18500,7 +18500,7 @@ fn reviewed_number(app: &Cagents, card: CardId) -> Option<u64> {
     }
 }
 
-fn open_pull_request(project_id: ProjectId, number: u64) -> Message {
+pub(super) fn open_pull_request(project_id: ProjectId, number: u64) -> Message {
     Message::Sidebar(SidebarAction::OpenPullRequest {
         project_id,
         number,

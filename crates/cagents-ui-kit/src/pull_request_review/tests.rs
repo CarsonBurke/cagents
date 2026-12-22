@@ -3852,3 +3852,32 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
         "in-flight file-page read does not schedule a redundant wake"
     );
 }
+
+/// Holding an arrow key opens a pull request per press. The ones passed are
+/// never read from GitHub, and the one it stops at is.
+#[test]
+fn a_pull_request_passed_before_it_rests_is_not_read() {
+    let (mut state, api) = state();
+    *api.context.lock().unwrap() = Some(loaded(Vec::new(), Vec::new()).context);
+    let reads = || {
+        let contexts = api.context_calls.load(std::sync::atomic::Ordering::Relaxed);
+        (api.lookups.lock().unwrap().clone(), contexts)
+    };
+    let repository = target(3).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: repository.clone(),
+        worktree: "/repo".into(),
+    })));
+    state.rest_until(Instant::now() + Duration::from_millis(20));
+    let passed = state.update(Action::Open(target(1)));
+    let looked_up = state.update(Action::OpenNumber(2));
+    let stopped_at = state.update(Action::OpenNumber(3));
+    assert!(state.shows(&repository, 3), "it shows at once");
+
+    settle(&mut state, passed);
+    settle(&mut state, looked_up);
+    assert_eq!(reads(), (Vec::new(), 0));
+    settle(&mut state, stopped_at);
+    assert_eq!(reads().0, [3]);
+    assert!(state.shows(&repository, 3));
+}
