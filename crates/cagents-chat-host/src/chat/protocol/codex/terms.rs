@@ -202,12 +202,14 @@ pub(super) fn permissions_in_words(value: &Value) -> String {
         )
 }
 
-/// Whether `text` stays on the line it is written into, in the order it is
-/// written. A name that breaks out of its line, or turns it around, could pass
-/// for terms of its own, so it reads as Codex sent it.
+/// Whether `text` stays on the line it is written into and shows all it holds.
+/// A name that breaks out of its line, turns it around or hides part of itself
+/// could pass for other terms, so it reads as Codex sent it.
 fn one_line(text: &str) -> bool {
     !text.chars().any(|c| {
-        c.is_control() || crate::names::is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}')
+        c.is_control()
+            || crate::notifications::presentation::hides(c)
+            || matches!(c, '\u{2028}' | '\u{2029}')
     })
 }
 
