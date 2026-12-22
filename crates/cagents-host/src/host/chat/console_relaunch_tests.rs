@@ -681,8 +681,8 @@ while True:
             7,
             ClientRequest::Attach {
                 terminal_id: id,
-                after_generation: None,
-                after_event_sequence: None,
+                after_generation: 0,
+                after_event_sequence: 0,
             },
         )
         .unwrap();
