@@ -880,6 +880,7 @@ impl LimitedAgent {
             root,
             accounts,
             chat,
+            conversation: OnceLock::new(),
             courier,
         };
         let history = chat.history(&chat.accounts.default);
