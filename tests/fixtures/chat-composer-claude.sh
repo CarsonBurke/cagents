@@ -1339,7 +1339,8 @@ queue_user() {
 # Incoming controls do not restart the emission deadline. stdout and transcript
 # writes stay in this shell, so interruption cannot race a background writer.
 wait_stream_input() {
-    local now=${EPOCHREALTIME/./} deadline remaining timeout kind
+    # Its own frame: a replay waits here while still holding the one it is on.
+    local now=${EPOCHREALTIME/./} deadline remaining timeout kind frame
     local delay_us=${1:-$stream_delay_us} eof_mode=${2:-finish}
     deadline=$((now + delay_us))
     while :; do
@@ -1390,6 +1391,8 @@ stream_text() {
         '. as $text | range(0; length; $chunk) as $at
         | {type:"stream_event",event:{type:"content_block_delta",index:0,delta:{type:"text_delta",text:$text[$at:$at + $chunk]}}}')
     while IFS= read -r delta; do
+        # A here-string holds one empty line for no text at all.
+        [ -n "$delta" ] || break
         printf '%s\n' "$delta"
         if ! wait_stream_input "$stream_delay_us" "$2"; then return 1; fi
     done <<< "$deltas"

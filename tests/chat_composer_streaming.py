@@ -204,6 +204,34 @@ class Streaming(unittest.TestCase):
         self.assertEqual([f["uuid"] for f in self.history()],
                          ["prompt-1", "replay-start-1", "short-1", "fixture-stop-1"])
 
+    def test_input_during_a_streamed_frame_is_answered_and_leaves_the_frame_whole(self):
+        text = "Reading the parser first. " * 40
+        (self.config / "fixture-stream-reply").write_text("0.02\n24\n")
+        peer = self.start_replay(
+            {"type": "assistant", "uuid": "streamed-@TURN@", "_streamed": True,
+             "message": {"id": "streamed-@TURN@", "role": "assistant",
+                         "content": [{"type": "text", "text": text}]}},
+            {"_end": True})
+        peer.until(delta)
+        peer.send(control("get_usage"))
+        peer.send(prompt(7))
+        whole = peer.until(lambda f: f.get("uuid") == "streamed-1")
+        self.assertEqual(whole["message"]["content"], [{"type": "text", "text": text}])
+        self.assertTrue(any(f.get("type") == "control_response" for f in peer.frames))
+        self.assertFalse(any(f.get("type") == "control_request" for f in peer.frames))
+        self.assertTrue(any(f.get("command_uuid") == "prompt-7" and f.get("state") == "queued"
+                            for f in peer.frames))
+        self.assertEqual([f["uuid"] for f in self.history()][:3],
+                         ["prompt-1", "replay-start-1", "streamed-1"])
+
+    def test_a_streamed_frame_without_text_sends_no_empty_line(self):
+        peer = self.start_replay(
+            {"type": "assistant", "uuid": "call-@TURN@", "_streamed": True,
+             "message": {"id": "call-@TURN@", "role": "assistant",
+                         "content": [{"type": "thinking", "thinking": "Quietly."}]}})
+        peer.until(lambda f: f.get("uuid") == "call-1")
+        self.assertFalse(any(delta(f) for f in peer.frames))
+
     def test_eof_during_long_replay_pause_exits_without_a_sleeper(self):
         peer = self.start_replay({"_sleep": 600})
         peer.process.stdin.close()

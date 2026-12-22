@@ -20,8 +20,8 @@
 # three in the channel "Streams together", each a third of its strip, and one
 # in each of "Stream 4" to "Stream 8". The daemon runs at most eight unsettled
 # runs for one caller, which these fill. `measure` watches, switches channels,
-# scrolls a long transcript and types, for about two minutes, and marks each
-# in the side's UI log; the summary reports each mark's UI thread CPU, frames a
+# scrolls a long transcript and types, for a few minutes, and marks each in the
+# side's UI log; the summary reports each mark's UI thread CPU, frames a
 # second, longest steps and key latency.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
@@ -114,41 +114,55 @@ ui_process() {
 }
 
 cmd_measure() {
-    local log=$CAGENTS_EVIDENCE_TASK/logs/ui-$1.log n ui cpu
+    local log=$CAGENTS_EVIDENCE_TASK/logs/ui-$1.log n ui cpu began
+    [ -f "$log" ] || {
+        printf 'streaming-chats-scene: no UI log for side %s\n' "$1" >&2
+        exit 2
+    }
     ui=$(ui_process)
     # The traced phases leave out the shell's presentation, so each mark also
     # records the time and the UI thread's CPU time so far, in nanoseconds.
     mark() {
         read -r cpu _ <"/proc/$ui/task/$ui/schedstat"
         printf '== mark %s %s %s\n' "$1" "${EPOCHREALTIME/./}000" "$cpu" >>"$log"
+        began=$SECONDS
     }
+    # Whether the mark still needs time: its first five-second report covers
+    # the step before it, so the summary needs a few more after that one.
+    short() { [ $((SECONDS - began)) -lt 20 ]; }
     open "$together"
     rest 6
     evidence shot streams-together
     mark watch-three
-    rest 20
+    rest 21
     mark switch
-    for n in 4 5 6 7 8 4 6 8; do
-        open "Stream $n"
-        sleep 2
+    while short; do
+        for n in 4 5 6 7 8; do
+            open "Stream $n"
+            sleep 2
+        done
     done
     evidence shot streams-switched
     mark watch-one
-    rest 15
+    rest 21
     open "$together"
     rest 6
     mark scroll
-    for n in -10 -10 -10 -10 -10 -10 10 10 10 10 10 10; do
-        evidence drive scroll --at 700,450 v -- "$n" >/dev/null
+    while short; do
+        for n in 10 10 10 10 10 10 -10 -10 -10 -10 -10 -10; do
+            evidence drive scroll --at 700,450 v -- "$n" >/dev/null
+        done
     done
+    # Reading back, away from the newest message.
+    evidence drive scroll --at 700,450 v -- -20 >/dev/null
     evidence shot streams-scrolled
     mark scrolled
-    rest 6
+    rest 21
     # The first chat's composer.
     evidence drive click 480,930 >/dev/null
     sleep 1
     mark type
-    for n in 1 2 3 4; do
+    while short; do
         evidence drive type 'please check how the reader handles a cut frame before the merge ' >/dev/null
     done
     evidence shot streams-typed

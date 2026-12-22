@@ -392,7 +392,11 @@ only recorded, the way Claude Code records a queued notification as a
 `queue-operation`. A line `{"_sleep": SECONDS}` pauses the stream, so a running
 state can be captured. An assistant frame with `"_streamed": true` has its text
 sent in deltas first, at the rate `fixture-stream-reply` sets, so a turn can
-stream several messages with tool calls between them. A line `{"_exit":
+stream several messages with tool calls between them. Input that ends during one
+cancels the turn. Each turn takes the whole file as it starts, so one file can be
+rewritten for the next conversation while earlier ones still replay theirs;
+`tests/fixtures/streaming-chats-scene.sh` keeps eight chats streaming that way.
+A line `{"_exit":
 STATUS}` makes the provider exit there with that status, from 0 to 255,
 mid-turn and without a result, as a crash does. Every turn that reaches the
 line exits again: the app doesn't resend the interrupted prompt, but the next
