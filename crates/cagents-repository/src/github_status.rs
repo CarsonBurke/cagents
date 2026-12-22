@@ -220,7 +220,7 @@ impl StatusError {
 fn reported(detail: &str) -> String {
     let line = detail.lines().map(str::trim).find(|line| !line.is_empty());
     let line = line.unwrap_or_default();
-    let line = crate::github_failure::without_credentials(line);
+    let line = cagents_os::credentials::without_credentials(line);
     match line.char_indices().nth(FAILURE_DETAIL_LIMIT) {
         Some((index, _)) => format!("{}\u{2026}", &line[..index]),
         None => line,

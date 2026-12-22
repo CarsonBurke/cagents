@@ -45,8 +45,12 @@ impl Cagents {
                     }
                 };
                 if source.is_none() && !session.owns_codex_listener() {
+                    if session.launch.session_id.is_some() && self.ended_terminal(card).is_some() {
+                        return self.continue_ended_terminal(card, session);
+                    }
                     // Nothing is running, so there is nothing to take
-                    // over and no handoff to authorize: the same
+                    // over and no handoff to authorize, and no exact
+                    // conversation is known to have ended here: the same
                     // configuration opens a new conversation natively.
                     // Refusing here rejected the one case that needs no
                     // live process, which left a stopped agent terminal
@@ -57,12 +61,9 @@ impl Cagents {
                     // terminal converted in place: a conversion is only
                     // ever the exact handoff of one conversation, and
                     // saved state refuses any other. Nor does it take
-                    // the terminal's place, because the terminal still
-                    // relaunches the conversation it ran, which would
-                    // otherwise be lost in one click. That thread is
-                    // deliberately not joined, because joining an
-                    // existing thread means joining whichever process
-                    // holds it and no process holds this one.
+                    // the terminal's place, because the terminal may still
+                    // relaunch a conversation it ran, which would otherwise
+                    // be lost in one click.
                     let Some(recipe) =
                         crate::model::agent_recovery::fresh_recipe(&session.launch.recipe)
                     else {
@@ -383,6 +384,7 @@ impl Cagents {
                     None
                 };
                 let activity = runtime.observed_activity(handle.take_activity());
+                runtime.follow_snapshot(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let reported_limit =
                     previous != runtime.usage_limit && runtime.usage_limit.is_some();
@@ -481,11 +483,13 @@ impl Cagents {
             }
             Wake::Activity => {
                 let activity = runtime.observed_activity(handle.take_activity());
+                runtime.follow_waiting(activity.state);
                 let session = runtime.session.clone();
                 self.decision_inbox.clear_disconnected(session.id);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_activity_for_card(target.card, Some(activity));
                 self.sync_decision_inbox_summary();
+                self.trim_warm_chats();
                 Task::none()
             }
             // Taken above, for a parked conversation too.
@@ -865,6 +869,8 @@ impl Cagents {
             runtime.deferred_hold = false;
             // Nothing follows a parked conversation back.
             runtime.set_rejoin(reattach::Rejoin::Left);
+            // The person answers it in the terminal from here.
+            runtime.stop_waiting();
             runtime.show(false);
             runtime.parked_queue = snapshot
                 .queued_messages

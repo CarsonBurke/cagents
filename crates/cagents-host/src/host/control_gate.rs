@@ -28,10 +28,9 @@
 //!
 //! Exclusive requests choose how they wait:
 //!
-//! - Operations that must eventually win (shutdown, upgrade, chat release,
-//!   return and account recovery, daemon exit) queue with
-//!   [`ControlGate::exclusive_until`], holding back new ordinary requests
-//!   until their deadline.
+//! - Operations that must eventually win (shutdown, upgrade, chat release and
+//!   return, daemon exit) queue with [`ControlGate::exclusive_until`], holding
+//!   back new ordinary requests until their deadline.
 //! - Routine operations (closing a terminal, reserving a worktree removal)
 //!   wait with [`ControlGate::exclusive_when_free_until`] without queuing, so
 //!   they never hold anyone back; under steady traffic they may refuse at
@@ -39,6 +38,12 @@
 //!
 //! Client requests have deadlines. Daemon exit and history retirement have
 //! no client to ask to retry.
+//!
+//! An ordinary request whose work takes seconds, such as an account switch,
+//! leaves the gate for that part and enters again through [`Shared::gate`], so
+//! an exclusive request queued meanwhile holds nobody back for it. Anything
+//! can happen in between: the request fences in HostState what must stay as it
+//! is, and checks the rest again before it goes on.
 //!
 //! The gate sits first in the daemon's lock order: control gate, agent gate,
 //! registry, HostState. Its own mutex is held only to update the counts, never
@@ -54,7 +59,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::terminal_ipc::ProtocolError;
+use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 
 #[derive(Debug, Default)]
 struct Counts {
@@ -111,15 +116,20 @@ pub(super) struct Shared<'gate>(&'gate ControlGate);
 #[must_use = "admission ends when the guard is dropped"]
 pub(super) struct OwnedShared(std::sync::Arc<ControlGate>);
 
-impl Shared<'_> {
+impl<'gate> Shared<'gate> {
     pub(super) fn retain(&self, gate: std::sync::Arc<ControlGate>) -> OwnedShared {
         assert!(std::ptr::eq(self.0, gate.as_ref()));
         gate.counts().shared += 1;
         OwnedShared(gate)
     }
+
+    /// The gate this admission holds, to enter again after giving it up.
+    pub(super) fn gate(&self) -> &'gate ControlGate {
+        self.0
+    }
 }
 
-/// Why a client's request left the exclusive queue without admission.
+/// Why a client's request stopped waiting without admission.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum WaitFailure {
     Busy,
@@ -176,6 +186,37 @@ impl ControlGate {
         }
         counts.shared += 1;
         Some(Shared(self))
+    }
+
+    /// Ordinary shared admission for a wire request whose client stops
+    /// listening at `deadline` and can leave before it. The peer check also
+    /// runs just before granting the gate, including when it is already free.
+    pub(super) fn shared_until_while_connected(
+        &self,
+        deadline: Instant,
+        abandoned: impl Fn() -> bool,
+    ) -> Result<Shared<'_>, WaitFailure> {
+        let mut counts = self.counts();
+        loop {
+            if abandoned() {
+                return Err(WaitFailure::Abandoned);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(WaitFailure::Busy);
+            }
+            if counts.admits_ordinary() {
+                counts.shared += 1;
+                #[cfg(test)]
+                self.changed.notify_all();
+                return Ok(Shared(self));
+            }
+            counts = self
+                .changed
+                .wait_timeout(counts, remaining.min(PEER_CHECK_INTERVAL))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
     }
 
     /// Shared admission for terminal I/O. Never waits behind the requests a
@@ -379,9 +420,27 @@ impl Drop for Exclusive<'_> {
     }
 }
 
-/// The retryable refusal for an exclusive request the gate did not admit.
+/// The retryable refusal for a request the gate did not admit in time.
 pub(super) fn busy() -> ProtocolError {
     ProtocolError::daemon_busy()
+}
+
+/// The refusal for a request its client took back before it changed anything.
+pub(super) fn withdrawn() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::NotAdmitted,
+        "The client withdrew the request while it was waiting for the daemon",
+        false,
+    )
+}
+
+impl From<WaitFailure> for ProtocolError {
+    fn from(failure: WaitFailure) -> Self {
+        match failure {
+            WaitFailure::Busy => busy(),
+            WaitFailure::Abandoned => withdrawn(),
+        }
+    }
 }
 
 #[cfg(test)]

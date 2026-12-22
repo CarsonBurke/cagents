@@ -3542,18 +3542,6 @@ impl Cagents {
                     runtime.dismiss_composer_note();
                 }
             }
-            Action::ToggleRoutingNotice(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(notice) = &mut runtime.account_route_notice
-                {
-                    notice.expanded = !notice.expanded;
-                }
-            }
-            Action::DismissRoutingNotice(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.account_route_notice = None;
-                }
-            }
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
             }
@@ -4385,11 +4373,14 @@ impl Cagents {
                 if open {
                     // The field takes focus with the popup, so opening the
                     // picker and naming a model are one gesture.
-                    return widget::text_input::focus(card_control_id(
-                        target.card,
-                        "chat-model-search",
-                    ))
-                    .map(cosmic::Action::App);
+                    return Task::batch([
+                        widget::text_input::focus(card_control_id(
+                            target.card,
+                            "chat-model-search",
+                        ))
+                        .map(cosmic::Action::App),
+                        self.load_draft_models(target, true),
+                    ]);
                 }
             }
             Action::ModelQuery(target, query) => {
