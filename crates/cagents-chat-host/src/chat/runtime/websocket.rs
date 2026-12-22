@@ -461,7 +461,7 @@ impl Actor {
         };
         self.step(initial)?;
         let startup_started = Instant::now();
-        let mut startup_progress = startup_started;
+        let mut startup_progress = None;
         let mut flushing = false;
         let mut closing = None;
         let mut close_sent = false;
@@ -570,7 +570,7 @@ impl Actor {
                             step.writes.clear();
                         }
                         self.provider_step(step)?;
-                        startup_progress = Instant::now();
+                        startup_progress = Some(Instant::now());
                         read_again = true;
                     }
                     Ok(Message::Ping(_)) => {
