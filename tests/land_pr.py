@@ -1325,7 +1325,7 @@ class LandTests(unittest.TestCase):
 
     def test_the_real_workflow_is_one_the_landing_can_read(self):
         workflow = (ROOT / land.RUST_WORKFLOW).read_text()
-        self.assertEqual(land.RUST_LANES.findall(workflow), [", ".join(rust_ci.LANES)])
+        self.assertEqual(land.RUST_LANES.findall(workflow), [", ".join(rust_ci.PULL_REQUEST_LANES)])
         self.assertIn("    name: Rust ${{ matrix.lane }}\n", workflow)
         for step in land.RUST_STEPS:
             self.assertIn(f"      - name: {step}\n        if: steps.plan.outputs.needed == 'true'\n", workflow)
