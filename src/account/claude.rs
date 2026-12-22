@@ -494,6 +494,18 @@ pub(super) fn probe_usage(
     }
 }
 
+/// Whether the login a running Claude asked its usage with was accepted, from
+/// the answer. `None` where that can't be told: the service failed, or the
+/// account has no usage to report.
+pub fn login_accepted(answer: Result<&Value, &str>) -> Option<bool> {
+    match answer {
+        Ok(response) => {
+            (parse_usage(response, 0).status != UsageStatus::Unavailable).then_some(true)
+        }
+        Err(message) => (error_status(message) == Some(UsageStatus::NeedsLogin)).then_some(false),
+    }
+}
+
 /// A `get_usage` control response error, classified: a state to report, or
 /// `None` for an error that may pass - a network failure, an overloaded
 /// service - which is retried rather than shown.

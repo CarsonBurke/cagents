@@ -375,6 +375,7 @@ fn create_inner(
             forced_history,
             turn_unsupported_content: false,
             turn_visible_content: false,
+            login: login::Login::default(),
             cwd: launch.recipe.working_directory.clone(),
             history,
             history_error,
@@ -1627,6 +1628,7 @@ struct Claude {
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.
     turn_visible_content: bool,
+    login: login::Login,
 }
 
 impl Claude {
@@ -3524,6 +3526,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod login;
 #[cfg(test)]
 mod history_tests;
 mod narration;

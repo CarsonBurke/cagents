@@ -368,6 +368,9 @@ impl<'a> Failure<'a> {
             Some(classified) => classified,
             None => (Some(reported_kind?), Cow::Borrowed("")),
         };
+        let claude_login = (provider == Provider::Claude)
+            .then(|| super::claude_login::ClaudeLogin::parse(message))
+            .flatten();
         let lower = signal.to_ascii_lowercase();
         let contains = |needles: &[&str]| needles.iter().any(|s| lower.contains(s));
         // The runtime's own exit reports lead their message; provider text
@@ -375,7 +378,11 @@ impl<'a> Failure<'a> {
         let runtime_report = signal.trim_start();
         let reached = reached_limit(&signal);
         let timed_out = actor_transport::timed_out(runtime_report);
-        let kind = if let Some(kind) = structured_kind {
+        let kind = if claude_login.is_some() {
+            // Before the text's own error type, which can't say whose
+            // credentials were refused.
+            FailureKind::Authentication
+        } else if let Some(kind) = structured_kind {
             kind
         } else if timed_out.is_some() {
             FailureKind::Unresponsive
@@ -461,6 +468,9 @@ impl<'a> Failure<'a> {
             .then(|| reported_reset(&signal))
             .flatten();
         let (mut summary, action) = match kind {
+            FailureKind::Authentication if let Some(login) = claude_login => {
+                (login.summary().to_owned(), login.action())
+            }
             FailureKind::AccountLimit => (
                 format!("{name} {} limit reached", limit_name(reached)),
                 limit_action(limit_name(reached)),

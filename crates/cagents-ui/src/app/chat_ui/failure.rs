@@ -248,6 +248,8 @@ pub(super) struct Incident {
     pub child_scope: Option<String>,
     live_limit_children: std::collections::BTreeSet<String>,
     pub active_recovery: bool,
+    /// How many prompts in a row failed this way (see [`Exchanges`]).
+    pub attempts: usize,
 }
 
 impl Incident {
@@ -258,11 +260,161 @@ impl Incident {
             .iter()
             .any(|source| matches!(source, Source::Snapshot | Source::Local(_)))
     }
+
+    /// What happened, and that it has happened to each message sent since.
+    pub(super) fn headline(&self) -> String {
+        if self.attempts > 1 {
+            format!("{} · {} attempts", self.summary, self.attempts)
+        } else {
+            self.summary.clone()
+        }
+    }
+}
+
+/// What each prompt the reader typed came to, in order.
+///
+/// Sending a message again after it failed is one attempt more at the same
+/// thing. Attempts that failed the same way with nothing done in between
+/// share the first one's scope, so they read as one failure that still holds
+/// rather than as a copy for each. Any work, or a different failure, starts
+/// afresh.
+#[derive(Default)]
+struct Exchanges {
+    list: Vec<Exchange>,
+    /// Where a scope is in `list`.
+    places: HashMap<String, usize>,
+}
+
+struct Exchange {
+    /// The scope of its own prompt.
+    scope: String,
+    /// The place of the attempt whose scope its failures are kept under.
+    first: usize,
+    failures: std::collections::BTreeSet<String>,
+    /// What reported them.
+    sources: Vec<Source>,
+    worked: bool,
+}
+
+impl Exchanges {
+    fn collect(runtime: &Runtime, contexts: &HashMap<&str, String>) -> Self {
+        let provider = runtime.session.launch.provider;
+        let mut exchanges = Self::default();
+        let mut failed = 0;
+        for item in &runtime.snapshot.items {
+            let Some(scope) = contexts.get(item.id.as_str()) else {
+                continue;
+            };
+            let place = match exchanges.places.get(scope) {
+                Some(place) => *place,
+                None => {
+                    exchanges
+                        .places
+                        .insert(scope.clone(), exchanges.list.len());
+                    exchanges.list.push(Exchange {
+                        scope: scope.clone(),
+                        first: exchanges.list.len(),
+                        failures: Default::default(),
+                        sources: Vec::new(),
+                        worked: false,
+                    });
+                    exchanges.list.len() - 1
+                }
+            };
+            let exchange = &mut exchanges.list[place];
+            if chat::failure::provider_error_text(provider, item).is_some() {
+                let source = Source::Item(item.id.clone());
+                if let Some(meta) = State::metadata_for_item(runtime, item, &source, scope) {
+                    failed += usize::from(exchange.failures.is_empty());
+                    exchange.failures.insert(meta.identity);
+                    exchange.sources.push(source);
+                }
+            } else if (item.role != chat::Role::User
+                || matches!(item.content, ItemContent::Delivery { .. }))
+                && turn::renders(&item.content)
+            {
+                exchange.worked = true;
+            }
+        }
+        let mut report = |scope: Option<&str>, text: &str, source: Option<Source>| {
+            let place = match scope {
+                Some(scope) => exchanges.places.get(scope).copied(),
+                None => exchanges.list.len().checked_sub(1),
+            };
+            if let Some(exchange) = place.map(|place| &mut exchanges.list[place])
+                && !runtime.expected_remote_close_error(text)
+                && let Some(meta) = State::metadata(provider, text, false, "")
+            {
+                failed += usize::from(exchange.failures.is_empty());
+                exchange.failures.insert(meta.identity);
+                exchange.sources.extend(source);
+            }
+        };
+        for (index, note) in runtime.failures.iter().enumerate() {
+            if let Some(message) = note.message.as_deref() {
+                let scope = contexts
+                    .get(message)
+                    .cloned()
+                    .unwrap_or_else(|| prompt_scope(provider, message));
+                report(Some(&scope), &note.text, Some(Source::Note(index)));
+            }
+        }
+        if !runtime.snapshot.has_later {
+            for error in [runtime.snapshot.error.as_deref(), runtime.own_error()]
+                .into_iter()
+                .flatten()
+            {
+                report(None, error, None);
+            }
+        }
+        if failed > 1 {
+            for place in 1..exchanges.list.len() {
+                let [previous, exchange] = &mut exchanges.list[place - 1..=place] else {
+                    unreachable!("a window of two")
+                };
+                if !previous.worked
+                    && !exchange.worked
+                    && !exchange.failures.is_empty()
+                    && previous.failures == exchange.failures
+                {
+                    exchange.first = previous.first;
+                }
+            }
+        }
+        exchanges
+    }
+
+    /// The scope failures in `scope` are kept under.
+    fn shared<'a>(&'a self, scope: &'a str) -> &'a str {
+        self.places.get(scope).map_or(scope, |place| {
+            &self.list[self.list[*place].first].scope
+        })
+    }
+
+    /// How many attempts `incident` gathered, and the item that reported the
+    /// latest, when there was more than one.
+    fn repeated(&self, incident: &Incident) -> Option<(usize, Option<String>)> {
+        let mut attempts = self.list.iter().filter(|exchange| {
+            exchange
+                .sources
+                .iter()
+                .any(|source| incident.sources.contains(source))
+        });
+        let count = attempts.clone().count();
+        let latest = attempts.next_back().filter(|_| count > 1)?;
+        let item = latest.sources.iter().find_map(|source| match source {
+            Source::Item(id) if incident.sources.contains(source) => Some(id.clone()),
+            _ => None,
+        });
+        Some((count, item))
+    }
 }
 
 #[derive(Clone)]
 struct Metadata {
     key: String,
+    /// The failure itself, whichever prompt it answered.
+    identity: String,
     summary: String,
     guidance: &'static str,
     kind: Option<FailureKind>,
@@ -598,6 +750,7 @@ impl State {
             };
         let meta = Metadata {
             key: diagnostic_key(&format!("{context}\0{key}")),
+            identity: key,
             summary,
             guidance,
             kind,
@@ -675,6 +828,7 @@ impl State {
                 child_scope: None,
                 live_limit_children: Default::default(),
                 active_recovery: false,
+                attempts: 1,
             });
         }
     }
@@ -687,9 +841,12 @@ impl State {
     ) -> Option<Metadata> {
         if let Some((previous, old_context, meta)) = runtime.failure_ui.item_metadata.get(source)
             && Arc::ptr_eq(previous, item)
-            && old_context == context
         {
-            return Some(meta.clone());
+            let mut meta = meta.clone();
+            if old_context != context {
+                meta.key = diagnostic_key(&format!("{context}\0{}", meta.identity));
+            }
+            return Some(meta);
         }
         Self::metadata(
             runtime.session.launch.provider,
@@ -815,6 +972,7 @@ impl State {
         let mut contexts = HashMap::new();
         let mut context = String::new();
         let mut user_carriers = HashMap::new();
+        let mut exchanges = Exchanges::default();
         // Ordinary streamed text needs no prompt scopes. Build the carrier
         // index only when a source could use it, but still reconcile the
         // previous incidents below so their disappearance updates the view.
@@ -846,6 +1004,13 @@ impl State {
                     }
                 }
                 contexts.insert(item.id.as_str(), context.clone());
+            }
+            exchanges = Exchanges::collect(runtime, &contexts);
+            for scope in contexts.values_mut().chain([&mut context]) {
+                let shared = exchanges.shared(scope);
+                if shared != scope {
+                    *scope = shared.to_owned();
+                }
             }
             let causes = Self::carrier_causes(
                 runtime,
@@ -1029,10 +1194,10 @@ impl State {
             .failures
             .iter()
             .map(|note| match note.message.as_deref() {
-                Some(id) => contexts
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| prompt_scope(provider, id)),
+                Some(id) => contexts.get(id).cloned().unwrap_or_else(|| {
+                    let scope = prompt_scope(provider, id);
+                    exchanges.shared(&scope).to_owned()
+                }),
                 None => String::new(),
             })
             .collect();
@@ -1105,6 +1270,11 @@ impl State {
         }
         let recovering = runtime.auth_error().is_some();
         for incident in &mut state.incidents {
+            // Drawn where the latest attempt failed.
+            if let Some((attempts, first_item)) = exchanges.repeated(incident) {
+                incident.attempts = attempts;
+                incident.first_item = first_item;
+            }
             incident.live_limit_children =
                 live_child_limits.remove(&incident.key).unwrap_or_default();
             incident.active_recovery = recovering
@@ -1296,6 +1466,7 @@ impl State {
                 &incident.active_recovery,
                 &incident.child_scope,
                 &incident.live_limit_children,
+                &incident.attempts,
             )
                 .hash(&mut hash);
             for source in &incident.sources {
@@ -1781,7 +1952,7 @@ impl Runtime {
                 .map_or("usage", |(label, _)| label);
             format!("Earlier {label} limit · cleared")
         } else {
-            incident.summary.clone()
+            incident.headline()
         };
         let current_local_error = incident.sources.iter().any(|source| {
             matches!(source, Source::Local(text) if Some(text.as_ref()) == self.error.as_deref())
