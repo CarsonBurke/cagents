@@ -101,7 +101,7 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionErro
         [run.id.to_string()],
     )?;
     let Some(kind) = kind else { return Ok(()) };
-    if repeats_failure(tx, *id, run)? {
+    if repeats_failure(tx, *id, run, firing.revision)? {
         return Ok(());
     }
     let event = Event {
@@ -137,16 +137,17 @@ pub(super) fn stage(tx: &Transaction<'_>, run: &Run) -> Result<(), ExecutionErro
 
 /// Whether `run` only says again what the last alert of an automation that
 /// answers prompts did. One keeps trying for as long as its runs fail, as
-/// through an outage overnight, and is reported once until a run works. A run
-/// it stopped, as for a prompt the person answered first, says nothing of the
-/// failures after it.
+/// through an outage overnight, and is reported once until a run works or the
+/// automation is edited. A run that was stopped, because it hung or the person
+/// answered first, neither starts nor ends a streak of failures.
 fn repeats_failure(
     tx: &Transaction<'_>,
     automation: uuid::Uuid,
     run: &Run,
+    revision: u64,
 ) -> Result<bool, ExecutionError> {
-    let failed = |state| matches!(state, State::Failed | State::Interrupted);
-    if !failed(run.state) && run.state != State::Cancelled
+    let stopped = run.state == State::Cancelled;
+    if !stopped && !matches!(run.state, State::Failed | State::Interrupted)
         || !super::automation_prompts::answers_prompts(tx, automation)
             .map_err(ExecutionError::Reject)?
     {
@@ -154,16 +155,23 @@ fn repeats_failure(
     }
     let last: Option<String> = tx
         .query_row(
-            "SELECT r.record FROM automation_firings f JOIN agent_runs r ON r.id=f.run_id
-             WHERE f.automation=?1 AND r.id<>?2
+            "SELECT r.state FROM automation_firings f JOIN agent_runs r ON r.id=f.run_id
+             WHERE f.automation=?1 AND f.revision=?2 AND r.id<>?3
+               AND (?4 OR r.state<>'cancelled')
              ORDER BY f.created_ms DESC, f.id DESC LIMIT 1",
-            [automation.to_string(), run.id.to_string()],
+            params![
+                automation.to_string(),
+                revision,
+                run.id.to_string(),
+                stopped
+            ],
             |row| row.get(0),
         )
         .optional()?;
-    let Some(last) = last else { return Ok(false) };
-    let last = decode::<Run>(&last).map_err(ExecutionError::Reject)?.state;
-    Ok(failed(last) || last == State::Cancelled && run.state == State::Cancelled)
+    Ok(matches!(
+        last.as_deref().and_then(State::from_key),
+        Some(State::Failed | State::Interrupted | State::Cancelled)
+    ))
 }
 
 impl Registry {
@@ -587,12 +595,13 @@ mod tests {
         assert_eq!(end(State::Failed), [Kind::Failed]);
         assert!(end(State::Failed).is_empty());
         assert!(end(State::Interrupted).is_empty());
-        // One it stopped is no news either, and one that works is.
+        // One stopped, as for hanging, is no news and ends no streak.
         assert!(end(State::Cancelled).is_empty());
+        assert!(end(State::Failed).is_empty());
         assert_eq!(end(State::Succeeded), [Kind::Succeeded]);
         assert_eq!(end(State::Cancelled), [Kind::Cancelled]);
         assert!(end(State::Cancelled).is_empty());
-        // A failure after a run it only stopped is the first of a streak.
+        // Nor does one start a streak.
         assert_eq!(end(State::Failed), [Kind::Failed]);
     }
 
