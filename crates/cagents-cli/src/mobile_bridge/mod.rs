@@ -14,8 +14,13 @@
 //! can send messages and image attachments, interrupt turns and answer
 //! requests.
 //!
-//! When the daemon stops, is replaced or is updated, the bridge says so and
-//! exits; reconnecting starts the bridge that matches the daemon then running.
+//! What the phone may do is what the person allowed it, which the daemon
+//! keeps ([`cagents::mobile::access`]); the forced command says only which
+//! phone this is.
+//!
+//! When the daemon stops, is replaced or is updated, or the person allows
+//! the phone something else, the bridge says so and exits; reconnecting
+//! starts the bridge that matches the daemon and the phone as they then are.
 
 mod conversation;
 mod details;
@@ -45,6 +50,7 @@ use cagents_mobile_api as api;
 use cagents::{
     chat,
     control::{ControlClient, ControlError},
+    mobile::access::{self, Ability, Allowed, Claim},
     model::TerminalId,
     terminal::ipc::MobileWatch,
 };
@@ -58,14 +64,25 @@ const MAX_OPTIONS_READS: usize = 4;
 /// phone was last sent, however many publications that spans.
 const MAX_BACKLOG: usize = 8;
 
-/// What a phone's pairing allows beyond reading and answering: what the
-/// person agreed to when they allowed it, written into the forced command of
-/// its `authorized_keys` line.
+/// How long a phone has to read why its bridge ended before the bridge goes,
+/// read or not.
+const CLOSING: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a phone may do beyond reading and answering, from what the person
+/// allowed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
     /// It may start work: create worktrees and channels and start agents in
-    /// open projects (`--start-work`).
+    /// open projects.
     pub start_work: bool,
+}
+
+impl From<Allowed> for Scope {
+    fn from(allowed: Allowed) -> Self {
+        Self {
+            start_work: allowed.allows(Ability::StartWork),
+        }
+    }
 }
 
 impl Scope {
@@ -79,8 +96,44 @@ impl Scope {
     }
 }
 
-/// Serve one phone until it disconnects or the daemon goes away.
-pub fn serve_bridge(scope: Scope) -> io::Result<()> {
+/// Why a phone isn't served.
+enum Unserved {
+    /// To tell the phone, which isn't allowed.
+    Refused(api::Error),
+    Lost(String),
+}
+
+/// What the person allowed the phone that `claim` names, and the connection
+/// that lasts as long as that holds. A daemon from before it kept that has
+/// neither, and serves what the phone's line says, as it did.
+fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>), Unserved> {
+    let lost = |error: ControlError| match daemon_lost(error) {
+        Failure::Refused(error) => Unserved::Refused(error),
+        Failure::DaemonLost(message) => Unserved::Lost(message),
+    };
+    let mut lease = ControlClient::connect(socket).map_err(|error| {
+        Unserved::Lost(format!(
+            "Could not reach the computer's cagents daemon: {error}"
+        ))
+    })?;
+    let request = access::Request::Connect {
+        claim: claim.clone(),
+    };
+    match (lease.phone_access(request).map_err(lost)?, claim) {
+        (Some(access::Reply::Connected(allowed)), _) => Ok((allowed.into(), Some(lease))),
+        (None, Claim::Unnamed(allowed)) => Ok((allowed.into(), None)),
+        (None, Claim::Phone(_)) => Err(Unserved::Lost(
+            "The computer's cagents is still running an older version. Restart it there.".into(),
+        )),
+        (Some(_), _) => Err(Unserved::Lost(
+            "The computer's cagents daemon gave an unexpected answer.".into(),
+        )),
+    }
+}
+
+/// Serve the phone that `claim` names until it disconnects, the person allows
+/// it something else, or the daemon goes away.
+pub fn serve_bridge(claim: Claim) -> io::Result<()> {
     let socket = cagents::device::bridge_socket()?;
     let (outbox, lines) = Outbox::new();
     let writer = thread::Builder::new()
@@ -92,7 +145,12 @@ pub fn serve_bridge(scope: Scope) -> io::Result<()> {
             std::process::exit(0)
         })?;
     let mut input = io::stdin().lock();
-    match serve(&socket, scope, &mut input, &outbox) {
+    // A phone that stopped reading would otherwise keep a bridge that ended.
+    let end = || {
+        thread::sleep(CLOSING);
+        std::process::exit(0)
+    };
+    match serve(&socket, claim, &mut input, &outbox, end) {
         Ok(()) => outbox.exit(),
         Err(message) => outbox.close(message),
     }
@@ -104,11 +162,13 @@ pub fn serve_bridge(scope: Scope) -> io::Result<()> {
 
 /// The phone's side of the session: negotiate, then answer each request.
 /// Returns the reason the bridge stops, when the phone isn't what ended it.
+/// `end` runs once what the phone may do has changed and it was told so.
 fn serve(
     socket: &Path,
-    scope: Scope,
+    claim: Claim,
     input: &mut impl BufRead,
     outbox: &Outbox,
+    end: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     let Some(hello) = read_hello(input, outbox)? else {
         return Ok(());
@@ -135,6 +195,25 @@ fn serve(
         );
         return Ok(());
     };
+    let (scope, lease) = match admitted(socket, claim) {
+        Ok(admitted) => admitted,
+        Err(Unserved::Refused(error)) => {
+            outbox.error(None, error);
+            return Ok(());
+        }
+        Err(Unserved::Lost(message)) => return Err(message),
+    };
+    if let Some(lease) = lease {
+        let outbox = outbox.clone();
+        thread::Builder::new()
+            .name("mobile-lease".into())
+            .spawn(move || {
+                lease.wait_until_closed();
+                outbox.close("The computer's cagents ended the connection.".into());
+                end();
+            })
+            .map_err(|error| format!("Could not watch the phone's connection: {error}"))?;
+    }
     let mut control = ControlClient::connect(socket)
         .map_err(|error| format!("Could not reach the computer's cagents daemon: {error}"))?;
     if let Ok(connection) = std::env::var("SSH_CONNECTION")
@@ -1330,6 +1409,8 @@ fn parse_request(line: &[u8]) -> Result<api::Request, (Option<u64>, api::Error)>
     }
 }
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 #[path = "bridge_tests.rs"]
 mod tests;

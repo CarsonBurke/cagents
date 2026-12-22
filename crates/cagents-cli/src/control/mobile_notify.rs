@@ -10,13 +10,14 @@ use cagents::{
     mobile::{
         notify::{self, Detail, Settings},
         pairing::{AuthorizedKeys, NotificationTopicError},
+        phones,
     },
     notifications::TestOutcome,
 };
 
 use cagents::control::grammar::mobile_notify::*;
 
-pub(super) fn execute(command: MobileCommand, json: bool) -> Result<CommandOutput, AppError> {
+pub(super) fn execute(command: NotifyCommand, json: bool) -> Result<CommandOutput, AppError> {
     let path =
         notify::settings_path().ok_or_else(|| error("Cannot find mobile notification settings"))?;
     let keys =
@@ -25,7 +26,7 @@ pub(super) fn execute(command: MobileCommand, json: bool) -> Result<CommandOutpu
 }
 
 fn execute_on(
-    MobileCommand::Notify { command }: MobileCommand,
+    command: NotifyCommand,
     path: &Path,
     keys: impl Fn() -> Result<AuthorizedKeys, AppError>,
     json: bool,
@@ -66,28 +67,11 @@ fn execute_on(
                 }
                 if let Some(phone) = phone {
                     let keys = keys().map_err(|_| "Could not find your phone pairings")?;
-                    let phones = keys
+                    let paired = keys
                         .phones()
                         .map_err(|_| "Could not read your phone pairings")?;
-                    let restricted = phones.iter().filter(|candidate| candidate.restricted);
-                    let selected = if let Some(exact) = restricted
-                        .clone()
-                        .find(|candidate| candidate.key.fingerprint() == phone)
-                    {
-                        exact
-                    } else {
-                        let mut matches = restricted.filter(|candidate| candidate.name == phone);
-                        let selected = matches
-                            .next()
-                            .ok_or("No paired phone matches that name or fingerprint")?;
-                        if matches.any(|candidate| candidate.key != selected.key) {
-                            return Err(
-                                "More than one phone has that name. Use its SSH fingerprint."
-                                    .into(),
-                            );
-                        }
-                        selected
-                    };
+                    let restricted = paired.iter().filter(|candidate| candidate.restricted);
+                    let selected = phones::find(restricted, &phone)?;
                     settings.phone_generation =
                         Some(keys.prepare_notification_phone(&selected.key)?);
                     settings.phone = Some(selected.key.fingerprint());
@@ -222,7 +206,7 @@ mod tests {
     use super::*;
     use cagents::{
         control::grammar::{Cli, TopCommand},
-        mobile::pairing::PublicKey,
+        mobile::{access::Claim, pairing::PublicKey},
     };
 
     fn cli(args: &[&str], path: &Path, keys: &AuthorizedKeys) -> Result<CommandOutput, AppError> {
@@ -233,8 +217,11 @@ mod tests {
         )
         .unwrap()
         .command;
-        let TopCommand::Mobile { command } = command else {
-            panic!("mobile command")
+        let TopCommand::Mobile {
+            command: MobileCommand::Notify { command },
+        } = command
+        else {
+            panic!("mobile notify command")
         };
         execute_on(command, path, || Ok(keys.clone()), true)
     }
@@ -340,21 +327,15 @@ mod tests {
         cli(&["set", "--phone", "Fixture phone", "--enabled", "true"]).unwrap();
         assert_eq!(cli(&["status"]).unwrap().data["phone_ready"], true);
 
-        assert_eq!(
-            keys.add_phone(
-                &key,
-                "Fixture phone",
-                "/fixture/cagents daemon bridge --mobile --start-work",
-            ),
-            Ok(cagents::mobile::pairing::Added::Renewed)
-        );
+        keys.renew_phone(&key, Path::new("/fixture/cagents"))
+            .unwrap();
         let phones = keys.phones().unwrap();
         assert_eq!(phones.len(), 1);
-        assert!(phones[0].starts_work);
+        assert_eq!(phones[0].claim, Claim::Phone(key.fingerprint()));
         let status = cli(&["status"]).unwrap();
         assert_eq!(status.data["phone_ready"], true);
         assert!(status.data["phone_problem"].is_null());
-        // A phone that can start work is selected by name like any other.
+        // A phone its line names is selected by name like any other.
         cli(&["set", "--phone", "Fixture phone"]).unwrap();
         keys.remove_phone(&key).unwrap();
         assert_eq!(keys.phones().unwrap(), []);
@@ -474,14 +455,12 @@ mod tests {
 
         let pending = Cell::new(None);
         let result = execute_on(
-            MobileCommand::Notify {
-                command: NotifyCommand::Set {
-                    enabled: None,
-                    server: None,
-                    detail: None,
-                    finished: None,
-                    phone: Some(name.into()),
-                },
+            NotifyCommand::Set {
+                enabled: None,
+                server: None,
+                detail: None,
+                finished: None,
+                phone: Some(name.into()),
             },
             &path,
             || {

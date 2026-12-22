@@ -46,20 +46,24 @@ fn phones_are_the_bridge_lines_however_they_are_quoted() {
          command=\"/x/cagents daemon bridge --mobile; sh\",restrict {key} sneaky\n\
          command=\"/x/cagents daemon bridge --mobile --start-work\",restrict {key} Pixel 10\n\
          command=\"/x/cagents daemon bridge --start-work --mobile\",restrict {key} reordered\n\
-         command=\"/x/cagents daemon bridge --mobile --start-work --multiplex\",restrict {key} more\n"
+         command=\"/x/cagents daemon bridge --mobile --start-work --multiplex\",restrict {key} more\n\
+         command=\"/x/cagents daemon bridge --mobile --phone SHA256:a+b/c\",restrict {key} Pixel 11\n\
+         command=\"/x/cagents daemon bridge --mobile --phone\",restrict {key} nobody\n\
+         command=\"/x/cagents daemon bridge --mobile --phone a --start-work\",restrict {key} both\n"
     );
     let phones = phones(&contents);
     let summary: Vec<_> = phones
         .iter()
-        .map(|phone| (phone.name.as_str(), phone.restricted, phone.starts_work))
+        .map(|phone| (phone.name.as_str(), phone.restricted, phone.claim.clone()))
         .collect();
     assert_eq!(
         summary,
         [
-            ("Pixel 9", true, false),
-            ("Phone", true, false),
-            ("open phone", false, false),
-            ("Pixel 10", true, true),
+            ("Pixel 9", true, Claim::Unnamed(Allowed::follow())),
+            ("Phone", true, Claim::Unnamed(Allowed::follow())),
+            ("open phone", false, Claim::Unnamed(Allowed::follow())),
+            ("Pixel 10", true, Claim::Unnamed(Allowed::asked())),
+            ("Pixel 11", true, Claim::Phone("SHA256:a+b/c".into())),
         ]
     );
     assert_eq!(
@@ -81,18 +85,23 @@ fn device_names_keep_only_plain_text() {
 }
 
 #[test]
-fn commands_quote_paths_only_when_they_must() {
+fn commands_name_the_phone_and_quote_paths_only_when_they_must() {
+    let key = phone_key();
+    let bridge_command = |path| bridge_command(path, &key);
+    let phone = key.fingerprint();
     assert_eq!(
         bridge_command(Path::new(
             "/home/a/.local/share/cagents-install/current/bin/cagents"
         ))
         .unwrap(),
-        "/home/a/.local/share/cagents-install/current/bin/cagents daemon bridge --mobile \
-         --start-work"
+        format!(
+            "/home/a/.local/share/cagents-install/current/bin/cagents daemon bridge --mobile \
+             --phone {phone}"
+        )
     );
     assert_eq!(
         bridge_command(Path::new("/home/a b/cagents")).unwrap(),
-        "'/home/a b/cagents' daemon bridge --mobile --start-work"
+        format!("'/home/a b/cagents' daemon bridge --mobile --phone {phone}")
     );
     for refused in [
         "/a'b/cagents",
@@ -151,11 +160,11 @@ fn adding_a_phone_creates_private_files_and_keeps_the_previous_contents() {
 }
 
 #[test]
-fn a_phone_paired_before_start_work_is_paired_again_in_place() {
+fn a_phone_paired_before_its_line_named_it_is_paired_again_in_place() {
     let scene = scene();
     let key = phone_key();
-    let older = "/x/cagents daemon bridge --mobile";
-    let command = "/x/cagents daemon bridge --mobile --start-work";
+    let older = "/x/cagents daemon bridge --mobile --start-work";
+    let command = &bridge_command(Path::new("/x/cagents"), &key).unwrap();
     // The pairing's own one-time line, which allowing removes.
     let pairing_line = scene.keys.read().unwrap();
     assert!(!pairing_line.is_empty());
@@ -172,7 +181,7 @@ fn a_phone_paired_before_start_work_is_paired_again_in_place() {
     .unwrap();
     let phones = scene.keys.phones().unwrap();
     assert_eq!(phones.len(), 1);
-    assert!(!phones[0].starts_work);
+    assert_eq!(phones[0].claim, Claim::Unnamed(Allowed::asked()));
     let generation = scene.keys.prepare_notification_phone(&key).unwrap();
 
     let request = Request {
@@ -193,7 +202,7 @@ fn a_phone_paired_before_start_work_is_paired_again_in_place() {
     );
     let phones = scene.keys.phones().unwrap();
     assert_eq!(phones.len(), 1);
-    assert!(phones[0].starts_work);
+    assert_eq!(phones[0].claim, Claim::Phone(key.fingerprint()));
     assert_eq!(
         scene.keys.phone_generation(&key.fingerprint()).unwrap(),
         Some(generation)
@@ -209,6 +218,37 @@ fn a_phone_paired_before_start_work_is_paired_again_in_place() {
         scene.keys.read().unwrap(),
         "ssh-ed25519 AAAA laptop\n# after\n"
     );
+}
+
+#[test]
+fn only_a_phone_still_paired_is_renewed() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let key = phone_key();
+    let cli = Path::new("/x/cagents");
+    assert!(keys.renew_phone(&key, cli).is_err());
+    assert_eq!(keys.phones().unwrap(), []);
+    // It keeps the cagents its line runs, such as a wrapper, while it's there.
+    let own = home.path().join("cagents");
+    fs::write(&own, "").unwrap();
+    for (runs, renewed) in [
+        (own.as_path(), own.as_path()),
+        (Path::new("/gone/cagents"), cli),
+    ] {
+        let older = format!("{} daemon bridge --mobile", runs.display());
+        keys.add_phone(&key, "Pixel 9", &older).unwrap();
+        keys.renew_phone(&key, cli).unwrap();
+        let phones = keys.phones().unwrap();
+        assert_eq!(phones.len(), 1);
+        assert_eq!(phones[0].name, "Pixel 9");
+        assert_eq!(phones[0].claim, Claim::Phone(key.fingerprint()));
+        assert!(
+            keys.read()
+                .unwrap()
+                .contains(&bridge_command(renewed, &key).unwrap())
+        );
+        keys.remove_phone(&key).unwrap();
+    }
 }
 
 #[test]

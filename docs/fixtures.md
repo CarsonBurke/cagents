@@ -2323,7 +2323,10 @@ The phone popover reads this computer's network, SSH server and running
 mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
-writes:
+writes, and what each may do from the fixture's daemon. A line added while
+that daemon runs shows as not allowed until **Allow…** or
+`scripts/native-evidence cli mobile allow NAME` allows it; one already there
+when it first starts is allowed what it says:
 
 ```sh
 scripts/native-evidence env sh -c 'cat >"$CAGENTS_EVIDENCE_FIXTURE/home/.cagents-fixture-mobile-host" <<EOF

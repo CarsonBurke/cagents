@@ -46,6 +46,7 @@ mod gh;
 mod linear;
 mod messages;
 mod mobile_notify;
+mod mobile_phones;
 #[cfg(test)]
 mod project_channel_authority_tests;
 mod providers;
@@ -496,7 +497,9 @@ where
         TopCommand::Artifact {
             command: ArtifactCommand::Remove { .. },
         } => Some("Removing saved pages requires your own terminal"),
-        TopCommand::Mobile { .. } => Some("Mobile notification settings require your own terminal"),
+        TopCommand::Mobile { .. } => {
+            Some("Phones and their notifications are set up in your own terminal")
+        }
         TopCommand::Device {
             command: cagents::control::grammar::devices::DeviceCommand::RetireWindow { .. },
         } => Some("Device-window retirement requires your own terminal"),
@@ -927,6 +930,7 @@ where
         command:
             DaemonCommand::Bridge {
                 mobile,
+                phone,
                 start_work,
                 pair,
                 multiplex,
@@ -943,7 +947,12 @@ where
             };
         }
         let served = if mobile {
-            crate::mobile_bridge::serve_bridge(crate::mobile_bridge::Scope { start_work })
+            use cagents::mobile::access::{Ability, Allowed, Claim};
+            crate::mobile_bridge::serve_bridge(match phone {
+                Some(phone) => Claim::Phone(phone),
+                None if start_work => Claim::Unnamed([Ability::StartWork].into_iter().collect()),
+                None => Claim::Unnamed(Allowed::follow()),
+            })
         } else if multiplex {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.
@@ -1304,7 +1313,10 @@ fn execute_with_model_context(
             source.as_deref(),
             caller_reports_startup_failure,
         ),
-        TopCommand::Mobile { command } => mobile_notify::execute(command, !human_output()),
+        TopCommand::Mobile {
+            command: cagents::control::grammar::mobile_notify::MobileCommand::Notify { command },
+        } => mobile_notify::execute(command, !human_output()),
+        TopCommand::Mobile { command } => mobile_phones::execute(command),
         TopCommand::Daemon { command } => execute_daemon(command),
         TopCommand::Terminal { command } => match project_channel_context {
             Some(context) => execute_terminal_as(command, &context),

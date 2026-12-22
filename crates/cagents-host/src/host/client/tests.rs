@@ -7001,6 +7001,88 @@ fn only_a_live_agent_session_shows_a_page() {
 }
 
 #[test]
+fn only_the_persons_connection_reaches_phone_access_and_a_removed_phones_closes() {
+    use crate::{
+        agent_execution::{Authority, Lineage},
+        control::{ControlClient, ControlError},
+        mobile::{
+            access::{Allowed, Claim, Reply, Request},
+            pairing::{AuthorizedKeys, PublicKey},
+        },
+    };
+
+    let (_, host) = panic_test_host("named-phone-access");
+    let data = tempfile::tempdir().unwrap();
+    host.phone_access().open(
+        data.path().join("phones.json"),
+        Ok(AuthorizedKeys::in_home(data.path())),
+    );
+    let phone = PublicKey::ed25519(&[1; 32]).fingerprint();
+    let connect = |client_id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve(peer, client_id, host));
+        (ControlClient::from_stream(client).unwrap(), daemon)
+    };
+
+    // An agent's own connection may neither allow a phone, remove one, act
+    // as one nor learn of them.
+    host.client_standing()
+        .bind_agent(1, Lineage(TerminalId::new()), Authority::default())
+        .unwrap();
+    let (mut agent, agent_daemon) = connect(1);
+    for request in [
+        Request::Allow {
+            phone: phone.clone(),
+            allowed: Allowed::asked(),
+        },
+        Request::Remove {
+            phone: phone.clone(),
+        },
+        Request::Connect {
+            claim: Claim::Phone(phone.clone()),
+        },
+        Request::List,
+    ] {
+        let error = agent.phone_access(request.clone()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "{request:?}: {error:?}"
+        );
+    }
+
+    let (mut person, person_daemon) = connect(2);
+    let allow = Request::Allow {
+        phone: phone.clone(),
+        allowed: Allowed::asked(),
+    };
+    assert_eq!(person.phone_access(allow).unwrap(), Some(Reply::Recorded));
+    let (mut bridge, bridge_daemon) = connect(3);
+    let claim = Claim::Phone(phone.clone());
+    assert_eq!(
+        bridge.phone_access(Request::Connect { claim }).unwrap(),
+        Some(Reply::Connected(Allowed::asked()))
+    );
+    let bridge = thread::spawn(move || bridge.wait_until_closed());
+    assert_eq!(
+        person.phone_access(Request::Remove { phone }).unwrap(),
+        Some(Reply::Recorded)
+    );
+    // Ends only because the daemon closed it.
+    bridge.join().unwrap();
+    drop((agent, person));
+    for daemon in [agent_daemon, person_daemon, bridge_daemon] {
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
 fn device_relay_statuses_requires_negotiation_and_person_standing() {
     use crate::{
         agent_execution::{Authority, Lineage},

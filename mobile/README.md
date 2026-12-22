@@ -131,10 +131,16 @@ by hand instead**:
 
    The command must be the absolute path of the installed `cagents`. With
    `command=` and `restrict`, the key can run the bridge and nothing else.
-   `--start-work` also lets the phone start agents in your projects, in new
-   channels and worktrees; leave it out for a phone that only reads, answers
-   and sends messages.
-3. Tap **Connect**. On first connection the app shows the computer's host key
+3. Allow the phone on the computer: press **Allow…** beside it in the phone
+   menu in the status bar, or run this in a terminal of your own:
+
+   ```sh
+   cagents mobile allow cagents-phone
+   ```
+
+   It can then read your conversations, answer approvals, send messages and
+   start agents in your projects. With `--follow-only`, it can't start any.
+4. Tap **Connect**. On first connection the app shows the computer's host key
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.
    Compare the two before trusting it. A later change of key is refused until
