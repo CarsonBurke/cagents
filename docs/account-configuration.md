@@ -231,9 +231,9 @@ unsent message and original saved conversation. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
 
 The history of a Claude conversation is its transcript and the directory
-Claude keeps beside it, so on the new account it can still message its earlier
-subagents and you can still open them. Codex saves each subagent as a thread of
-its own, and those stay in the original home.
+Claude keeps beside it, which holds its subagents, so you can still open them
+on the new account. Codex saves each subagent as a thread of its own, and those
+stay in the original home.
 
 Device windows read quota and account configuration from their selected
 daemon, save account preferences there, and run sign-in on that device.
