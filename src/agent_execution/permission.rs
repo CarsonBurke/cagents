@@ -12,6 +12,8 @@ use crate::agent::Provider;
 
 #[cfg(feature = "host")]
 mod claude_live;
+#[cfg(feature = "host")]
+pub(crate) use claude_live::read_regular_settings_bounded;
 
 /// What an agent may do without anyone approving it, from strictest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

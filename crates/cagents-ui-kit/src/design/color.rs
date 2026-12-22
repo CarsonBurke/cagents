@@ -479,6 +479,62 @@ pub fn soft_lift_pressed(theme: &Theme) -> Color {
     )
 }
 
+/// How strongly a checkbox's empty tile is tinted with its surface's ink. The
+/// tile has no outline, so this alone sets it apart: a step past the tint of
+/// a selected row, which it may lie on.
+const TILE_TINT: f32 = 0.14;
+/// An empty tile under the pointer.
+const TILE_TINT_HOVERED: f32 = 0.26;
+/// An empty tile held down by the pointer.
+const TILE_TINT_PRESSED: f32 = 0.34;
+/// The tile of a checkbox that can't be used now.
+const TILE_TINT_DISABLED: f32 = 0.07;
+
+/// The soft fill of a checkbox's empty tile, translucent so it stands off
+/// whichever surface it lies on by the same step.
+///
+/// A high-contrast theme asks for controls no one can miss, so its tint is
+/// raised until the tile stands off a list's current row, the surface it is
+/// hardest to tell from, by the 3:1 of a control's edge, and the hovered and
+/// pressed ones with it.
+pub fn tile_fill(theme: &Theme) -> Color {
+    tile_tint(theme, TILE_TINT)
+}
+
+/// [`tile_fill`] under the pointer.
+pub fn tile_fill_hovered(theme: &Theme) -> Color {
+    tile_tint(theme, TILE_TINT_HOVERED)
+}
+
+/// [`tile_fill`] held down by the pointer.
+pub fn tile_fill_pressed(theme: &Theme) -> Color {
+    tile_tint(theme, TILE_TINT_PRESSED)
+}
+
+/// The tile of a checkbox that can't be used now, checked or not.
+pub fn tile_fill_disabled(theme: &Theme) -> Color {
+    ink_tint(theme, TILE_TINT_DISABLED)
+}
+
+fn tile_tint(theme: &Theme, share: f32) -> Color {
+    if !theme.cosmic().is_high_contrast {
+        return ink_tint(theme, share);
+    }
+    let row = current_row_fill(theme, 0.0);
+    let ground = mix(base(theme), Color { a: 1.0, ..row }, row.a);
+    let ink = theme.current_container().on.into();
+    let (mut short, mut enough) = (0.0, 1.0);
+    for _ in 0..10 {
+        let tint = (short + enough) / 2.0;
+        if contrast(mix(ground, ink, tint), ground) >= CONTROL_CONTRAST {
+            enough = tint;
+        } else {
+            short = tint;
+        }
+    }
+    ink_tint(theme, enough.max(TILE_TINT) + share - TILE_TINT)
+}
+
 /// The chip behind inline code in prose.
 ///
 /// The chip is all that sets a short identifier apart from the words around
@@ -708,6 +764,9 @@ pub fn warning_text(theme: &Theme) -> text::Style {
 
 /// The contrast text keeps against the surface it is set on.
 const TEXT_CONTRAST: f32 = 4.5;
+/// The contrast a control's shape, or a mark drawn on one, keeps against what
+/// is around it.
+const CONTROL_CONTRAST: f32 = 3.0;
 
 /// `tone` for text: the tone itself where it already reads as text on the
 /// pane and on a component surface such as a popover, otherwise moved toward
@@ -883,6 +942,35 @@ pub fn budget_tone(used: f32) -> fn(&Theme) -> Color {
     }
 }
 
+/// Every theme the shell can be given, by name: the desktop's own, those it
+/// makes from its high-contrast ones, and each the settings offer.
+#[cfg(test)]
+pub(crate) fn every_theme() -> Vec<(String, Theme)> {
+    use crate::settings::AppTheme;
+
+    let desktop = [
+        ("cosmic-dark", Theme::dark()),
+        ("cosmic-light", Theme::light()),
+        ("cosmic-dark-hc", Theme::dark_hc()),
+        ("cosmic-light-hc", Theme::light_hc()),
+    ];
+    let offered = [("dark", Theme::dark()), ("light", Theme::light())]
+        .into_iter()
+        .flat_map(|(desktop, system)| {
+            AppTheme::ALL.into_iter().map(move |theme| {
+                (
+                    format!("{} ({desktop} sys)", theme.label()),
+                    crate::theme::resolve_theme(theme, &system),
+                )
+            })
+        });
+    desktop
+        .into_iter()
+        .map(|(name, theme)| (name.to_owned(), theme))
+        .chain(offered)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,25 +1115,7 @@ mod tests {
     /// the page canvas on light themes.
     #[test]
     fn upgraded_selection_and_segment_tokens_keep_wcag_aa_contrast() {
-        let mut themes = vec![
-            ("cosmic-dark".to_owned(), Theme::dark()),
-            ("cosmic-light".to_owned(), Theme::light()),
-            ("cosmic-dark-hc".to_owned(), Theme::dark_hc()),
-            ("cosmic-light-hc".to_owned(), Theme::light_hc()),
-        ];
-        let system_dark = Theme::dark();
-        let system_light = Theme::light();
-        for app_theme in crate::settings::AppTheme::ALL {
-            themes.push((
-                format!("{} (dark sys)", app_theme.label()),
-                crate::theme::resolve_theme(app_theme, &system_dark),
-            ));
-            themes.push((
-                format!("{} (light sys)", app_theme.label()),
-                crate::theme::resolve_theme(app_theme, &system_light),
-            ));
-        }
-        for (name, theme) in themes {
+        for (name, theme) in every_theme() {
             let ink: Color = theme.current_container().on.into();
             let floating = crate::design::floating_fill(&theme);
             if !theme.cosmic().is_dark {
@@ -1089,6 +1159,49 @@ mod tests {
                 "{name}: primary text on control_surface_fill: {}",
                 contrast(ink, trigger)
             );
+        }
+    }
+
+    /// A checkbox's empty tile has no outline, so its fill alone has to show
+    /// it on whatever it lies on, and show the pointer on it.
+    #[test]
+    fn an_empty_tile_stands_off_every_surface_in_every_theme() {
+        for (name, theme) in every_theme() {
+            let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+            let ground = base(&theme);
+            let surfaces = [
+                ("the pane", ground),
+                ("a component", component_base(&theme)),
+                ("a dialog", dialog_base(&theme)),
+                ("a popover", crate::design::floating_fill(&theme)),
+                ("a raised surface", raised(&theme)),
+                ("a sunken surface", sunken(&theme)),
+                ("a wash of the accent", accent_wash(&theme)),
+                (
+                    "the current row",
+                    over(ground, current_row_fill(&theme, 0.0)),
+                ),
+            ];
+            let floor = if theme.cosmic().is_high_contrast {
+                CONTROL_CONTRAST
+            } else {
+                1.2
+            };
+            for (place, surface) in surfaces {
+                let shown = [
+                    tile_fill_disabled(&theme),
+                    tile_fill(&theme),
+                    tile_fill_hovered(&theme),
+                    tile_fill_pressed(&theme),
+                ]
+                .map(|fill| contrast(over(surface, fill), surface));
+                let [disabled, rest, hovered, pressed] = shown;
+                assert!(rest >= floor, "{name} on {place}: {shown:?}");
+                assert!(
+                    1.05 <= disabled && disabled < rest && rest < hovered && hovered < pressed,
+                    "{name} on {place}: {shown:?}"
+                );
+            }
         }
     }
 

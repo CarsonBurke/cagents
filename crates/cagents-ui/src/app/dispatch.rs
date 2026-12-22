@@ -79,12 +79,6 @@ impl Cagents {
                     project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
-                Message::ChatUi(chat_ui::Action::Dropped(..)) => {
-                    self.status = Some(TransientNotice::warning(
-                        "File attachments require transfer to the selected device; use files already on that device",
-                    ));
-                    return ControlFlow::Break(Task::none());
-                }
                 Message::OpenRepository => {
                     return ControlFlow::Break(
                         self.update_device(device_ui::Action::ChooseProject),
@@ -1296,6 +1290,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
+                        into.usage_history = settings.usage_history.clone();
                         into.adopt_experiments(&settings);
                         into.set_candidates_enabled(settings.candidates_enabled);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();

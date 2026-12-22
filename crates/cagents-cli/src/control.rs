@@ -1469,23 +1469,26 @@ fn launch_ui(
 }
 
 /// The saved device that window `slot` of this computer last switched to.
-/// A device no longer saved here leaves the window on this computer.
+/// A device no longer saved here, or that this version can't connect to,
+/// leaves the window on this computer.
 fn placed_device(slot: &str) -> Option<String> {
     let device = cagents::device::placement::device(slot)
         .inspect_err(|error| tracing::warn!(%error, "could not read which device a window shows"))
         .ok()??;
-    let saved = cagents::device::list()
-        .inspect_err(|error| tracing::warn!(%error, "could not read the saved devices"))
-        .ok()?;
-    if saved.iter().any(|saved| saved.name == device) {
-        Some(device)
-    } else {
-        tracing::warn!(
-            device,
-            slot,
-            "the device a window showed is no longer saved"
-        );
-        None
+    match cagents::device::saved(&device) {
+        Ok(Some(_)) => Some(device),
+        Ok(None) => {
+            tracing::warn!(
+                device,
+                slot,
+                "the device a window showed is no longer saved"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(device, slot, %error, "could not use the device a window showed");
+            None
+        }
     }
 }
 

@@ -885,11 +885,9 @@ pub(super) fn find_strip<'a>(
     let selection =
         crate::ui_controls::field::checkbox(runtime.find_selection.is_some()).label("Selection");
     options.push(if selection_enabled {
-        crate::interaction::tooltip(
-            selection
-                .on_toggle(move |enabled| RepositoryAction::FindSelectionChanged { card, enabled }),
-            "Search the selection captured when enabled",
-        )
+        selection
+            .on_toggle(move |enabled| RepositoryAction::FindSelectionChanged { card, enabled })
+            .tip("Search the selection captured when enabled")
     } else {
         // Nothing is selected to search within.
         crate::interaction::disabled_tooltip(
@@ -937,12 +935,12 @@ pub(super) fn find_strip<'a>(
                             PRESERVE_CASE_UNAVAILABLE,
                         )
                     } else {
-                        crate::interaction::tooltip(
-                            preserve.on_toggle(move |enabled| {
-                                RepositoryAction::PreserveCaseChanged { card, enabled }
-                            }),
-                            "Keep each matched word's upper, lower or title case",
-                        )
+                        preserve
+                            .on_toggle(move |enabled| RepositoryAction::PreserveCaseChanged {
+                                card,
+                                enabled,
+                            })
+                            .tip("Keep each matched word's upper, lower or title case")
                     }
                 },
                 crate::interaction::tooltip(

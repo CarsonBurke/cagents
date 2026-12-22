@@ -86,6 +86,25 @@ impl From<Allowed> for Scope {
 }
 
 impl Scope {
+    /// Refuses a call this pairing doesn't allow. Every call passes here
+    /// before anything is asked of the daemon.
+    fn admit(self, call: &api::Call) -> Result<(), api::Error> {
+        let allowed = match call.access() {
+            api::Access::Read | api::Access::Attend | api::Access::Direct => true,
+            api::Access::StartWork => self.start_work,
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(api::Error {
+            open_url: None,
+            code: api::ErrorCode::NotAllowed,
+            message: "This phone wasn't allowed to start work when it was paired. \
+                      Pair it again on the computer to allow it."
+                .into(),
+        })
+    }
+
     /// The features [`FEATURES`] lists that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
         if self.start_work {
@@ -743,6 +762,7 @@ impl Bridge {
     }
 
     fn call(&mut self, id: u64, call: api::Call) -> Result<Answered, Failure> {
+        self.scope.admit(&call).map_err(Failure::Refused)?;
         match call {
             api::Call::Ping {} => Ok(Answered::Now),
             api::Call::RegisterPush {
@@ -961,15 +981,6 @@ impl Bridge {
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
             | api::Call::StartSession { .. }) => {
-                if !self.scope.start_work {
-                    return Err(Failure::Refused(api::Error {
-                        open_url: None,
-                        code: api::ErrorCode::NotAllowed,
-                        message: "This phone wasn't allowed to start work when it was paired. \
-                                  Pair it again on the computer to allow it."
-                            .into(),
-                    }));
-                }
                 let request = work::Request::of(call)
                     .expect("a start-work call")
                     .map_err(Failure::Refused)?;
