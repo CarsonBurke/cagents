@@ -2,7 +2,7 @@
 //! names each item and quotes the comments that wait on it. The person sees
 //! and edits all of it, and what they send says which comments the agent got.
 
-use std::{fmt::Write, ops::Range, path::Path};
+use std::{collections::HashSet, fmt::Write, ops::Range, path::Path};
 
 use super::items::{Comment, GivenComment, ItemRecord, ItemRef, Lines, Place, Side};
 use crate::work::ItemKey;
@@ -16,7 +16,12 @@ const COMMENT: &str = "  Comment";
 /// The draft about `items`, up to where the person's own words go. Only
 /// comments that wait are quoted: an agent has the others already.
 pub fn draft(items: &[(ItemRef, ItemRecord)]) -> String {
-    let mut named: Vec<(String, Vec<(uuid::Uuid, String)>)> = Vec::with_capacity(items.len());
+    let addresses: HashSet<&str> = items
+        .iter()
+        .filter_map(|(item, _)| item.pull_request.as_deref())
+        .collect();
+    let mut quoted = HashSet::new();
+    let mut named: Vec<(String, Vec<String>)> = Vec::with_capacity(items.len());
     for (item, record) in items {
         let line = line(item);
         // Two rows can be in the same pull request.
@@ -25,15 +30,19 @@ pub fn draft(items: &[(ItemRef, ItemRecord)]) -> String {
             named.push((line, Vec::new()));
             named.len() - 1
         });
-        let quoted = &mut named[index].1;
         for comment in record.comments.iter().filter(|comment| comment.waits()) {
-            if quoted.iter().all(|(id, _)| *id != comment.id) {
-                let elsewhere = comment
-                    .pull_request
-                    .as_deref()
-                    .filter(|filed| Some(*filed) != item.pull_request.as_deref());
-                quoted.push((comment.id, quote(comment, elsewhere)));
+            let elsewhere = comment
+                .pull_request
+                .as_deref()
+                .filter(|filed| Some(*filed) != item.pull_request.as_deref());
+            // Two items can both show it. It goes under its own pull request
+            // if that is one of them.
+            if elsewhere.is_some_and(|filed| addresses.contains(filed))
+                || !quoted.insert(comment.id)
+            {
+                continue;
             }
+            named[index].1.push(quote(comment, elsewhere));
         }
     }
     let mut text = String::new();
@@ -44,7 +53,7 @@ pub fn draft(items: &[(ItemRef, ItemRecord)]) -> String {
             text.push('\n');
         }
         let _ = writeln!(text, "{line}");
-        for (index, (_, comment)) in comments.iter().enumerate() {
+        for (index, comment) in comments.iter().enumerate() {
             if index > 0 {
                 text.push('\n');
             }
@@ -518,6 +527,33 @@ mod tests {
         assert!(text.contains("\"Before  Delete the branch x"));
         assert!(text.contains(", 40% from its left and 20% from its top:"));
         assert_eq!(ids(&carried(&waiting(&items), &text)), [1, 2]);
+    }
+
+    /// Two rows can both show a comment, which is quoted once: under its own
+    /// pull request if that is selected, or else under the first.
+    #[test]
+    fn a_comment_two_items_show_is_quoted_once() {
+        let filed = Comment {
+            pull_request: pull_request(8).pull_request,
+            ..comment(1, "Once")
+        };
+        let item = |number| (pull_request(number), record(vec![filed.clone()]));
+        let text = draft(&[item(7), item(8)]);
+        assert_eq!(
+            text,
+            "\
+- https://github.com/me/app/pull/7
+- https://github.com/me/app/pull/8
+  Comment:
+  > Once
+
+"
+        );
+        let text = draft(&[item(7), item(9)]);
+        assert_eq!(text.matches("Once").count(), 1);
+        assert!(text.contains("  Comment, left on https://github.com/me/app/pull/8:\n"));
+        let waiting = waiting(&[item(8)]);
+        assert_eq!(ids(&carried(&waiting, &text)), [1]);
     }
 
     #[test]
