@@ -66,7 +66,7 @@ impl ProcessExecutor for GitHub {
         let known = self
             .known
             .iter()
-            .find(|known| known["number"].to_string() == number);
+            .find(|known| known["number"].as_u64() == number.parse().ok());
         let (stdout, stderr) = match known {
             _ if self.down => (String::new(), "error connecting to api.github.com"),
             Some(known) => (known.to_string(), ""),
