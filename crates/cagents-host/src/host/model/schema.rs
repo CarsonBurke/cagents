@@ -14,7 +14,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// The current schema has 147 named objects. Keep room to diagnose a small
+// The current schema has 149 named objects. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
 const MAX_SCHEMA_OBJECTS: usize = 151;
 

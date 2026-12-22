@@ -1299,6 +1299,28 @@ fn a_person_who_takes_an_agent_over_ends_its_limited_run() {
     agent.chat.assert_stays(3);
 }
 
+/// The turn the person began there ran out as well. It is theirs, not the
+/// run's, and goes on as in any conversation of theirs.
+#[test]
+fn a_persons_own_turn_goes_on_after_the_run_they_took_over_ended() {
+    if isolated("host::agent_execution::continuation::tests::a_persons_own_turn_goes_on_after_the_run_they_took_over_ended").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    agent.chat.prompt(agent.chat.chat.id, "USAGE_LIMIT again");
+    eventually("the message being read", || agent.chat.prompts().len() == 3);
+    agent.chat.hold(false);
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
+    eventually("the person's turn going on", || {
+        agent.chat.scan();
+        agent.chat.prompts().len() == 4
+    });
+    agent.chat.assert_moved();
+    let prompts = agent.chat.prompts();
+    assert!(prompts[3].contains(chat::CARRY_ON), "{prompts:?}");
+}
+
 /// The next daemon doesn't host the conversation, and tells the owner so
 /// rather than starting work nobody watches.
 #[test]
@@ -1320,6 +1342,62 @@ fn a_run_held_when_its_daemon_ended_fails_at_the_limit() {
     let courier = Courier::start(&next).unwrap();
     agent.assert_failed_at_the_limit(run);
     drop(courier);
+}
+
+/// Sent on, but with its daemon gone before it went: the process it would go
+/// in now may run with other permissions than the one it was in.
+#[test]
+fn a_run_sent_on_when_its_daemon_ended_does_not_start_in_another_process() {
+    if isolated("host::agent_execution::continuation::tests::a_run_sent_on_when_its_daemon_ended_does_not_start_in_another_process").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let chat = agent.chat.chat.id;
+    agent.chat.courier = None;
+    assert!(
+        registry(&agent.chat.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .carry_on_held_run(run, chat, "Go on")
+            .unwrap()
+    );
+    crate::host::finish_chat_shutdown(&agent.chat.host).unwrap();
+
+    let (next, _, path) = fixture();
+    crate::host::model::Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    let courier = Courier::start(&next).unwrap();
+    let ended = run_ended(&next, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    let said = ended.result.diagnostic.unwrap();
+    assert!(said.contains("could not carry it on"), "{said}");
+    assert_eq!(agent.chat.prompts().len(), 2);
+    drop(courier);
+}
+
+/// What was queued before the limit was reached is refused as what is sent
+/// after it, rather than used up on an account that is out.
+#[test]
+fn a_prompt_queued_behind_a_limited_run_is_not_sent_to_a_spent_account() {
+    if isolated("host::agent_execution::continuation::tests::a_prompt_queued_behind_a_limited_run_is_not_sent_to_a_spent_account").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.stopped_and_undecided();
+    let next = agent.submit("and then this");
+    agent.chat.hold(false);
+    agent.assert_failed_at_the_limit(run);
+    let ended = run_ended(&agent.chat.host, next);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    let said = ended.result.diagnostic.unwrap();
+    assert!(said.contains("the prompt was not sent"), "{said}");
+    assert_eq!(agent.chat.prompts().len(), 2);
 }
 
 /// The account can have room again before anything moved the work: more was
@@ -1353,11 +1431,12 @@ fn a_run_goes_on_where_it_was_once_no_limit_stops_it() {
     assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
 }
 
-/// While the person moves the conversation there is no process to look at.
-/// The run waits for the one it goes on in, but not for ever.
+/// A person who reopens the conversation, as to move it, may give it other
+/// settings, and has it in front of them. The run ends rather than start there
+/// by itself.
 #[test]
-fn a_held_run_outlasts_a_manual_move_and_ends_when_it_is_too_old() {
-    if isolated("host::agent_execution::continuation::tests::a_held_run_outlasts_a_manual_move_and_ends_when_it_is_too_old").is_some() {
+fn a_held_run_ends_once_its_conversation_has_another_process() {
+    if isolated("host::agent_execution::continuation::tests::a_held_run_ends_once_its_conversation_has_another_process").is_some() {
         return;
     }
     let agent = LimitedAgent::new(|_, _| {});
@@ -1365,35 +1444,35 @@ fn a_held_run_outlasts_a_manual_move_and_ends_when_it_is_too_old() {
     let mut held = held_runs(&agent.chat.host).unwrap();
     let (_, waiting) = held.pop_first().unwrap();
     let since = waiting.stopped_ms;
-    let between = TerminalId::new();
-    held.insert(between, waiting);
-    agent
-        .chat
-        .host
-        .lock()
-        .unwrap()
-        .account_moves
-        .insert(between, TerminalId::new());
-    let look = |at| {
-        Continuations::default().settle_held(
-            &agent.chat.host,
-            &mut held.clone(),
-            &BTreeMap::new(),
-            at,
-        )
-    };
-    assert_eq!(look(since), Some(after(since, RETRY)));
-    let last = after(since, RECENT);
+    held.insert(TerminalId::new(), waiting);
+    let due =
+        Continuations::default().settle_held(&agent.chat.host, &mut held, &BTreeMap::new(), since);
+    assert_eq!((due, held.len()), (None, 0));
+    agent.assert_failed_at_the_limit(run);
+}
+
+#[test]
+fn a_held_run_ends_when_it_is_too_old_to_start_by_itself() {
+    if isolated("host::agent_execution::continuation::tests::a_held_run_ends_when_it_is_too_old_to_start_by_itself").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let held = held_runs(&agent.chat.host).unwrap();
+    let limits = BTreeMap::from([(
+        agent.chat.chat.id,
+        UsageLimit {
+            summary: "Claude weekly limit reached".into(),
+            reset: None,
+            resets_at: None,
+        },
+    )]);
+    let look =
+        |at| Continuations::default().settle_held(&agent.chat.host, &mut held.clone(), &limits, at);
+    let last = after(held[&agent.chat.chat.id].stopped_ms, RECENT);
     assert_eq!(look(last), Some(last + 1));
     assert!(agent.is_held(run));
     assert_eq!(look(last + 1), None);
-    agent
-        .chat
-        .host
-        .lock()
-        .unwrap()
-        .account_moves
-        .remove(&between);
     agent.assert_failed_at_the_limit(run);
 }
 

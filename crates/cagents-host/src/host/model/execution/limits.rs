@@ -4,17 +4,28 @@
 //! A held run is one waiting to carry on a turn, as an update leaves one, so
 //! everything that treats such a run apart from an unsent prompt applies to
 //! it. What this adds is what stopped it, so that it can still end that way,
-//! and the prompt that carries it on once it can go.
+//! the process it was in, and the prompt that carries it on once it can go.
+//!
+//! It goes on only in a process whose settings the daemon knows to be those
+//! its conversation had: the one it stopped in, or the one the daemon moved it
+//! to. In any other, as after a restart, it would start by itself in a mode
+//! nobody chose for it, so it fails at its limit instead.
+//!
+//! A turn that its provider refused before it began left nothing to carry on.
+//! Its run is held as an unsent one, and is sent its own prompt.
 
 use super::{
     AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in, agent_hold,
-    continuation_forgone, decode, encode, read_agent, take_back_in,
+    continuation_forgone, decode, encode, read_agent, resumes_after_update, take_back_in,
 };
 use crate::{
     account::routing::Hold,
     agent::Provider,
     agent_execution::{Agent, HostedSession, Origin, ResultSummary, Run, State, Update},
-    chat::failure::{Failure, FailureKind},
+    chat::{
+        CODEX_REFUSED_PREFIX,
+        failure::{Failure, FailureKind},
+    },
     model::{AgentId, RunId, TerminalId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -38,6 +49,7 @@ pub(in crate::host::model) fn migrate(tx: &Transaction<'_>) -> Result<(), String
     tx.execute_batch(
         "CREATE TABLE agent_run_limits (
              run TEXT PRIMARY KEY REFERENCES agent_runs(id),
+             session TEXT NOT NULL,
              stopped_ms INTEGER NOT NULL,
              stops INTEGER NOT NULL,
              result TEXT NOT NULL,
@@ -52,7 +64,8 @@ pub(in crate::host::model) fn migrate(tx: &Transaction<'_>) -> Result<(), String
 
 /// An older daemon would send a run waiting to go on its update's prompt, so
 /// each still waiting fails as the limit stopped it. One already sent is an
-/// ordinary run under way there.
+/// ordinary run under way there, and one its provider refused an ordinary
+/// unsent run.
 pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     let ended = tx
@@ -163,16 +176,31 @@ pub(super) fn hold(
     result: &ResultSummary,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? {
+    if continuation_forgone(tx, run.id)? {
         return Ok(None);
     }
     let agent = read_agent(tx, run.agent)?;
+    // One an earlier stop left had begun, whatever became of the prompt that
+    // was to carry it on. One that said anything had too.
+    let unsent = agent.spec.provider == Provider::Codex
+        && result.text.is_empty()
+        && result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|diagnostic| diagnostic.starts_with(CODEX_REFUSED_PREFIX))
+        && !resumes_after_update(tx, run.id)?;
+    if run.provider_key.is_none() && !unsent {
+        return Ok(None);
+    }
     let limited = matches!(agent.spec.provider, Provider::Claude | Provider::Codex)
         && result
             .diagnostic
             .as_deref()
             .and_then(|diagnostic| Failure::parse(agent.spec.provider, diagnostic))
             .is_some_and(|failure| failure.kind == FailureKind::AccountLimit);
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        return Ok(None);
+    };
     if !limited || !may_go_on(tx, &agent)? || agent_hold(tx, &agent)? == Some(Hold::Pinned) {
         return Ok(None);
     }
@@ -185,11 +213,22 @@ pub(super) fn hold(
     }
     let mut result = result.clone();
     result.bound();
-    let run = take_back_in(tx, run.clone(), true)?;
+    let mut run = run.clone();
+    if unsent {
+        run.provider_key = None;
+        run.started_ms = None;
+    }
+    let run = take_back_in(tx, run, !unsent)?;
     tx.execute(
-        "INSERT OR REPLACE INTO agent_run_limits(run, stopped_ms, stops, result, prompt)
-         VALUES (?1, ?2, ?3, ?4, NULL)",
-        params![run.id.to_string(), now_ms, stops, encode(&result)?],
+        "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+        params![
+            run.id.to_string(),
+            session.id.to_string(),
+            now_ms,
+            stops,
+            encode(&result)?
+        ],
     )?;
     Ok(Some(run))
 }
@@ -215,6 +254,8 @@ fn may_go_on(db: &Connection, agent: &Agent) -> Result<bool, ExecutionError> {
 pub(in crate::host) struct HeldRun {
     pub run: RunId,
     pub agent: Agent,
+    /// The process it stopped in.
+    pub session: TerminalId,
     pub stopped_ms: u64,
     /// Whether the daemon still decides what the agent does next, not a
     /// person who took it over.
@@ -226,7 +267,7 @@ impl Registry {
         let rows = self
             .db
             .prepare_cached(&format!(
-                "SELECT r.id, a.record, l.stopped_ms FROM agent_run_limits l
+                "SELECT r.id, a.record, l.session, l.stopped_ms FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN agents a ON a.id = r.agent
                  WHERE {HELD} ORDER BY r.rowid"
             ))
@@ -235,18 +276,20 @@ impl Registry {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u64>(3)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         rows.into_iter()
-            .map(|(run, agent, stopped_ms)| {
+            .map(|(run, agent, session, stopped_ms)| {
                 let agent = decode(&agent)?;
                 Ok(HeldRun {
                     run: run.parse().map_err(|_| "Invalid stored run ID")?,
                     may_go_on: may_go_on(&self.db, &agent)?,
                     agent,
+                    session: session.parse().map_err(|_| "Invalid stored session ID")?,
                     stopped_ms,
                 })
             })
@@ -280,7 +323,8 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Lets the held `run` go on, with `prompt`, in the conversation `chat`.
+    /// Lets the held `run` go on, with `prompt` where its provider had begun
+    /// on its own, in the process `chat` of its agent's conversation.
     /// False where it ended meanwhile, or its agent is no longer the
     /// daemon's to continue there.
     pub(in crate::host) fn carry_on_held_run(
@@ -306,8 +350,8 @@ impl Registry {
             return Ok(false);
         }
         tx.execute(
-            "UPDATE agent_run_limits SET prompt = ?2 WHERE run = ?1",
-            params![run.to_string(), prompt],
+            "UPDATE agent_run_limits SET prompt = ?2, session = ?3 WHERE run = ?1",
+            params![run.to_string(), prompt, chat.to_string()],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -342,6 +386,27 @@ impl Registry {
         )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
+    }
+
+    /// The only process `run` goes on in, where it goes on past a usage limit.
+    pub(in crate::host) fn held_run_goes_on_in(
+        &self,
+        run: RunId,
+    ) -> Result<Option<TerminalId>, String> {
+        self.db
+            .query_row(
+                "SELECT session FROM agent_run_limits WHERE run = ?1 AND prompt IS NOT NULL",
+                [run.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|session| {
+                session
+                    .parse()
+                    .map_err(|_| "Invalid stored session ID".to_owned())
+            })
+            .transpose()
     }
 
     /// What carries `run` on past the usage limit that stopped it, if one

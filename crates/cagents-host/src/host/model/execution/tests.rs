@@ -1444,7 +1444,7 @@ fn ended_console(
 }
 
 /// A message to `agent`, bound to `source`, and the run it becomes.
-fn message_run(
+pub(super) fn message_run(
     registry: &mut Registry,
     agent: &Agent,
     source: &HostedSession,
@@ -1528,7 +1528,10 @@ pub(super) fn agent_in_a_turn(
     request: &Submit,
 ) -> (Accepted, HostedSession) {
     let accepted = registry.submit_agent(&Origin::User, request, 1).unwrap();
-    let source = source();
+    let mut source = source();
+    if let HostedSession::Chat(chat) = &mut source {
+        chat.launch.provider = accepted.agent.spec.provider;
+    }
     registry
         .bind_agent(accepted.agent.id, None, source.clone())
         .unwrap();
@@ -1870,7 +1873,7 @@ fn an_agent_holds_at_most_max_queued_prompts_behind_its_run() {
     assert_eq!(message_state(&registry, &message), Mail::Pending);
 }
 
-fn message_state(
+pub(super) fn message_state(
     registry: &Registry,
     message: &crate::agent_execution::mailbox::Message,
 ) -> crate::agent_execution::mailbox::State {

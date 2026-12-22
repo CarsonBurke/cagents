@@ -1,5 +1,7 @@
 //! What becomes of a run a usage limit stopped.
-use super::super::tests::{agent_in_a_turn, assert_carries_on, fixture, follow_up};
+use super::super::tests::{
+    agent_in_a_turn, assert_carries_on, fixture, follow_up, message_run, message_state,
+};
 use super::*;
 use crate::agent_execution::{Accepted, Destination, Submit};
 
@@ -97,6 +99,7 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
         registry.held_run_prompt(run).unwrap().as_deref(),
         Some("Go on")
     );
+    assert_eq!(registry.held_run_goes_on_in(run).unwrap(), Some(chat));
     let next: Vec<_> = registry
         .queued_agent_runs()
         .unwrap()
@@ -113,6 +116,99 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     assert_eq!(ended.started_ms, Some(2));
     assert!(stopped(&registry.db, run).unwrap().is_none());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// An agent whose Codex refuses to begin its turn at the limit.
+fn refused_at_limit(registry: &mut Registry, spawn: &mut Submit) -> (Accepted, HostedSession) {
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let (head, source) = agent_in_a_turn(registry, spawn);
+    report(registry, head.run.id, State::Failed, refused(), 5);
+    (head, source)
+}
+
+fn refused() -> ResultSummary {
+    ResultSummary {
+        diagnostic: Some(format!(
+            "{CODEX_REFUSED_PREFIX}You've hit your usage limit. Try again at Nov 8th, 2026 11:11 AM."
+        )),
+        ..Default::default()
+    }
+}
+
+/// The conversation doesn't have the prompt of a turn that never began, so
+/// asking it to carry on would lose the work. The run goes as one not sent
+/// yet, once its conversation has room.
+#[test]
+fn a_run_refused_before_it_began_is_sent_its_own_prompt() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let (head, _source) = refused_at_limit(&mut registry, &mut spawn);
+    let run = head.run.id;
+    assert!(registry.agent_run_is_held(run).unwrap());
+    let held = registry.agent_run(run).unwrap();
+    assert_eq!((&held.provider_key, held.started_ms), (&None, None));
+    assert!(!registry.agent_run_resumes_after_update(run).unwrap());
+    assert!(!claim(&mut registry, run, 6));
+
+    let chat = chat(&registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(!registry.agent_run_resumes_after_update(run).unwrap());
+    assert!(claim(&mut registry, run, 7));
+    start(&mut registry, run, 8);
+    report(&mut registry, run, State::Succeeded, Default::default(), 9);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Succeeded);
+}
+
+/// Codex can refuse the prompt that carries a run on, too. That run did
+/// begin, and its own prompt would do its work a second time.
+#[test]
+fn a_run_that_began_is_never_sent_its_own_prompt_again() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let run = head.run.id;
+    let chat = chat(&registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(claim(&mut registry, run, 6));
+    report(&mut registry, run, State::Failed, refused(), 7);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+}
+
+/// A message goes back to those still to be delivered, as its provider never
+/// had it.
+#[test]
+fn a_message_refused_before_it_was_read_still_arrives() {
+    use crate::agent_execution::mailbox::State as Mail;
+    let (mut registry, _directory, mut spawn) = fixture();
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let (message, queued) = message_run(&mut registry, &head.agent, &source, 3);
+    report(
+        &mut registry,
+        head.run.id,
+        State::Succeeded,
+        Default::default(),
+        4,
+    );
+    let run = queued.run.id;
+    assert!(claim(&mut registry, run, 5));
+    start(&mut registry, run, 6);
+    report(&mut registry, run, State::Failed, refused(), 7);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    assert_eq!(message_state(&registry, &message), Mail::Delivered);
+    assert!(registry.give_up_held_run(run, 8).unwrap());
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!((ended.state, ended.result), (State::Failed, refused()));
+    assert_eq!(message_state(&registry, &message), Mail::Pending);
 }
 
 /// A run that can't go on ends as though nothing had held it.

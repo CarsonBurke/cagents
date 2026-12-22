@@ -299,15 +299,20 @@ impl Continuations {
         if self.moving() {
             return None;
         }
-        let stopped_runs: BTreeSet<_> = held.keys().copied().collect();
+        let stopped_runs: BTreeMap<_, _> = held
+            .iter()
+            .map(|(chat, held)| (*chat, held.stopped_ms))
+            .collect();
         let mut due = self.settle_held(host, &mut held, limits, now);
         for (chat, stop) in open {
             let Some(limit) = limits.get(&chat) else {
                 continue;
             };
             // Its run ended at the limit just now, so its agent's owner
-            // decides what comes next, not a move.
-            if stopped_runs.contains(&chat) && !held.contains_key(&chat) {
+            // decides what comes next, not a move. A later turn that stopped
+            // too is a person's.
+            if stopped_runs.get(&chat).is_some_and(|at| stop.at <= *at) && !held.contains_key(&chat)
+            {
                 self.settle(chat, stop.turn, Next::Settled);
                 continue;
             }
@@ -342,8 +347,9 @@ impl Continuations {
     }
 
     /// Decides the held runs whose conversation no limit stops any more, or
-    /// whose stop was already left as it is, and leaves in `held` those still
-    /// undecided. Returns when to look again.
+    /// has another process than the one it stopped in, or whose stop was
+    /// already left as it is, and leaves in `held` those still undecided.
+    /// Returns when to look again.
     fn settle_held(
         &self,
         host: &SharedHost,
@@ -362,10 +368,11 @@ impl Continuations {
                 .chat_presentation()
                 .handle(*chat)
                 .filter(|handle| !handle.is_completed());
-            // Too old to start by itself, or a person took the agent over.
+            // Too old to start by itself, or a person took the agent over or
+            // reopened its conversation, which may have other settings now.
             let until = after(held.stopped_ms, RECENT);
             let next = match (settled, handle) {
-                _ if !held.may_go_on || now > until => None,
+                _ if !held.may_go_on || now > until || held.session != *chat => None,
                 // Followed, and looked at below.
                 (Some(false), Some(_)) => Some(u64::MAX),
                 (None, Some(handle)) => {
@@ -385,8 +392,6 @@ impl Continuations {
                         Some(u64::MAX)
                     }
                 }
-                // The person is moving it, and it goes on where it arrives.
-                (_, None) if is_starting(host, *chat) => Some(after(now, RETRY)),
                 _ => None,
             };
             let Some(next) = next else {
@@ -493,7 +498,8 @@ impl Continuations {
         {
             return Ok(Verdict::Leave);
         }
-        if refused_before_it_began(handle.failure().as_deref()) {
+        // A run it refused is sent its own prompt.
+        if run.is_none() && refused_before_it_began(handle.failure().as_deref()) {
             return Ok(Verdict::Leave);
         }
         let session = {
@@ -1171,12 +1177,6 @@ fn held_runs(host: &SharedHost) -> Result<BTreeMap<TerminalId, HeldRun>, String>
         .collect())
 }
 
-/// Whether a process for `chat` is on its way, for its own or another account.
-fn is_starting(host: &SharedHost, chat: TerminalId) -> bool {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    state.chat_spawning.contains_key(&chat) || state.account_moves.contains_key(&chat)
-}
-
 /// Ends every run held at a usage limit where no courier could be started, now
 /// and from here on, since nothing would decide how one goes on.
 pub(in crate::host) fn without_courier(host: &SharedHost) {
@@ -1184,6 +1184,8 @@ pub(in crate::host) fn without_courier(host: &SharedHost) {
     give_up_undecided(host);
 }
 
+/// Ends the held runs once no courier will decide them. One that can't be
+/// recorded as ended is tried again at the next change an agent announces.
 pub(super) fn give_up_undecided(host: &SharedHost) {
     if !host.services().mailbox_failed() {
         return;

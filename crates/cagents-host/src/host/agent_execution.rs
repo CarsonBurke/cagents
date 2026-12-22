@@ -861,7 +861,7 @@ fn start_with_interrupt(
     {
         announce(host, &registry);
     }
-    let (agent, run, queued, behind, dispatched_head, blocked, held) = {
+    let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
         let dispatched_head = match behind {
@@ -876,7 +876,15 @@ fn start_with_interrupt(
             dispatched_head,
             store.agent_has_unverified_run(accepted.agent.id)?,
             store.agent_run_is_held(id)?,
+            store.held_run_goes_on_in(id)?,
+            store.agent_run_resumes_after_update(id)?,
         )
+    };
+    let fail = |error: String| {
+        if finish_failure_registry(&registry, id, State::Failed, error.clone()) {
+            announce(host, &registry);
+        }
+        error
     };
     if !queued {
         // Another starter sent it, or it ended, while this one waited, or
@@ -923,11 +931,18 @@ fn start_with_interrupt(
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
     if blocked {
-        let refusal = crate::host::model::UNVERIFIED_BEHIND.to_owned();
-        if finish_failure_registry(&registry, id, State::Failed, refusal.clone()) {
-            announce(host, &registry);
-        }
-        return Err(refusal);
+        return Err(fail(crate::host::model::UNVERIFIED_BEHIND.into()));
+    }
+    // One that goes on past a usage limit does so only where its conversation
+    // is known to have the settings it had. Another process, as after a
+    // restart, may run with permissions nobody chose for it.
+    if let Some(process) = goes_on_in
+        && agent
+            .session
+            .as_ref()
+            .is_none_or(|session| session.id() != process)
+    {
+        return Err(fail("its conversation was reopened first".into()));
     }
     // A confirmed update holds it, unsent and durable, for whichever daemon
     // serves after the update; that daemon's courier starts it in order. An
@@ -944,16 +959,23 @@ fn start_with_interrupt(
     match provider(host, &registry, &agent, interrupt)? {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
+            // One queued before the limit was reached is refused as one sent
+            // now is. What carries on a stopped turn finds out for itself, and
+            // so does an automation's, which its scheduler follows.
+            if goes_on_in.is_none()
+                && !resumes
+                && !matches!(agent.origin, Origin::Automation { .. })
+            {
+                refuse_limited(usage_limit(host, &registry, agent.id)?.as_ref()).map_err(&fail)?;
+            }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
         }
+        Some(Provider::Gone(_)) if goes_on_in.is_some() => {
+            Err(fail("its conversation's process has stopped".into()))
+        }
         Some(Provider::Gone(source)) => {
-            if let Err(error) = resume(host, &registry, &agent, &source) {
-                if finish_failure_registry(&registry, id, State::Failed, error.clone()) {
-                    announce(host, &registry);
-                }
-                return Err(error);
-            }
+            resume(host, &registry, &agent, &source).map_err(&fail)?;
             let agent = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

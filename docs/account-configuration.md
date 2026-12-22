@@ -255,7 +255,14 @@ for it gets its real result. It also goes on where it is, if its own account
 has usage again first. Where the agent must keep its account, or no other has
 usage left once the agent's subagents and commands have finished, the run fails
 with the limit that stopped it instead of waiting for a reset. So does one that
-limits have stopped five times, each within ten minutes of the last.
+limits have stopped five times, each within ten minutes of the last, and one
+whose conversation you move or reopen yourself, or that the daemon has to
+reopen, before the run goes on: it would start again by itself, perhaps with
+other permissions than it had.
+
+Codex can refuse a turn at the limit before it begins. An agent's run is then
+sent again whole, since the conversation never had its prompt. In your own
+chat the message stays as unsent, for you to send again.
 
 The daemon fences the exact idle actor, transfers only that conversation's
 history to the alternate home, and requires the provider to confirm the same
