@@ -1,5 +1,7 @@
 use super::super::candidate_page::going_through_the_list;
-use super::super::tests::ready_app_messages;
+use super::super::tests::{
+    open_pull_request, pull_request_cards, pull_request_test_app, ready_app_messages,
+};
 use super::*;
 use cosmic::iced::widget::text_editor;
 
@@ -101,12 +103,9 @@ fn an_unfinished_comment_is_there_again_after_moving_away_and_a_restart() {
 /// arrows only move through the text.
 #[test]
 fn the_arrows_stay_in_the_field_of_another_pane() {
-    let (mut app, card) = super::super::tests::pull_request_test_app(&[7, 8]);
-    assert!(app.commented(card).is_none());
-    drop(app.update(Message::PullRequestReview {
-        card,
-        action: pull_request_review::Action::OpenNumber(7),
-    }));
+    let (mut app, project) = pull_request_test_app(&[7, 8]);
+    drop(app.update(open_pull_request(project, 7)));
+    let card = pull_request_cards(&app)[0].0;
     drop(app.update(Message::PullRequestReview {
         card,
         action: pull_request_review::Action::ShowDescription(7),

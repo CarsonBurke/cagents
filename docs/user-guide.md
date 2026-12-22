@@ -318,6 +318,13 @@ file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
+Beneath the description you can leave comments for yourself. They are kept in
+cagents with the pull request: nobody is told, no agent starts, and nothing is
+posted on GitHub. `Enter` keeps what you wrote and `Shift+Enter` starts a new
+line. The comments you left are listed above the field, where you can edit or
+delete them. One you haven't finished stays in the field when you go to another
+pull request or close the window.
+
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
 opening reviews in another workspace or moving focus to them.
@@ -734,8 +741,10 @@ much is not committed yet. Work nobody touched for as long as makes a card
 **Stale** waits behind one line at the end of the list.
 
 `↑` and `↓` move through the list while a pane beside it shows the pull request
-of the row you are on. `Enter` moves you into that pane, and pressing a row shows
-its pull request there too. A branch that has none yet opens its worktree on
+of the row you are on. `Enter` moves you to that pane's comment field, and
+pressing a row shows its pull request there too. In the field, `Enter` keeps the
+comment and `Esc` leaves it, both back to the list, while `↓` and `↑` keep it and
+go on to the next pull request's. A branch that has none yet opens its worktree on
 `Enter` or a press. `Space` selects the row, holding `Shift` selects as you move,
 and `Ctrl+A` selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
