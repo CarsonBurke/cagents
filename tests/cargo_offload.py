@@ -3409,6 +3409,30 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual(agent["retire"](base, 2, None), slots[3])
             self.assertEqual(output(), [True, True, False, False])
 
+    def test_what_cannot_be_deleted_stops_neither_other_removals_nor_emptying_for_good(self):
+        agent = agent_scope()
+        with self.slots() as base:
+            for index in range(3):
+                self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+            slots = [os.path.join(base, f"slot-{index}") for index in range(3)]
+            Path(slots[0], "src/target/kept").mkdir()
+            Path(slots[0], "src/target/kept/file").touch()
+            Path(slots[0], "src/target/kept").chmod(0o500)
+            self.assertEqual(agent["retire"](base, 1, None), slots[0])
+            stuck, = Path(slots[0], "evicted").iterdir()
+            self.addCleanup(lambda: [path.chmod(0o700) for path in Path(base).glob("slot-0/evicted/*/kept")])
+            for wait in (True, False):
+                Path(slots[1], "evicted/1-1-target").mkdir(parents=True)
+                agent["remove_evicted"](slots, wait=wait)
+                wait_until(lambda: not list(Path(slots[1], "evicted").iterdir()))
+                self.assertTrue(stuck.exists())
+            self.assertEqual(agent["retire"](base, 1, None), slots[0])
+            # Moved out longer ago than any removal takes.
+            stuck = stuck.rename(stuck.with_name(
+                f"{time.time_ns() - 2 * agent['SLOT_EMPTIES'] * 10**9}-1-target"))
+            self.assertEqual(agent["retire"](base, 1, None), slots[1])
+            (stuck / "kept").chmod(0o700)
+
     def test_a_checkout_whose_slot_was_emptied_takes_a_warm_one_on_a_short_disk(self):
         with self.slots() as base:
             for index, owner in enumerate(("key", "checkout-1", "checkout-2")):

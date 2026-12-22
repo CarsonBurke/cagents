@@ -1506,9 +1506,10 @@ reservations. Otherwise it takes over the slot leased least recently. When the
 disk falls below twice the floor, a lease first empties the slot leased
 least recently, while more than one and a half times
 `CAGENTS_BUILD_REMOTE_SLOTS` have output, and no other is emptied until that
-one's space is back. An emptied slot is no longer its checkout's. The lease
-trims every slot nobody holds only when no slot can be emptied, or when less
-than 16 GiB is free beyond the floor.
+one's space is back, or for an hour. An emptied slot is no longer its
+checkout's. The lease trims every slot nobody holds only when it finds no slot
+to empty and none still being emptied, or when less than 16 GiB is free beyond
+the floor.
 
 Builds also take the host's memory shares and share its CPUs
 through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
@@ -1701,8 +1702,8 @@ rebuilt; an example's output whose unit has gone goes once as idle. From 1.100, 
 `build/<package>/<hash>/` directory holding its fingerprint and outputs, and
 goes in one rename. It skips this where the file system keeps no access times. Below twice the host's floor, the larger of
 `CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB` and the [guard's](#compilation-jobs-and-shared-build-directories)
-default, when no other slot can be emptied or less than 16 GiB is free beyond
-the floor, a slot keeps a quarter of the budget, its dependencies are looked
+default, when a lease finds no other slot to empty and none still being emptied,
+or less than 16 GiB is free beyond the floor, a slot keeps a quarter of the budget, its dependencies are looked
 through at once, and the lease does the same to every other slot no lease
 holds, under that slot's locks; it holds their lease locks shared, which no
 lease, admission or hold takes for a running build. A crate whose session a `rustc` holds stays,
