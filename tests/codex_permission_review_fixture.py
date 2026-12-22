@@ -80,6 +80,20 @@ class PermissionReviewPeer(unittest.TestCase):
                 self.assertEqual(self.scenario.request(
                     {"id": request["id"], "result": {"decision": decision}}, self.home), [])
 
+    def test_an_install_asks_with_everything_an_approval_can_carry(self):
+        rule = {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["npm", "install"]}}
+        refused = {"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+            "host": "registry.npmjs.org", "action": "deny"}}}
+        for decision, text in ((rule, "Installed 214 packages."), (refused, "Nothing was installed.")):
+            with self.subTest(decision=decision):
+                request = self.prompt(2, "Install the packages")[-1]
+                self.assertIn(decision, request["params"]["availableDecisions"])
+                self.assertEqual(request["params"]["networkApprovalContext"],
+                                 {"host": "registry.npmjs.org", "protocol": "https"})
+                finished = self.scenario.request(
+                    {"id": request["id"], "result": {"decision": decision}}, self.home)
+                self.assertEqual(finished[-2]["params"]["item"]["text"], text)
+
     def test_the_reviewers_prompt_gets_a_verdict_for_each_prompt(self):
         text = instructions()
         self.assertIn(PEER["ANSWERING"], text, "the peer must recognize a run answering prompts")

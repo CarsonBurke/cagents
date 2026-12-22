@@ -605,6 +605,7 @@ const LASTING_WORDS: &[&str] = &[
     "Allow for session",
     "Grant for session",
     "Allow and remember",
+    "Deny and remember",
     "Allow from now on",
     "Refuse from now on",
 ];
