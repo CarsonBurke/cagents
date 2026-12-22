@@ -363,14 +363,17 @@ class Workflow(unittest.TestCase):
                       steps()["Decide whether the lane has to run"])
 
     def test_a_push_supersedes_the_older_run(self):
-        self.assertIn("  group: rust-${{ github.event_name }}-${{ github.ref }}\n", WORKFLOW)
+        self.assertIn("  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n", WORKFLOW)
         self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", WORKFLOW)
 
     def test_a_lanes_jobs_share_five_places_and_only_queue_for_them(self):
         group = WORKFLOW[WORKFLOW.index("    concurrency:\n      group: >-\n"):WORKFLOW.index("    steps:\n")]
         self.assertTrue(group.endswith("      queue: max\n"), group)
         self.assertNotIn("cancel-in-progress", group)
-        self.assertIn("rust-${{ matrix.lane }}-${{", group)
+        # A dispatched run, tried first, has a place of its own.
+        self.assertIn("        rust-${{ matrix.lane }}-${{\n"
+                      "        github.event_name == 'workflow_dispatch' && github.run_id ||\n"
+                      "        (endsWith(", group)
         places = dict.fromkeys("0123456789", "e")
         for digits, place in re.findall(r"\(((?:endsWith\(github\.run_number, '\d'\)(?: \|\| )?)+)\) && '(\w)'", group):
             places.update(dict.fromkeys(re.findall(r"'(\d)'", digits), place))

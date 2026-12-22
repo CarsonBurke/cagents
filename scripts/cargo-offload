@@ -17,9 +17,10 @@ last is preferred. Before each build, its lease bounds the slot's build
 output: it keeps the incremental compilation state of the crates the slot
 compiled most recently, within CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB, and
 every few hours drops compiled units no build has looked at for days. Below
-twice the host's floor it keeps a quarter as much, in every slot no lease
-holds as well. `--trim-slots FLOOR_GIB [--wait]` does the same to this
-host's own idle slots for scripts/build-disk-guard. With
+twice the host's floor it empties the slot leased least recently, or keeps a
+quarter as much in its own and every slot no lease holds.
+`--trim-slots FLOOR_GIB [--wait]` trims this host's own idle slots the same
+way, emptying none, for scripts/build-disk-guard. With
 CAGENTS_BUILD_REMOTE_LOOPBACK=1, the build host's own
 commands build in its slots too, as another host's would, through a local
 stand-in for ssh. While the host is unreachable, does not answer or is low
@@ -128,10 +129,16 @@ RUN_READY = b"cargo-offload-ready\n"
 # What `--hold` gives the command it runs: the build host, the slot it holds
 # there and the checkout it holds it for, and a lock it keeps while it does.
 HELD = "CAGENTS_BUILD_OFFLOAD_HELD"
+INSTEAD_OF_HELD = ("run this build outside that command, or run the command with "
+                   "`cargo-gate exec` without --hold, under which each build leases its own slot")
 # The most incremental compilation state, in GiB, each slot on the build host
 # keeps unless CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB says otherwise; see
 # INCREMENTAL_BUDGET in the agent.
 INCREMENTAL_GIB = 20
+# How many checkouts' build output the build host keeps, disk allowing, unless
+# CAGENTS_BUILD_REMOTE_WORKSPACES says otherwise: far more checkouts take turns
+# there than build at once.
+WORKSPACES = 24
 # Set to 1, the build host's own commands build in its slots rather than
 # here: what they make comes back, and the slots keep the build output.
 LOOPBACK = "CAGENTS_BUILD_REMOTE_LOOPBACK"
@@ -1077,13 +1084,17 @@ HOLDS_NEEDED = 10
 OWN_WAIT_MOST = 600
 # How long a new slot is taken to be filling to that size.
 SLOT_FILLS = 12 * 3600
+# How long an emptied slot's space is taken to be on its way back. What is
+# still there after that may be something its removal can't delete.
+SLOT_EMPTIES = 3600
 # The most incremental compilation state a slot keeps, unless its lease names
 # another amount. Each feature lane, profile and kind of target of the large
 # `cagents` crate keeps a session of 1-6 GiB, and slots kept 40-60 GiB of
 # them, beside the 20-30 GiB their compiled dependencies take. Rustc remakes
 # an evicted session, at the cost of that crate's next build being a full one.
 INCREMENTAL_BUDGET = 20 * GIB  # INCREMENTAL_GIB on the calling side
-# Below twice the floor, a slot keeps this share of it.
+# On a short disk where emptying another slot is not enough, a slot keeps this
+# share of it.
 PRESSED_SHARE = 4
 # With this much more free than its floor, a lease trims alongside the copy
 # of the sources rather than before it: more than one build adds. The
@@ -1101,7 +1112,7 @@ DEPENDENCY_IDLE = 3 * 86400
 # for at least a day, and a lane that builds daily keeps it.
 WORKSPACE_IDLE = 48 * 3600
 # How often a slot's compiled dependencies are looked through for those, unless
-# the disk is below twice the floor.
+# the disk is short and emptying another slot is not enough.
 DEPENDENCY_SWEEPS = 6 * 3600
 
 
@@ -1641,48 +1652,48 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=0):
 # holding a slot's `evicted.lock` takes what is added before it lets go,
 # and looks again after. One a build waits for takes no turn: it removes
 # beside an idle remover rather than after it, each passing over what the
-# other has removed. One that is stopped leaves the rest to the next.
+# other has removed. One that is stopped leaves the rest to the next, and
+# what one can't delete, which it tries once, stays while it goes on with
+# everything else.
 REMOVER = """
 import fcntl, os, shutil, sys
-def drain(evicted):
+def drain(evicted, tried):
     while True:
         try:
-            names = os.listdir(evicted)
+            names = [name for name in os.listdir(evicted) if name not in tried]
         except OSError:
             return
         if not names:
             return
         for name in names:
+            tried.add(name)
             path = os.path.join(evicted, name)
             if os.path.isdir(path) and not os.path.islink(path):
                 shutil.rmtree(path, ignore_errors=True)
-                if os.path.lexists(path):
-                    sys.exit(1)
             else:
                 try:
                     os.unlink(path)
-                except FileNotFoundError:
-                    pass
                 except OSError:
-                    sys.exit(1)
-def left(evicted):
+                    pass
+def left(evicted, tried):
     try:
-        return bool(os.listdir(evicted))
+        return any(name not in tried for name in os.listdir(evicted))
     except OSError:
         return False
 waited = sys.argv[1] == "wait"
 for slot in sys.argv[2:]:
     evicted = os.path.join(slot, "evicted")
+    tried = set()
     if waited:
-        drain(evicted)
+        drain(evicted, tried)
         continue
-    while left(evicted):
+    while left(evicted, tried):
         with open(os.path.join(slot, "evicted.lock"), "a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 break
-            drain(evicted)
+            drain(evicted, tried)
 """
 
 
@@ -1705,6 +1716,17 @@ def start_agent(arguments):
     subprocess.Popen([*lower, sys.executable, "-c", BOOTSTRAP_CODE, encoded],
                      cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def emptying(slot):
+    """Whether build output moved out of `slot` lately is still being
+    removed, by the time in the name evict gave it."""
+    try:
+        names = os.listdir(os.path.join(slot, "evicted"))
+    except OSError:
+        return False
+    since = time.time_ns() - SLOT_EMPTIES * 10**9
+    return any(name.split("-")[0].isdecimal() and int(name.split("-")[0]) > since for name in names)
 
 
 def remove_evicted(slots, wait=False):
@@ -1760,6 +1782,41 @@ def trim_free(base, budget, floor, mine=None):
                     moved = 0
                 trimmed.append((slot, moved))
     return trimmed
+
+
+def retire(base, keep, mine):
+    """Moves out all the build output of the slot whose checkout has been away
+    longest, while more than `keep` slots under `base` have some, and returns
+    that slot. When the disk is short this costs one checkout its output where
+    a trim would cost every one its incremental state. Never `mine`, nor a
+    slot a lease or a command holds, by the locks trim_free takes. While what
+    an emptied slot had is still being removed, that slot is returned and no
+    other emptied: its space is yet to come back. That lasts SLOT_EMPTIES at
+    most, so that nothing which can't be deleted stops it for good."""
+    filled = []
+    for index in slot_indices(base):
+        slot = os.path.join(base, f"slot-{index}")
+        if os.path.isdir(os.path.join(slot, "src", "target")):
+            with contextlib.suppress(OSError):
+                filled.append((os.stat(os.path.join(slot, "owner")).st_mtime_ns, slot))
+        elif emptying(slot):
+            return slot
+    for _, slot in sorted(filled) if len(filled) > keep else ():
+        if slot == mine:
+            continue
+        with contextlib.suppress(OSError), open(os.path.join(slot, "lock"), "a") as lock, \
+                open(os.path.join(slot, "running"), "a") as running:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            evict(slot, os.path.join(slot, "src", "target"))
+            # It is no longer filling, so its room is another's to take, and
+            # its checkout has nothing there to come back to: it gets a slot
+            # as any other without one does.
+            for name in ("made", "owner"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(slot, name))
+            return slot
+    return None
 
 
 def record_line(path, entry, limit=LEASE_RECORD_BYTES):
@@ -2369,6 +2426,9 @@ if command == "lease":
         except Exception:
             # A damaged record leaves the slot's distance unknown.
             return None
+    # How many workspaces keep build output, for more checkouts to come back
+    # to their own than build at once.
+    workspaces = int(sys.argv[15]) if len(sys.argv) > 15 else 0
     def free():
         stat = os.statvfs(base)
         return stat.f_bavail * stat.f_frsize
@@ -2401,19 +2461,26 @@ if command == "lease":
                 return False
             return time.time() - made < SLOT_FILLS
         pending = SLOT_DISK * sum(1 for index in existing if growing(index))
-        # Allocate a spare workspace only to replace one pinned by a test,
-        # with at most one spare per build slot.
-        if not existing or (not full and len(existing) < slots + min(slots, testing)
-                            and free() - floor - pending >= SLOT_DISK):
+        # A workspace replaces one pinned by a test, with at most one spare
+        # per build slot, or keeps one more checkout's build output, which
+        # costs others none of theirs only while the disk is not short.
+        room = free() - floor - pending
+        filled = [index for index in existing if built(index) or index in active]
+        roomy = (len(filled) < workspaces
+                 and free() - pressure_floor(base, floor) - pending >= SLOT_DISK)
+        if not existing or not full and (
+                roomy and len(filled) == len(existing)
+                or len(existing) < slots + min(slots, testing) and room >= SLOT_DISK):
             indices.append(max(existing, default=-1) + 1)
 
         def order(index):
             # Prefer this checkout's slots. Within each group keep existing
-            # build output, then favor the newest own or oldest foreign slot.
+            # build output, then favor the newest own or oldest foreign slot;
+            # a further workspace may take a new checkout before those.
             own = owner(index) == key
             has_output = built(index)
             recency = -leased_at(index) if own else leased_at(index) if has_output else 0
-            return (not own, not has_output, recency, index)
+            return (not own, has_output if roomy and not own else not has_output, recency, index)
 
         return sorted(indices, key=order), False, full
     # Whether this lease waits for its checkout's own slot, held by
@@ -2471,9 +2538,6 @@ if command == "lease":
                     # slots first.
                     not (os.path.isdir(slot) and leased(slot)) and waiting_for_own(order))):
                 break
-            if not os.path.isdir(slot):
-                os.makedirs(os.path.join(slot, "src"), exist_ok=True)
-                open(os.path.join(slot, "made"), "a").close()
             os.makedirs(os.path.join(slot, "src"), exist_ok=True)
             lock = open(os.path.join(slot, "lock"), "a")
             try:
@@ -2481,6 +2545,9 @@ if command == "lease":
             except BlockingIOError:
                 lock.close()
                 continue
+            if not built(index):
+                # It fills from now on, whether new or emptied before.
+                Path(slot, "made").touch()
             queue_ms = (time.monotonic_ns() - queue_started) // 1_000_000
             taken = True
             break
@@ -2544,9 +2611,15 @@ if command == "lease":
                 announced = True
             fcntl.flock(running, fcntl.LOCK_EX)
     # Before this build adds to it, the slot keeps only the build output its
-    # builds used last within its budget; below twice the floor, so does
-    # every slot no lease holds. The removal itself goes on after.
+    # builds used last within its budget. Below twice the floor another slot
+    # is emptied; where that is not enough, this one and every slot no lease
+    # holds keep less. The removal itself goes on after.
     pressed = free() < pressure_floor(base, floor)
+    retired = retire(base, slots + slots // 2, slot) if pressed else None
+    if retired is not None and free() - floor >= TRIM_ALONGSIDE:
+        # The space comes back as the removal goes on, and there is enough
+        # until then; the others keep what they have.
+        pressed = False
     trimmed = [slot]
     # The trim goes on while the caller sends the sources, which it leaves
     # alone: it holds TRIMMING, and a command starts Cargo only once it has
@@ -2594,6 +2667,8 @@ if command == "lease":
         if not announced:
             slow.cancel()
             slow.join()
+    if retired is not None:
+        trimmed.append(retired)
     if free() < floor:
         # What it moved out may be enough.
         say("wait")
@@ -3248,6 +3323,7 @@ class Offload:
         self.slots = positive(environment, "CAGENTS_BUILD_REMOTE_SLOTS", 8)
         # Unset: the host shares its CPUs among the builds running there.
         self.jobs = positive(environment, "CAGENTS_BUILD_REMOTE_JOBS", 0) or None
+        self.workspaces = positive(environment, "CAGENTS_BUILD_REMOTE_WORKSPACES", WORKSPACES, least=0)
         self.floor = positive(environment, "CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB", 40)
         self.incremental = positive(environment, "CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB",
                                     INCREMENTAL_GIB, least=0)
@@ -3537,6 +3613,7 @@ class Offload:
         serve this build, a slot of its own is refused: the held one would
         stand idle while this waited, and enough such builds would hold every
         slot, each waiting for one more."""
+        instead = INSTEAD_OF_HELD
         try:
             held = json.loads(self.environment.get(HELD) or "null")
             if not isinstance(held, dict):
@@ -3546,7 +3623,7 @@ class Offload:
             return None
         except OSError as error:
             raise Refusal("this runs inside a command that may hold a build slot, but its lock "
-                          f"could not be read: {error}") from None
+                          f"could not be read: {error}; {instead}") from None
         try:
             if os.fstat(descriptor).st_uid != os.getuid():
                 return None
@@ -3556,8 +3633,6 @@ class Offload:
             pass
         finally:
             os.close(descriptor)
-        instead = ("run this build outside that command, or run the command with "
-                   "`cargo-gate exec` without --hold, under which each build leases its own slot")
         if held.get("host") != self.host:
             raise Refusal(f"this runs inside a command that holds a build slot on {held.get('host')}, "
                           f"and would wait for one on {self.host} too; {instead}")
@@ -3584,7 +3659,8 @@ class Offload:
         except FileNotFoundError:
             return None
         except OSError as error:
-            raise Refusal(f"could not take a turn in the build slot this command holds: {error}") from None
+            raise Refusal(f"could not take a turn in the build slot this command holds: {error}; "
+                          f"{INSTEAD_OF_HELD}") from None
         with builds:
             # One build at a time in the slot, as a lease of its own would be.
             deadline = admission_deadline(self.environment)
@@ -3741,7 +3817,7 @@ class Offload:
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
                         self.compile_identity(directory), self.source_tree(top), self.place(top),
-                        self.command_timeout, "train" if self.in_train(top) else ""),
+                        self.command_timeout, "train" if self.in_train(top) else "", self.workspaces),
             timeout=None, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )

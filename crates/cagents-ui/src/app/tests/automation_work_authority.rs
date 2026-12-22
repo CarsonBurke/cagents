@@ -92,6 +92,10 @@ fn item() -> Item {
         derived: Column::InProgress,
         pinned: false,
         head_comparison: None,
+        subject: None,
+        summary: None,
+        size: None,
+        record: Default::default(),
     }
 }
 
