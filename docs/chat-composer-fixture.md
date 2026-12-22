@@ -305,37 +305,36 @@ Rows hold still while the pointer rests on the section and settle when it
 leaves. The scene covers Claude's Agent calls only; it does not exercise
 Codex nicknames.
 
-To check Send now, create `fixture-send-now`. Each turn's init then
-advertises `interrupt_send_now_v1`, as Claude Code 2.1.296 does, so a prompt
-sent during the busy first turn shows **Send now** beside the queue heading
-(**Send 2 now** for two). Pressing it sends the interrupt with `send_now` and
-the first queued message's UUID. The file's first line is the fixture's
-answer: `delivering` (the default) ends the busy turn as a success cut short
-(`terminal_reason: aborted_streaming`) without stopping subagents, then
-replays every message still queued into one new turn that answers and
+To check Send now, create `fixture-send-now`. Each turn's init then advertises
+`interrupt_send_now_v1`, as Claude Code 2.1.296 does, so a prompt sent during
+the busy first turn shows **Send now** at the end of its row (**Send all now**
+beside the queue heading for several). Pressing it sends the interrupt with
+`send_now` and the first queued message's UUID. The file's first line is the
+fixture's answer: `delivering` (the default) ends the busy turn as a success
+cut short (`terminal_reason: aborted_streaming`) without stopping subagents,
+then replays every message still queued into one new turn that answers and
 completes them; `stopped` records the stop as an interrupt does, then starts
-the queue the same way; `nothing_waiting` leaves the turn running and the
-queue where it is. The second line is the seconds to wait after answering
-before the turn makes way (default `0`), so the queue heading's "sending now"
-state can be seen. A message taken back before the press is not sent. `python3
+the queue the same way; `nothing_waiting` leaves the turn running and the queue
+where it is. The second line is the seconds to wait after answering before the
+turn makes way (default `0`), so the queue's "Sending now" state can be seen. A
+message taken back before the press is not sent. `python3
 tests/chat_composer_provider.py` checks each answer without the app.
 
 To check a Send now that waits on a compaction, also create
 `fixture-compaction`. The turn that starts the queue after a Send now then
-first compacts the conversation by itself, as Claude Code does when the
-context is over its limit: it reports the `compacting` status and holds until
+first compacts the conversation by itself, as Claude Code does when the context
+is over its limit: it reports the `compacting` status and holds until
 `fixture-release.compacted` exists in the config directory (or for five
-minutes). The queue heading reads "waiting for compaction", the disabled
-**Send now** explains the wait on hover, and the status line says Claude is
-compacting. Touching the release file writes the boundary and its summary,
-clears the status, and starts the queued messages together. Delete the release
-file before a later Send now that should compact and hold again. The first line
-of `fixture-compaction` chooses the outcome:
-`success` (the default) or `failed`, which clears the status with Claude
-Code's `compact_result: failed`. A Stop while it holds ends the turn and its
-queued messages. With `fixture-send-now` set to `stopped`, the first press
-stops the busy turn, as in the reported case, so its "You stopped an earlier turn"
-marker sits above the compaction.
+minutes). The queue reads "Waiting for compaction" in place of **Send now** and
+explains the wait on hover, and the status line says Claude is compacting.
+Touching the release file writes the boundary and its summary, clears the
+status, and starts the queued messages together. Delete the release file before
+a later Send now that should compact and hold again. The first line of
+`fixture-compaction` chooses the outcome: `success` (the default) or `failed`,
+which clears the status with Claude Code's `compact_result: failed`. A Stop
+while it holds ends the turn and its queued messages. With `fixture-send-now`
+set to `stopped`, the first press stops the busy turn, as in the reported case,
+so its "You stopped an earlier turn" marker sits above the compaction.
 
 For a chosen set of tool calls, write `fixture-tools.jsonl`: one call per
 line, as `{"name":"Bash","input":{"command":"cargo test","description":"Run

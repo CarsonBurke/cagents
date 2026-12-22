@@ -1107,11 +1107,9 @@ const PLAN_CEILING: f32 = 176.0;
 /// Waiting prompts stay within reach without taking over the conversation.
 const QUEUE_CEILING: f32 = 180.0;
 
-/// The line a waiting message's preview is set on.
-const QUEUE_LINE_HEIGHT: f32 = 18.0;
-
-/// The height of the count beside the queue's heading.
-const QUEUE_BADGE: f32 = 18.0;
+/// How much of a queue row its words on when the message goes may take,
+/// leaving the rest to the message.
+const QUEUE_STATUS_SHARE: f32 = 0.45;
 
 /// The padding a status-line control is drawn with.
 ///
@@ -1443,18 +1441,20 @@ fn history_key(
     }
 }
 
-/// The lines of a waiting message its row shows.
-const QUEUE_PREVIEW_LINES: usize = 2;
 /// How much of a child's task its row's tooltip says: a task can be a whole
 /// prompt.
 const TASK_CHARS: usize = 160;
 /// How much of a child's name its row and its tooltip say.
 pub(super) const CHILD_LABEL_CHARS: usize = 80;
 
-/// How much of a waiting message is handed to its row to be laid out. Two
-/// lines never show more, and a hundred entries of sixteen kibibytes each
-/// would otherwise be shaped on every layout to draw two lines apiece.
+/// How much of a waiting message is handed to its row to be laid out. One
+/// line never shows more, and a hundred entries of sixteen kibibytes each
+/// would otherwise be shaped on every layout to draw a line apiece.
 const QUEUE_PREVIEW_BYTES: usize = prompt::QUEUE_PREVIEW_BYTES;
+/// How much of a waiting message its row shows on hover, and in how many of
+/// its lines, so that the tooltip fits on screen.
+const QUEUE_HOVER_BYTES: usize = 1200;
+const QUEUE_HOVER_LINES: usize = 16;
 
 /// When a waiting message goes to the agent, as its row marks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1467,10 +1467,14 @@ enum QueueTiming {
     /// it can no longer be taken back.
     WithAgent,
     NextTurn,
+    /// Held here while an update waits to be installed.
+    AfterUpdate,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
-    /// On its way to the agent, or back to the composer.
+    /// On its way to the agent.
     Leaving,
+    /// On its way back to the composer.
+    Returning,
     /// Sent, without the agent confirming it got it, and whether it can be
     /// sent again.
     Unconfirmed(bool),
@@ -1493,7 +1497,7 @@ impl QueueTiming {
         match (delivery, send_now) {
             // Already sent, it goes nowhere else, whatever else is asked.
             (chat::QueueDelivery::WithAgent, _) => Self::WithAgent,
-            _ if recalling => Self::Leaving,
+            _ if recalling => Self::Returning,
             (_, Some(send_now)) if send_now.in_flight() && compacting => Self::AfterCompaction,
             (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
             (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
@@ -1503,29 +1507,66 @@ impl QueueTiming {
             (chat::QueueDelivery::NextTurn, _) => Self::NextTurn,
         }
     }
-    /// The glyph a waiting row ends with where it is marked, and what it
-    /// says on hover, or none for one on its way, which spins. Each timing
-    /// has its own glyph, so a message held for the reader is told apart
-    /// from one waiting for the turn without hovering it.
-    fn mark(self) -> Option<(Icon, &'static str)> {
-        Some(match self {
-            Self::NextStep => (Icon::Send, "Goes in at the agent's next step"),
+
+    /// The glyph a waiting row opens with, or none for one on its way, which
+    /// spins, and what it says on hover. A message held for the reader, or
+    /// never confirmed, is told apart from one waiting for the turn without
+    /// hovering it.
+    fn mark(self) -> (Option<Icon>, &'static str) {
+        match self {
+            Self::NextStep => (Some(Icon::Send), "Goes in at the agent's next step"),
             Self::AfterCompaction => (
-                Icon::Send,
+                Some(Icon::Send),
                 "Waiting for the agent to finish compacting the conversation",
             ),
             Self::WithAgent => (
-                Icon::Send,
+                Some(Icon::Send),
                 "With the agent, which reads it at its next step; it can't be taken back",
             ),
-            Self::NextTurn => (Icon::Last, "Sent when this turn ends"),
+            Self::NextTurn => (Some(Icon::Pending), "Sent when this turn ends"),
+            Self::AfterUpdate => (
+                Some(Icon::Pending),
+                "Sent once the update is installed or called off",
+            ),
             Self::Held => (
-                Icon::AgentWaiting,
+                Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
             ),
-            Self::Leaving => return None,
-            Self::Unconfirmed(retry) => (Icon::Warning, unconfirmed_detail(retry)),
-        })
+            Self::Leaving => (None, "On its way to the agent"),
+            Self::Returning => (None, "On its way back to the composer"),
+            Self::Unconfirmed(retry) => (Some(Icon::Warning), unconfirmed_detail(retry)),
+        }
+    }
+
+    /// When the message goes, in the few words its row ends with.
+    fn words(self) -> &'static str {
+        match self {
+            Self::NextStep => "Next step",
+            Self::AfterCompaction => "After compaction",
+            Self::WithAgent => "Sent",
+            Self::NextTurn => "Next turn",
+            Self::AfterUpdate => "After the update",
+            Self::Held => "Waiting for you",
+            Self::Leaving => "Sending…",
+            Self::Returning => "Taking back…",
+            Self::Unconfirmed(_) => UNCONFIRMED_LABEL,
+        }
+    }
+
+    /// Whether the message has yet to go anywhere, and so has a place in
+    /// the order the queue goes.
+    fn waits(self) -> bool {
+        self.turn().is_some()
+    }
+
+    /// Which goes first: a message for this turn, then one for a later.
+    /// `None` for one already on its way somewhere.
+    fn turn(self) -> Option<u8> {
+        match self {
+            Self::NextStep | Self::AfterCompaction => Some(0),
+            Self::NextTurn | Self::AfterUpdate | Self::Held => Some(1),
+            Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
+        }
     }
 }
 
@@ -1553,60 +1594,241 @@ fn unconfirmed_detail(retry: bool) -> &'static str {
     }
 }
 
-/// One waiting message in the queue docked on the composer.
-struct QueueRow<'a> {
-    timing: QueueTiming,
-    text: Cow<'a, str>,
-    attachments: &'a [Attachment],
-    controls: Vec<Element<'a, Message>>,
+/// Something that can be done with a waiting message: a control its row
+/// reveals, and an entry of its menu.
+struct QueueControl {
+    icon: Icon,
+    /// What the control says on hover and is named.
+    label: &'static str,
+    /// Its words in the row's menu.
+    entry: &'static str,
+    /// Its words beside the glyph, for one a glyph alone would not tell.
+    words: Option<&'static str>,
+    action: Action,
+    enabled: bool,
+    /// Why it can't be pressed, where more than the moment stops it.
+    disabled_reason: Option<&'static str>,
 }
 
-impl QueueTiming {
-    /// Whether a row says when it goes with a glyph. Waiting for the next
-    /// step or the next turn is what a queue is, so a row says it only where
-    /// the queue holds both kinds; anything else, such as one held for the
-    /// reader, on its way, or unconfirmed, is always marked.
-    fn marked(self, mixed: bool) -> bool {
-        !matches!(self, Self::NextStep | Self::NextTurn) || mixed
+impl QueueControl {
+    fn copy(action: Action) -> Self {
+        Self {
+            icon: Icon::Copy,
+            label: "Copy queued message",
+            entry: "Copy",
+            words: None,
+            action,
+            enabled: true,
+            disabled_reason: None,
+        }
+    }
+
+    fn view(&self) -> Element<'static, Message> {
+        let press = self.enabled.then(|| action(self.action.clone()));
+        match self.words {
+            Some(words) => {
+                let control = crate::ui_controls::button::quiet(words)
+                    .compact()
+                    .icon(self.icon)
+                    .name(self.label)
+                    .on_press_maybe(press);
+                crate::interaction::tooltip(control, self.label)
+            }
+            None => {
+                let control = crate::ui_controls::icon_button(self.icon, self.label)
+                    .compact()
+                    .on_press_maybe(press)
+                    .tone(crate::design::Tone::Themed(crate::design::muted_icon_color));
+                match self.disabled_reason {
+                    Some(reason) => control.disabled_reason(reason),
+                    None => control,
+                }
+                .into()
+            }
+        }
     }
 }
 
-/// One waiting message: what it says, what it is waiting on where that is
-/// worth saying (`marked`), and what can be done with it, which shows over
-/// its end while the pointer is over the row or one of them has the
-/// keyboard. The row keeps its layout either way.
-fn queue_row(row: QueueRow<'_>, marked: bool) -> Element<'_, Message> {
-    let QueueRow {
-        timing,
-        text,
-        attachments,
-        controls,
-    } = row;
-    let marker = marked.then(|| match timing.mark() {
-        Some((glyph, tip)) => crate::interaction::tooltip(
-            crate::ui_controls::passive_icon(glyph, design::COMPACT_ICON_SIZE),
-            tip,
-        ),
-        None => crate::ui_controls::activity_spinner(
-            f32::from(design::COMPACT_ICON_SIZE),
-            design::accent_color,
-        ),
-    });
-    // Named as the composer named them: an image by its `[Image N]`
-    // reference, not the stored copy's file name.
-    let names = || {
-        attachments
+/// An entry of a waiting message's menu. The menu's own entries must be
+/// `Copy`, so this borrows the action rather than holding it.
+#[derive(Clone, Copy)]
+struct QueueEntryCommand<'a>(&'a Action);
+
+impl PartialEq for QueueEntryCommand<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for QueueEntryCommand<'_> {}
+
+impl widget::menu::Action for QueueEntryCommand<'_> {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        action(self.0.clone())
+    }
+}
+
+/// One waiting message in the queue docked on the composer.
+struct QueueRow<'a> {
+    /// The message's own identity, which its row's focus and open menu
+    /// follow as the messages ahead of it go.
+    key: [u8; 32],
+    timing: QueueTiming,
+    text: Cow<'a, str>,
+    /// All of the message's text, of which `text` is the start.
+    full: &'a str,
+    attachments: &'a [Attachment],
+    /// Copies the message, where it has text.
+    copy: Option<Action>,
+    controls: Vec<QueueControl>,
+}
+
+/// The [`QueueRow::key`] of the message `id` names among those of its `kind`.
+fn queue_row_key(kind: &str, id: &[u8]) -> [u8; 32] {
+    *blake3::Hasher::new()
+        .update(kind.as_bytes())
+        .update(b"\0")
+        .update(id)
+        .finalize()
+        .as_bytes()
+}
+
+impl QueueRow<'_> {
+    /// The message's files, named as the composer named them: an image by
+    /// its `[Image N]` reference, not the stored copy's file name.
+    fn files(&self) -> String {
+        self.attachments
             .iter()
             .map(attachment_title)
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// The message on one line. One of files alone is named by them rather
+    /// than left blank.
+    fn title(&self) -> Cow<'_, str> {
+        if self.text.is_empty() {
+            self.files().into()
+        } else {
+            Cow::Borrowed(&self.text)
+        }
+    }
+}
+
+/// `text` as a row's hover shows it, saying where it stops short.
+fn queue_hover(text: &str) -> Cow<'_, str> {
+    let text = text.trim();
+    let start = &text[..text.floor_char_boundary(QUEUE_HOVER_BYTES)];
+    let start = start
+        .match_indices('\n')
+        .nth(QUEUE_HOVER_LINES - 1)
+        .map_or(start, |(end, _)| &start[..end]);
+    if start.len() == text.len() {
+        return text.into();
+    }
+    format!("{}…", start.trim_end()).into()
+}
+
+/// What a queue row shows beside its message, which depends on the rest of
+/// the queue.
+struct QueueRowEnds<'a> {
+    /// Its place in the order the messages go, instead of its timing's glyph.
+    place: Option<usize>,
+    /// When it goes, where the row says so.
+    status: Option<Cow<'a, str>>,
+    /// Why it waits, where there is more to say than its timing does.
+    reason: Option<Cow<'a, str>>,
+    /// What stays at the row's end whether or not it is hovered.
+    action: Option<Element<'a, Message>>,
+    /// The width of the queue.
+    width: f32,
+}
+
+/// `content` on the composer's own columns: `lead` under the `+`, and the
+/// rest where the draft's text starts.
+fn queue_columns<'a>(
+    lead: Element<'a, Message>,
+    content: impl Into<Element<'a, Message>>,
+) -> widget::Row<'a, Message, cosmic::Theme> {
+    widget::row::with_children(vec![
+        widget::container(lead)
+            .center_x(Length::Fixed(design::PRIMARY_CONTROL_SIZE))
+            .into(),
+        content.into(),
+    ])
+    .spacing(step::GAP_XS + space::XS)
+    .align_y(Alignment::Center)
+}
+
+/// Words on how the queue or a message of it stands, held to a share of
+/// `width` so the message keeps the rest.
+fn queue_status<'a>(
+    words: impl Into<Cow<'a, str>>,
+    width: f32,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    widget::container(crate::ui_controls::FadeText::caption(words))
+        .max_width(width * QUEUE_STATUS_SHARE)
+}
+
+/// `status` as a line of its own, rather than after the queue's heading.
+fn queue_sentence(status: &str) -> String {
+    let mut rest = status.chars();
+    rest.next()
+        .map(|first| first.to_uppercase().chain(rest).collect())
+        .unwrap_or_default()
+}
+
+/// One waiting message on one line: what it waits on, what it says, when it
+/// goes, and what can be done with it, which shows in place of the timing
+/// while the pointer is over the row or one of them has the keyboard. The
+/// row keeps its layout either way. More of the message shows on hover, with
+/// why it waits, and copying it is in the row's menu.
+fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Message> {
+    let files = row.files();
+    let preview: Cow<'a, str> = row.title().into_owned().into();
+    let QueueRow {
+        key: _,
+        timing,
+        text,
+        full,
+        attachments,
+        copy,
+        controls,
+    } = row;
+    let mut whole = crate::interaction::RichTip::new(if full.is_empty() {
+        preview.clone()
+    } else {
+        queue_hover(full)
+    });
+    if let Some(reason) = &ends.reason {
+        whole = whole.note(reason.clone());
+    }
+    let (glyph, detail) = timing.mark();
+    let detail = ends.reason.unwrap_or(Cow::Borrowed(detail));
+    // The controls take the place of the words on when it goes, for a screen
+    // reader too, so the glyph says them.
+    let said: Cow<'_, str> = match &ends.status {
+        Some(status) => format!("{status}. {detail}").into(),
+        None => detail.clone(),
     };
-    // A message of files alone is named by them rather than left blank.
+    let said = match ends.place {
+        Some(place) => format!("{place}. {said}").into(),
+        None => said,
+    };
+    let glyph: Element<'_, Message> = match (ends.place, glyph) {
+        (Some(place), Some(_)) => design::caption(place.to_string()).into(),
+        (_, Some(glyph)) => crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE),
+        (_, None) => crate::ui_controls::activity_spinner(
+            f32::from(design::LEADING_ICON_SIZE),
+            design::accent_color,
+        ),
+    };
+    let lead = crate::interaction::tooltip(crate::ui_controls::labelled(glyph, said), detail);
     debug_assert!(text.len() <= QUEUE_PREVIEW_BYTES);
-    let has_text = !text.is_empty();
-    let preview: Cow<'_, str> = if has_text { text } else { names().into() };
     let mut marks: Vec<Element<'_, Message>> = Vec::new();
-    if !attachments.is_empty() && has_text {
+    if !attachments.is_empty() && !text.is_empty() {
         marks.push(crate::interaction::tooltip(
             widget::row::with_children(vec![
                 crate::ui_controls::passive_icon(Icon::Attachment, design::COMPACT_ICON_SIZE),
@@ -1614,25 +1836,53 @@ fn queue_row(row: QueueRow<'_>, marked: bool) -> Element<'_, Message> {
             ])
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
-            names(),
+            files,
         ));
     }
-    marks.extend(marker);
-    let preview = widget::container(
-        crate::ui_controls::fade_text(preview)
-            .lines(QUEUE_PREVIEW_LINES)
-            .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .max_height(QUEUE_LINE_HEIGHT * QUEUE_PREVIEW_LINES as f32)
-    .clip(true);
+    let unconfirmed = matches!(timing, QueueTiming::Unconfirmed(_));
+    if let Some(status) = ends.status {
+        marks.push(if unconfirmed {
+            widget::container(
+                crate::ui_controls::FadeText::caption(status)
+                    .class(cosmic::theme::Text::Custom(design::warning_text)),
+            )
+            .max_width(ends.width * QUEUE_STATUS_SHARE)
+            .into()
+        } else {
+            queue_status(status, ends.width).into()
+        });
+    }
+    // Copying is in the menu, which opens from the keyboard at a control the
+    // row holds; a row with no other control to press shows it as one.
+    let mut controls = controls;
+    if let Some(copy) = copy {
+        controls.insert(0, QueueControl::copy(copy));
+    }
+    let is_copy = |control: &QueueControl| control.icon == Icon::Copy;
+    let only_copy = !controls
+        .iter()
+        .any(|control| control.enabled && !is_copy(control));
+    let mut shown: Vec<Element<'_, Message>> = controls
+        .iter()
+        .filter(|control| only_copy || !is_copy(control))
+        .map(QueueControl::view)
+        .collect();
+    // A message the agent never confirmed waits for the reader to act, so
+    // its warning and what to do about it stay in view together.
+    if unconfirmed {
+        marks.append(&mut shown);
+    }
     let region = crate::ui_controls::hover_reveal::Region::new();
     let fill = crate::ui_controls::RowFill {
         ground: design::raised,
         selected: false,
     };
+    let title = crate::interaction::tooltip(
+        crate::ui_controls::fade_text(preview).width(Length::Fill),
+        whole,
+    );
     let mut end = crate::ui_controls::row_end(
-        preview,
+        title,
         (!marks.is_empty()).then(|| {
             widget::row::with_children(marks)
                 .spacing(space::S)
@@ -1641,21 +1891,45 @@ fn queue_row(row: QueueRow<'_>, marked: bool) -> Element<'_, Message> {
         }),
     )
     .gap(step::GAP_S);
-    if !controls.is_empty() {
+    if !shown.is_empty() {
         end = end.actions(
-            widget::row::with_children(controls).align_y(Alignment::Center),
+            widget::row::with_children(shown)
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center),
             &region,
             fill,
         );
     }
-    crate::ui_controls::hover_reveal::filled_region(
-        widget::container(end)
+    let mut line = queue_columns(lead, end);
+    if let Some(action) = ends.action {
+        line = line.push(action);
+    }
+    let line = crate::ui_controls::hover_reveal::filled_region(
+        widget::container(line)
             .width(Length::Fill)
-            .padding([step::GAP_S, step::GAP_S]),
+            .center_y(Length::Fixed(design::ROW_HEIGHT))
+            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
         &region,
         fill,
         design::RADIUS_S,
-    )
+    );
+    crate::interaction::context_menu_lazy(line, move || {
+        widget::menu::items(
+            &HashMap::new(),
+            controls
+                .iter()
+                .map(|control| {
+                    let command = QueueEntryCommand(&control.action);
+                    let icon = Some(control.icon.handle());
+                    if control.enabled {
+                        widget::menu::Item::Button(control.entry, icon, command)
+                    } else {
+                        widget::menu::Item::ButtonDisabled(control.entry, icon, command)
+                    }
+                })
+                .collect(),
+        )
+    })
 }
 
 /// Whether a key press takes the newest waiting message back into the
@@ -1677,22 +1951,7 @@ fn queue_key(press: &text_editor::KeyPress, empty: bool) -> bool {
         && (press.modifiers.alt() || empty)
 }
 
-/// How many messages wait, beside the queue's heading.
-fn queue_count_badge<'a>(count: usize) -> Element<'a, Message> {
-    widget::container(
-        design::caption(count.to_string()).wrapping(iced::widget::text::Wrapping::None),
-    )
-    .padding([0.0, step::GAP_XS + space::XXS])
-    .center_y(Length::Fixed(QUEUE_BADGE))
-    .class(design::surface(
-        Some(design::soft_lift),
-        [QUEUE_BADGE / 2.0; 4],
-        false,
-    ))
-    .into()
-}
-
-/// The single rule between two waiting messages, and under the queue.
+/// The single rule under the queue.
 fn queue_hairline<'a>() -> Element<'a, Message> {
     widget::container(iced::widget::Space::new())
         .width(Length::Fill)

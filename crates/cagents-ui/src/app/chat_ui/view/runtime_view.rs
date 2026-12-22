@@ -917,12 +917,12 @@ impl Runtime {
 
     /// The queue's heading: how many wait, and how a Send now stands.
     ///
-    /// Send now is disabled while one is under way, so the heading says when
-    /// the messages go. Once the provider has said that the turn takes them
-    /// in without being stopped, they go at its next step, which may be a
-    /// while: a turn compacting the conversation takes nothing until it has
-    /// finished, which the heading says when the provider reports it. A stop
-    /// under way comes first, since it decides what happens to them.
+    /// Send now is gone while one is under way, so the heading says when the
+    /// messages go in its place. Once the provider has said that the turn
+    /// takes them in without being stopped, they go at its next step, which
+    /// may be a while: a turn compacting the conversation takes nothing until
+    /// it has finished, which the heading says when the provider reports it. A
+    /// stop under way comes first, since it decides what happens to them.
     pub(in crate::app::chat_ui) fn queue_title(&self, count: usize) -> String {
         match self.queue_heading(count) {
             (label, Some(status)) => format!("{label} · {count} · {status}"),
@@ -975,47 +975,28 @@ impl Runtime {
         }
     }
 
-    /// Send now, beside the queue's heading while the turn could take what
-    /// the provider holds. It names how many go, since it sends them all.
-    pub(super) fn send_now_control(&self, transitioning: bool) -> Option<Element<'_, Message>> {
+    /// Why what is queued can't be sent now, while Send now is under way, was
+    /// declined, or waits for a stop to finish: the queue then says how that
+    /// stands in place of the control.
+    pub(super) fn send_now_waits(&self) -> Option<Cow<'static, str>> {
         let count = self.send_now_count();
-        // Nothing to send, or a conversation that can take nothing now
-        // (disconnected, ended or read-only), offers no Send now; one asked
-        // for or declined, or waiting for a stop to finish, stays, saying how
-        // it stands.
-        if count == 0 || (self.snapshot.send_now.is_none() && !self.send_now_offered()) {
+        if count == 0 {
             return None;
         }
-        let (label, name): (Cow<'_, str>, Cow<'_, str>) = if count == 1 {
-            ("Send now".into(), "Send the queued message now".into())
-        } else {
-            (
-                format!("Send {count} now").into(),
-                format!("Send the {count} queued messages now").into(),
-            )
-        };
-        // Enabled, it says how it differs from Stop, the other way to reach
-        // a working turn; disabled, it says why, as the heading does: the
-        // turn is still stopping, a request is on its way, or the provider
-        // found nothing it could take early, which holds until the queue
-        // changes.
-        let (it, they) = if count == 1 {
+        let one = count == 1;
+        let (it, they) = if one {
             ("it", "it waits")
         } else {
             ("them", "they wait")
         };
         let provider = self.session.launch.provider.label();
-        let tooltip: Cow<'_, str> = match self.snapshot.send_now {
-            _ if transitioning => {
-                "Wait for the conversation to finish changing before sending queued messages."
-                    .into()
-            }
+        Some(match self.snapshot.send_now {
             _ if self.snapshot.stopping() => {
                 format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
             }
             Some(standing) if standing.in_flight() && self.waiting_for_compaction() => format!(
                 "{} for {provider} to finish compacting the conversation.",
-                if count == 1 { "It waits" } else { "They wait" }
+                if one { "It waits" } else { "They wait" }
             )
             .into(),
             Some(chat::SendNow::Declined) => format!(
@@ -1027,50 +1008,103 @@ impl Runtime {
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
                  such as compacting the conversation.",
-                if count == 1 { "It goes" } else { "They go" }
+                if one { "It goes" } else { "They go" }
             )
             .into(),
             Some(chat::SendNow::Stopped) => format!(
                 "{provider} cut its reply short; {} the next turn.",
-                if count == 1 {
-                    "it starts"
-                } else {
-                    "they start"
-                }
+                if one { "it starts" } else { "they start" }
             )
             .into(),
-            None if self.queue_held() => format!(
+            None => return None,
+        })
+    }
+
+    /// Send now, at the end of a single message's row or of the heading over
+    /// several, while the conversation can take what the provider holds of
+    /// the `listed` messages. It names how many go where that is not all of
+    /// them. It is quiet beside a turn that sends the queue anyway, and
+    /// filled when the queue is held for the reader, whose next move it is.
+    /// A narrow queue, by its `width`, drops its words.
+    pub(super) fn send_now_control(
+        &self,
+        transitioning: bool,
+        listed: usize,
+        width: f32,
+    ) -> Option<Element<'_, Message>> {
+        // While one is under way, was declined or waits for a stop, there is
+        // nothing to press: see `send_now_waits`.
+        if !self.can_send_now() {
+            return None;
+        }
+        let count = self.send_now_count();
+        let one = count == 1;
+        let label: Cow<'_, str> = if listed == 1 {
+            "Send now".into()
+        } else if count == listed {
+            "Send all now".into()
+        } else {
+            format!("Send {count} now").into()
+        };
+        let name: Cow<'_, str> = if one {
+            "Send the queued message now".into()
+        } else {
+            format!("Send the {count} queued messages now").into()
+        };
+        let it = if one { "it" } else { "them" };
+        let provider = self.session.launch.provider.label();
+        let held = self.queue_held();
+        // Enabled, it says how it differs from Stop, the other way to reach
+        // a working turn.
+        let tooltip: Cow<'_, str> = if transitioning {
+            "Wait for the conversation to finish changing before sending queued messages.".into()
+        } else if held {
+            format!(
                 "Send {it} to {provider} now, starting the next turn. A message you send goes \
                  after {it}."
             )
-            .into(),
-            None => {
-                // Where Stop also ends background work, say so: that
-                // is the difference that makes Send now worth choosing.
-                let stop = if self.snapshot.capabilities.interrupt_stops_background {
-                    " Stop cancels the turn and its background work."
-                } else {
-                    ""
-                };
-                format!(
-                    "Send {it} to {provider} now. Subagents and background work keep running; the \
-                     reply being written may be cut short.{stop}"
-                )
-                .into()
-            }
-        };
-        let enabled = self.can_send_now() && !transitioning;
-        let control = crate::ui_controls::button::soft(label)
-            .icon(Icon::Send)
-            .id(card_control_id(self.target.card, "chat-send-now"))
-            .name(name)
-            .description(tooltip.clone())
-            .on_press_maybe(enabled.then(|| action(Action::SendQueuedNow(self.target))));
-        // Disabled, it still says why on hover, as the heading does.
-        Some(if enabled {
-            crate::interaction::tooltip(control, tooltip)
+            .into()
         } else {
+            // Where Stop also ends background work, say so: that is the
+            // difference that makes Send now worth choosing.
+            let stop = if self.snapshot.capabilities.interrupt_stops_background {
+                " Stop cancels the turn and its background work."
+            } else {
+                ""
+            };
+            format!(
+                "Send {it} to {provider} now. Subagents and background work keep running; the \
+                 reply being written may be cut short.{stop}"
+            )
+            .into()
+        };
+        let press = (!transitioning).then(|| action(Action::SendQueuedNow(self.target)));
+        let id = card_control_id(self.target.card, "chat-send-now");
+        if FooterFit::for_width(width) == FooterFit::Tight {
+            let tip = crate::interaction::RichTip::new(name).note(tooltip.clone());
+            let mut control = crate::ui_controls::icon_button(Icon::Send, tip)
+                .dense()
+                .id(id)
+                .on_press_maybe(press);
+            if transitioning {
+                control = control.disabled_reason(tooltip);
+            }
+            return Some(if held { control.soft() } else { control }.into());
+        }
+        let control = if held {
+            crate::ui_controls::button::soft(label)
+        } else {
+            crate::ui_controls::button::quiet(label)
+        }
+        .icon(Icon::Send)
+        .id(id)
+        .name(name)
+        .description(tooltip.clone())
+        .on_press_maybe(press);
+        Some(if transitioning {
             crate::interaction::disabled_tooltip(control, tooltip)
+        } else {
+            crate::interaction::tooltip(control, tooltip)
         })
     }
 
@@ -3499,7 +3533,7 @@ impl Runtime {
                 widget::column::with_children(vec![
                     subagent_bar,
                     widget::column::with_children(
-                        self.queue_view(transitioning)
+                        self.queue_view(transitioning, content_width)
                             .into_iter()
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())

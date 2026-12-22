@@ -1439,20 +1439,23 @@ steering uses the next delivery boundary, and queued messages wait for a later
 turn. A provider without a queue of its own has its follow-ups held by the
 chat and sent together as one prompt when the turn ends.
 
-Everything waiting is listed in the queue above the composer, one row per
-message: a marker for when it is delivered (the agent's next step, or the end
-of the turn), the start of its text, and how many files it carries. Each row
-can be copied, removed, or taken back; Codex can also send an entry next,
-ahead of the rest.
+Everything waiting is listed in the queue above the composer, one line per
+message: the start of its text, how many files it carries and when it goes
+(**Next step** or **Next turn**). Pointing at a line, or tabbing to it, shows
+what can be done with it: take it back, remove it or, with Codex, send it next,
+ahead of the rest. Its context menu copies it, and hovering its text shows
+more of it. Two or more messages sit under a heading that folds them, numbered
+in the order they go; where some go at the next step and others the next turn,
+each says which instead. **Send now** hands what is waiting to the agent before
+the turn ends, where the provider can take it early.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed
 since, so the agent cannot start on a message that is being rewritten. `Up`
 in an empty composer takes back the newest waiting message, and recalls sent
 messages once nothing is waiting; `Alt+Up` takes one back into a draft that
-is already under way. The queue names whichever key applies. Sent again, the
-message goes to the end of the queue, and the send key delivers it the way
-it was queued before.
+is already under way. Sent again, the message goes to the end of the queue,
+and the send key delivers it the way it was queued before.
 
 A message the provider holds returns only once the provider confirms it was
 removed, and its row shows a spinner until then. If the agent started on it

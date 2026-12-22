@@ -10200,14 +10200,14 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         true,
         crate::settings::SyntaxTheme::default(),
     );
-    assert!(runtime.queue_view(false).is_none());
+    assert!(runtime.queue_view(false, 900.0).is_none());
     runtime.followups.push(super::super::Followup::new(
         0,
         "Local follow-up".into(),
         Vec::new(),
         None,
     ));
-    assert!(runtime.queue_view(false).is_some());
+    assert!(runtime.queue_view(false, 900.0).is_some());
     runtime.selected_subagent = Some("child".into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.queue_remove = true;
@@ -10217,7 +10217,7 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         .collect();
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 400.0, 960.0] {
-        let mut element = runtime.queue_view(false).unwrap();
+        let mut element = runtime.queue_view(false, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -11922,9 +11922,9 @@ fn ctrl_up_takes_back_the_whole_queue() {
     assert!(!queue_all_key(&unfocused));
 }
 
-/// The queue reads as a heading, how many wait and the messages
-/// themselves, with no keyboard hint; folded, it keeps the heading and
-/// Send now and drops the messages.
+/// Several messages read as a heading that counts them and the messages
+/// themselves, with no keyboard hint; folded, it keeps the heading, the
+/// message that goes first and Send now.
 #[test]
 fn the_queue_heading_counts_and_folds_its_messages() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
@@ -11937,8 +11937,13 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         chat::QueuedMessage::new("b".into(), "Then the docs".into()),
     ];
     let size = iced::Size::new(600.0, 400.0);
-    let open = texts(&mut runtime.queue_view(false).unwrap(), size);
-    for expected in ["Queued", "2", "Check the build", "Then the docs"] {
+    let open = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    for expected in [
+        "2 queued",
+        "Check the build",
+        "Then the docs",
+        "Send all now",
+    ] {
         assert!(
             open.iter().any(|text| text == expected),
             "{expected} in {open:?}"
@@ -11949,7 +11954,7 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         "no keyboard hint in {open:?}"
     );
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.queue_view(false).unwrap();
+    let mut element = runtime.queue_view(false, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     let accessible = element.as_widget().a11y_nodes(
         iced::advanced::Layout::new(&node),
@@ -11967,11 +11972,14 @@ fn the_queue_heading_counts_and_folds_its_messages() {
     drop(element);
 
     runtime.queue_collapsed = true;
-    let folded = texts(&mut runtime.queue_view(false).unwrap(), size);
-    assert!(folded.iter().any(|text| text == "Queued"));
-    assert!(folded.iter().any(|text| text == "2"));
-    assert!(!folded.iter().any(|text| text.contains("Check the build")));
-    let mut element = runtime.queue_view(false).unwrap();
+    let folded = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    assert!(folded.iter().any(|text| text == "2 queued"));
+    assert!(
+        folded.iter().any(|text| text == "Check the build"),
+        "folded, the queue shows what goes first: {folded:?}"
+    );
+    assert!(!folded.iter().any(|text| text.contains("Then the docs")));
+    let mut element = runtime.queue_view(false, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     assert!(node.size().height < open_height);
     let accessible = element.as_widget().a11y_nodes(
@@ -15124,7 +15132,7 @@ fn the_context_meter_falls_back_to_the_whole_window() {
 /// from one waiting for the turn to end, on the row and not only on hover.
 #[test]
 fn a_held_queue_row_has_its_own_glyph() {
-    let glyph = |timing: QueueTiming| timing.mark().map(|(glyph, _)| glyph);
+    let glyph = |timing: QueueTiming| timing.mark().0;
     let timings = [
         QueueTiming::NextStep,
         QueueTiming::NextTurn,
@@ -15165,10 +15173,10 @@ fn queued_rows_follow_a_send_now_under_way() {
                 QueueTiming::AfterCompaction
             );
         }
-        // One on its way back is leaving whatever Send now does.
+        // One on its way back says so whatever Send now does.
         assert_eq!(
             timing(delivery, true, false, Some(Delivering), true),
-            QueueTiming::Leaving
+            QueueTiming::Returning
         );
     }
     // Declined, or none asked for, leaves each as it was queued, except
@@ -15202,14 +15210,14 @@ fn queued_rows_follow_a_send_now_under_way() {
     );
 }
 
-/// Send now is disabled while one is under way, which a compaction can make
-/// last minutes; hovering it still says why, in the heading's terms. All of
-/// it comes from the snapshot, so a pane attached again mid-compaction reads
-/// the same.
+/// While a Send now is under way, which a compaction can make last minutes,
+/// the message's row says how it stands in place of the control, and why on
+/// hover. All of it comes from the snapshot, so a pane attached again
+/// mid-compaction reads the same.
 #[test]
-fn a_disabled_send_now_says_why_on_hover() {
+fn a_send_now_under_way_says_how_it_stands() {
     use crate::terminal_ipc::{COMPACTION_STATUS, decoding_from, encoding_for};
-    use iced::advanced::{Layout, Shell, clipboard, mouse};
+    use iced::advanced::{Layout, mouse};
 
     let snapshot = Snapshot {
         capabilities: chat::Capabilities {
@@ -15232,79 +15240,26 @@ fn a_disabled_send_now_says_why_on_hover() {
                   way, such as compacting the conversation.";
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
-    let mut element = runtime.queue_view(false).unwrap();
-    let (mut tree, node) = laid_out(&mut element, &renderer, size);
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let send_now = a11y_nodes(&accessible)
-        .find(|node| node.node().label() == Some("Send the queued message now"))
-        .expect("Send now stays beside the heading while it is under way");
-    assert!(send_now.node().is_disabled());
-    assert_eq!(send_now.node().description(), Some(reason));
-
-    // Resting the pointer on it opens that reason, which a tooltip naming
-    // an enabled control would not on a disabled one.
-    let viewport = iced::Rectangle::with_size(size);
+    let labels = |runtime: &Runtime| -> Vec<String> {
+        let mut element = runtime.queue_view(false, 900.0).unwrap();
+        let (tree, node) = laid_out(&mut element, &renderer, size);
+        let accessible =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        a11y_nodes(&accessible)
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect()
+    };
+    let shown = labels(&runtime);
     assert!(
-        element
-            .as_widget_mut()
-            .overlay(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &viewport,
-                iced::Vector::ZERO
-            )
-            .is_none()
+        shown.contains(&format!("Goes in at Claude Code's next step. {reason}")),
+        "{shown:?}"
     );
-    let bounds = button_bounds(&accessible, "Send the queued message now").unwrap();
-    let pointer = iced::Point::new(
-        ((bounds.x0 + bounds.x1) / 2.0) as f32,
-        ((bounds.y0 + bounds.y1) / 2.0) as f32,
-    );
-    let mut messages = Vec::new();
-    for event in [
-        iced::Event::Mouse(mouse::Event::CursorMoved { position: pointer }),
-        iced::Event::Window(iced::window::Event::RedrawRequested(
-            std::time::Instant::now() + std::time::Duration::from_secs(1),
-        )),
-    ] {
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Available(pointer),
-            &renderer,
-            &mut clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &viewport,
-        );
-    }
     assert!(
-        element
-            .as_widget_mut()
-            .overlay(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &viewport,
-                iced::Vector::ZERO
-            )
-            .is_some(),
-        "hovering the disabled Send now opens its reason"
+        !shown.iter().any(|label| label.starts_with("Send")),
+        "nothing to press while it is under way: {shown:?}"
     );
-    assert!(messages.is_empty(), "hovering sends nothing");
-    assert!(
-        texts(
-            &mut runtime.queue_view(false).unwrap(),
-            iced::Size::new(900.0, 400.0)
-        )
-        .iter()
-        .any(|text| text == "goes in at Claude Code's next step")
-    );
-    drop(element);
 
     // The text above alone (as from an older daemon) keeps the existing
     // queue wording. A typed compaction lets the queue explain the wait.
@@ -15320,21 +15275,15 @@ fn a_disabled_send_now_says_why_on_hover() {
             "Queued · 1 · waiting for compaction"
         );
     }
-    let mut element = runtime.queue_view(false).unwrap();
-    let (tree, node) = laid_out(&mut element, &renderer, size);
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let send_now = a11y_nodes(&accessible)
-        .find(|node| node.node().label() == Some("Send the queued message now"))
-        .unwrap();
-    assert!(send_now.node().is_disabled());
-    assert_eq!(
-        send_now.node().description(),
-        Some("It waits for Claude Code to finish compacting the conversation.")
+    let shown = labels(&runtime);
+    assert!(
+        shown.contains(
+            &"Waiting for compaction. It waits for Claude Code to finish compacting the \
+              conversation."
+                .to_owned()
+        ),
+        "{shown:?}"
     );
-    drop(element);
 
     Arc::make_mut(&mut runtime.snapshot).send_now = Some(chat::SendNow::Delivering);
     runtime.disconnected = true;
@@ -15360,6 +15309,310 @@ fn a_disabled_send_now_says_why_on_hover() {
         runtime.queue_title(1),
         "Queued · 1 · goes in at Claude Code's next step"
     );
+}
+
+/// What the queue draws at `width`: its height, and the names of what it
+/// shows and offers.
+fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime.queue_view(false, width).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));
+    let accessible = element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let names = a11y_nodes(&accessible)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    (node.size().height, names)
+}
+
+/// One waiting message is one line with no heading over it: when it goes,
+/// the message, and what can be done with it, at every width. Copying it is
+/// in its menu, and a control only where the row holds no other to press.
+#[test]
+fn a_single_queued_message_is_one_line() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Check the build\n".repeat(30));
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    // Folding hides nothing while there is nothing to fold.
+    runtime.queue_collapsed = true;
+    for width in [320.0, 900.0] {
+        let (height, names) = queue_shown(&runtime, width);
+        assert!(
+            height <= design::ROW_HEIGHT + 2.0 * step::GAP_XS + design::BORDER_WIDTH,
+            "{height} at {width}"
+        );
+        for expected in [
+            "Next turn. Sent when this turn ends",
+            "Take back to edit",
+            "Remove from the queue",
+            "Send the queued message now",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} at {width} in {names:?}"
+            );
+        }
+        for absent in ["Hide the queue", "Show the queue", "Copy queued message"] {
+            assert!(!names.iter().any(|name| name == absent), "{names:?}");
+        }
+    }
+    Arc::make_mut(&mut runtime.snapshot).queued_messages[0].delivery =
+        chat::QueueDelivery::WithAgent;
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(
+        names.iter().any(|name| name == "Copy queued message"),
+        "the keyboard still reaches a sent message's copy: {names:?}"
+    );
+}
+
+/// Rows are numbered only while every message goes the same way, so a number
+/// is always a place in the order they go.
+#[test]
+fn queued_messages_are_numbered_only_in_the_order_they_go() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.busy = true;
+    snapshot.queued_messages = ["First", "Second"]
+        .map(|text| {
+            let mut message = chat::QueuedMessage::new(text.into(), text.into());
+            message.delivery = chat::QueueDelivery::NextTurn;
+            message
+        })
+        .into();
+    let size = iced::Size::new(900.0, 400.0);
+    let numbered = |runtime: &Runtime| {
+        let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+        ["1", "2"].map(|place| shown.iter().any(|text| text == place))
+    };
+    assert_eq!(numbered(&runtime), [true, true]);
+    let says_when = |runtime: &Runtime| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        names.iter().any(|name| name.contains("Next turn"))
+    };
+    assert!(says_when(&runtime));
+    Arc::make_mut(&mut runtime.snapshot).send_now = Some(chat::SendNow::Requested);
+    assert!(
+        !says_when(&runtime),
+        "the heading says they are being sent now"
+    );
+    Arc::make_mut(&mut runtime.snapshot).send_now = None;
+    Arc::make_mut(&mut runtime.snapshot).queued_messages[1].delivery =
+        chat::QueueDelivery::NextStep;
+    assert_eq!(numbered(&runtime), [false, false]);
+    let (_, names) = queue_shown(&runtime, 900.0);
+    for expected in ["Next turn. ", "Next step. "] {
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected} in {names:?}"
+        );
+    }
+}
+
+/// A row's open menu follows its own message: when the agent takes the one
+/// it was opened on, the menu goes with it rather than turning into the
+/// menu of the message that moves up.
+#[test]
+fn a_queued_messages_menu_closes_when_the_message_goes() {
+    use iced::mouse;
+    use iced::runtime::user_interface::{Cache, UserInterface};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.queued_messages = ["First", "Second", "Third"]
+        .map(|text| {
+            let mut message = chat::QueuedMessage::new(text.into(), text.into());
+            message.delivery = chat::QueueDelivery::NextTurn;
+            message
+        })
+        .into();
+    let row = iced::Point::new(200.0, step::GAP_XS + design::ROW_HEIGHT * 1.5);
+    // What pressing every place the menu could put an entry does.
+    let pressed = |runtime: &mut Runtime, first_goes: bool| -> Vec<String> {
+        let all = runtime.snapshot.queued_messages.clone();
+        let mut removed = Vec::new();
+        for down in (0..200).step_by(12) {
+            Arc::make_mut(&mut runtime.snapshot).queued_messages = all.clone();
+            let mut renderer = crate::app::tests::headless_renderer();
+            let mut cache = Cache::new();
+            let mut messages: Vec<Message> = Vec::new();
+            let mut frame = |runtime: &Runtime, events: &[iced::Event], at: iced::Point| {
+                let mut ui = UserInterface::build(
+                    runtime.queue_view(false, 900.0).unwrap(),
+                    iced::Size::new(900.0, 600.0),
+                    std::mem::take(&mut cache),
+                    &mut renderer,
+                );
+                let _ = ui.update(
+                    events,
+                    mouse::Cursor::Available(at),
+                    &mut renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut messages,
+                );
+                cache = ui.into_cache();
+            };
+            let button = |button, down: bool| {
+                iced::Event::Mouse(if down {
+                    mouse::Event::ButtonPressed(button)
+                } else {
+                    mouse::Event::ButtonReleased(button)
+                })
+            };
+            frame(runtime, &[], row);
+            frame(
+                runtime,
+                &[
+                    button(mouse::Button::Right, true),
+                    button(mouse::Button::Right, false),
+                ],
+                row,
+            );
+            frame(
+                runtime,
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                ))],
+                row,
+            );
+            if first_goes {
+                Arc::make_mut(&mut runtime.snapshot)
+                    .queued_messages
+                    .remove(0);
+            }
+            let entry = row + iced::Vector::new(60.0, down as f32);
+            frame(runtime, &[], entry);
+            frame(runtime, &[button(mouse::Button::Left, true)], entry);
+            frame(runtime, &[button(mouse::Button::Left, false)], entry);
+            removed.extend(messages.into_iter().filter_map(|message| match message {
+                Message::ChatUi(Action::RemoveQueued(_, QueueEntry::Provider(id))) => Some(id),
+                _ => None,
+            }));
+        }
+        Arc::make_mut(&mut runtime.snapshot).queued_messages = all;
+        removed
+    };
+    let removed = pressed(&mut runtime, false);
+    assert!(
+        !removed.is_empty() && removed.iter().all(|id| id == "First"),
+        "the menu removes the message it was opened on: {removed:?}"
+    );
+    assert_eq!(pressed(&mut runtime, true), Vec::<String>::new());
+}
+
+/// A message already with the agent is ahead of the ones that wait, which
+/// still say when the first of them goes and count from it.
+#[test]
+fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.queued_messages = [
+        chat::QueueDelivery::WithAgent,
+        chat::QueueDelivery::NextTurn,
+        chat::QueueDelivery::NextTurn,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, delivery)| {
+        let mut message = chat::QueuedMessage::new(index.to_string(), format!("Message {index}"));
+        message.delivery = delivery;
+        message
+    })
+    .collect();
+    let (_, names) = queue_shown(&runtime, 900.0);
+    for expected in ["Sent. With the agent", "1. Next turn. ", "2. Sent when"] {
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected} in {names:?}"
+        );
+    }
+    // Folded, it shows the first that waits, not the one already gone.
+    runtime.queue_collapsed = true;
+    let size = iced::Size::new(900.0, 400.0);
+    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
+}
+
+/// Follow-ups held for an update say so on their rows too, never that they
+/// go with the turn.
+#[test]
+fn messages_held_for_an_update_do_not_promise_the_next_turn() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.update_holds = true;
+    for count in 1..=2 {
+        runtime.followups.push(super::super::Followup::new(
+            count,
+            format!("Message {count}"),
+            Vec::new(),
+            None,
+        ));
+        let (_, names) = queue_shown(&runtime, 900.0);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("Sent once the update is installed")),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|name| name.contains("turn")), "{names:?}");
+    }
+    // What the provider holds goes with its turn, whatever the update does.
+    runtime.followups.clear();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.queued_messages = ["a", "b"]
+        .map(|id| {
+            let mut message = chat::QueuedMessage::new(id.into(), id.into());
+            message.delivery = chat::QueueDelivery::NextTurn;
+            message
+        })
+        .into();
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(
+        names.iter().any(|name| name.starts_with("1. Next turn. ")),
+        "{names:?}"
+    );
+}
+
+/// Folded, a message of files alone is named by them.
+#[test]
+fn a_folded_queue_names_a_message_of_files_alone() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.queue_collapsed = true;
+    for (id, text, path) in [(0, "", "/work/notes.txt"), (1, "Later", "/work/b.txt")] {
+        runtime.followups.push(super::super::Followup::new(
+            id,
+            text.into(),
+            vec![Attachment::file(path)],
+            None,
+        ));
+    }
+    let size = iced::Size::new(900.0, 400.0);
+    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    assert!(shown.iter().any(|text| text == "notes.txt"), "{shown:?}");
+}
+
+/// A long message's hover says where it stops short, and a message that fits
+/// is said whole.
+#[test]
+fn a_queued_messages_hover_marks_what_it_leaves_out() {
+    assert_eq!(super::queue_hover(" Check the build\n"), "Check the build");
+    let long = "λ".repeat(4096);
+    let shown = super::queue_hover(&long);
+    assert!(shown.ends_with('…') && shown.len() <= super::QUEUE_HOVER_BYTES + '…'.len_utf8());
+    let tall = "- item\n".repeat(80);
+    let shown = super::queue_hover(&tall);
+    assert!(shown.ends_with('…') && shown.lines().count() == super::QUEUE_HOVER_LINES);
 }
 
 #[test]
@@ -15455,7 +15708,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.send_now_count(), 2);
     assert!(runtime.can_send_now());
     assert_eq!(runtime.queue_title(2), "Queued · 2 · waiting for you");
-    assert!(runtime.queue_view(false).is_some());
+    assert!(runtime.queue_view(false, 900.0).is_some());
     // Without a turn running Send now needs no say-so to steer.
     Arc::make_mut(&mut runtime.snapshot)
         .capabilities
@@ -15470,13 +15723,17 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     runtime.disconnected = true;
     assert!(!runtime.can_send_now());
     runtime.disconnected = false;
-    // While the turn is being stopped it takes nothing: Send now stays,
-    // disabled, saying why, and what is written waits for the stop.
+    // While the turn is being stopped it takes nothing: the queue says why
+    // in place of Send now, and what is written waits for the stop.
     Arc::make_mut(&mut runtime.snapshot).capabilities.steer = true;
     assert_eq!(runtime.submit_modes()[0], PromptMode::Steer);
     Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
     assert!(!runtime.can_send_now());
-    assert!(runtime.send_now_control(false).is_some());
+    assert!(runtime.send_now_control(false, 2, 900.0).is_none());
+    assert_eq!(
+        runtime.send_now_waits().as_deref(),
+        Some("Claude Code is stopping this turn; send them once it has stopped.")
+    );
     assert_eq!(
         runtime.queue_title(1),
         "Queued · 1 · waiting for the turn to stop"
@@ -15492,7 +15749,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     // The control fits beside the heading at narrow and wide widths.
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 960.0] {
-        let mut element = runtime.queue_view(false).unwrap();
+        let mut element = runtime.queue_view(false, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
