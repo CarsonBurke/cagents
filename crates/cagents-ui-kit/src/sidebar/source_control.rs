@@ -833,6 +833,8 @@ pub enum MutationOperation {
     Discard,
     Commit,
     Push,
+    Fetch,
+    Pull,
     Abort(Option<crate::repository::OperationKind>),
     Continue(Option<crate::repository::OperationKind>),
     Skip,
@@ -847,6 +849,8 @@ impl MutationOperation {
             Self::Discard => "Discard",
             Self::Commit => "Commit",
             Self::Push => "Push",
+            Self::Fetch => "Fetch",
+            Self::Pull => "Pull",
             Self::Abort(_) => "Abort",
             Self::Continue(_) => "Continue",
             Self::Skip => "Skip",
@@ -945,6 +949,8 @@ pub struct MutationReport {
     /// Git turned the request down, perhaps because of only one of the paths
     /// it named.
     pub refused: bool,
+    /// The remote refused a push for commits the branch doesn't have.
+    behind: bool,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
 }
@@ -955,6 +961,8 @@ struct Cause {
     output: Option<String>,
     /// See [`MutationReport::git_exited`].
     git_exited: bool,
+    /// See [`MutationReport::behind`].
+    behind: bool,
 }
 
 /// How many lines, or failures, a summary gives before the rest are left to
@@ -967,6 +975,7 @@ impl Cause {
             summary: reason,
             output: None,
             git_exited: false,
+            behind: false,
         }
     }
 
@@ -998,6 +1007,7 @@ impl Cause {
                     .join("\n"),
             ),
             git_exited: false,
+            behind: false,
         }
     }
 
@@ -1017,8 +1027,14 @@ impl Cause {
             _ => return Self::said(failure.to_string()),
         }
         let lead = summary.len();
-        if let Some(refusal) = push_refusal(&lines) {
-            summary.push(refusal);
+        let refusal = push_refusal(&lines);
+        let behind = refusal == Some(PushRefusal::Behind);
+        match refusal {
+            Some(PushRefusal::Behind) => summary.push(
+                "The remote branch has commits this one doesn’t. Merge or rebase onto them, then push again.",
+            ),
+            Some(PushRefusal::Other(reason)) => summary.push(reason),
+            None => {}
         }
         let telling = lines
             .iter()
@@ -1047,24 +1063,33 @@ impl Cause {
             summary: summary.join("\n"),
             output: (lines.len() > shown || telling.len() != lines.len()).then(|| lines.join("\n")),
             git_exited,
+            behind,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushRefusal<'a> {
+    /// The remote branch has commits the pushed one doesn't.
+    Behind,
+    /// Anything else, as Git put it.
+    Other(&'a str),
+}
+
 /// Why the remote turned a push down, from the line `git push --porcelain`
 /// prints for the ref: `!`, the refspec, then `[rejected] (fetch first)`.
-fn push_refusal(lines: &[String]) -> Option<&str> {
+fn push_refusal(lines: &[String]) -> Option<PushRefusal<'_>> {
     let summary = lines
         .iter()
         .filter(|line| line.starts_with("! ") && line.contains(":refs/"))
         .find_map(|line| line.find("[re").map(|at| &line[at..]))?;
-    if summary.ends_with("(fetch first)") || summary.ends_with("(non-fast-forward)") {
-        Some(
-            "The remote branch has commits this one doesn’t. Merge or rebase onto them, then push again.",
-        )
-    } else {
-        Some(summary)
-    }
+    Some(
+        if summary.ends_with("(fetch first)") || summary.ends_with("(non-fast-forward)") {
+            PushRefusal::Behind
+        } else {
+            PushRefusal::Other(summary)
+        },
+    )
 }
 
 impl MutationReport {
@@ -1077,6 +1102,7 @@ impl MutationReport {
             output: cause.output,
             git_exited: cause.git_exited,
             refused: false,
+            behind: cause.behind,
             conflict_markers: false,
         }
     }
@@ -1136,6 +1162,7 @@ impl MutationReport {
             headline: self.headline_for(None),
             cause: self.cause.trim().to_owned(),
             output: self.output.clone(),
+            behind: self.behind,
         }
     }
 
@@ -1174,6 +1201,8 @@ impl MutationReport {
                     MutationOperation::Discard => format!("Couldn't discard changes{in_loc}."),
                     MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
                     MutationOperation::Push => format!("Couldn't push{in_loc}."),
+                    MutationOperation::Fetch => format!("Couldn't fetch{in_loc}."),
+                    MutationOperation::Pull => format!("Couldn't pull{in_loc}."),
                     MutationOperation::Abort(kind) => {
                         format!("Couldn't abort the {}{in_loc}.", operation_noun(kind))
                     }
@@ -1262,6 +1291,9 @@ impl MutationReport {
                         MutationOperation::Skip => {
                             format!("Skipped a step{in_loc}, then stopped.")
                         }
+                        MutationOperation::Pull => {
+                            format!("Pulled{in_loc}, but joining the branches stopped partway.")
+                        }
                         _ => format!("Only part of the operation finished{in_loc}."),
                     }
                 }
@@ -1292,6 +1324,10 @@ impl MutationReport {
                 ),
                 MutationOperation::Commit => format!(
                     "Commit{in_loc} may or may not have been created. Checking what Git holds now."
+                ),
+                MutationOperation::Fetch | MutationOperation::Pull => format!(
+                    "{}{in_loc} may or may not have finished. Checking what Git holds now.",
+                    self.operation.noun()
                 ),
                 MutationOperation::Stage => format!(
                     "Staging{in_loc} may or may not have finished. Checking what Git holds now."

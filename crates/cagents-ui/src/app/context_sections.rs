@@ -1607,6 +1607,7 @@ impl Cagents {
                 panel
                     .copy_branch
                     .into_iter()
+                    .chain(panel.download)
                     .chain(panel.upload)
                     .map(move |control| control.map(map_action)),
             );

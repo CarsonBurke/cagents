@@ -133,6 +133,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::AmendedMessageRead { .. }
         | SidebarAction::Commit { .. }
         | SidebarAction::Push { .. }
+        | SidebarAction::Fetch { .. }
+        | SidebarAction::TogglePullChoice { .. }
+        | SidebarAction::Pull { .. }
         | SidebarAction::CancelMutation { .. }
         | SidebarAction::ToggleGitOutput { .. }
         | SidebarAction::CopyGitOutput { .. }

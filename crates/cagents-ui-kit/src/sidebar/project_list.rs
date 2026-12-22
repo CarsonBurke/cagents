@@ -770,6 +770,11 @@ pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
     publish_branch_focus_id_for(PanelScope::Standalone, key)
 }
 
+/// The control that takes the keyboard when the panel asks how to pull.
+pub fn pull_choice_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.pull.rebase", key.worktree_id)
+}
+
 pub fn publish_branch_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.publish.branch", key.worktree_id)
 }

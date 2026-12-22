@@ -10,7 +10,7 @@ use cagents::{
     },
     settings::{self, AppSettings, AppTheme},
 };
-use cagents_source_control::{HistoryMutations, Index};
+use cagents_source_control::{HistoryMutations, Index, upstream};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     design,

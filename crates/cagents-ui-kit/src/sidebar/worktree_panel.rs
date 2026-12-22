@@ -419,6 +419,8 @@ pub(super) struct HeaderParts<'a> {
     pub(super) tooltip: &'a str,
     /// Push or publish, which leads the controls where the header draws it.
     pub(super) upload: Option<Element<'a, SidebarAction>>,
+    /// Pull, or Fetch when nothing is known to pull.
+    pub(super) download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
     pub(super) copy_branch: Option<Element<'a, SidebarAction>>,
     pub(super) controls: Vec<Element<'a, SidebarAction>>,
@@ -492,10 +494,14 @@ fn source_control_header_parts_scoped<'a>(
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
     // requests have no place for the publish form it may open.
-    let upload = (matches!(view, PanelView::Git(_))
-        && matches!(source.data_state, SidebarDataState::Ready))
-    .then(|| upload_control_scoped(source, modal_open, dense, scope))
-    .flatten();
+    let remote = matches!(view, PanelView::Git(_))
+        && matches!(source.data_state, SidebarDataState::Ready);
+    let upload = remote
+        .then(|| upload_control_scoped(source, modal_open, dense, scope))
+        .flatten();
+    let download = remote
+        .then(|| download_control(state, source, modal_open, dense, scope))
+        .flatten();
     let copy_branch = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
@@ -567,6 +573,7 @@ fn source_control_header_parts_scoped<'a>(
         title,
         tooltip,
         upload,
+        download,
         copy_branch,
         controls,
     }
@@ -623,8 +630,9 @@ pub(super) fn source_control_header<'a>(
     .into_iter()
     .flatten();
     for control in parts
-        .upload
+        .download
         .into_iter()
+        .chain(parts.upload)
         .chain(parts.copy_branch)
         .chain(creates)
         .chain(parts.controls)
@@ -699,12 +707,18 @@ fn source_control_notices<'a>(
     modal_open: bool,
     scope: PanelScope,
 ) -> cosmic::iced::widget::Column<'a, SidebarAction, cosmic::Theme, cosmic::Renderer> {
-    widget::column::with_capacity(3)
+    let refused = source.error.as_ref().is_some_and(|problem| problem.behind);
+    widget::column::with_capacity(4)
         .spacing(space::XS)
         .push(slot(running_mutation(source, modal_open, scope)))
         .push(slot(source.error.as_ref().map(|problem| {
             mutation_problem(state, source, problem, modal_open, scope)
         })))
+        .push(slot(
+            (refused || state.asks_how_to_pull(&source.key))
+                .then(|| pull_choice(source, refused, modal_open, scope))
+                .flatten(),
+        ))
 }
 
 /// The running mutation and its Cancel, once it has kept the user waiting.
@@ -737,6 +751,8 @@ fn running_mutation<'a>(
                     .name(match kind {
                         MutationKind::Push => "Cancel the push",
                         MutationKind::Commit => "Cancel the commit",
+                        MutationKind::Fetch => "Cancel the fetch",
+                        MutationKind::Pull => "Cancel the pull",
                         _ => "Cancel the Git operation",
                     })
                     .id(scope.entity("panel.mutation.cancel", key.worktree_id))
@@ -871,6 +887,7 @@ fn panel_parts<'a>(
     let key = &source.key;
     let mut notices = source_control_notices(state, source, modal_open, scope);
     let has_notices = source.error.is_some()
+        || state.asks_how_to_pull(&source.key)
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
         || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {
@@ -1040,6 +1057,8 @@ pub struct InspectorPanel<'a> {
     /// Push or publish, which leads the header's controls unless a summary
     /// beside them offers the branch's next step itself.
     pub upload: Option<Element<'a, SidebarAction>>,
+    /// Pull, or Fetch when nothing is known to pull, which comes before it.
+    pub download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
     pub copy_branch: Option<Element<'a, SidebarAction>>,
     /// The controls that arrange the body, which end the header's row: the
@@ -1184,6 +1203,7 @@ fn inspector_panel<'a>(
                 "Loading worktree…"
             }),
             upload: None,
+            download: None,
             copy_branch: None,
             controls: Vec::new(),
             notices: None,
@@ -1225,6 +1245,7 @@ fn inspector_panel<'a>(
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
         busy: header.activity,
         upload: header.upload,
+        download: header.download,
         copy_branch: header.copy_branch,
         controls: header.controls,
         notices,
@@ -3229,6 +3250,154 @@ fn upload_control_scoped<'a>(
         // `unpushable_reason` has already said why there is no push.
         None => None,
     }
+}
+
+/// Pull when the last fetch found commits to pull, else Fetch, which finds
+/// them. `None` for a branch with no upstream to pull from.
+fn download_control<'a>(
+    state: &SidebarState,
+    source: &'a SourceControlModel,
+    modal_open: bool,
+    dense: bool,
+    scope: PanelScope,
+) -> Option<Element<'a, SidebarAction>> {
+    let key = &source.key;
+    let branch = source.branch.as_ref().filter(|_| !source.detached)?;
+    let target = source.upstream.as_ref()?;
+    let remote = || target.remote().to_owned();
+    let idle = !modal_open && !source.busy();
+    let (icon, label, action) = match source.tracking {
+        TrackingState::Compared { ahead, behind, .. } if behind > 0 => {
+            let label = format!(
+                "Pull {} from {}",
+                digest::commits(behind),
+                digest::destination(target)
+            );
+            if ahead > 0 {
+                (
+                    Icon::Download,
+                    format!("{label}…"),
+                    SidebarAction::TogglePullChoice { key: key.clone() },
+                )
+            } else {
+                (
+                    Icon::Download,
+                    label,
+                    SidebarAction::Pull {
+                        key: key.clone(),
+                        branch: branch.clone(),
+                        remote: remote(),
+                        how: PullHow::FastForward,
+                    },
+                )
+            }
+        }
+        _ => (
+            Icon::Refresh,
+            format!("Fetch from {}", target.remote()),
+            SidebarAction::Fetch {
+                key: key.clone(),
+                remote: remote(),
+            },
+        ),
+    };
+    let pulls = icon == Icon::Download;
+    let mut control = crate::ui_controls::icon_button(icon, label)
+        .selected(pulls && state.asks_how_to_pull(key))
+        .id(scope.entity("panel.pull", key.worktree_id));
+    if dense {
+        control = control.dense();
+    }
+    Some(
+        match source.operation.as_ref().filter(|_| pulls) {
+            Some(operation) => control.disabled_reason(format!(
+                "Finish or abort the {} first",
+                operation.kind.noun()
+            )),
+            None => control.on_press_maybe(idle.then_some(action)),
+        }
+        .into(),
+    )
+}
+
+/// How to join a branch and its upstream when each has commits the other
+/// doesn't. Beneath a push the remote `refused`, whose reason already says
+/// so, only the choice is drawn, and it goes with the reason.
+fn pull_choice<'a>(
+    source: &'a SourceControlModel,
+    refused: bool,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Option<Element<'a, SidebarAction>> {
+    let key = &source.key;
+    let branch = source.branch.as_ref().filter(|_| !source.detached)?;
+    let target = source.upstream.as_ref()?;
+    if source.operation.is_some() {
+        return None;
+    }
+    let destination = digest::destination(target);
+    let standing = match source.tracking {
+        _ if refused => None,
+        TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0 => Some(format!(
+            "{} has {} that {destination} doesn’t, and is missing {}.",
+            branch.as_str(),
+            digest::commits(ahead),
+            digest::commits(behind),
+        )),
+        // It was answered some other way, as by an agent.
+        _ => return None,
+    };
+    let choice = |id: Id, label: &'static str, tip: String, how: PullHow| {
+        crate::interaction::tooltip(
+            crate::ui_controls::button::secondary(label)
+                .compact()
+                .name(tip.clone())
+                .id(id)
+                .on_press_maybe(gated(
+                    SidebarAction::Pull {
+                        key: key.clone(),
+                        branch: branch.clone(),
+                        remote: target.remote().to_owned(),
+                        how,
+                    },
+                    modal_open || source.busy(),
+                )),
+            tip,
+        )
+    };
+    let choices = widget::row::with_capacity(4)
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .push(choice(
+            pull_choice_focus_id(scope, key),
+            "Rebase",
+            format!("Put this branch’s commits on top of {destination}"),
+            PullHow::Rebase,
+        ))
+        .push(choice(
+            scope.entity("panel.pull.merge", key.worktree_id),
+            "Merge",
+            format!("Merge {destination} into this branch"),
+            PullHow::Merge,
+        ))
+        .push_maybe((!refused).then(|| widget::Space::new().width(Length::Fill)))
+        .push_maybe((!refused).then(|| {
+            crate::ui_controls::button::quiet("Cancel")
+                .compact()
+                .on_press_maybe(gated(
+                    SidebarAction::TogglePullChoice { key: key.clone() },
+                    modal_open,
+                ))
+        }));
+    Some(
+        widget::column::with_capacity(2)
+            .spacing(space::XS)
+            .push_maybe(standing.map(|standing| {
+                design::caption(standing).wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            }))
+            .push(choices)
+            .into(),
+    )
 }
 
 /// What the push control says it does, in the reader's terms: how many

@@ -18471,6 +18471,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             headline: "Couldn't commit.".into(),
             cause: "pre-commit hook failed: exit status 1".into(),
             output: None,
+            behind: false,
         })
     );
 

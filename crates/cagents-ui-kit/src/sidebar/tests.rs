@@ -6150,6 +6150,7 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
         headline: "Commit could not be created.".into(),
         cause: "format failed".into(),
         output: Some("license passed\nformat failed".into()),
+        behind: false,
     }));
     let (_, actions) = shows(&source, &state);
     let toggle = actions
@@ -6169,6 +6170,104 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
         names.iter().any(|name| name == "Hide Git output"),
         "{names:?}"
     );
+}
+
+/// The branch's pull: a fetch while nothing is known to pull, a fast-forward
+/// when the branch has nothing of its own, and otherwise a question.
+#[test]
+fn the_panel_fetches_pulls_or_asks_how_to() {
+    let renderer = headless_renderer();
+    let mut state = panel_state(&panel_model());
+    let standing = |ahead, behind| {
+        let mut snapshot = snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead,
+            behind,
+        };
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let shows = |source: &SourceControlModel, state: &SidebarState| {
+        let mut model = panel_model();
+        model.source_control = Some(source.clone());
+        (
+            accessible_names(&renderer, git_panel(&model, state, 380.0, false)),
+            frame_enter_presses(&renderer, git_panel(&model, state, 380.0, false)),
+        )
+    };
+    let pulls = |actions: &[SidebarAction]| {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                SidebarAction::Pull { how, remote, .. } => {
+                    assert_eq!(remote, "origin");
+                    Some(*how)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let says = |names: &[String], wanted: &str| names.iter().any(|name| name == wanted);
+
+    for (ahead, behind) in [(0, 0), (2, 0)] {
+        let (names, actions) = shows(&standing(ahead, behind), &state);
+        assert!(says(&names, "Fetch from origin"), "{names:?}");
+        assert!(actions.iter().any(
+            |action| matches!(action, SidebarAction::Fetch { remote, .. } if remote == "origin")
+        ));
+        assert_eq!(pulls(&actions), []);
+    }
+
+    let (names, actions) = shows(&standing(0, 3), &state);
+    assert!(says(&names, "Pull 3 commits from origin/main"), "{names:?}");
+    assert_eq!(pulls(&actions), [PullHow::FastForward]);
+
+    let diverged = standing(2, 1);
+    let (names, actions) = shows(&diverged, &state);
+    assert!(says(&names, "Pull 1 commit from origin/main…"), "{names:?}");
+    assert_eq!(pulls(&actions), [], "it asks first");
+    let ask = actions
+        .iter()
+        .find(|action| matches!(action, SidebarAction::TogglePullChoice { .. }))
+        .expect("the question is one press away");
+    state.apply(ask);
+    let (_, actions) = shows(&diverged, &state);
+    assert_eq!(pulls(&actions), [PullHow::Rebase, PullHow::Merge]);
+    let mut busy = diverged.clone();
+    busy.set_mutation(Some(MutationKind::Stage));
+    assert_eq!(pulls(&shows(&busy, &state).1), []);
+    // Someone else joined them meanwhile, so nothing is left to ask.
+    assert_eq!(pulls(&shows(&standing(3, 0), &state).1), []);
+
+    let pull = actions
+        .iter()
+        .find(|action| matches!(action, SidebarAction::Pull { .. }))
+        .unwrap();
+    state.apply(pull);
+    assert!(!state.asks_how_to_pull(&diverged.key), "it was answered");
+}
+
+/// A refused push leaves the last fetch's counts as they were, so the ways
+/// on are offered beside the refusal rather than only once one is known.
+#[test]
+fn a_push_refused_for_missing_commits_offers_to_pull_them() {
+    let renderer = headless_renderer();
+    let state = panel_state(&panel_model());
+    let offered = |behind| {
+        let mut model = panel_model();
+        model.source_control.as_mut().unwrap().error = Some(MutationProblem {
+            headline: "Couldn't push.".into(),
+            cause: String::new(),
+            output: None,
+            behind,
+        });
+        frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
+            .into_iter()
+            .filter(|action| matches!(action, SidebarAction::Pull { .. }))
+            .count()
+    };
+    assert_eq!(offered(true), 2);
+    assert_eq!(offered(false), 0, "a hook's refusal is not solved by it");
 }
 
 #[test]
@@ -17852,6 +17951,7 @@ fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
         headline: "Push was rejected".into(),
         cause: String::new(),
         output: None,
+        behind: false,
     });
     let state = panel_state(&model);
     let names = |panel: InspectorPanel<'_>| {

@@ -296,7 +296,7 @@ impl ChangesDigest {
     }
 }
 
-fn commits(count: u64) -> String {
+pub(super) fn commits(count: u64) -> String {
     match count {
         1 => "1 commit".to_owned(),
         count => format!("{} commits", grouped_count(count)),

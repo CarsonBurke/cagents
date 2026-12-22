@@ -9,7 +9,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
-mod upstream;
+pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
 use cagents::process;
