@@ -188,6 +188,12 @@ folds them.
 the pull requests, branches and edited directories the table names, with
 their relations.
 
+Add `--survey` for a chat that names many of other people's pull requests at
+once: the turn answers with a table of 20, some among the fifty newest, which
+the window lists itself, and some older, which link by number alone until
+the inspector's list names them. Every one should become a link, with the
+inspector open or closed.
+
 An Antigravity or Muse chat can replay the same turn. Start the session with
 `--acp`, run the script, then send the chat a prompt that contains the word
 `work`. The offline ACP agent reports each step the way Antigravity does: a
