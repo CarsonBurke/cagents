@@ -32,8 +32,8 @@ use crate::{
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, HISTORY_PAGE_SIZE, HeadState,
-        InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget, RemoteRecord, RepoPath,
-        RepositoryId, RepositoryInfo, RepositorySnapshot, SnapshotDigest, StatusSnapshot,
+        InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget, RemoteRecord,
+        RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SnapshotDigest, StatusSnapshot,
         TrackingState, ValidatedBranchName, ValidatedRefName, WorktreeRecord, build_file_tree,
         build_file_tree_with_directories,
     },
@@ -102,9 +102,8 @@ pub use project_list::{
     files_filter_focus_id, files_filter_focus_id_for, files_scroll_id, files_scroll_id_for,
     focused_row, in_progress_focus_id, in_progress_holds_focus, is_primary_worktree,
     opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id,
-    resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
+    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
@@ -2712,10 +2711,7 @@ impl MutationKind {
     /// Whether stage and unstage clicks can wait behind it: it leaves the
     /// rows they were made on as they are.
     pub fn queues_index_changes(self) -> bool {
-        matches!(
-            self,
-            Self::Stage | Self::Unstage | Self::Push | Self::Fetch
-        )
+        matches!(self, Self::Stage | Self::Unstage | Self::Push | Self::Fetch)
     }
 
     /// Whether it runs the repository's hooks or waits on a remote, so that
@@ -2723,12 +2719,7 @@ impl MutationKind {
     pub fn runs_long(self) -> bool {
         matches!(
             self,
-            Self::Commit
-                | Self::Push
-                | Self::Fetch
-                | Self::Pull
-                | Self::Continue
-                | Self::Skip
+            Self::Commit | Self::Push | Self::Fetch | Self::Pull | Self::Continue | Self::Skip
         )
     }
 }

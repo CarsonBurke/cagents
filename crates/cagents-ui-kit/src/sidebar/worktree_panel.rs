@@ -494,8 +494,8 @@ fn source_control_header_parts_scoped<'a>(
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
     // requests have no place for the publish form it may open.
-    let remote = matches!(view, PanelView::Git(_))
-        && matches!(source.data_state, SidebarDataState::Ready);
+    let remote =
+        matches!(view, PanelView::Git(_)) && matches!(source.data_state, SidebarDataState::Ready);
     let upload = remote
         .then(|| upload_control_scoped(source, modal_open, dense, scope))
         .flatten();

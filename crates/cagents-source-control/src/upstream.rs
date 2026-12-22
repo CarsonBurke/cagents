@@ -93,10 +93,7 @@ pub fn pull<E: ProcessExecutor>(
     };
     // A cancelled pull still learns how far it got.
     let observation = &CancellationToken::new();
-    if repository
-        .operation_kind(worktree, observation)?
-        .is_some()
-    {
+    if repository.operation_kind(worktree, observation)?.is_some() {
         let conflicted = !cancellation.is_cancelled()
             && !repository
                 .run_checked(
@@ -117,8 +114,7 @@ pub fn pull<E: ProcessExecutor>(
     // A refusal leaves HEAD where it was. One cut off may have written
     // some files first.
     Ok(
-        if cancellation.is_cancelled()
-            || repository.resolve_head(worktree, observation)? != before
+        if cancellation.is_cancelled() || repository.resolve_head(worktree, observation)? != before
         {
             MutationOutcome::OutcomeUnknown { failure }
         } else {

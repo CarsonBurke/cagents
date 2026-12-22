@@ -1694,6 +1694,7 @@ mod report_tests {
             "error: failed to push some refs to 'https://example.invalid/a.git'\nhint: Updates were rejected\n",
         );
         assert!(behind.cause.starts_with("The remote branch has commits"));
+        assert!(behind.problem().behind);
         assert!(!behind.cause.contains('\n'), "{}", behind.cause);
         assert!(behind.output.unwrap().contains("hint: Updates"));
 
@@ -1711,6 +1712,7 @@ mod report_tests {
             "error: failed to push some refs to 'x'\n",
         );
         assert_eq!(hook.cause, "3 tests failed");
+        assert!(!hook.problem().behind);
     }
 
     #[test]
