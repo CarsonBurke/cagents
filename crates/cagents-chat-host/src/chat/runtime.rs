@@ -1133,8 +1133,9 @@ struct Actor {
 }
 
 /// How long an unfinished initialization may take to produce its first valid
-/// frame, which includes starting the process, how long it may then go
-/// without another, and how long frames can keep extending it.
+/// frame, how long it may then go without another, and how long frames can
+/// keep extending it. A provider on a pipe has to start within the first of
+/// these; one on a WebSocket is timed from the end of the handshake.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StartupBudget {
     pub(super) first_frame: Duration,

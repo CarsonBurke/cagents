@@ -6451,19 +6451,20 @@ fn claude_pipe_with_updates(
 }
 
 /// The real-pipe deadline tests' initialization deadlines. Only the quiet
-/// time after the fixture's first frame is short. A busy host can take
-/// seconds to start the fixture's interpreter, so its first frame keeps the
-/// production deadline. The arithmetic of the production budget is pinned by
-/// `startup_frames_extend_the_deadline_only_within_the_overall_limit`.
+/// time after the fixture's first frame is short, because a busy host can
+/// take seconds to start the fixture's interpreter. The first frame's
+/// deadline outlasts [`finish_initialization_pipe`], so a fixture whose
+/// frames stopped renewing the short one fails there instead of timing out
+/// later with the same error. The arithmetic of the production budget is
+/// pinned by `startup_frames_extend_the_deadline_only_within_the_overall_limit`.
 const QUICK_STARTUP: StartupBudget = StartupBudget {
-    first_frame: IO_TIMEOUT,
+    first_frame: STARTUP_LIMIT,
     renewal: Duration::from_secs(4),
     limit: STARTUP_LIMIT,
 };
 
 /// Wait for the fixture's initialization to end, however it ends. The
-/// error says which deadline or failure ended it, so how long it took is
-/// not part of any assertion.
+/// error says which deadline or failure ended it.
 fn finish_initialization_pipe(handle: &LocalHandle) -> Snapshot {
     let deadline = Instant::now() + IO_TIMEOUT + crate::test_timing::EVENTUALLY;
     while !handle.is_completed() && Instant::now() < deadline {
@@ -8711,7 +8712,11 @@ fn startup_frames_extend_the_deadline_only_within_the_overall_limit() {
     assert!(expired(Some(at(300)), at(301)));
     // The first frame has its own deadline, which a shorter renewal leaves
     // alone and which no longer applies once a frame arrives.
-    let quick = |last_frame, now| QUICK_STARTUP.expired(started, last_frame, now);
+    let budget = StartupBudget {
+        renewal: Duration::from_secs(4),
+        ..StartupBudget::PRODUCTION
+    };
+    let quick = |last_frame, now| budget.expired(started, last_frame, now);
     assert!(!quick(None, at(30)));
     assert!(quick(None, at(31)));
     assert!(!quick(Some(at(20)), at(24)));
