@@ -1808,6 +1808,9 @@ and path so the producer can supply a concrete supported image.
   newest one back to edit. Escape in the composer interrupts active
   work when no picker is open. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
+- Drop files anywhere on a chat, or choose them from the composer's **+** menu,
+  to attach them. In a device window, files from this computer are sent to the
+  device first. A folder can't be sent there, so the composer names it as left out.
 - Type `@` to search tracked files by name. Attachment chips show the file name,
   offer removal, and reveal the full path on hover. Up on the first line
   recalls earlier prompts, including restored conversation history, once

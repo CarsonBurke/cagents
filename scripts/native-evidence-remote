@@ -202,16 +202,17 @@ ssh_command_line="${ssh_command[*]}"
 supervisor=(/usr/bin/python3 -I "$tool_root/scripts/cargo-gate-command.py" --wrapper native-evidence-remote)
 client=(/usr/bin/python3 -I "$tool_root/scripts/offload_client.py")
 transfer_seconds=${CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS-180}
-command_seconds=${CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS-7200}
+command_seconds=${CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS:-7200}
 
 transfer() {
     "${client[@]}" local --supervise native-evidence-remote --drain-on-exit --timeout "$transfer_seconds" /dev/null "$@"
 }
 
+# SECONDS may be empty, for no limit.
 remote_command() {
     local seconds=$1
     shift
-    "${supervisor[@]}" --drain-on-exit --timeout "$seconds" /dev/null "${client[@]}" low "$@"
+    "${supervisor[@]}" --drain-on-exit ${seconds:+--timeout "$seconds"} /dev/null "${client[@]}" low "$@"
 }
 
 # Replay only transfers of the same data to the same destination, or reads
@@ -237,6 +238,9 @@ on_host() {
     local -a runner=(remote_command "$transfer_seconds")
     case $1 in
         --long) runner=(remote_command "$command_seconds"); shift ;;
+        # The gate there limits each build once it has a slot, and its wait
+        # for one is no reason to lose it.
+        --build) runner=(remote_command ""); shift ;;
         --transfer) runner=(transfer); shift ;;
     esac
     local script=$1
@@ -651,7 +655,7 @@ app_settings() {
 # revision or the integrated lane. Verify the source before taking executables
 # and check the build receipt before recording the revision locally.
 build_on_host() {
-    on_host --long "$locked_prelude
+    on_host --build "$locked_prelude
 $(compiler_settings)"'
         command=$1 side=$2 checkout=$3 expected=$4
         shift 4

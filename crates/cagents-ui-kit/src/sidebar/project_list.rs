@@ -4102,9 +4102,8 @@ pub fn opaque_row_fill(
 
 /// The commands a channel row offers on right-click.
 ///
-/// A channel is the only navigation row whose contents exist nowhere else, so
-/// deleting one is destructive and the entry says so with an ellipsis: the
-/// application answers it with a confirmation rather than a removal.
+/// Deleting a channel closes what it holds, so the entry ends in an ellipsis:
+/// the application asks first, unless the person chose not to be asked.
 fn channel_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     channel_id: ChannelId,

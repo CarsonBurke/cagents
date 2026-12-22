@@ -9,6 +9,8 @@ import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.QuickAnswer
+import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
@@ -496,6 +498,9 @@ class RemoteController(
     suspend fun loadEarlier(session: String) = call(Call.LoadEarlier(session))
     suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "") =
         call(Call.Answer(session, request, action, answers, note))
+
+    /** Gives [answer], one of [request]'s own, without watching [session]'s conversation. */
+    suspend fun answer(session: String, request: RequestSummary, answer: QuickAnswer) = call(answer.toCall(session, request))
 
     /** Refresh the read checkpoint without replacing the existing watch. */
     suspend fun refreshConversationForRead(session: String) {

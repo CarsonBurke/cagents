@@ -8,6 +8,7 @@
 - [Terminal pipeline](#terminal-pipeline)
 - [Terminal search](#terminal-search)
 - [Busy terminals and the update tail](#busy-terminals-and-the-update-tail)
+- [Many streaming chats](#many-streaming-chats)
 - [Workspace model edits](#workspace-model-edits)
 - [Native chat viewport](#native-chat-viewport)
 - [Idle retained actors](#idle-retained-actors)
@@ -749,6 +750,25 @@ overlap, but the hold didn't help on balance, and no hold ever happened at
 typing speed. A streaming window's events cost about 0.9 ms each, so such a
 burst needs more time than the UI thread has, however its events are
 ordered. The event loop handles a window's input in one go again (#7293).
+
+## Many streaming chats
+
+`tests/fixtures/streaming-chats-scene.sh` measures the window while eight
+agents answer at once, three of them side by side in one channel. No single
+step is slow then; the window falls behind through the number of small ones, so
+the scene reports how often frames are presented and what share of the UI
+thread is used, besides the longest steps. Its header has the commands. Each
+chat opens on a long finished history, then streams messages at a live
+provider's rate with commands between them, for about ten minutes. The scene
+watches the three, switches channels, watches one, scrolls a long transcript,
+reads back in it, and types into a composer, each for at least 20 seconds, with
+input that a script paces, so compare two sides at a similar host load.
+
+`streaming-chats-scene/summary.py` prints each step's figures from the UI log.
+The UI thread's CPU comes from `/proc/PID/task/PID/schedstat` and includes
+presentation, which the traced phases leave out: working spinners present about
+60 frames a second without redrawing a widget, so frames a second alone says
+little about how much is being rebuilt.
 
 ## Workspace model edits
 

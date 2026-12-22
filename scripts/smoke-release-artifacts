@@ -93,7 +93,9 @@ done
 smoke() {
     local artifact=$1 run=$2
     local home=/root
-    local identity=(--uid 0 --gid 0)
+    # Root there may map itself to an ordinary user of a nested namespace,
+    # which Chromium runs as.
+    local identity=(--uid 0 --gid 0 --cap-add CAP_SETFCAP)
     local user_mounts=()
     mkdir "$run/rootfs" "$run/scratch"
     cp -a --reflink=auto -- "$BASE_ROOT/." "$run/rootfs/"

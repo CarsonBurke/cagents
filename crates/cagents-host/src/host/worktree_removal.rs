@@ -31,8 +31,37 @@ const INSTALL_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a process found in the worktree gets to leave before it refuses
 /// the removal.
-#[cfg(target_os = "linux")]
 const OCCUPANT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long automations get to let go of the agents a deletion closed.
+const AUTOMATION_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`OCCUPANT_GRACE`] for a deletion that has just closed the worktree's
+/// sessions.
+const DELETION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often content is read again because a process passed through.
+const READ_ATTEMPTS: usize = 5;
+
+/// Repeats `read` until `quiet` finds no process right after it. Before each
+/// read, a process gets `grace` to leave; after it none does, since whatever
+/// it wrote was not read.
+fn read_undisturbed(
+    quiet: impl Fn(std::time::Duration) -> Result<(), String>,
+    grace: std::time::Duration,
+    mut read: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut disturbed = Ok(());
+    for _ in 0..READ_ATTEMPTS {
+        quiet(grace)?;
+        read()?;
+        disturbed = quiet(std::time::Duration::ZERO);
+        if disturbed.is_ok() {
+            break;
+        }
+    }
+    disturbed
+}
 
 pub(super) struct Scope {
     path: PathBuf,
@@ -155,6 +184,35 @@ impl Reservation {
                 .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.scope.identity)
     }
 
+    /// Refuses while a terminal opened elsewhere has moved into the worktree.
+    /// A deletion closes only what was opened there, so it checks this before
+    /// it closes anything.
+    pub(super) fn ensure_no_visitors(&self, host: &SharedHost) -> Result<(), String> {
+        let visitors = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .terminals
+                .values()
+                .filter(|record| !record.handle.is_completed())
+                .map(|record| {
+                    (
+                        record.execution_launch().working_directory.clone(),
+                        record.current_directory().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (opened, current) in visitors {
+            if self.contains(&current) && !self.contains(&opened) {
+                return Err(format!(
+                    "A terminal opened in {} is working in this worktree. Move it elsewhere or close it, then try again.",
+                    opened.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses while hosted work runs in the worktree, durable agent or
     /// automation work targets it, or an account operation is changing a
     /// credential directory inside it. Call outside HostState.
@@ -235,15 +293,13 @@ impl Reservation {
                 registry.active_automation_directories()?,
             )
         };
-        // A run waiting for an agent slot will start here; it isn't running.
-        let (waiting, started): (Vec<_>, Vec<_>) =
-            automations.into_iter().partition(|(_, waiting)| *waiting);
         let durable = agents
             .into_iter()
             .map(|directory| ("Agent work", directory))
             .chain(
-                started
+                automations
                     .into_iter()
+                    .filter(|(_, waiting)| !waiting)
                     .map(|(directory, _)| ("An automation", directory)),
             );
         for (owner, directory) in hosted.into_iter().chain(durable) {
@@ -251,17 +307,160 @@ impl Reservation {
                 return Err(format!("{owner} is running in this worktree"));
             }
         }
-        if waiting
+        self.ensure_unclaimed(host)
+    }
+
+    /// Refuses while something no session's closing ends will use the
+    /// worktree: an agent still to start there, an automation run with no
+    /// session there, or an account operation on a credential directory
+    /// inside it.
+    pub(super) fn ensure_unclaimed(&self, host: &SharedHost) -> Result<(), String> {
+        let registry = super::agent_execution::registry(host)?;
+        let (agents, automations) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            (registry.active_agents()?, registry.active_firings()?)
+        };
+        if agents
             .iter()
-            .any(|(directory, _)| self.contains(directory))
+            .any(|agent| agent.session.is_none() && self.contains(&agent.spec.target.directory))
         {
             return Err(
-                "An automation run waiting for an agent slot will start in this worktree; cancel it first"
+                "An agent is starting in this worktree. Close it, or wait for it to start, then try again."
                     .into(),
             );
         }
+        for (directory, firing) in automations {
+            if !self.contains(&directory) {
+                continue;
+            }
+            // A run waiting for an agent slot will start here; it isn't running.
+            if firing.as_ref().is_some_and(|run| run.awaits_agent_slot()) {
+                return Err(
+                    "An automation run waiting for an agent slot will start in this worktree; cancel it first"
+                        .into(),
+                );
+            }
+            let agent = firing.and_then(|run| run.agent);
+            if !agents
+                .iter()
+                .any(|open| Some(open.id) == agent && self.contains(&open.spec.target.directory))
+            {
+                return Err(
+                    "An automation run in this worktree hasn't finished. Finish or cancel it in Automations, then try again."
+                        .into(),
+                );
+            }
+        }
         super::account_lifecycle::ensure_paths(host, [self.scope.path.clone()])
             .map_err(|error| error.message)
+    }
+
+    /// Gives the automations whose agents a deletion just closed a while to
+    /// let go of the worktree. [`Self::ensure_unoccupied`] refuses what stays.
+    pub(super) fn await_automations(&self, host: &SharedHost) -> Result<(), String> {
+        let registry = super::agent_execution::registry(host)?;
+        let deadline = std::time::Instant::now() + AUTOMATION_RELEASE;
+        loop {
+            let firings = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_firings()?;
+            if !firings
+                .iter()
+                .any(|(directory, _)| self.contains(directory))
+                || std::time::Instant::now() >= deadline
+            {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Runs `read`, which reads what the worktree holds, again for as long as
+    /// a process is found there right after it: what that process wrote may
+    /// not have been read. One gone by then is not seen.
+    ///
+    /// For a deletion a person confirmed in a window: `windows` hold only the
+    /// directories they show open, which ends with the deletion. Sessions just
+    /// closed and a window's own Git reads get a while to leave.
+    pub(super) fn read_undisturbed_beside(
+        &self,
+        windows: &[crate::instance::VerifiedWindow],
+        read: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        read_undisturbed(
+            |grace| self.ensure_no_processes_beside(windows, grace),
+            DELETION_GRACE,
+            read,
+        )
+    }
+
+    /// [`Self::read_undisturbed_beside`] where no window may use the worktree
+    /// either.
+    pub(super) fn read_undisturbed(
+        &self,
+        read: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        read_undisturbed(
+            |grace| {
+                #[cfg(target_os = "linux")]
+                {
+                    self.ensure_no_processes_but(&[std::process::id()], grace)
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = grace;
+                    self.ensure_no_processes()
+                }
+            },
+            OCCUPANT_GRACE,
+            read,
+        )
+    }
+
+    fn ensure_no_processes_beside(
+        &self,
+        windows: &[crate::instance::VerifiedWindow],
+        grace: std::time::Duration,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            let own = windows
+                .iter()
+                .map(crate::instance::VerifiedWindow::pid)
+                .chain([std::process::id()])
+                .collect::<Vec<_>>();
+            self.ensure_no_processes_but(&own, grace)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (windows, grace);
+            self.ensure_no_device_processes()
+        }
+    }
+
+    /// [`Self::ensure_no_processes_beside`] before any session closes: what
+    /// the worktree's own sessions run may go with them, but not what an
+    /// editor, a shell or a session opened elsewhere runs there.
+    pub(super) fn ensure_no_outside_processes(
+        &self,
+        windows: &[crate::instance::VerifiedWindow],
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            let proc = Path::new("/proc");
+            let mut own = closing_processes(proc, std::process::id(), &self.scope.path)
+                .map_err(|error| format!("Cannot check processes using the worktree: {error}"))?;
+            own.extend(windows.iter().map(crate::instance::VerifiedWindow::pid));
+            self.ensure_no_processes_but(&own, DELETION_GRACE)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Its process table does not say what the sessions started, so
+            // only the check after they close can refuse.
+            let _ = windows;
+            Ok(())
+        }
     }
 
     /// Refuses while any process this user can inspect has its working
@@ -269,11 +468,22 @@ impl Reservation {
     /// This sees what the daemon does not host: shells, editors, build watchers.
     #[cfg(target_os = "linux")]
     pub(crate) fn ensure_no_processes(&self) -> Result<(), String> {
-        let scan = || occupant(Path::new("/proc"), &self.scope.path, std::process::id());
+        self.ensure_no_processes_but(&[std::process::id()], OCCUPANT_GRACE)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_no_processes_but(
+        &self,
+        own: &[u32],
+        grace: std::time::Duration,
+    ) -> Result<(), String> {
+        let scan = || occupant(Path::new("/proc"), &self.scope.path, own);
         let mut found = scan();
+        // From here, so a scan slower than the grace still gets another.
+        let deadline = std::time::Instant::now() + grace;
         // A short-lived Git child of the board's own scan is gone moments
         // later; what still uses the worktree after a pause is no passerby.
-        if matches!(found, Ok(Some(_))) {
+        while matches!(found, Ok(Some(_))) && std::time::Instant::now() < deadline {
             std::thread::sleep(OCCUPANT_GRACE);
             found = scan();
         }
@@ -442,11 +652,78 @@ pub(super) fn ensure_outside_directory(
     Ok(())
 }
 
-/// The first process under `proc` other than `own` with its working
+/// The daemon, its session hosts, those of an earlier daemon, and every
+/// process of a session one of them started that is in `scope`. A session is in
+/// the directory its first process is in, which no agent leaves. A shell that
+/// has left counts as elsewhere, so what it still runs in `scope` refuses the
+/// deletion.
+/// A host whose program is inside `scope` is a build under test, whose
+/// sessions no deletion here closes.
+#[cfg(any(target_os = "linux", test))]
+fn closing_processes(proc: &Path, daemon: u32, scope: &Path) -> io::Result<Vec<u32>> {
+    let mut parents = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(proc)? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // "<pid> (<name>) <state> <parent> …", where the name may hold anything.
+        let parent = std::fs::read_to_string(entry.path().join("stat"))
+            .ok()
+            .and_then(|stat| {
+                let (_, fields) = stat.rsplit_once(')')?;
+                fields.split_whitespace().nth(1)?.parse::<u32>().ok()
+            });
+        if let Some(parent) = parent {
+            parents.insert(pid, parent);
+        }
+    }
+    let link = |pid: u32, name| std::fs::read_link(proc.join(pid.to_string()).join(name));
+    let hosts = |pid: u32| {
+        pid == daemon
+            || link(pid, "exe").is_ok_and(|program| {
+                !program.starts_with(scope)
+                    && program
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("cagentsd"))
+            })
+    };
+    let roots = parents
+        .keys()
+        .copied()
+        .filter(|pid| hosts(*pid))
+        .collect::<BTreeSet<_>>();
+    let closing = |pid: u32| {
+        let mut session = None;
+        // The table is no snapshot, so a reused id could close a cycle.
+        for ancestor in
+            std::iter::successors(Some(pid), |pid| parents.get(pid).copied()).take(parents.len())
+        {
+            if roots.contains(&ancestor) {
+                return session.is_none_or(|session| {
+                    link(session, "cwd").is_ok_and(|directory| directory.starts_with(scope))
+                });
+            }
+            session = Some(ancestor);
+        }
+        false
+    };
+    Ok(parents
+        .keys()
+        .copied()
+        .filter(|pid| closing(*pid))
+        .collect())
+}
+
+/// The first process under `proc` besides `own` with its working
 /// directory, root, executable, open descriptor or mapped file inside `scope`.
 /// Processes that vanish, or that belong to another user, are skipped.
 #[cfg(any(target_os = "linux", test))]
-fn occupant(proc: &Path, scope: &Path, own: u32) -> io::Result<Option<(u32, String)>> {
+fn occupant(proc: &Path, scope: &Path, own: &[u32]) -> io::Result<Option<(u32, String)>> {
     let inside = |link: &Path| match std::fs::read_link(link) {
         Ok(target) => Ok(Path::new(
             target
@@ -467,7 +744,7 @@ fn occupant(proc: &Path, scope: &Path, own: u32) -> io::Result<Option<(u32, Stri
         else {
             continue;
         };
-        if pid == own {
+        if own.contains(&pid) {
             continue;
         }
         let process = entry.path();

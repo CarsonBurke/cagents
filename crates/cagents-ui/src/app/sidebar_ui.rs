@@ -637,7 +637,7 @@ impl Cagents {
                 self.retry_shared_checkout(&repository)
             }
             SidebarAction::RemoveUnavailableProject(repository) => {
-                self.ask_unavailable_project_removal(&repository, None)
+                self.remove_unavailable_project(&repository)
             }
             SidebarAction::CreatePullRequest {
                 project_id,
@@ -799,14 +799,12 @@ impl Cagents {
             | SidebarAction::CancelGitConfirmation => Task::none(),
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. } => {
-                if self.sidebar_state.pending_git_confirmation().is_some() {
-                    dialog_ui::Question::ConfirmGitCommand.focus(
-                        sidebar::git_confirmation_cancel_id(),
-                        sidebar::git_confirmation_confirm_id(),
-                    )
-                } else {
-                    Task::none()
-                }
+                self.sidebar_state
+                    .pending_git_confirmation()
+                    .map_or_else(Task::none, |pending| {
+                        iced::widget::operation::focus(pending.initial_focus())
+                            .map(cosmic::Action::App)
+                    })
             }
             SidebarAction::RequestDiscard { .. } => {
                 if self.sidebar_state.pending_discard().is_some() {

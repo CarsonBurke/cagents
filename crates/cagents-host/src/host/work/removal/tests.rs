@@ -372,6 +372,27 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
     assert_eq!(error, CHANGED);
     assert!(feature.exists());
 
+    // Reading again after a snapshot, and finding a change, keeps hold of the
+    // snapshot, so that the refusal can say where it is.
+    let request = worktree_content::Request {
+        path: feature.clone(),
+        targets: Vec::new(),
+        merged_head: None,
+    };
+    let cancellation = CancellationToken::new();
+    let reviewed = analysis::inspect(&request, &cancellation)
+        .unwrap()
+        .token
+        .unwrap();
+    let mut taken = None;
+    let mut confirm = || confirm_content(&request, &reviewed, true, &mut taken, &cancellation);
+    confirm().unwrap();
+    std::fs::write(feature.join("late"), "written since\n").unwrap();
+    assert!(matches!(confirm(), Err(ContentError::Changed)));
+    std::fs::remove_file(feature.join("late")).unwrap();
+    let taken = taken.expect("the snapshot was forgotten");
+    git(&feature, &["update-ref", "-d", &taken.refname]);
+
     // A process inside the worktree refuses the removal.
     let mut resident = Command::new("sleep")
         .arg("30")
