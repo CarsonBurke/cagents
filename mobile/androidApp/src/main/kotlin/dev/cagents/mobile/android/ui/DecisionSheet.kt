@@ -112,6 +112,7 @@ import dev.cagents.mobile.client.FieldValue
 import dev.cagents.mobile.client.Material
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
+import dev.cagents.mobile.client.namesRule
 import dev.cagents.mobile.client.type
 import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.Feature
