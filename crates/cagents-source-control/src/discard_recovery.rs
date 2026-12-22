@@ -1393,7 +1393,7 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let checkout = Root::open(fixture.path()).unwrap();
         let paths = (0..=MAX_FILES)
-            .map(|number| RepoPath::parse(&number.to_string()).unwrap())
+            .map(|number| RepoPath::parse(number.to_string()).unwrap())
             .collect::<Vec<_>>();
         let refused = encode_manifest(&checkout, &paths).unwrap_err().to_string();
         assert!(refused.contains("discard fewer files"), "{refused}");
