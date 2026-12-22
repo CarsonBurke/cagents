@@ -8,8 +8,8 @@ use cagents::{
     terminal::{
         ScrollSnapshot,
         ipc::{
-            ClientEnvelope, ClientRequest, ServerMessage, ServerResponse, TerminalScroll,
-            TerminalSnapshot, read_frame,
+            ClientEnvelope, ClientRequest, FrameError, ServerMessage, ServerResponse,
+            TerminalScroll, TerminalSnapshot, read_frame,
         },
     },
 };
@@ -17,7 +17,7 @@ use cagents::{
 use super::*;
 use crate::mobile_bridge::{
     Lines,
-    terminal::tests::{accept_watch, frame, next_line, proof},
+    terminal::tests::{FakeDaemon, accept_watch, frame, next_line, proof},
 };
 
 /// A terminal `HEIGHT` rows tall, as the daemon shows it to one client.
@@ -157,45 +157,59 @@ impl Phone {
     }
 }
 
-/// Serves each client that follows `session`, until it goes.
+/// Serves each client that follows `session`, until it goes, which it can do
+/// before it has read every answer.
 fn serve(listener: &UnixListener, session: TerminalId, terminal: &Mutex<Terminal>) {
     loop {
         let mut daemon = accept_watch(listener, proof(), session, ActivityState::Working);
         // Each client has a place of its own, at the bottom to begin with.
         terminal.lock().unwrap().top = None;
-        let redraw = |terminal: &Terminal| ServerMessage::Redraw {
-            terminal_id: session,
-            generation: terminal.generation,
-        };
-        daemon.send(None, redraw(&terminal.lock().unwrap()));
-        while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut daemon.stream) {
-            if matches!(request.request, ClientRequest::Scroll { .. }) {
-                let mut terminal = terminal.lock().unwrap();
-                if terminal.drops > 0 {
-                    terminal.drops -= 1;
-                    break;
-                }
-            }
-            match request.request {
-                ClientRequest::Snapshot { .. } => daemon.reply(
-                    request.request_id,
-                    ServerResponse::Snapshot {
+        let _ = serve_client(&mut daemon, session, terminal);
+    }
+}
+
+/// Answers one client until it goes, or the daemon does.
+fn serve_client(
+    daemon: &mut FakeDaemon,
+    session: TerminalId,
+    terminal: &Mutex<Terminal>,
+) -> Result<(), FrameError> {
+    let redraw = |terminal: &Terminal| ServerMessage::Redraw {
+        terminal_id: session,
+        generation: terminal.generation,
+    };
+    let answer = |response| ServerMessage::Response { response };
+    daemon.try_send(None, redraw(&terminal.lock().unwrap()))?;
+    while let Some(request) = read_frame::<ClientEnvelope>(&mut daemon.stream)? {
+        let id = Some(request.request_id);
+        match request.request {
+            ClientRequest::Snapshot { .. } => {
+                let snapshot = TerminalSnapshot::full(&terminal.lock().unwrap().snapshot());
+                daemon.try_send(
+                    id,
+                    answer(ServerResponse::Snapshot {
                         terminal_id: session,
-                        snapshot: Some(TerminalSnapshot::full(
-                            &terminal.lock().unwrap().snapshot(),
-                        )),
-                    },
-                ),
-                ClientRequest::Scroll { scroll, .. } => {
-                    let mut terminal = terminal.lock().unwrap();
-                    terminal.scroll(scroll);
-                    daemon.reply(request.request_id, ServerResponse::Accepted);
-                    daemon.send(None, redraw(&terminal));
-                }
-                _ => daemon.reply(request.request_id, ServerResponse::Accepted),
+                        snapshot: Some(snapshot),
+                    }),
+                )?;
             }
+            ClientRequest::Scroll { scroll, .. } => {
+                let redraw = {
+                    let mut terminal = terminal.lock().unwrap();
+                    if terminal.drops > 0 {
+                        terminal.drops -= 1;
+                        return Ok(());
+                    }
+                    terminal.scroll(scroll);
+                    redraw(&terminal)
+                };
+                daemon.try_send(id, answer(ServerResponse::Accepted))?;
+                daemon.try_send(None, redraw)?;
+            }
+            _ => daemon.try_send(id, answer(ServerResponse::Accepted))?,
         }
     }
+    Ok(())
 }
 
 fn rows(range: std::ops::Range<usize>) -> Vec<String> {
