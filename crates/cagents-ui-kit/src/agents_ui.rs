@@ -210,6 +210,15 @@ impl State {
             }
             Action::Refresh => self.read.0.retry().map(Effect::Fetch),
             Action::Due => self.freshen().map(Effect::Fetch),
+            // Enter in the field opens the first agent found, wherever the
+            // keyboard was in the list before.
+            Action::Filter(SearchEvent::Submit) => self
+                .agents
+                .first(&self.items, self.filter.query())
+                .map(|session| {
+                    self.cursor = Some(Spot::Agent(session));
+                    Effect::FocusSession(session)
+                }),
             Action::Filter(event) => {
                 let before = self.filter.query().to_owned();
                 let focus = self.filter.update(event, FILTER).map(Effect::Focus);
@@ -226,26 +235,20 @@ impl State {
                 focus.map(Effect::Focus)
             }
             Action::Step(step) => self.step(step),
-            Action::OpenCurrent => match self.current()? {
-                Spot::Agent(session) => Some(Effect::FocusSession(session)),
-                Spot::Older => self.update(Action::ToggleOlder),
-            },
-            Action::ShowHelpers(open) => {
-                match (self.cursor?, open) {
-                    (Spot::Agent(session), true) => self.helpers_open.insert(session),
-                    (Spot::Agent(session), false) => self.helpers_open.remove(&session),
-                    (Spot::Older, _) => {
-                        self.older_open = open;
-                        true
-                    }
-                };
-                self.lay_out();
-                None
+            Action::OpenCurrent => {
+                self.place()?;
+                match self.cursor? {
+                    Spot::Agent(session) => Some(Effect::FocusSession(session)),
+                    Spot::Older => self.update(Action::ToggleOlder),
+                }
             }
+            Action::ShowHelpers(open) => self.show_helpers(open),
             Action::ToggleHelpers(session) => {
                 if !self.helpers_open.remove(&session) {
                     self.helpers_open.insert(session);
                 }
+                // The keyboard may have been on one of the helpers.
+                self.cursor = Some(Spot::Agent(session));
                 self.lay_out();
                 None
             }
@@ -344,13 +347,32 @@ impl State {
             .position(|index| self.spot(*index) == Some(cursor))
     }
 
-    /// The row Enter opens: the keyboard's, or a search's first.
-    fn current(&self) -> Option<Spot> {
-        match self.place() {
-            Some(_) => self.cursor,
-            None if self.filter.query().trim().is_empty() => None,
-            None => self.stops.first().and_then(|index| self.spot(*index)),
+    /// Shows or hides what folds into the keyboard's row. On a helper, hiding
+    /// goes to the agent it is listed beneath.
+    fn show_helpers(&mut self, open: bool) -> Option<Effect> {
+        let at = self.stops[self.place()?];
+        match self.items[at] {
+            Item::Agent { row, helpers, .. } if helpers > 0 => {
+                let session = self.agents.rows[row].id;
+                if open {
+                    self.helpers_open.insert(session);
+                } else {
+                    self.helpers_open.remove(&session);
+                }
+            }
+            Item::Helper { .. } if !open => {
+                let parent = self.items[..at]
+                    .iter()
+                    .rposition(|item| matches!(item, Item::Agent { .. }))?;
+                let spot = self.spot(parent)?;
+                self.cursor = Some(spot);
+                return Some(Effect::Focus(row_id(spot)));
+            }
+            Item::Older { .. } => self.older_open = open,
+            Item::Agent { .. } | Item::Helper { .. } | Item::Heading { .. } => return None,
         }
+        self.lay_out();
+        None
     }
 
     fn step(&mut self, step: isize) -> Option<Effect> {

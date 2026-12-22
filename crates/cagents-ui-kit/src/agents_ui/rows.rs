@@ -26,6 +26,9 @@ const PROJECT: f32 = 104.0;
 const TIME: f32 = 60.0;
 /// The most of a parent's title a helper's row shows, in characters.
 const PARENT_CHARS: usize = 28;
+/// And in a pane narrower than this, where its question needs the room.
+const PARENT_CHARS_NARROW: usize = 14;
+const PARENT_FROM: f32 = 1000.0;
 /// The pane widths from which a row has room for its line of text, and then
 /// for its project too. In a narrower one the title keeps the row.
 const TEXT_FROM: f32 = 520.0;
@@ -37,6 +40,7 @@ pub(super) struct Room {
     title: f32,
     text: bool,
     project: bool,
+    parent: usize,
 }
 
 impl Room {
@@ -45,6 +49,11 @@ impl Room {
             title: (width * 0.22).clamp(TITLE_MIN, TITLE_MAX),
             text: width >= TEXT_FROM,
             project: width >= PROJECT_FROM,
+            parent: if width >= PARENT_FROM {
+                PARENT_CHARS
+            } else {
+                PARENT_CHARS_NARROW
+            },
         }
     }
 }
@@ -63,10 +72,17 @@ impl<'a> Rows<'a> {
         let state = self.state;
         let content = match state.items[index] {
             Item::Heading { group, count } => return heading(group, count),
-            Item::Agent { row, helpers, open } => {
-                self.agent(&state.agents.rows[row], helpers, open, false)
+            Item::Agent {
+                row,
+                helpers,
+                unfinished,
+                open,
+            } => {
+                let row = &state.agents.rows[row];
+                let helpers = (helpers > 0).then(|| self.helpers(row, helpers, unfinished, open));
+                self.agent(row, helpers, false)
             }
-            Item::Helper { row } => self.agent(&state.agents.rows[row], 0, false, true),
+            Item::Helper { row } => self.agent(&state.agents.rows[row], None, true),
             Item::Older { count, open } => self.older(count, open),
         };
         let spot = state.spot(index);
@@ -78,7 +94,12 @@ impl<'a> Rows<'a> {
         )
     }
 
-    fn agent(self, row: &'a Row, helpers: usize, open: bool, beneath: bool) -> Element<'a, Action> {
+    fn agent(
+        self,
+        row: &'a Row,
+        helpers: Option<Element<'a, Action>>,
+        beneath: bool,
+    ) -> Element<'a, Action> {
         // Without a line of text the title has the room for it.
         let text = row.text.as_deref().filter(|_| self.room.text);
         let title = if row.unread {
@@ -105,16 +126,14 @@ impl<'a> Rows<'a> {
                     .into(),
             );
         }
-        if let Some(parent) = row.helps.as_deref().filter(|_| self.room.text) {
+        if let Some(parent) = row.helps.as_deref().filter(|_| self.room.project) {
             children.push(
                 FadeText::caption(format!("helper of {parent}"))
-                    .limit("helper of ".len() + PARENT_CHARS)
+                    .limit("helper of ".len() + self.room.parent)
                     .into(),
             );
         }
-        if helpers > 0 {
-            children.push(self.helpers(row, helpers, open));
-        }
+        children.extend(helpers);
         if self.room.project {
             children.push(
                 FadeText::caption(row.project.as_deref().unwrap_or_default())
@@ -144,12 +163,22 @@ impl<'a> Rows<'a> {
         }
     }
 
-    fn helpers(self, row: &Row, count: usize, open: bool) -> Element<'a, Action> {
-        let label = if count == 1 {
+    fn helpers(
+        self,
+        row: &Row,
+        count: usize,
+        unfinished: usize,
+        open: bool,
+    ) -> Element<'a, Action> {
+        let mut label = if count == 1 {
             "1 helper".to_owned()
         } else {
             format!("{count} helpers")
         };
+        // One that stopped has nowhere else to say so while it is folded.
+        if unfinished > 0 && self.room.text {
+            label.push_str(&format!(", {unfinished} not finished"));
+        }
         let name = format!(
             "{} {label} of {}",
             if open { "Hide" } else { "Show" },

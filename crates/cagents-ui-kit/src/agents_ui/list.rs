@@ -85,8 +85,11 @@ pub(super) enum Item {
     },
     Agent {
         row: usize,
-        /// Agents it started that are folded into it.
+        /// Agents it started that fold into it. None while a search shows
+        /// the ones it found, as there is nothing to open then.
         helpers: usize,
+        /// How many of them stopped before finishing.
+        unfinished: usize,
         /// Its helpers are listed beneath it.
         open: bool,
     },
@@ -151,23 +154,24 @@ impl Agents {
                 head => helpers.entry(head).or_default().push(index),
             }
         }
-        for &index in &heads {
-            if let Some(parent) = parents[index] {
+        for index in 0..rows.len() {
+            let Some(parent) = parents[index] else {
+                continue;
+            };
+            if rows[index].group == Group::NeedsYou {
                 let parent = rows[parent].title.clone();
                 rows[index].helps = Some(parent);
             }
-            // An agent whose helpers are still at work is not done: what
-            // they find comes back to it.
-            if rows[index].group == Group::Done
-                && helpers.get(&index).is_some_and(|helpers| {
-                    helpers
-                        .iter()
-                        .any(|helper| rows[*helper].group == Group::Working)
-                })
+            // An agent whose helpers are at work, or wait for the person, is
+            // not done: what they find comes back to it.
+            let owner = head(parent, &rows, &parents);
+            if matches!(rows[index].group, Group::NeedsYou | Group::Working)
+                && owner != index
+                && rows[owner].group == Group::Done
             {
-                rows[index].group = Group::Working;
-                rows[index].mark = Some(AttentionState::Working);
-                rows[index].at = None;
+                rows[owner].group = Group::Working;
+                rows[owner].mark = Some(AttentionState::Working);
+                rows[owner].at = None;
             }
         }
         heads.sort_by(|a, b| order(&rows[*a], &rows[*b]));
@@ -232,7 +236,11 @@ impl Agents {
                 let expanded = found || open.contains(&self.rows[row].id);
                 items.push(Item::Agent {
                     row,
-                    helpers: helpers.len(),
+                    helpers: if found { 0 } else { helpers.len() },
+                    unfinished: helpers
+                        .iter()
+                        .filter(|helper| self.rows[**helper].group == Group::NotFinished)
+                        .count(),
                     open: expanded && !helpers.is_empty(),
                 });
                 if expanded {
@@ -246,6 +254,22 @@ impl Agents {
             }
         }
         items
+    }
+
+    /// The first of `items` that `query` finds, rather than an agent listed
+    /// for a helper it finds. None while nothing is searched.
+    pub(super) fn first(&self, items: &[Item], query: &str) -> Option<TerminalId> {
+        let query = fold_query(query);
+        if query.is_empty() {
+            return None;
+        }
+        items.iter().find_map(|item| match item {
+            Item::Agent { row, .. } | Item::Helper { row } => {
+                let row = &self.rows[*row];
+                row.search.contains(&*query).then_some(row.id)
+            }
+            Item::Heading { .. } | Item::Older { .. } => None,
+        })
     }
 
     fn helpers(&self, head: usize) -> &[usize] {
@@ -335,7 +359,6 @@ fn row(member: &Member, provider: Provider, pane: Option<&Pane>, now_ms: u64) ->
             title.as_str(),
             text.as_deref().unwrap_or_default(),
             project.as_deref().unwrap_or_default(),
-            provider.label(),
         ]
         .join("\n"),
     );

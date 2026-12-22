@@ -291,6 +291,30 @@ fn helpers_fold_into_the_agent_they_work_for() {
 }
 
 #[test]
+fn an_agent_waits_for_a_helper_that_asks_and_says_when_one_stopped() {
+    let mut failed = helper_of(1, chat(2, "Survey", ActivityState::Idle, 3));
+    failed.failure = Some("The provider is overloaded".into());
+    let mut members = vec![
+        chat(1, "Lead", ActivityState::Idle, 5),
+        failed,
+        helper_of(1, chat(3, "Migrate", ActivityState::Approval, 2)),
+    ];
+    let state = listing(members.clone());
+    assert_eq!(
+        lines(&state),
+        ["Needs you 1", "Migrate", "Working 1", "Lead +1"]
+    );
+    assert!(
+        draw(&state, 1200.0)
+            .iter()
+            .any(|text| text == "1 helper, 1 not finished")
+    );
+    // Answered and finished, nothing is left to wait for.
+    members[2].session.state = ActivityState::Idle;
+    assert_eq!(lines(&listing(members)), ["Done 1", "Lead +2"]);
+}
+
+#[test]
 fn agents_that_name_each_other_as_parent_are_all_listed() {
     let state = listing(vec![
         helper_of(2, chat(1, "One", ActivityState::Idle, 1)),
@@ -373,14 +397,23 @@ fn a_search_lists_what_it_finds_and_opens_an_agent_for_its_helpers() {
     assert_eq!(field, widget::Id::new(FILTER_ID));
     state.update(Action::Type("urv".into()));
     assert_eq!(state.filter.query(), "Surv");
-    assert_eq!(lines(&state), ["Working 1", "Lead +2", "> Survey"]);
+    assert_eq!(lines(&state), ["Working 1", "Lead", "> Survey"]);
 
     state.update(Action::Filter(SearchEvent::Input("journal".into())));
     assert_eq!(lines(&state), ["Done 1", "Offline mode"]);
-    // Enter opens the first result.
+    // Enter in the field opens the first result.
+    let enter = || Action::Filter(SearchEvent::Submit);
     assert_eq!(
-        state.update(Action::OpenCurrent),
+        state.update(enter()),
         Some(Effect::FocusSession(session(3)))
+    );
+    // That is the helper it found, not the agent listed for it, which has
+    // nothing more to open meanwhile.
+    state.update(Action::Filter(SearchEvent::Input("surv".into())));
+    assert_eq!(lines(&state), ["Working 1", "Lead", "> Survey"]);
+    assert_eq!(
+        state.update(enter()),
+        Some(Effect::FocusSession(session(2)))
     );
 
     state.update(Action::Filter(SearchEvent::Input("nothing".into())));
@@ -421,6 +454,33 @@ fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
     state.take(sessions(vec![second()]), NOW + 6_000);
     assert_eq!(state.update(Action::OpenCurrent), None);
     assert_eq!(state.update(Action::Step(-1)), reveals(2));
+}
+
+#[test]
+fn right_and_left_show_and_hide_what_folds_into_a_row() {
+    let mut state = listing(vec![
+        chat(1, "Lead", ActivityState::Idle, 1),
+        helper_of(1, chat(2, "Survey", ActivityState::Idle, 2)),
+        chat(3, "Alone", ActivityState::Idle, 3),
+    ]);
+    // Nothing is chosen yet.
+    assert_eq!(state.update(Action::ShowHelpers(true)), None);
+    assert_eq!(lines(&state), ["Done 2", "Lead +1", "Alone"]);
+    state.update(Action::Step(1));
+    state.update(Action::ShowHelpers(true));
+    assert_eq!(lines(&state), ["Done 2", "Lead +1", "> Survey", "Alone"]);
+    // Left on a helper goes to its agent, and on that hides them.
+    state.update(Action::Step(1));
+    assert_eq!(
+        state.update(Action::ShowHelpers(false)),
+        Some(Effect::Focus(row_id(Spot::Agent(session(1)))))
+    );
+    state.update(Action::ShowHelpers(false));
+    assert_eq!(lines(&state), ["Done 2", "Lead +1", "Alone"]);
+    // One with no helpers has nothing to remember.
+    state.update(Action::Step(1));
+    state.update(Action::ShowHelpers(true));
+    assert!(state.helpers_open.is_empty());
 }
 
 #[test]
