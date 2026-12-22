@@ -83,6 +83,37 @@ fn idle_retained_proxies_wait_for_a_publication() {
     });
 }
 
+/// Streamed text moves a conversation on without publishing metadata, so an
+/// unwatched chat goes idle at a generation its daemon has not seen.
+#[test]
+fn a_refused_idle_close_learns_the_generation_that_refused_it() {
+    isolated("CAGENTS_RETAINED_REFUSED_CLOSE_TEST", || {
+        let mut proof = RemoteActor::fixture().0.proof.clone();
+        let _lease = leased_proof(&mut proof);
+        let proxy = Proxy::start(&proof, |_| {});
+        settled(&proxy);
+        for retire in [false, true] {
+            let known = proxy.actor.state().generation;
+            let current = {
+                let mut state = proxy.local.0.state.lock().unwrap();
+                state.generation += 1;
+                state.generation
+            };
+            assert_ne!(known, current);
+            let closed = if retire {
+                proxy
+                    .actor
+                    .try_retire_idle_provider(known, DetachedWork::Spare)
+            } else {
+                proxy.actor.try_stop_if_idle(known, DetachedWork::Spare)
+            };
+            assert_eq!(closed, Ok(false));
+            assert!(!proxy.local.is_completed());
+            assert_eq!(proxy.actor.state().generation, current);
+        }
+    });
+}
+
 /// Real helpers have separate processes. These thread-hosted helpers share
 /// a process-wide orphan reaper, so finish every provider before any serve
 /// loop performs its final orphan check.
