@@ -99,6 +99,12 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: cargo fetch --locked
 
+      # A change to these alone does not run the lane, so if it comes to need one
+      # it has to fail here.
+      - name: Take away the scripts the lane is not known to use
+        if: steps.plan.outputs.needed == 'true'
+        run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
+
       - name: Build and lint
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}

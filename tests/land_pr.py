@@ -1208,10 +1208,12 @@ class LandTests(unittest.TestCase):
                                          '[target.\'cfg(unix)\'.dependencies]\nids = { workspace = true }\n'
                                          '[target.\'cfg(windows)\'.dependencies]\nwin = { package = "cagents-os", '
                                          'path = "../os" }\n',
-            # Its build script runs scripts/cef-dist; the cef lane builds no root package.
+            # The cef lane builds no root package.
             "crates/browser/Cargo.toml": '[package]\nname = "cagents-browser"\n[dependencies]\n'
                                          'cef-dll-sys = { path = "../../vendor/cef-dll-sys" }\n',
             "vendor/cef-dll-sys/Cargo.toml": '[package]\nname = "cef-dll-sys"\n',
+            "vendor/cef-dll-sys/build.rs": 'let script = root.join("scripts/cef-dist");\n',
+            "src/probe.rs": 'include_str!("../scripts/fixture_home.py");\n',
             # Patched in under a registry crate, as vendor/libsqlite3-sys is under rusqlite.
             "vendor/libsqlite3-sys/Cargo.toml": '[package]\nname = "libsqlite3-sys"\n',
             land.RUST_WORKFLOW: "        lane: [cli, editor]\n",
@@ -1312,6 +1314,14 @@ class LandTests(unittest.TestCase):
         self.runs([])
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("CI has not run the cli and editor lanes this", self.output)
+
+    def test_a_change_to_what_runs_the_lanes_in_ci_needs_every_lane_it_covers(self):
+        self.sentinel(red=())
+        self.cargo_feature("scripts/rust-ci")
+        self.runs([])
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("CI has not run the cli and editor lanes this", self.output)
+        self.assertTrue(all((ROOT / path).is_file() for path in land.RUST_CI_FILES))
 
     def test_the_real_workflow_is_one_the_landing_can_read(self):
         workflow = (ROOT / land.RUST_WORKFLOW).read_text()
@@ -1428,6 +1438,7 @@ class LandTests(unittest.TestCase):
     def test_files_rust_reads_outside_the_crates_touch_the_root_packages_lanes(self):
         # Test fixtures, scripts the tests run, packaging read by include_str!.
         self.cargo_feature("scripts/fixture_home.py")
+        self.assertEqual(self.touched(), self.root_lanes())
         for path in ["packaging/linux/app.desktop", "install.sh", "tests/fixtures/fake-agent.py", "README.md"]:
             with self.subTest(path=path):
                 self.git(self.repo, "reset", "-q", "--hard", "origin/main")
@@ -1444,7 +1455,14 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "reset", "-q", "--hard", "origin/main")
         (self.repo / "scripts/cef-dist").write_text("changed\n")
         self.commit("chore: change how CEF is prepared")
-        self.assertEqual(self.touched(), self.root_lanes() | {"cef"})
+        self.assertEqual(self.touched(), {"cef"})
+
+    def test_a_script_touches_the_lanes_only_of_the_rust_that_uses_it(self):
+        self.cargo_feature("scripts/release", "scripts/cargo-gate")
+        self.assertEqual(self.touched(), set())
+        (self.repo / "scripts/cargo-lane").write_text("changed\n")
+        self.commit("chore: change how every lane runs")
+        self.assertEqual(self.touched(), set(land.TEST_LANES))
 
     def test_workspace_defaults_inherit_as_cargo_does(self):
         self.cargo_feature()
@@ -1592,8 +1610,9 @@ class LandTests(unittest.TestCase):
 
     def test_every_read_outside_a_crate_reaches_the_lanes_that_build_its_reader(self):
         # The repository's own include!s, literal manifest-directory paths and
-        # build-script scripts, against EXTRA_READS.
+        # build-script scripts, against EXTRA_READS and script_reads.
         packages, lock = land.workspace(ROOT, "HEAD")
+        script_readers = land.script_reads.readers(ROOT, "HEAD")
         reach = {lane: land.lane_reach(packages, lock, selection)
                  for lane, selection in land.SENTINEL_LANES.items()}
         directories = {package["directory"]: name for name, package in packages.items()}
@@ -1626,7 +1645,7 @@ class LandTests(unittest.TestCase):
                 selected = reader in land.SENTINEL_LANES[lane]
                 if selected if kind == "tested" else reader in reached:
                     with self.subTest(reader=reader, path=path, lane=lane):
-                        self.assertTrue(land.affected(packages, path) & reached)
+                        self.assertTrue(land.affected(packages, path, script_readers) & reached)
 
     def test_a_vendored_crate_under_a_registry_crate_touches_its_lanes(self):
         self.cargo_feature("vendor/libsqlite3-sys/src/lib.rs")

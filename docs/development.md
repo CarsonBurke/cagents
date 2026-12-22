@@ -2619,7 +2619,12 @@ lanes on GitHub's hosted runners, taking no build slot on fw16. The `host`,
 need fw16.
 
 A pull request runs the covered lanes its merge result changes something in, by
-the rule `scripts/land-pr` uses, or both when it changes the workflow itself.
+the rule `scripts/land-pr` uses, or both when it changes how the lanes run in CI.
+A file under `scripts/` counts only for lanes that build Rust which uses it:
+`scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
+such as `"scripts/cef-dist"`, with what they import. Each lane runs without the
+scripts it isn't known to use, so a test that needs one of those fails.
+Write the path as one literal, or name it in that file's `OTHERS`.
 Each lane is one job and one check, `Rust cli` or `Rust editor`, that runs what
 `mise run test:LANE` runs, so it also fails on a warning from the workspace's
 crates. A lane the change can't affect builds nothing: its job passes seconds
@@ -3270,12 +3275,14 @@ crate it follows `Cargo.lock`'s resolved graph whole, which reaches the
 vendored crates patched in beneath them, such as `vendor/libsqlite3-sys` under
 rusqlite. The root `Cargo.toml`, `Cargo.lock`, the toolchain file and `.cargo/`
 touch every lane. Any other file outside a crate belongs to the root package,
-since tests run scripts and read packaging and root files, except `docs/`,
-`website/`, `mobile/`, `.github/` and the script suites directly in `tests/`.
-`EXTRA_READS` in the script adds what other packages' builds read outside their
-directories, such as `build/` and `scripts/cef-dist`; its tests check it
-against every `include!`, every `CARGO_MANIFEST_DIR` path with literal parts
-and the scripts build scripts run. A PR that touches no lane reads nothing.
+since tests read packaging and root files, except `docs/`, `website/`,
+`mobile/`, `.github/`, `scripts/` and the script suites directly in `tests/`. A
+script touches the lanes of the Rust that uses it, as
+[Rust lanes in CI](#rust-lanes-in-ci) describes, or every lane when it runs them
+all. `EXTRA_READS` adds what other packages' builds read outside their
+directories, which is `build/`; the script's tests check both against every
+`include!`, every `CARGO_MANIFEST_DIR` path with literal parts and the scripts
+build scripts run. A PR that touches no lane reads nothing.
 
 Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares

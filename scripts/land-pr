@@ -60,6 +60,7 @@ if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 import landing_checks
 import script_loader
+import script_reads
 
 
 def script_module(name, file):
@@ -77,6 +78,8 @@ TEST_LANES = set(SENTINEL_LANES)
 # The workflow with one job, `Rust LANE`, for each lane its matrix covers. A
 # job whose lane has nothing to test passes with these steps skipped.
 RUST_WORKFLOW = ".github/workflows/rust.yml"
+# A change to these changes how it runs every one of them.
+RUST_CI_FILES = {RUST_WORKFLOW, "scripts/rust-ci", "scripts/script_reads.py"}
 RUST_LANES = re.compile(r"^        lane: \[(.+)\]$", re.MULTILINE)
 RUST_STEPS = {"Build and lint", "Test"}
 BASE = "main"
@@ -568,16 +571,17 @@ def check_restorations(root, number, head):
 
 # ---- Main's test sentinel ----------------------------------------------------
 
-# Changes to these reach every package's build.
-EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.cargo/.*")
-# Top-level areas of the root package's directory that no build or test reads.
-OUTSIDE_CARGO = {"docs", "website", "mobile", ".github"}
+# Changes to these reach every package's build, or how every lane's tests run.
+EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.cargo/.*|"
+                        + "|".join(map(re.escape, sorted(script_reads.LANE_SCRIPTS))))
+# Top-level areas of the root package's directory that no build or test reads,
+# but for the scripts script_reads finds Rust reading.
+OUTSIDE_CARGO = {"docs", "website", "mobile", ".github", "scripts"}
 # Files outside a package's directory that its build or sources read, beyond
-# the root package's own: build scripts include build/ and run scripts. Only
-# lanes that do not build the root package need these; tests/land_pr.py checks
-# them against every include! and build-script `join("scripts/...")`.
-EXTRA_READS = {"build/": {"cagents-browser", "cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"},
-               "scripts/cef-dist": {"cef-dll-sys"}}
+# the root package's own and the scripts script_reads finds: build scripts
+# include build/. Only lanes that do not build the root package need these;
+# tests/land_pr.py checks them against every include!.
+EXTRA_READS = {"build/": {"cagents-browser", "cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"}}
 # A sentinel report older than this says too little about main to refuse on.
 SENTINEL_MAX_AGE = 24 * 60 * 60
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -786,13 +790,16 @@ def lane_reach(packages, lock, selection):
     return reached
 
 
-def affected(packages, path):
-    """The packages whose build or tests a change to PATH can alter."""
+def affected(packages, path, script_readers):
+    """The packages whose build or tests a change to PATH can alter, where
+    SCRIPT_READERS has the Rust sources that read each script."""
     owners = {package["directory"]: name for name, package in packages.items()}
     owner = max((directory for directory in owners
                  if not directory or path.startswith(directory + "/")), key=len, default=None)
     found = {name for prefix, names in EXTRA_READS.items()
              if path == prefix or prefix.endswith("/") and path.startswith(prefix) for name in names}
+    for reader in script_readers.get(path, ()):
+        found |= affected(packages, reader, {})
     if owner is None:
         return found
     if not owner:
@@ -813,7 +820,9 @@ def touched_lanes(root, base, head):
         return set()
     if any(EVERY_LANE.fullmatch(path) for path in changed):
         return set(TEST_LANES)
-    edited = set().union(*(affected(packages, path) for path in changed))
+    scripts = any(path.startswith("scripts/") for path in changed)
+    readers = script_reads.readers(root, head) if scripts else {}
+    edited = set().union(*(affected(packages, path, readers) for path in changed))
     if not edited:
         return set()
     return {lane for lane, selection in SENTINEL_LANES.items()
@@ -1173,7 +1182,7 @@ def lanes_needed(root, head):
         raise Stop(1, f"cannot tell from {RUST_WORKFLOW} which lanes CI covers")
     main = f"refs/remotes/origin/{BASE}"
     covered = {lane.strip() for lane in covered[0].split(",")}
-    if git(root, "diff", "--name-only", main, tree, "--", RUST_WORKFLOW).stdout:
+    if git(root, "diff", "--name-only", main, tree, "--", *sorted(RUST_CI_FILES)).stdout:
         return covered
     return covered & touched_lanes(root, main, tree)
 
