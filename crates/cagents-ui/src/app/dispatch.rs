@@ -842,7 +842,7 @@ impl Cagents {
                         } else {
                             MutationOperation::Unstage
                         };
-                        Self::mutation_task(
+                        self.mutation_task(
                             key,
                             operation,
                             action,
@@ -3197,6 +3197,10 @@ impl Cagents {
                 report,
                 committed,
             } => handled!(self.index_mutation_settled(key, operation, report, committed)),
+            Message::SourceControlMutationSlow { key, operation } => {
+                self.source_control_mutation_slow(&key, operation);
+                Task::none()
+            }
             Message::StageNeedsConfirmation {
                 key,
                 operation,

@@ -857,7 +857,7 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     selection,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::MarkResolved,
@@ -882,7 +882,7 @@ impl Cagents {
                     kind,
                 };
                 let action = MutationOperation::Abort(Some(kind));
-                Self::mutation_task(key, operation, action, request, move |reply| {
+                self.mutation_task(key, operation, action, request, move |reply| {
                     (
                         mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
                         false,
@@ -909,7 +909,7 @@ impl Cagents {
                     message,
                 };
                 let action = MutationOperation::Continue(Some(kind));
-                Self::mutation_task(key, operation, action, request, move |reply| {
+                self.mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
                     let applied = matches!(
                         outcome,
@@ -934,7 +934,7 @@ impl Cagents {
                     kind,
                 };
                 let action = MutationOperation::Skip;
-                Self::mutation_task(key, operation, action, request, move |reply| {
+                self.mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
                     let applied = matches!(
                         outcome,
@@ -951,7 +951,7 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     selection,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Unstage,
@@ -976,7 +976,7 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Discard, None) else {
                     return ControlFlow::Break(Task::none());
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Discard,
@@ -1001,7 +1001,7 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     message,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
@@ -1022,13 +1022,28 @@ impl Cagents {
                     branch,
                     target,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Push,
                     RepositoryRequest::Push(request),
                     |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
                 )
+            }
+            SidebarAction::CancelMutation { key } => {
+                self.cancel_mutation(&key);
+                Task::none()
+            }
+            SidebarAction::ToggleGitOutput { .. } => Task::none(),
+            SidebarAction::CopyGitOutput { key } => {
+                let output = self
+                    .source_control_model(&key)
+                    .and_then(|source| source.error.as_ref())
+                    .and_then(|problem| problem.output.clone());
+                match output {
+                    Some(output) => iced::clipboard::write(output).map(cosmic::Action::App),
+                    None => Task::none(),
+                }
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.

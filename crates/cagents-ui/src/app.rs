@@ -2596,6 +2596,7 @@ impl Application for Cagents {
 impl Drop for Cagents {
     fn drop(&mut self) {
         self.latency.abandon_pending();
+        self.abandon_mutations();
         // A verified exit already saved the workspace. Keep the last-chance
         // save for forced exits and any work that changed during teardown.
         if self
