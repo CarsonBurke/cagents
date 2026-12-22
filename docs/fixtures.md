@@ -407,6 +407,10 @@ scripts/native-evidence --remote fw16 --task /var/tmp/cev/codex-roundtrip pair \
     --before BEFORE_REVISION --after . --steps tests/fixtures/codex-terminal-roundtrip.sh --codex tool-rows
 ```
 
+For a terminal whose agent has already exited, the
+[ended-terminal steps](../tests/fixtures/ended-terminal-to-chat.sh) check that
+switching it to chat continues its conversation in the same place.
+
 ## Many projects on the Work board
 
 A long-lived installation has many projects open, most of them on GitHub

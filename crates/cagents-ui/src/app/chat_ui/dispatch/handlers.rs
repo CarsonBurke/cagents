@@ -45,8 +45,12 @@ impl Cagents {
                     }
                 };
                 if source.is_none() && !session.owns_codex_listener() {
+                    if session.launch.session_id.is_some() && self.ended_terminal(card).is_some() {
+                        return self.continue_ended_terminal(card, session);
+                    }
                     // Nothing is running, so there is nothing to take
-                    // over and no handoff to authorize: the same
+                    // over and no handoff to authorize, and no exact
+                    // conversation is known to have ended here: the same
                     // configuration opens a new conversation natively.
                     // Refusing here rejected the one case that needs no
                     // live process, which left a stopped agent terminal
@@ -57,12 +61,9 @@ impl Cagents {
                     // terminal converted in place: a conversion is only
                     // ever the exact handoff of one conversation, and
                     // saved state refuses any other. Nor does it take
-                    // the terminal's place, because the terminal still
-                    // relaunches the conversation it ran, which would
-                    // otherwise be lost in one click. That thread is
-                    // deliberately not joined, because joining an
-                    // existing thread means joining whichever process
-                    // holds it and no process holds this one.
+                    // the terminal's place, because the terminal may still
+                    // relaunch a conversation it ran, which would otherwise
+                    // be lost in one click.
                     let Some(recipe) =
                         crate::model::agent_recovery::fresh_recipe(&session.launch.recipe)
                     else {
