@@ -322,7 +322,7 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
     state.update(Action::Query("first".into()));
     state.open_page(id(2));
     state.update(Action::Back);
-    assert_eq!(shown(&state), ["# atlas", "First"]);
+    assert_eq!(shown(&state), ["First"]);
     state.update(Action::Query(String::new()));
     assert!(!state.unfolds());
 
