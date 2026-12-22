@@ -4567,6 +4567,12 @@ pub(super) struct Runtime {
     window_held: bool,
     /// The reader left the live end before current layout or command admission.
     deferred_hold: bool,
+    /// Since when, as a [`warm::stamp`], the agent has been held up until the
+    /// person answers it. The conversation is then likely to be opened next,
+    /// so its connection holds the body while it is hidden, read once the
+    /// agent stopped, and the request shows as soon as it is opened. `None`
+    /// also for one [`warm::WAITING`] others have been waiting less long than.
+    awaits_answer: Option<u64>,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,

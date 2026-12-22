@@ -7694,6 +7694,30 @@ fn automatic_usage_reply_cannot_send_through_a_parked_codex_chat() {
 }
 
 #[test]
+fn a_chat_parked_while_it_waits_is_no_longer_held_for_its_answer() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let runtime = chat_runtime_mut(&mut app, card);
+    let handle = runtime.handle().unwrap().clone();
+    runtime.follow_waiting(crate::agent::ActivityState::Approval);
+    let mut terminal = return_terminal(&runtime.session).unwrap();
+    let proof = handle.proof().unwrap();
+    terminal.continuity = TerminalContinuity::Live {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    drop(app.update(Message::ChatUi(Action::Switch(card))));
+    let returning = app.chat_ui.phases[&card].target();
+    drop(app.update(Message::ChatUi(Action::HandoffFinished(
+        returning,
+        Ok(Box::new(terminal)),
+    ))));
+    assert!(app.chat_has_parked_runtime(card));
+    app.chat_ui.parked.get_mut(&card).unwrap().cool();
+    assert!(handle.resident_snapshot_with_clock().is_none());
+}
+
+#[test]
 fn automatic_usage_timeout_keeps_the_draft_even_if_the_primary_has_reset() {
     for reply_after_deadline in [false, true] {
         let mut app = crate::app::tests::context_inspector_test_app(false);

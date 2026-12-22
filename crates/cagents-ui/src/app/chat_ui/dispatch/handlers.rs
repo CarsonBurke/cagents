@@ -383,6 +383,7 @@ impl Cagents {
                     None
                 };
                 let activity = runtime.observed_activity(handle.take_activity());
+                runtime.follow_snapshot(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let reported_limit =
                     previous != runtime.usage_limit && runtime.usage_limit.is_some();
@@ -481,11 +482,13 @@ impl Cagents {
             }
             Wake::Activity => {
                 let activity = runtime.observed_activity(handle.take_activity());
+                runtime.follow_waiting(activity.state);
                 let session = runtime.session.clone();
                 self.decision_inbox.clear_disconnected(session.id);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_activity_for_card(target.card, Some(activity));
                 self.sync_decision_inbox_summary();
+                self.trim_warm_chats();
                 Task::none()
             }
             // Taken above, for a parked conversation too.
@@ -842,6 +845,8 @@ impl Cagents {
             runtime.deferred_hold = false;
             // Nothing follows a parked conversation back.
             runtime.set_rejoin(reattach::Rejoin::Left);
+            // The person answers it in the terminal from here.
+            runtime.stop_waiting();
             runtime.show(false);
             runtime.parked_queue = snapshot
                 .queued_messages
