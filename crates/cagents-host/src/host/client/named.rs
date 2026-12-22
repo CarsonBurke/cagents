@@ -1098,6 +1098,11 @@ fn dispatch(
             let shown = show_artifact(host, request)?;
             reply::<ArtifactShow>(frame, proof, shown, Vec::new())
         }
+        Some(crate::mobile::access::Request::CAPABILITY) => {
+            let request = payload::<crate::mobile::access::Request>(frame)?;
+            let answer = super::super::phone_access::process(host, client_id, request)?;
+            reply::<crate::mobile::access::Request>(frame, proof, answer, Vec::new())
+        }
         Some(PhoneWatching::CAPABILITY) => {
             let report = payload::<PhoneWatching>(frame)?;
             report_phone_watching(host, client_id, report)?;

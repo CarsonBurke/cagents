@@ -868,6 +868,13 @@ impl Operation for PhoneWatching {
     type Reply = PhoneWatchingReply;
 }
 
+/// Reads and changes which phones the person allowed, and answers a phone's
+/// bridge: see [`crate::mobile::access`].
+impl Operation for crate::mobile::access::Request {
+    const CAPABILITY: Capability = Capability::PhoneAccess;
+    type Reply = crate::mobile::access::Reply;
+}
+
 /// How long a [`PhoneWatching`] report that the phone is watching holds
 /// without being renewed. The bridge renews it while the phone keeps talking,
 /// which the app does at least every 10 seconds while it shows the computer,
@@ -3076,6 +3083,67 @@ mod tests {
         };
         assert_eq!(decoded.capability(), Some(feature));
         assert_eq!(decoded.decode_payload::<PhoneWatching>().unwrap(), report);
+    }
+
+    #[test]
+    fn phone_access_frames_match_the_recording() {
+        use crate::mobile::access::{Allowed, AllowedPhone, Claim, Reply, Request};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/mobile.phone_access.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 319;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let phone = || "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".to_owned();
+        let requests = [
+            Request::List,
+            Request::Allow {
+                phone: phone(),
+                allowed: Allowed::asked(),
+            },
+            Request::Remove { phone: phone() },
+            Request::Connect {
+                claim: Claim::Phone(phone()),
+            },
+            Request::Connect {
+                claim: Claim::Unnamed(Allowed::follow()),
+            },
+        ];
+        let replies = [
+            Reply::Phones(vec![AllowedPhone {
+                phone: phone(),
+                allowed: Allowed::follow(),
+            }]),
+            Reply::Recorded,
+            Reply::Connected(Allowed::asked()),
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 42, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 42, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
     }
 
     #[test]

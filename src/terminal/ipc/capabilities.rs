@@ -55,6 +55,7 @@ pub enum Capability {
     AgentSettings,
     Arrange,
     WorktreeDeletion,
+    PhoneAccess,
 }
 
 impl Capability {
@@ -101,6 +102,7 @@ impl Capability {
         Self::AgentSettings,
         Self::Arrange,
         Self::WorktreeDeletion,
+        Self::PhoneAccess,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -147,6 +149,7 @@ impl Capability {
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
+            Self::PhoneAccess => "mobile.phone_access.v1",
         }
     }
 
