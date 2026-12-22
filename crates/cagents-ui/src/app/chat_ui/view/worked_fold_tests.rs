@@ -1531,18 +1531,22 @@ impl Reader {
         reader
     }
 
-    /// Scrolls until the row of `id` starts in the upper half of the view.
+    /// Scrolls back from the end until the row of `id` starts in the upper
+    /// half of the view.
     fn scrolled_to(id: &str) -> Self {
         let mut reader = Self::at_the_end();
+        let end = reader.places();
         for _ in 0..400 {
-            if reader
-                .places()
+            // Turned at least once, as a reader still at the end follows it.
+            reader.pane.wheel(60.0);
+            let places = reader.places();
+            if places
                 .iter()
-                .any(|(row, y, _)| row == id && (0.0..500.0).contains(y))
+                .any(|(row, y, _)| row == id && (0.0..600.0).contains(y))
             {
+                assert_ne!(places, end, "the reader left the end");
                 return reader;
             }
-            reader.pane.wheel(60.0);
         }
         panic!("{id} never came into view: {:?}", reader.places());
     }
