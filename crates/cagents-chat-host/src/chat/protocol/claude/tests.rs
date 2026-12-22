@@ -19625,7 +19625,7 @@ fn a_chat_asks_for_the_subagent_cache_default_unless_its_launch_decides() {
         });
         spec.environment.remove(SUBAGENT_CACHE_ENV)
     };
-    let lifetime = |recipe| lifetime_with(recipe, None);
+    let lifetime = |recipe: &crate::model::LaunchRecipe| lifetime_with(recipe, None);
     assert_eq!(lifetime(&chat).as_deref(), Some("1h"));
 
     // The chat doesn't receive these, but they are still the person's choice.
