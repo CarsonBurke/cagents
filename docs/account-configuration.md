@@ -254,16 +254,17 @@ linked. Provider login data and project trust state are not copied. User-authore
 settings and MCP definitions can themselves include environment values or headers;
 those configuration values remain in the private local account home.
 
-Claude Code keeps its subagents' prompt cache for five minutes. Sessions cagents
-starts ask for an hour, except on a cloud provider or behind a gateway, so a
-subagent that waits on a build or another agent doesn't write its whole context
-again. The longer cache costs more to write (2x the input price instead of
-1.25x), whether that counts against your plan, usage credits or an API key, so
-if your subagents rarely wait more than five minutes, set
-`"subagentPromptCacheTtl": "5m"` in `~/.claude/settings.json`. That covers every
-account, from the next session you start. The same setting in any other settings
-file Claude Code reads, or the variable `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`,
-also takes precedence; an agent definition's own `cacheTtl` does not.
+Claude sessions that cagents starts keep their subagents' prompt cache for an
+hour instead of Claude Code's five minutes, so a subagent that waits on a build
+or another agent doesn't write its whole context again. Each write costs 2x the
+input price instead of 1.25x, on usage credits too. If your subagents rarely
+wait more than five minutes, or your provider refuses the hour, set
+`"subagentPromptCacheTtl": "5m"` in `~/.claude/settings.json`, which covers
+every account from the next session you start. cagents asks for the hour with
+`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, which overrides an agent definition's
+own `cacheTtl`, and leaves it out where your environment already sets it, a
+settings file chooses a lifetime, or either points Claude Code at a gateway or
+cloud provider.
 
 Claude's default user MCP file is `~/.claude.json`. With `CLAUDE_CONFIG_DIR` set,
 it is `.claude.json` inside that directory. Only the top-level `mcpServers` map

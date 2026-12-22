@@ -21,15 +21,15 @@ use std::path::Path;
 const LIFETIME: &str = "1h";
 const SETTING: &str = "subagentPromptCacheTtl";
 
-/// The setting without which Claude Code signs in to no Claude apps gateway.
-/// Such a sign-in sets no variable, and Claude Code does not retry a request
-/// whose gateway refuses the hour.
-const GATEWAY_SETTING: &str = "forceLoginGatewayUrl";
+/// Settings that leave the lifetime to Claude Code, whatever their value. The
+/// first names a gateway to sign in to, which may refuse the hour. The second
+/// names a program that computes settings cagents does not see.
+const DECIDING_SETTINGS: [&str; 2] = ["forceLoginGatewayUrl", "policyHelper"];
 
 /// Variables that leave the lifetime to Claude Code, whatever their value. The
 /// first three choose it. The rest send requests to a gateway or a cloud
-/// provider, which may not offer the hour.
-const DECIDED_BY: [&str; 10] = [
+/// provider, which may refuse the hour.
+const DECIDING_VARIABLES: [&str; 10] = [
     SUBAGENT_CACHE_ENV,
     "ENABLE_PROMPT_CACHING_1H",
     "FORCE_PROMPT_CACHING_5M",
@@ -58,7 +58,9 @@ pub fn variables(
 /// cannot be read to tell.
 fn chosen(launch: &LaunchRecipe, environment: impl Fn(&str) -> Option<String>) -> bool {
     if launch.unset_environment.contains(SUBAGENT_CACHE_ENV)
-        || DECIDED_BY.iter().any(|name| environment(name).is_some())
+        || DECIDING_VARIABLES
+            .iter()
+            .any(|name| environment(name).is_some())
     {
         return true;
     }
@@ -130,8 +132,8 @@ fn settings_arguments(arguments: &[String]) -> impl Iterator<Item = &str> {
 }
 
 /// Whether the content of a settings file asks for anything but the hour
-/// cagents would, sends requests where it may not be offered, or does not parse
-/// to tell.
+/// cagents would, leaves the lifetime to Claude Code, or does not parse to
+/// tell.
 fn decides(settings: &[u8]) -> bool {
     let settings = settings.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(settings);
     if settings.trim_ascii().is_empty() {
@@ -143,10 +145,14 @@ fn decides(settings: &[u8]) -> bool {
     settings
         .get(SETTING)
         .is_some_and(|lifetime| lifetime != LIFETIME)
-        || settings.contains_key(GATEWAY_SETTING)
-        || settings
-            .get("env")
-            .is_some_and(|variables| DECIDED_BY.iter().any(|name| variables.get(name).is_some()))
+        || DECIDING_SETTINGS
+            .iter()
+            .any(|name| settings.contains_key(*name))
+        || settings.get("env").is_some_and(|variables| {
+            DECIDING_VARIABLES
+                .iter()
+                .any(|name| variables.get(name).is_some())
+        })
 }
 
 #[cfg(test)]
@@ -317,6 +323,7 @@ mod tests {
                 r#"{"forceLoginGatewayUrl":"https://gateway.example"}"#,
                 true,
             ),
+            (r#"{"policyHelper":{"path":"/opt/policy"}}"#, true),
             (r#"{"env":{"ENABLE_PROMPT_CACHING_1H":"1"}}"#, true),
             (r#"{"env":{"FORCE_PROMPT_CACHING_5M":"1"}}"#, true),
             (r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#, true),
