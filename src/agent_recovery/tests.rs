@@ -290,6 +290,40 @@ fn native_environment_drops_the_commit_credit_and_keeps_what_else_is_there() {
     assert_eq!(environment[coauthor::ENVIRONMENT], "'commit.gpgsign=false'");
 }
 
+/// A terminal cagents gave its subagent cache default switches to chat
+/// without it becoming the conversation's own configuration, which would
+/// outrank a choice the person makes later.
+#[cfg(feature = "host")]
+#[test]
+fn native_environment_keeps_only_a_subagent_cache_lifetime_the_person_chose() {
+    use crate::agent::claude::{SUBAGENT_CACHE_DEFAULT_ENV, SUBAGENT_CACHE_ENV};
+    for (lifetime, marker, kept) in [
+        ("1h", Some("1h"), None),
+        ("5m", Some("1h"), Some("5m")),
+        ("1h", None, Some("1h")),
+    ] {
+        let marker = marker
+            .map(|value| format!("{SUBAGENT_CACHE_DEFAULT_ENV}={value}\0"))
+            .unwrap_or_default();
+        let observed = format!("HOME=/source\0{SUBAGENT_CACHE_ENV}={lifetime}\0{marker}");
+        let (durable, execution) = native_environment_parts(
+            observed.as_bytes(),
+            Provider::Claude,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        for environment in [durable, execution] {
+            assert_eq!(environment["HOME"], "/source");
+            assert_eq!(
+                environment.get(SUBAGENT_CACHE_ENV).map(String::as_str),
+                kept
+            );
+            assert!(!environment.contains_key(SUBAGENT_CACHE_DEFAULT_ENV));
+        }
+    }
+}
+
 #[cfg(feature = "host")]
 #[test]
 fn native_environment_preserves_explicit_credentials_but_not_stale_or_new_secrets() {

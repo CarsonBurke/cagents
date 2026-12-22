@@ -1924,6 +1924,21 @@ fn apply_commit_credit(
     }
 }
 
+/// Asks for cagents' default subagent cache lifetime in a terminal that runs
+/// Claude, where nothing it runs with decides it.
+fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) {
+    use crate::agent::{Provider, claude::subagent_cache};
+    if !matches!(Provider::launched(execution), Some((Provider::Claude, _))) {
+        return;
+    }
+    let variables = subagent_cache::variables(execution, |name| {
+        command.get_env(name)?.to_str().map(str::to_owned)
+    });
+    for (name, value) in variables.into_iter().flatten() {
+        command.env(name, value);
+    }
+}
+
 /// The foreground group's command name and working directory, read from
 /// /proc, each falling back to the launch's when it cannot be read.
 fn foreground_process(group: Option<libc::pid_t>, launch: &LaunchRecipe) -> (String, PathBuf) {
