@@ -706,6 +706,7 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
             shared: Some(gate.shared()),
             until: Instant::now() + Duration::from_secs(30),
             withdrawn: &|| withdrawn.get(),
+            chosen: false,
         }),
         Default::default(),
     )

@@ -139,6 +139,52 @@ pub(in crate::host) fn interactive(
     apply(request)
 }
 
+/// Takes the agent whose conversation `chat` is, if it is one's, over from its
+/// owner, as a message the person sends it does.
+pub(in crate::host) fn take_over(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+) -> Result<(), ProtocolError> {
+    let Some(registry) = host.services().execution_registry() else {
+        return Ok(());
+    };
+    let unavailable =
+        |message: String| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
+    let agent = || {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(chat)
+            .map_err(unavailable)
+    };
+    let Some(bound) = agent()?.filter(|agent| !agent.closed) else {
+        return Ok(());
+    };
+    if super::terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            super::terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
+    let gate = agent_gate(host, bound.id);
+    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Read under the gate: an adoption may have moved the agent since.
+    let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
+        return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
+    };
+    let detached = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .claim_chat_interaction(&agent)
+        .map_err(unavailable)?;
+    if detached {
+        announce(host, &registry);
+    }
+    Ok(())
+}
+
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
     // A side question reads the conversation without joining it, so asking
     // one takes no agent over from its owner.

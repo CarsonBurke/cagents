@@ -2031,6 +2031,7 @@ pub(in crate::host) fn process_wire_request(
                 shared: Some(shared),
                 until,
                 withdrawn: &withdrawn,
+                chosen: false,
             }),
             execution_environment.clone(),
         )

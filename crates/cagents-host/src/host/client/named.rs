@@ -7,12 +7,12 @@ use crate::terminal_ipc::named::{
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateList, CandidateRevision, CandidateSteward,
     CandidateStewardReply, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatAutomations, ChatChildren, ChatContinueOn, ChatOpenHistory, ChatOpenHistoryReply,
+    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -339,6 +339,36 @@ fn dispatch(
                 },
             )?;
             reply::<ChatAccountRoute>(frame, proof, routed, Vec::new())
+        }
+        Some(ChatContinueOn::CAPABILITY) => {
+            let request = payload::<ChatContinueOn>(frame)?;
+            {
+                let gate = control_gate(host);
+                let _shared = gate.shared();
+                // Admitted as the message to go on that it sends for them.
+                admit_shared_request(
+                    host,
+                    client_id,
+                    &ClientRequest::ChatCommand {
+                        chat_id: request.chat,
+                        command: crate::chat::Command::Prompt {
+                            text: crate::chat::CONTINUE_ON_ACCOUNT.into(),
+                            attachments: Vec::new(),
+                            mode: crate::chat::PromptMode::Send,
+                        },
+                    },
+                )?;
+                super::super::agent_execution::take_over(host, client_id, request.chat)?;
+            }
+            // The move takes seconds and is admitted on its own where it
+            // changes anything, so nothing else waits for it.
+            let continued = super::super::agent_execution::continuation::continue_on(
+                host,
+                request.chat,
+                &request.account,
+            )
+            .map_err(|message| ProtocolError::new(ProtocolErrorCode::NotAdmitted, message, true))?;
+            reply::<ChatContinueOn>(frame, proof, continued, Vec::new())
         }
         Some(ChatChildren::CAPABILITY) => {
             let request = payload::<ChatChildren>(frame)?;

@@ -13,6 +13,9 @@ pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
     /// `until` ends its wait to be admitted again.
     pub(in crate::host) until: Instant,
     pub(in crate::host) withdrawn: &'a dyn Fn() -> bool,
+    /// The person chose the other account, so a conversation that keeps its
+    /// own moves too.
+    pub(in crate::host) chosen: bool,
 }
 
 impl AutomaticSwitch<'_, '_> {
@@ -23,6 +26,7 @@ impl AutomaticSwitch<'_, '_> {
             shared: None,
             until: Instant::now(),
             withdrawn: &|| false,
+            chosen: false,
         }
     }
 }
@@ -64,7 +68,7 @@ impl MovingChat {
         replacement: &Session,
         switch: &mut AutomaticSwitch<'_, '_>,
     ) -> Result<(Self, crate::account::handoff::Staged), ProtocolError> {
-        require_movable(host, source, replacement)?;
+        require_movable(host, source, replacement, switch.chosen)?;
         let moving = Self::reserve(host, source, replacement)?;
         let (until, withdrawn) = (switch.until, switch.withdrawn);
         let history = outside(
@@ -77,7 +81,7 @@ impl MovingChat {
             },
             |gate| Ok(gate.shared_until_while_connected(until, withdrawn)?),
         )?;
-        require_movable(host, source, replacement)?;
+        require_movable(host, source, replacement, switch.chosen)?;
         moving.require_settled(host, source, switch.generation)?;
         if withdrawn() {
             return Err(control_gate::withdrawn());
@@ -361,6 +365,7 @@ fn require_movable(
     host: &SharedHost,
     source: &Session,
     replacement: &Session,
+    chosen: bool,
 ) -> Result<(), ProtocolError> {
     require_recoverable(host, source, replacement, true)?;
     crate::host::account_lifecycle::ensure_idle(host)?;
@@ -369,8 +374,10 @@ fn require_movable(
     // original's, so it is refused as any other replacement would be. The
     // actual spawn still reauthorizes it at its own boundary.
     check_launch_account(&replacement.launch)?;
-    if crate::host::agent_execution::account_selection::hold(host, source).map_err(unavailable)?
-        == crate::account::routing::Hold::Pinned
+    if !chosen
+        && crate::host::agent_execution::account_selection::hold(host, source)
+            .map_err(unavailable)?
+            == crate::account::routing::Hold::Pinned
     {
         return Err(error(
             "This conversation stays on the account chosen for it or its project",

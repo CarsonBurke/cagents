@@ -78,6 +78,35 @@ impl Operation for ChatAccountRoute {
     type Reply = ChatAccountRouteReply;
 }
 
+/// Moves a conversation whose turn a usage limit stopped to `account`, as the
+/// person asked, and has it go on with that turn there. It moves one that
+/// keeps its account too, which then keeps `account`.
+///
+/// The answer comes once the conversation was asked to go on, or was left
+/// where it is, which the daemon says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatContinueOn {
+    pub chat: TerminalId,
+    pub account: crate::account::AccountId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatContinueOnReply {
+    /// It moved and goes on.
+    Continued,
+    /// It moved, but was not asked to go on: its provider never took the
+    /// message the limit refused, or doesn't have the settings it had.
+    Moved,
+    /// The person stopped it, closed it or wrote to it meanwhile, and that
+    /// was done instead.
+    Withdrawn,
+}
+
+impl Operation for ChatContinueOn {
+    const CAPABILITY: Capability = Capability::ChatContinueOn;
+    type Reply = ChatContinueOnReply;
+}
+
 /// Removes the name an agent gave a pane or channel, which then shows the
 /// person's name if they gave it one, or else its automatic title. Only the
 /// person may send it: an agent's connection is refused, and removes its own
@@ -1180,6 +1209,57 @@ mod tests {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_continue_on_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.continue_on.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatContinueOn::CAPABILITY;
+        let asked = ChatContinueOn {
+            chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            account: "claude/00000000-0000-0000-0000-000000000002"
+                .parse()
+                .unwrap(),
+        };
+        let request = NamedEnvelope::new(319, 41, proof.clone(), feature, &asked).unwrap();
+        assert_eq!(request.decode_payload::<ChatContinueOn>().unwrap(), asked);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        let mut record = |name: &str, envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        };
+        record("request", request);
+        for (name, reply) in [
+            ("continued", ChatContinueOnReply::Continued),
+            ("moved", ChatContinueOnReply::Moved),
+            ("withdrawn", ChatContinueOnReply::Withdrawn),
+        ] {
+            let response = NamedEnvelope::new(319, 41, proof.clone(), feature, &reply).unwrap();
+            assert_eq!(
+                response.decode_payload::<ChatContinueOnReply>().unwrap(),
+                reply
+            );
+            record(name, response);
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {

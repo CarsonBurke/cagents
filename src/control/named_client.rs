@@ -15,6 +15,9 @@ use crate::terminal_ipc::{
 
 use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
 
+/// How long a conversation may take to go on under another account.
+const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -76,6 +79,18 @@ impl ControlClient {
             request,
             Instant::now() + crate::account::routing::ROUTING_TIMEOUT + super::IO_TIMEOUT,
         )
+    }
+
+    /// Continues a conversation a usage limit stopped on another account; see
+    /// [`crate::terminal_ipc::named::ChatContinueOn`]. `Ok(None)` from a
+    /// daemon that predates it, which a caller reports as one to restart.
+    pub fn chat_continue_on(
+        &mut self,
+        request: crate::terminal_ipc::named::ChatContinueOn,
+    ) -> Result<Option<crate::terminal_ipc::named::ChatContinueOnReply>, ControlError> {
+        // It may wait for another move, reopen a paused conversation, and
+        // then takes as long as a provider does to start.
+        self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
     }
 
     /// Changes the model, reasoning effort or fast mode of an agent the

@@ -714,6 +714,16 @@ impl AccountSelection {
         )
     }
 
+    /// Every account but `account`, for a choice only that one may win.
+    pub(in crate::host) fn but(&self, account: &AccountId) -> BTreeSet<AccountId> {
+        self.registry
+            .accounts(self.homes.as_ref())
+            .iter()
+            .map(Account::id)
+            .filter(|id| id != account)
+            .collect()
+    }
+
     /// The name the reader gave `account`, if any.
     pub(in crate::host) fn label(&self, account: &Account) -> Option<&str> {
         self.registry.label(account)
