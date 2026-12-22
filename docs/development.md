@@ -1488,7 +1488,20 @@ When these tests occupy workspaces that another build could use, the queue can
 add one spare workspace per build slot. It reuses idle workspaces first and
 makes a new one only when there is room for another 50 GiB of build output
 above the floor, after reserving 50 GiB for each workspace made in the last
-12 hours. Builds also take the host's memory shares and share its CPUs
+12 hours.
+
+The host keeps build output for more checkouts than build at once, because far
+more take turns there than build together, and one that finds its own slot
+again recompiles much less. A checkout with no slot of its own gets an empty or
+new one, up to `CAGENTS_BUILD_REMOTE_WORKSPACES` (default 24) with build
+output, as long as another 50 GiB fits above twice the floor after the same
+reservations. Otherwise it takes over the slot leased least recently. When the
+disk falls below twice the floor, each lease first empties the slot leased
+least recently, while more than one and a half times
+`CAGENTS_BUILD_REMOTE_SLOTS` have output; only if that leaves too little does it trim every slot
+nobody holds.
+
+Builds also take the host's memory shares and share its CPUs
 through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
 a build's `CARGO_BUILD_JOBS` there. A request from the same worktree
 and directory for the same build as one building now, a command that runs
@@ -1498,7 +1511,8 @@ ends, little is left to compile. A build copies the checkout's tracked and untra
 non-ignored files into the selected slot and removes the slot's other files.
 It prefers the worktree's own slots, with build output first and then by most
 recent lease. Among slots from other worktrees it prefers the one with build
-output leased least recently, then an existing empty slot, then a new slot.
+output leased least recently, then an existing empty slot, then a new slot;
+while there is room for more build output, the empty and new ones come first.
 When each of the worktree's own slots is busy, as with another command, the
 build waits for one, outside the queue, while the time that command is
 expected still to take is less than what moving costs: the host records how
