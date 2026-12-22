@@ -2,6 +2,7 @@ use super::*;
 use std::{os::unix::net::UnixStream, path::Path, sync::Arc, thread, time::Duration};
 
 use cagents::{
+    account::observations::Outcome,
     agent_execution::{Accepted, Agent, Origin, Run, State},
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal::ipc::{
@@ -79,6 +80,8 @@ struct Computer {
     settings: AppSettings,
     /// What the daemon's Accounts says.
     accounts: serde_json::Value,
+    /// What a provider says when the daemon asks it about an account.
+    probe: Outcome,
     start: Start,
     make_worktree: MakeWorktree,
     /// A channel creation the daemon keeps out of the model, as it does
@@ -124,6 +127,7 @@ impl Computer {
                 "registry": cagents::account::registry::Registry::default(),
                 "homes": null,
             }),
+            probe: Outcome::Busy,
             start: Start::Accept,
             make_worktree: MakeWorktree::Make,
             deleted: None,
@@ -178,6 +182,7 @@ impl Computer {
     fn daemon(&self, stream: UnixStream) -> thread::JoinHandle<Vec<ClientRequest>> {
         let mut model = self.model.clone();
         let accounts = self.accounts.clone();
+        let probe = serde_json::to_value(&self.probe).unwrap();
         let start = self.start;
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
@@ -242,6 +247,13 @@ impl Computer {
                     } => ServerMessage::Response {
                         response: ServerResponse::DeviceOperation {
                             reply: device_service::Reply::Accounts(accounts.clone()),
+                        },
+                    },
+                    ClientRequest::DeviceOperation {
+                        operation: device_service::Operation::AccountProbe { .. },
+                    } => ServerMessage::Response {
+                        response: ServerResponse::DeviceOperation {
+                            reply: device_service::Reply::AccountProbe(probe.clone()),
                         },
                     },
                     ClientRequest::DeviceOperation {
@@ -446,6 +458,47 @@ fn a_provider_turned_off_is_not_offered_and_the_first_offered_is_the_default() {
     let ids: Vec<_> = options.providers.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, ["claude"]);
     assert_eq!(options.default_provider.as_deref(), Some("claude"));
+}
+
+#[test]
+fn accounts_are_those_of_the_providers_in_use() {
+    let mut computer = Computer::new();
+    let (done, asked) = computer.ask("accounts.read", json!({}));
+    let Done::Accounts(read) = done.unwrap() else {
+        panic!("accounts");
+    };
+    let ids: Vec<_> = read.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["claude", "codex"]);
+    let claude = &read.providers[0].accounts[0];
+    assert!(claude.default);
+    assert_eq!(claude.read_at, None);
+    assert!(only_reads(&asked), "{asked:?}");
+
+    // Asked again of the provider, unforced, and then read as kept.
+    let (done, asked) = computer.ask("accounts.check", json!({"account": claude.id}));
+    assert_eq!(done.unwrap(), Done::Accounts(read.clone()));
+    assert!(asked.iter().any(|request| matches!(
+        request,
+        ClientRequest::DeviceOperation {
+            operation: device_service::Operation::AccountProbe { account, force: false },
+        } if account.id().to_string() == claude.id
+    )));
+    computer.probe = Outcome::Failed("Claude Code didn't answer".into());
+    let (done, _) = computer.ask("accounts.check", json!({"account": claude.id}));
+    assert_eq!(done.unwrap_err().message, "Claude Code didn't answer");
+
+    // One of a provider the person turned off isn't checked.
+    computer.settings.set_uses_provider(Provider::Claude, false);
+    let (done, asked) = computer.ask("accounts.check", json!({"account": claude.id}));
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::NotFound);
+    assert!(only_reads(&asked), "{asked:?}");
+    let (done, _) = computer.ask("accounts.check", json!({"account": "nobody"}));
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::BadRequest);
+
+    // Without the accounts' record there is nothing to say of them.
+    computer.accounts = json!({});
+    let (done, _) = computer.ask("accounts.read", json!({}));
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::Unavailable);
 }
 
 /// The phone preselects the harness the computer's settings choose for new

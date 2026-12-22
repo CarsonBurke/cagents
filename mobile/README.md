@@ -34,6 +34,9 @@ What it does:
 - **Messages.** Send a message. While a turn runs, steer it now or queue the
   message for after it, or stop the turn. Use the attachment button to send
   a photo to a conversation that accepts images.
+- **Usage.** From Projects, see how much of each account's limits is left
+  and when they reset. While it shows, the app has the computer ask again
+  about readings more than five minutes old.
 - **App lock.** Opening the app, or coming back to it after a minute away,
   asks for your fingerprint, face or screen lock. A link that opened the
   app, such as a pairing code, waits behind the lock. Turn it off under
@@ -333,6 +336,7 @@ build host, in the task's tool copy (`.worktrees/cev-NAME-tool`, made by
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/NAME
 tests/fixtures/sidebar-rail-scene.sh seed      # once: projects and channels
 tests/fixtures/mobile-scene.sh live            # the agents a phone would see
+tests/fixtures/account-usage-scene.sh prepare   # optional: two Codex accounts and their limits
 tests/fixtures/mobile-scene.sh decisions       # optional: a long command, a patch, several requests
 scripts/mobile-emulator start                  # waits for the emulator slot; 2 cores, 2 GiB
 scripts/mobile-emulator install androidApp-debug.apk

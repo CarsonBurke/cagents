@@ -39,6 +39,10 @@ fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = 
 @Serializable
 data object ProjectsRoute : NavKey
 
+/** What each account on the computer has left, opened from Projects. */
+@Serializable
+data object AccountsRoute : NavKey
+
 @Serializable
 data object AttentionRoute : NavKey
 

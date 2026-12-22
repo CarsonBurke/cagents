@@ -18,6 +18,7 @@ import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
+import dev.cagents.mobile.client.AccountsWatch
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AnswerTurns
@@ -629,6 +630,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [channel] has shown its started agent's tab. */
     internal fun startShown(channel: String) = _starting.update { it - channel }
+
+    private var accountsWatch: Pair<Int, AccountsWatch>? = null
+
+    /** What the accounts of the computer that shows have left; another computer's starts afresh. */
+    internal val accounts: AccountsWatch
+        get() {
+            val changes = remote.value.computerChanges
+            return accountsWatch?.takeIf { it.first == changes }?.second
+                ?: AccountsWatch(viewModelScope, System::currentTimeMillis, controller::readAccounts, controller::checkAccount)
+                    .also { accountsWatch = changes to it }
+        }
+
+    internal fun explainAccounts(e: Exception): String = when (e) {
+        is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}."
+        else -> explain(e)
+    }
 
     private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
 

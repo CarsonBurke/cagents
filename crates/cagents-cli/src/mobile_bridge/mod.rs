@@ -18,6 +18,7 @@
 //! exits; reconnecting starts the bridge that matches the daemon then running.
 
 mod account_view;
+mod accounts;
 mod conversation;
 mod details;
 mod overview;
@@ -51,7 +52,8 @@ use cagents::{
     terminal::ipc::MobileWatch,
 };
 
-/// How many reads of what can start one phone may have under way at once.
+/// How many reads of what can start, or of accounts, one phone may have under
+/// way at once.
 const MAX_OPTIONS_READS: usize = 4;
 
 /// How many lines may wait for the phone before conversations stop reading
@@ -241,6 +243,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::StepTitles,
     api::Feature::TerminalHistory,
     api::Feature::StartChoices,
+    api::Feature::Accounts,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -915,6 +918,12 @@ impl Bridge {
                     .map_err(Failure::Refused)?;
                 self.start_work(id, request)
             }
+            call @ (api::Call::ReadAccounts {} | api::Call::CheckAccount { .. }) => {
+                let request = work::Request::of(call)
+                    .expect("a call about accounts")
+                    .map_err(Failure::Refused)?;
+                self.start_work(id, request)
+            }
             api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
                 Err(Failure::Refused(api::Error {
                     open_url: None,
@@ -1127,7 +1136,7 @@ impl Bridge {
             (
                 &self.options_slots,
                 MAX_OPTIONS_READS,
-                "The computer is still finding what can start; try again shortly.",
+                "The computer is still reading what was asked before; try again shortly.",
             )
         };
         // Each request under way holds a clone beside the bridge's own.

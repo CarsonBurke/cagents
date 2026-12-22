@@ -197,6 +197,20 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun accountsSayWhatIsLeftOrWhyThatIsntKnown() {
+        val (claude, codex) = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts")).accounts).providers
+        assertTrue(claude.automatic)
+        val (work, side) = claude.accounts
+        assertTrue(work.default && work.limited)
+        assertEquals(listOf(null, 0), work.limits.map { it.leftPercent })
+        assertEquals("$3.10 of $50.00 used", work.extraUsage)
+        assertTrue(side.signedOut)
+        assertNull(side.readAt)
+        assertEquals("Codex returned no limits.", codex.accounts.single().detail)
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome accounts")).welcome.supports(Feature.Accounts))
+    }
+
+    @Test
     fun notifications() {
         val notice = event<Event.Notifications>("event notifications").notices.single()
         assertEquals(NoticeKind.Waiting, notice.kind)
@@ -556,6 +570,8 @@ class RecordedMessagesTest {
             "worktree.create" to Call.CreateWorktree(shop, "fix/totals"),
             "channel.create" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", "Fix the totals", "fix/totals"),
             "channel.create in the main checkout without a title" to Call.CreateChannel(shop, "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a45"),
+            "accounts.read" to Call.ReadAccounts,
+            "accounts.check" to Call.CheckAccount("codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46"),
             "session.start" to Call.StartSession(
                 "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "claude", "acceptEdits",
                 "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e92",

@@ -36,7 +36,7 @@ use cagents::{
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
 
-use super::{account_view::AccountView, translate};
+use super::{account_view::AccountView, accounts, translate};
 use cagents::new_agents::{Defaults, Model, Unavailable};
 
 /// The longest channel title the phone may give, in characters.
@@ -122,6 +122,8 @@ pub enum Request {
         prompt: String,
         idempotency_key: String,
     },
+    ReadAccounts,
+    CheckAccount(AccountId),
 }
 
 impl Request {
@@ -199,14 +201,22 @@ impl Request {
                     idempotency_key,
                 })
             })(),
+            api::Call::ReadAccounts {} => Ok(Self::ReadAccounts),
+            api::Call::CheckAccount { account } => account
+                .parse()
+                .map(Self::CheckAccount)
+                .map_err(|_| bad_request("Name the account by the ID it was listed with.")),
             _ => return None,
         })
     }
 
     /// Whether it changes the computer, which one bridge at a time may do
-    /// ([`ChangeLock`]); reading the options doesn't.
+    /// ([`ChangeLock`]); reading the options or the accounts doesn't.
     pub fn changes(&self) -> bool {
-        !matches!(self, Self::Options { .. })
+        !matches!(
+            self,
+            Self::Options { .. } | Self::ReadAccounts | Self::CheckAccount(_)
+        )
     }
 
     /// Carries the request out over `control`, as the person, and says what
@@ -298,6 +308,8 @@ impl Request {
                 )?;
                 start(control, submit)
             }
+            Self::ReadAccounts => accounts::read(control, settings),
+            Self::CheckAccount(account) => accounts::check(control, settings, &account),
         }
     }
 }
@@ -312,6 +324,7 @@ pub enum Done {
         agent: String,
         session: Option<String>,
     },
+    Accounts(api::Accounts),
 }
 
 impl Done {
@@ -335,6 +348,10 @@ impl Done {
                 session,
                 ..nothing
             },
+            Self::Accounts(accounts) => api::Reply {
+                accounts: Some(Box::new(accounts)),
+                ..nothing
+            },
         }
     }
 }
@@ -343,7 +360,7 @@ fn bad_request(message: &str) -> api::Error {
     error(api::ErrorCode::BadRequest, message)
 }
 
-fn not_found(message: &str) -> api::Error {
+pub(super) fn not_found(message: &str) -> api::Error {
     error(api::ErrorCode::NotFound, message)
 }
 
@@ -351,7 +368,7 @@ fn not_allowed(message: &str) -> api::Error {
     error(api::ErrorCode::NotAllowed, message)
 }
 
-fn error(code: api::ErrorCode, message: &str) -> api::Error {
+pub(super) fn error(code: api::ErrorCode, message: &str) -> api::Error {
     api::Error {
         open_url: None,
         code,
@@ -487,12 +504,12 @@ fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
 /// each provider last listed. What it can't say is left out, as a window
 /// leaves it before Accounts has answered.
 #[derive(Default)]
-struct Accounts {
+pub(super) struct Accounts {
     /// A provider absent here, or every one when the daemon can't say,
     /// counts as installed.
     installed: BTreeMap<Provider, bool>,
     /// With the homes its accounts live in; absent when unreadable.
-    registry: Option<(Registry, Option<Homes>)>,
+    pub(super) registry: Option<(Registry, Option<Homes>)>,
     /// Where the daemon's provider CLIs keep their own login.
     system_homes: BTreeMap<Provider, PathBuf>,
     catalogs: BTreeMap<Provider, CatalogObservation>,
@@ -501,13 +518,13 @@ struct Accounts {
     account_catalogs: BTreeMap<AccountId, CatalogObservation>,
     /// Each account's last reading: who it is signed in as and what it has
     /// left.
-    entries: BTreeMap<AccountId, Entry>,
+    pub(super) entries: BTreeMap<AccountId, Entry>,
     /// The harnesses whose every account needs signing in again.
     signed_out: std::collections::BTreeSet<Provider>,
 }
 
 impl Accounts {
-    fn read(control: &mut ControlClient) -> Self {
+    pub(super) fn read(control: &mut ControlClient) -> Self {
         match control.device_operation(device_service::Operation::AccountsRead) {
             Ok(device_service::Reply::Accounts(snapshot)) => Self::of(&snapshot),
             _ => Self::default(),
@@ -554,7 +571,7 @@ impl Accounts {
 
     /// The accounts of `provider` this computer has, in the order the
     /// desktop lists them. None while the daemon can't say.
-    fn of_provider(&self, provider: Provider) -> Vec<Account> {
+    pub(super) fn of_provider(&self, provider: Provider) -> Vec<Account> {
         let Some((registry, homes)) = &self.registry else {
             return Vec::new();
         };
@@ -667,7 +684,7 @@ impl RunsAs {
 /// The providers a new agent can start on, in the order the desktop lists
 /// them: those with a native chat that the person hasn't turned off and
 /// whose CLI isn't known to be missing.
-fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
+pub(super) fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
     cagents::account::Account::REPORTED
         .into_iter()
         .filter(|provider| {
@@ -1221,7 +1238,7 @@ fn unsure(error: ControlError, what: &str) -> api::Error {
 }
 
 /// Why a request the daemon refused, or never read, wasn't done.
-fn not_done(error: ControlError) -> api::Error {
+pub(super) fn not_done(error: ControlError) -> api::Error {
     match error {
         ControlError::Remote {
             code,

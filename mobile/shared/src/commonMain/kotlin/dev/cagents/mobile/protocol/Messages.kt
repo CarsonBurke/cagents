@@ -86,6 +86,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Choosing a new agent's model, reasoning effort and account: [StartOffer.models] and [StartProvider.accounts]. */
     StartChoices("start_choices"),
+
+    /** What each account has left: [Accounts]. */
+    Accounts("accounts"),
 }
 
 /**
@@ -366,6 +369,51 @@ data class StartAccount(
     @SerialName("signed_out") val signedOut: Boolean = false,
     /** What an agent on it can start with, where that isn't the provider's own [StartProvider.offer]. */
     val offer: StartOffer? = null,
+)
+
+/** The accounts on the computer, by the provider they are of. */
+@Serializable
+data class Accounts(val providers: List<AccountProvider> = emptyList())
+
+@Serializable
+data class AccountProvider(
+    val id: String,
+    val label: String = id,
+    /** The computer moves its conversations to another of its accounts by itself when one runs out. */
+    val automatic: Boolean = false,
+    val accounts: List<AccountUsage> = emptyList(),
+)
+
+/** What an account has left. */
+@Serializable
+data class AccountUsage(
+    val id: String,
+    /** What the desktop calls it. */
+    val label: String = id,
+    /** Such as `Max 20x`. */
+    val plan: String? = null,
+    /** New conversations of its provider start on it. */
+    val default: Boolean = false,
+    /** It has run out until it resets. */
+    val limited: Boolean = false,
+    /** It needs signing in again on the computer. */
+    @SerialName("signed_out") val signedOut: Boolean = false,
+    val limits: List<UsageLimit> = emptyList(),
+    /** What it may use past its limits, and has, such as `$3.10 of $50.00 used`. */
+    @SerialName("extra_usage") val extraUsage: String? = null,
+    /** Why there are no [limits]. */
+    val detail: String? = null,
+    /** Unix milliseconds; null when it was never read. */
+    @SerialName("read_at") val readAt: Long? = null,
+)
+
+/** One limit on an account's use, such as its week's. */
+@Serializable
+data class UsageLimit(
+    val label: String = "",
+    /** Null when it has reset since it was read, and what is left isn't known again yet. */
+    @SerialName("left_percent") val leftPercent: Int? = null,
+    @SerialName("resets_at") val resetsAt: Long? = null,
 )
 
 /** The limit an account is closest to, such as its week's. */

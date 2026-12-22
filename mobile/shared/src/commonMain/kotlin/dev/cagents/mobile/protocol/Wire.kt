@@ -52,6 +52,7 @@ sealed interface ServerLine {
         val agent: String? = null,
         val session: String? = null,
         val history: TerminalHistory? = null,
+        val accounts: Accounts? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -96,6 +97,7 @@ fun decodeServerLine(line: String): ServerLine {
             agent = obj.string("agent"),
             session = obj.string("session"),
             history = obj["history"]?.let { WireJson.decodeFromJsonElement<TerminalHistory>(it) },
+            accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -477,6 +479,14 @@ sealed class Call(val op: String) {
 
         // The first message is the person's own words; it stays out of logs.
         override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
+    }
+
+    /** What each account has left, as last read; needs [Feature.Accounts]. */
+    data object ReadAccounts : Call("accounts.read")
+
+    /** Has the computer ask the provider what [account] has left, unless it just did; needs [Feature.Accounts]. */
+    data class CheckAccount(val account: String) : Call("accounts.check") {
+        override fun params() = buildJsonObject { put("account", account) }
     }
 }
 

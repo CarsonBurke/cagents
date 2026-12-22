@@ -149,7 +149,7 @@ impl AccountView<'_> {
 /// What is left where the fraction `used` is gone, rounded down, so that
 /// 42.4% used reads as 57% left. Float noise doesn't make an exact figure
 /// one less.
-fn left_percent(used: f32) -> u8 {
+pub(super) fn left_percent(used: f32) -> u8 {
     let used = (used * 100.0 - 0.001).ceil().clamp(0.0, 100.0);
     100 - used as u8
 }

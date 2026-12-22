@@ -420,6 +420,15 @@ pub enum Call {
         prompt: String,
         idempotency_key: String,
     },
+    /// What each account on the computer has left, as last read. Answered
+    /// with the reply's `accounts`. Under [`Feature::Accounts`].
+    #[serde(rename = "accounts.read")]
+    ReadAccounts {},
+    /// Ask the provider what one account has left, by its
+    /// [`AccountUsage::id`], unless it was read just now. It can take a
+    /// minute. Answered as `accounts.read` is. Under [`Feature::Accounts`].
+    #[serde(rename = "accounts.check")]
+    CheckAccount { account: String },
 }
 
 impl Call {
@@ -463,6 +472,8 @@ impl Call {
         "worktree.create",
         "channel.create",
         "session.start",
+        "accounts.read",
+        "accounts.check",
     ];
 
     /// What this call may do on the computer. Classified without a fallback
@@ -485,6 +496,8 @@ impl Call {
             | Self::ReadDiff { .. }
             | Self::ReadImage { .. }
             | Self::ReadTerminalHistory { .. }
+            | Self::ReadAccounts {}
+            | Self::CheckAccount { .. }
             | Self::ListCommands {} => Access::Read,
             Self::AcknowledgeNotification { .. }
             | Self::RegisterPush { .. }
@@ -619,6 +632,9 @@ pub struct Reply {
     /// The `terminal.history` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<Box<TerminalHistory>>,
+    /// The `accounts.read` or `accounts.check` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Box<Accounts>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,6 +752,9 @@ pub enum Feature {
     /// [`StartOffer::models`] and [`StartProvider::accounts`] in
     /// `work.options`, and the `account` of `session.start`.
     StartChoices,
+    /// The `accounts.read` and `accounts.check` ops: how much of each
+    /// account's limits is left.
+    Accounts,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -1024,6 +1043,76 @@ pub struct StartAccount {
     /// the provider's own [`StartProvider::offer`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<StartOffer>,
+}
+
+/// The accounts on the computer, by provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accounts {
+    /// Those the person uses and has an account of, in the order the desktop
+    /// lists them.
+    pub providers: Vec<AccountProvider>,
+}
+
+/// A provider's accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProvider {
+    /// As [`Session::provider`] and [`Session::provider_label`].
+    pub id: String,
+    pub label: String,
+    /// The computer moves this provider's conversations to another of its
+    /// accounts by itself when one runs out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
+    /// In the order the desktop lists them; never empty.
+    pub accounts: Vec<AccountUsage>,
+}
+
+/// What an account has left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUsage {
+    /// What `accounts.check` names.
+    pub id: String,
+    /// As [`StartAccount::label`].
+    pub label: String,
+    /// Such as `Max 20x`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// New conversations of the provider start on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    /// It has run out: the provider takes no more work until it resets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
+    /// It needs signing in again on the computer before it can work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_out: bool,
+    /// Its limits, in the provider's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<UsageLimit>,
+    /// What it may use past its limits, and has, in a line such as
+    /// `$3.10 of $50.00 used`, where the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_usage: Option<String>,
+    /// Why there are no `limits`, for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Unix milliseconds at which this was read. Absent when it never was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+}
+
+/// One limit on an account's use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    /// Its name, such as `5-hour` or `Weekly`.
+    pub label: String,
+    /// What is left of it, from 0 to 100, rounded down. Absent when it has
+    /// reset since it was read, and what is left isn't known again yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_percent: Option<u8>,
+    /// Unix milliseconds at which it resets, or did, where the provider said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
 }
 
 /// The limit an account is closest to.

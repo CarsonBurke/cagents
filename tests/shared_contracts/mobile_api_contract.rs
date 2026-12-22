@@ -1673,6 +1673,100 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             ),
         ),
         (
+            "welcome accounts",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::Accounts],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        ("accounts.read", request(73, Call::ReadAccounts {})),
+        (
+            "accounts.check",
+            request(
+                74,
+                Call::CheckAccount {
+                    account: "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into(),
+                },
+            ),
+        ),
+        (
+            "ok accounts",
+            server(ServerLine::Ok {
+                id: 73,
+                reply: Reply {
+                    accounts: Some(Box::new(Accounts {
+                        providers: vec![
+                            AccountProvider {
+                                id: "claude".into(),
+                                label: "Claude Code".into(),
+                                automatic: true,
+                                accounts: vec![
+                                    AccountUsage {
+                                        id: "claude/system".into(),
+                                        label: "Work".into(),
+                                        plan: Some("Max 20x".into()),
+                                        default: true,
+                                        limited: true,
+                                        signed_out: false,
+                                        limits: vec![
+                                            UsageLimit {
+                                                label: "5-hour".into(),
+                                                left_percent: None,
+                                                resets_at: Some(1_790_000_000_000),
+                                            },
+                                            UsageLimit {
+                                                label: "Weekly".into(),
+                                                left_percent: Some(0),
+                                                resets_at: Some(1_790_300_000_000),
+                                            },
+                                        ],
+                                        extra_usage: Some("$3.10 of $50.00 used".into()),
+                                        detail: None,
+                                        read_at: Some(1_789_999_000_000),
+                                    },
+                                    AccountUsage {
+                                        id: "claude/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a45".into(),
+                                        label: "Side projects".into(),
+                                        plan: None,
+                                        default: false,
+                                        limited: false,
+                                        signed_out: true,
+                                        limits: Vec::new(),
+                                        extra_usage: None,
+                                        detail: None,
+                                        read_at: None,
+                                    },
+                                ],
+                            },
+                            AccountProvider {
+                                id: "codex".into(),
+                                label: "Codex".into(),
+                                automatic: false,
+                                accounts: vec![AccountUsage {
+                                    id: "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46".into(),
+                                    label: "person@example.com".into(),
+                                    plan: Some("Plus".into()),
+                                    default: true,
+                                    limited: false,
+                                    signed_out: false,
+                                    limits: Vec::new(),
+                                    extra_usage: None,
+                                    detail: Some("Codex returned no limits.".into()),
+                                    read_at: Some(1_789_999_000_000),
+                                }],
+                            },
+                        ],
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
             "welcome step titles",
             server(ServerLine::Welcome(Welcome {
                 api: 1,

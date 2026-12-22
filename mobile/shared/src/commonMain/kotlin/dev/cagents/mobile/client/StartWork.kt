@@ -703,7 +703,7 @@ fun StartAccount.standing(now: Long): String? = listOfNotNull(
 ).joinToString(" · ").ifEmpty { null }
 
 /** How long until something, to the unit that matters: "4 min", "3 h", "2 d". */
-private fun shortSpan(ms: Long): String {
+internal fun shortSpan(ms: Long): String {
     val minutes = (ms + 59_999) / 60_000
     return when {
         minutes < 60 -> "$minutes min"

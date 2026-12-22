@@ -195,6 +195,7 @@ Decide by features, never by comparing `server_version`.
 | `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 | `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts` and `default_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
+| `accounts` | `accounts.read` and `accounts.check`: what is left of each account's limits. See [Accounts](#accounts). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 
@@ -300,6 +301,8 @@ Detail requests return one page in the request's `ok` reply.
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `accounts.read` | | Answers with `accounts`: what each account on the computer has left, as last read. See [Accounts](#accounts). |
+| `accounts.check` | `account` | Asks the provider what one account has left, then answers as `accounts.read` does. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -979,6 +982,48 @@ U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
 separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
 any of which could make a name read otherwise than it is. Branch names take
 only ASCII letters, digits, `.`, `_`, `-` and `/`.
+
+### Accounts
+
+`accounts.read` answers with `accounts`, whose `providers` are those the
+person uses and has an account of, in the desktop's order:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `label` | As a session's `provider` and `provider_label`. |
+| `automatic` | When present, true: the computer moves this provider's conversations to another of its accounts by itself when one runs out. |
+| `accounts` | The provider's accounts, in the desktop's order; never empty. |
+
+Each account has:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | What `accounts.check` names. |
+| `label` | Its name on the desktop, telling apart accounts that share one. |
+| `plan` | Such as `Max 20x`, where known. |
+| `default` | When present, true: new conversations of the provider start on it. |
+| `limited` | When present, true: it has run out, and takes no more work until it resets. |
+| `signed_out` | When present, true: it needs signing in again on the computer. It then has no `limits` and no `read_at`. |
+| `limits` | Each limit's `label`, such as `Weekly`; `left_percent`, what is left of it, from 0 to 100; and `resets_at`, when it resets, where the provider said. |
+| `extra_usage` | What it may use past its limits, and has, in a line to show, where the provider says. |
+| `detail` | Why there are no `limits`, for the person. |
+| `read_at` | When this was read. Absent when it never was. |
+
+Times are Unix milliseconds. A limit that has reset since `read_at` has no
+`left_percent`: what is left of it isn't known until it is read again.
+
+`accounts.read` never asks a provider: it answers with the last readings the
+computer kept. A window of the desktop asks again only while someone looks at
+it, so with nobody at the desk the readings age. To see one afresh, send
+`accounts.check` with its `id`. The answer can take a minute, and holds
+every account, not only the one asked about. An account read moments ago isn't
+asked again, so an answer may carry the `read_at` it had. Send one at a time:
+each asks the provider over the network. It is `unavailable` with the reason,
+for the person, when the provider couldn't be asked, and `not_found` for an
+account no longer on the computer.
+
+Neither needs more than an ordinary pairing: they change nothing, and no
+account's credentials are ever sent.
 
 ## Compatibility
 

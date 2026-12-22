@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.Accounts
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.DetailPage
 import dev.cagents.mobile.protocol.ErrorCode
@@ -569,6 +570,13 @@ class RemoteController(
         // It answered ok: the agent started, though which isn't known.
         return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)
     }
+
+    /** What each account on the computer has left, as last read. See docs/mobile-api.md#accounts. */
+    suspend fun readAccounts(): Accounts = answer(Call.ReadAccounts).accounts ?: throw unexpected("what its accounts have left")
+
+    /** As [readAccounts], once the computer has asked [account]'s provider, which can take a minute. */
+    suspend fun checkAccount(account: String): Accounts =
+        answer(Call.CheckAccount(account)).accounts ?: throw unexpected("what its accounts have left")
 
     private fun unexpected(what: String, code: ErrorCode = ErrorCode.Internal) =
         RequestFailed(RemoteError(code, "The computer didn't say $what."))

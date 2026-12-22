@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
+import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.HorizontalDivider
@@ -89,6 +90,8 @@ fun ProjectsScreen(
     selected: String?,
     /** Opens a place, by its [ChannelPlace] key, on a tab if given. */
     onOpen: (place: String, tab: String?) -> Unit,
+    /** Shows what each account has left. */
+    onAccounts: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
@@ -100,6 +103,9 @@ fun ProjectsScreen(
     DestinationScaffold(
         "Projects", vm, snackbar, onSettings,
         onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat },
+        actions = { link ->
+            if (link.accounts) IconButton(onClick = onAccounts) { Icon(Icons.Outlined.DataUsage, "Usage") }
+        },
     ) { link, padding ->
         // Before the list's early returns: a start under way stays in view if the projects go.
         newWork?.let { target ->
