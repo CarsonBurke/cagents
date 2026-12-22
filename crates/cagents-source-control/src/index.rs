@@ -911,7 +911,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     Ok(warning) => {
                         applied.push(path.clone());
                         if warning.is_none() {
-                            discard_recovery::prune_empty_parents(checkout.root(), path);
+                            batch.prune_empty_parents(checkout.root(), path);
                         }
                         if let Some(reason) = warning {
                             failures.push(MutationFailure::Path {
@@ -1428,8 +1428,12 @@ fn untracked_entry(
             "Git administrative paths cannot be discarded".into(),
         ));
     }
-    let (parent, name) = fs_safety::open_parent_beneath(root, path.as_path())
-        .map_err(|error| reject(error.to_string()))?;
+    let (parent, name) = match fs_safety::open_parent_beneath(root, path.as_path()) {
+        Ok(found) => found,
+        // Its folder is gone too, perhaps with the last file discarded.
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(reject(error.to_string())),
+    };
     match fs_safety::metadata_beneath(&parent, Path::new(&name)) {
         Ok(metadata) if metadata.is_symlink() || metadata.is_file() => {
             Ok(Some((parent, name, metadata)))

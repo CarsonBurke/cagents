@@ -444,6 +444,11 @@ fn nearest_folder(checkout: &Root, path: &RepoPath) -> io::Result<Root> {
 }
 
 impl Batch {
+    /// Removes the folders that preserving `path` emptied.
+    pub(super) fn prune_empty_parents(&self, checkout: &Root, path: &RepoPath) {
+        prune_empty_parents(&self.directory, checkout, path);
+    }
+
     pub(super) fn id(&self) -> String {
         self.directory
             .path()
@@ -777,18 +782,20 @@ pub(super) fn fingerprint(root: &Root, path: &Path) -> io::Result<String> {
 /// Removes the folders above `path` that are now empty, never the checkout
 /// itself. Git shows no empty folder, so nothing else would say they remain.
 ///
-/// One with other permissions or another owner than its parent stays: what is
-/// put back later makes its folders anew, and could not give those back.
-pub(super) fn prune_empty_parents(checkout: &Root, path: &RepoPath) {
+/// One whose permissions or owner a new folder there would not get stays: what
+/// is put back later makes its folders anew, and could not give those back.
+fn prune_empty_parents(batch: &Root, checkout: &Root, path: &RepoPath) {
+    let Ok(plain) = plain_access(batch) else {
+        return;
+    };
     let mut directory = path.as_path().parent();
     while let Some(empty) = directory.filter(|path| !path.as_os_str().is_empty()) {
-        let access = |metadata: Metadata| (metadata.mode(), metadata.uid(), metadata.gid());
         let removed = fs_safety::open_parent_beneath(checkout, empty)
             .map_err(io::Error::other)
             .and_then(|(parent, name)| {
                 let folder = fs_safety::metadata_beneath(&parent, Path::new(&name))
                     .map_err(io::Error::other)?;
-                if access(folder) != access(parent.metadata()?) {
+                if Access::of(&folder) != plain.inherit(&parent.metadata()?) {
                     return Err(io::Error::other("the folder has permissions of its own"));
                 }
                 fs_safety::remove_directory_within(&parent, &name).map_err(io::Error::other)
@@ -798,6 +805,52 @@ pub(super) fn prune_empty_parents(checkout: &Root, path: &RepoPath) {
         }
         directory = empty.parent();
     }
+}
+
+/// Who may use a file or folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Access {
+    mode: u32,
+    owner: u32,
+    group: u32,
+}
+
+impl Access {
+    const SETGID: u32 = 0o2000;
+
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            mode: metadata.mode() & 0o7777,
+            owner: metadata.uid(),
+            group: metadata.gid(),
+        }
+    }
+
+    /// What a folder made in `parent` gets when one made elsewhere gets this.
+    /// Darwin always takes the parent's group; Linux only from a setgid
+    /// folder, with the bit.
+    fn inherit(self, parent: &Metadata) -> Self {
+        let setgid = parent.mode() & Self::SETGID;
+        Self {
+            mode: self.mode | if cfg!(target_os = "macos") { 0 } else { setgid },
+            group: if cfg!(target_os = "macos") || setgid != 0 {
+                parent.gid()
+            } else {
+                self.group
+            },
+            ..self
+        }
+    }
+}
+
+/// What a new folder gets from this process. Its umask can be read only by
+/// changing it for every thread, so a file made in the private batch shows it.
+fn plain_access(batch: &Root) -> io::Result<Access> {
+    const SAMPLE: &str = "sample";
+    let sample = fs_safety::open_or_create_within(batch, OsStr::new(SAMPLE), 0o777)
+        .map_err(io::Error::other)?;
+    fs_safety::unlink_within(batch, OsStr::new(SAMPLE)).map_err(io::Error::other)?;
+    Ok(Access::of(&sample.metadata()?))
 }
 
 /// Deletes a batch, unless it holds the only copy of a write that an undo set
@@ -842,6 +895,7 @@ pub(super) fn restore_path(
     checkout: &Root,
     path: &RepoPath,
 ) -> io::Result<()> {
+    check_folders(checkout, path)?;
     let Some(left) = left else {
         return return_file(batch, slot, checkout, path);
     };
@@ -867,6 +921,24 @@ pub(super) fn restore_path(
         replace(batch, slot, &aside, left, checkout, path)?;
     } else {
         return Err(changed());
+    }
+    Ok(())
+}
+
+/// Says what to do about a file or link that has taken the place of a folder
+/// above `path`. Undo never goes through one, whatever this sees.
+fn check_folders(checkout: &Root, path: &RepoPath) -> io::Result<()> {
+    for folder in path.as_path().ancestors().skip(1) {
+        if folder.as_os_str().is_empty() {
+            break;
+        }
+        // Beneath the one in the way there is only an error to read.
+        if fs_safety::metadata_beneath(checkout, folder).is_ok_and(|found| !found.is_dir()) {
+            return Err(io::Error::other(format!(
+                "{} is no longer a folder; move or rename it, then undo again",
+                folder.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -897,7 +969,7 @@ fn replace(
         Ok(_) => return_file(batch, slot, checkout, path),
         // The file had been deleted, so taking Git's away is the undo.
         Err(error) if error.is_not_found() => {
-            prune_empty_parents(checkout, path);
+            prune_empty_parents(batch, checkout, path);
             fs_safety::unlink_within(batch, &absence(slot)).map_err(io::Error::other)
         }
         Err(error) => Err(io::Error::other(error)),

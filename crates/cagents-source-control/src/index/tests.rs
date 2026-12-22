@@ -553,8 +553,7 @@ fn discard_requires_confirmation_and_never_removes_a_directory() {
             paths: vec![path("keep/file.txt")]
         }
     );
-    assert!(!worktree.path().join("keep/file.txt").exists());
-    assert!(worktree.path().join("keep").is_dir());
+    assert!(!worktree.path().join("keep").exists(), "it was emptied");
 }
 
 #[cfg(unix)]
@@ -605,6 +604,8 @@ fn discard_never_moves_a_file_outside_the_worktree_while_an_ancestor_is_swapped(
     let parked_link = worktree.path().join("parked-link");
     let active = worktree.path().join("sub");
     fs::create_dir(&parked_directory).unwrap();
+    // So that a discard doesn't empty the folder, and remove it.
+    fs::write(parked_directory.join("stays"), b"").unwrap();
     std::os::unix::fs::symlink(outside.path(), &parked_link).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1253,6 +1254,36 @@ fn undoing_a_discard_leaves_a_file_changed_since_and_keeps_its_copy() {
     );
 }
 
+#[test]
+fn undoing_a_discard_says_what_stands_in_its_folders_place() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.tracked.clear();
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    let undo = || {
+        index
+            .restore_discarded(&worktree, None, &recovery, &cancel)
+            .unwrap()
+    };
+
+    fs::write(worktree.join("new"), "newer work\n").unwrap();
+    let refused = undo();
+    let MutationOutcome::NotApplied { failure } = &refused.outcome else {
+        panic!("{refused:?}");
+    };
+    let said = failure.to_string();
+    assert!(said.contains("new is no longer a folder; move"), "{said}");
+    assert_eq!(fs::read(worktree.join("new")).unwrap(), b"newer work\n");
+
+    fs::rename(worktree.join("new"), worktree.join("moved")).unwrap();
+    assert_eq!(undo().recovery, None);
+    assert_eq!(fs::read(worktree.join("new/file")).unwrap(), b"untracked\n");
+}
+
 /// `git restore` deletes a folder standing at a tracked file's path, or a
 /// file standing at its folder's, with everything in it.
 #[test]
@@ -1333,20 +1364,47 @@ fn after_git(
     RepositoryService::new("git", Arc::new(AfterGit(after)))
 }
 
-/// Undo makes folders with ordinary permissions, so one with its own stays.
+/// The first file's folder goes with it.
+#[test]
+fn a_file_already_gone_with_its_folder_counts_as_discarded() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.tracked.clear();
+    request.untracked = ["new/file", "new/other"].map(path).to_vec();
+    let service = service();
+    let outcome = Index::new(&service)
+        .discard_undoably(&request, &CancellationToken::new())
+        .unwrap()
+        .outcome;
+    let MutationOutcome::Applied { mut paths } = outcome else {
+        panic!("{outcome:?}");
+    };
+    paths.sort();
+    assert_eq!(paths, request.untracked);
+    assert!(!worktree.join("new").exists());
+}
+
+/// Undo makes folders with ordinary permissions, so one with its own stays,
+/// even when its parent has the same.
 #[test]
 fn a_discard_removes_only_the_ordinary_folders_it_empties() {
     let fixture = tempfile::tempdir().unwrap();
     let worktree = fixture.path().join("checkout");
     let mut request = mixed_changes(&worktree);
     request.tracked.clear();
+    let access = |mode| fs::Permissions::from_mode(mode);
+    // What is made in it takes the setgid bit, on Linux.
+    fs::set_permissions(&worktree, access(0o2701)).unwrap();
     let files = ["emptied/deep/file", "shared/file", "private/file"];
     for name in files {
         fs::create_dir_all(worktree.join(name).parent().unwrap()).unwrap();
         fs::write(worktree.join(name), "work\n").unwrap();
     }
     fs::write(worktree.join("shared/other"), "stays\n").unwrap();
-    fs::set_permissions(worktree.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(worktree.join("private"), access(0o2701)).unwrap();
+    let emptied = || fs::metadata(worktree.join("emptied")).unwrap().mode();
+    let before = emptied();
     request.untracked = files.map(path).to_vec();
     let service = service();
     let index = Index::new(&service);
@@ -1364,7 +1422,8 @@ fn a_discard_removes_only_the_ordinary_folders_it_empties() {
         assert_eq!(fs::read(worktree.join(name)).unwrap(), b"work\n");
     }
     let private = fs::metadata(worktree.join("private")).unwrap();
-    assert_eq!(private.mode() & 0o7777, 0o700);
+    assert_eq!(private.mode() & 0o7777, 0o2701);
+    assert_eq!(emptied(), before);
 }
 
 /// Git would replace the only copy of the one that can't be saved.
