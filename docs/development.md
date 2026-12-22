@@ -1503,8 +1503,8 @@ output, as long as another 50 GiB fits above twice the floor after the same
 reservations. Otherwise it takes over the slot leased least recently. When the
 disk falls below twice the floor, each lease first empties the slot leased
 least recently, while more than one and a half times
-`CAGENTS_BUILD_REMOTE_SLOTS` have output; only if that leaves too little does it trim every slot
-nobody holds.
+`CAGENTS_BUILD_REMOTE_SLOTS` have output; only if that leaves too little does
+it trim every slot nobody holds.
 
 Builds also take the host's memory shares and share its CPUs
 through its jobserver. `CAGENTS_BUILD_REMOTE_JOBS` sets
