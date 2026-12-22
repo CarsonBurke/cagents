@@ -1644,8 +1644,11 @@ impl Cagents {
                 let label = account
                     .and_then(|account| self.account_label(&account))
                     .unwrap_or_else(|| "the other account".into());
-                format!("This conversation is on {label} now. Send your message again to go on.")
+                format!(
+                    "This conversation is on {label} now, and was sent nothing. Send a message to go on."
+                )
             }
+            Ok(ChatContinueOnReply::Stayed(why)) => why,
             Err(failure) => failure,
         };
         self.say_in_chat(card, note);

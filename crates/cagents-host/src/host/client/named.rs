@@ -358,7 +358,11 @@ fn dispatch(
                         },
                     },
                 )?;
-                super::super::agent_execution::take_over(host, client_id, request.chat)?;
+                super::super::agent_execution::refuse_agent_takeover(
+                    host,
+                    client_id,
+                    request.chat,
+                )?;
             }
             // The move takes seconds and is admitted on its own where it
             // changes anything, so nothing else waits for it.
@@ -366,8 +370,7 @@ fn dispatch(
                 host,
                 request.chat,
                 &request.account,
-            )
-            .map_err(|message| ProtocolError::new(ProtocolErrorCode::NotAdmitted, message, true))?;
+            );
             reply::<ChatContinueOn>(frame, proof, continued, Vec::new())
         }
         Some(ChatChildren::CAPABILITY) => {

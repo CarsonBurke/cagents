@@ -424,6 +424,11 @@ fn an_agents_connection_takes_no_cagents_agent_over() {
         .unwrap();
     process_request(&host, FULL, ClientRequest::Authenticate { authority }).unwrap();
 
+    // Nor does it move the agent to another account, which does the same.
+    let refused = refuse_agent_takeover(&host, FULL, chat).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+    refuse_agent_takeover(&host, USER, chat).unwrap();
+
     let interrupt = |client: u64| {
         crate::host::chat::process(
             &host,

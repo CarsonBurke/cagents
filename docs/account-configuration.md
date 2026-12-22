@@ -246,8 +246,8 @@ A chat that keeps its account, because that account was chosen for it or its
 project, stays where it stopped. Its limit card then offers **Continue on** the
 account with usage left. Pressing it moves the chat and asks it to finish the
 turn, as above. It then keeps the new account as it kept the old one. A chat
-with a subagent still working, or one that waits for your answer, says so
-and stays until that is done.
+with a subagent still working, one that waits for your answer, and one whose
+provider keeps a wakeup or job say so and stay until that is done.
 
 Sending a message or closing the chat keeps it from being asked to finish, and
 once it works again Stop stops it as usual. If its process has already ended by

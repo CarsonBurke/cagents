@@ -139,50 +139,76 @@ pub(in crate::host) fn interactive(
     apply(request)
 }
 
-/// Takes the agent whose conversation `chat` is, if it is one's, over from its
-/// owner, as a message the person sends it does.
-pub(in crate::host) fn take_over(
+/// Refuses the connection of an agent what would take the agent whose
+/// conversation `chat` is over from its owner, as only the person does.
+pub(in crate::host) fn refuse_agent_takeover(
     host: &SharedHost,
     client: ClientId,
     chat: TerminalId,
 ) -> Result<(), ProtocolError> {
+    if super::terminals::acting_for(host, client).is_none() {
+        return Ok(());
+    }
     let Some(registry) = host.services().execution_registry() else {
         return Ok(());
     };
-    let unavailable =
-        |message: String| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
-    let agent = || {
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(chat)
+        .map_err(|message| {
+            ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
+        })?;
+    if agent.is_none() {
+        return Ok(());
+    }
+    Err(ProtocolError::new(
+        ProtocolErrorCode::PermissionDenied,
+        super::terminals::Guardrail::AgentTakeover.refusal(),
+        false,
+    ))
+}
+
+/// Takes the agent whose conversation `chat` is, if it is one's, over from its
+/// owner for the person, as a message they send it does.
+pub(super) fn take_over(host: &SharedHost, chat: TerminalId) -> Result<(), String> {
+    let Some(registry) = host.services().execution_registry() else {
+        return Ok(());
+    };
+    let bound = || {
         registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .agent_for_session(chat)
-            .map_err(unavailable)
     };
-    let Some(bound) = agent()?.filter(|agent| !agent.closed) else {
+    let Some(agent) = bound()?.filter(|agent| !agent.closed) else {
         return Ok(());
     };
-    if super::terminals::acting_for(host, client).is_some() {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            super::terminals::Guardrail::AgentTakeover.refusal(),
-            false,
-        ));
-    }
-    let gate = agent_gate(host, bound.id);
+    let gate = agent_gate(host, agent.id);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     // Read under the gate: an adoption may have moved the agent since.
-    let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
-        return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
-    };
+    let agent = bound()?
+        .filter(|bound| bound.id == agent.id && runs_in(host, bound, chat))
+        .ok_or(delivery::UNFOLLOWED_RESTART)?;
     let detached = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .claim_chat_interaction(&agent)
-        .map_err(unavailable)?;
+        .claim_chat_interaction(&agent)?;
     if detached {
         announce(host, &registry);
     }
     Ok(())
+}
+
+/// Whether the process that runs `chat` now is the one `agent` is bound to.
+fn runs_in(host: &SharedHost, agent: &Agent, chat: TerminalId) -> bool {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state.chats.get(&chat).is_some_and(|record| {
+        agent
+            .session
+            .as_ref()
+            .is_some_and(|bound| bound.same_process(&HostedSession::Chat(record.session())))
+    })
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
