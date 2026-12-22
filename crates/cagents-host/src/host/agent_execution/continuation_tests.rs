@@ -275,6 +275,14 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
     eventually("the conversation being asked to go on", || {
         chat.prompts().len() == 2
     });
+    // What cagents scheduled for it is kept by its lineage.
+    let lineage = registry(&chat.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .session_lineage(successor)
+        .unwrap();
+    assert_eq!(lineage, Some(Lineage(chat.chat.id)));
     let asked = &chat.prompts()[1];
     assert!(
         asked.contains("Continued on Work. Personal is out until ")
@@ -451,6 +459,23 @@ fn a_move_waits_for_a_subagent_that_still_works() {
         stop.next = Next::Look(None);
     }
     chat.assert_moved();
+}
+
+/// A move would cancel what only the provider's own process remembers.
+#[test]
+fn a_conversation_whose_provider_keeps_its_wakeup_stays() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_provider_keeps_its_wakeup_stays").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEFORE_WAKEUP");
+    let handle = chat.handle(chat.chat.id);
+    assert!(!handle.stops_schedule());
+    assert!(handle.schedule_pending_until().is_some());
+    chat.hold(false);
+    chat.settled();
+    chat.assert_stays(1);
 }
 
 /// A close that finds the conversation between its two processes closes both,

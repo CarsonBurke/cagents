@@ -235,7 +235,9 @@ message. It moves to an account with usage left and is asked once to finish the
 turn. One line in the chat says what happened, such as "Continued on Work.
 Personal is out until Tuesday." The move first waits for the chat's subagents,
 open questions and queued messages, and for up to three minutes for commands it
-left running in the background. Interrupting or closing the chat, or sending a
+left running in the background. What cagents scheduled for the chat goes with it;
+a chat whose own provider keeps a wakeup or job stays where it is, since the move
+would cancel it. Interrupting or closing the chat, or sending a
 message, keeps it from being asked to finish. If its process has already ended
 by then, the chat still arrives under the other account and waits for you there;
 a message sent in that moment is refused, and can be sent again. The chat does
