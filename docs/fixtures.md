@@ -21,13 +21,16 @@ person.
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
+| Candidates to triage in three projects: filed, filed by nobody, as pull requests in every state, weeks old, and with agents at work on some | [`tests/fixtures/candidates-triage-scene.sh`](../tests/fixtures/candidates-triage-scene.sh), run from a steps file; its header lists its commands |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
 | A manual automation run whose acknowledgement never reaches the UI | [The one-shot daemon reply marker](#an-accepted-automation-run-whose-reply-was-lost) |
 | An automation pane opening while focus moves to sidebar search | [The delayed pane-open reply marker](#a-delayed-automation-pane-open) |
 | The inert draft copy older windows kept beside a pane whose conversation came back with a new proof (#4115) | [`tests/fixtures/stale-chat-copy.py`](../tests/fixtures/stale-chat-copy.py)` TITLE [DRAFT]`, run through `scripts/native-evidence env python3 ...` with the app window closed; it copies the first chat of the channel titled TITLE |
+| A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
+| Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
@@ -571,6 +574,12 @@ and the exact new content on the following bytes. Start with different
 file contents and use distinctive new text. The fixture drops the reply
 once it has seen those bytes in a request and on disk, then removes the
 marker so the editor can reconnect and read the file.
+
+To drop files on the app, run
+[`tests/fixtures/file-drag-source.py`](../tests/fixtures/file-drag-source.py)
+on the session's compositor with the `file://` URIs to offer, and `drive drag`
+from its **Drag files** label. Dropped on a chat in a device window, a file goes to
+the device's upload store under `devices/fixture-device/`.
 
 To hold a project open that the daemon has already admitted, as a registry
 busy with other work would, create `.cagents-fixture-hold-project-open` in the

@@ -1,6 +1,7 @@
-//! Every question the application asks opens with the keyboard on its safe
-//! answer, unless it is routine, and Escape takes it away, whether it is
-//! asked in a dialog or in place.
+//! Every question the application asks opens with the keyboard on the action
+//! the person asked for, or on its safe answer when they didn't expect the
+//! question, and Escape takes it away, whether it is asked in a dialog or in
+//! place.
 //!
 //! The test walks [`Question::ALL`] and opens each question through the
 //! update its user starts it with. A [`confirmation_surface`] or an
@@ -409,7 +410,9 @@ fn discard_changes() -> Opened {
     )
 }
 
-fn confirm_git_command() -> Opened {
+fn confirm_git_command(
+    request: impl FnOnce(sidebar::ActiveWorktreeKey) -> SidebarAction,
+) -> Opened {
     // A Git confirmation is raised only for the worktree the panel
     // is bound to.
     let mut app = tests::context_inspector_test_app(false);
@@ -433,10 +436,7 @@ fn confirm_git_command() -> Opened {
         &sidebar::SidebarFocus::Repository { worktree },
     ));
     let key = app.sidebar_state.active_worktree().unwrap().clone();
-    let opening = app.update(Message::Sidebar(SidebarAction::RequestAbortOperation {
-        key,
-        kind: crate::repository::OperationKind::Merge,
-    }));
+    let opening = app.update(Message::Sidebar(request(key)));
     opened(
         app,
         opening,
@@ -455,6 +455,20 @@ fn delete_sidebar_selection() -> Opened {
         id("dialog.sidebar-selection.close"),
         sidebar_selection_ui::focus_id(),
     )
+}
+
+fn delete_selected_worktrees() -> Opened {
+    let (mut app, directory) = sidebar_selection_ui::tests::select_worktrees();
+    let opening = app.begin_sidebar_group_delete();
+    Opened {
+        _keep: Box::new(directory),
+        ..opened(
+            app,
+            opening,
+            id("dialog.sidebar-selection.close"),
+            sidebar_selection_ui::focus_id(),
+        )
+    }
 }
 
 fn dismiss_candidates() -> Opened {
@@ -565,8 +579,21 @@ fn open(question: Question) -> Opened {
         )),
         Question::ResetSettings => reset_settings(),
         Question::DiscardChanges => discard_changes(),
-        Question::ConfirmGitCommand => confirm_git_command(),
+        Question::AbortGitOperation => {
+            confirm_git_command(|key| SidebarAction::RequestAbortOperation {
+                key,
+                kind: crate::repository::OperationKind::Merge,
+            })
+        }
+        Question::StageConflictMarkers => {
+            confirm_git_command(|key| SidebarAction::RequestStageConflictMarkers {
+                key,
+                selection: Vec::new(),
+                paths: vec![crate::repository::RepoPath::from_bytes(b"conflicted.txt").unwrap()],
+            })
+        }
         Question::DeleteSidebarSelection => delete_sidebar_selection(),
+        Question::DeleteSelectedWorktrees => delete_selected_worktrees(),
         Question::DismissCandidates => dismiss_candidates(),
         Question::RemoveProject => project_command(true),
         Question::DeleteWorktree => project_command(false),
@@ -658,16 +685,16 @@ fn escape() -> Message {
     }
 }
 
-/// A question that loses work opens on its dismissal, so a reflexive Enter
-/// keeps everything; only a routine question opens on its answer. Escape
-/// dismisses every one of them.
+/// A question about exactly what the person asked for opens on doing it; one
+/// they didn't expect opens on its dismissal, so a reflexive Enter keeps
+/// everything. Escape dismisses every one of them.
 #[test]
-fn every_question_opens_on_its_safe_answer_unless_routine_and_escape_dismisses_it() {
+fn every_question_opens_on_what_was_asked_for_or_its_safe_answer_and_escape_dismisses_it() {
     // The existing-checkout offer's plan runs Git, which runs outside the
     // parallel test process.
     if isolated_fixture_case(concat!(
         module_path!(),
-        "::every_question_opens_on_its_safe_answer_unless_routine_and_escape_dismisses_it"
+        "::every_question_opens_on_what_was_asked_for_or_its_safe_answer_and_escape_dismisses_it"
     )) {
         return;
     }
@@ -716,18 +743,18 @@ fn every_question_opens_on_its_safe_answer_unless_routine_and_escape_dismisses_i
             }
         }
         let expected = match question.consequence() {
-            Consequence::Routine(_) => confirm.clone(),
-            Consequence::Irreversible | Consequence::Authorization | Consequence::Report => {
+            Consequence::Routine(_) | Consequence::Requested => confirm.clone(),
+            Consequence::Unexpected | Consequence::Authorization | Consequence::Report => {
                 dismiss.clone()
             }
         };
         assert_eq!(
             tests::focused_element(view(&app).unwrap(), opening),
-            Some(expected),
+            Some(expected.clone()),
             "{question:?} opens with focus on the answer its consequence picks"
         );
-        if !matches!(question.consequence(), Consequence::Routine(_)) {
-            assert_ne!(dismiss, confirm, "{question:?} names two answers");
+        assert_ne!(dismiss, confirm, "{question:?} names two answers");
+        if expected == dismiss {
             // Enter on that focus dismisses the question.
             let enter = dialog_ui::tests::enter_control(view(&app).unwrap(), dismiss);
             drop(app.update(enter));
@@ -1204,7 +1231,7 @@ fn focused_in(
 }
 
 /// The routine questions are exactly the ones a person may choose not to be
-/// asked again, as #2711 decided; every other one keeps its dismissal first.
+/// asked again; one that loses work they didn't mention is always asked.
 #[test]
 fn only_skippable_questions_are_routine() {
     let routine = Question::ALL
@@ -1219,7 +1246,7 @@ fn only_skippable_questions_are_routine() {
     ] {
         assert_eq!(
             question.consequence(),
-            Consequence::Irreversible,
+            Consequence::Unexpected,
             "{question:?} loses a message nothing brings back"
         );
     }

@@ -309,6 +309,7 @@ pub(super) fn perform_update(
     // directly from the prepared tree instead of re-decompressing the tarball.
     let (staged, daemon_digest, prepared_ui_digest) = if supports_prepared {
         let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
+        let logged = fs::metadata(&job.log_path).map_or(0, |log| log.len());
         run_installer(
             installation,
             &release,
@@ -322,7 +323,11 @@ pub(super) fn perform_update(
             survivors,
             true,
             false,
-        )?;
+        )
+        .map_err(|error| match installer_reason(&job.log_path, logged) {
+            Some(reason) => invalid(format!("The release could not be prepared: {reason}")),
+            None => error,
+        })?;
         let (cli_file, _) =
             candidate::open_prepared_binary(&target_root.join("bin/cagents"), None)?;
         let staged = candidate::Staged::from_file(
@@ -1802,6 +1807,23 @@ pub(super) fn preflight_candidate_preparation(installer: &File) -> Result<(), Up
     ).map(|_| ()).map_err(|error| invalid(format!(
         "This release installer cannot retain a recovery target before shutdown: {error}. The source daemon and panes are still running; choose a release with prepared-candidate support"
     )))
+}
+
+/// Why the installer stopped, as the last thing it said in the job's log
+/// after its first `from` bytes: a disk too full for the release, for one,
+/// which the person can put right without reading the log.
+pub(super) fn installer_reason(log: &Path, from: u64) -> Option<String> {
+    const LONGEST: u64 = 64 * 1024;
+    let mut log = File::open(log).ok()?;
+    let start = from.max(log.metadata().ok()?.len().saturating_sub(LONGEST));
+    log.seek(SeekFrom::Start(start)).ok()?;
+    let mut said = Vec::new();
+    log.take(LONGEST).read_to_end(&mut said).ok()?;
+    String::from_utf8_lossy(&said)
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("cagents-install: "))
+        .map(str::to_owned)
 }
 
 #[allow(clippy::too_many_arguments)]

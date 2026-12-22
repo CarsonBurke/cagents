@@ -2,7 +2,9 @@
 //! them, whoever read them.
 
 use super::PullRequest;
-use crate::work::{self, Check, CheckState, Checks, DiffStat, PullRequestState, Read, Review};
+use crate::work::{
+    self, Check, CheckState, Checks, DiffStat, PullRequestState, Read, Review, Size,
+};
 
 /// A read of GitHub under way.
 pub struct Reading {
@@ -83,6 +85,9 @@ impl PullRequest {
             review,
             updated_at: self.updated_at.clone(),
             read: None,
+            size: self.work_size(),
+            created_at: self.created_at.clone(),
+            mergeable: self.merges_cleanly(),
         }
     }
 
@@ -106,6 +111,15 @@ impl PullRequest {
             "CONFLICTING" => Some(false),
             _ => None,
         }
+    }
+
+    /// The lines and files it changes, when they were read.
+    fn work_size(&self) -> Option<Size> {
+        Some(Size {
+            additions: self.additions?,
+            deletions: self.deletions?,
+            files: self.changed_files?,
+        })
     }
 
     /// The lines it adds and removes, when they were read.
