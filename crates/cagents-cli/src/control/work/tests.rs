@@ -6,7 +6,7 @@ use cagents::work::{
 
 const NOW: u64 = 1_800_000_000_000;
 
-fn item() -> Item {
+pub(super) fn item() -> Item {
     Item {
         project: "/repo/.git".into(),
         project_name: "repo".into(),

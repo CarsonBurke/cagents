@@ -1702,7 +1702,7 @@ mod tests {
         use crate::{
             agent_execution::Authority,
             candidates::items::{
-                Comment, ItemRecord, ItemRef, ItemRequest, Lines, Look, Place, Side, Spot,
+                Comment, Given, ItemRecord, ItemRef, ItemRequest, Lines, Look, Place, Side, Spot,
             },
             work::ItemKey,
         };
@@ -1748,6 +1748,7 @@ mod tests {
                     revision: 0,
                     place: Some(place),
                     earlier_pull_request: None,
+                    given: None,
                 },
                 Comment {
                     id: uuid::Uuid::from_u128(2),
@@ -1763,6 +1764,11 @@ mod tests {
                         }),
                     }),
                     earlier_pull_request: Some("https://github.com/owner/repo/pull/6".into()),
+                    given: Some(Given {
+                        revision: 0,
+                        at_unix_ms: 4_000,
+                        session: Some(crate::model::TerminalId(id)),
+                    }),
                 },
             ],
         }]);
