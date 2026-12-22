@@ -723,7 +723,6 @@ pub fn shared_cooldown(
 /// The cooldown last recorded, read without the host's lock: [`store`]
 /// replaces the file whole, so a reader never sees half of one. For a poller
 /// that must not wait behind another process's status read.
-#[cfg(any(feature = "ui", feature = "host"))]
 pub fn peek_cooldown(
     root: &Path,
     credentials: &str,
@@ -753,7 +752,6 @@ pub fn record_cooldown(
 /// waiting for it: the caller keeps the limit in its own budget, so a lost
 /// update costs another process one rate-limited request, while waiting
 /// could stall it behind a stopped holder.
-#[cfg(any(feature = "ui", feature = "host"))]
 pub fn try_record_cooldown(
     root: &Path,
     credentials: &str,

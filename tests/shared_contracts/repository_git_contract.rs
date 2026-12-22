@@ -564,6 +564,69 @@ fn history_reports_root_and_multi_parent_commits() {
 }
 
 #[test]
+fn a_work_range_is_what_a_branch_adds_since_it_left_its_base() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let add = |file: &str, message: &str| {
+        fixture.write(file, b"one\ntwo\n");
+        fixture.git_in_work(&["add", "-A"]);
+        fixture.commit(message)
+    };
+    add("a.txt", "root");
+    fixture.git_in_work(&["checkout", "--quiet", "-b", "feature"]);
+    let first = add("first.txt", "first\n\nWhy it is there.\n");
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    let base = add("base.txt", "the base moves on");
+    fixture.git_in_work(&["checkout", "--quiet", "feature"]);
+    fixture.git_in_work(&["merge", "--no-edit", "--quiet", "main"]);
+    let second = add("second.txt", "second");
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    add("later.txt", "the base moves on again");
+    // Neither the checkout's own branch nor what is uncommitted in it counts.
+    fixture.write("a.txt", b"uncommitted\n");
+
+    let service = fixture.service();
+    let read = |base: HistoryRevision, head: HistoryRevision| {
+        service
+            .work_range(&fixture.work(), &base, &head, &CancellationToken::new())
+            .expect("work range")
+    };
+    let branch = |name: &str| HistoryRevision::Reference {
+        name: ValidatedRefName::parse(format!("refs/heads/{name}")).unwrap(),
+    };
+    let range = read(branch("main"), branch("feature")).expect("both branches are here");
+    assert_eq!(range.head, second);
+    assert_eq!(range.merge_base, base);
+    let files: Vec<_> = range
+        .entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.added_lines))
+        .collect();
+    assert_eq!(
+        files,
+        [(path("first.txt"), Some(2)), (path("second.txt"), Some(2))]
+    );
+    // The merge that brought the branch up to date is not work of its own.
+    let commits: Vec<_> = range.commits.iter().map(|commit| &commit.oid).collect();
+    assert_eq!(commits, [&second, &first]);
+    assert_eq!(range.commits[1].body, "Why it is there.");
+    assert!(!range.more_commits);
+
+    // The same range by the commits it names, as a pull request's is.
+    let named = |oid: &Oid| HistoryRevision::Object { oid: oid.clone() };
+    assert_eq!(read(named(&base), named(&second)), Some(range));
+    // A commit nobody fetched, or a branch that is gone, is not here to read.
+    let elsewhere = named(&Oid::parse("b".repeat(40)).unwrap());
+    assert_eq!(read(named(&base), elsewhere), None);
+    assert_eq!(read(branch("gone"), branch("feature")), None);
+    // Nor is there anything between two histories that never met.
+    fixture.git_in_work(&["checkout", "--quiet", "--force", "--orphan", "apart"]);
+    add("apart.txt", "another root");
+    assert_eq!(read(branch("main"), branch("apart")), None);
+}
+
+#[test]
 fn history_of_an_unborn_branch_is_empty() {
     let Some(fixture) = Fixture::new() else {
         return;

@@ -761,6 +761,23 @@ pub struct BranchComparison {
     pub entries: Vec<DiffEntry>,
 }
 
+/// The most commits a [`WorkRange`] lists.
+pub const WORK_RANGE_COMMITS: usize = 100;
+
+/// What one commit adds to another, read by
+/// [`RepositoryService::work_range`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRange {
+    pub head: Oid,
+    /// Where the two parted, which the files are compared with.
+    pub merge_base: Oid,
+    pub entries: Vec<DiffEntry>,
+    /// Newest first, without merges: at most [`WORK_RANGE_COMMITS`].
+    pub commits: Vec<CommitSummary>,
+    /// There are more commits than `commits` lists.
+    pub more_commits: bool,
+}
+
 /// A pull request's endpoints, fetched into the private ref namespace so the
 /// comparison can be read without checking anything out.
 ///
@@ -2508,6 +2525,17 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
 const HISTORY_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%s%x00%b";
+
+/// What every `git log` read with [`parse_history`] starts with.
+fn log_arguments() -> Vec<OsString> {
+    vec![
+        OsString::from("log"),
+        OsString::from("--no-color"),
+        OsString::from("-z"),
+        format!("--format={HISTORY_FORMAT}").into(),
+        OsString::from("--date=raw"),
+    ]
+}
 
 /// Room for one `cat-file --batch` header above the content limit, so an
 /// oversize object still reports its true size before being rejected.
