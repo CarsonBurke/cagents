@@ -447,6 +447,69 @@ impl Call {
         "channel.create",
         "session.start",
     ];
+
+    /// What this call may do on the computer. Classified without a fallback
+    /// arm, so a new op doesn't compile until someone decides who may ask
+    /// for it.
+    pub const fn access(&self) -> Access {
+        match self {
+            Self::Ping {}
+            | Self::WatchSessions {}
+            | Self::UnwatchSessions {}
+            | Self::WatchNotifications {}
+            | Self::UnwatchNotifications {}
+            | Self::WatchConversation { .. }
+            | Self::UnwatchConversation { .. }
+            | Self::WatchTerminal { .. }
+            | Self::UnwatchTerminal { .. }
+            | Self::RefreshReadCheckpoint { .. }
+            | Self::LoadEarlier { .. }
+            | Self::ReadOutput { .. }
+            | Self::ReadDiff { .. }
+            | Self::ReadImage { .. }
+            | Self::ListCommands {} => Access::Read,
+            Self::AcknowledgeNotification { .. }
+            | Self::RegisterPush { .. }
+            | Self::UnregisterPush { .. }
+            | Self::ReadConversation { .. } => Access::Attend,
+            Self::Send { .. }
+            | Self::SendImage { .. }
+            | Self::SendImages { .. }
+            | Self::Interrupt { .. }
+            | Self::RemoveQueued { .. }
+            | Self::SendQueuedNow { .. }
+            | Self::SetModel { .. }
+            | Self::SetPermissionMode { .. }
+            | Self::SetFastMode { .. }
+            | Self::Compact { .. }
+            | Self::Answer { .. }
+            | Self::AnswerRequest { .. } => Access::Direct,
+            // A saved command starts a conversation of its own.
+            Self::RunCommand { .. }
+            | Self::WorkOptions { .. }
+            | Self::CreateWorktree { .. }
+            | Self::CreateChannel { .. }
+            | Self::StartSession { .. } => Access::StartWork,
+        }
+    }
+}
+
+/// What a [`Call`] may do on the computer, which the connection must be
+/// allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Reads, and what this connection watches.
+    Read,
+    /// Records what the person has seen and where to notify them.
+    Attend,
+    /// Speaks and decides as the person in a session that exists: messages,
+    /// answers to its requests, its settings and stopping it. A session that
+    /// runs tools without asking runs what it is told, so this can run
+    /// commands on the computer.
+    Direct,
+    /// Starts new work: a worktree, a channel or an agent, and what there is
+    /// to start. Under [`Feature::StartWork`].
+    StartWork,
 }
 
 /// How a message reaches a conversation that is already working.
