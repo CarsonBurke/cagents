@@ -16,21 +16,22 @@ use cosmic::{
 };
 
 use super::{
-    Action, Bulk, Cursor, FILTER_ID, LIST_ID, PROJECT_CONTROL_ID, STEWARD_CONTROL_ID, Seen, State,
-    author, can_queue, candidates, files, old_id, row_id,
+    Action, Cursor, FILTER_ID, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author, candidates, files,
+    old_id, row_id,
     rows::{self, Group, Line, Row},
 };
 use crate::{
     agent::Provider,
-    candidates::{Candidate, State as CandidateState, StewardMode},
+    candidates::{Candidate, State as CandidateState},
     design::{self, Tone, space},
     interaction::{RichTip, tooltip},
     settings::PullRequestFilter,
     sidebar::{AttentionState, WorktreePullRequestState},
     ui_controls::{
-        self, Calendar, ChecksSummary, Close, FadeText, Holds, Icon, icon_button,
+        self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
+        MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, option_of},
-        owned, placeholder, pointer_moves_focus, popover, popover_choice, popover_item,
+        mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
     },
     work::{CheckState, Item, PullRequest},
     work_ui::{self, Layout, Toned, sized_glyph},
@@ -373,12 +374,14 @@ impl<'a> View<'a> {
             .map(|(index, _)| index)
             .collect();
         let count = state.lines.len() - headings.len();
+        let sweep = MarkSweep::new();
+        let marks = sweep.clone();
         let list = listbox(
             ui_controls::culled_column(state.keys.clone(), move |index| {
                 let place = index - headings.partition_point(|heading| *heading < index);
                 match state.lines[index] {
                     Line::Project(group) => view.heading(&state.listing.groups[group]),
-                    Line::Row(row) => view.row(&state.rows[row], place, count, &calendar),
+                    Line::Row(row) => view.row(&state.rows[row], place, count, &calendar, &marks),
                     Line::Old => view.old(place, count),
                 }
             })
@@ -388,6 +391,7 @@ impl<'a> View<'a> {
             option_id(LIST_ID),
             "Candidates",
         );
+        let list = mark_sweep(list, &sweep).on_end(Action::CheckEnd);
         // A row the keyboard moves to scrolls into view as it takes focus.
         crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
             ui_controls::keep_in_place(
@@ -495,13 +499,14 @@ impl<'a> View<'a> {
             .into()
         };
         widget::row::with_children(vec![
-            mark(
+            row_mark(
                 ui_controls::passive_icon(self.picture(&group.project), design::LEADING_ICON_SIZE),
-                picked == total,
+                Checked::of(picked, total),
                 format!("Select all of {name}"),
-                HEADING_HEIGHT / 2.0,
-                self.gated(Action::CheckProject(group.project.clone())),
-            ),
+            )
+            .width(MARK_WIDTH)
+            .on_press_maybe(self.gated(Action::CheckProject(group.project.clone())))
+            .into(),
             design::body(name)
                 .font(cosmic::font::semibold())
                 .wrapping(iced::widget::text::Wrapping::None)
@@ -567,6 +572,7 @@ impl<'a> View<'a> {
         place: usize,
         count: usize,
         calendar: &Calendar,
+        sweep: &MarkSweep,
     ) -> Element<'a, Action> {
         let state = self.state;
         let entry = self.entry(row);
@@ -613,14 +619,15 @@ impl<'a> View<'a> {
         about.extend(self.size(row));
         about.push(entry.status());
 
+        let hover = hover_reveal::Region::new();
         let button = widget::button::custom(widget::row::with_children(vec![
-            mark(
-                entry.glyph(),
-                selected,
-                format!("Select {}", row.title),
-                TITLE_CENTER,
-                self.gated(Action::Check(row.card.clone())),
-            ),
+            row_mark(entry.glyph(), selected, format!("Select {}", row.title))
+                .region(&hover)
+                .line_center(TITLE_CENTER)
+                .width(MARK_WIDTH)
+                .on_press_maybe(self.gated(Action::Check(row.card.clone())))
+                .sweep(sweep, Action::CheckTo(row.card.clone()))
+                .into(),
             widget::column::with_children(vec![
                 widget::row::with_children(title)
                     .spacing(space::M)
@@ -650,7 +657,12 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .height(ROW_HEIGHT)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
-        option_of(owned(row.card.clone(), button), selected, place, count)
+        option_of(
+            owned(row.card.clone(), hover_reveal::region(button, &hover)),
+            selected,
+            place,
+            count,
+        )
     }
 
     /// Everything a row says, looked up.
@@ -720,10 +732,7 @@ impl<'a> View<'a> {
             entry.filed.map(|candidate| &candidate.state),
             Some(CandidateState::Queued { .. })
         ) {
-            (
-                "Queued for your steward automation".into(),
-                design::muted_text,
-            )
+            ("Queued for stewarding".into(), design::muted_text)
         } else {
             let filed = row
                 .filed
@@ -892,42 +901,30 @@ impl<'a> View<'a> {
                 .spacing(space::XS)
                 .align_y(Alignment::Center),
         );
-        match state.bulk {
-            Some(bulk) => {
-                toolbar = toolbar.push(
-                    widget::row::with_children(vec![
-                        ui_controls::activity_spinner(14.0, design::muted_color),
-                        design::caption(match bulk {
-                            Bulk::Steward(_) => "Queuing…",
-                            Bulk::Dismiss { .. } => "Dismissing…",
-                        })
+        let dismissable = state.targets(rows::is_open).len();
+        if state.dismissing {
+            toolbar = toolbar.push(
+                widget::row::with_children(vec![
+                    ui_controls::activity_spinner(14.0, design::muted_color),
+                    design::caption("Dismissing…")
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-                );
-            }
-            None => {
-                let queueable = state.targets(can_queue).len();
-                if queueable > 0 {
-                    toolbar = toolbar.push(self.steward_picker(queueable));
-                }
-                let dismissable = state.targets(rows::is_open).len();
-                if dismissable > 0 {
-                    toolbar = toolbar.push(
-                        icon_button(
-                            Icon::Delete,
-                            if dismissable == count {
-                                "Dismiss…".to_owned()
-                            } else {
-                                format!("Dismiss the {dismissable} filed for review…")
-                            },
-                        )
-                        .on_press_maybe(self.gated(Action::DismissSelected)),
-                    );
-                }
-            }
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+            );
+        } else if dismissable > 0 {
+            toolbar = toolbar.push(
+                icon_button(
+                    Icon::Delete,
+                    if dismissable == count {
+                        "Dismiss…".to_owned()
+                    } else {
+                        format!("Dismiss the {dismissable} filed for review…")
+                    },
+                )
+                .on_press_maybe(self.gated(Action::DismissSelected)),
+            );
         }
         let toolbar = toolbar
             .push(
@@ -943,46 +940,6 @@ impl<'a> View<'a> {
                 .padding(Padding::from([space::XS, space::S]).left(space::L))
                 .width(Length::Fill),
         ))
-    }
-
-    /// Hands the selection to the steward automation: `eligible` of it was
-    /// filed for review and isn't queued yet.
-    fn steward_picker(&self, eligible: usize) -> Element<'a, Action> {
-        let selected = self.state.selection.len();
-        self.menu(
-            STEWARD_CONTROL_ID,
-            "Steward",
-            "Queue the selection for your steward automation",
-            move || {
-                let scope = if eligible == selected {
-                    String::new()
-                } else {
-                    format!(" {eligible} of the {selected} selected can be queued.")
-                };
-                pointer_moves_focus(
-                    widget::column::with_children(vec![
-                        popover_item(
-                            Icon::CheckRunning.handle(),
-                            "Steward",
-                            format!(
-                                "Your steward automation keeps it moving, without merging.{scope}"
-                            ),
-                            Action::Steward(StewardMode::Soft),
-                        )
-                        .into(),
-                        popover_item(
-                            Icon::MergedPullRequest.handle(),
-                            "Steward to merge",
-                            format!("Your steward automation takes it through to merge.{scope}"),
-                            Action::Steward(StewardMode::Merge),
-                        )
-                        .into(),
-                    ])
-                    .width(MENU_WIDTH),
-                )
-            },
-            Action::StewardMenu,
-        )
     }
 }
 
@@ -1189,37 +1146,6 @@ fn provider_mark<'a>(provider: Provider, size: f32, opacity: f32) -> Element<'a,
             ..Default::default()
         }
     }))
-    .into()
-}
-
-/// A line's own mark, which also selects it: what the line is, or a check
-/// once it is selected. All of its leading edge is the target.
-fn mark<'a>(
-    glyph: Element<'a, Action>,
-    selected: bool,
-    name: String,
-    line_center: f32,
-    action: Option<Action>,
-) -> Element<'a, Action> {
-    widget::button::custom(
-        widget::container(if selected {
-            sized_glyph(
-                Icon::CheckboxChecked,
-                design::accent_color,
-                design::ROW_ICON_SIZE,
-            )
-        } else {
-            glyph
-        })
-        .center_x(MARK_WIDTH)
-        .center_y(line_center * 2.0),
-    )
-    .name(name)
-    .focus_stop(false)
-    .class(ui_controls::control_style(false, None))
-    .padding(0)
-    .height(Length::Fill)
-    .on_press_maybe(action)
     .into()
 }
 

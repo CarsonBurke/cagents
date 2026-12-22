@@ -15,6 +15,18 @@ pub struct Selection {
     cards: HashSet<CardRef>,
     /// Where a range starts: the row last toggled, or last opened.
     anchor: Option<CardRef>,
+    /// The drag down the rows' marks under way.
+    sweep: Option<Sweep>,
+}
+
+/// A drag from one row's mark to others', which does to every row it passes
+/// what pressing the first did to that one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sweep {
+    from: CardRef,
+    adds: bool,
+    /// What was selected before it, for the rows it leaves again.
+    before: HashSet<CardRef>,
 }
 
 impl Selection {
@@ -56,6 +68,41 @@ impl Selection {
             self.cards.insert(card.clone());
         }
         self.anchor = Some(card.clone());
+    }
+
+    /// A press on this row's mark begins a drag, and is about to toggle it.
+    pub fn begin_sweep(&mut self, card: &CardRef) {
+        self.sweep = Some(Sweep {
+            from: card.clone(),
+            adds: !self.contains(card),
+            before: self.cards.clone(),
+        });
+    }
+
+    /// The drag now goes from the row it began on to `card`, in the order
+    /// `shown` lists them. Returns whether there is a drag and both rows are
+    /// listed.
+    pub fn sweep_to(&mut self, card: &CardRef, shown: &[CardRef]) -> bool {
+        let Some(sweep) = &self.sweep else {
+            return false;
+        };
+        let place = |card: &CardRef| shown.iter().position(|row| row == card);
+        let (Some(from), Some(to)) = (place(&sweep.from), place(card)) else {
+            return false;
+        };
+        self.cards.clone_from(&sweep.before);
+        for passed in &shown[from.min(to)..=from.max(to)] {
+            if sweep.adds {
+                self.cards.insert(passed.clone());
+            } else {
+                self.cards.remove(passed);
+            }
+        }
+        true
+    }
+
+    pub fn end_sweep(&mut self) {
+        self.sweep = None;
     }
 
     /// Adds every row from the anchor to `card`, in the order `shown` lists
@@ -107,6 +154,9 @@ impl Selection {
     pub fn retain(&mut self, there: &HashSet<&CardRef>) -> bool {
         let before = self.cards.len();
         self.cards.retain(|card| there.contains(card));
+        if let Some(sweep) = &mut self.sweep {
+            sweep.before.retain(|card| there.contains(card));
+        }
         if self
             .anchor
             .as_ref()
@@ -210,5 +260,36 @@ mod tests {
         assert!(selection.retain(&still));
         assert_eq!(selected(&selection, &shown), shown[..2]);
         assert!(!selection.retain(&still), "nothing more to drop");
+    }
+
+    #[test]
+    fn a_drag_does_to_the_rows_it_passes_what_it_did_to_the_first_and_undoes_it_going_back() {
+        let shown = rows(6);
+        let mut selection = Selection::default();
+        selection.insert(&shown[3]);
+        let drag = |selection: &mut Selection, from: usize| {
+            selection.begin_sweep(&shown[from]);
+            selection.toggle(&shown[from]);
+        };
+        let picked = |selection: &Selection| -> Vec<usize> {
+            (0..shown.len())
+                .filter(|row| selection.contains(&shown[*row]))
+                .collect()
+        };
+        drag(&mut selection, 1);
+        // A quick pointer skips rows on the way.
+        assert!(selection.sweep_to(&shown[4], &shown));
+        assert_eq!(picked(&selection), [1, 2, 3, 4]);
+        assert!(selection.sweep_to(&shown[2], &shown));
+        assert_eq!(picked(&selection), [1, 2, 3], "3 was selected before");
+        assert!(selection.sweep_to(&shown[0], &shown));
+        assert_eq!(picked(&selection), [0, 1, 3]);
+        selection.end_sweep();
+        assert!(!selection.sweep_to(&shown[5], &shown));
+
+        // From a selected row it lets go of those it passes.
+        drag(&mut selection, 3);
+        assert!(selection.sweep_to(&shown[1], &shown));
+        assert_eq!(picked(&selection), [0]);
     }
 }

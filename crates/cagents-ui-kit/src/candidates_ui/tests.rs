@@ -946,19 +946,18 @@ fn a_failure_report_goes_beneath_the_notice_not_into_its_line() {
     );
 
     state.update(Action::SelectAll);
-    let [Effect::Queue { ids, .. }] = &state.update(Action::Steward(StewardMode::Soft))[..] else {
-        panic!("stewarding queues the selection");
-    };
-    let results = ids
-        .iter()
-        .map(|&candidate_id| {
+    let results = (1..=6)
+        .map(|n| {
             (
-                candidate_id,
+                id(n),
                 Err("Couldn't change candidates.\ndatabase is locked".to_owned()),
             )
         })
         .collect();
-    let effects = state.update(Action::Changed(Bulk::Steward(StewardMode::Soft), results));
+    let effects = state.update(Action::Dismissed {
+        delete_worktrees: false,
+        results,
+    });
     let [Effect::Notice { text, details, .. }, Effect::List(..)] = &effects[..] else {
         panic!("{effects:?}");
     };
@@ -1201,36 +1200,51 @@ fn the_selection_outlasts_reads_and_filters_and_drops_what_is_gone() {
     assert_eq!(state.selected(), [filed(5), filed(1)]);
 }
 
+/// A candidate queued before stewarding was a prompt is still there to
+/// dismiss. One the daemon refuses stays selected, to look at and try again.
 #[test]
-fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
-    let mut state = inbox();
+fn dismissing_takes_what_is_open_one_batch_at_a_time_and_keeps_refusals_selected() {
+    let mut filed_ones = six_candidates();
+    filed_ones[1].state = CandidateState::Queued {
+        mode: StewardMode::Merge,
+        attempt: uuid::Uuid::from_u128(9),
+    };
+    let mut state = listed(filed_ones);
     state.update(Action::SelectAll);
-    let effects = state.update(Action::Steward(StewardMode::Merge));
-    let [Effect::Queue { ids, mode }] = &effects[..] else {
+    let effects = state.update(Action::DismissSelected);
+    let [Effect::ConfirmDismiss(targets)] = &effects[..] else {
         panic!("{effects:?}");
     };
-    assert_eq!(*mode, StewardMode::Merge);
-    assert_eq!(ids.len(), 6);
-    assert!(
-        state.update(Action::Steward(StewardMode::Soft)).is_empty(),
-        "one bulk action at a time"
-    );
-    let results = ids
-        .iter()
-        .map(|candidate_id| {
-            if *candidate_id == id(3) {
-                (*candidate_id, Err("The daemon refused".to_owned()))
-            } else {
-                let mut queued = candidate(candidate_id.as_u128(), "Queued", 1);
-                queued.state = CandidateState::Queued {
-                    mode: StewardMode::Merge,
-                    attempt: uuid::Uuid::new_v4(),
-                };
-                (*candidate_id, Ok(Box::new(queued)))
-            }
+    let ids: Vec<_> = targets.iter().map(|target| target.id).collect();
+    assert_eq!(ids, (1..=6).map(id).collect::<Vec<_>>());
+    let confirmed = || Action::DismissConfirmed {
+        ids: ids.clone(),
+        delete_worktrees: false,
+    };
+    assert!(matches!(
+        state.update(confirmed())[..],
+        [Effect::Discard { .. }]
+    ));
+    assert!(state.update(confirmed()).is_empty(), "one batch at a time");
+    let results = (1..=6)
+        .map(|n| {
+            let mut dismissed = candidate(n, "Dismissed", 1);
+            dismissed.state = CandidateState::Discarded;
+            let refused = || Err("The daemon refused".to_owned());
+            (
+                id(n),
+                if n == 3 {
+                    refused()
+                } else {
+                    Ok(Box::new(dismissed))
+                },
+            )
         })
         .collect();
-    let effects = state.update(Action::Changed(Bulk::Steward(StewardMode::Merge), results));
+    let effects = state.update(Action::Dismissed {
+        delete_worktrees: false,
+        results,
+    });
     let [
         Effect::Notice {
             text,
@@ -1244,21 +1258,32 @@ fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
         panic!("{effects:?}");
     };
     assert!(
-        text.starts_with("Queued 5 of 6 candidates for stewarding to merge"),
+        text.starts_with("Dismissed 5 of 6 candidates. The other stays selected."),
         "{text}"
     );
-    assert_eq!(
-        state.selected(),
-        [filed(3)],
-        "the refused one stays selected"
-    );
-    // Already queued candidates are not queued again.
-    state.update(Action::SelectAll);
-    let effects = state.update(Action::Steward(StewardMode::Soft));
-    let [Effect::Queue { ids, .. }] = &effects[..] else {
-        panic!("{effects:?}");
-    };
-    assert_eq!(ids, &[id(3)]);
+    assert_eq!(state.selected(), [filed(3)]);
+}
+
+#[test]
+fn dragging_down_the_marks_selects_the_rows_passed() {
+    let mut state = viewing(two_projects(), Vec::new());
+    let card = |project, name| CardRef::of(&branch(project, name, "", 0));
+    state.update(Action::Check(card("atlas", "a")));
+    // Past the name of another project, and back.
+    state.update(Action::CheckTo(card("comet", "c")));
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    state.update(Action::CheckTo(card("atlas", "b")));
+    assert_eq!(picked(&state), ["First", "Second"]);
+    assert_eq!(current(&state).as_deref(), Some("Second"));
+    state.update(Action::CheckEnd);
+    state.update(Action::CheckTo(card("comet", "c")));
+    assert_eq!(picked(&state), ["First", "Second"], "the drag was over");
+
+    // A press with Shift takes a range, which moving on leaves alone.
+    state.set_modifiers(Modifiers::SHIFT);
+    state.update(Action::Check(card("comet", "c")));
+    state.update(Action::CheckTo(card("atlas", "b")));
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
 }
 
 #[test]
@@ -1290,12 +1315,10 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
         candidate.state = CandidateState::Discarded;
         Box::new(candidate)
     };
-    let effects = state.update(Action::Changed(
-        Bulk::Dismiss {
-            delete_worktrees: true,
-        },
-        vec![(id(2), Ok(dismissed(2))), (id(5), Ok(dismissed(5)))],
-    ));
+    let effects = state.update(Action::Dismissed {
+        delete_worktrees: true,
+        results: vec![(id(2), Ok(dismissed(2))), (id(5), Ok(dismissed(5)))],
+    });
     assert!(state.selected().is_empty());
     assert_eq!(shown(&state).len(), 4, "dismissed work leaves the list");
     assert!(matches!(
@@ -1410,15 +1433,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         1_200.0,
         &widths,
     );
-    assert_eq!(
-        selection,
-        [
-            "Select all 4",
-            "Queue the selection for your steward automation",
-            "Dismiss…",
-            "Clear selection",
-        ]
-    );
+    assert_eq!(selection, ["Select all 4", "Dismiss…", "Clear selection",]);
 }
 
 #[test]

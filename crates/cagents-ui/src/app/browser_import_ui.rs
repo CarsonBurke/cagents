@@ -963,8 +963,10 @@ impl Cagents {
                                 let found = &state.found[index];
                                 rows.push(
                                     crate::ui_controls::field::checkbox(
-                                        !found.sites.is_empty()
-                                            && found.selected.len() == found.sites.len(),
+                                        crate::ui_controls::CheckState::of(
+                                            found.selected.len(),
+                                            found.sites.len(),
+                                        ),
                                     )
                                     .label(format!(
                                         "{} · {} selected",

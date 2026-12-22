@@ -17973,7 +17973,7 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
 #[test]
 fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     use crate::candidates::{Candidate, CandidateId, State};
-    use crate::candidates_ui::{Action, Bulk, Listed};
+    use crate::candidates_ui::{Action, Listed};
     let (mut app, _directory, project, worktree) = deletable_worktree_app();
     let _ = app.open_candidates(None);
     let id = CandidateId::new_v4();
@@ -18001,12 +18001,10 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     let _ = app.sync_candidates_enabled();
     assert!(!app.candidates_ui.reading());
 
-    let _ = app.update(Message::CandidatesUi(Action::Changed(
-        Bulk::Dismiss {
-            delete_worktrees: true,
-        },
-        vec![(id, Ok(Box::new(dismissed.clone())))],
-    )));
+    let _ = app.update(Message::CandidatesUi(Action::Dismissed {
+        delete_worktrees: true,
+        results: vec![(id, Ok(Box::new(dismissed.clone())))],
+    }));
     assert!(
         app.project_ui
             .deleting_directory(Path::new("/repo/feature")),
@@ -18029,12 +18027,10 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     );
 
     // A dismissal refused, in bulk or from a page since closed, says so.
-    let _ = app.update(Message::CandidatesUi(Action::Changed(
-        Bulk::Dismiss {
-            delete_worktrees: false,
-        },
-        vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
-    )));
+    let _ = app.update(Message::CandidatesUi(Action::Dismissed {
+        delete_worktrees: false,
+        results: vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
+    }));
     let notice = app
         .notices
         .recent()

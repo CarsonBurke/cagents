@@ -9,7 +9,7 @@ use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
-    Action, Bulk, BulkResults, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Dismissals, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 use crate::work_ui::{CardRef, Destination};
@@ -321,30 +321,11 @@ impl Cagents {
                 move |result| Action::Listed(ticket, result),
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
-            Effect::Queue { ids, mode } => {
-                let bulk = Bulk::Steward(mode);
-                candidates_bulk(bulk, ids, move |client, authority, id| {
-                    candidate(client.candidates(
-                        authority,
-                        Request::Queue {
-                            id,
-                            mode,
-                            attempt: uuid::Uuid::new_v4(),
-                        },
-                    )?)
-                })
-            }
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
                 ids,
                 delete_worktrees,
-            } => candidates_bulk(
-                Bulk::Dismiss { delete_worktrees },
-                ids,
-                |client, authority, id| {
-                    candidate(client.candidates(authority, Request::Discard { id })?)
-                },
-            ),
+            } => dismiss_candidates(ids, delete_worktrees),
             Effect::DeleteWorktrees {
                 dismissed,
                 text,
@@ -775,26 +756,16 @@ fn unexpected(response: &Response) -> crate::control::ControlError {
     }
 }
 
-/// Carries out one change on each candidate in turn over one connection,
-/// off the update thread, answering how each came out. A refusal for one
+/// Dismisses each candidate in turn over one connection, off the update
+/// thread, answering how each came out. A refusal for one
 /// candidate does not stop the rest; losing the daemon fails those left.
-fn candidates_bulk(
-    bulk: Bulk,
-    ids: Vec<CandidateId>,
-    change: impl Fn(
-        &mut crate::control::ControlClient,
-        crate::agent_execution::Authority,
-        CandidateId,
-    ) -> Result<Box<wire::Candidate>, crate::control::ControlError>
-    + Send
-    + 'static,
-) -> Task<Message> {
+fn dismiss_candidates(ids: Vec<CandidateId>, delete_worktrees: bool) -> Task<Message> {
     let activity = super::request_failure::Activity::ChangeCandidates;
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
     cosmic::task::future(async move {
         let fallback = ids.clone();
-        let results = tokio::task::spawn_blocking(move || -> BulkResults {
+        let results = tokio::task::spawn_blocking(move || -> Dismissals {
             let mut client = match context.connect_for(true, transport::Purpose::Mutation, activity)
             {
                 Ok(client) => client,
@@ -805,7 +776,10 @@ fn candidates_bulk(
             let mut results = Vec::with_capacity(ids.len());
             let mut ids = ids.into_iter();
             while let Some(id) = ids.next() {
-                match change(&mut client, context.authority(), id) {
+                let answer = client
+                    .candidates(context.authority(), Request::Discard { id })
+                    .and_then(candidate);
+                match answer {
                     Ok(candidate) => results.push((id, Ok(candidate))),
                     Err(error) => {
                         // The daemon's answer refusing this one: the next
@@ -841,7 +815,10 @@ fn candidates_bulk(
                 .map(|id| (id, Err(failure.clone())))
                 .collect()
         });
-        Message::CandidatesUi(Action::Changed(bulk, results))
+        Message::CandidatesUi(Action::Dismissed {
+            delete_worktrees,
+            results,
+        })
     })
 }
 

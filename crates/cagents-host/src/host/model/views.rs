@@ -1560,15 +1560,16 @@ fn adopt_authenticated_pane(
             });
             if !replacing_console
                 && !retained.iter().any(|source| {
-                    terminal(source).as_ref() == Some(current)
-                        && match (source, successor) {
-                            (HostedSession::Terminal(_), HostedSession::Terminal(_)) => true,
-                            (HostedSession::Chat(old), HostedSession::Chat(next)) => {
-                                crate::chat::is_upgrade_recovery(old, next)
-                                    || crate::chat::is_upgrade_identity_learning(old, next)
-                            }
-                            _ => false,
+                    terminal(source).as_ref().is_some_and(|source| {
+                        super::execution::same_authenticated_terminal(source, current)
+                    }) && match (source, successor) {
+                        (HostedSession::Terminal(_), HostedSession::Terminal(_)) => true,
+                        (HostedSession::Chat(old), HostedSession::Chat(next)) => {
+                            crate::chat::is_upgrade_recovery(old, next)
+                                || crate::chat::is_upgrade_identity_learning(old, next)
                         }
+                        _ => false,
+                    }
                 })
                 || !current
                     .continuity
@@ -1581,7 +1582,13 @@ fn adopt_authenticated_pane(
             {
                 return Ok(false);
             }
-            CardKind::Terminal(next)
+            CardKind::Terminal(
+                if !replacing_console && matches!(successor, HostedSession::Terminal(_)) {
+                    super::execution::adopt_terminal_observations(current, &next)
+                } else {
+                    next
+                },
+            )
         }
         _ => return Ok(false),
     };

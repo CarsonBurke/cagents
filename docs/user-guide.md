@@ -709,7 +709,7 @@ request yet, or pull requests.
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on. A
 worktree or conversation whose work was filed links to that page. A selection
-of filed work can be handed to your steward automation or dismissed together.
+of filed work can be dismissed together.
 
 Candidates are on by default. To remove them, turn off **Show candidates**
 under **Settings → General → Work**. The view, its button, links, palette

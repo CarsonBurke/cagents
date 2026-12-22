@@ -35,7 +35,7 @@ use rows::{Counts, Figures, Filter, Line, Listing, Row, Standing};
 
 use crate::{
     agent::{ActivityState, Provider},
-    candidates::{Candidate, CandidateId, Revision, State as CandidateState, StewardMode},
+    candidates::{Candidate, CandidateId, Revision, State as CandidateState},
     design,
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
@@ -51,7 +51,6 @@ pub const FILTER_ID: &str = "candidates.filter";
 /// The scrolled list of candidates, which the keyboard walks.
 pub const LIST_ID: &str = "candidates.list";
 const PROJECT_CONTROL_ID: &str = "candidates.project";
-const STEWARD_CONTROL_ID: &str = "candidates.steward";
 /// The most filed candidates the list reads, a page at a time.
 pub const MAX_LISTED: usize = 1_000;
 /// How often what was filed is checked while it, or a view linking to it, is
@@ -228,17 +227,8 @@ impl std::ops::DerefMut for ListRead {
     }
 }
 
-/// What the person asked to happen to every selected candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Bulk {
-    /// Queue each open candidate for the steward automation.
-    Steward(StewardMode),
-    /// Dismiss each open candidate, deleting its worktree too when asked.
-    Dismiss { delete_worktrees: bool },
-}
-
-/// Each candidate a bulk action reached, and how it came out.
-pub type BulkResults = Vec<(CandidateId, Result<Box<Candidate>, String>)>;
+/// Each candidate that was to be dismissed, and how that came out.
+pub type Dismissals = Vec<(CandidateId, Result<Box<Candidate>, String>)>;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -280,16 +270,18 @@ pub enum Action {
     ToggleCurrent,
     /// A row was clicked: it opens, or with Ctrl or Shift held, selects.
     Click(CardRef),
-    /// A row's own mark: adds the row to the selection or takes it out.
+    /// A row's own mark was pressed: adds the row to the selection or takes
+    /// it out, and does the same to the rows a drag from there passes.
     Check(CardRef),
+    /// That drag now goes from the row it began on to this one.
+    CheckTo(CardRef),
+    /// The button that pressed the mark was let go.
+    CheckEnd,
     /// A project's own mark: the same for every row listed under it.
     CheckProject(PathBuf),
     /// Selects every row listed.
     SelectAll,
     ClearSelection,
-    StewardMenu(bool),
-    /// Queues what is selected and still open for stewarding.
-    Steward(StewardMode),
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
     /// The person confirmed dismissing these candidates.
@@ -297,8 +289,11 @@ pub enum Action {
         ids: Vec<CandidateId>,
         delete_worktrees: bool,
     },
-    /// The daemon's answers to a bulk action.
-    Changed(Bulk, BulkResults),
+    /// The daemon's answers to dismissing them.
+    Dismissed {
+        delete_worktrees: bool,
+        results: Dismissals,
+    },
     /// Back to the list from a candidate's page.
     Back,
     /// What only a candidate's page does.
@@ -316,10 +311,8 @@ impl Action {
     /// Whether this only closes an open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(
-            self,
-            Self::ProjectMenu(false) | Self::StewardMenu(false) | Self::Dismiss(_)
-        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
+        matches!(self, Self::ProjectMenu(false) | Self::Dismiss(_))
+            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
 
     /// Whether this is a reply from work the application carried out, which
@@ -327,7 +320,7 @@ impl Action {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Self::Listed(..) | Self::Answer(..) | Self::Changed(..)
+            Self::Listed(..) | Self::Answer(..) | Self::Dismissed { .. }
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 
@@ -336,7 +329,7 @@ impl Action {
     /// deleting a dismissed candidate's worktree or saying a dismissal
     /// failed, follows even once the view that asked is gone.
     pub fn answers_change(&self) -> bool {
-        matches!(self, Self::Changed(..))
+        matches!(self, Self::Dismissed { .. })
             || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
     }
 }
@@ -364,15 +357,10 @@ pub enum Effect {
     List(Ticket, Option<Revision>),
     /// What only a candidate's page asks for.
     Page(page::Effect),
-    /// Queue each candidate for stewarding, answering [`Action::Changed`].
-    Queue {
-        ids: Vec<CandidateId>,
-        mode: StewardMode,
-    },
     /// Ask the person to confirm dismissing these, with what goes with them,
     /// answering [`Action::DismissConfirmed`].
     ConfirmDismiss(Vec<Candidate>),
-    /// Dismiss each candidate, answering [`Action::Changed`].
+    /// Dismiss each candidate, answering [`Action::Dismissed`].
     Discard {
         ids: Vec<CandidateId>,
         delete_worktrees: bool,
@@ -442,8 +430,8 @@ pub struct State {
     cursor: Option<Cursor>,
     /// The work picked to act on together.
     selection: Selection,
-    /// The bulk action the daemon is carrying out, if any; another waits.
-    bulk: Option<Bulk>,
+    /// Whether the daemon is dismissing what was selected; more waits.
+    dismissing: bool,
     /// The keyboard's modifiers as a row is clicked, which the application
     /// tracks for the window.
     modifiers: iced::keyboard::Modifiers,
@@ -776,7 +764,23 @@ impl State {
                 }
             }
             Action::Check(card) => {
+                // With Shift held the press selects a range, which a drag
+                // would only take apart again.
+                let sweeps = !self.modifiers.shift();
+                if sweeps {
+                    self.selection.begin_sweep(&card);
+                }
                 self.check(card);
+                Vec::new()
+            }
+            Action::CheckTo(card) => {
+                if self.selection.sweep_to(&card, &self.shown) {
+                    self.cursor = Some(Cursor::Card(card));
+                }
+                Vec::new()
+            }
+            Action::CheckEnd => {
+                self.selection.end_sweep();
                 Vec::new()
             }
             Action::CheckProject(project) => {
@@ -788,7 +792,6 @@ impl State {
                     .flat_map(|group| &group.rows);
                 self.selection
                     .toggle_all(listed.map(|row| &self.rows[*row].card));
-                self.close_unused_menu();
                 Vec::new()
             }
             Action::SelectAll => {
@@ -797,27 +800,12 @@ impl State {
             }
             Action::ClearSelection => {
                 self.selection.clear();
-                self.close_unused_menu();
                 Vec::new()
-            }
-            Action::StewardMenu(open) => self.toggle(STEWARD_CONTROL_ID, open),
-            Action::Steward(mode) => {
-                self.menu = None;
-                let ids: Vec<_> = self
-                    .targets(can_queue)
-                    .into_iter()
-                    .map(|candidate| candidate.id)
-                    .collect();
-                if self.bulk.is_some() || ids.is_empty() {
-                    return Vec::new();
-                }
-                self.bulk = Some(Bulk::Steward(mode));
-                vec![Effect::Queue { ids, mode }]
             }
             Action::DismissSelected => {
                 self.menu = None;
                 let targets: Vec<_> = self.targets(rows::is_open).into_iter().cloned().collect();
-                if self.bulk.is_some() || targets.is_empty() {
+                if self.dismissing || targets.is_empty() {
                     return Vec::new();
                 }
                 vec![Effect::ConfirmDismiss(targets)]
@@ -826,16 +814,19 @@ impl State {
                 ids,
                 delete_worktrees,
             } => {
-                if self.bulk.is_some() || ids.is_empty() {
+                if self.dismissing || ids.is_empty() {
                     return Vec::new();
                 }
-                self.bulk = Some(Bulk::Dismiss { delete_worktrees });
+                self.dismissing = true;
                 vec![Effect::Discard {
                     ids,
                     delete_worktrees,
                 }]
             }
-            Action::Changed(bulk, results) => self.changed(bulk, results),
+            Action::Dismissed {
+                delete_worktrees,
+                results,
+            } => self.dismissed(delete_worktrees, results),
             Action::Back | Action::Page(page::Action::Back) => {
                 let Some(page) = self.leave_page() else {
                     return Vec::new();
@@ -907,14 +898,6 @@ impl State {
     fn toggle(&mut self, menu: &'static str, open: bool) -> Vec<Effect> {
         self.menu = open.then_some(menu);
         Vec::new()
-    }
-
-    /// Closes the selection bar's menu once nothing is selected: the bar is
-    /// gone, and an open menu would only hold the list's keys.
-    fn close_unused_menu(&mut self) {
-        if self.selection.is_empty() && self.menu == Some(STEWARD_CONTROL_ID) {
-            self.menu = None;
-        }
     }
 
     /// Takes the page shown, keeping what was written on it and not sent.
@@ -1005,7 +988,6 @@ impl State {
         if !self.selection.is_empty() {
             self.selection
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
-            self.close_unused_menu();
         }
         self.arrange(standing);
         // The keyboard stays where it was when its row leaves the board.
@@ -1195,7 +1177,6 @@ impl State {
             self.selection.toggle(&card);
         }
         self.cursor = Some(Cursor::Card(card));
-        self.close_unused_menu();
     }
 
     /// The keyboard's modifiers, which decide what a click on a row does.
@@ -1243,11 +1224,11 @@ impl State {
             .collect()
     }
 
-    /// Takes the daemon's answers to a bulk action: the candidates it
-    /// changed leave the selection, and those it refused stay, so the
+    /// Takes the daemon's answers to a dismissal: the candidates it
+    /// dismissed leave the selection, and those it refused stay, so the
     /// person can try them again.
-    fn changed(&mut self, bulk: Bulk, results: BulkResults) -> Vec<Effect> {
-        self.bulk = None;
+    fn dismissed(&mut self, delete_worktrees: bool, results: Dismissals) -> Vec<Effect> {
+        self.dismissing = false;
         let held = self.holds(Instant::now());
         let total = results.len();
         let mut dismissed = Vec::new();
@@ -1256,13 +1237,7 @@ impl State {
             match result {
                 Ok(candidate) => {
                     self.selection.remove(&rows::card(&candidate));
-                    if matches!(
-                        bulk,
-                        Bulk::Dismiss {
-                            delete_worktrees: true
-                        }
-                    ) && !candidate.worktree_gone
-                    {
+                    if delete_worktrees && !candidate.worktree_gone {
                         dismissed.push(id);
                     }
                     self.replace(*candidate);
@@ -1282,30 +1257,15 @@ impl State {
         }
         self.reread(held);
         let done = total - refused.len();
-        let text = match bulk {
-            Bulk::Steward(mode) => {
-                let how = match mode {
-                    StewardMode::Soft => "for stewarding",
-                    StewardMode::Merge => "for stewarding to merge",
-                };
-                if refused.is_empty() {
-                    format!("Queued {} {how}", candidates(done))
-                } else {
-                    format!("Queued {done} of {} {how}", candidates(total))
-                }
-            }
-            Bulk::Dismiss { delete_worktrees } => {
-                let and = if delete_worktrees && !dismissed.is_empty() {
-                    ", deleting their worktrees"
-                } else {
-                    ""
-                };
-                if refused.is_empty() {
-                    format!("Dismissed {}{and}", candidates(done))
-                } else {
-                    format!("Dismissed {done} of {}{and}", candidates(total))
-                }
-            }
+        let and = if dismissed.is_empty() {
+            ""
+        } else {
+            ", deleting their worktrees"
+        };
+        let text = if refused.is_empty() {
+            format!("Dismissed {}{and}", candidates(done))
+        } else {
+            format!("Dismissed {done} of {}{and}", candidates(total))
         };
         let warning = !refused.is_empty();
         // One reason is enough to act on; a whole list of them would bury
@@ -1454,11 +1414,6 @@ impl State {
         }
         .view()
     }
-}
-
-/// Whether a steward can take a candidate: it is open and not queued yet.
-fn can_queue(state: &CandidateState) -> bool {
-    *state == CandidateState::Open
 }
 
 /// The control a row is, for the keyboard to move to: the same node in every

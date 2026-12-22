@@ -5,6 +5,8 @@
 pub mod accessibility_probe;
 pub mod accessible_bounds;
 pub mod button;
+mod checkbox;
+pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
 pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
 mod culled_column;
@@ -44,6 +46,8 @@ mod reserved;
 mod responsive;
 mod row_end;
 pub use row_end::{RowEnd, RowFill, row_end};
+mod row_mark;
+pub use row_mark::{MarkSweep, RowMark, SweptMarks, mark_sweep, row_mark};
 pub mod segmented;
 pub mod select;
 mod shrinkable;
