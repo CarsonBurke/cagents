@@ -132,6 +132,10 @@ HELD = "CAGENTS_BUILD_OFFLOAD_HELD"
 # keeps unless CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB says otherwise; see
 # INCREMENTAL_BUDGET in the agent.
 INCREMENTAL_GIB = 20
+# How many checkouts' build output the build host keeps, disk allowing, unless
+# CAGENTS_BUILD_REMOTE_WORKSPACES says otherwise: far more checkouts take turns
+# there than build at once.
+WORKSPACES = 24
 # Set to 1, the build host's own commands build in its slots rather than
 # here: what they make comes back, and the slots keep the build output.
 LOOPBACK = "CAGENTS_BUILD_REMOTE_LOOPBACK"
@@ -1762,6 +1766,33 @@ def trim_free(base, budget, floor, mine=None):
     return trimmed
 
 
+def retire(base, keep, mine):
+    """Moves out all the build output of the slot whose checkout has been away
+    longest, while more than `keep` slots under `base` have some, and returns
+    that slot. When the disk is short this costs one checkout its output where
+    a trim would cost every one its incremental state. Never `mine`, nor a
+    slot a lease or a command holds, by the locks trim_free takes."""
+    filled = []
+    for index in slot_indices(base):
+        slot = os.path.join(base, f"slot-{index}")
+        if os.path.isdir(os.path.join(slot, "src", "target")):
+            with contextlib.suppress(OSError):
+                filled.append((os.stat(os.path.join(slot, "owner")).st_mtime_ns, slot))
+    for _, slot in sorted(filled) if len(filled) > keep else ():
+        if slot == mine:
+            continue
+        with contextlib.suppress(OSError), open(os.path.join(slot, "lock"), "a") as lock, \
+                open(os.path.join(slot, "running"), "a") as running:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            evict(slot, os.path.join(slot, "src", "target"))
+            # It is no longer filling, so its room is another's to take.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(slot, "made"))
+            return slot
+    return None
+
+
 def record_line(path, entry, limit=LEASE_RECORD_BYTES):
     """Adds `entry` to the record at `path`, one line each, the older half
     dropped past a bound."""
@@ -2369,6 +2400,9 @@ if command == "lease":
         except Exception:
             # A damaged record leaves the slot's distance unknown.
             return None
+    # How many workspaces keep build output, for more checkouts to come back
+    # to their own than build at once.
+    workspaces = int(sys.argv[15]) if len(sys.argv) > 15 else 0
     def free():
         stat = os.statvfs(base)
         return stat.f_bavail * stat.f_frsize
@@ -2401,19 +2435,26 @@ if command == "lease":
                 return False
             return time.time() - made < SLOT_FILLS
         pending = SLOT_DISK * sum(1 for index in existing if growing(index))
-        # Allocate a spare workspace only to replace one pinned by a test,
-        # with at most one spare per build slot.
-        if not existing or (not full and len(existing) < slots + min(slots, testing)
-                            and free() - floor - pending >= SLOT_DISK):
+        # A workspace replaces one pinned by a test, with at most one spare
+        # per build slot, or keeps one more checkout's build output, which
+        # costs others none of theirs only while the disk is not short.
+        room = free() - floor - pending
+        filled = [index for index in existing if built(index) or index in active]
+        roomy = (len(filled) < workspaces
+                 and free() - pressure_floor(base, floor) - pending >= SLOT_DISK)
+        if not existing or not full and (
+                roomy and len(filled) == len(existing)
+                or len(existing) < slots + min(slots, testing) and room >= SLOT_DISK):
             indices.append(max(existing, default=-1) + 1)
 
         def order(index):
             # Prefer this checkout's slots. Within each group keep existing
-            # build output, then favor the newest own or oldest foreign slot.
+            # build output, then favor the newest own or oldest foreign slot;
+            # a further workspace may take a new checkout before those.
             own = owner(index) == key
             has_output = built(index)
             recency = -leased_at(index) if own else leased_at(index) if has_output else 0
-            return (not own, not has_output, recency, index)
+            return (not own, has_output if roomy and not own else not has_output, recency, index)
 
         return sorted(indices, key=order), False, full
     # Whether this lease waits for its checkout's own slot, held by
@@ -2471,9 +2512,6 @@ if command == "lease":
                     # slots first.
                     not (os.path.isdir(slot) and leased(slot)) and waiting_for_own(order))):
                 break
-            if not os.path.isdir(slot):
-                os.makedirs(os.path.join(slot, "src"), exist_ok=True)
-                open(os.path.join(slot, "made"), "a").close()
             os.makedirs(os.path.join(slot, "src"), exist_ok=True)
             lock = open(os.path.join(slot, "lock"), "a")
             try:
@@ -2481,6 +2519,9 @@ if command == "lease":
             except BlockingIOError:
                 lock.close()
                 continue
+            if not built(index):
+                # It fills from now on, whether new or emptied before.
+                Path(slot, "made").touch()
             queue_ms = (time.monotonic_ns() - queue_started) // 1_000_000
             taken = True
             break
@@ -2547,6 +2588,10 @@ if command == "lease":
     # builds used last within its budget; below twice the floor, so does
     # every slot no lease holds. The removal itself goes on after.
     pressed = free() < pressure_floor(base, floor)
+    retired = retire(base, slots + slots // 2, slot) if pressed else None
+    if retired is not None and free() - floor >= TRIM_ALONGSIDE:
+        # That is room enough for now; the others keep what they have.
+        pressed = False
     trimmed = [slot]
     # The trim goes on while the caller sends the sources, which it leaves
     # alone: it holds TRIMMING, and a command starts Cargo only once it has
@@ -2594,6 +2639,8 @@ if command == "lease":
         if not announced:
             slow.cancel()
             slow.join()
+    if retired is not None:
+        trimmed.append(retired)
     if free() < floor:
         # What it moved out may be enough.
         say("wait")
@@ -3248,6 +3295,7 @@ class Offload:
         self.slots = positive(environment, "CAGENTS_BUILD_REMOTE_SLOTS", 8)
         # Unset: the host shares its CPUs among the builds running there.
         self.jobs = positive(environment, "CAGENTS_BUILD_REMOTE_JOBS", 0) or None
+        self.workspaces = positive(environment, "CAGENTS_BUILD_REMOTE_WORKSPACES", WORKSPACES, least=0)
         self.floor = positive(environment, "CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB", 40)
         self.incremental = positive(environment, "CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB",
                                     INCREMENTAL_GIB, least=0)
@@ -3741,7 +3789,7 @@ class Offload:
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
                         self.compile_identity(directory), self.source_tree(top), self.place(top),
-                        self.command_timeout, "train" if self.in_train(top) else ""),
+                        self.command_timeout, "train" if self.in_train(top) else "", self.workspaces),
             timeout=None, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
