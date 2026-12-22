@@ -10,7 +10,7 @@ use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{
     self as wire, CandidateId, Request, Response,
     items::{ItemRecord, ItemRef, ItemRequest, MAX_ITEMS},
-    quoted,
+    quoted::{self, Asked},
 };
 use crate::candidates_ui::{
     Action, Dismissals, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
@@ -362,26 +362,27 @@ impl Cagents {
     }
 
     /// Reads the comments on what an agent is to be asked about.
-    fn read_asked(&mut self, request: u64, items: Vec<ItemRef>) -> Task<Message> {
+    fn read_asked(&mut self, request: u64, asked: Vec<Asked>) -> Task<Message> {
         candidates_read(
             super::request_failure::Activity::ViewCandidates,
             move |client, authority| {
-                let mut asked = Vec::with_capacity(items.len());
+                let items: Vec<ItemRef> = asked.iter().flat_map(Asked::reads).cloned().collect();
+                let mut records = Vec::with_capacity(items.len());
                 for some in items.chunks(MAX_ITEMS) {
                     let request = ItemRequest::Read {
                         items: some.to_vec(),
                     };
                     // A daemon too old to keep comments has none.
-                    let mut records = client
-                        .candidate_items(authority.clone(), request)?
-                        .unwrap_or_default()
-                        .into_iter();
-                    asked.extend(
-                        some.iter()
-                            .map(|item| (item.clone(), records.next().unwrap_or_default())),
-                    );
+                    match client.candidate_items(authority.clone(), request)? {
+                        Some(read) => records.extend(read),
+                        None => break,
+                    }
                 }
-                Ok(asked)
+                let mut records = records.into_iter();
+                Ok(asked
+                    .into_iter()
+                    .map(|asked| asked.with(&mut records))
+                    .collect())
             },
             move |read| Action::AskedRead(request, read),
         )

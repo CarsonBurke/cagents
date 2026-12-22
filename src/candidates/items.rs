@@ -287,11 +287,11 @@ pub enum Side {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::work::{Dirty, Item};
 
-    fn item(state: &str, contains_local_head: bool) -> Item {
+    pub(in super::super) fn item(state: &str, contains_local_head: bool) -> Item {
         serde_json::from_value(serde_json::json!({
             "project": "/app/.git",
             "project_name": "app",

@@ -2,10 +2,15 @@
 //! names each item and quotes the comments that wait on it. The person sees
 //! and edits all of it, and what they send says which comments the agent got.
 
-use std::{collections::HashSet, fmt::Write, ops::Range, path::Path};
+use std::{
+    collections::HashSet,
+    fmt::Write,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use super::items::{Comment, GivenComment, ItemRecord, ItemRef, Lines, Place, Side};
-use crate::work::ItemKey;
+use crate::work::{Item, ItemKey};
 
 /// How much of a picture's description names it, in characters.
 const MAX_DESCRIPTION: usize = 120;
@@ -16,6 +21,53 @@ const COMMENT: &str = "  Comment";
 /// How an item without a pull request is named.
 const BRANCH: &str = "Branch ";
 const WORKTREE: &str = "Worktree ";
+
+/// Work an agent is to be asked about, as the daemon knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub item: ItemRef,
+    /// The finished pull request the board still shows for work that went on
+    /// after it. What was said on its page is not the item's own.
+    pub finished: Option<ItemRef>,
+}
+
+impl Asked {
+    pub fn of<S>(item: &Item<S>) -> Self {
+        let named = ItemRef::of(item);
+        let finished = item
+            .pull_request
+            .as_ref()
+            .filter(|_| named.pull_request.is_none())
+            .map(|pull_request| ItemRef {
+                project: PathBuf::new(),
+                key: item.key.clone(),
+                pull_request: Some(pull_request.url.clone()),
+            });
+        Self {
+            item: named,
+            finished,
+        }
+    }
+
+    /// What to read for it, whose records [`Self::with`] takes in this order.
+    pub fn reads(&self) -> impl Iterator<Item = &ItemRef> {
+        std::iter::once(&self.item).chain(&self.finished)
+    }
+
+    /// The item with everything the person said about it, oldest first.
+    pub fn with(self, records: &mut impl Iterator<Item = ItemRecord>) -> (ItemRef, ItemRecord) {
+        let mut record = records.next().unwrap_or_default();
+        if self.finished.is_some() {
+            for comment in records.next().unwrap_or_default().comments {
+                if !record.comments.iter().any(|own| own.id == comment.id) {
+                    record.comments.push(comment);
+                }
+            }
+            record.comments.sort_by_key(|comment| comment.at_unix_ms);
+        }
+        (self.item, record)
+    }
+}
 
 /// The draft about `items`, up to where the person's own words go. Only
 /// comments that wait are quoted: an agent has the others already.
@@ -595,6 +647,61 @@ mod tests {
         );
         let waiting = waiting(&[(pull_request(7), filed)]);
         assert_eq!(ids(&carried(&waiting, &text)), [1]);
+    }
+
+    /// A branch that went on after its pull request was merged is other work,
+    /// and what was said on that pull request's page still belongs in a chat
+    /// about it.
+    #[test]
+    fn comments_on_a_finished_pull_request_come_with_its_branch() {
+        let mut item = crate::candidates::items::tests::item("merged", false);
+        let asked = Asked::of(&item);
+        let branch = ItemRef {
+            pull_request: None,
+            key: ItemKey::Branch("fix".into()),
+            ..pull_request(7)
+        };
+        let page = ItemRef {
+            project: PathBuf::new(),
+            pull_request: pull_request(7).pull_request,
+            ..branch.clone()
+        };
+        assert_eq!(asked.reads().collect::<Vec<_>>(), [&branch, &page]);
+
+        let both = Comment {
+            at_unix_ms: 3,
+            ..on(7, comment(1, "Seen from both"))
+        };
+        let said = Comment {
+            at_unix_ms: 2,
+            ..on(7, comment(2, "Squash it"))
+        };
+        let own = comment(3, "Rename it");
+        let answers = [
+            record(vec![own.clone(), both.clone()]),
+            record(vec![said.clone(), both.clone()]),
+        ];
+        let asked = asked.with(&mut answers.into_iter());
+        assert_eq!(
+            asked,
+            (
+                branch.clone(),
+                record(vec![own.clone(), said.clone(), both.clone()])
+            )
+        );
+        let text = draft(&[asked]);
+        assert!(
+            text.contains("  Comment, left on https://github.com/me/app/pull/7:\n  > Squash it")
+        );
+        let filed = waiting(&[
+            (page, record(vec![said, both])),
+            (branch, record(vec![own])),
+        ]);
+        assert_eq!(ids(&carried(&filed, &text)), [2, 1, 3]);
+
+        // An open one is what the item is named by, and is read as that.
+        item.pull_request.as_mut().unwrap().state = crate::work::PullRequestState::Open;
+        assert_eq!(Asked::of(&item).reads().count(), 1);
     }
 
     /// The person writes around the quotes, and a comment can hold what

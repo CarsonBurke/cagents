@@ -2074,7 +2074,7 @@ fn asked(effects: &[Effect]) -> Vec<&work::ItemKey> {
     let [Effect::ReadAsked(_, items)] = effects else {
         panic!("{effects:?}");
     };
-    items.iter().map(|item| &item.key).collect()
+    items.iter().map(|asked| &asked.item.key).collect()
 }
 
 fn refused(effects: &[Effect]) -> &str {
@@ -2102,7 +2102,7 @@ fn an_agent_is_asked_about_the_rows_on_screen() {
         unreachable!()
     };
     assert_eq!(
-        items[0].pull_request.as_deref(),
+        items[0].item.pull_request.as_deref(),
         Some(pull_request(7, "First").url.as_str())
     );
     assert!(
@@ -2111,7 +2111,7 @@ fn an_agent_is_asked_about_the_rows_on_screen() {
     );
     let read: Vec<_> = items
         .iter()
-        .map(|item| (item.clone(), ItemRecord::default()))
+        .map(|asked| (asked.item.clone(), ItemRecord::default()))
         .collect();
     let effects = state.update(Action::AskedRead(*request, Ok(read.clone())));
     assert!(matches!(&effects[..], [Effect::OpenAsked(items)] if *items == read));

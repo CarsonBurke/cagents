@@ -39,6 +39,7 @@ use crate::{
     candidates::{
         Candidate, CandidateId, Revision, State as CandidateState,
         items::{ItemRecord, ItemRef},
+        quoted::Asked,
     },
     design,
     live_read::{LiveRead, Ticket},
@@ -370,7 +371,7 @@ pub enum Effect {
     /// What only a candidate's page asks for.
     Page(page::Effect),
     /// Read the person's comments on these, answering [`Action::AskedRead`].
-    ReadAsked(u64, Vec<ItemRef>),
+    ReadAsked(u64, Vec<Asked>),
     /// Open a new chat in the project of these, with a draft that names them
     /// and quotes the comments that wait.
     OpenAsked(Vec<(ItemRef, ItemRecord)>),
@@ -877,7 +878,7 @@ impl State {
                 match self.asked() {
                     Ok(rows) if rows.is_empty() => Vec::new(),
                     Ok(rows) => {
-                        let items = rows.into_iter().map(|row| self.item_ref(row)).collect();
+                        let items = rows.into_iter().map(|row| self.asked_of(row)).collect();
                         self.asks += 1;
                         self.asking = Some(self.asks);
                         vec![Effect::ReadAsked(self.asks, items)]
@@ -1353,18 +1354,21 @@ impl State {
     }
 
     /// How the daemon knows a row's work.
-    fn item_ref(&self, row: &Row) -> ItemRef {
+    fn asked_of(&self, row: &Row) -> Asked {
         let item = self
             .board
             .as_ref()
             .and_then(|board| board.items.get(row.item?));
         item.map_or_else(
-            || ItemRef {
-                project: row.card.project.clone(),
-                key: row.card.key.clone(),
-                pull_request: None,
+            || Asked {
+                item: ItemRef {
+                    project: row.card.project.clone(),
+                    key: row.card.key.clone(),
+                    pull_request: None,
+                },
+                finished: None,
             },
-            ItemRef::of,
+            Asked::of,
         )
     }
 
