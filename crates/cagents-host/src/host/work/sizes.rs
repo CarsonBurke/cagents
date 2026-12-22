@@ -11,20 +11,50 @@ use std::{
 
 use super::{Handle, Shared, board::ProjectView, census::Census, own::Span};
 use crate::{
-    repository::{ProcessExecutor, RepositoryService},
+    repository::{ProcessExecutor, ProcessFailureKind, RepositoryError, RepositoryService},
     work::{Board, Size},
 };
 
 /// Watchers are sent what was measured in the meantime this often.
 const REPORT: Duration = Duration::from_millis(500);
 
-/// Sizes by the commits they cover. `None` is one Git could not measure.
-pub(super) type Sizes = HashMap<Arc<Span>, Option<Size>>;
+/// How long until what Git didn't get to measure is tried again.
+const RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// Sizes by the commits they cover.
+pub(super) type Sizes = HashMap<Arc<Span>, Measured>;
+
+/// What came of measuring a branch.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Measured {
+    Size(Size),
+    /// Git can't compare its commits, such as those of another history.
+    Impossible,
+    /// Git was given up on then, for taking too long or failing to start.
+    Unfinished(Instant),
+}
+
+impl Measured {
+    pub(super) fn size(self) -> Option<Size> {
+        match self {
+            Self::Size(size) => Some(size),
+            Self::Impossible | Self::Unfinished(_) => None,
+        }
+    }
+
+    /// Whether to leave it at this for now.
+    fn stands(self) -> bool {
+        match self {
+            Self::Size(_) | Self::Impossible => true,
+            Self::Unfinished(at) => at.elapsed() < RETRY,
+        }
+    }
+}
 
 /// The commits of a card without a size.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Unmeasured {
-    repository: PathBuf,
+    pub repository: PathBuf,
     base: String,
     span: Arc<Span>,
 }
@@ -51,7 +81,8 @@ pub(super) fn unmeasured(
                 .projects
                 .iter()
                 .find(|project| project.repository == item.project)?;
-            (!sizes.contains_key(span) && item.is_candidate(project)).then(|| {
+            let stands = sizes.get(span).is_some_and(|measured| measured.stands());
+            (!stands && item.is_candidate(project)).then(|| {
                 (
                     item.touched_at_unix_ms(),
                     Unmeasured {
@@ -87,24 +118,32 @@ impl Handle {
 
     fn measure_commits<E: ProcessExecutor>(&self, census: &Census<'_, E>, commits: Unmeasured) {
         // The board that asked may predate the last few measured.
-        if self.shared().sizes.contains_key(&commits.span) {
+        let known = self.shared().sizes.get(&commits.span).copied();
+        if known.is_some_and(Measured::stands) {
             return;
         }
-        let size = super::super::service::attempt("Work board sizes", || {
-            census
-                .size_beyond(
-                    &commits.repository,
-                    &commits.base,
-                    &commits.span.head,
-                    &self.0.cancellation,
-                )
-                .map_err(|error| error.to_string())
+        let measured = super::super::service::attempt("Work board sizes", || {
+            match census.size_beyond(
+                &commits.repository,
+                &commits.base,
+                &commits.span.head,
+                &self.0.cancellation,
+            ) {
+                Ok(size) => Ok(Measured::Size(size)),
+                Err(RepositoryError::Process(failure))
+                    if failure.kind == ProcessFailureKind::Exit && failure.signal.is_none() =>
+                {
+                    tracing::debug!(%failure, head = %commits.span.head, "a branch can't be measured");
+                    Ok(Measured::Impossible)
+                }
+                Err(error) => Err(error.to_string()),
+            }
         })
-        .inspect_err(|error| {
-            tracing::debug!(%error, head = %commits.span.head, "a branch could not be measured");
-        })
-        .ok();
-        Arc::make_mut(&mut self.shared().sizes).insert(commits.span, size);
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, head = %commits.span.head, "a branch was not measured");
+            Measured::Unfinished(Instant::now())
+        });
+        Arc::make_mut(&mut self.shared().sizes).insert(commits.span, measured);
     }
 }
 
@@ -172,7 +211,8 @@ mod tests {
         let items = vec![
             card("old", 1, None),
             card("measured", 2, None),
-            card("unreadable", 3, None),
+            card("unrelated", 3, None),
+            card("unfinished", 3, None),
             card("new", 4, None),
             // GitHub counts an open pull request, a merged one is no longer
             // work, and neither is what everything lands on.
@@ -204,9 +244,16 @@ mod tests {
         let sizes = Sizes::from([
             (
                 own.of("measured").unwrap().span.clone(),
-                Some(Size::default()),
+                Measured::Size(Size::default()),
             ),
-            (own.of("unreadable").unwrap().span.clone(), None),
+            (
+                own.of("unrelated").unwrap().span.clone(),
+                Measured::Impossible,
+            ),
+            (
+                own.of("unfinished").unwrap().span.clone(),
+                Measured::Unfinished(Instant::now()),
+            ),
         ]);
         let mut board = Board {
             generated_at_unix_ms: 0,
@@ -229,25 +276,29 @@ mod tests {
             own,
             ..scan::Local::default()
         };
-        let asked = unmeasured(
-            &board,
-            &[ProjectView {
-                repository: Path::new("/repo/.git"),
-                name: "repo",
-                local: Some(&local),
-                scan_error: None,
-                forge: &crate::work::Forge::NotGitHub,
-                snapshot: None,
-            }],
-            &sizes,
-        );
-        assert_eq!(
+        let views = [ProjectView {
+            repository: Path::new("/repo/.git"),
+            name: "repo",
+            local: Some(&local),
+            scan_error: None,
+            forge: &crate::work::Forge::NotGitHub,
+            snapshot: None,
+        }];
+        let heads = |asked: &[Unmeasured]| {
             asked
                 .iter()
-                .map(|commits| commits.span.head.as_str())
-                .collect::<Vec<_>>(),
-            ["new", "old"]
-        );
+                .map(|commits| commits.span.head.clone())
+                .collect::<Vec<_>>()
+        };
+        let asked = unmeasured(&board, &views, &sizes);
+        assert_eq!(heads(&asked), ["new", "old"]);
         assert!(asked.iter().all(|commits| commits.base == "base"));
+
+        // What took too long is tried again after a while.
+        let mut later = sizes;
+        let given_up = Measured::Unfinished(Instant::now().checked_sub(RETRY).unwrap());
+        later.insert(local.own.of("unfinished").unwrap().span.clone(), given_up);
+        let asked = unmeasured(&board, &views, &later);
+        assert_eq!(heads(&asked), ["new", "unfinished", "old"]);
     }
 }
