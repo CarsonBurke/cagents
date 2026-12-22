@@ -57,7 +57,6 @@ pub enum CandidateCommand {
         page: Page,
     },
     /// Post a reply on a candidate's timeline.
-    #[command(group(ArgGroup::new("body").required(true).args(["text", "file"])))]
     Comment {
         /// Candidate UUID.
         id: Uuid,
@@ -78,10 +77,7 @@ pub enum CandidateCommand {
         id: Uuid,
     },
     /// Send your feedback to the authoring session or a new session.
-    #[command(
-        group(ArgGroup::new("destination").required(true).args(["author", "new_session"])),
-        group(ArgGroup::new("body").required(true).args(["text", "file", "review_file"]))
-    )]
+    #[command(group(ArgGroup::new("destination").required(true).args(["author", "new_session"])))]
     Feedback(FeedbackArgs),
 }
 
@@ -127,6 +123,6 @@ pub struct FeedbackArgs {
     #[command(flatten)]
     pub message: super::messages::MessageArgs,
     /// Read inline feedback as a JSON array of objects with file, line, commit and text fields.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["text", "file"])]
     pub review_file: Option<PathBuf>,
 }
