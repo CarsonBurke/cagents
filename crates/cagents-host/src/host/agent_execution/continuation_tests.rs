@@ -14,7 +14,10 @@ use crate::{
     terminal_ipc::ClientRequest,
     test_timing::eventually,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 const WINDOW: u64 = 1;
 /// A command that ran, and its result, as Claude keeps them.
@@ -32,6 +35,8 @@ struct Limited {
     root: PathBuf,
     accounts: Accounts,
     chat: chat::Session,
+    /// The conversation's ID with its provider, once that has confirmed it.
+    conversation: OnceLock<String>,
     /// Dropped first, so no move outlives its host.
     courier: Option<Courier>,
 }
@@ -108,6 +113,7 @@ impl Limited {
             root,
             accounts,
             chat,
+            conversation: OnceLock::new(),
             courier,
         }
     }
@@ -156,7 +162,15 @@ impl Limited {
         });
     }
 
+    /// The conversation's transcript under `account`.
     fn history(&self, account: &Account) -> PathBuf {
+        let conversation = self.conversation.get_or_init(|| {
+            let handle = self.handle(self.chat.id);
+            eventually("the provider naming the conversation", || {
+                handle.confirmed_session_id().is_some()
+            });
+            handle.confirmed_session_id().unwrap()
+        });
         let project: String = self
             .chat
             .launch
@@ -178,7 +192,7 @@ impl Limited {
             .unwrap()
             .join("projects")
             .join(project)
-            .join("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl")
+            .join(format!("{conversation}.jsonl"))
     }
 
     fn handle(&self, chat: TerminalId) -> runtime::Handle {
@@ -807,6 +821,12 @@ fn a_move_that_fails_reopens_the_conversation_where_it_was() {
     assert_eq!(running.len(), 1, "{running:?}");
     assert_eq!(running[0].1, home.to_str().unwrap());
     assert_eq!(chat.prompts().len(), 1);
+    let spawns = std::fs::read_to_string(chat.root.join("spawns")).unwrap();
+    assert_eq!(
+        spawns.lines().count(),
+        3,
+        "the original, the other account's and the reopened one"
+    );
 }
 
 impl Limited {
