@@ -1,9 +1,14 @@
 use super::*;
 use crate::terminal_ipc::{
-    ClientRequest, PROTOCOL_VERSION, ServerMessage, ServerResponse, decoding_from, encoding_for,
+    ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
+    decoding_from, encoding_for,
 };
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
+
+fn traced() -> Shapes {
+    Shapes::trace::<ClientEnvelope, ServerEnvelope>().unwrap_or_else(|error| panic!("{error}"))
+}
 
 #[test]
 fn candidate_steward_trigger_downgrades_to_manual_before_protocol_318() {

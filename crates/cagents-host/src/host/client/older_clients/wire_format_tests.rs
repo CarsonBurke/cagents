@@ -1,9 +1,7 @@
 //! Proofs for the older CLIs the daemon actually admits.
 
 use super::*;
-use crate::terminal_ipc::wire_contract::{
-    older_client_differences, recorded, traced, variant_count,
-};
+use crate::terminal_ipc::wire_contract::{older_client_differences, recorded, variant_count};
 
 /// By full name, because other enums are also called `Response`.
 const WORK_RESPONSE: &str = "cagents::work::Response";
@@ -27,7 +25,9 @@ const RETIRED_CHANNEL_WORK: [(&str, &[&str]); 3] = [
 
 #[test]
 fn every_older_client_is_proven_against_its_recorded_format() {
-    let current = traced();
+    // The shared library's `this_protocols_wire_format_is_recorded` proves this
+    // equal to what the types decode.
+    let current = recorded(PROTOCOL_VERSION);
     for client in OLDER_CLIENTS {
         assert_eq!(
             client.proven_at, PROTOCOL_VERSION,
