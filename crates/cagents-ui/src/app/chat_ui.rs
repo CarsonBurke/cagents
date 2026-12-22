@@ -50,7 +50,7 @@ pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace
 /// Why a Codex CLI running on its own in a terminal can't switch to chat, and
 /// what the person can do instead. The daemon gives the same reason when
 /// such a switch reaches it.
-pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex, close this tab, and open the conversation from Resume conversation.";
+pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
@@ -756,8 +756,6 @@ struct AutomaticSend {
     mode: PromptMode,
     settings: SendSettings,
     cancel: SwitchCancel,
-    /// What to say of the move once the conversation is on the other account.
-    notice: Option<AccountRouteNotice>,
     /// How far the switch had gone when the person cancelled the send.
     cancelled: Option<Cancelled>,
 }
@@ -845,293 +843,6 @@ const ALREADY_STARTED: &str = "This conversation has already started, so it can'
 const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
     "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
 
-/// Explains why a conversation is on an account other than the one its reader
-/// would expect: their default, the one its draft showed, or the one it ran on
-/// until now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AccountRouteNotice {
-    pub(super) account_id: AccountId,
-    pub(super) account_label: String,
-    pub(super) previous_label: Option<String>,
-    pub(super) cause: RouteCause,
-    pub(super) reason: crate::commands::RoutingReason,
-    /// Whether the conversation was already under way and moved here, rather
-    /// than started here.
-    pub(super) moved: bool,
-    pub(super) expanded: bool,
-}
-
-/// What took a conversation off the account expected of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RouteCause {
-    /// That account is out, until this time in Unix milliseconds where its
-    /// usage says so.
-    Out { until: Option<u64> },
-    /// That account needs a sign-in.
-    SignedOut,
-    /// The account has usage left, but none for the conversation's model until
-    /// this time in Unix milliseconds where its usage says so.
-    ModelOut { until: Option<u64> },
-    /// The account was left as unable to take the conversation, for a reason
-    /// this window's own readings don't show.
-    Unavailable,
-    /// The reader's default takes it. The draft opened while the default was
-    /// out, or before it was chosen.
-    Default,
-    /// Another account compared better.
-    Compared,
-}
-
-impl AccountRouteNotice {
-    fn bp_percent(bp: u16) -> u32 {
-        (u32::from(bp) + 50) / 100
-    }
-
-    fn reset_day_phrase(calendar: &crate::ui_controls::Calendar, reset_ms: u64) -> String {
-        let Some(at) = crate::ui_controls::timestamp_ms(reset_ms) else {
-            return "soon".into();
-        };
-        if at <= calendar.at() {
-            return "soon".into();
-        }
-        let moment = calendar.moment(at);
-        let day = moment
-            .split_once(" at ")
-            .map_or(moment.as_str(), |(d, _)| d);
-        match day {
-            "Today" => "today".into(),
-            "Tomorrow" => "tomorrow".into(),
-            other => format!("on {other}"),
-        }
-    }
-
-    fn reset_moment_phrase(
-        calendar: &crate::ui_controls::Calendar,
-        reset_ms: u64,
-    ) -> Option<String> {
-        let at = crate::ui_controls::timestamp_ms(reset_ms)?;
-        if at <= calendar.at() {
-            return Some("soon".into());
-        }
-        let moment = calendar.moment(at);
-        if let Some(rest) = moment.strip_prefix("Today") {
-            Some(format!("today{rest}"))
-        } else if let Some(rest) = moment.strip_prefix("Tomorrow") {
-            Some(format!("tomorrow{rest}"))
-        } else {
-            Some(format!("on {moment}"))
-        }
-    }
-
-    /// Why the conversation left the expected account, where that account is why,
-    /// as the start of a sentence. `exact` gives the time beside the day it
-    /// is back. The line outlasts what it tells, so anything but a reset
-    /// still to come is in the past.
-    fn left_because(&self, calendar: &crate::ui_controls::Calendar, exact: bool) -> Option<String> {
-        let previous = self
-            .previous_label
-            .as_deref()
-            .unwrap_or("The other account");
-        let until = |until: Option<u64>| {
-            until
-                .and_then(crate::ui_controls::timestamp_ms)
-                .and_then(|at| {
-                    if exact {
-                        calendar.until_time(at)
-                    } else {
-                        calendar.until(at)
-                    }
-                })
-        };
-        match self.cause {
-            RouteCause::Out { until: reset } => Some(match until(reset) {
-                Some(until) => format!("{previous} is out until {until}"),
-                None => format!("{previous} was out"),
-            }),
-            RouteCause::SignedOut => Some(format!("{previous} wasn't signed in")),
-            RouteCause::ModelOut { until: reset } => Some(match until(reset) {
-                Some(until) => {
-                    format!("{previous} has no usage left for this model until {until}")
-                }
-                None => format!("{previous} had no usage left for this model"),
-            }),
-            RouteCause::Unavailable => Some(format!("{previous} couldn't take this conversation")),
-            RouteCause::Default | RouteCause::Compared => None,
-        }
-    }
-
-    pub(super) fn summary(&self) -> String {
-        let calendar = crate::ui_controls::Calendar::now();
-        self.summary_with(&calendar)
-    }
-
-    pub(super) fn summary_with(&self, calendar: &crate::ui_controls::Calendar) -> String {
-        use crate::commands::RoutingReason;
-        if let Some(because) = self.left_because(calendar, false) {
-            let verb = if self.moved { "Continued" } else { "Started" };
-            return format!("{verb} on {}. {because}.", self.account_label);
-        }
-        if self.cause == RouteCause::Default {
-            return format!("Started on {}, your default account.", self.account_label);
-        }
-        match &self.reason {
-            RoutingReason::Capacity {
-                safe: true,
-                reset_ms: Some(reset_ms),
-                ..
-            } => format!(
-                "Started on {} — more of its allowance resets {}",
-                self.account_label,
-                Self::reset_day_phrase(calendar, *reset_ms)
-            ),
-            RoutingReason::Capacity {
-                safe: true,
-                reset_ms: None,
-                ..
-            } => format!(
-                "Started on {} — more allowance available before reset",
-                self.account_label
-            ),
-            RoutingReason::Capacity { safe: false, .. } => format!(
-                "Started on {} — least likely to stall ongoing work",
-                self.account_label
-            ),
-            RoutingReason::PaceSurplus {
-                reset_ms: Some(reset_ms),
-                ..
-            } => format!(
-                "Started on {} — more usage to spare before it resets {}",
-                self.account_label,
-                Self::reset_day_phrase(calendar, *reset_ms)
-            ),
-            RoutingReason::PaceSurplus { reset_ms: None, .. } => {
-                format!("Started on {} — more usage to spare", self.account_label)
-            }
-            RoutingReason::MissingUsage { .. } => format!(
-                "Started on {} — usage figures weren't available to compare",
-                self.account_label
-            ),
-            RoutingReason::SelectedAccount => format!(
-                "Started on {} — chosen automatically for this chat",
-                self.account_label
-            ),
-            RoutingReason::UserOverride => format!(
-                "Started on {} — chosen for this conversation",
-                self.account_label
-            ),
-        }
-    }
-
-    pub(super) fn details(&self) -> String {
-        let calendar = crate::ui_controls::Calendar::now();
-        self.details_with(&calendar)
-    }
-
-    pub(super) fn details_with(&self, calendar: &crate::ui_controls::Calendar) -> String {
-        use crate::account::routing::{ScoredWindow, UsageGap};
-        use crate::commands::RoutingReason;
-
-        let context = match (
-            self.left_because(calendar, true),
-            self.previous_label.as_deref(),
-        ) {
-            (Some(because), _) => format!(
-                "{because}, so this conversation {} on {}.",
-                if self.moved { "continued" } else { "started" },
-                self.account_label
-            ),
-            (None, Some(prev)) if self.cause == RouteCause::Default => format!(
-                "Draft showed {prev}. New conversations start on {} while it has usage.",
-                self.account_label
-            ),
-            (None, Some(prev)) => format!(
-                "Draft showed {prev}. Automatic routing started this conversation on {}.",
-                self.account_label
-            ),
-            (None, None) => format!(
-                "Automatic routing started this conversation on {}.",
-                self.account_label
-            ),
-        };
-        let evidence = match &self.reason {
-            RoutingReason::Capacity {
-                remaining_basis_points,
-                committed_basis_points,
-                risk_basis_points,
-                risk_window,
-                safe,
-                reset_ms,
-            } => {
-                let mut text = format!(
-                    "{}% of its allowance left",
-                    Self::bp_percent(*remaining_basis_points)
-                );
-                if *committed_basis_points >= 50 {
-                    text.push_str(&format!(
-                        ", about {}% expected for work in progress",
-                        Self::bp_percent(*committed_basis_points)
-                    ));
-                }
-                if let Some(when) =
-                    reset_ms.and_then(|ms| Self::reset_moment_phrase(calendar, ms))
-                {
-                    text.push_str(&format!(", resets {when}"));
-                }
-                text.push('.');
-                if *safe {
-                    text.push_str(
-                        " Using this account saves allowance that would otherwise expire unused.",
-                    );
-                } else {
-                    let window_label = match risk_window {
-                        ScoredWindow::Other => "its allowance",
-                        window => window.allowance(),
-                    };
-                    text.push_str(&format!(
-                        " Every account is tight right now (~{}% chance of running out before {window_label} resets); this one stalls the least work.",
-                        Self::bp_percent(*risk_basis_points),
-                    ));
-                }
-                Some(text)
-            }
-            RoutingReason::PaceSurplus {
-                remaining_basis_points,
-                window_remaining_basis_points,
-                reset_ms,
-                ..
-            } => {
-                let when = reset_ms
-                    .and_then(|ms| Self::reset_moment_phrase(calendar, ms))
-                    .map_or_else(String::new, |w| format!(", resets {w}"));
-                Some(format!(
-                    "{}% left with {}% of its window to go{when}.",
-                    Self::bp_percent(*remaining_basis_points),
-                    Self::bp_percent(*window_remaining_basis_points)
-                ))
-            }
-            RoutingReason::MissingUsage { gap } => Some(
-                match gap {
-                    UsageGap::Missing => {
-                        "No usage reading was reported yet to compare accounts."
-                    }
-                    UsageGap::Stale => {
-                        "Recent usage readings were stale, so accounts couldn't be compared by capacity."
-                    }
-                    UsageGap::Incomplete => {
-                        "Usage figures were incomplete, so accounts couldn't be compared by capacity."
-                    }
-                }
-                .into(),
-            ),
-            RoutingReason::SelectedAccount | RoutingReason::UserOverride => None,
-        };
-        match evidence {
-            Some(evidence) => format!("{context} {evidence}"),
-            None => context,
-        }
-    }
-}
-
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
 #[derive(Clone)]
@@ -1152,7 +863,6 @@ struct DraftStartCheckpoint {
     /// The permission mode to verify before giving the draft to the provider.
     expected_permission: Option<String>,
     automatic_account: bool,
-    route_notice: Option<AccountRouteNotice>,
 }
 
 #[derive(Clone)]
@@ -4234,6 +3944,10 @@ pub(super) struct Runtime {
     draft_permission: DraftPermissionPreview,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
+    /// The remembered model and effort this unchosen draft would start on, if
+    /// its account listed the model. Kept so that a list that arrives later,
+    /// or the account it came from, brings the choice back.
+    unlisted_preference: Option<(Provider, String, Option<String>)>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether
@@ -4325,9 +4039,6 @@ pub(super) struct Runtime {
     /// this conversation stopped, now returned to the composer unsent. Shown
     /// beside the draft until it is sent or the notice is dismissed.
     restored_waiting: Option<RestoredWaiting>,
-    /// Dismissible note shown when a newly sent draft started on a different
-    /// account than the draft displayed.
-    account_route_notice: Option<AccountRouteNotice>,
     queue_draft_position: QueueDraftPosition,
     /// The provider queue a parked runtime last saved, by entry, as a parked
     /// runtime does not refresh the snapshot a live one compares against.
@@ -4631,6 +4342,12 @@ pub(super) struct Runtime {
     window_held: bool,
     /// The reader left the live end before current layout or command admission.
     deferred_hold: bool,
+    /// Since when, as a [`warm::stamp`], the agent has been held up until the
+    /// person answers it. The conversation is then likely to be opened next,
+    /// so its connection holds the body while it is hidden, read once the
+    /// agent stopped, and the request shows as soon as it is opened. `None`
+    /// also for one [`warm::WAITING`] others have been waiting less long than.
+    awaits_answer: Option<u64>,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,

@@ -1,5 +1,21 @@
 use super::*;
 
+/// The model and effort last chosen for `provider`, unless a launch in this
+/// window has refused that model since.
+fn remembered_model<'a>(
+    settings: &'a AppSettings,
+    rejected: &HashMap<Provider, String>,
+    provider: Provider,
+) -> Option<(&'a str, Option<&'a str>)> {
+    settings
+        .chat_model_preference(provider)
+        .filter(|(model, _)| {
+            rejected
+                .get(&provider)
+                .is_none_or(|refused| refused != model)
+        })
+}
+
 impl Cagents {
     /// Whether the focused chat has a menu or picker open; see
     /// [`Runtime::has_open_menu`]. Only the focused pane counts: a menu is
@@ -406,12 +422,18 @@ impl Cagents {
             return Task::none();
         }
         let directory = runtime.session.launch.recipe.working_directory.clone();
+        let current = (runtime.session.launch.provider == provider)
+            .then(|| runtime.session.launch.recipe.clone());
+        let account = self.default_account_for_directory(provider, &directory);
+        // Another model of its own provider leaves a draft on its account.
+        let chosen_on = current
+            .and_then(|recipe| self.chat_account(provider, &recipe))
+            .unwrap_or_else(|| account.id());
         let models = self
             .account_ui
-            .catalog(provider)
+            .catalog_for(provider, Some(&chosen_on))
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
-        let account = self.default_account_for_directory(provider, &directory);
         let movable = self.project_leaves_account(provider, &directory);
         let remembered_mode = self
             .settings
@@ -547,31 +569,51 @@ impl Cagents {
         start_in_permission_mode(session, mode);
     }
 
-    /// What a new draft of `provider` shows: the models it listed last, and
-    /// the one last chosen among them.
-    pub(super) fn chat_draft_snapshot(&self, provider: Provider) -> Snapshot {
-        let catalog = self.account_ui.catalog_observation(provider);
+    /// What a new draft of `provider` launched as `recipe` shows: the models
+    /// its account can choose from, and the one last chosen among them.
+    pub(super) fn chat_draft_snapshot(
+        &self,
+        provider: Provider,
+        recipe: &crate::model::LaunchRecipe,
+    ) -> Snapshot {
+        let account = self.chat_account(provider, recipe);
+        let catalog = self.account_ui.catalog_for(provider, account.as_ref());
         let models = catalog
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
-        let (model, reasoning) = self
-            .settings
-            .chat_model_preference(provider)
-            .filter(|(model, _)| {
-                self.chat_ui
-                    .rejected_draft_models
-                    .get(&provider)
-                    .is_none_or(|rejected| rejected.as_str() != *model)
-            })
-            .map_or((None, None), |(model, reasoning)| {
-                supported_draft_preference(provider, catalog, model, reasoning)
-            });
+        let (model, reasoning) = remembered_model(
+            &self.settings,
+            &self.chat_ui.rejected_draft_models,
+            provider,
+        )
+        .map_or((None, None), |(model, reasoning)| {
+            supported_draft_preference(provider, catalog, model, reasoning)
+        });
         draft_snapshot(
             provider,
             models,
             model.map(str::to_owned),
             reasoning.map(str::to_owned),
         )
+    }
+
+    /// The remembered model and effort that a new draft shown as `snapshot`
+    /// left out because its account doesn't list the model.
+    /// [`Self::refresh_chat_drafts`] brings them back once it does.
+    pub(super) fn unlisted_preference(
+        &self,
+        provider: Provider,
+        snapshot: &Snapshot,
+    ) -> Option<(Provider, String, Option<String>)> {
+        if snapshot.selected_model.is_some() {
+            return None;
+        }
+        remembered_model(
+            &self.settings,
+            &self.chat_ui.rejected_draft_models,
+            provider,
+        )
+        .map(|(model, reasoning)| (provider, model.to_owned(), reasoning.map(str::to_owned)))
     }
 
     /// A specific launch can refuse a model its provider offers elsewhere.
@@ -669,6 +711,9 @@ impl Cagents {
             self.clear_chat_account_recovery(target.card);
         }
         self.replace_chat_conversation(target.card, session);
+        if changed_home {
+            self.refresh_chat_drafts();
+        }
         Ok(self.load_draft_details(target))
     }
 
@@ -1290,16 +1335,11 @@ impl Cagents {
         mode: PromptMode,
     ) -> Task<Message> {
         if generation.is_none() {
-            let notice = self.started_elsewhere_notice(
-                target,
-                &account.id(),
-                crate::commands::RoutingReason::SelectedAccount,
-            );
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.update_holds = held_for_update;
             }
-            return self.start_chat_draft_for_account_with_notice(target, Some(account), notice);
+            return self.start_chat_draft_for_account(target, Some(account));
         }
         if account.provider == Provider::Antigravity {
             return self.decline_send(
@@ -1316,13 +1356,11 @@ impl Cagents {
         if let Some(refusal) = account_switch_hold(&runtime.snapshot) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, refusal);
         }
-        let settings = SendSettings::shown(runtime);
         let send = AutomaticSend {
             revision,
             mode,
-            settings,
+            settings: SendSettings::shown(runtime),
             cancel: SwitchCancel::default(),
-            notice: self.moved_notice(target, &account.id()),
             cancelled: None,
         };
         self.change_chat_account(target.card, account.id(), generation, Some(send))
@@ -1347,7 +1385,7 @@ impl Cagents {
         };
         let chat = *runtime.routed_chat.get_or_insert_with(TerminalId::new);
         let Some(request) = self.capacity_route_request(target, chat) else {
-            return self.start_routed_draft(target, None, chat, None);
+            return self.start_routed_draft(target, None, chat);
         };
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
@@ -1595,28 +1633,27 @@ impl Cagents {
             return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
         }
         let current = self.chat_account(route.launch.provider, &route.launch.recipe);
-        let current_blocked = current
-            .as_ref()
-            .and_then(|id| self.known_account(id))
-            .is_some_and(|account| self.routing_account_blocked(&account));
-        let (account, notice) = match outcome {
+        let account = match outcome {
             CapacityRouteOutcome::Refused { refusal, note } => {
                 return self.decline_send(target, refusal, note);
             }
             CapacityRouteOutcome::Fallback => {
-                if current_blocked {
+                if current
+                    .as_ref()
+                    .and_then(|id| self.known_account(id))
+                    .is_some_and(|account| self.routing_account_blocked(&account))
+                {
                     return self.decline_send(
                         target,
                         SendRefusal::AccountUnavailable,
                         "No other account has confirmed usage available. Your message is kept.",
                     );
                 }
-                (None, None)
+                None
             }
             CapacityRouteOutcome::Routed(routed) => {
-                let notice = self.started_elsewhere_notice(target, &routed.account, routed.reason);
                 if current.as_ref() == Some(&routed.account) {
-                    (None, notice)
+                    None
                 } else {
                     if !self.draft_routes_through_daemon(target) {
                         return self.decline_send(
@@ -1634,7 +1671,7 @@ impl Cagents {
                             "The chosen account is no longer available. Review it and send again.",
                         );
                     };
-                    (Some(account), notice)
+                    Some(account)
                 }
             }
         };
@@ -1642,121 +1679,7 @@ impl Cagents {
         if let Some(runtime) = self.chat_card_runtime_mut(target) {
             runtime.update_holds = held_for_update;
         }
-        self.start_routed_draft(target, account, route.chat, notice)
-    }
-
-    /// What to say of `target`'s draft starting on `account`, where its
-    /// reader would expect another: their default, or without one that can
-    /// be told from it, the account the draft showed.
-    pub(super) fn started_elsewhere_notice(
-        &self,
-        target: Target,
-        account: &AccountId,
-        reason: crate::commands::RoutingReason,
-    ) -> Option<AccountRouteNotice> {
-        let runtime = self.chat_runtime(target)?;
-        if self.chat_holds_account(runtime) {
-            return None;
-        }
-        let launch = &runtime.session.launch;
-        let expected = self
-            .reader_default(launch.provider)
-            .filter(|default| default != account)
-            .or_else(|| {
-                self.chat_account(launch.provider, &launch.recipe)
-                    .filter(|shown| shown != account)
-            })?;
-        let model = runtime.chosen_model();
-        let cause = self.account_route_cause(
-            launch.provider,
-            &expected,
-            account,
-            model.id,
-            model.reasoning,
-        );
-        Some(self.account_route_notice(launch.provider, &expected, account, cause, reason))
-    }
-
-    /// What to say of a draft that starts on the account it shows, `account`,
-    /// while its reader's default can't take it. Where nothing here says the
-    /// default can't, the draft said enough by showing the account.
-    pub(super) fn stand_in_notice(
-        &self,
-        target: Target,
-        account: &AccountId,
-    ) -> Option<AccountRouteNotice> {
-        self.started_elsewhere_notice(
-            target,
-            account,
-            crate::commands::RoutingReason::SelectedAccount,
-        )
-        .filter(|notice| {
-            matches!(
-                notice.cause,
-                RouteCause::Out { .. } | RouteCause::SignedOut | RouteCause::ModelOut { .. }
-            )
-        })
-    }
-
-    /// What to say once `target`'s conversation has moved to `account`,
-    /// because its own can't take the next message.
-    fn moved_notice(&self, target: Target, account: &AccountId) -> Option<AccountRouteNotice> {
-        let runtime = self.chat_runtime(target)?;
-        let launch = &runtime.session.launch;
-        let previous = self.chat_account(launch.provider, &launch.recipe)?;
-        let model = runtime.chosen_model();
-        // The conversation can report its limit before the account's usage
-        // is read again.
-        let cause = self
-            .account_out(&previous, model.id, model.reasoning)
-            .or_else(|| {
-                let limit = runtime
-                    .usage_limit
-                    .as_ref()
-                    .filter(|_| runtime.reported_account_limit())?;
-                Some(RouteCause::Out {
-                    until: limit
-                        .resets_at
-                        .and_then(|at| u64::try_from(at).ok())
-                        .map(|at| at.saturating_mul(1000)),
-                })
-            })
-            .unwrap_or(RouteCause::Unavailable);
-        Some(AccountRouteNotice {
-            moved: true,
-            ..self.account_route_notice(
-                launch.provider,
-                &previous,
-                account,
-                cause,
-                crate::commands::RoutingReason::SelectedAccount,
-            )
-        })
-    }
-
-    fn account_route_notice(
-        &self,
-        provider: Provider,
-        previous: &AccountId,
-        account: &AccountId,
-        cause: RouteCause,
-        reason: crate::commands::RoutingReason,
-    ) -> AccountRouteNotice {
-        let account_label = self.account_label(account).unwrap_or_else(|| {
-            format!(
-                "another {} account",
-                crate::account::probe::cli_name(provider)
-            )
-        });
-        AccountRouteNotice {
-            cause,
-            account_id: account.clone(),
-            account_label,
-            previous_label: self.account_label(previous),
-            reason,
-            moved: false,
-            expanded: false,
-        }
+        self.start_routed_draft(target, account, route.chat)
     }
 
     /// Starts `target`'s draft as `chat`. Once a start has begun under that
@@ -1766,9 +1689,8 @@ impl Cagents {
         target: Target,
         account: Option<Account>,
         chat: TerminalId,
-        notice: Option<AccountRouteNotice>,
     ) -> Task<Message> {
-        let task = self.start_chat_draft_as_with_notice(target, account, chat, notice);
+        let task = self.start_chat_draft_as(target, account, chat);
         let began = self.chat_ui.phases.contains_key(&target.card)
             || self.chat_ui.draft_checkpoints.contains_key(&target.card);
         if let Some(runtime) = self.chat_card_runtime_mut(target)
@@ -2516,7 +2438,72 @@ impl Cagents {
         Task::batch([
             self.load_draft_permission(target),
             self.load_draft_skills(target),
+            self.load_draft_models(target, false),
         ])
+    }
+
+    /// [`Self::load_draft_models`] for the drafts in the open channel, which
+    /// may have waited there since before a provider changed its models.
+    pub(in crate::app) fn load_shown_draft_models(&mut self) -> Task<Message> {
+        let drafts: Vec<_> = self
+            .workspace
+            .order()
+            .filter_map(|card| match self.cards.get(&card) {
+                Some(CardRuntime::Chat(runtime)) if runtime.is_draft() => Some(runtime.target),
+                _ => None,
+            })
+            .collect();
+        Task::batch(
+            drafts
+                .into_iter()
+                .map(|target| self.load_draft_models(target, false))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Brings what draft `target` can choose from up to date: its own
+    /// account's models, and with `every_provider`, those of the account it
+    /// would start on for each other provider it could move to.
+    pub(super) fn load_draft_models(
+        &mut self,
+        target: Target,
+        every_provider: bool,
+    ) -> Task<Message> {
+        let Some(launch) = self
+            .chat_card_runtime_mut(target)
+            .filter(|runtime| runtime.is_draft())
+            .map(|runtime| runtime.session.launch.clone())
+        else {
+            return Task::none();
+        };
+        let directory = &launch.recipe.working_directory;
+        let accounts: Vec<Account> = self
+            .chat_account(launch.provider, &launch.recipe)
+            .and_then(|id| self.known_account(&id))
+            .or_else(|| {
+                // A provider without added accounts runs on its only sign-in.
+                (!Account::PROVIDERS.contains(&launch.provider))
+                    .then(|| Account::system(launch.provider))
+            })
+            .into_iter()
+            .chain(
+                Provider::ALL
+                    .into_iter()
+                    .filter(|provider| {
+                        every_provider
+                            && *provider != launch.provider
+                            && provider.has_native_chat()
+                            && self.account_ui.offers(*provider)
+                    })
+                    .map(|provider| self.default_account_for_directory(provider, directory)),
+            )
+            .collect();
+        Task::batch(
+            accounts
+                .into_iter()
+                .map(|account| self.read_account_models(account))
+                .collect::<Vec<_>>(),
+        )
     }
 
     pub(super) fn load_draft_permission(&mut self, target: Target) -> Task<Message> {
@@ -2697,42 +2684,83 @@ impl Cagents {
         })
     }
 
-    /// Brings the models every draft offers up to date with the catalog.
+    /// Brings the models every draft offers up to date with its account's.
     pub(in crate::app) fn refresh_chat_drafts(&mut self) {
+        let accounts: HashMap<_, _> = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Chat(runtime) if runtime.is_draft() => {
+                    let launch = &runtime.session.launch;
+                    Some((*card, self.chat_account(launch.provider, &launch.recipe)?))
+                }
+                _ => None,
+            })
+            .collect();
         let catalogs = &self.account_ui;
+        let settings = &self.settings;
         let checkpoints = &self.chat_ui.draft_checkpoints;
-        for card in self.cards.values_mut() {
-            let CardRuntime::Chat(runtime) = card else {
+        let rejected = &self.chat_ui.rejected_draft_models;
+        for (card, runtime) in &mut self.cards {
+            let CardRuntime::Chat(runtime) = runtime else {
                 continue;
             };
             if !runtime.is_draft() {
                 continue;
             }
             let provider = runtime.session.launch.provider;
-            let Some(catalog) = catalogs.catalog_observation(provider) else {
+            let Some(catalog) = catalogs.catalog_for(provider, accounts.get(card)) else {
                 continue;
             };
             let current = (
-                runtime.snapshot.selected_model.as_deref(),
-                runtime.snapshot.reasoning.as_deref(),
+                runtime.snapshot.selected_model.clone(),
+                runtime.snapshot.reasoning.clone(),
             );
             // A submitted draft already captured what it will send. New
             // catalog metadata can arrive while its identity saves.
-            let available = match current {
-                (Some(model), reasoning)
-                    if !runtime.draft_model_chosen
-                        && runtime.queued.is_none()
-                        && !checkpoints.contains_key(&runtime.target.card) =>
-                {
-                    supported_draft_preference(provider, Some(catalog), model, reasoning)
+            let follows = !runtime.draft_model_chosen
+                && runtime.queued.is_none()
+                && !checkpoints.contains_key(&runtime.target.card);
+            // One refused or replaced since the draft left it out is no
+            // longer what the reader wants here, even if listed again.
+            if follows
+                && runtime
+                    .unlisted_preference
+                    .as_ref()
+                    .is_some_and(|(wanted_by, model, _)| {
+                        *wanted_by != provider
+                            || remembered_model(settings, rejected, provider)
+                                .is_none_or(|(remembered, _)| remembered != model)
+                    })
+            {
+                runtime.unlisted_preference = None;
+            }
+            let wanted = match &current {
+                (Some(model), reasoning) => Some((model.clone(), reasoning.clone())),
+                (None, _) => runtime
+                    .unlisted_preference
+                    .clone()
+                    .map(|(_, model, reasoning)| (model, reasoning)),
+            };
+            let available = match wanted {
+                Some((model, reasoning)) if follows => {
+                    let (listed, effort) = supported_draft_preference(
+                        provider,
+                        Some(catalog),
+                        &model,
+                        reasoning.as_deref(),
+                    );
+                    let available = (listed.map(str::to_owned), effort.map(str::to_owned));
+                    runtime.unlisted_preference = available
+                        .0
+                        .is_none()
+                        .then_some((provider, model, reasoning));
+                    available
                 }
-                _ => current,
+                _ => current.clone(),
             };
             if available != current {
-                let (model, reasoning) = (
-                    available.0.map(str::to_owned),
-                    available.1.map(str::to_owned),
-                );
+                let (model, reasoning) = available;
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
                 snapshot.selected_model = model;
                 snapshot.reasoning = reasoning;
@@ -2772,7 +2800,11 @@ impl Cagents {
         }
         let provider = session.launch.provider;
         let moved = runtime.session.launch.provider != provider;
-        let fresh = moved.then(|| self.chat_draft_snapshot(provider));
+        let fresh = moved.then(|| {
+            let snapshot = self.chat_draft_snapshot(provider, &session.launch.recipe);
+            let unlisted = self.unlisted_preference(provider, &snapshot);
+            (snapshot, unlisted)
+        });
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -2796,7 +2828,8 @@ impl Cagents {
         let rehomed = moved
             || previous.launch.recipe.environment != session.launch.recipe.environment
             || previous.launch.recipe.working_directory != session.launch.recipe.working_directory;
-        if let Some(fresh) = fresh {
+        if let Some((fresh, unlisted)) = fresh {
+            runtime.unlisted_preference = unlisted;
             // Pickers listed the earlier provider's choices, and this window
             // picked none of the new provider's.
             runtime.draft_model_chosen = false;
@@ -2831,6 +2864,7 @@ impl Cagents {
         let target = runtime.target;
         if account_changed {
             self.clear_chat_account_recovery(card);
+            self.refresh_chat_drafts();
         }
         if rehomed {
             self.load_draft_details(target)

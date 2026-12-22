@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 import tempfile
 import unittest
@@ -152,17 +153,17 @@ class Tree(unittest.TestCase):
         path = self.root / "calls.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def run_job(self, jobs, name, verbose=False):
+    def run_job(self, jobs, name, verbose=False, workers=1):
         with quiet():
-            return contracts.run(self.root, name, jobs=jobs, verbose=verbose)
+            return contracts.run(self.root, name, jobs=jobs, verbose=verbose, workers=workers)
 
     def run_units(self, jobs, units, durations, verbose=False):
         with quiet():
             return contracts.run(self.root, jobs=jobs, verbose=verbose, units=units, durations=durations)
 
-    def job_output(self, jobs, name, verbose=False):
+    def job_output(self, jobs, name, verbose=False, workers=1):
         with quiet() as read:
-            status = contracts.run(self.root, name, jobs=jobs, verbose=verbose)
+            status = contracts.run(self.root, name, jobs=jobs, verbose=verbose, workers=workers)
             return status, read()
 
     def verify(self, jobs, **options):
@@ -182,18 +183,17 @@ class RepositoryManifest(unittest.TestCase):
     def test_the_repository_manifest_is_complete_and_consistent(self):
         self.assertEqual(contracts.verify(ROOT), [])
 
-    def test_the_plan_covers_every_suite_shard_once_in_jobs_of_a_few_minutes(self):
+    def test_the_plan_covers_every_suite_shard_once_in_a_few_even_jobs(self):
         durations = contracts.recorded_durations()
         entries = contracts.plan()
         planned = sorted(tuple(unit) for entry in entries for unit in entry["units"])
         expected = sorted((suite.name, f"{index}/{count}") for job in contracts.JOBS for suite in job.suites
                           for count in [contracts.shard_count(suite, durations)] for index in range(1, count + 1))
         self.assertEqual(planned, expected)
-        self.assertEqual(len({entry["label"] for entry in entries}), len(entries))
         self.assertLessEqual(len(entries), contracts.MAX_JOBS)
-        # A job's unit never lasts longer than a shard, so the packing ends within one of the target.
-        self.assertLessEqual(max(entry["seconds"] for entry in entries),
-                             contracts.JOB_SECONDS + contracts.SHARD_SECONDS)
+        # The jobs end within one shard of each other, so none waits long for the slowest.
+        seconds = [entry["seconds"] for entry in entries]
+        self.assertLessEqual(max(seconds) - min(seconds), contracts.SHARD_SECONDS)
 
     def test_every_suite_has_a_recorded_duration(self):
         durations = contracts.recorded_durations()
@@ -210,43 +210,39 @@ class RepositoryManifest(unittest.TestCase):
                            "scripts/script-contracts run"):
             self.assertTrue(invocation in workflow, f"the workflow must call {invocation}")
 
-    def test_the_workflow_narrows_only_pull_requests_and_never_passes_vacuously(self):
+    def steps(self):
+        """The workflow's steps, each as its lines, by name or by what it uses."""
         workflow = (ROOT / ".github/workflows/script-contracts.yml").read_text()
-        self.assertIn('scripts/script-contracts plan --event "$GITHUB_EVENT_NAME"', workflow)
-        self.assertIn('scripts/script-contracts run --units "$UNITS"', workflow)
-        self.assertIn("UNITS: ${{ toJSON(matrix.units) }}", workflow)
-        # GitHub refuses an empty matrix, so the suites job is skipped instead,
-        # and the result accepts that skip only when the plan selected nothing.
-        self.assertIn("if: needs.plan.outputs.matrix != '[]'", workflow)
-        # The selection can skip this suite, so the planning job runs it first.
-        plan_job = workflow[workflow.index("  plan:"):workflow.index("  source:")]
-        self.assertLess(plan_job.index("run: python3 -I -B tests/script_contracts.py"),
-                        plan_job.index("scripts/script-contracts plan"))
+        steps = re.split(r"^      - ", workflow[workflow.index("    steps:\n"):], flags=re.MULTILINE)[1:]
+        return {re.match(r"(?:name|uses): (.*)", step)[1]: step for step in steps}, workflow
 
-    def test_the_result_passes_only_when_every_job_passed_or_no_suite_was_selected(self):
-        workflow = (ROOT / ".github/workflows/script-contracts.yml").read_text()
-        step = workflow[workflow.index("- name: Require every contract job"):]
-        lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
-        script = "\n".join(line[10:] for line in lines if line.startswith("          ") or not line.strip())
-        selected, empty = '[{"label":"doctor","seconds":4,"units":[["doctor","1/1"]]}]', "[]"
-        for plan, source, suites, matrix, passes in (
-            ("success", "success", "success", selected, True),
-            ("success", "success", "skipped", empty, True),
-            ("success", "success", "skipped", selected, False),
-            ("success", "success", "failure", selected, False),
-            ("success", "success", "cancelled", selected, False),
-            ("success", "failure", "success", selected, False),
-            ("success", "cancelled", "skipped", empty, False),
-            ("failure", "success", "skipped", empty, False),
-            ("cancelled", "failure", "skipped", empty, False),
-            ("cancelled", "success", "skipped", "", False),
-        ):
-            with self.subTest(plan=plan, source=source, suites=suites, matrix=matrix):
-                # As GitHub runs a step: bash with errexit and pipefail.
-                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
-                                        env={"PLAN": plan, "SOURCE": source, "SUITES": suites, "MATRIX": matrix,
-                                             "PATH": os.environ["PATH"]}, capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+    def test_the_workflow_runs_every_planned_job(self):
+        steps, workflow = self.steps()
+        # Each job plans alike and takes its own part, so the matrix must list as many as a plan may have.
+        self.assertIn(f"        job: {list(range(1, contracts.MAX_JOBS + 1))}\n", workflow)
+        self.assertIn('scripts/script-contracts plan --event "$GITHUB_EVENT_NAME" --job "${{ matrix.job }}"',
+                      steps["Plan this job"])
+        run = steps["Run this job's suites"]
+        self.assertIn('scripts/script-contracts run --units "$UNITS"', run)
+        self.assertIn("UNITS: ${{ steps.plan.outputs.units }}", run)
+
+    def test_a_job_skips_its_suites_only_when_the_plan_gave_it_none(self):
+        steps, _ = self.steps()
+        conditions = {name: re.search(r"^        if: (.*)$", step, re.MULTILINE) for name, step in steps.items()}
+        conditions = {name: found and found[1] for name, found in conditions.items()}
+        self.assertEqual(conditions.pop("Run this job's suites"),
+                         "${{ !cancelled() && steps.setup.outcome == 'success' && steps.plan.outputs.units != '[]' }}")
+        self.assertEqual(conditions.pop("./.github/actions/script-contracts-setup"),
+                         "matrix.job == 1 || steps.plan.outputs.units != '[]'")
+        always = [name for name, condition in conditions.items() if condition is None]
+        self.assertEqual([name.split(" # ")[0] for name in always],
+                         ["Check out the tested revision", "Plan this job", "Verify the source remains unchanged"])
+        # What remains are the source checks and the planner's own suite, which the
+        # selection could skip. The first job, which every plan has, makes them.
+        self.assertEqual({condition for name, condition in conditions.items() if name not in always}, {"matrix.job == 1"})
+        self.assertIn("python3 -I -B tests/script_contracts.py", steps["Test the suite planner"])
+        for fixture in contracts.SOURCE_FIXTURES:
+            self.assertTrue(any(f"{fixture} -v" in step for step in steps.values()), fixture)
 
     def test_a_rust_only_change_runs_the_suites_that_read_rust(self):
         def selected(*changed):
@@ -383,8 +379,8 @@ class Running(Tree):
                             Suite("loose", "tests/loose.py", isolated=False))),)
         self.assertEqual(self.run_job(jobs, "job", verbose=True), 0)
         self.assertEqual(self.calls(), [
-            {"fixture": "strict", "arguments": ["-v"], "isolated": 1, "bytecode": 1, "marker": "set"},
-            {"fixture": "loose", "arguments": ["-v"], "isolated": 0, "bytecode": 1, "marker": None},
+            {"fixture": "strict", "arguments": [*contracts.VERBOSE], "isolated": 1, "bytecode": 1, "marker": "set"},
+            {"fixture": "loose", "arguments": [*contracts.VERBOSE], "isolated": 0, "bytecode": 1, "marker": None},
         ])
         self.assertEqual(self.run_job(jobs, "job"), 0)
         self.assertEqual([call["arguments"] for call in self.calls()[2:]], [[], []])
@@ -410,14 +406,13 @@ class Running(Tree):
         status, output = self.job_output(jobs, "job", verbose=True)
         self.assertEqual(status, 1)
         self.assertIn("== good", output)
-        self.assertIn("test_one (__main__.Good.test_one) ... ok", output)
-        self.assertIn("chatter", output)
+        self.assertIn("test_one (__main__.Good.test_one) ... chatter\nok\n", output)
         self.assertRegex(output, r"[0-9a-f]{64}  tests/bad.py")
 
     def test_github_actions_runs_verbose_by_default(self):
         self.recording("tests/one.py", "one")
         jobs = (Job("job", (Suite("one", "tests/one.py"),)),)
-        for value, arguments in (("true", ["-v"]), ("", [])):
+        for value, arguments in (("true", [*contracts.VERBOSE]), ("", [])):
             with self.subTest(GITHUB_ACTIONS=value), unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": value}):
                 (self.root / "calls.jsonl").unlink(missing_ok=True)
                 with quiet():
@@ -437,6 +432,140 @@ class Running(Tree):
         self.assertFalse(fired.is_set(), "the run waited for the process left behind")
         self.assertEqual(status, 0)
         self.assertRegex(output, r"^leaky \.\.\. ok \(passed, \d+\.\ds\)\n$")
+
+    def test_workers_run_that_many_suites_at_once_and_report_each_whole(self):
+        # Each suite passes only once the other has started, so both must run together.
+        meeting = ("import time\nfrom pathlib import Path\nprint('{name} waits')\nPath('{name}.started').touch()\n"
+                   "deadline = time.monotonic() + {guard}\n"
+                   "while not Path('{other}.started').exists():\n"
+                   "    assert time.monotonic() < deadline, '{other} never started'\n    time.sleep(0.01)\n"
+                   "print('{name} met')\n")
+        for name, other in (("one", "two"), ("two", "one")):
+            self.write(f"tests/{name}.py", meeting.format(name=name, other=other, guard=HANG_GUARD))
+        self.recording("tests/last.py", "last", exit_code=3)
+        jobs = (Job("job", tuple(Suite(name, f"tests/{name}.py") for name in ("one", "two", "last"))),)
+        status, output = self.job_output(jobs, "job", workers=2)
+        self.assertEqual(status, 3)
+        self.assertEqual(sorted(re.sub(r"\d+\.\d", "N", line) for line in output.splitlines()),
+                         ["Failed: last (exit 3)", "last ... FAIL (exit 3)", "one ... ok (passed, Ns)",
+                          "two ... ok (passed, Ns)"])
+        for name in ("one", "two"):
+            (self.root / f"{name}.started").unlink()
+        status, output = self.job_output(jobs, "job", verbose=True, workers=2)
+        self.assertEqual(status, 3)
+        for name in ("one", "two"):
+            self.assertIn(f"{name} waits\n{name} met\n{contracts.DURATION_MARK}", output)
+        self.assertIn("\nlast: FAIL (exit 3)\n", output)
+
+    def test_the_first_listed_failure_sets_the_status_however_the_suites_end(self):
+        self.write("tests/slow.py", "import time\nfrom pathlib import Path\n"
+                                    "while not Path('calls.jsonl').exists():\n    time.sleep(0.01)\nraise SystemExit(5)\n")
+        self.recording("tests/quick.py", "quick", exit_code=7)
+        jobs = (Job("job", (Suite("slow", "tests/slow.py"), Suite("quick", "tests/quick.py"))),)
+        self.assertEqual(self.run_job(jobs, "job", workers=2), 5)
+
+    def test_an_interrupted_run_stops_and_reports_every_running_suite(self):
+        for name in ("one", "two"):
+            self.write(f"tests/{name}.py", f"import os, signal\nfrom pathlib import Path\nprint('{name} printed')\n"
+                                           f"Path('{name}.part').write_text(str(os.getpid()))\n"
+                                           f"Path('{name}.part').rename('{name}.pid')\nsignal.pause()\n")
+        self.recording("tests/waiting.py", "waiting")
+        jobs = (Job("job", tuple(Suite(name, f"tests/{name}.py") for name in ("one", "two", "waiting"))),)
+        pids = [self.root / f"{name}.pid" for name in ("one", "two")]
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose):
+                for pid in pids:
+                    pid.unlink(missing_ok=True)
+                done = threading.Event()
+
+                def interrupt_once_both_hang():
+                    while not done.wait(0.01):
+                        if all(pid.exists() for pid in pids):
+                            os.kill(os.getpid(), signal.SIGINT)
+                            return
+
+                interrupter = threading.Thread(target=interrupt_once_both_hang)
+                with hang_guard(pids[0]) as first, hang_guard(pids[1]) as second, quiet() as read:
+                    interrupter.start()
+                    try:
+                        with self.assertRaises(KeyboardInterrupt):
+                            contracts.run(self.root, "job", jobs=jobs, verbose=verbose, workers=2)
+                    finally:
+                        done.set()
+                        interrupter.join()
+                    output = read()
+                self.assertFalse(first.is_set() or second.is_set(), "the interrupt did not end the suites")
+                if verbose:
+                    self.assertTrue(output.startswith("Started one\nStarted two\n== one\n"), output)
+                    for name in ("one", "two"):
+                        self.assertRegex(output, rf"tests/{name}\.py\nINTERRUPTED\n{name} printed\n")
+                else:
+                    self.assertEqual(output, "one ... INTERRUPTED\none printed\ntwo ... INTERRUPTED\ntwo printed\n")
+                self.assertEqual(self.calls(), [])
+                for pid in pids:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(pid.read_text()), 0)
+
+    def test_a_suite_that_ended_before_an_interruption_keeps_its_verdict(self):
+        self.recording("tests/broken.py", "broken", exit_code=9)
+        jobs = (Job("job", (Suite("quick", "tests/broken.py"), Suite("broken", "tests/broken.py"))),)
+        reported = contracts.RunningUnit.finished
+
+        def interrupted_report(unit, returncode, seconds):
+            # The first report is interrupted once the other suite has ended too.
+            if unit.name == "quick" or not reports:
+                reports.append(unit.name)
+                deadline = time.monotonic() + HANG_GUARD
+                while len(self.calls()) < 2 or any(thread.name == "watch" for thread in threading.enumerate()):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                reported(unit, returncode, seconds)
+                raise KeyboardInterrupt
+            reported(unit, returncode, seconds)
+
+        reports = []
+        with unittest.mock.patch.object(contracts.RunningUnit, "finished", interrupted_report), quiet() as read:
+            with self.assertRaises(KeyboardInterrupt):
+                contracts.run(self.root, "job", jobs=jobs, verbose=False, workers=2)
+            output = read()
+        self.assertEqual(sorted(output.splitlines()), ["broken ... FAIL (exit 9)", "quick ... FAIL (exit 9)"])
+
+    def test_a_report_that_cannot_be_written_still_stops_every_suite(self):
+        self.recording("tests/ends.py", "ends")
+        self.write("tests/hangs.py", "import os, signal\nfrom pathlib import Path\n"
+                                     "Path('hangs.part').write_text(str(os.getpid()))\n"
+                                     "Path('hangs.part').rename('hangs.pid')\nsignal.pause()\n")
+        pid = self.root / "hangs.pid"
+        jobs = (Job("job", (Suite("hangs", "tests/hangs.py"), Suite("one", "tests/ends.py"),
+                            Suite("two", "tests/ends.py"))),)
+
+        def closed(unit, returncode, seconds):
+            # The first report fails once the other suite has ended too and awaits its own.
+            deadline = time.monotonic() + HANG_GUARD
+            while not pid.exists() or sum(thread.name == "watch" for thread in threading.enumerate()) > 1:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            raise BrokenPipeError
+
+        with unittest.mock.patch.object(contracts.RunningUnit, "finished", closed), hang_guard(pid) as fired, quiet():
+            with self.assertRaises(BrokenPipeError):
+                contracts.run(self.root, "job", jobs=jobs, verbose=False, workers=3)
+        self.assertFalse(fired.is_set(), "the suite was left running")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+
+    def test_the_command_line_runs_several_at_once_only_on_github_actions_or_when_asked(self):
+        for environment, arguments, workers in (("true", [], contracts.WORKERS), ("", [], 1), ("", ["--workers", "3"], 3)):
+            with self.subTest(environment=environment, arguments=arguments), \
+                    unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": environment}), \
+                    unittest.mock.patch.object(sys, "argv", ["script-contracts", "run", "tooling", *arguments]), \
+                    unittest.mock.patch.object(contracts.signal, "signal"), \
+                    unittest.mock.patch.object(contracts, "run", return_value=0) as run:
+                self.assertEqual(contracts.main(), 0)
+                self.assertEqual(run.call_args.kwargs["workers"], workers)
+        with unittest.mock.patch.object(sys, "argv", ["script-contracts", "run", "--workers", "0"]), quiet(), \
+                self.assertRaises(SystemExit):
+            contracts.main()
 
     def test_an_interrupted_suite_is_named_with_what_it_printed(self):
         self.write("tests/hung.py", "import os, signal\nfrom pathlib import Path\nprint('progress before hang')\n"
@@ -504,10 +633,10 @@ class Running(Tree):
             self.assertEqual(contracts.run_all(self.root, jobs=jobs, source_fixtures=("tests/source.py",),
                                                verbose=True), 5)
         calls = self.calls()
-        # The source job's suites, which CI runs beside the jobs, run last.
+        # The source checks' suites, which CI's first job runs as steps, run last.
         self.assertEqual([call["fixture"] for call in calls], ["one", "two", "three", "source"])
         # Every suite ran whole, however CI shards it.
-        self.assertEqual([call["arguments"] for call in calls], [["-v"]] * 4)
+        self.assertEqual([call["arguments"] for call in calls], [[*contracts.VERBOSE]] * 4)
 
     def test_a_planned_job_runs_just_its_units_in_order_across_groups(self):
         for name in ("one", "two", "three"):
@@ -666,18 +795,21 @@ class Selection(unittest.TestCase):
                 self.assertEqual(selected, expected)
                 self.assertIn("only Rust sources or Markdown changed", reason)
 
-    def test_a_selected_long_suite_keeps_every_shard_and_an_empty_selection_plans_nothing(self):
+    def test_a_selected_long_suite_keeps_every_shard_and_an_empty_selection_plans_no_unit(self):
         jobs = (Job("evidence", (Suite("evidence", "tests/evidence.py", reads=("src/**.rs",)),)),)
         durations = {"evidence": shards(3)}
         selected, _ = contracts.select(jobs, ["src/lib.rs"])
         self.assertEqual(sorted(unit[1] for entry in contracts.plan(selected, durations) for unit in entry["units"]),
                          ["1/3", "2/3", "3/3"])
-        self.assertEqual(contracts.plan(contracts.select(jobs, ["tests/cli.rs"])[0], durations), [])
+        # Nothing selected still leaves the first job, for the source checks.
+        self.assertEqual(contracts.plan(contracts.select(jobs, ["tests/cli.rs"])[0], durations),
+                         [{"seconds": contracts.SOURCE_SECONDS, "units": []}])
 
 
 class Packing(unittest.TestCase):
     def setUp(self):
-        for name, value in (("JOB_SECONDS", 150), ("SHARD_SECONDS", 75)):
+        for name, value in (("WORKERS", 2), ("MAX_JOBS", 3), ("JOB_SECONDS", 150), ("SHARD_SECONDS", 75),
+                            ("SOURCE_SECONDS", 20)):
             patch = unittest.mock.patch.object(contracts, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -687,50 +819,52 @@ class Packing(unittest.TestCase):
         jobs = (Job("group", tuple(Suite(name, f"tests/{name}.py") for name in names)),)
         return contracts.plan(jobs, durations)
 
-    def test_suites_pack_longest_first_into_the_least_loaded_job(self):
+    def test_a_job_takes_as_long_as_its_busiest_worker(self):
+        self.assertEqual(contracts.makespan([70, 60, 50, 40], workers=2), 110)
+        self.assertEqual(contracts.makespan([70, 10, 10, 10], workers=2), 70)
+        self.assertEqual(contracts.makespan([70, 10, 10, 10], workers=1), 100)
+        self.assertEqual(contracts.makespan([], workers=2), 0)
+
+    def test_a_small_selection_takes_one_job_after_the_source_checks(self):
+        self.assertEqual(self.plan({"short": 50, "long": 70, "middle": 60}),
+                         [{"seconds": 20 + 110, "units": [["long", "1/1"], ["middle", "1/1"], ["short", "1/1"]]}])
+        self.assertEqual(self.plan({}), [{"seconds": 20, "units": []}])
+
+    def test_suites_pack_longest_first_into_the_job_with_the_least_work(self):
         entries = self.plan({"long": 70, "middle": 60, "short": 50, "shorter": 40, "tiny": 30, "tinier": 25,
                              "least": 25})
-        # 300 seconds make two jobs of JOB_SECONDS, the most loaded listed first.
+        # With the source checks, 340 seconds of work make two jobs of two workers.
         self.assertEqual(entries, [
-            {"label": "middle and 3 more", "seconds": 160,
-             "units": [["middle", "1/1"], ["short", "1/1"], ["tinier", "1/1"], ["least", "1/1"]]},
-            {"label": "long and 2 more", "seconds": 140,
-             "units": [["long", "1/1"], ["shorter", "1/1"], ["tiny", "1/1"]]},
+            {"seconds": 20 + 65, "units": [["middle", "1/1"], ["shorter", "1/1"], ["tinier", "1/1"]]},
+            {"seconds": 95, "units": [["long", "1/1"], ["short", "1/1"], ["tiny", "1/1"], ["least", "1/1"]]},
         ])
 
     def test_a_long_suite_splits_into_shards_that_pack_beside_others(self):
-        entries = self.plan({"evidence": 4 * contracts.SHARD_SECONDS - 2, "doctor": 2})
-        self.assertEqual(entries, [
-            {"label": "evidence 1/4 and 2 more", "seconds": 151,
-             "units": [["evidence", "1/4"], ["evidence", "3/4"], ["doctor", "1/1"]]},
-            {"label": "evidence 2/4 and 1 more", "seconds": 149, "units": [["evidence", "2/4"], ["evidence", "4/4"]]},
-        ])
+        entries = self.plan({"evidence": 4 * contracts.SHARD_SECONDS - 4, "doctor": 2})
+        self.assertEqual([entry["units"] for entry in entries],
+                         [[["evidence", "2/4"], ["evidence", "4/4"]],
+                          [["evidence", "1/4"], ["evidence", "3/4"], ["doctor", "1/1"]]])
+
+    def shards(self, recorded):
+        return sorted(unit[1] for entry in self.plan({"evidence": recorded}) for unit in entry["units"])
 
     def test_recorded_shards_pack_by_their_own_durations_while_they_are_the_same_shards(self):
-        # One slow test makes the first shard the longest; it gets a job to itself.
+        # One slow test makes the first shard the longest; it gets a worker to itself.
         entries = self.plan({"evidence": [140, 40, 40, 40], "doctor": 40})
-        self.assertEqual([(entry["seconds"], entry["units"]) for entry in entries], [
-            (160, [["evidence", "2/4"], ["evidence", "3/4"], ["evidence", "4/4"], ["doctor", "1/1"]]),
-            (140, [["evidence", "1/4"]]),
-        ])
+        self.assertEqual([entry["units"] for entry in entries],
+                         [[["evidence", "2/4"], ["evidence", "3/4"], ["evidence", "4/4"]],
+                          [["evidence", "1/4"], ["doctor", "1/1"]]])
 
     def test_recorded_shards_stay_while_they_still_fit(self):
-        def shards(recorded):
-            return [unit[1] for entry in self.plan({"evidence": recorded}) for unit in entry["units"]]
-
         # About SHARD_SECONDS each would be three, but the two recorded still fit a job.
-        self.assertEqual(sorted(shards([100, 100])), ["1/2", "2/2"])
+        self.assertEqual(self.shards([100, 100]), ["1/2", "2/2"])
         # One no longer fits, or the total now calls for two more: they split it evenly.
-        self.assertEqual(sorted(shards([160, 40])), ["1/3", "2/3", "3/3"])
-        entries = self.plan({"evidence": [100] * 4})
-        self.assertEqual(sorted(unit[1] for entry in entries for unit in entry["units"]),
-                         [f"{index}/6" for index in range(1, 7)])
-        self.assertEqual([entry["seconds"] for entry in entries], [133, 133, 133])
+        self.assertEqual(self.shards([160, 40]), ["1/3", "2/3", "3/3"])
+        self.assertEqual(self.shards([100] * 4), [f"{index}/6" for index in range(1, 7)])
 
     def test_an_unrecorded_suite_counts_as_a_short_one(self):
-        entries = self.plan({"known": 20}, unrecorded=("new",))
-        self.assertEqual(entries, [{"label": "known and 1 more", "seconds": 20 + contracts.UNRECORDED_SECONDS,
-                                    "units": [["known", "1/1"], ["new", "1/1"]]}])
+        self.assertEqual(self.plan({"known": 10}, unrecorded=("new",)),
+                         [{"seconds": 20 + contracts.UNRECORDED_SECONDS, "units": [["new", "1/1"], ["known", "1/1"]]}])
 
     def test_a_full_run_takes_at_most_max_jobs(self):
         entries = self.plan({f"suite {index}": contracts.SHARD_SECONDS for index in range(100)})
@@ -848,11 +982,16 @@ class Changes(GitTree):
             with self.subTest(event=event):
                 self.assertIsNone(contracts.changes(repository, event))
 
-    def test_a_pull_request_that_is_not_a_merge_result_runs_everything(self):
+    def test_a_pull_request_whose_change_git_cannot_say_is_refused(self):
+        # One of its jobs running everything while the rest narrowed would leave units that no job runs.
         repository = self.repository("linear")
         self.change(repository, "root", {"src/lib.rs": ""})
         self.change(repository, "only", {"src/lib.rs": "changed"})
-        self.assertIsNone(contracts.changes(repository, "pull_request"))
+        with self.assertRaisesRegex(contracts.ContractError, "two-parent merge result"):
+            contracts.changes(repository, "pull_request")
+        with unittest.mock.patch.object(contracts, "changed_paths", return_value=None), \
+                self.assertRaisesRegex(contracts.ContractError, "Git cannot say"):
+            contracts.changes(self.pull_request(), "pull_request")
 
     def test_a_preview_compares_head_with_its_merge_base(self):
         repository = self.diverged()
@@ -871,9 +1010,18 @@ class Changes(GitTree):
         self.assertIn("provider credential guard", names)
         self.assertNotIn("doctor", names)
         self.assertRegex(result.stderr, r"^Selected \d+ suites: only Rust sources or Markdown changed \(3 paths\)")
-        result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan"],
+        whole = contracts.plan()
+        command = [sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan"]
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), whole)
+        # What each CI job asks for is its own part, and one the plan does not need gets none.
+        for number in range(1, contracts.MAX_JOBS + 1):
+            with self.subTest(job=number):
+                result = subprocess.run([*command, "--job", str(number)], capture_output=True, text=True, check=True)
+                self.assertEqual(json.loads(result.stdout), whole[number - 1]["units"])
+        result = subprocess.run([*command, "--base", "main", "--job", str(contracts.MAX_JOBS)],
                                 capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(result.stdout), contracts.plan())
+        self.assertEqual(result.stdout, "[]\n")
 
 
 class ProtocolBase(GitTree):

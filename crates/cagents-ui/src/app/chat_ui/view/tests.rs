@@ -718,91 +718,6 @@ fn the_full_attachment_refusal_wraps_clear_of_dismiss_in_a_narrow_row() {
     );
 }
 
-#[test]
-fn account_route_notice_view_exposes_details_toggle_and_wraps_cleanly_narrow() {
-    use crate::account::routing::ScoredWindow;
-    use crate::commands::RoutingReason;
-    use iced::advanced::{Layout, mouse};
-
-    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
-    assert!(runtime.account_route_notice_view().is_none());
-
-    runtime.account_route_notice = Some(super::AccountRouteNotice {
-        account_id: "codex/00000000-0000-4000-8000-000000000002"
-            .parse()
-            .unwrap(),
-        account_label: "firstname.lastname+team@long-corporate-domain.example.com".into(),
-        previous_label: Some("first@invalid".into()),
-        cause: super::RouteCause::Compared,
-        reason: RoutingReason::Capacity {
-            remaining_basis_points: 6000,
-            committed_basis_points: 0,
-            risk_basis_points: 100,
-            risk_window: ScoredWindow::Weekly,
-            safe: true,
-            reset_ms: None,
-        },
-        moved: false,
-        expanded: false,
-    });
-    let renderer = crate::app::tests::headless_renderer();
-
-    // Collapsed view at narrow width (360 px) with a long unbroken email keeps
-    // summary text clear of Details and Dismiss and exposes both controls.
-    let mut collapsed = runtime.account_route_notice_view().unwrap();
-    let (tree, node) = laid_out(&mut collapsed, &renderer, iced::Size::new(360.0, 800.0));
-    let surface = Layout::new(&node);
-    let collapsed_height = surface.bounds().height;
-    let accessible = collapsed
-        .as_widget()
-        .a11y_nodes(surface, &tree, mouse::Cursor::Unavailable);
-    let details_btn = button_bounds(&accessible, "Show routing details")
-        .expect("collapsed notice exposes Show routing details button");
-    let dismiss_btn = button_bounds(&accessible, "Dismiss routing notice")
-        .expect("collapsed notice exposes Dismiss routing notice button");
-    assert!(
-        details_btn.x1 <= dismiss_btn.x0 + 0.1,
-        "Details button stays clear of Dismiss at 360 px: details={details_btn:?}, dismiss={dismiss_btn:?}"
-    );
-    assert!(
-        dismiss_btn.x1 <= f64::from(surface.bounds().width) + 0.1,
-        "Dismiss stays inside 360 px surface: {dismiss_btn:?}"
-    );
-    let paragraph = text_paragraph(&tree).expect("summary paragraph");
-    assert!(
-        paragraph.min_bounds().width <= details_btn.x0 as f32,
-        "long unbroken email wraps clear of Details at 360 px: text_w={}, details_x0={}",
-        paragraph.min_bounds().width,
-        details_btn.x0
-    );
-    drop(collapsed);
-
-    // Expanded view grows vertically, shows details copy, flips toggle name,
-    // and keeps Hide details + Dismiss inside 360 px.
-    runtime.account_route_notice.as_mut().unwrap().expanded = true;
-    let mut expanded = runtime.account_route_notice_view().unwrap();
-    let (tree, node) = laid_out(&mut expanded, &renderer, iced::Size::new(360.0, 800.0));
-    let surface = Layout::new(&node);
-    assert!(
-        surface.bounds().height > collapsed_height + 10.0,
-        "expanded notice renders its detail paragraph below the header"
-    );
-    let accessible = expanded
-        .as_widget()
-        .a11y_nodes(surface, &tree, mouse::Cursor::Unavailable);
-    let hide_btn = button_bounds(&accessible, "Hide routing details")
-        .expect("expanded notice switches toggle label to Hide routing details");
-    let dismiss_btn = button_bounds(&accessible, "Dismiss routing notice")
-        .expect("expanded notice keeps Dismiss routing notice button");
-    assert!(hide_btn.x1 <= dismiss_btn.x0 + 0.1);
-    assert!(dismiss_btn.x1 <= f64::from(surface.bounds().width) + 0.1);
-    drop(expanded);
-
-    // A draft that has not yet connected must not render "Started on ..." yet.
-    runtime.connection = super::Connection::Draft;
-    assert!(runtime.account_route_notice_view().is_none());
-}
-
 /// A copy's refusal stays on its control's one line in a narrow pane, so it
 /// never draws over the text it was copying: it fades at its slot's end and
 /// the tooltip has all of it.
@@ -15376,6 +15291,47 @@ fn a_single_queued_message_is_one_line() {
         names.iter().any(|name| name == "Copy queued message"),
         "the keyboard still reaches a sent message's copy: {names:?}"
     );
+}
+
+/// The mark for a message's files gives way to the row's controls, so what
+/// the row says first names them. A message of files alone has them for its
+/// title.
+#[test]
+fn a_queued_message_names_its_files_beside_its_controls() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Check the build".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    message.attachments = vec![chat::Attachment::file("/work/build.log")];
+    snapshot.queued_messages = vec![message];
+    let says = |runtime: &Runtime, expected: &str| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        assert!(
+            names.iter().any(|name| name == "Remove from the queue"),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    };
+    says(
+        &runtime,
+        "Next turn. Sent when this turn ends. With 1 file: build.log",
+    );
+
+    let message = &mut Arc::make_mut(&mut runtime.snapshot).queued_messages[0];
+    message
+        .attachments
+        .push(chat::Attachment::file("/work/notes.txt"));
+    says(
+        &runtime,
+        "Next turn. Sent when this turn ends. With 2 files: build.log, notes.txt",
+    );
+
+    Arc::make_mut(&mut runtime.snapshot).queued_messages[0]
+        .text
+        .clear();
+    says(&runtime, "Next turn. Sent when this turn ends");
 }
 
 /// Rows are numbered only while every message goes the same way, so a number

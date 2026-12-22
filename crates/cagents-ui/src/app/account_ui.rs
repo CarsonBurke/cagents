@@ -161,7 +161,7 @@ pub(super) struct State {
     /// function of the state and a test can state the time.
     now_ms: Millis,
     popover: Option<AccountId>,
-    cache: Option<Cache>,
+    pub(super) cache: Option<Cache>,
     logins: Vec<Login>,
     /// A dismissed preparation may still return a newly created pending home.
     cancelled_code_preparations: BTreeSet<BlockedCodeRecovery>,
@@ -189,6 +189,14 @@ pub(super) struct State {
     /// The models each provider last listed, which a new conversation offers
     /// before any provider's CLI is started for it.
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    /// The models each account's own CLI listed to a probe. Accounts of one
+    /// provider can be offered different models and defaults, so `catalogs`
+    /// only stands in for an account without a list here.
+    account_catalogs: AccountCatalogs,
+    /// Accounts whose list is being read again for a draft.
+    pub(super) models_reading: BTreeSet<AccountId>,
+    /// When the last read of an account's models failed, until one works.
+    pub(super) models_failed: BTreeMap<AccountId, Millis>,
     /// Providers whose running conversation listed models the cache has not
     /// been given yet.
     catalogs_unsaved: BTreeSet<Provider>,
@@ -410,6 +418,9 @@ impl State {
             login_changes_reported: BTreeMap::new(),
             login_changes_unconfirmed: BTreeSet::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
+            models_reading: BTreeSet::new(),
+            models_failed: BTreeMap::new(),
             catalogs_unsaved: BTreeSet::new(),
             saving_live: false,
             omp: OmpRecord::default(),
@@ -1114,6 +1125,20 @@ impl State {
         self.catalogs.get(&provider)
     }
 
+    /// The models a conversation of `provider` on `account` can choose from:
+    /// what that account's CLI listed, or the provider's latest list while
+    /// the account, or its list, is unknown.
+    pub(super) fn catalog_for(
+        &self,
+        provider: Provider,
+        account: Option<&AccountId>,
+    ) -> Option<&CatalogObservation> {
+        CatalogObservation::for_account(
+            account.and_then(|account| self.account_catalogs.get(&provider)?.get(account)),
+            self.catalog_observation(provider),
+        )
+    }
+
     /// Whether the last discovery found no CLI for `provider` where this
     /// window's conversations run: on its device, for a device window.
     /// Unknown until discovery answers on the shell's `PATH`, which is not
@@ -1147,7 +1172,37 @@ impl State {
         catalog: impl Into<CatalogObservation>,
         now: Millis,
     ) -> bool {
-        CatalogObservation::record(&mut self.catalogs, provider, catalog.into(), now)
+        let catalog = catalog.into();
+        let learned = CatalogObservation::learn_reasoning(
+            self.account_catalogs
+                .get_mut(&provider)
+                .into_iter()
+                .flat_map(BTreeMap::values_mut),
+            provider,
+            &catalog,
+            now,
+        );
+        CatalogObservation::record(&mut self.catalogs, provider, catalog, now) || learned
+    }
+
+    /// Takes the list a probe of `account` read, for that account and as its
+    /// provider's latest.
+    pub(super) fn take_account_catalog(
+        &mut self,
+        account: &AccountId,
+        provider: Provider,
+        catalog: CatalogObservation,
+        now: Millis,
+    ) -> bool {
+        let listed = CatalogObservation::record_account(
+            self.account_catalogs.entry(provider).or_default(),
+            account.clone(),
+            provider,
+            self.catalogs.get(&provider),
+            catalog.clone(),
+            now,
+        );
+        self.take_catalog(provider, catalog, now) || listed
     }
 
     /// Why Omp's usage record could not be read, when it could not.
@@ -1599,6 +1654,27 @@ impl Login {
 
 pub use crate::account::remote::Settled;
 
+/// The models each account's own CLI listed.
+type AccountCatalogs = BTreeMap<Provider, BTreeMap<AccountId, CatalogObservation>>;
+
+/// The lists the cache keeps by account key, by the account each belongs to.
+fn account_catalogs<'a>(
+    cached: &BTreeMap<String, CatalogObservation>,
+    accounts: impl IntoIterator<Item = (Provider, AccountId, Option<&'a str>)>,
+) -> AccountCatalogs {
+    let mut catalogs = AccountCatalogs::new();
+    for (provider, id, key) in accounts {
+        // Accounts that share a home share its list.
+        if let Some(catalog) = key.and_then(|key| cached.get(key)) {
+            catalogs
+                .entry(provider)
+                .or_default()
+                .insert(id, catalog.clone());
+        }
+    }
+    catalogs
+}
+
 /// What the startup load found.
 #[derive(Debug, Clone)]
 pub struct Loaded {
@@ -1606,6 +1682,7 @@ pub struct Loaded {
     registry: Result<Registry, String>,
     restored: Vec<Restored>,
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    account_catalogs: AccountCatalogs,
     installed: BTreeMap<Provider, bool>,
     /// Whether presence was judged on the interface's own `PATH` because the
     /// shell had not yet said what a terminal would search.
@@ -1656,6 +1733,8 @@ pub enum Action {
         installed: BTreeMap<Provider, bool>,
     },
     ProbeFinished(Reply),
+    /// The models a draft's account can choose from were looked up.
+    ModelsRead(AccountId, Provider, Option<CatalogObservation>),
     /// Omp's usage record was read.
     OmpRead(History),
     /// Checks an account again now, whatever its figures' age: a failed
@@ -3761,6 +3840,31 @@ impl State {
             state.probe.initialize_presence(true);
         }
         id
+    }
+
+    /// Links an account that new work in `repository` starts on.
+    pub(super) fn link_project_default_fixture(
+        &mut self,
+        provider: Provider,
+        repository: &Path,
+        home: &Path,
+    ) -> AccountId {
+        let key = uuid::Uuid::new_v4();
+        let mut registry = self.registry.clone();
+        registry
+            .link(
+                provider,
+                key,
+                home.to_path_buf(),
+                None,
+                self.homes.as_ref(),
+                1,
+            )
+            .expect("a fixture account is new");
+        let linked = Account::linked(provider, key, home.to_path_buf());
+        registry.set_project_default(repository, &linked);
+        self.set_registry(registry);
+        linked.id()
     }
 
     /// Changes only the synthetic in-memory registry; never writes a Store.

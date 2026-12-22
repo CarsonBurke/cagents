@@ -1674,3 +1674,33 @@ fn a_failed_reveal_arms_a_retry() {
     assert_eq!(armed(), vec![probe.retry_at]);
     assert!(!probe.available && !probe.pending);
 }
+
+/// The desktop may ask which application opens the folder. The action is free
+/// again meanwhile, and a failure after that says so without withdrawing a
+/// transcript that is still there.
+#[test]
+fn a_reveal_that_fails_after_its_handover_keeps_the_action() {
+    let (mut app, card, session) = app_and_session();
+    armed();
+    let operation = probing(&mut app, card, &session);
+    app.terminal_failure
+        .probes
+        .get_mut(&card)
+        .unwrap()
+        .available = true;
+    drop(app.update_terminal_failure(Action::Revealed {
+        card,
+        operation,
+        result: Ok(()),
+    }));
+    assert!(!app.terminal_failure.probes[&card].pending);
+    assert!(app.status.is_none());
+
+    let failed = transcript_location::Unavailable::DesktopUnavailable;
+    drop(app.update_terminal_failure(Action::RevealFailed(card, failed)));
+    let probe = &app.terminal_failure.probes[&card];
+    assert!(probe.available && !probe.pending);
+    assert!(armed().is_empty(), "nothing is checked again");
+    let notice = app.status.as_ref().unwrap();
+    assert_eq!(notice.message, failed.to_string());
+}

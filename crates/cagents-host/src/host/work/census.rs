@@ -6,11 +6,16 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use crate::repository::{
-    CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
-    StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
+use super::own::Commit;
+use crate::{
+    repository::{
+        CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
+        StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
+    },
+    work::{Size, first_sentence},
 };
 
 /// One ref as `for-each-ref` reports it.
@@ -83,6 +88,45 @@ fn parse_divergence(output: &[u8]) -> Result<BTreeMap<OsString, Divergence>, Git
         counts.insert(bytes_path(refname).into_os_string(), divergence);
     }
     Ok(counts)
+}
+
+const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
+/// The longest subject kept, in characters. A message without an empty line
+/// is all subject.
+const SUBJECT_CHARS: usize = 240;
+
+/// How long comparing one branch's trees may take. Others wait for it.
+const SIZE_WITHIN: Duration = Duration::from_secs(30);
+
+/// Parses [`COMMIT_FORMAT`] records.
+fn parse_commits(output: &[u8]) -> Result<Vec<(String, Commit)>, GitParseError> {
+    nul_terminated_lines(output)
+        .enumerate()
+        .map(|(index, record)| {
+            let mut fields = record.splitn(4, |byte| *byte == 0);
+            let (Some(oid), Some(parents), Some(subject), Some(body)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(malformed("git log", index, "expected 4 fields"));
+            };
+            Ok((
+                String::from_utf8_lossy(oid).into_owned(),
+                Commit {
+                    parents: String::from_utf8_lossy(parents)
+                        .split_ascii_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                    subject: String::from_utf8_lossy(subject)
+                        .chars()
+                        .map(|character| if character == '\t' { ' ' } else { character })
+                        .filter(|character| !character.is_control())
+                        .take(SUBJECT_CHARS)
+                        .collect(),
+                    summary: first_sentence(&String::from_utf8_lossy(body)),
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Two whitespace-separated counts, `AHEAD BEHIND`.
@@ -223,6 +267,79 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             ahead: counts.behind,
             behind: counts.ahead,
         })
+    }
+
+    /// Every commit one of `heads` reaches and `base` doesn't, in as few
+    /// processes as the argument budget allows. A head that is not here is
+    /// passed over.
+    pub(super) fn commits_beyond(
+        &self,
+        repository: &Path,
+        base: &str,
+        heads: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(String, Commit)>, RepositoryError> {
+        let heads = heads.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut commits = Vec::new();
+        for batch in ref_batches(&heads) {
+            commits.extend(
+                self.git
+                    .query(
+                        repository,
+                        [
+                            "log",
+                            "--ignore-missing",
+                            "--no-show-signature",
+                            "--encoding=UTF-8",
+                            &format!("--format={COMMIT_FORMAT}"),
+                            &format!("^{base}"),
+                        ]
+                        .into_iter()
+                        .map(OsString::from)
+                        .chain(batch.iter().cloned())
+                        .chain(["--".into()]),
+                    )
+                    .local_objects()
+                    .parse(cancellation, parse_commits)?,
+            );
+        }
+        Ok(commits)
+    }
+
+    /// What the commits `head` has and `base` lacks change together. A
+    /// renamed file is one file, and a binary one counts no lines.
+    pub(super) fn size_beyond(
+        &self,
+        repository: &Path,
+        base: &str,
+        head: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Size, RepositoryError> {
+        let records = self
+            .git
+            .query(
+                repository,
+                [
+                    "diff",
+                    "--numstat",
+                    "-z",
+                    "--find-renames",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--ignore-submodules=dirty",
+                    &format!("{base}...{head}"),
+                    "--",
+                ],
+            )
+            .local_objects()
+            .timeout(SIZE_WITHIN)
+            .parse(cancellation, parse_numstat)?;
+        Ok(records.iter().fold(Size::default(), |size, record| Size {
+            additions: size.additions + record.added.unwrap_or(0),
+            deletions: size.deletions + record.removed.unwrap_or(0),
+            files: size.files + 1,
+        }))
     }
 
     /// Whether `ancestor` is reachable from `descendant`. A commit that is not
@@ -496,6 +613,131 @@ mod tests {
             }
         );
         assert!(parse_divergence(b"refs/heads/a\x00nine\0\n").is_err());
+    }
+
+    #[test]
+    fn commits_parse_with_their_parents_and_what_their_message_says_first() {
+        let output = format!(
+            "{A}\0{B} {B}\0Merge\tmain\0\0\n\
+             {B}\0\0{}\0Why it does. And how.\n\nMore.\n\0\n",
+            "long ".repeat(100)
+        );
+        let commits = parse_commits(output.as_bytes()).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].0, A);
+        assert_eq!(commits[0].1.parents, [B, B]);
+        assert_eq!(commits[0].1.subject, "Merge main");
+        assert_eq!(commits[0].1.summary, None);
+        assert_eq!(commits[1].1.parents, <[String; 0]>::default());
+        assert_eq!(commits[1].1.subject.chars().count(), SUBJECT_CHARS);
+        assert_eq!(commits[1].1.summary.as_deref(), Some("Why it does."));
+        assert!(parse_commits(b"").unwrap().is_empty());
+        assert!(parse_commits(format!("{A}\0{B}\0cut\0\n").as_bytes()).is_err());
+    }
+
+    /// Exercises the real Git commands on a branch that adds, renames and
+    /// deletes, and that has since merged what landed on the default branch.
+    #[test]
+    fn a_branch_s_own_commits_are_read_and_measured_from_where_it_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=Test", "-c", "user.email=me@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(arguments)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let write = |name: &str, content: &[u8]| fs::write(root.join(name), content).unwrap();
+        let numbered = |lines: std::ops::Range<u32>| {
+            lines
+                .map(|line| format!("line {line}\n"))
+                .collect::<String>()
+        };
+        git(&["init", "-q"]);
+        write("moved.txt", numbered(0..20).as_bytes());
+        write("shared.txt", b"one\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let fork = git(&["rev-parse", "HEAD"]);
+
+        git(&["switch", "-q", "-c", "cache"]);
+        write("cache.txt", b"kept\nkept\n");
+        git(&["add", "."]);
+        git(&[
+            "commit",
+            "-q",
+            "-m",
+            "Add a cache",
+            "-m",
+            "Answers are kept. And more.",
+        ]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["mv", "moved.txt", "renamed.txt"]);
+        write("renamed.txt", numbered(0..19).as_bytes());
+        write("picture.png", b"\0\x01\x02");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "Move it"]);
+        let second = git(&["rev-parse", "HEAD"]);
+
+        git(&["switch", "-q", "main"]);
+        write("shared.txt", b"one\ntwo\n");
+        git(&["commit", "-q", "-am", "landed since"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "-q", "cache"]);
+        git(&["merge", "-q", "--no-edit", "main"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let service = RepositoryService::system("git");
+        let census = Census::new(&service);
+        let cancellation = CancellationToken::new();
+        // A head Git was never sent costs the others nothing.
+        let commits = census
+            .commits_beyond(root, &base, &[&head, A], &cancellation)
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            commits.keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([&first, &second, &head])
+        );
+        assert_eq!(commits[&first].parents, [fork]);
+        assert_eq!(commits[&first].subject, "Add a cache");
+        assert_eq!(
+            commits[&first].summary.as_deref(),
+            Some("Answers are kept.")
+        );
+        assert_eq!(commits[&head].parents, [second.clone(), base.clone()]);
+
+        // What the default branch gained is not the branch's, a rename is one
+        // file, and a picture has no lines.
+        let size = |head: &str| census.size_beyond(root, &base, head, &cancellation);
+        assert_eq!(
+            size(&head).unwrap(),
+            Size {
+                additions: 2,
+                deletions: 1,
+                files: 3,
+            }
+        );
+        assert_eq!(size(&head).unwrap(), size(&second).unwrap());
+        assert_eq!(size(&base).unwrap(), Size::default());
+        assert!(size(A).is_err());
     }
 
     #[test]

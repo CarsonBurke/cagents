@@ -552,6 +552,7 @@ pub struct Cagents {
     /// after every frame.
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
+    automation_reads_ahead: automation_ui::ReadsAhead,
     commands: command_ui::Commands,
     prompt_answering: crate::prompt_answering_ui::State,
     work_ui: crate::work_ui::State,
@@ -1618,6 +1619,7 @@ impl Application for Cagents {
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
+            automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
             prompt_answering: crate::prompt_answering_ui::State::default(),
             work_ui: crate::work_ui::State::default(),
@@ -2596,6 +2598,7 @@ impl Application for Cagents {
 impl Drop for Cagents {
     fn drop(&mut self) {
         self.latency.abandon_pending();
+        self.abandon_mutations();
         // A verified exit already saved the workspace. Keep the last-chance
         // save for forced exits and any work that changed during teardown.
         if self
