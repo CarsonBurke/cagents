@@ -75,7 +75,7 @@ impl Handle {
             let started = Instant::now();
             let mut next = Some(first);
             while let Some(commits) = next {
-                self.measure(&census, commits);
+                self.measure_commits(&census, commits);
                 next = (started.elapsed() < REPORT)
                     .then(|| self.0.unmeasured.pop())
                     .flatten();
@@ -85,7 +85,7 @@ impl Handle {
         }
     }
 
-    fn measure<E: ProcessExecutor>(&self, census: &Census<'_, E>, commits: Unmeasured) {
+    fn measure_commits<E: ProcessExecutor>(&self, census: &Census<'_, E>, commits: Unmeasured) {
         // The board that asked may predate the last few measured.
         if self.shared().sizes.contains_key(&commits.span) {
             return;
