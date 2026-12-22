@@ -995,6 +995,9 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(admit(&host, &input(id)).is_err(), unknown);
+        // A stop admitted while it still owes its Close would never finish.
+        assert_eq!(host.lock().unwrap().startup_blocks_shutdown(), unknown);
+        assert_eq!(admit(&host, &ClientRequest::Shutdown).is_err(), unknown);
         let mut state = host.lock().unwrap();
         state.retire_terminal(id).unwrap();
         assert!(state.original_hold(id).is_none());

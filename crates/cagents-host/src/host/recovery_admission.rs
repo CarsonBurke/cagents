@@ -501,7 +501,9 @@ fn admit_access(
             }
             true
         }
-        Access::Shutdown => !state.recovery_owns_work(),
+        // One admitted while this blocks it would never finish, and refuse
+        // the Close that could end the hold.
+        Access::Shutdown => !state.startup_blocks_shutdown(),
         Access::Target(id) => {
             state
                 .recovery_independence
@@ -570,11 +572,9 @@ fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), Proto
     let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
     let held = match access {
         Access::Open | Access::Close(_) | Access::Held => None,
-        Access::Everything => state.held_originals().next(),
-        Access::Shutdown => state
-            .held_originals()
-            .next()
-            .filter(|_| state.recovery_owns_work()),
+        // A shutdown waits for the Close even of one that has exited, so once
+        // admitted it would never finish and refuse that Close.
+        Access::Everything | Access::Shutdown => state.held_originals().next(),
         Access::Target(id) | Access::PrepareResume(id) => by_id(*id),
         Access::RecoverAccount {
             source,

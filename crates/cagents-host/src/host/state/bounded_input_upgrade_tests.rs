@@ -1250,6 +1250,15 @@ while not pathlib.Path('exit-gate').exists(): time.sleep(.005)
     repair_authorities(&mut fault, &authority_sql);
     // As `cagents terminal close` ends each one.
     for (id, owner, processes, _) in &mut originals {
+        // A stop waits for the last of them, which has exited, too. Refusing
+        // it says how to end the hold and leaves the daemon open for that.
+        let refusal = super::super::client::process_request(&successor, 0, ClientRequest::Shutdown)
+            .unwrap_err();
+        assert!(
+            refusal.message.contains("cagents terminal close"),
+            "{refusal:?}"
+        );
+        assert!(!successor.shutting_down());
         for request in [
             ClientRequest::Attach {
                 terminal_id: *id,
@@ -1265,6 +1274,7 @@ while not pathlib.Path('exit-gate').exists(): time.sleep(.005)
         assert_eq!(successor.lock().unwrap().original_hold(*id), None);
     }
     assert!(!successor.lifecycle().holds_originals());
+    super::super::client::process_request(&successor, 0, ClientRequest::Shutdown).unwrap();
     successor.lock().unwrap().request_shutdown();
     assert!(successor.lock().unwrap().is_shutting_down());
     drop(successor);
