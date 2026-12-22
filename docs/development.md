@@ -1459,6 +1459,14 @@ The gate of a native evidence build runs on the build host itself, and so
 leaves the line only once the connection to it closes. A build that already has
 its slot ends with its caller.
 
+A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
+gets in line an hour before it came, because one run tests several finished
+pull requests. It passes builds that have waited less than that when it comes,
+and none that has waited longer. A place it leaves is kept like any other, from
+when it was first taken. The gate tells such a lane by the
+train's own worktree and the lock the train holds, not by a setting. The build
+`--evidence` adds starts on the build host itself and waits its ordinary turn.
+
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
 `tailscale nc`. The client stops and reaps the transport tree when its
@@ -1519,7 +1527,7 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait.
+`queue_ms` counts only its own wait. `train` marks a merge train's.
 
 For a direct offloaded `build`, `check`, `clippy` or `test` lease,
 `holds.log` can also carry
@@ -1879,6 +1887,8 @@ local build, removes them with `scripts/prune-build-dirs` in two ways:
 - **Btrfs metadata.** On Btrfs with no unallocated space left on the device, metadata cannot grow, and once its headroom runs out writes fail with ENOSPC however much `df` reports free. The guard reads that headroom from `/sys/fs/btrfs` and treats less than three times `CAGENTS_BUILD_METADATA_FLOOR_GIB` (default 1) as running low and less than the floor itself as below it, as it does for free space, except that a pruned build directory may not give enough metadata back: after reclaiming it refuses with advice to remove worktrees or have the host owner run a filtered balance such as `btrfs balance start -dusage=10`. A file system that can still allocate metadata chunks, or whose counters it cannot read, is not limited. `0` disables this check alone.
 
 A build directory something still writes to, such as the main build sentinel's, is never idle as a whole, so the pruner bounds the incremental compilation state inside it as an offload slot's lease does. Rustc keeps a directory per crate, profile, feature set and dependency graph, and never removes one left behind when those change; the sentinel's, whose lanes give most crates new ones at nearly every `main` commit, grew by about 100 GiB a day to over 400 GiB. A crate's state goes once no build has compiled it within the same idle time, or, once none has for an hour (`--incremental-grace-hours`), when the crates compiled more recently fill 20 GiB (`--incremental-gib`). Each crate is checked and moved aside under Cargo's locks on its profile, so a build there waits for that rather than finding part of it gone, and state a rustc holds stays. A later build that needs what went compiles that crate in full. The guard keeps its own build's directory out of the run it starts, so the main build sentinel, which builds nearly all the time, also runs the pruner on its checkout and that checkout's mirrored build directory hourly, after a tick's builds and before the next can start, at idle priority within ten minutes and under a lock of its own, so the host's runs that builds wait for are not held up; its output is in `build-trim.log` in the sentinel's state directory. A profile no build has locked yet is left alone.
+
+With `--units remove`, the pruner also bounds the compiled units such a directory keeps. Cargo never removes one, so the sentinel's lanes, which compile every `main` commit, left it growing towards a terabyte. It dates units as [a slot's lease](#building-on-another-host) does: one goes once no build has read or written any of it for 3 days (`--unit-days`), or 48 hours for the workspace's own crates (`--unit-workspace-hours`). Both count back from the latest use of any unit in the directory, and a stretch in which none was used counts as six hours at most, so after a week without builds the last ones' units stay, also when only some lanes have run again. They move aside 200 at a time under Cargo's locks on their profile, each only if still unused then, and are removed after. `--units report` says what would go, even with `--apply`. The sentinel's hourly run uses `BUILD_TRIM_UNITS` in `scripts/main-build-sentinel`, which only reports for now. Native evidence and release prebuilds build in directories of their own.
 
 The pruner searches the repository's main checkout first, then the mirrored `/var/tmp/cargo-build`, then `~/.cache`, `~/.local/state` and `/var/tmp`, six levels deep. `CAGENTS_BUILD_PRUNE_ROOTS` replaces the last three. `~` is the account's home from the password database, because a test fixture's builds run under a private `HOME` that holds none of the account's build output, and a search of only that would find nothing yet count as a complete run. When `HOME` differs, its `~/.cache` and `~/.local/state` are searched as well, for a user who keeps builds under a `HOME` of their own. `~/.local/share` and the offload slots are never touched under either: their leases bound them, as [described above](#building-on-another-host), and before each of the guard's background runs and its run below the floor, `scripts/cargo-offload --trim-slots` beside it bounds the slots under the account's `~/.cache/cagents-offload` (`CAGENTS_BUILD_OFFLOAD_SLOTS`; empty for none) that no lease holds, under their leases' locks, as a lease would. A background run's account of it is in `/var/tmp/cagents-prune-build-dirs-UID.slots.log`. Below the floor the build waits for that trim and its removals beside the pruner, within the same budget. A `CAGENTS_BUILD_PRUNE` command replaces both. It skips a checkout's committed directories, which hold only sources.
 
@@ -3075,8 +3085,9 @@ scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/trai
 `scripts/merge-train` merges each one's pushed head, or a local branch's, in
 the order given onto the current `origin/main`, checks the union out in
 `.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
-the changes reach. The build host may still run them one after another, in the
-slot that already holds this checkout's output. It works out the lanes as
+the changes reach. They go ahead of other builds that wait for a slot, up to
+[a limit](#building-on-another-host). The build host may still run them one after
+another, in the slot that already holds this checkout's output. It works out the lanes as
 `scripts/land-pr` does. The union is never pushed. A change that conflicts is
 left out, naming the files and which of the others edit them, and the rest go
 on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
