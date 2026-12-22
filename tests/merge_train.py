@@ -57,7 +57,7 @@ test result: FAILED. 10 passed; 2 failed
 """
 
 
-class MergeTrain(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="merge-train-", dir="/var/tmp")
         self.addCleanup(temporary.cleanup)
@@ -123,6 +123,8 @@ class MergeTrain(unittest.TestCase):
         path = self.root / "ran"
         return dict(line.split() for line in path.read_text().splitlines()) if path.exists() else {}
 
+
+class MergeTrain(Fixture):
     def test_every_lane_the_changes_reach_runs_once_on_their_union(self):
         self.assertEqual(self.run_train("1", "2"), 0, self.output)
         ran = self.ran()
@@ -285,6 +287,239 @@ class MergeTrain(unittest.TestCase):
             status = running.wait(timeout=60)
         self.assertEqual(status, 128 + signal.SIGTERM)
         self.assertEqual(sorted((self.root / "stopped").read_text().split()), ["child", "ui"])
+
+
+# Judges each lane by the text of the tree it runs on, as a build would: the
+# `ui` lane's test fails where src/ says BREAK, and its compiler where it says
+# NOCOMPILE. `flaky` fails a lane's own run and never its rerun, and `mute`
+# ends one without a verdict, once for each line it has.
+JUDGING_MISE = r"""#!/bin/bash
+[ "$1" != trust ] || exit 0
+says() { grep -rqs "$1" src; }
+if [ "$1" = exec ]; then
+    tests=(); for word; do [ -z "$exact" ] || tests+=("$word"); [ "$word" != --exact ] || exact=1; done
+    echo "rerun $(git rev-parse HEAD) $*" >>"$FIXTURE_ROOT/commands"
+    status=0
+    for test in "${tests[@]}"; do
+        if says "BREAK ${test##*::}"; then status=101; failed+="    $test"$'\n'; else echo "test $test ... ok"; fi
+    done
+    [ "$status" = 0 ] || printf '\nfailures:\n%s\n' "$failed"
+    exit "$status"
+fi
+lane=${2#*:}
+echo "$2 $(git rev-parse HEAD)" >>"$FIXTURE_ROOT/commands"
+if [ -s "$FIXTURE_ROOT/mute" ]; then sed -i 1d "$FIXTURE_ROOT/mute"; exit 75; fi
+[ "$lane" = ui ] || exit 0
+[ ! -e "$FIXTURE_ROOT/hang" ] || exec sleep 60
+if says NOCOMPILE; then
+    printf 'error[E0061]: wrong arguments\n --> %s:1:1\n' "$(grep -rl NOCOMPILE src | head -1)"; exit 101
+fi
+[ "$2" = test:ui ] || exit 0
+failed=$(grep -rhos 'BREAK [a-z]*' src | sort -u | sed 's/BREAK /    a::tests::/')
+[ ! -e "$FIXTURE_ROOT/flaky" ] || failed="    a::tests::sometimes"
+[ -n "$failed" ] || exit 0
+printf '\nfailures:\n%s\n\nerror: test failed, to rerun pass `-p app --lib`\n' "$failed"
+exit 101
+"""
+LAND = r"""#!/bin/bash
+echo "$1 $3" >>"$FIXTURE_ROOT/landed"
+echo "land-pr: landed #$1"
+[ ! -e "$FIXTURE_ROOT/refuse-$1" ] || { echo "land-pr: no" >&2; exit "$(cat "$FIXTURE_ROOT/refuse-$1")"; }
+"""
+
+
+class Queue(Fixture):
+    """`add` and `run`, with land-pr and GitHub's answers faked."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "bin/mise").write_text(JUDGING_MISE)
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "land-pr").write_text(LAND)
+        (scripts / "land-pr").chmod(0o755)
+        self.commit("mise.toml", '[tasks."test:ui"]\nrun = ["... --all-targets --features app/fixture ;; esac"]\n')
+        self.git("push", "-q", "origin", "main")
+        self.main = self.git("rev-parse", "main")
+        self.bodies = {}
+        for patched in (
+                patch.object(train, "SCRIPTS", str(scripts)), patch.object(train, "GATHER", 0),
+                patch.object(train, "FOLLOW", 0.05), patch.object(train, "LAND_RETRY", 0.05),
+                patch.object(train.lane_manifest, "sentinel_test_lanes", lambda _: {"ui": ["-p", "app"]}),
+                patch.object(train.land, "origin_repository", lambda _: "o/r"),
+                patch.object(train.land, "read_pr", lambda _, number: {"head": {"sha": self.git(
+                    "rev-parse", f"refs/pull/{number}/head", where=self.origin)}}),
+                patch.object(train.land, "api", lambda path: {"body": self.bodies.get(int(path.split("/")[-1]))})):
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def queue(self, *numbers):
+        """Queues each without following it, as an `add` that was killed leaves it."""
+        directory = train.train_directory(self.repo)
+        for number in numbers:
+            head = self.git("rev-parse", f"refs/pull/{number}/head", where=self.origin)
+            with contextlib.redirect_stdout(io.StringIO()):
+                train.join(self.repo, directory, number, head, "tester", "a test", False)
+
+    def add(self, number, head, *options):
+        return self.run_train("add", str(number), "--reviewed", head, "--nothing-visible", "a test", *options)
+
+    def lines(self, name):
+        path = self.root / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def lanes_run(self):
+        return [line.split()[0] for line in self.lines("commands") if not line.startswith("rerun")]
+
+    def left(self, number):
+        return train.look(train.train_directory(self.repo))["left"][str(number)]
+
+    def test_queued_changes_share_a_union_and_land_at_their_reviewed_heads(self):
+        self.queue(2)
+        self.assertEqual(self.add(1, self.one), 0, self.output)
+        self.assertEqual(sorted(self.lanes_run()), ["test:host", "test:ui"])
+        self.assertEqual(self.lines("landed"), [f"2 {self.two}", f"1 {self.one}"])
+        self.assertIn(f"#1 at {self.one[:12]}: landed #1", self.output)
+        # Its outcome is still there for an `add` that was killed before it.
+        self.assertEqual(self.add(2, self.two), 0, self.output)
+        self.assertEqual(len(self.lines("landed")), 2)
+
+    def test_the_change_that_breaks_a_lane_leaves_and_the_rest_ride_again(self):
+        self.pull(3, "src/a_new.rs", "// BREAK adds\nfn adds() {}\n")
+        self.pull(4, "src/a_more.rs", "four\n")
+        self.git("switch", "-q", "main")
+        self.queue(4, 3, 2, 1)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual(self.left(3)["status"], train.FAILED)
+        self.assertIn("ui: a::tests::adds fails with it and not without it", self.left(3)["reason"])
+        self.assertEqual({line.split()[0] for line in self.lines("landed")}, {"4", "2", "1"})
+        # Host passed the first time, so only ui runs for what is left.
+        self.assertEqual(sorted(self.lanes_run()), ["test:host", "test:ui", "test:ui"])
+        # On the union, then without #3; the file it edits says where to look.
+        reruns = [line for line in self.lines("commands") if line.startswith("rerun")]
+        self.assertEqual(len(reruns), 3)
+        self.assertIn("scripts/cargo-lane test --locked -p app --features app/fixture --no-fail-fast --lib -- "
+                      "--exact a::tests::adds", reruns[0])
+        # Asked about again at the same head, it says so and queues nothing.
+        self.assertEqual(self.add(3, self.left(3)["head"]), train.FAILED, self.output)
+        self.assertEqual(len(self.lanes_run()), 3)
+
+    def test_a_failure_no_file_explains_is_found_by_halving(self):
+        for number in range(3, 9):
+            self.pull(number, f"src/a{number}.rs", "// BREAK far\n" if number == 6 else "fine\n")
+        self.git("switch", "-q", "main")
+        self.queue(*range(3, 9))
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual(self.left(6)["status"], train.FAILED)
+        self.assertEqual({line.split()[0] for line in self.lines("landed")}, {"3", "4", "5", "7", "8"})
+        self.assertLessEqual(sum(line.startswith("rerun") for line in self.lines("commands")), 4)
+
+    def test_a_compiler_error_is_traced_with_checks_alone(self):
+        self.pull(3, "src/a_bad.rs", "NOCOMPILE\n")
+        self.git("switch", "-q", "main")
+        self.queue(1, 3)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertIn("ui: it doesn't compile with it", self.left(3)["reason"])
+        self.assertEqual([line.split()[0] for line in self.lines("landed")], ["1"])
+        self.assertEqual(self.lanes_run(), ["test:ui", "check:ui", "test:ui"])
+
+    def test_nobody_is_blamed_for_what_fails_on_main_or_passes_again(self):
+        self.git("switch", "-q", "main")
+        self.commit("src/b.rs", "// BREAK mains\n")
+        self.git("push", "-q", "origin", "main")
+        self.queue(1)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertIn("a::tests::mains fails on main too", self.output)
+        self.assertEqual(self.left(1)["status"], 0)
+        self.git("push", "-q", "-f", "origin", f"{self.main}:main")
+        (self.root / "flaky").touch()
+        self.pull(3, "src/a3.rs", "three\n")
+        self.git("switch", "-q", "main")
+        self.queue(3)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertIn("a::tests::sometimes failed once and passed when run again", self.output)
+        self.assertEqual(self.left(3)["status"], 0)
+
+    def test_a_lane_without_a_verdict_runs_once_more_and_then_blames_nobody(self):
+        (self.root / "mute").write_text("once\n")
+        self.queue(1)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual(self.lanes_run(), ["test:ui", "test:ui"])
+        self.assertEqual(self.left(1)["status"], 0)
+        (self.root / "mute").write_text("once\ntwice\n")
+        self.pull(3, "src/a3.rs", "three\n")
+        self.git("switch", "-q", "main")
+        self.queue(3)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual(self.left(3)["status"], train.LEFT_QUEUE)
+        self.assertIn("ended without a result", self.left(3)["reason"])
+
+    def test_another_takes_over_a_killed_train_without_repeating_finished_lanes(self):
+        (self.root / "hang").touch()
+        self.queue(1, 2)
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import script_loader; from pathlib import Path\n"
+                "train = script_loader.load_repo_script(sys.argv[2], 'scripts/merge-train', name='merge_train')\n"
+                "train.GATHER = 0\n"
+                "train.land.touched_lanes = lambda root, base, head: {'ui', 'host'}\n"
+                "sys.exit(train.main(['run'], root=Path(sys.argv[3])))\n")
+        running = subprocess.Popen([sys.executable, "-B", "-c", code, str(ROOT / "scripts"), str(ROOT), str(self.repo)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        directory = train.train_directory(self.repo)
+        try:
+            deadline = time.monotonic() + 60
+            while (((train.look(directory)["union"] or {"lanes": {}})["lanes"].get("host") is None
+                    or "test:ui" not in self.lanes_run()) and time.monotonic() < deadline):
+                time.sleep(0.05)
+            union = train.look(directory)["union"]
+            self.assertEqual(union["lanes"], {"host": train.PASSED, "ui": None})
+            with self.assertRaises(train.Busy), train.only_train(directory):
+                pass
+        finally:
+            running.kill()  # As a power cut would, with nothing cleaned up.
+            running.wait(timeout=60)
+        (self.root / "hang").unlink()
+        self.assertEqual(self.add(1, self.one), 0, self.output)
+        self.assertEqual(sorted(self.lanes_run()), ["test:host", "test:ui", "test:ui"])
+        self.assertEqual({line.split()[1] for line in self.lines("commands")}, {union["sha"]})
+        self.assertEqual({line.split()[0] for line in self.lines("landed")}, {"1", "2"})
+
+    def test_only_the_reviewed_pushed_head_rides(self):
+        self.assertEqual(self.add(1, self.two), 2, self.output)
+        self.assertIn("not the reviewed", self.output)
+        self.queue(1, 1)
+        self.assertEqual(len(train.look(train.train_directory(self.repo))["queue"]), 1)
+        self.git("push", "-q", "-f", "origin", f"{self.two}:refs/pull/1/head")
+        self.assertEqual(self.add(1, self.one), train.LEFT_QUEUE, self.output)
+        self.assertIn(f"its head is now {self.two[:12]}", self.output)
+        self.assertEqual(self.lines("commands"), [])
+
+    def test_a_conflict_with_main_leaves_and_one_with_another_change_waits(self):
+        self.pull(3, "src/a.rs", "another\n")
+        self.git("switch", "-q", "main")
+        self.commit("src/c.rs", "main\n")
+        self.git("push", "-q", "origin", "main")
+        self.queue(1, 2, 3)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertIn("conflicts with main in src/c.rs", self.left(2)["reason"])
+        self.assertIn("#3 waits for the next union", self.output)
+        # This origin never moves, so #3 still merges with it once #1 has gone.
+        self.assertEqual([line.split()[0] for line in self.lines("landed")], ["1", "3"])
+
+    def test_an_interface_change_lands_only_with_its_screenshots(self):
+        self.assertEqual(self.run_train("add", "1", "--reviewed", self.one), train.LEFT_QUEUE, self.output)
+        self.assertIn("no before and after screenshots", self.output)
+        self.assertEqual(self.lines("landed"), [])
+        self.bodies[1] = "![](https://x/pr-screenshots/before-a.webp) ![](https://x/pr-screenshots/after-a.webp)"
+        self.assertEqual(self.run_train("add", "1", "--reviewed", self.one, "--retry"), 0, self.output)
+        # The lane it passed still counts for that head.
+        self.assertEqual(self.lanes_run(), ["test:ui"])
+
+    def test_a_landing_waits_for_ci_and_a_refusal_leaves(self):
+        (self.root / "refuse-1").write_text("5\n")
+        self.assertEqual(self.add(1, self.one), train.LEFT_QUEUE, self.output)
+        self.assertEqual(self.left(1)["reason"], "no")
+        self.assertEqual(self.run_train("list"), 0)
+        self.assertEqual(self.output, "")
 
 
 if __name__ == "__main__":
