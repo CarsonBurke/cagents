@@ -1064,12 +1064,12 @@ pub fn continue_tab_from(control: Id) {
 /// moved to. After a key, that focuses it. After the pointer, which draws
 /// no ring, nothing holds focus any more, and the next Tab goes on from it
 /// as with [`continue_tab_from`].
-pub fn leave_keyboard_on<T: Send + 'static>(control: Id) -> iced::Task<T> {
+pub fn leave_keyboard_on<T: Send + 'static>(control: Id) -> cosmic::iced::Task<T> {
     if pointer_pressed_last() {
         continue_tab_from(control);
-        iced::advanced::widget::operate(operation::focusable::unfocus())
+        cosmic::iced::advanced::widget::operate(operation::focusable::unfocus())
     } else {
-        iced::widget::operation::focus(control)
+        cosmic::iced::widget::operation::focus(control)
     }
 }
 
