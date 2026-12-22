@@ -48,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -458,6 +459,9 @@ def main():
     home = fixture / "home"
     if not ((fixture / "bin").is_dir() and Path.home().resolve() == home):
         fail(f"{fixture} is not a native-evidence fixture whose HOME is this one; start a session first")
+    # A project made without its candidates filed would be left that way.
+    if not shutil.which(arguments.cagents):
+        fail(f"{arguments.cagents} is not an executable; name the session's with --cagents")
     root = fixture / "triage"
     root.mkdir(exist_ok=True)
     made = [(root / name, prepare(root / name, titles, arguments.leftovers))
