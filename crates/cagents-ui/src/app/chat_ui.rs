@@ -1406,6 +1406,10 @@ pub(super) struct State {
     /// until the reader puts work into them or starts their conversation.
     default_chats: HashSet<CardId>,
     parked: HashMap<CardId, Box<Runtime>>,
+    /// The messages whose quoted comments the daemon was told of, in place
+    /// of the telling.
+    #[cfg(test)]
+    given_quotes: Vec<(String, TerminalId)>,
     /// The cards whose saved conversation cannot be resumed by trying again.
     ///
     /// A card in this set has no chat runtime to hold the offer, because its
@@ -1502,6 +1506,8 @@ impl Default for State {
             started_elsewhere: HashSet::new(),
             default_chats: HashSet::new(),
             parked: HashMap::new(),
+            #[cfg(test)]
+            given_quotes: Vec::new(),
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),

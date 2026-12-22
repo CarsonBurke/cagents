@@ -394,7 +394,7 @@ impl Outgoing {
     /// chat's is, can only show where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
         (items && newest_user_message(snapshot).map(|(id, _)| id) != self.newest_user.as_deref())
-            || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
+            || self.newly_held(snapshot)
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
             || (self.mode == PromptMode::Steer
                 && snapshot.generation > self.generation
@@ -405,10 +405,31 @@ impl Outgoing {
 
     /// Whether `snapshot` shows that the conversation has this message, which
     /// the provider took: the turn it was to start began, or it settled other
-    /// than by the conversation's end.
+    /// than by the conversation's end. One the provider holds for later can
+    /// still be taken back; [`Commands::held_quotes`] follows it from there.
     fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
-        (self.in_transcript() && snapshot.turn_generation > self.turns)
-            || (!snapshot.exited && self.settled_by(snapshot, items))
+        if self.in_transcript() && snapshot.turn_generation > self.turns {
+            return true;
+        }
+        if snapshot.exited || self.newly_held(snapshot) {
+            return false;
+        }
+        match self.mode {
+            PromptMode::Send | PromptMode::Steer => self.settled_by(snapshot, items),
+            // Another message can be what the conversation shows instead.
+            PromptMode::Queue => {
+                self.seen_in(snapshot, items)
+                    || (snapshot.turn_generation > self.turns
+                        && !snapshot.busy
+                        && snapshot.queued_messages.is_empty())
+            }
+        }
+    }
+
+    /// Whether the provider holds a message for later that it did not when
+    /// this one went.
+    fn newly_held(&self, snapshot: &Snapshot) -> bool {
+        held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
     }
 
     /// Whether `snapshot`, `waited` out [`TURN_PATIENCE`] since the provider
@@ -487,6 +508,14 @@ impl Outgoing {
     }
 }
 
+/// Whether a queue lists `text` as `listed`, which cuts a long one short.
+fn holds(listed: &str, text: &str) -> bool {
+    match listed.strip_suffix(chat::QueuedMessage::TRUNCATED) {
+        Some(start) => text.trim_start().starts_with(start.trim_start()),
+        None => listed.trim() == text.trim(),
+    }
+}
+
 fn held_messages(snapshot: &Snapshot) -> impl Iterator<Item = &str> {
     snapshot
         .queued_messages
@@ -562,6 +591,16 @@ pub(super) struct Commands {
     /// Messages that quote comments and that the conversation has, until
     /// [`Self::take_delivered`] takes them.
     delivered: Vec<String>,
+    /// Messages that quote comments and that the provider holds for later.
+    held_quotes: Vec<HeldQuote>,
+}
+
+/// A message in the provider's queue that quotes comments.
+struct HeldQuote {
+    id: String,
+    text: String,
+    /// The conversation's turns when it was first seen there.
+    turns: u64,
 }
 
 /// A message the provider may or may not have taken.
@@ -597,6 +636,62 @@ impl Commands {
     pub(super) fn note_delivered(&mut self, text: &str) {
         if quoted::quotes_comments(text) {
             self.delivered.push(text.to_owned());
+        }
+    }
+
+    /// Follows the messages that quote comments through the provider's queue,
+    /// whoever queued them. One that leaves it reached the conversation unless
+    /// it was removed or the conversation ended, which returns what waits.
+    fn follow_held_quotes(&mut self, snapshot: &Snapshot) {
+        for held in std::mem::take(&mut self.held_quotes) {
+            // Some providers number their queue by place, so what is held is
+            // told by its text as well.
+            let listed = snapshot
+                .queued_messages
+                .iter()
+                .any(|message| message.id == held.id || holds(&message.text, &held.text));
+            if listed {
+                self.held_quotes.push(held);
+                continue;
+            }
+            let removed = snapshot
+                .queue_removals
+                .iter()
+                .any(|removal| removal.id == held.id && removal.removed);
+            // A conversation that was cleared lets go of its queue as well,
+            // with nothing begun.
+            let went_on = snapshot.busy || snapshot.turn_generation > held.turns;
+            if !removed && !snapshot.exited && went_on {
+                self.delivered.push(held.text);
+            }
+        }
+        for message in &snapshot.queued_messages {
+            if !quoted::quotes_comments(&message.text) {
+                continue;
+            }
+            // A long one is listed cut short, but known whole if it was sent
+            // from here.
+            let text = self
+                .outgoing()
+                .map(|outgoing| outgoing.prompt.text())
+                .find(|text| holds(&message.text, text))
+                .unwrap_or(&message.text)
+                .to_owned();
+            if let Some(held) = self
+                .held_quotes
+                .iter_mut()
+                .find(|held| held.id == message.id)
+            {
+                if !holds(&message.text, &held.text) {
+                    held.text = text;
+                }
+                continue;
+            }
+            self.held_quotes.push(HeldQuote {
+                id: message.id.clone(),
+                text,
+                turns: snapshot.turn_generation,
+            });
         }
     }
 
@@ -944,10 +1039,13 @@ impl Commands {
     /// be lost. The conversation lets go of it once it shows it, and it can
     /// no longer be sent again over another connection.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
+        // What the provider still holds is found there again.
+        self.held_quotes.clear();
         for settling in std::mem::take(&mut self.settling) {
             // The provider took it, and it does not come back.
             if let Effect::Outgoing(outgoing) = settling.effect
                 && !outgoing.noted
+                && outgoing.mode != PromptMode::Queue
             {
                 self.note_delivered(outgoing.prompt.text());
             }
@@ -1010,6 +1108,7 @@ impl Commands {
     /// `items` says whether `snapshot` carries its transcript.
     pub(super) fn settle(&mut self, snapshot: &Snapshot, items: bool) -> Settled {
         let mut settled = Settled::default();
+        self.follow_held_quotes(snapshot);
         let before = self.settling.len();
         for settling in std::mem::take(&mut self.settling) {
             match settling.effect {
@@ -1045,7 +1144,9 @@ impl Commands {
             .partition(|unconfirmed| unconfirmed.outgoing.seen_in(snapshot, items));
         self.unconfirmed = unconfirmed;
         for unconfirmed in &seen {
-            self.note_delivered(unconfirmed.outgoing.prompt.text());
+            if !unconfirmed.outgoing.newly_held(snapshot) {
+                self.note_delivered(unconfirmed.outgoing.prompt.text());
+            }
         }
         settled.changed = self.settling.len() != before || !seen.is_empty();
         if let Some(outgoing) = self
@@ -1057,8 +1158,10 @@ impl Commands {
         {
             outgoing.arrived = true;
             settled.changed = true;
-            let text = outgoing.prompt.text().to_owned();
-            self.note_delivered(&text);
+            if !outgoing.newly_held(snapshot) {
+                let text = outgoing.prompt.text().to_owned();
+                self.note_delivered(&text);
+            }
         }
         settled
     }

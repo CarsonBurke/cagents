@@ -134,7 +134,8 @@ impl<'a> Names<'a> {
 /// Every skill `message` names, in order: a word that opens with a skill's
 /// invocation, or with the composer's slash and a name only one skill has.
 /// A word opens after whitespace, or an opening parenthesis or quote.
-/// Nothing quoted as code names a skill.
+/// Nothing quoted as code names a skill, nor does a line quoted from someone
+/// else, which says what they wrote.
 fn named<'a>(message: &str, skills: &'a [Skill]) -> Vec<Named<'a>> {
     // A draft naming nothing costs no more than a look at its characters,
     // which it is on every frame.
@@ -162,7 +163,19 @@ fn named<'a>(message: &str, skills: &'a [Skill]) -> Vec<Named<'a>> {
     // Every backtick opens or closes code, which a fence's three do once.
     let mut code = false;
     let mut resume = 0;
+    let mut line_start = true;
+    let mut quote = false;
     for (index, character) in message.char_indices() {
+        if line_start && !code {
+            quote = message[index..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with('>');
+        }
+        line_start = character == '\n';
+        if quote && !code {
+            previous = Some(character);
+            continue;
+        }
         let opens_word = previous
             .is_none_or(|previous: char| previous.is_whitespace() || matches!(previous, '(' | '"'));
         previous = Some(character);
@@ -516,6 +529,14 @@ mod tests {
             "line one\n$commits."
         );
         // Code closes again, and a skill named after it is still found.
+        assert_eq!(
+            invocations(
+                "> /commits, or `so\n  > (/commits)\n/commits > /commits",
+                &codex
+            ),
+            "> /commits, or `so\n  > (/commits)\n$commits > $commits",
+            "a quote says what someone else wrote"
+        );
         assert_eq!(
             invocations("`/commits` then /commits", &codex),
             "`/commits` then $commits"

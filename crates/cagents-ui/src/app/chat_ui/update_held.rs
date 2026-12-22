@@ -231,7 +231,7 @@ impl Runtime {
         }
         let arrived = self.restored_arrived(snapshot);
         if arrived == Some(true) {
-            return self.finish_restored_prompts(true);
+            return self.finish_restored_prompts(Some(snapshot));
         }
         // A device window asks the device, whose history it is; one that
         // couldn't say waits for the conversation to show them instead.
@@ -295,7 +295,7 @@ impl Runtime {
                 }));
             }
         }
-        self.finish_restored_prompts(false)
+        self.finish_restored_prompts(None)
     }
 
     fn restored_history_batch(&self) -> Option<HistoryBatch> {
@@ -358,11 +358,11 @@ impl Runtime {
         };
         match arrived {
             Some(true) => {
-                self.finish_restored_prompts(true);
+                self.finish_restored_prompts(Some(&latest));
                 Some(true)
             }
             Some(false) => {
-                self.finish_restored_prompts(false);
+                self.finish_restored_prompts(None);
                 Some(false)
             }
             None => {
@@ -375,11 +375,21 @@ impl Runtime {
         }
     }
 
-    fn finish_restored_prompts(&mut self, arrived: bool) -> Settled {
+    /// Lets go of the unchecked restored prompts if `arrived`, a snapshot of
+    /// the conversation that has them, and otherwise holds them to be sent.
+    fn finish_restored_prompts(&mut self, arrived: Option<&Snapshot>) -> Settled {
         self.restored_wait = None;
-        if arrived {
+        if let Some(snapshot) = arrived {
             for followup in &self.followups {
-                if followup.restored == Some(Restored::Unchecked) {
+                // One that waits with the provider can still be taken back.
+                let waits = snapshot.queued_messages.iter().any(|queued| {
+                    holds_lines(
+                        &queued.text,
+                        followup.text.trim_matches('\n'),
+                        queued.editable,
+                    )
+                });
+                if followup.restored == Some(Restored::Unchecked) && !waits {
                     self.commands.note_delivered(&followup.text);
                 }
             }

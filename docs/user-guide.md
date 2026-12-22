@@ -724,14 +724,16 @@ The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
 there. **Working** keeps only what an agent is on.
 
-With rows selected, or with the keyboard on one, press **Ask an agent** or `/` to
-start a chat about them. It opens in their project with a draft that has the
-link of each, or its branch when it has no pull request, and quotes your comments
-on it that no agent was given yet. Write what you want below that and send it, or
-change any of it first: the draft is all the agent gets. A comment counts as given
-once the agent has a message that quotes it unchanged. If you close the draft, or
-take the comment out of it, the comment waits for the next time. Rows a filter hides are
-left out, and all of them have to be from one project that is open.
+Select rows and press **Ask an agent**, or `/`, to start a chat about them.
+Without a selection, `/` asks about the row the keyboard is on. The chat opens in
+their project with a draft that has the link of each, or its branch when it has no
+pull request, and quotes your comments on it that no agent was given yet. Write
+what you want below that and send it, or change any of it first: the draft is all
+the agent gets. A comment counts as given once the agent has a message that quotes
+it unchanged. If you close the draft, take the comment out of it or take the
+message back from the queue, the comment waits for the next time. Selected rows
+that a filter hides are left out, and the rest have to be from one project that is
+open.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.

@@ -329,7 +329,7 @@ impl Cagents {
                 move |result| Action::Listed(ticket, result),
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
-            Effect::ReadAsked(items) => self.read_asked(items),
+            Effect::ReadAsked(request, items) => self.read_asked(request, items),
             Effect::OpenAsked(items) => self.open_asked(items),
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
@@ -362,7 +362,7 @@ impl Cagents {
     }
 
     /// Reads the comments on what an agent is to be asked about.
-    fn read_asked(&mut self, items: Vec<ItemRef>) -> Task<Message> {
+    fn read_asked(&mut self, request: u64, items: Vec<ItemRef>) -> Task<Message> {
         candidates_read(
             super::request_failure::Activity::ViewCandidates,
             move |client, authority| {
@@ -383,7 +383,7 @@ impl Cagents {
                 }
                 Ok(asked)
             },
-            Action::AskedRead,
+            move |read| Action::AskedRead(request, read),
         )
     }
 

@@ -2071,7 +2071,7 @@ fn opened(state: &mut State, projects: &[&str]) {
 }
 
 fn asked(effects: &[Effect]) -> Vec<&work::ItemKey> {
-    let [Effect::ReadAsked(items)] = effects else {
+    let [Effect::ReadAsked(_, items)] = effects else {
         panic!("{effects:?}");
     };
     items.iter().map(|item| &item.key).collect()
@@ -2098,7 +2098,7 @@ fn an_agent_is_asked_about_the_rows_on_screen() {
 
     let effects = press(&mut state, "/", none);
     assert_eq!(asked(&effects), [&key("a")]);
-    let [Effect::ReadAsked(items)] = &effects[..] else {
+    let [Effect::ReadAsked(request, items)] = &effects[..] else {
         unreachable!()
     };
     assert_eq!(
@@ -2113,7 +2113,7 @@ fn an_agent_is_asked_about_the_rows_on_screen() {
         .iter()
         .map(|item| (item.clone(), ItemRecord::default()))
         .collect();
-    let effects = state.update(Action::AskedRead(Ok(read.clone())));
+    let effects = state.update(Action::AskedRead(*request, Ok(read.clone())));
     assert!(matches!(&effects[..], [Effect::OpenAsked(items)] if *items == read));
     assert!(state.selected().is_empty(), "the row is not selected by it");
 
@@ -2122,7 +2122,7 @@ fn an_agent_is_asked_about_the_rows_on_screen() {
     assert_eq!(picked(&state), ["First", "Second"]);
     let effects = press(&mut state, "/", none);
     assert_eq!(asked(&effects), [&key("a"), &key("b")]);
-    let effects = state.update(Action::AskedRead(Err("Restarting".into())));
+    let effects = state.update(Action::AskedRead(2, Err("Restarting".into())));
     assert!(refused(&effects).starts_with("Couldn't read your comments"));
 
     // What a filter hides stays selected and is not asked about.
@@ -2133,7 +2133,7 @@ fn an_agent_is_asked_about_the_rows_on_screen() {
     assert!(says(&state, "Ask an agent about 1"));
     let effects = press(&mut state, "/", none);
     assert_eq!(asked(&effects), [&key("b")]);
-    state.update(Action::AskedRead(Ok(Vec::new())));
+    state.update(Action::AskedRead(3, Ok(Vec::new())));
     state.update(Action::Query("Third".into()));
     let effects = press(&mut state, "/", none);
     assert!(refused(&effects).contains("hidden"));
@@ -2161,5 +2161,14 @@ fn an_agent_is_asked_about_one_open_project() {
     state.update(Action::CheckProject("/comet/.git".into()));
     asked(&press(&mut state, "/", none));
     state.reset();
-    assert!(state.update(Action::AskedRead(Ok(Vec::new()))).is_empty());
+    let left = || Action::AskedRead(1, Ok(Vec::new()));
+    assert!(state.update(left()).is_empty());
+    // Nor in place of what is asked about after coming back.
+    state.show_board(Some(&Arc::new(two_projects())));
+    read(&mut state, Ok(Vec::new()));
+    opened(&mut state, &["atlas"]);
+    asked(&press(&mut state, "/", none));
+    assert!(state.update(left()).is_empty());
+    let effects = state.update(Action::AskedRead(2, Ok(Vec::new())));
+    assert!(matches!(&effects[..], [Effect::OpenAsked(_)]));
 }

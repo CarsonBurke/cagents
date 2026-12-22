@@ -1502,12 +1502,14 @@ impl PermissionDenial {
 impl QueuedMessage {
     pub const LIMIT: usize = 128;
     pub const PREVIEW_BYTES: usize = 16 * 1024;
+    /// How the preview of a longer message ends.
+    pub const TRUNCATED: &str = "\n[Queue preview truncated]";
     pub fn new(mut id: String, mut text: String) -> Self {
         id.truncate(id.floor_char_boundary(256));
         let whole = text.len() <= Self::PREVIEW_BYTES;
         if !whole {
             text.truncate(text.floor_char_boundary(Self::PREVIEW_BYTES));
-            text.push_str("\n[Queue preview truncated]");
+            text.push_str(Self::TRUNCATED);
         }
         Self {
             id,

@@ -289,8 +289,8 @@ pub enum Action {
     /// Opens a chat about what is selected, or else about the row under the
     /// keyboard.
     AskAgent,
-    /// The person's comments on what is asked about.
-    AskedRead(Result<Vec<(ItemRef, ItemRecord)>, String>),
+    /// The person's comments on what the numbered request asks about.
+    AskedRead(u64, Result<Vec<(ItemRef, ItemRecord)>, String>),
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
     /// The person confirmed dismissing these candidates.
@@ -329,7 +329,7 @@ impl Action {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Self::Listed(..) | Self::AskedRead(_) | Self::Answer(..) | Self::Dismissed { .. }
+            Self::Listed(..) | Self::AskedRead(..) | Self::Answer(..) | Self::Dismissed { .. }
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 
@@ -370,7 +370,7 @@ pub enum Effect {
     /// What only a candidate's page asks for.
     Page(page::Effect),
     /// Read the person's comments on these, answering [`Action::AskedRead`].
-    ReadAsked(Vec<ItemRef>),
+    ReadAsked(u64, Vec<ItemRef>),
     /// Open a new chat in the project of these, with a draft that names them
     /// and quotes the comments that wait.
     OpenAsked(Vec<(ItemRef, ItemRecord)>),
@@ -452,7 +452,9 @@ pub struct State {
     /// The work picked to act on together.
     selection: Selection,
     /// Whether the comments on what an agent is asked about are being read.
-    asking: bool,
+    asking: Option<u64>,
+    /// Counts what an agent was to be asked, naming each for its answer.
+    asks: u64,
     /// Whether the daemon is dismissing what was selected; more waits.
     dismissing: bool,
     /// The keyboard's modifiers as a row is clicked, which the application
@@ -493,6 +495,7 @@ impl State {
             list,
             // Answers to the pages of before name visits that stay outdated.
             visit: self.visit,
+            asks: self.asks,
             unsent,
             ..Self::default()
         };
@@ -868,15 +871,16 @@ impl State {
             }
             Action::AskAgent => {
                 self.menu = None;
-                if self.asking {
+                if self.asking.is_some() {
                     return Vec::new();
                 }
                 match self.asked() {
                     Ok(rows) if rows.is_empty() => Vec::new(),
                     Ok(rows) => {
                         let items = rows.into_iter().map(|row| self.item_ref(row)).collect();
-                        self.asking = true;
-                        vec![Effect::ReadAsked(items)]
+                        self.asks += 1;
+                        self.asking = Some(self.asks);
+                        vec![Effect::ReadAsked(self.asks, items)]
                     }
                     Err(refusal) => vec![Effect::Notice {
                         text: refusal,
@@ -885,9 +889,9 @@ impl State {
                     }],
                 }
             }
-            Action::AskedRead(read) => {
-                // The view was left and its state let go of meanwhile.
-                if !std::mem::take(&mut self.asking) {
+            Action::AskedRead(request, read) => {
+                // The view was left meanwhile, which let go of the request.
+                if self.asking.take_if(|asking| *asking == request).is_none() {
                     return Vec::new();
                 }
                 vec![match read {
@@ -1377,7 +1381,9 @@ impl State {
             self.selected_rows()
         };
         let Some(first) = rows.first() else {
-            return Err("Every selected row is hidden by the filters.".to_owned());
+            return Err(
+                "Every selected row is hidden, by a filter or among the older ones.".to_owned(),
+            );
         };
         let project = &first.card.project;
         if rows.iter().any(|row| row.card.project != *project) {

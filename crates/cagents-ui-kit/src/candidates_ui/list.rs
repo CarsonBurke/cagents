@@ -940,7 +940,7 @@ impl<'a> View<'a> {
             .compact()
             .on_press_maybe(
                 self.gated(Action::AskAgent)
-                    .filter(|_| refusal.is_none() && !state.asking),
+                    .filter(|_| refusal.is_none() && state.asking.is_none()),
             );
         toolbar = toolbar.push(match refusal {
             Some(refusal) => ask.disabled_reason(refusal).into(),

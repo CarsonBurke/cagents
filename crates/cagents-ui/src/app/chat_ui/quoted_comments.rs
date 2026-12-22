@@ -67,6 +67,8 @@ impl Cagents {
         if delivered.is_empty() {
             return None;
         }
+        #[cfg(test)]
+        self.chat_ui.given_quotes.extend(delivered.iter().cloned());
         let context = transport::Context::capture();
         Some(Task::future(give(context, delivered)).discard())
     }
@@ -183,25 +185,23 @@ mod tests {
 
     /// The conversation's next publication, as the daemon sends it.
     fn publish(app: &mut Cagents, card: CardId, change: impl FnOnce(&mut Snapshot)) {
-        let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
-        snapshot.generation += 1;
-        change(&mut snapshot);
-        chat_runtime_mut(app, card).install_snapshot(Arc::new(snapshot), None);
+        let runtime = chat_runtime(app, card);
+        let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+        super::super::tests::publish(app, target, &handle, change);
     }
 
     /// Answers the command in flight as the provider does.
     fn answer(app: &mut Cagents, card: CardId, result: Result<(), String>) {
         let runtime = chat_runtime(app, card);
         let (target, id) = (runtime.target, runtime.commands.in_flight().unwrap().id);
-        // Handled past the wrapper that takes what was delivered.
-        drop(app.handle_chat_ui_inner(Action::CommandFinished(target, id, result)));
+        drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, result))));
     }
 
+    /// Every message given so far, whenever that was, and those about to be.
     fn delivered(app: &mut Cagents) -> Vec<String> {
-        app.delivered_quotes()
-            .into_iter()
-            .map(|(message, _)| message)
-            .collect()
+        drop(app.give_quoted_comments());
+        let given = app.chat_ui.given_quotes.iter();
+        given.map(|(message, _)| message.clone()).collect()
     }
 
     /// The person's words go after the links and comments, and all of it is
@@ -225,11 +225,16 @@ mod tests {
         assert!(delivered(&mut app).is_empty(), "nor is the agent starting");
         answer(&mut app, card, Ok(()));
         let session = chat_runtime(&app, card).session.id;
+        drop(app.give_quoted_comments());
         assert_eq!(
-            app.delivered_quotes(),
+            app.chat_ui.given_quotes,
             [(message.trim_end().to_owned(), session)]
         );
-        assert!(delivered(&mut app).is_empty(), "taken once");
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+        });
+        assert_eq!(delivered(&mut app).len(), 1, "given once");
     }
 
     #[test]
@@ -278,6 +283,76 @@ mod tests {
                 assert!(delivered.is_empty());
                 let composer = chat_runtime(&app, card).composer.text();
                 assert_eq!(composer.trim_end(), text.trim_end());
+            }
+        }
+    }
+
+    /// A message the provider holds for later was read by nobody yet. It
+    /// counts once it leaves the queue for the conversation, and not when it
+    /// is removed or comes back because the conversation ended.
+    #[test]
+    fn a_queued_message_delivers_its_quotes_once_it_leaves_the_queue() {
+        let project = tempfile::tempdir().unwrap();
+        let text = quoted::draft(&work());
+        let long = format!("{text}{}", "x".repeat(chat::QueuedMessage::PREVIEW_BYTES));
+        for (message, leaves) in [
+            (&text, "for its turn"),
+            (&long, "for its turn"),
+            (&text, "for the running turn"),
+            (&text, "removed"),
+            (&text, "with its conversation"),
+            (&text, "as the conversation is cleared"),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = super::super::tests::live_chat_in(
+                &mut app,
+                Provider::Claude,
+                project.path(),
+                Some("asked"),
+            );
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+                snapshot.capabilities.queue = true;
+            });
+            chat_runtime_mut(&mut app, card)
+                .replace_draft(text_editor::Content::with_text(message));
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+            publish(&mut app, card, |snapshot| {
+                snapshot.queued_messages =
+                    vec![chat::QueuedMessage::new("q".into(), message.trim().into())];
+            });
+            answer(&mut app, card, Ok(()));
+            publish(&mut app, card, |_| {});
+            assert!(delivered(&mut app).is_empty(), "it waits");
+            publish(&mut app, card, |snapshot| match leaves {
+                "for its turn" => {
+                    snapshot.queued_messages.clear();
+                    snapshot.turn_generation += 1;
+                }
+                "for the running turn" => snapshot.queued_messages.clear(),
+                "removed" => {
+                    snapshot.queued_messages.clear();
+                    snapshot.queue_removals.push(chat::QueueRemoval {
+                        id: "q".into(),
+                        removed: true,
+                    });
+                }
+                "with its conversation" => {
+                    snapshot.busy = false;
+                    snapshot.exited = true;
+                }
+                _ => {
+                    snapshot.queued_messages.clear();
+                    snapshot.busy = false;
+                }
+            });
+            let delivered = delivered(&mut app);
+            if leaves.starts_with("for ") {
+                assert_eq!(delivered, [message.trim()], "it leaves {leaves}");
+            } else {
+                assert!(delivered.is_empty(), "it leaves {leaves}");
             }
         }
     }
