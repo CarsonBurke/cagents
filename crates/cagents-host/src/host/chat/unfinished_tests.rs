@@ -200,6 +200,24 @@ fn a_provider_that_ends_in_its_helper_unwatched_leaves_what_it_was_doing() {
     assert_eq!(left(ActivityState::Idle, &[]), []);
 }
 
+/// A confirmation to stop the daemon can name what would be lost.
+#[test]
+fn the_daemon_names_the_commands_its_chats_have_running() {
+    let chat = Helped::new();
+    let running = || chat.host.lock().unwrap().running_commands();
+    assert_eq!(running(), []);
+    chat.reports(|script| script.background_commands = vec!["Run host tests".into()]);
+    let [of_chat] = &running()[..] else {
+        panic!("one chat has a command running");
+    };
+    assert_eq!(of_chat.commands, ["Run host tests"]);
+    chat.reports(|script| {
+        script.exited = true;
+        script.background_commands.clear();
+    });
+    assert_eq!(running(), []);
+}
+
 /// Taking a provider down first settles its turn, which the daemon can read
 /// before it reads the end.
 #[test]

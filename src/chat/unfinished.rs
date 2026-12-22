@@ -66,31 +66,10 @@ pub struct Reply {
     pub unchecked: Vec<TerminalId>,
 }
 
-/// Commands named in [`Fact::detail`] before the rest are only counted.
-const NAMED: usize = 3;
-
 /// Says that `commands` were still running, each by what it does where the
 /// provider said. `None` when there were none.
 pub fn still_running(commands: &[String]) -> Option<String> {
-    let count = match commands.len() {
-        0 => return None,
-        1 => "1 command was still running".to_owned(),
-        count => format!("{count} commands were still running"),
-    };
-    let named: Vec<&str> = commands
-        .iter()
-        .map(String::as_str)
-        .filter(|command| !command.is_empty())
-        .take(NAMED)
-        .collect();
-    if named.is_empty() {
-        return Some(count);
-    }
-    let more = match commands.len() - named.len() {
-        0 => String::new(),
-        more => format!(", and {more} more"),
-    };
-    Some(format!("{count}: {}{more}", named.join(", ")))
+    super::running_commands::counted(commands, "was still running", "were still running")
 }
 
 #[cfg(test)]
@@ -98,7 +77,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn running_commands_are_named_by_what_they_do_and_the_rest_counted() {
+    fn what_was_still_running_is_said_in_the_past() {
         let said = |commands: &[&str]| {
             still_running(&commands.iter().map(|&c| c.to_owned()).collect::<Vec<_>>())
         };
@@ -108,13 +87,8 @@ mod tests {
             Some("1 command was still running: Run host tests")
         );
         assert_eq!(
-            said(&["Run host tests", ""]).as_deref(),
-            Some("2 commands were still running: Run host tests, and 1 more")
-        );
-        assert_eq!(said(&[""]).as_deref(), Some("1 command was still running"));
-        assert_eq!(
-            said(&["A", "B", "C", "D", "E"]).as_deref(),
-            Some("5 commands were still running: A, B, C, and 2 more")
+            said(&["Run host tests", "Build"]).as_deref(),
+            Some("2 commands were still running: Run host tests, Build")
         );
     }
 

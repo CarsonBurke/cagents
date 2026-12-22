@@ -127,6 +127,7 @@ pub(super) fn chat_item_with_state(
     impact: &impact::SessionImpact,
     label: &str,
     state: &str,
+    commands: &[String],
 ) -> StopItem {
     let recorded = chat
         .launch
@@ -139,12 +140,15 @@ pub(super) fn chat_item_with_state(
         label: label.into(),
         identity: identity(&(&impact.identity, &impact.interrupted_subagents, chat)),
         running: format!(
-            "{} chat, {state}{}",
+            "{} chat, {state}{}{}",
             match chat.launch.provider {
                 crate::agent::Provider::Claude => "Claude",
                 provider => provider.label(),
             },
-            if recorded { "" } else { " (can't be resumed)" }
+            if recorded { "" } else { " (can't be resumed)" },
+            crate::chat::running_commands::will_stop(commands)
+                .map(|commands| format!("; {commands}"))
+                .unwrap_or_default()
         ),
         recovery: if recorded {
             "press Resume in the pane"
@@ -588,13 +592,19 @@ mod tests {
     #[test]
     fn chat_confirmation_distinguishes_recorded_conversations() {
         let (source, impact) = chat(true);
-        let recorded = chat_item_with_state(&source, &impact, "Review Details: alpha", "working");
+        let recorded =
+            chat_item_with_state(&source, &impact, "Review Details: alpha", "working", &[]);
         assert_eq!(recorded.label, "Review Details: alpha");
         assert_eq!(recorded.running, "Claude chat, working");
         assert_eq!(recorded.recovery, "press Resume in the pane");
         let (source, impact) = chat(false);
-        let unrecorded =
-            chat_item_with_state(&source, &impact, "Untitled conversation in beta", "working");
+        let unrecorded = chat_item_with_state(
+            &source,
+            &impact,
+            "Untitled conversation in beta",
+            "working",
+            &[],
+        );
         assert_eq!(
             unrecorded.running,
             "Claude chat, working (can't be resumed)"
@@ -602,6 +612,18 @@ mod tests {
         assert_eq!(
             unrecorded.recovery,
             "the transcript stays visible; start a new conversation"
+        );
+        let (source, impact) = chat(true);
+        let running = chat_item_with_state(
+            &source,
+            &impact,
+            "Review Details: alpha",
+            "idle",
+            &["Run host tests".into()],
+        );
+        assert_eq!(
+            running.running,
+            "Claude chat, idle; 1 command will stop: Run host tests"
         );
         let mut idle = recorded.clone();
         idle.running = "Claude chat, idle".into();
@@ -625,15 +647,29 @@ mod tests {
             items: vec![item],
             interrupted_turns: Vec::new(),
         };
-        let working = list(chat_item_with_state(&source, &impact, "chat", "working")).digest();
+        let working = list(chat_item_with_state(
+            &source,
+            &impact,
+            "chat",
+            "working",
+            &[],
+        ))
+        .digest();
         assert_eq!(
             working,
-            list(chat_item_with_state(&source, &impact, "chat", "idle")).digest()
+            list(chat_item_with_state(&source, &impact, "chat", "idle", &[])).digest()
         );
         source.launch.recipe.arguments.push("--resume".into());
         assert_ne!(
             working,
-            list(chat_item_with_state(&source, &impact, "chat", "working")).digest()
+            list(chat_item_with_state(
+                &source,
+                &impact,
+                "chat",
+                "working",
+                &[]
+            ))
+            .digest()
         );
     }
 

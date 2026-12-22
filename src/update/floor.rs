@@ -102,6 +102,13 @@ fn stop_list(
         .daemon
         .as_ref()
         .ok_or_else(|| invalid("The source service is no longer running"))?;
+    let commands = |id| {
+        preview
+            .labels
+            .running_commands
+            .get(&id)
+            .map_or(&[][..], Vec::as_slice)
+    };
     let mut items = Vec::new();
     for item in &daemon.sessions {
         let label = preview.labels.names.get(&item.id).unwrap_or(&item.title);
@@ -125,6 +132,7 @@ fn stop_list(
                         .get(&chat.id)
                         .map(String::as_str)
                         .unwrap_or("state unavailable"),
+                    commands(chat.id),
                 ));
             }
             impact::SessionKind::Terminal if service => {
@@ -174,6 +182,7 @@ fn stop_list(
                     .get(&chat.id)
                     .map(String::as_str)
                     .unwrap_or("state unavailable"),
+                commands(chat.id),
             ));
         }
         for terminal in &inventory.terminals {

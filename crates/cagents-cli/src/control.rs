@@ -2319,6 +2319,16 @@ fn stop_daemon_at(
                 ));
             }
             let preflight = client.shutdown_preflight().map_err(protocol_error)?;
+            // Naming them must not stand in the way of the stop.
+            let commands: Vec<String> = client
+                .chat_running_commands()
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|chat| chat.commands)
+                .collect();
+            if let Some(commands) = cagents::chat::running_commands::will_stop(&commands) {
+                eprintln!("{commands}.");
+            }
             eprint!(
                 "Stop daemon and terminate {} hosted terminal/chat sessions and all their background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
                 preflight.capability.live_terminals, preflight.capability.background_subagents

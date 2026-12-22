@@ -56,6 +56,11 @@ pub struct ReviewInventory {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub subagents: BTreeMap<TerminalId, BTreeMap<String, crate::chat::HeldSubagent>>,
+    /// The commands each conversation runs in the background, by what each
+    /// does, where the update stops its provider and so the commands with
+    /// it. Display only, as the names above are.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub running_commands: BTreeMap<TerminalId, Vec<String>>,
 }
 
 /// Saved panes absent from the live service still belong in the review.

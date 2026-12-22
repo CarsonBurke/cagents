@@ -27,6 +27,7 @@ pub mod prompt_cache;
 pub mod readable;
 mod request_answer;
 mod request_summary;
+pub mod running_commands;
 pub mod schedule;
 pub(crate) mod shell;
 pub mod step_title;

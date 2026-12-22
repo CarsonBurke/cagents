@@ -68,7 +68,14 @@ fn items(preview: &Preview) -> Vec<Item> {
         .into_iter()
         .map(|id| {
             let live = sessions.get(&id);
-            let run_warning = live.is_some_and(|session| session.warns_about_agent_run);
+            // What the update stops has to be said, whatever else the pane's
+            // line says.
+            let discloses = live.is_some_and(|session| session.warns_about_agent_run)
+                || preview
+                    .daemon
+                    .iter()
+                    .flat_map(|daemon| &daemon.sessions)
+                    .any(|session| session.id == id && preview.stopped_commands(session).is_some());
             let saved = preview.labels.details.panes.get(&id);
             let stopped = stopped.get(&id);
             let label = preview
@@ -127,7 +134,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                         | Outcome::Delivering
                         | Outcome::Interrupted
                         | Outcome::Attention
-                ) || run_warning)
+                ) || discloses)
                 && let Some(live) = live
             {
                 detail = format!("{}; {detail}", live_fact(live));
@@ -149,7 +156,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                     detail = format!("{reason}; after the update: {recovery}");
                 } else {
                     outcome = Outcome::Paused;
-                    detail = match live.filter(|_| run_warning) {
+                    detail = match live.filter(|_| discloses) {
                         Some(live) => format!("{} After the update: {recovery}", live.reason),
                         None => recovery,
                     };
@@ -165,7 +172,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                         | Outcome::Working
                         | Outcome::Delivering
                         | Outcome::Interrupted
-                ) || run_warning
+                ) || discloses
                 {
                     detail = live_fact(live);
                 }
@@ -177,7 +184,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                 outcome = Outcome::Stops;
                 // Keep safe recovery instructions for blocked work, including
                 // the background agents that outlived their parent's turn.
-                if live.disposition != Disposition::Blocked && !run_warning {
+                if live.disposition != Disposition::Blocked && !discloses {
                     detail.clear();
                 }
             }
@@ -1247,6 +1254,40 @@ mod tests {
             "{review}"
         );
         assert!(!review.contains("Ended since"), "{review}");
+    }
+
+    /// Commands end with their provider, so a review says which it stops,
+    /// and says nothing of a conversation it carries or leaves blocked.
+    #[test]
+    fn commands_the_update_stops_are_named_and_those_it_carries_are_not() {
+        for (disposition, named) in [
+            (Disposition::Resumes, true),
+            (Disposition::WaitsForIdle, true),
+            (Disposition::Interrupted, true),
+            (Disposition::Continues, false),
+            (Disposition::Blocked, false),
+        ] {
+            let mut preview = preview();
+            let live = session("tests · alpha", disposition, "");
+            let id = live.id;
+            preview.daemon.as_mut().unwrap().sessions.push(live);
+            let before = preview.clone();
+            preview
+                .labels
+                .running_commands
+                .insert(id, vec!["Run host tests".into(), "Build".into()]);
+            let review = render_review(&preview);
+            assert_eq!(
+                review.contains("tests · alpha")
+                    && review.contains("2 commands will stop: Run host tests, Build"),
+                named,
+                "{disposition:?}: {review}"
+            );
+            // Commands start and end while an update waits, so they never ask
+            // the person to confirm it again.
+            assert!(before.preserves_consent(&preview));
+            assert!(preview.covers(&before));
+        }
     }
 
     /// A wait for background tasks the update cannot stop names them, and

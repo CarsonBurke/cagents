@@ -115,7 +115,11 @@ These cases stop everything the provider started instead:
 
 Daemon Stop confirmation counts background subagents, running or waiting on their
 own background work, as well as hosted sessions. If those tasks change before
-confirmation is accepted, refresh the preview and confirm again. An update with
+confirmation is accepted, refresh the preview and confirm again. It also names
+the commands agents are running in the background, which end with the daemon, as
+an update's review names those of the conversations it restarts. Those names only
+inform: a command that starts or ends does not ask for confirmation again. Only
+Claude reports its commands, and one it marks as a watcher is left out. An update with
 **When idle** waits for background work to finish. A subagent waiting on its own
 background work, such as a dev server it started, may never finish, and its
 conversation keeps reading as working until it does, so the preview names it:

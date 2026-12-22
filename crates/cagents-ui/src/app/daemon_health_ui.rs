@@ -375,7 +375,7 @@ impl Cagents {
                 )
                 .into(),
                 notice_body(
-                    "Active native turns and their background subagents will stop. Hosted terminals can close; conversations without durable provider state cannot be resumed. Saved files and drafts remain on disk.",
+                    "Active native turns and their background subagents and commands will stop. Hosted terminals can close; conversations without durable provider state cannot be resumed. Saved files and drafts remain on disk.",
                 ),
                 notice_detail(
                     "The exact daemon shown by this confirmation will receive a stop request. If it cannot exit within five seconds, that same process will be forcibly stopped. No restart happens automatically.",

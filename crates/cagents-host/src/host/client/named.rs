@@ -8,12 +8,12 @@ use crate::terminal_ipc::named::{
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatUnfinished,
-    ChatUnfinishedReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatUnfinished, ChatUnfinishedReply, MobileSessions, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -331,6 +331,23 @@ fn dispatch(
                 .map(|unfinished| unfinished.serve(host, request))
                 .unwrap_or_default();
             reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
+        }
+        Some(ChatRunningCommands::CAPABILITY) => {
+            let ChatRunningCommands = payload::<ChatRunningCommands>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // The commands a stopped chat ran are read the same way.
+            admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+            let running = host
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .running_commands();
+            reply::<ChatRunningCommands>(
+                frame,
+                proof,
+                ChatRunningCommandsReply(running),
+                Vec::new(),
+            )
         }
         Some(ChatAccountRoute::CAPABILITY) => {
             let request = payload::<ChatAccountRoute>(frame)?;
