@@ -291,6 +291,7 @@ fn source_control_requests_are_answered_by_the_devices_git() {
             message: "#42 Keep the full subject".into(),
         },
         amend: false,
+        amends: None,
     });
     let RepositoryReply::Commit(CommitOutcome::Created { oid, warnings }) = commit else {
         panic!("expected a created commit, got {commit:?}");
@@ -469,6 +470,7 @@ fn a_device_github_request_runs_under_a_deadline() {
             message: "subject".into(),
         },
         amend: false,
+        amends: None,
     };
     let commit = DeadlineExecutor::for_request(&commit).unwrap();
     let budget = commit

@@ -179,7 +179,12 @@ impl Cagents {
                 // comparison are kept current exactly as a rebuild would.
                 self.apply_worktree_status(&key, &snapshot.status);
                 let branch = self.refresh_branch_changes(&snapshot);
-                return ControlFlow::Continue(Task::batch([branch, self.load_deferred_files()]));
+                let amended = self.load_amended_message(&key);
+                return ControlFlow::Continue(Task::batch([
+                    branch,
+                    amended,
+                    self.load_deferred_files(),
+                ]));
             }
             Err(error) => {
                 self.replace_source_control(SourceControlModel::failed(key, error));
@@ -481,10 +486,8 @@ impl Cagents {
             .filter(|source| source.key.canonical_path == key.canonical_path)
             .map(|source| {
                 source.set_mutation(None);
+                source.settle_index_clicks();
                 source.set_error(inline_error.clone());
-                if inline_error.is_some() {
-                    source.set_index_clicks(None);
-                }
                 source.key.clone()
             });
         let secondary: Vec<ActiveWorktreeKey> = self
@@ -494,10 +497,8 @@ impl Cagents {
             .filter(|entry| entry.model.key.canonical_path == key.canonical_path)
             .map(|entry| {
                 entry.model.set_mutation(None);
+                entry.model.settle_index_clicks();
                 entry.model.set_error(inline_error.clone());
-                if inline_error.is_some() {
-                    entry.model.set_index_clicks(None);
-                }
                 entry.model.key.clone()
             })
             .collect();

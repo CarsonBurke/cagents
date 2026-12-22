@@ -113,8 +113,18 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::Discard(request) => {
             RepositoryReply::Mutation(index.discard_in(&request, checkout, cancellation)?)
         }
-        RepositoryRequest::Commit { request, amend } => {
-            RepositoryReply::Commit(history.commit_with_amend(&request, amend, cancellation)?)
+        RepositoryRequest::Commit {
+            request,
+            amend,
+            amends,
+        } => RepositoryReply::Commit(history.commit_with_amend(
+            &request,
+            amend,
+            amends.as_ref(),
+            cancellation,
+        )?),
+        RepositoryRequest::CommitMessage { worktree, oid } => {
+            RepositoryReply::CommitMessage(history.message(&worktree, &oid, cancellation)?)
         }
         RepositoryRequest::Push(request) => {
             RepositoryReply::Push(service.push(&request, cancellation)?)

@@ -6212,10 +6212,16 @@ fn rows_take_clicks_behind_a_running_stage_and_show_the_ones_already_made() {
     source.set_mutation(Some(MutationKind::Commit));
     assert_eq!(enabled(&source, 1), [false, false]);
 
-    // Settled, the click stays marked until a read shows what it did.
+    // Settled, the click stays marked until a read shows what it did, which
+    // the next one on another row must not end.
     source.set_mutation(None);
+    source.settle_index_clicks();
     source.set_reloading(true);
     assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(Some(MutationKind::Stage));
+    source.set_index_clicks(Some(Arc::default()));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(None);
     let mut read = SourceControlModel::ready(main_key(), &snapshot);
     source.carry_mutation_into(&mut read);
     assert_eq!(enabled(&read, 0), [true, true]);
@@ -6240,7 +6246,7 @@ fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
     let read = |head: &str, message: &str| SidebarAction::AmendedMessageRead {
         key: main_key(),
         head: head.into(),
-        message: message.into(),
+        message: Some(message.into()),
     };
     let first = source("1111111111111111111111111111111111111111");
     let second = source("2222222222222222222222222222222222222222");
@@ -6298,6 +6304,117 @@ fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
     });
     state.apply(&read(first_head, "Subject"));
     assert_eq!(state.commit_message(), "mine");
+}
+
+#[test]
+fn a_message_read_to_amend_never_reaches_another_commit() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    source.head_oid = Some("1111111111111111111111111111111111111111".into());
+    let read = |message: Option<&str>| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: "1111111111111111111111111111111111111111".into(),
+        message: message.map(Into::into),
+    };
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert!(state.wants_amended_message(&source).is_some());
+    state.apply(&read(None));
+    assert!(
+        state.wants_amended_message(&source).is_some(),
+        "one that couldn't be read is asked for again"
+    );
+    state.apply(&read(Some("Last commit")));
+
+    // The commit itself moves HEAD before it settles the draft.
+    let mut committing = source.clone();
+    committing.set_mutation(Some(MutationKind::Commit));
+    committing.head_oid = Some("2222222222222222222222222222222222222222".into());
+    assert_eq!(state.wants_amended_message(&committing), None);
+    assert_eq!(state.commit_message(), "Last commit");
+
+    let mut merging = source.clone();
+    merging.operation = Some(merge_in_progress(Some("Merge branch 'feature'")));
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message(), "Merge branch 'feature'");
+}
+
+#[test]
+fn a_group_command_leaves_out_the_rows_already_clicked() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Deleted,
+                None,
+            )
+        })
+        .to_vec();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let stage_all = |source: &SourceControlModel| {
+        let action = SidebarAction::ChangeGroup {
+            key: main_key(),
+            area: ChangeArea::Unstaged,
+            command: ChangeGroupCommand::Stage,
+        };
+        match resolve_group_command(source, &action) {
+            Some(SidebarAction::Stage { selection, .. }) => selection
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let clicked = |paths: &[&str]| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(false, paths.iter().map(|path| repo_path(path)));
+        Some(Arc::new(clicks))
+    };
+    source.set_mutation(Some(MutationKind::Push));
+    source.set_index_clicks(clicked(&["a.rs"]));
+    assert_eq!(stage_all(&source), [repo_path("b.rs")]);
+    assert_eq!(
+        source.pending_index_change(ChangeArea::Unstaged, &repo_path("a.rs")),
+        Some("Waiting…"),
+        "nothing is staged until the push ends"
+    );
+    source.set_index_clicks(clicked(&["a.rs", "b.rs"]));
+    assert_eq!(stage_all(&source), []);
+}
+
+#[test]
+fn reports_of_different_operations_each_say_which_they_are() {
+    use crate::repository::{MutationFailure, MutationOutcome, PushOutcome};
+    let rejected = || MutationFailure::Rejected {
+        reason: "gone.rs: no such path".into(),
+    };
+    let stage = mutation_report(
+        MutationOperation::Stage,
+        Ok(MutationOutcome::NotApplied {
+            failure: rejected(),
+        }),
+    )
+    .unwrap();
+    assert!(stage.refused);
+    let unknown = push_report(Ok(PushOutcome::OutcomeUnknown {
+        failure: rejected(),
+    }))
+    .unwrap();
+    let both = unknown.and(stage.clone()).problem();
+    assert_eq!(both.headline, "Couldn't stage changes.");
+    assert!(
+        both.cause
+            .contains("may or may not have reached the remote"),
+        "{both:?}"
+    );
+    let twice = stage.clone().and(stage.clone());
+    assert_eq!(twice.problem(), stage.problem());
 }
 
 #[test]

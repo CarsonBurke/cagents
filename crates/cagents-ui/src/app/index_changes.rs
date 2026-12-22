@@ -29,7 +29,8 @@ impl IndexChangeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct IndexChange {
     pub(super) kind: IndexChangeKind,
-    pub(super) selection: Vec<PathSelection>,
+    /// What each click selected. No path is in two of them.
+    pub(super) clicks: Vec<Vec<PathSelection>>,
     /// It has a conflicted path, which Git may refuse. It runs on its own, so
     /// that the refusal doesn't take other files' clicks with it.
     conflicted: bool,
@@ -42,12 +43,20 @@ impl IndexChange {
             && !self.conflicted
             && !next.conflicted
     }
+
+    fn selected(&self) -> impl Iterator<Item = &RepoPath> {
+        self.clicks
+            .iter()
+            .flatten()
+            .map(|selection| &selection.path)
+    }
 }
 
 /// The index changes waiting for a worktree's running mutation.
 #[derive(Debug, Clone, Default)]
 pub(super) struct IndexQueue {
     waiting: VecDeque<IndexChange>,
+    running: Option<IndexChange>,
     /// Everything clicked since the worktree was last idle.
     pub(super) clicks: Arc<sidebar::IndexClicks>,
     /// What went wrong with those that already ran.
@@ -58,30 +67,48 @@ impl IndexQueue {
     fn click(&mut self, change: &IndexChange) {
         Arc::make_mut(&mut self.clicks).extend(
             change.kind == IndexChangeKind::Unstage,
-            change
-                .selection
-                .iter()
-                .map(|selection| selection.path.clone()),
+            change.selected().cloned(),
         );
     }
 
     fn push(&mut self, change: IndexChange) {
         match self.waiting.back_mut() {
             Some(last) if last.joins(&change) => {
-                let known: HashSet<_> = last
-                    .selection
-                    .iter()
-                    .map(|selection| selection.path.clone())
-                    .collect();
-                last.selection.extend(
-                    change
-                        .selection
-                        .into_iter()
-                        .filter(|selection| !known.contains(&selection.path)),
-                );
+                let known: HashSet<_> = last.selected().cloned().collect();
+                for mut click in change.clicks {
+                    click.retain(|selection| !known.contains(&selection.path));
+                    if !click.is_empty() {
+                        last.clicks.push(click);
+                    }
+                }
             }
             _ => self.waiting.push_back(change),
         }
+    }
+
+    /// Settles the change that ran, and gives what is left to say of it.
+    ///
+    /// Git does all of a request or none of it, so one path it refuses, such
+    /// as a file deleted since, would take every click made with it. Each of
+    /// those then runs by itself.
+    fn settle(&mut self, report: Option<MutationReport>) -> Option<MutationReport> {
+        let Some(change) = self.running.take() else {
+            return report;
+        };
+        let refused = report.as_ref()?.refused;
+        if refused && change.clicks.len() > 1 {
+            for click in change.clicks.into_iter().rev() {
+                self.waiting.push_front(IndexChange {
+                    kind: change.kind,
+                    clicks: vec![click],
+                    conflicted: change.conflicted,
+                });
+            }
+            return None;
+        }
+        Arc::make_mut(&mut self.clicks)
+            .remove(change.kind == IndexChangeKind::Unstage, change.selected());
+        report
     }
 }
 
@@ -101,7 +128,7 @@ impl Cagents {
         });
         let change = IndexChange {
             kind,
-            selection,
+            clicks: vec![selection],
             conflicted,
         };
         let queues = self.source_control_is_active(&key) && !self.folder_scope(&key);
@@ -120,6 +147,7 @@ impl Cagents {
         };
         if let Some(running) = self.source_control_mutations.get_mut(&key.canonical_path) {
             running.queue.click(&change);
+            running.queue.running = Some(change.clone());
         }
         self.show_mutation(&key.canonical_path);
         self.run_index_change(key, operation, change)
@@ -129,10 +157,9 @@ impl Cagents {
         &self,
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
-        IndexChange {
-            kind, selection, ..
-        }: IndexChange,
+        IndexChange { kind, clicks, .. }: IndexChange,
     ) -> Task<Message> {
+        let selection: Vec<_> = clicks.into_iter().flatten().collect();
         let worktree = key.canonical_path.clone();
         let (action, request) = match kind {
             IndexChangeKind::Stage => return Self::stage_task(key, operation, selection),
@@ -170,14 +197,17 @@ impl Cagents {
         let Some(running) = self.source_control_mutations.get_mut(&key.canonical_path) else {
             return Err(report);
         };
+        let report = running.queue.settle(report);
         let report = match (running.queue.failed.take(), report) {
             (Some(earlier), Some(later)) => Some(earlier.and(later)),
             (earlier, later) => earlier.or(later),
         };
         let Some(next) = running.queue.waiting.pop_front() else {
+            self.show_mutation(&key.canonical_path);
             return Err(report);
         };
         running.queue.failed = report;
+        running.queue.running = Some(next.clone());
         running.id = uuid::Uuid::new_v4();
         running.kind = next.kind.mutation();
         running.wait = sidebar::MutationWait::Brief;

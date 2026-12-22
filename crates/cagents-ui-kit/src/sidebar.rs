@@ -4085,7 +4085,8 @@ pub enum SidebarAction {
     AmendedMessageRead {
         key: ActiveWorktreeKey,
         head: String,
-        message: String,
+        /// `None` when it couldn't be read.
+        message: Option<String>,
     },
     AmendChanged {
         key: ActiveWorktreeKey,

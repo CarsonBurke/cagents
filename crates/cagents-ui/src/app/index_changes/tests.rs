@@ -33,9 +33,8 @@ fn waiting(app: &Cagents, key: &ActiveWorktreeKey) -> Vec<(IndexChangeKind, Vec<
         .iter()
         .map(|change| {
             let paths = change
-                .selection
-                .iter()
-                .map(|selection| selection.path.display().to_string())
+                .selected()
+                .map(|path| path.display().to_string())
                 .collect();
             (change.kind, paths)
         })
@@ -96,6 +95,41 @@ fn a_failed_stage_is_reported_after_the_rest_of_the_queue_ran() {
     assert!(problem.cause.contains("index.lock exists"), "{problem:?}");
     assert!(!source.busy());
     assert_eq!(app.notices.len(), 1);
+}
+
+#[test]
+fn one_refused_file_does_not_take_the_others_clicked_with_it() {
+    let (mut app, key) = panel();
+    for path in ["first", "a", "gone", "c"] {
+        click(&mut app, &key, path, true);
+    }
+    settle(&mut app, &key, None);
+    let refusal = || {
+        mutation_report(
+            MutationOperation::Stage,
+            Ok(MutationOutcome::NotApplied {
+                failure: crate::repository::MutationFailure::Rejected {
+                    reason: "gone: path does not match anything known to git".into(),
+                },
+            }),
+        )
+    };
+    settle(&mut app, &key, refusal());
+    assert_eq!(
+        waiting(&app, &key),
+        [
+            (IndexChangeKind::Stage, vec!["gone".into()]),
+            (IndexChangeKind::Stage, vec!["c".into()]),
+        ],
+        "`a` runs by itself"
+    );
+    settle(&mut app, &key, None);
+    settle(&mut app, &key, refusal());
+    settle(&mut app, &key, None);
+    let source = app.sidebar_model.source_control.as_ref().unwrap();
+    assert!(!source.busy());
+    let problem = source.error.as_ref().unwrap();
+    assert!(problem.cause.contains("gone"), "{problem:?}");
 }
 
 #[test]

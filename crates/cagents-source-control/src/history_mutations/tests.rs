@@ -358,7 +358,7 @@ fn amend_changes_the_message_without_requiring_staged_changes() {
         message: "New subject\n\nA full description\n".into(),
     };
     let result = HistoryMutations::new(&service())
-        .commit_with_amend(&request, true, &CancellationToken::new())
+        .commit_with_amend(&request, true, None, &CancellationToken::new())
         .unwrap();
     assert!(
         matches!(result, CommitOutcome::Created { .. }),
@@ -371,11 +371,51 @@ fn amend_changes_the_message_without_requiring_staged_changes() {
     );
     assert_eq!(git_output(root, &["rev-list", "--count", "HEAD"]), b"1\n");
     let repeated = HistoryMutations::new(&service())
-        .commit_with_amend(&request, true, &CancellationToken::new())
+        .commit_with_amend(&request, true, None, &CancellationToken::new())
         .unwrap();
     assert!(
         matches!(repeated, CommitOutcome::Created { .. }),
         "{repeated:?}"
+    );
+}
+
+#[test]
+fn amending_keeps_a_wrapped_subject_and_refuses_another_last_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    git(root, &["init", "-b", "main"]);
+    let wrapped = "A subject\nover two lines\n\nBody";
+    git(root, &["commit", "--allow-empty", "-m", wrapped]);
+    let service = service();
+    let history = HistoryMutations::new(&service);
+    let token = CancellationToken::new();
+    let seen = service.resolve_head(root, &token).unwrap().unwrap();
+    let message = history.message(root, &seen, &token).unwrap();
+    assert_eq!(message.trim_end(), wrapped);
+
+    let request = CommitRequest {
+        worktree: root.into(),
+        message,
+    };
+    git(root, &["commit", "--allow-empty", "-m", "someone else's"]);
+    let refused = history
+        .commit_with_amend(&request, true, Some(&seen), &token)
+        .unwrap();
+    assert!(
+        matches!(refused, CommitOutcome::NotCreated { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(
+        git_output(root, &["log", "-1", "--format=%s"]),
+        b"someone else's\n"
+    );
+    let last = service.resolve_head(root, &token).unwrap().unwrap();
+    let amended = history
+        .commit_with_amend(&request, true, Some(&last), &token)
+        .unwrap();
+    assert!(
+        matches!(amended, CommitOutcome::Created { .. }),
+        "{amended:?}"
     );
 }
 

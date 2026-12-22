@@ -1750,6 +1750,11 @@ impl SidebarState {
         {
             return;
         }
+        if source.operation.is_some() {
+            // Read for an amend, which isn't on offer now. The next commit is
+            // the operation's.
+            self.drop_amended_message(&source.key);
+        }
         let prepared = source
             .operation
             .as_ref()
@@ -1778,9 +1783,15 @@ impl SidebarState {
     /// commit: Amend is ticked and nothing was typed. A message taken from an
     /// earlier commit, and not edited since, makes way for the new one's.
     pub fn wants_amended_message(&mut self, source: &SourceControlModel) -> Option<String> {
+        if source.operation.is_some() {
+            self.drop_amended_message(&source.key);
+            return None;
+        }
+        // The draft being committed is settled first. A read that sees the
+        // new commit before then must not touch it.
         let head = source.head_oid.as_deref()?;
         let draft = self.commit_draft_for(&source.key);
-        if !draft.amend || source.operation.is_some() {
+        if !draft.amend || source.mutation == Some(MutationKind::Commit) {
             return None;
         }
         if draft
@@ -1806,11 +1817,10 @@ impl SidebarState {
     /// it was read. One the user edited is theirs, and stays.
     fn drop_amended_message(&mut self, key: &ActiveWorktreeKey) {
         let draft = self.commit_draft_for(key);
-        let untouched = draft
-            .amended
-            .as_ref()
-            .is_some_and(|amended| amended.revision == Some(draft.revision));
-        if untouched {
+        let Some(amended) = &draft.amended else {
+            return;
+        };
+        if amended.revision == Some(draft.revision) {
             self.fill_commit_draft_for(key, "");
         }
         self.commit_draft_mut_for(key).amended = None;
@@ -2213,13 +2223,18 @@ impl SidebarState {
                         .amended
                         .as_ref()
                         .is_some_and(|amended| amended.head == *head && amended.revision.is_none());
-                if wanted {
-                    self.fill_commit_draft_for(key, message);
-                    let draft = self.commit_draft_mut_for(key);
-                    draft.amended = Some(AmendedMessage {
-                        head: head.clone(),
-                        revision: Some(draft.revision),
-                    });
+                match message {
+                    Some(message) if wanted => {
+                        self.fill_commit_draft_for(key, message);
+                        let draft = self.commit_draft_mut_for(key);
+                        draft.amended = Some(AmendedMessage {
+                            head: head.clone(),
+                            revision: Some(draft.revision),
+                        });
+                    }
+                    // The next read of the worktree asks for it again.
+                    None if wanted => self.commit_draft_mut_for(key).amended = None,
+                    _ => {}
                 }
             }
             SidebarAction::ChangePage { scope, page, .. } => {

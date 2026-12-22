@@ -331,7 +331,11 @@ impl Cagents {
         // hold does not outlast the dialog.
         if self.modal_is_open()
             && !action.answers_confirmation()
-            && !matches!(action, SidebarAction::ListHover(_))
+            // Read for a draft, not pressed: it opens nothing.
+            && !matches!(
+                action,
+                SidebarAction::ListHover(_) | SidebarAction::AmendedMessageRead { .. }
+            )
         {
             return ControlFlow::Break(Task::none());
         }
@@ -956,11 +960,17 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     message,
                 };
+                // An agent may have committed since the panel last read.
+                let amends = self
+                    .source_control_model(&key)
+                    .filter(|_| amend)
+                    .and_then(|source| source.head_oid.as_deref())
+                    .and_then(|head| crate::repository::Oid::parse_object(head).ok());
                 self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
-                    RepositoryRequest::Commit { request, amend },
+                    RepositoryRequest::Commit { request, amend, amends },
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
             }

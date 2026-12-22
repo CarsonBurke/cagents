@@ -752,40 +752,29 @@ impl Cagents {
             return Task::none();
         };
         let key = key.clone();
-        let request = HistoryRequest {
+        let request = RepositoryRequest::CommitMessage {
             worktree: key.canonical_path.clone(),
-            revision: HistoryRevision::Object { oid },
-            page: 0,
-            path: None,
+            oid,
         };
         cosmic::task::future(async move {
-            let commits = tokio::task::spawn_blocking(move || {
-                cagents_source_control::answer_repository(
-                    RepositoryRequest::History(request),
-                    &CancellationToken::default(),
-                )?
-                .into_history()
+            let read = tokio::task::spawn_blocking(move || {
+                cagents_source_control::answer_repository(request, &CancellationToken::default())?
+                    .into_commit_message()
             })
             .await
             .map_err(|error| error.to_string())
-            .and_then(|result| result)
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not read the message of the commit to amend");
-                Vec::new()
-            });
-            // Without it the box stays empty, for the user to write in.
-            let message = commits.into_iter().next().map(|commit| {
-                if commit.body.is_empty() {
-                    commit.subject
-                } else {
-                    format!("{}\n\n{}", commit.subject, commit.body)
+            .and_then(|result| result);
+            let message = match read {
+                Ok(message) => Some(message.trim_end().to_owned()),
+                // Asking such a device again would not help. The box stays
+                // empty, for the user to write in.
+                Err(error) if crate::repository::predates_request(&error) => Some(String::new()),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the message of the commit to amend");
+                    None
                 }
-            });
-            Message::Sidebar(SidebarAction::AmendedMessageRead {
-                key,
-                head,
-                message: message.unwrap_or_default(),
-            })
+            };
+            Message::Sidebar(SidebarAction::AmendedMessageRead { key, head, message })
         })
     }
 

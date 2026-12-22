@@ -2655,17 +2655,10 @@ fn change_row_view<'a>(
     let mut status = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .spacing(space::XS);
-    if source.index_change_pending(area, &row.entry.path) {
+    if let Some(pending) = source.pending_index_change(area, &row.entry.path) {
         // It stays where it is until Git has settled every click, so the
         // next row to press doesn't move from under the pointer.
-        status = status.push(semantic_caption(
-            if area == ChangeArea::Staged {
-                "Unstaging…"
-            } else {
-                "Staging…"
-            },
-            BadgeTone::Neutral,
-        ));
+        status = status.push(semantic_caption(pending, BadgeTone::Neutral));
     } else {
         status = status.push(
             if row.entry.conflict.is_none()
@@ -2909,15 +2902,29 @@ pub fn resolve_group_command(
         return None;
     }
     let selection = || group.rows().iter().map(ChangeRow::selection).collect();
+    // Git would refuse to stage or unstage some of those already clicked a
+    // second time, and the rest with them.
+    let unclicked = || {
+        let rows = group.rows().iter();
+        let selection: Vec<_> = rows
+            .filter(|row| {
+                source
+                    .pending_index_change(*area, &row.entry.path)
+                    .is_none()
+            })
+            .map(ChangeRow::selection)
+            .collect();
+        (!selection.is_empty()).then_some(selection)
+    };
     match command {
         ChangeGroupCommand::Stage if *area != ChangeArea::Staged => Some(SidebarAction::Stage {
             key: key.clone(),
-            selection: selection(),
+            selection: unclicked()?,
         }),
         ChangeGroupCommand::Unstage if *area == ChangeArea::Staged => {
             Some(SidebarAction::Unstage {
                 key: key.clone(),
-                selection: selection(),
+                selection: unclicked()?,
             })
         }
         ChangeGroupCommand::Discard
@@ -2958,7 +2965,7 @@ fn row_commands_scoped<'a>(
         area,
         row.entry.path.as_path().display()
     );
-    if source.index_change_pending(area, &row.entry.path) {
+    if source.pending_index_change(area, &row.entry.path).is_some() {
         return Vec::new();
     }
     let mut commands = Vec::with_capacity(2);

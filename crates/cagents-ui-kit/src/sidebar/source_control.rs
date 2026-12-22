@@ -122,6 +122,7 @@ impl SourceControlModel {
             mutation: None,
             mutation_wait: MutationWait::Brief,
             index_clicks: None,
+            settled_clicks: IndexClicks::default(),
             error: None,
             staged_count: 0,
             operation: None,
@@ -237,6 +238,7 @@ impl SourceControlModel {
             mutation: None,
             mutation_wait: MutationWait::Brief,
             index_clicks: None,
+            settled_clicks: IndexClicks::default(),
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
@@ -419,9 +421,8 @@ impl SourceControlModel {
 
     pub fn set_reloading(&mut self, reloading: bool) {
         self.reloading = reloading;
-        // The read a settled click was waiting to show in has landed.
-        if !reloading && !self.busy() {
-            self.index_clicks = None;
+        if !reloading {
+            self.settled_clicks = IndexClicks::default();
         }
     }
 
@@ -436,6 +437,14 @@ impl SourceControlModel {
 
     pub fn set_index_clicks(&mut self, clicks: Option<Arc<IndexClicks>>) {
         self.index_clicks = clicks;
+    }
+
+    /// Keeps the clicks Git has just settled marked until a read that began
+    /// since then lands. The next click may come before it does.
+    pub fn settle_index_clicks(&mut self) {
+        if let Some(clicks) = self.index_clicks.take() {
+            self.settled_clicks.append(&clicks);
+        }
     }
 
     /// Whether Git lists `path` as an unresolved conflict.
@@ -460,14 +469,25 @@ impl SourceControlModel {
         }
     }
 
-    /// Whether `path` in `area` was staged or unstaged and doesn't show it
-    /// yet.
-    pub(super) fn index_change_pending(&self, area: ChangeArea, path: &RepoPath) -> bool {
-        (self.busy() || self.reloading)
+    /// What to say of `path` in `area` when it was staged or unstaged and
+    /// doesn't show it yet.
+    pub(super) fn pending_index_change(
+        &self,
+        area: ChangeArea,
+        path: &RepoPath,
+    ) -> Option<&'static str> {
+        let clicked = self.busy()
             && self
                 .index_clicks
                 .as_ref()
-                .is_some_and(|clicks| clicks.contains(area, path))
+                .is_some_and(|clicks| clicks.contains(area, path));
+        if clicked && self.mutation == Some(MutationKind::Push) {
+            return Some("Waiting…");
+        }
+        (clicked || self.settled_clicks.contains(area, path)).then_some(match area {
+            ChangeArea::Staged => "Unstaging…",
+            _ => "Staging…",
+        })
     }
 
     pub fn set_error(&mut self, error: Option<MutationProblem>) {
@@ -510,8 +530,9 @@ impl SourceControlModel {
         }
         next.mutation = self.mutation;
         next.mutation_wait = self.mutation_wait;
-        // Once nothing runs, the rows just read show every click.
-        next.index_clicks = self.index_clicks.clone().filter(|_| self.busy());
+        // The rows just read show every click settled before the read began,
+        // which a read does afresh each time some settle.
+        next.index_clicks = self.index_clicks.clone();
         next.error = self.error.clone();
         next.commit_changes = self.commit_changes.clone();
         // The loading placeholder between two snapshots has not read `HEAD`
@@ -841,13 +862,34 @@ pub struct IndexClicks {
 }
 
 impl IndexClicks {
+    /// Adds a click. The last one on a path decides what becomes of it.
     pub fn extend(&mut self, unstage: bool, paths: impl IntoIterator<Item = RepoPath>) {
-        if unstage {
+        let (into, from) = if unstage {
+            (&mut self.unstaging, &mut self.staging)
+        } else {
+            (&mut self.staging, &mut self.unstaging)
+        };
+        for path in paths {
+            from.remove(&path);
+            into.insert(path);
+        }
+    }
+
+    /// Takes back a click that Git refused.
+    pub fn remove<'a>(&mut self, unstage: bool, paths: impl IntoIterator<Item = &'a RepoPath>) {
+        let clicks = if unstage {
             &mut self.unstaging
         } else {
             &mut self.staging
+        };
+        for path in paths {
+            clicks.remove(path);
         }
-        .extend(paths);
+    }
+
+    fn append(&mut self, later: &Self) {
+        self.extend(false, later.staging.iter().cloned());
+        self.extend(true, later.unstaging.iter().cloned());
     }
 
     fn contains(&self, area: ChangeArea, path: &RepoPath) -> bool {
@@ -900,6 +942,9 @@ pub struct MutationReport {
     pub output: Option<String>,
     /// Git ended by itself, so cancelling afterwards didn't cause this.
     git_exited: bool,
+    /// Git was asked to do several things at once and did none, perhaps
+    /// because of only one of them.
+    pub refused: bool,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
 }
@@ -1031,6 +1076,7 @@ impl MutationReport {
             cause: cause.summary,
             output: cause.output,
             git_exited: cause.git_exited,
+            refused: false,
             conflict_markers: false,
         }
     }
@@ -1053,19 +1099,29 @@ impl MutationReport {
         self
     }
 
-    /// This report with a later one's failure beside it, for a queue that
-    /// reports once: the headline stays the first's.
+    /// This report with a later one's beside it, for a queue that reports
+    /// once. The headline is the more serious one's, or else the first's; what
+    /// the other says of a different operation comes with its own.
     #[must_use]
     pub fn and(mut self, later: Self) -> Self {
-        let cause = later.cause.trim();
-        if later.is_error() && !self.is_error() {
+        let weight = |report: &Self| match report.outcome {
+            MutationReportOutcome::Failed => 2,
+            MutationReportOutcome::Cancelled => 0,
+            _ => 1,
+        };
+        if weight(&later) > weight(&self) {
             return later.and(self);
         }
-        if !cause.is_empty() && !self.cause.contains(cause) {
+        let mut other = later.cause.trim().to_owned();
+        if later.operation != self.operation {
+            other = format!("{} {other}", later.headline_for(None));
+        }
+        let other = other.trim();
+        if !other.is_empty() && !self.cause.contains(other) {
             if !self.cause.is_empty() {
                 self.cause.push('\n');
             }
-            self.cause.push_str(cause);
+            self.cause.push_str(other);
         }
         self.output = match (self.output, later.output) {
             (Some(first), Some(second)) if first != second => Some(format!("{first}\n{second}")),
@@ -1360,8 +1416,16 @@ pub fn mutation_report(
                 MutationFailure::Path { path, .. } => (vec![path.clone()], false),
                 _ => (Vec::new(), false),
             };
+            let refused = match &failure {
+                MutationFailure::Rejected { .. } | MutationFailure::Path { .. } => true,
+                MutationFailure::Process(failure) => {
+                    failure.kind == crate::process::ProcessFailureKind::Exit
+                }
+                _ => false,
+            };
             Some(MutationReport {
                 paths,
+                refused,
                 conflict_markers,
                 ..MutationReport::new(
                     operation,
