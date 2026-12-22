@@ -40,7 +40,9 @@ use crate::{
 /// How much one answer to a watch carries, leaving the rest of a frame for
 /// its envelope. Prompts past it are given once others are answered.
 const WATCH_BYTES: usize = MAX_FRAME_BYTES / 2;
-/// How many answers are remembered, for one sent again.
+/// How many answers are remembered, for one sent again. They are lost when
+/// the daemon restarts, so one whose reply was lost with it is told the prompt
+/// was already answered.
 const REMEMBERED: usize = 256;
 const NAME_CHARS: usize = 128;
 /// How long after a watch ends its computer still counts as deciding: longer
@@ -146,7 +148,7 @@ pub(in crate::host) fn serve(
         }
         Request::Answer(answer) => {
             let by = named(answer.by)?;
-            answer_once(host, Answer { by, ..answer }).map(Reply::Answered)
+            answer_once(host, client, Answer { by, ..answer }).map(Reply::Answered)
         }
         Request::Leave { session, digest } => {
             let registry = agent_execution::registry(host).map_err(internal)?;
@@ -246,13 +248,18 @@ fn offered(
         return Ok(Vec::new());
     }
     let now = super::now()?;
+    let runs = super::answering_runs(host);
     let mut offered = Vec::new();
     // Those to keep as the person's: what waits while answering is off for
     // its session, and what is kept already but would soon be forgotten.
     let mut left: Vec<(Key, chat::Request)> = Vec::new();
     {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let answerers = registry.prompt_answerers()?;
+        let answerers = if runs {
+            registry.prompt_answerers()?
+        } else {
+            Vec::new()
+        };
         let own = registry.prompt_answering_automations()?;
         let places = Places::new(&registry, &answerers)?;
         let opt_outs: BTreeSet<TerminalId> = registry.prompt_opt_outs()?.into_iter().collect();
@@ -299,13 +306,19 @@ fn pending(host: &SharedHost, session: TerminalId, digest: &str) -> Option<chat:
 }
 
 /// Applies `answer` unless it was before.
-fn answer_once(host: &SharedHost, answer: Answer) -> Result<Answered, ProtocolError> {
+fn answer_once(
+    host: &SharedHost,
+    client: ClientId,
+    answer: Answer,
+) -> Result<Answered, ProtocolError> {
     let offers = host.services().prompt_offers();
     // Held until it is applied, so one sent again meanwhile finds it.
     let mut answered = offers.answered.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, answered)) = answered.iter().find(|(id, _)| *id == answer.id) {
         return Ok(answered.clone());
     }
+    // The link may have been removed while another computer's was applied.
+    relaying(host, client)?;
     let id = answer.id;
     let became = apply(host, answer)?;
     if answered.len() >= REMEMBERED {
@@ -358,7 +371,7 @@ fn apply(host: &SharedHost, answer: Answer) -> Result<Answered, ProtocolError> {
                 decision,
                 &answer.by.name,
             );
-            if decision.reason == NOT_ACCEPTING {
+            if decision.outcome == Outcome::Failed && decision.reason == NOT_ACCEPTING {
                 return Err(later());
             }
             Answered {

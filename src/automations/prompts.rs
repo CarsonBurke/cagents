@@ -43,7 +43,7 @@ pub struct Status {
     pub sessions: Vec<Coverage>,
     /// The prompts no automation will answer, which stay the person's:
     /// those left for them or whose run failed, and those already
-    /// waiting when the automation was turned on. Kept for a day after each
+    /// waiting when the automation was turned on. Kept for a month after each
     /// was last seen.
     pub left: Vec<PromptRef>,
     /// The prompts a run is deciding now. One an automation covers that is

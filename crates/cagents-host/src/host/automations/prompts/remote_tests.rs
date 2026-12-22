@@ -19,17 +19,21 @@ struct Device {
     submit: Submit,
     root: std::path::PathBuf,
     session: TerminalId,
+    laptop: Uuid,
 }
 
 impl Device {
     fn new() -> Self {
         let (host, mut submit, path) = fixture();
         submit.prompt = "ASK_PERMISSION to fix the parser".into();
+        // As in a daemon that answers prompts with automations of its own.
+        host.lock().unwrap().workspace_reopening = true;
         let device = Self {
             session: ask(&host, submit.clone()),
             root: path.parent().unwrap().to_owned(),
             host,
             submit,
+            laptop: Uuid::new_v4(),
         };
         device.link();
         device
@@ -37,7 +41,7 @@ impl Device {
 
     fn link(&self) {
         let trust = trust::trust_path().unwrap();
-        let (peer, key) = (Uuid::new_v4(), LinkKey::generate().unwrap());
+        let (peer, key) = (self.laptop, LinkKey::generate().unwrap());
         trust::process_at(
             &trust,
             Trust::RegisterPeer {
@@ -270,11 +274,37 @@ fn an_answer_an_automation_here_could_not_give_is_refused_and_the_prompt_left() 
     let request = Request::Leave { session, digest };
     assert_eq!(serve(&device.host, CLIENT, request).unwrap(), Reply::Left);
     assert!(device.watch(None).prompts.is_empty());
+    // Nor after the laptop was away for a week, when nothing looked.
+    let registry = agent_execution::registry(&device.host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE automation_prompt_settled SET at_ms = at_ms - ?1",
+            [7 * 24 * 60 * 60 * 1000_i64],
+        )
+        .unwrap();
+    assert!(device.watch(None).prompts.is_empty());
+
+    // One it answers with a permission that outlasts the prompt.
+    let mut submit = device.submit.clone();
+    submit.idempotency_key = "fourth".into();
+    submit.prompt = "ASK_LASTING".into();
+    ask(&device.host, submit);
+    let offer = device.offer();
+    let lasting = "allow_session";
+    let actions = &offer.prompt.request.actions;
+    assert!(actions.iter().any(|action| action.id == lasting));
+    let refused = device.answer(&answer(&offer, verdict(VerdictKind::Answer, Some(lasting))));
+    assert_eq!(refused.outcome, Outcome::Failed);
+    assert!(refused.reason.contains("only you can give"), "{refused:?}");
+    assert!(device.watch(None).prompts.is_empty());
 
     // The prompts here say whose they are, and who decides the next.
     let status = device.status();
-    assert_eq!(status.left.len(), 3);
-    assert_eq!(status.sessions.len(), 3);
+    assert_eq!(status.left.len(), 4);
+    assert_eq!(status.sessions.len(), 4);
     assert!(
         status
             .sessions
@@ -362,6 +392,37 @@ fn what_answering_is_off_for_or_an_automation_here_covers_is_not_offered() {
     assert_eq!(device.answer(&approval()).outcome, Outcome::Withdrawn);
     answered(true);
     assert!(device.watch(None).prompts.is_empty());
+    assert_eq!(device.requests().len(), 1);
+    assert_eq!(device.decisions(), "");
+}
+
+#[test]
+fn a_computer_unlinked_before_its_answer_is_applied_decides_nothing() {
+    let name =
+        format!("{MODULE}::a_computer_unlinked_before_its_answer_is_applied_decides_nothing");
+    if isolated(&name).is_some() {
+        return;
+    }
+    let device = Device::new();
+    let approval = answer(&device.offer(), verdict(VerdictKind::Answer, Some("allow")));
+    let offers = device.host.services().prompt_offers();
+    std::thread::scope(|scope| {
+        // Another computer's answer is being applied.
+        let applying = offers.answered.lock().unwrap();
+        let late =
+            scope.spawn(|| serve(&device.host, CLIENT, Request::Answer(approval)).unwrap_err());
+        trust::process_with(
+            &device.host,
+            &trust::trust_path().unwrap(),
+            Trust::ForgetPeer {
+                peer: device.laptop,
+            },
+        )
+        .unwrap();
+        drop(applying);
+        let error = late.join().unwrap();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied, "{error:?}");
+    });
     assert_eq!(device.requests().len(), 1);
     assert_eq!(device.decisions(), "");
 }

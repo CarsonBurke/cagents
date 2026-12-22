@@ -61,10 +61,6 @@ const ANSWER_DELIVERY_MS: u64 = 5_000;
 const STALLED_AFTER: Duration = Duration::from_secs(6 * 60);
 /// How often a run is checked for progress.
 const PROGRESS_SAMPLE: Duration = Duration::from_secs(30);
-/// How old a settled prompt may be and still be taken in when the daemon
-/// starts. Longer than [`SETTLED_RETENTION_MS`], since nothing kept the ones
-/// still waiting fresh while the daemon was down.
-const RESTORED_RETENTION_MS: u64 = 30 * SETTLED_RETENTION_MS;
 const STALLED: &str = "The automation's run stopped responding";
 const LOST: &str = "The automation's run could not be read";
 const TAKEN_OVER: &str = "You took over the automation's session";
@@ -331,7 +327,7 @@ impl Handle {
             agent_execution::registry(&host)?
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .settled_prompts(now, RESTORED_RETENTION_MS)
+                .settled_prompts(now, SETTLED_RETENTION_MS)
         });
         match restored {
             Ok((settled, complete)) => {
@@ -1008,20 +1004,24 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
     status(host, &registry).map(Response::PromptAnswering)
 }
 
+/// Whether this computer's own automations answer prompts at all. Where
+/// answering never started, none decides anything however it is set; a daemon
+/// still reopening the workspace is about to start it.
+fn answering_runs(host: &SharedHost) -> bool {
+    handle(host).is_some() || crate::host::workspace_reopening(host)
+}
+
 /// Which automation answers each live session's prompts, and which prompts
 /// none will.
 fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Result<Status, String> {
     let now = now()?;
-    let answering = handle(host);
-    // Never started, so no automation here decides anything however it is
-    // set. One still reopening the workspace is about to start it.
-    let runs = answering.is_some() || crate::host::workspace_reopening(host);
+    let runs = answering_runs(host);
     let elsewhere = host.services().prompt_offers().decider();
     if !runs && elsewhere.is_none() {
         return Ok(Status::default());
     }
     let Progress { deciding, retrying } =
-        answering.map_or_else(Progress::default, |handle| handle.progress().clone());
+        handle(host).map_or_else(Progress::default, |handle| handle.progress().clone());
     let live: Vec<(TerminalId, std::path::PathBuf)> = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())

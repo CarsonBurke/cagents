@@ -20,10 +20,12 @@ use crate::{
 /// A prompt, by the session it stopped and its provider's request ID.
 pub(super) type Key = (TerminalId, String);
 
-/// How long a prompt no automation will take up is remembered once no
-/// session shows it, in case it reappears, as across a handover or a
-/// restart. One still shown is remembered for as long as it waits.
-pub(in crate::host::automations) const SETTLED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long a prompt no automation will take up is remembered once nothing
+/// keeps it fresh: no session shows it, though it may reappear, as across a
+/// handover; the daemon is down; or no automation here answers prompts and no
+/// linked computer looks. One the daemon sees waiting is remembered for as
+/// long as it waits.
+pub(in crate::host::automations) const SETTLED_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// How long prompts wait after each failed run before their next, and the last
 /// for every one after.
