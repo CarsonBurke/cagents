@@ -397,7 +397,9 @@ fn amending_keeps_a_wrapped_subject_and_refuses_another_last_commit() {
         worktree: root.into(),
         message,
     };
-    git(root, &["commit", "--allow-empty", "-m", "someone else's"]);
+    fs::write(root.join("file.txt"), "original\n").unwrap();
+    git(root, &["add", "file.txt"]);
+    git(root, &["commit", "-m", "someone else's"]);
     let refused = history
         .commit_with_amend(&request, true, Some(&seen), &token)
         .unwrap();
