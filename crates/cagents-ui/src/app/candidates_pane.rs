@@ -962,10 +962,6 @@ mod tests {
     /// about them, and sends nothing.
     #[test]
     fn asking_an_agent_opens_a_draft_in_the_project_of_the_rows() {
-        use crate::app::{
-            CardRuntime,
-            sidebar::{ProjectKind, SidebarProject},
-        };
         let folder = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.settings.candidates_enabled = true;
@@ -1005,7 +1001,7 @@ mod tests {
         let crate::model::CardKind::Chat(session) = &state.kind else {
             panic!("a chat");
         };
-        assert_eq!(session.launch.cwd, folder.path());
+        assert_eq!(session.launch.working_directory, folder.path());
         assert_eq!(
             saved.chat_drafts[&card].trim_end(),
             "- https://github.com/me/app/pull/7"
