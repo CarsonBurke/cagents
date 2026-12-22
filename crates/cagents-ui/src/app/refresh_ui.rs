@@ -1292,7 +1292,33 @@ impl Cagents {
         self.refresh_ui.source_generation = self.refresh_ui.source_generation.wrapping_add(1);
     }
 
+    /// Reads the project at `path`. The GitHub repository its remotes name
+    /// arrives ahead of the first answer from gh, so its pull requests open
+    /// here meanwhile. A device that can't be asked about GitHub has none.
     pub(super) fn repository_read_task(
+        &mut self,
+        path: PathBuf,
+        project_id: ProjectId,
+        generation: u64,
+        open_cards: bool,
+        kind: Option<ProjectKind>,
+    ) -> Task<Message> {
+        let identity = (kind != Some(ProjectKind::Folder)
+            && self.repository_load.read_repository(project_id).is_none()
+            && !self
+                .repository_load
+                .github_availability
+                .contains_key(&project_id)
+            && self.device_outdated_reason(project_id).is_none())
+        .then(|| identity_task(path.clone(), project_id));
+        let read = self.project_read_task(path, project_id, generation, open_cards, kind);
+        match identity {
+            Some(identity) => Task::batch([identity, read]),
+            None => read,
+        }
+    }
+
+    fn project_read_task(
         &mut self,
         path: PathBuf,
         project_id: ProjectId,
@@ -1377,6 +1403,25 @@ impl Cagents {
             }
         })
     }
+}
+
+/// Reads which GitHub repository the remotes of the checkout at `path` name.
+/// A folder, or a checkout that can't be read, names none; its load says why.
+fn identity_task(path: PathBuf, project_id: ProjectId) -> Task<Message> {
+    let read = move || {
+        let remotes = cagents_source_control::window_review(&path)
+            .1
+            .remotes(&path, &CancellationToken::default())
+            .ok()?;
+        review_request_ui::RepositoryBinding::from_remotes(&path, &remotes).local
+    };
+    iced::Task::future(async move { tokio::task::spawn_blocking(read).await.ok().flatten() })
+        .and_then(move |repository| {
+            cosmic::task::message(Message::RepositoryIdentified {
+                project_id,
+                repository,
+            })
+        })
 }
 
 #[cfg(test)]

@@ -1387,21 +1387,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let common_dir = parse_path_line(&output.stdout, "common_dir")?;
         let _guard = PULL_REQUEST_FETCH_LOCKS.lock(&common_dir);
         let base_source = fetch.base_source();
-        let command = self.git_mutation(
-            worktree,
-            [
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "--no-write-fetch-head",
-                "--refmap=",
-                "--end-of-options",
-                remote,
-                &format!("+refs/pull/{}/head:{head_ref}", fetch.number),
-                &format!("+{base_source}:{base_ref}"),
-            ],
-        );
+        // `fetch_lacks` reads Git's refusals.
+        let command = self
+            .git_mutation(
+                worktree,
+                [
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--no-write-fetch-head",
+                    "--refmap=",
+                    "--end-of-options",
+                    remote,
+                    &format!("+refs/pull/{}/head:{head_ref}", fetch.number),
+                    &format!("+{base_source}:{base_ref}"),
+                ],
+            )
+            .env("LC_ALL", "C");
         self.run_checked(&command, cancellation)
             .map_err(|failure| {
                 if fetch_lacks(&failure, &base_source) {

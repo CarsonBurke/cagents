@@ -1409,6 +1409,13 @@ impl Cagents {
             pull_request_review::Action::Open,
         );
         let open = self.apply_pull_request_review(card, action);
+        // The pane says why it stays on another review beside that review's
+        // files, which may be hidden, and the press was elsewhere.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
+            && let Some(reason) = pane.review.refused(number)
+        {
+            self.status = Some(TransientNotice::warning(reason.to_owned()).answering_gesture());
+        }
         Task::batch([created, focus, source, open])
     }
 

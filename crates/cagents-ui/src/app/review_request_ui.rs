@@ -23,12 +23,28 @@ pub(super) struct RepositoryLoadState {
 
 impl RepositoryLoadState {
     /// The GitHub repository `project`'s pull requests are read from: the one
-    /// its last refresh confirmed, or else the one its remotes name.
+    /// gh last resolved, which outlives a refresh that fails, or else the one
+    /// its remotes name.
     pub(super) fn read_repository(&self, project: ProjectId) -> Option<&GitHubRepoKey> {
         self.github_availability
             .get(&project)
             .and_then(GitHubAvailability::repository_key)
+            .or_else(|| {
+                self.review_watches
+                    .get(&project)
+                    .map(|watch| &watch.repository)
+            })
             .or_else(|| self.review_repositories.get(&project))
+    }
+
+    /// Takes `repository`, which `project`'s remotes name, as the one to read
+    /// from until GitHub has been asked, unless the project closed since.
+    pub(super) fn identify(&mut self, project: ProjectId, repository: GitHubRepoKey) {
+        if self.generations.contains_key(&project) {
+            self.review_repositories
+                .entry(project)
+                .or_insert(repository);
+        }
     }
 
     /// Allocates the next globally ordered load generation for `project` and
@@ -770,6 +786,40 @@ mod tests {
         }
         app.update_review_binding(project, &failed(), Some(binding(&[unrelated], None)));
         assert!(!app.watches_review_requests());
+    }
+
+    /// A fork's pull requests are its parent's, which only gh can say. A
+    /// refresh that fails doesn't send them back to the fork, and what the
+    /// remotes name stands in only until gh has answered, for a project that
+    /// is still open.
+    #[test]
+    fn the_repository_gh_resolved_outlives_a_failed_refresh() {
+        let mut app = watching_one_repository();
+        let project = app.sidebar_model.projects[0].id;
+        let parent = app.repository_load.review_watches[&project]
+            .repository
+            .clone();
+        let fork = GitHubRepoKey::new("github.com", None, "contributor", "repo").unwrap();
+        let origin = [remote("origin", "https://github.com/contributor/repo")];
+        let ready = app.repository_load.github_availability[&project].clone();
+        app.update_review_binding(project, &ready, Some(binding(&origin, Some(&parent))));
+        for availability in [ready, failed()] {
+            app.update_review_binding(project, &availability, Some(binding(&origin, None)));
+            app.repository_load
+                .github_availability
+                .insert(project, availability);
+            assert_eq!(app.repository_load.read_repository(project), Some(&parent));
+        }
+
+        let opening = ProjectId::new();
+        let load = &mut app.repository_load;
+        load.identify(opening, fork.clone());
+        assert_eq!(load.read_repository(opening), None);
+        load.next_generation(opening);
+        load.identify(opening, fork.clone());
+        assert_eq!(load.read_repository(opening), Some(&fork));
+        load.identify(opening, parent);
+        assert_eq!(load.read_repository(opening), Some(&fork));
     }
 
     #[test]

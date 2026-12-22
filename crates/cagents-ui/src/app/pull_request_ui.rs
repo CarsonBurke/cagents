@@ -492,10 +492,14 @@ impl Cagents {
                 ))
                 .map(cosmic::Action::App)
             }
-            Action::ShowChanges { card, path } => Task::batch([
-                self.show_worktree_changes(card, path),
-                self.reveal_source_control(card),
-            ]),
+            Action::ShowChanges { card, path } => {
+                // A later press asks for something else.
+                self.pull_request_inspector.unread_review = None;
+                Task::batch([
+                    self.show_worktree_changes(card, path),
+                    self.reveal_source_control(card),
+                ])
+            }
             Action::Copy { text, notice } => {
                 chat_ui::invalidate_copy_intent();
                 self.status = Some(TransientNotice::success(notice));
@@ -590,10 +594,14 @@ impl Cagents {
             .find(|project| {
                 load.read_repository(*project)
                     .is_some_and(|own| own.same_repository(repository))
-                    && !load
-                        .github_availability
-                        .get(project)
-                        .is_some_and(GitHubAvailability::needs_setup)
+                    && !load.github_availability.get(project).is_some_and(|github| {
+                        // A host gh isn't signed in to counts as not
+                        // associated, whatever the remotes name. One gh
+                        // did resolve is still watched.
+                        github.needs_setup()
+                            || *github == GitHubAvailability::NotAssociated
+                                && !load.review_watches.contains_key(project)
+                    })
             })
     }
 
@@ -674,14 +682,24 @@ impl Cagents {
         let taken: Vec<conversation::Work<'_>> = match copying {
             // Those the list draws, in its order: any it folds come after
             // the rest, as they do beneath the Merged row.
-            Copying::Work => conversation::entries(&work, self.work_query(card).as_deref(), true)
-                .into_iter()
-                .filter_map(|entry| match entry {
-                    conversation::Entry::Work(work) => Some(work),
-                    conversation::Entry::Merged { .. } => None,
+            Copying::Work => {
+                conversation::entries(&work, self.work_query(card).as_deref(), true, &|_| false)
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        conversation::Entry::Work(work) => Some(work),
+                        conversation::Entry::Merged { .. } => None,
+                    })
+                    .collect()
+            }
+            Copying::Merged => work
+                .iter()
+                .copied()
+                .filter(|work| {
+                    conversation::folds(work, self.context_sections.merged_shown, &|work| {
+                        self.work_in_pane(work)
+                    })
                 })
                 .collect(),
-            Copying::Merged => work.iter().copied().filter(conversation::merged).collect(),
             Copying::One(key) => work
                 .iter()
                 .chain(&mentioned)
@@ -732,6 +750,19 @@ impl Cagents {
             return Task::none();
         };
         let show = self.show_worktree_changes(card, path);
+        // Showing a worktree reads it once, and one whose read failed is
+        // shown already, so asking again reads it again, in view.
+        let failed = self
+            .source_control_model(&worktree)
+            .is_some_and(|source| source.failure().is_some());
+        let again = if failed {
+            Task::batch([
+                self.reload_source_control(&worktree),
+                self.reveal_source_control(card),
+            ])
+        } else {
+            Task::none()
+        };
         let open = match self.uncommitted_in(card, &worktree) {
             Uncommitted::Unread => {
                 self.pull_request_inspector.unread_review = Some((card, worktree));
@@ -739,7 +770,18 @@ impl Cagents {
             }
             read => self.open_uncommitted(card, read),
         };
-        Task::batch([show, open])
+        Task::batch([show, again, open])
+    }
+
+    /// Stops waiting to open `worktree`'s changes once nothing holds what a
+    /// read of them would answer. A later read, which nobody pressed for,
+    /// then opens nothing.
+    pub(super) fn drop_unread_review(&mut self, worktree: &ActiveWorktreeKey) {
+        if self.source_control_model(worktree).is_none() {
+            self.pull_request_inspector
+                .unread_review
+                .take_if(|(_, waiting)| waiting == worktree);
+        }
     }
 
     /// What `card`'s inspector knows of the uncommitted changes in
@@ -1037,12 +1079,11 @@ impl Cagents {
     /// The worktree the source-control and file panels are pinned to, in
     /// place of the focused card's: the one the inspector that draws them
     /// shows of its conversation's work, or that inspector's pane's own
-    /// worktree while the pane is
-    /// not the focused one or is an editor. An editor names the worktree it
-    /// shows, which need not be its channel's: its file may be from another
-    /// worktree's changes, and the focused card's worktree is the channel's
-    /// first. Only a worktree Projects lists is pinned, so the panels never
-    /// show one thing under another's name.
+    /// worktree while the pane is not the focused one or is an editor. An
+    /// editor names the worktree it shows, which need not be its channel's:
+    /// its file may be from another worktree's changes, and the focused
+    /// card's worktree is the channel's first. Only a worktree Projects lists
+    /// is pinned, so the panels never show one thing under another's name.
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
         let owner = self.pane_inspectors.source_control()?;
         // Another device's work isn't this computer's checkout, and while
@@ -1137,6 +1178,7 @@ impl Cagents {
                 &conversation.work(),
                 self.work_query(card).as_deref(),
                 self.context_sections.merged_shown,
+                &|work| self.work_in_pane(work),
             )
         };
         let rows: Vec<([u8; 32], Element<'_, Message>)> = conversation::view(
@@ -1447,7 +1489,7 @@ mod tests {
     /// Copies take the rows the list draws, in its order. In a list long
     /// enough to fold its merged pull requests, the header's copy lists
     /// them after the rest, as they sit beneath the Merged row, and that
-    /// row's menu copies just them. A mentioned row's menu copies it,
+    /// row's menu copies just those it folds. A mentioned row's menu copies it,
     /// whether or not the settings list mentions just now.
     #[test]
     fn copies_take_the_rows_the_list_draws_in_its_order() {
@@ -1457,13 +1499,12 @@ mod tests {
             Panes {
                 conversation, chat, ..
             },
-        ) = conversation_app();
-        app.sync_pull_request_inspector();
+        ) = working_app(&[], Vec::new());
         // Merged first, so folding them moves them.
         let mut rows: Vec<(u64, Relation)> =
             (1..=9).map(|number| (number, Relation::Created)).collect();
         rows.push((10, Relation::Mentioned));
-        let mut action = listed(conversation, 1, &rows, true);
+        let mut action = listed(conversation, 2, &rows, true);
         let Action::Conversation(conversation::Watch::Listed { list, .. }) = &mut action else {
             unreachable!("listed lists");
         };
@@ -1508,6 +1549,23 @@ mod tests {
             assert!(rest.contains(open), "{work}");
         }
         assert!(!work.contains("#10"), "a mention is not the chat's work");
+
+        // One a pane shows stays above the closed fold, which then copies
+        // as many as it says it holds.
+        let project = app.sidebar_model.projects[0].id;
+        app.repository_load
+            .review_repositories
+            .insert(project, repository());
+        drop(app.handle_pull_request_ui(press(folded[0])));
+        let left = copy(&app, Copying::Merged).unwrap();
+        assert_eq!(left.split(' ').count(), folded.len() - 1, "{left}");
+        assert!(
+            !left
+                .split(' ')
+                .any(|number| number == format!("#{}", folded[0]))
+        );
+        app.context_sections.merged_shown = true;
+        assert_eq!(copy(&app, Copying::Merged), Some(merged));
 
         for shown in [true, false] {
             app.settings.show_mentioned_pull_requests = shown;
@@ -1609,6 +1667,12 @@ mod tests {
                 .any(|name| name.starts_with("Show #9, state unknown on GitHub")),
             "{names:?}"
         );
+        assert!(
+            names.iter().any(|name| {
+                name.starts_with("Show #4, state unknown on GitHub, shown in a pane")
+            }),
+            "{names:?}"
+        );
         drop(app.handle_pull_request_ui(press(9)));
         assert_eq!(reviewed(&app), [Some(4)]);
         assert_eq!(inspector(&app), before);
@@ -1634,6 +1698,8 @@ mod tests {
             ),
             (GitHubAvailability::Loading { confirmed: None }, true),
             (GitHubAvailability::MissingCli, false),
+            // gh isn't signed in to the host its remotes name.
+            (GitHubAvailability::NotAssociated, false),
         ] {
             app.repository_load
                 .github_availability
@@ -1647,6 +1713,70 @@ mod tests {
         assert_eq!(app.reviewable_project(&repository()), Some(project));
         app.settings.pull_request_open_target = PullRequestOpenTarget::Link;
         assert_eq!(app.reviewable_project(&repository()), None);
+    }
+
+    /// Just after launch only the remotes have named the repository, in
+    /// whatever case they were typed. A pull request opens here all the same,
+    /// and stays open when gh answers with GitHub's own spelling.
+    #[test]
+    fn a_pull_request_opened_before_gh_answers_stays_open_once_it_does() {
+        let (mut app, _) = working_app(&[(9, Relation::Created)], Vec::new());
+        let project = app.sidebar_model.projects[0].id;
+        app.repository_load.next_generation(project);
+        let typed = GitHubRepoKey::new("listed-inspector.invalid", None, "O", "R").unwrap();
+        assert_ne!(typed, repository());
+        drop(app.update(Message::RepositoryIdentified {
+            project_id: project,
+            repository: typed,
+        }));
+        drop(app.handle_pull_request_ui(press(9)));
+        assert_eq!(reviewed(&app), [Some(9)]);
+
+        app.repository_load.github_availability.insert(
+            project,
+            GitHubAvailability::Ready {
+                repository_key: repository(),
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        );
+        drop(app.open_pending_pull_requests(project));
+        assert_eq!(reviewed(&app), [Some(9)]);
+    }
+
+    /// A review that can't be left yet stays, and the window says why: the
+    /// press was in the inspector, and the pane says it only beside the
+    /// review's files, which can be hidden.
+    #[test]
+    fn a_press_the_open_review_refuses_says_why_in_the_window() {
+        let (mut app, _) =
+            working_app(&[(4, Relation::Created), (7, Relation::Pushed)], Vec::new());
+        let project = app.sidebar_model.projects[0].id;
+        app.repository_load.github_availability.insert(
+            project,
+            GitHubAvailability::Ready {
+                repository_key: repository(),
+                pull_requests: [4, 7]
+                    .map(|number| (crate::github::fixture_pull_request(number), Vec::new()))
+                    .into(),
+                read: None,
+            },
+        );
+        drop(app.handle_pull_request_ui(press(4)));
+        assert!(app.status.is_none());
+        for runtime in app.cards.values_mut() {
+            if let CardRuntime::PullRequests(pane) = runtime {
+                pane.file_panel_collapsed = Some(true);
+                pane.review.fixture_existing_checkout_pending();
+            }
+        }
+        drop(app.handle_pull_request_ui(press(7)));
+        assert_eq!(reviewed(&app), [Some(4)]);
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("Wait for the checkout"))
+        );
     }
 
     /// The change a press opened in the diff editor, if it opened one.
@@ -1677,6 +1807,11 @@ mod tests {
                 edited("/repo/fix-sidebar", None),
             ],
         );
+        // A press saves what it unfolds and reads the worktree.
+        let home = tempfile::tempdir().unwrap();
+        app.settings_path = Some(home.path().join("settings.toml"));
+        let runtime = super::super::tests::current_thread_runtime();
+        let _entered = runtime.enter();
         app.context_sections.set_open(Section::Workspace, false);
         let open = || Action::OpenChanges {
             card: chat,
@@ -1723,6 +1858,62 @@ mod tests {
         assert!(app.workspace_open(chat));
     }
 
+    /// A worktree whose changes couldn't be read is read again by the next
+    /// press on its row. What that press waits for goes with a press for
+    /// another worktree's, and with whatever would have answered it, so no
+    /// later read opens an editor nobody asked for.
+    #[test]
+    fn pressing_a_worktree_that_failed_to_load_reads_it_again() {
+        use crate::sidebar::{SourceControlModel, test_support};
+        let (mut app, Panes { chat, .. }) = working_app(
+            &[],
+            vec![
+                edited("/repo/main", None),
+                edited("/repo/fix-sidebar", None),
+            ],
+        );
+        // A press saves what it unfolds and reads the worktree.
+        let home = tempfile::tempdir().unwrap();
+        app.settings_path = Some(home.path().join("settings.toml"));
+        let runtime = super::super::tests::current_thread_runtime();
+        let _entered = runtime.enter();
+        let fix = test_support::fix_key();
+        let open = || Action::OpenChanges {
+            card: chat,
+            path: fix.canonical_path.clone(),
+        };
+        drop(app.handle_pull_request_ui(open()));
+        app.sidebar_model.source_control =
+            Some(SourceControlModel::failed(fix.clone(), "No such device"));
+        let failed = app.review_read_changes(&fix);
+        assert_eq!(opened_change(failed, chat), None);
+        assert_eq!(app.pull_request_inspector.unread_review, None);
+
+        let before = app.refresh_ui.source_generation;
+        let pressed = app.handle_pull_request_ui(open());
+        assert_eq!(opened_change(pressed, chat), None);
+        assert!(app.refresh_ui.source_generation > before, "read again");
+        let waiting = Some((chat, fix.clone()));
+        assert_eq!(app.pull_request_inspector.unread_review, waiting);
+
+        drop(app.handle_pull_request_ui(Action::ShowChanges {
+            card: chat,
+            path: PathBuf::from("/repo/main"),
+        }));
+        assert_eq!(app.pull_request_inspector.unread_review, None);
+
+        app.pull_request_inspector.unread_review = waiting.clone();
+        app.drop_unread_review(&fix);
+        assert_eq!(
+            app.pull_request_inspector.unread_review, waiting,
+            "its changes are still being read here"
+        );
+        app.sidebar_model.source_control = None;
+        app.inspector_sources.entries.clear();
+        app.drop_unread_review(&fix);
+        assert_eq!(app.pull_request_inspector.unread_review, None);
+    }
+
     /// The changes of a worktree Projects doesn't list can't be shown, so a
     /// press on its row says that rather than showing another's.
     #[test]
@@ -1761,30 +1952,20 @@ mod tests {
             let conversation = app.pull_request_inspector.conversation(chat).unwrap();
             app.work_in_pane(&conversation.work()[0])
         };
-        app.cards.insert(
-            terminal,
-            CardRuntime::Repository(Box::new(crate::repository_widget::RepositoryRuntime::new(
-                crate::model::RepositoryView {
-                    project: app.sidebar_model.projects[0].id,
-                    repository: "/repo/cagents".into(),
-                    worktree: "/repo/fix-sidebar".into(),
-                    selected_file: None,
-                    reveal: None,
-                },
-            ))),
-        );
-        assert!(!marked(&app));
-        for diff in [true, false] {
-            drop(
-                super::super::tests::repository_runtime_mut(&mut app, terminal).update(
-                    RepositoryAction::ApplySourceSurface {
-                        card: terminal,
-                        diff,
-                    },
-                ),
-            );
-            assert_eq!(marked(&app), diff);
-        }
+        let mut editor = crate::repository_widget::RepositoryRuntime::shown_diff_fixture(terminal);
+        editor.descriptor.worktree = "/repo/main".into();
+        app.cards
+            .insert(terminal, CardRuntime::Repository(Box::new(editor)));
+        assert!(!marked(&app), "another worktree's changes");
+        let editor = super::super::tests::repository_runtime_mut(&mut app, terminal);
+        editor.descriptor.worktree = "/repo/fix-sidebar".into();
+        assert!(marked(&app));
+        let editor = super::super::tests::repository_runtime_mut(&mut app, terminal);
+        drop(editor.update(RepositoryAction::ApplySourceSurface {
+            card: terminal,
+            diff: false,
+        }));
+        assert!(!marked(&app), "a file of it, not its changes");
     }
 
     /// A press on a worktree whose changes are still to be read waits for

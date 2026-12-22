@@ -811,14 +811,23 @@ pub(crate) fn matches(work: &Work<'_>, query: &str) -> bool {
             .is_some_and(|name| holds(&name.to_string_lossy()))
 }
 
+/// Whether the Merged row stands for `work`: every merged pull request while
+/// `merged_open` lists them beneath it, else those no pane shows.
+pub(super) fn folds(work: &Work<'_>, merged_open: bool, shown: &dyn Fn(&Work<'_>) -> bool) -> bool {
+    merged(work) && (merged_open || !shown(work))
+}
+
 /// The rows a list of `work` draws. With a `query`, already lowercased,
 /// only the work it matches, folded or not, so a search finds merged pull
 /// requests too. Otherwise, when many have merged in a long list, they fold
-/// into one row after the rest, listed beneath it while `merged_open`.
+/// into one row after the rest, listed beneath it while `merged_open`. One
+/// that `shown` says a pane shows stays listed above a closed fold, so its
+/// mark is never folded away.
 pub(crate) fn entries<'w>(
     work: &[Work<'w>],
     query: Option<&str>,
     merged_open: bool,
+    shown: &dyn Fn(&Work<'_>) -> bool,
 ) -> Vec<Entry<'w>> {
     if let Some(query) = query.filter(|query| !query.is_empty()) {
         return work
@@ -827,25 +836,25 @@ pub(crate) fn entries<'w>(
             .map(|work| Entry::Work(*work))
             .collect();
     }
-    let count = work.iter().filter(|work| merged(work)).count();
-    if count < FOLD_MERGED_AT || work.len() < FOLD_LIST_AT {
-        return work.iter().map(|work| Entry::Work(*work)).collect();
+    let listed = |work: Vec<Work<'w>>| work.into_iter().map(Entry::Work);
+    let (merged, rest): (Vec<_>, Vec<_>) = work.iter().copied().partition(merged);
+    if merged.len() < FOLD_MERGED_AT || work.len() < FOLD_LIST_AT {
+        return listed(work.to_vec()).collect();
     }
-    let mut entries: Vec<Entry<'w>> = work
-        .iter()
-        .filter(|work| !merged(work))
-        .map(|work| Entry::Work(*work))
-        .collect();
-    entries.push(Entry::Merged {
-        count,
-        open: merged_open,
-    });
+    // An open fold lists every one of them already; moving the shown one out
+    // would only take it from under the pointer that pressed it.
+    let (kept, folded): (Vec<_>, Vec<_>) = merged
+        .into_iter()
+        .partition(|work| !folds(work, merged_open, shown));
+    let mut entries: Vec<Entry<'w>> = listed(rest).chain(listed(kept)).collect();
+    if !folded.is_empty() {
+        entries.push(Entry::Merged {
+            count: folded.len(),
+            open: merged_open,
+        });
+    }
     if merged_open {
-        entries.extend(
-            work.iter()
-                .filter(|work| merged(work))
-                .map(|work| Entry::Work(*work)),
-        );
+        entries.extend(listed(folded));
     }
     entries
 }
@@ -1172,17 +1181,16 @@ struct RowParts<'a> {
 impl RowParts<'_> {
     /// The row's accessible name, which says what pressing it does, what the
     /// row draws and what it shows on hover. `shown` says a pane shows its
-    /// work already, and `on_github` that a press leaves for GitHub.
+    /// work already, and `on_github` that a press leaves for GitHub even so.
     fn described(&self, shown: bool, on_github: bool) -> String {
         let spoken = &self.spoken;
-        let shown = if shown {
-            format!("{spoken}, shown in a pane")
-        } else if on_github {
-            format!("Show {spoken} on GitHub")
-        } else {
-            format!("Show {spoken}")
+        let press = match (shown, on_github) {
+            (true, false) => spoken.clone(),
+            (_, true) => format!("Show {spoken} on GitHub"),
+            (false, false) => format!("Show {spoken}"),
         };
-        std::iter::once(shown)
+        std::iter::once(press)
+            .chain(shown.then(|| "shown in a pane".to_owned()))
             .chain(
                 self.files
                     .as_ref()

@@ -516,7 +516,7 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
     // Five merged of seven stays flat: the list is short.
     let short: Vec<_> = open[..2].iter().chain(&merged).cloned().collect();
     let short = work(&short);
-    assert_eq!(entries(&short, None, false).len(), 7);
+    assert_eq!(entries(&short, None, false, &|_| false).len(), 7);
     // Four merged of eight stays flat: too few have merged.
     let few: Vec<_> = open
         .iter()
@@ -525,17 +525,17 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
         .chain([row(4, Relation::Created)])
         .collect();
     let few = work(&few);
-    assert_eq!(entries(&few, None, false).len(), 8);
+    assert_eq!(entries(&few, None, false, &|_| false).len(), 8);
     // Five merged of eight fold into one row after the rest...
     let long: Vec<_> = open.iter().chain(&merged).cloned().collect();
     let long = work(&long);
     assert_eq!(
-        labels(&entries(&long, None, false)),
+        labels(&entries(&long, None, false, &|_| false)),
         ["#1", "#2", "#3", "merged 5 false"]
     );
     // ...which lists them beneath it while open.
     assert_eq!(
-        labels(&entries(&long, None, true)),
+        labels(&entries(&long, None, true, &|_| false)),
         [
             "#1",
             "#2",
@@ -547,6 +547,17 @@ fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() 
             "#13",
             "#14"
         ]
+    );
+    // One a pane shows is never folded away with its mark, and doesn't move
+    // in the fold it was pressed in.
+    let shown = |work: &Work<'_>| work.pull_request().is_some_and(|row| row.number == 12);
+    assert_eq!(
+        labels(&entries(&long, None, false, &shown)),
+        ["#1", "#2", "#3", "#12", "merged 4 false"]
+    );
+    assert_eq!(
+        labels(&entries(&long, None, true, &shown)),
+        labels(&entries(&long, None, true, &|_| false))
     );
 }
 
@@ -569,29 +580,38 @@ fn a_search_finds_folded_work_by_title_number_or_branch() {
         .collect();
     work.push(Work::Worktree(&checkout));
     // The query arrives lowercased, and matches the folded #12.
-    assert_eq!(labels(&entries(&work, Some("retry"), false)), ["#12"]);
+    assert_eq!(
+        labels(&entries(&work, Some("retry"), false, &|_| false)),
+        ["#12"]
+    );
     // Digits, with or without #, find a number by its start.
     assert_eq!(
-        labels(&entries(&work, Some("#1"), false)),
+        labels(&entries(&work, Some("#1"), false, &|_| false)),
         ["#1", "#10", "#11", "#12", "#13", "#14"]
     );
-    assert_eq!(labels(&entries(&work, Some("13"), false)), ["#13"]);
+    assert_eq!(
+        labels(&entries(&work, Some("13"), false, &|_| false)),
+        ["#13"]
+    );
     // The # typed on the way to one finds every pull request, and nothing
     // else.
     assert_eq!(
-        labels(&entries(&work, Some("#"), false)),
+        labels(&entries(&work, Some("#"), false, &|_| false)),
         ["#1", "#2", "#3", "#10", "#11", "#12", "#13", "#14"]
     );
     // Bare digits find a title holding them too; with # only a number.
-    assert_eq!(labels(&entries(&work, Some("2024"), false)), ["#10"]);
-    assert!(entries(&work, Some("#2024"), false).is_empty());
+    assert_eq!(
+        labels(&entries(&work, Some("2024"), false, &|_| false)),
+        ["#10"]
+    );
+    assert!(entries(&work, Some("#2024"), false, &|_| false).is_empty());
     // A worktree by its branch or folder.
     assert_eq!(
-        entries(&work, Some("docs-loc"), false).len(),
+        entries(&work, Some("docs-loc"), false, &|_| false).len(),
         1,
         "the worktree, by its folder"
     );
-    assert!(entries(&work, Some("nothing like it"), false).is_empty());
+    assert!(entries(&work, Some("nothing like it"), false, &|_| false).is_empty());
 }
 
 #[test]
@@ -1220,6 +1240,10 @@ fn a_rows_name_says_its_state_number_marks_and_changes() {
     assert_eq!(
         parts.described(true, false),
         format!("Change 9, draft, #9, shown in a pane, {DRAWN}")
+    );
+    assert_eq!(
+        parts.described(true, true),
+        format!("Show Change 9, draft, #9 on GitHub, shown in a pane, {DRAWN}")
     );
 
     // A merged one says nothing of its checks.

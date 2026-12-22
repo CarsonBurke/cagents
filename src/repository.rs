@@ -858,7 +858,7 @@ fn pull_request_ref_number(name: &str) -> Option<u64> {
 /// as opposed to lacking another refspec's or a network, authentication or
 /// signal failure. Git reports a missing ref itself; the server reports a
 /// missing commit, or Git does for a server that serves only what its refs
-/// name. None of these messages is localized.
+/// name. Git translates its own, so the fetch must run in the C locale.
 fn fetch_lacks(failure: &ProcessFailure, source: &str) -> bool {
     let stderr = String::from_utf8_lossy(&failure.stderr);
     failure.kind == ProcessFailureKind::Exit
