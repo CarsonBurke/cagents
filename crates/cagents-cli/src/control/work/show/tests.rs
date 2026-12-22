@@ -177,6 +177,8 @@ GitHub could not be read, so this may be out of date: could not resolve host"
     assert_eq!(json["reading_holders"], true);
     assert_eq!(json["forge_error"], "could not resolve\nhost");
     assert_eq!(json.get("holder"), None);
+    // GitHub had said what its pull request is, so every name of it is known.
+    assert_eq!(json.get("holders_incomplete"), None);
 
     let undescribed = Shown {
         branch: None,
@@ -185,11 +187,27 @@ GitHub could not be read, so this may be out of date: could not resolve host"
         ..unknown
     };
     let text = text(&undescribed);
-    assert!(text.starts_with("#7\n\nNo session"), "{text}");
     assert!(
-        text.ends_with("GitHub could not be read: could not resolve host"),
+        text.starts_with(
+            "#7\n\nThe lookup of who worked on it was incomplete, and found nobody.\n"
+        ),
         "{text}"
     );
+    assert!(
+        text.ends_with(
+            "GitHub could not be read, so someone may be missing: could not resolve host"
+        ),
+        "{text}"
+    );
+    assert_eq!(show_json(&undescribed, NOW)["holders_incomplete"], true);
+    // Who was found may not be who worked on it last.
+    let found = Shown {
+        holder: login().holder,
+        ..undescribed.clone()
+    };
+    let found = self::text(&found);
+    assert!(!found.contains("incomplete"), "{found}");
+    assert!(found.contains("so someone may be missing"), "{found}");
     let unseen = self::text(&Shown {
         forge_error: None,
         reading: false,

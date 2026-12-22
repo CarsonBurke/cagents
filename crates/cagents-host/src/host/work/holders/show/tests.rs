@@ -66,7 +66,7 @@ impl ProcessExecutor for GitHub {
         let known = self
             .known
             .iter()
-            .find(|known| known["number"].to_string() == number);
+            .find(|known| known["number"].as_u64() == number.parse().ok());
         let (stdout, stderr) = match known {
             _ if self.down => (String::new(), "error connecting to api.github.com"),
             Some(known) => (known.to_string(), ""),
@@ -207,6 +207,34 @@ fn a_holder_is_known_without_github() {
     }
     // It isn't asked again at once.
     assert_eq!(github.asked(), ["github.com/me/repo#7"]);
+}
+
+/// Its address is unknown until GitHub was read, and with it part of what was
+/// done to it, so who is found is not said to be everyone.
+#[test]
+fn a_project_github_never_answered_for_says_so() {
+    let mut daemon = Daemon::new();
+    let maker = daemon.open(Provider::Claude, FIRST);
+    append(
+        &daemon.claude(FIRST),
+        &ran(2, &daemon.login(), "gh pr edit 7 --title Later", ""),
+    );
+    daemon.turn(maker);
+    {
+        let mut shared = daemon.work.shared();
+        let tracked = shared.projects.get_mut(&daemon.repository()).unwrap();
+        tracked.snapshot = None;
+        tracked.forge = Forge::Unavailable {
+            reason: "not signed in".to_owned(),
+        };
+    }
+    let github = GitHub::with(Vec::new());
+    let shown = show(&daemon, &github, "#7").unwrap();
+    assert_eq!(shown.pull_request, Some(PullRequest::numbered(7)));
+    assert_eq!(shown.forge_error.as_deref(), Some("not signed in"));
+    let worked = shown.holder.iter().chain(&shown.others).next();
+    assert_eq!(worked.map(|worked| worked.session), Some(maker));
+    assert!(github.asked().is_empty());
 }
 
 #[test]

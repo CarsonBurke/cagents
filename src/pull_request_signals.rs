@@ -167,7 +167,7 @@ fn key_reference(key: &PullRequestKey) -> Reference {
 /// A shell command a provider ran, with what it printed. `succeeded` is
 /// `None` while it runs or when the provider does not say.
 pub fn command(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
-    let mut signals = ran(command, output, succeeded);
+    let mut signals = ran(command, Some(output), succeeded);
     // A commit points at no pull request.
     signals.retain(|signal| signal.relation != Relation::Edited);
     dedupe(signals)
@@ -176,10 +176,17 @@ pub fn command(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Sign
 /// What [`command`] reads, and the branches the command committed to, as
 /// edited.
 pub fn work(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
-    dedupe(ran(command, output, succeeded))
+    dedupe(ran(command, Some(output), succeeded))
 }
 
-fn ran(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
+/// What [`work`] reads of a command that is only known to have ended: what
+/// it printed went elsewhere, as a background command's does. Of several, an
+/// exit status speaks only for those that had to work for it.
+pub fn unseen_work(command: &str, succeeded: Option<bool>) -> Vec<Signal> {
+    dedupe(ran(command, None, succeeded))
+}
+
+fn ran(command: &str, output: Option<&str>, succeeded: Option<bool>) -> Vec<Signal> {
     let mut signals = Vec::new();
     script(command, output, succeeded, None, 0, true, &mut signals);
     // Any pull request URL in the command itself, such as `curl` or
@@ -190,9 +197,10 @@ fn ran(command: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
     signals
 }
 
+/// `output` is `None` when nobody saw it.
 fn script(
     command: &str,
-    output: &str,
+    output: Option<&str>,
     succeeded: Option<bool>,
     mut directory: Option<String>,
     depth: usize,
@@ -201,12 +209,14 @@ fn script(
 ) {
     let Some((commands, result)) = shell::simple_commands(command, depth) else {
         if owns_result {
+            let output = output.unwrap_or_default();
             for key in pull_request_urls(output_before_metadata(output).0) {
                 signals.push(signal(key_reference(&key), Relation::Mentioned));
             }
         }
         return;
     };
+    let status = result;
     let result = result
         .filter(|_| owns_result)
         .map(|index| result_source(&commands, index));
@@ -216,16 +226,25 @@ fn script(
             continue;
         };
         let owns_result = result == Some(index);
-        let succeeded = succeeded.filter(|worked| !worked || !filtered(&commands, index, output));
+        let succeeded = succeeded.filter(|worked| {
+            !worked
+                || match output {
+                    Some(output) => !filtered(&commands, index, output),
+                    None => status.is_some_and(|last| needed(&commands, index, last)),
+                }
+        });
         match program_name(program) {
             "cd" => {
                 if let Some(next) = rest.first() {
                     directory = Some(entered(directory, next));
                 }
             }
-            "git" => git(rest, output, succeeded, &directory, signals),
+            "git" => {
+                let output = output.unwrap_or_default();
+                git(rest, output, succeeded, &directory, signals);
+            }
             "gh" => {
-                let output = if owns_result { output } else { "" };
+                let output = output.filter(|_| owns_result).unwrap_or_default();
                 gh(rest, output, succeeded, &directory, signals);
             }
             _ if depth < 2 => {
@@ -247,6 +266,15 @@ fn script(
             _ => {}
         }
     }
+}
+
+/// Whether command `index` had to work for `last`, whose status is the
+/// line's, to run at all.
+fn needed(commands: &[Simple], index: usize, last: usize) -> bool {
+    index <= last
+        && commands[index..last]
+            .iter()
+            .all(|command| command.output_link == OutputLink::And)
 }
 
 /// Whether command `index` is piped through others, so that the line can
@@ -381,8 +409,7 @@ pub fn tool(name: &str, input: &str, output: &str, succeeded: Option<bool>) -> V
             Relation::Mentioned
         };
         if relation == Relation::Created {
-            // The new pull request is the one the output links to.
-            for key in pull_request_urls(output) {
+            if let Some(key) = created_pull_request(input, output) {
                 signals.push(signal(key_reference(&key), Relation::Created));
             }
         } else if let Some(key) = json_pull_request(input) {
@@ -657,13 +684,13 @@ fn push(
     directory: Option<String>,
     signals: &mut Vec<Signal>,
 ) {
+    // Short options may be given together, as in `-fn`.
+    let short = |arg: &str, option: char| {
+        arg.strip_prefix('-')
+            .is_some_and(|flags| !flags.starts_with(['-', 'o']) && flags.contains(option))
+    };
     // Its report reads as a push's does.
-    if args.iter().any(|arg| {
-        arg == "--dry-run"
-            || arg
-                .strip_prefix('-')
-                .is_some_and(|flags| !flags.starts_with(['-', 'o']) && flags.contains('n'))
-    }) {
+    if args.iter().any(|arg| arg == "--dry-run" || short(arg, 'n')) {
         return;
     }
     let reported = pushed_branches(output);
@@ -695,7 +722,8 @@ fn push(
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--delete" | "-d" | "--tags" | "--mirror" | "--all" => deleting = true,
+            "--delete" | "--tags" | "--mirror" | "--all" => deleting = true,
+            arg if short(arg, 'd') => deleting = true,
             "--repo" | "--push-option" | "-o" | "--receive-pack" | "--exec" => {
                 iter.next();
             }
@@ -716,6 +744,10 @@ fn push(
     }
     for refspec in refspecs {
         let refspec = refspec.trim_start_matches('+');
+        // Nothing pushed to a branch deletes it.
+        if refspec.len() > 1 && refspec.starts_with(':') {
+            continue;
+        }
         let destination = refspec.rsplit_once(':').map_or(refspec, |(_, to)| to);
         let destination = destination
             .strip_prefix("refs/heads/")
@@ -984,9 +1016,7 @@ fn output_before_metadata(mut output: &str) -> (&str, bool) {
             output = body;
             continue;
         }
-        let Some((body, line)) = output.rsplit_once('\n') else {
-            break;
-        };
+        let (body, line) = output.rsplit_once('\n').unwrap_or(("", output));
         let line = line.trim();
         if let Some(code) = line
             .strip_prefix("Process exited with code ")
@@ -1102,6 +1132,28 @@ fn outside_code(text: &str) -> Vec<String> {
         lines.push(kept);
     }
     lines
+}
+
+/// The pull request a forge's tool says it created. Its `output` may repeat
+/// the description, whose links are to others: the new one is the address the
+/// output has for itself, or else the only one that `input` did not name.
+fn created_pull_request(input: &str, output: &str) -> Option<PullRequestKey> {
+    let own = |value: &serde_json::Value| {
+        ["html_url", "url"]
+            .iter()
+            .find_map(|field| PullRequestKey::from_url(value.get(*field)?.as_str()?).ok())
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
+        && let Some(key) = own(&value).or_else(|| own(value.get("pull_request")?))
+    {
+        return Some(key);
+    }
+    let named = pull_request_urls(input);
+    let mut new = pull_request_urls(output)
+        .into_iter()
+        .filter(|key| !named.contains(key));
+    let key = new.next()?;
+    new.all(|other| other == key).then_some(key)
 }
 
 /// `{"owner": .., "repo": .., "pull_number"|"pullNumber"|"number": ..}`, the

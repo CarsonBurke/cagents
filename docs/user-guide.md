@@ -701,7 +701,9 @@ With `--json`, `data` has the `project`, `branch`, `worktree`, `column` and
 the agents only `in_worktree`, with `relation` `me` on the caller's own.
 `last_action` can also be `checked_out`, `updated` or `reviewed` there.
 `reading_holders` marks an answer from a daemon that is still reading what earlier
-sessions did, and `forge_error` says why GitHub could not be asked.
+sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
+never said which pull request it is, sessions that worked on it can be missing,
+which `holders_incomplete` marks.
 
 ### Worktrees
 

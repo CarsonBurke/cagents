@@ -25,6 +25,8 @@ use std::path::PathBuf;
 
 /// Said where nobody's work is known.
 const NOBODY: &str = "No session on this computer is known to have worked on it.";
+/// Said there instead when it could not be looked up by all of its names.
+const UNSURE: &str = "The lookup of who worked on it was incomplete, and found nobody.";
 
 pub(super) fn show(
     subject: &str,
@@ -131,9 +133,20 @@ fn show_json(shown: &Shown, now_ms: u64) -> Value {
                 })
                 .collect::<Vec<_>>(),
         )
+        .put("holders_incomplete", incomplete(shown))
         .put("reading_holders", shown.reading)
         .put("forge_error", &shown.forge_error)
         .into_value()
+}
+
+/// Whether someone who worked on it may not have been found: until GitHub
+/// says what its pull request is, only some of its names are known.
+fn incomplete(shown: &Shown) -> bool {
+    shown.forge_error.is_some()
+        && shown
+            .pull_request
+            .as_ref()
+            .is_none_or(|pull| pull.state.is_none())
 }
 
 /// What was asked for and how it stands, a row for each session that worked
@@ -154,6 +167,8 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
             .to_owned()
     };
     let unworked = contributors.is_empty();
+    let incomplete = incomplete(shown);
+    let nobody = if incomplete { UNSURE } else { NOBODY };
     let rows = contributors
         .iter()
         .map(|contributor| {
@@ -192,14 +207,14 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         rows,
         Fit::flex(4),
         width,
-        NOBODY,
+        nobody,
     );
     if let Some(more) = budget::more(omitted, ["session", "sessions"], "") {
         sessions.push('\n');
         sessions.push_str(&more);
     }
     let unheld = if unworked && !shown.present.is_empty() {
-        Some(NOBODY.to_owned())
+        Some(nobody.to_owned())
     } else {
         (shown.holder.is_none() && !unworked).then(|| {
             "No session is known to have opened it, pushed to its branch or edited files there."
@@ -219,16 +234,12 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
             .to_owned()
     });
     let unread = shown.forge_error.as_deref().map(|error| {
-        let known = shown
-            .pull_request
-            .as_ref()
-            .is_some_and(|pull| pull.state.is_some());
-        let so = if known {
-            ", so this may be out of date"
+        let so = if incomplete {
+            "so someone may be missing"
         } else {
-            ""
+            "so this may be out of date"
         };
-        format!("GitHub could not be read{so}: {}", format::plain(error))
+        format!("GitHub could not be read, {so}: {}", format::plain(error))
     });
     let unseen = shown
         .pull_request
