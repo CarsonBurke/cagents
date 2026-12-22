@@ -7,6 +7,11 @@ worked-fold scene sends, one after another:
                                 background that is still working when the
                                 turn ends: no notice of its end follows
     frames.py changelog FRAMES  one command and its answer
+    frames.py thanks FRAMES     one command and a long answer
+    frames.py release FRAMES    one command and its answer
+
+With --helper-finishes RELEASE, once the turn has answered, the survey's
+helper finishes when the scene creates fixture-release.RELEASE.
 
 Each turn's records start worked-TURN-, so the scene can wait for them.
 Nothing is run; every result is canned text.
@@ -31,7 +36,24 @@ TURNS = {
     "changelog": ([
         ("bash", "sed -n 1,12p CHANGELOG.md", "# Changelog\n\n## Unreleased"),
     ], "Added the fix to the changelog under Unreleased."),
+    # Long enough to carry the second exchange out of a short window.
+    "thanks": ([
+        ("say", "Checking the helper's report before I sign off."),
+        ("bash", "rg -n 'spawn_timer' crates", "crates/scheduler/src/timer.rs:41: pub fn spawn_timer("),
+    ], "You're welcome. To recap:\n\n"
+       "- The timer test raced its reader; a barrier now orders them.\n"
+       "- The helper found no other suite that schedules timers this way.\n"
+       "- CI never depended on the timer, so nothing else needs to change.\n"
+       "- The changelog lists the fix under Unreleased.\n\n"
+       "If the test flakes again, the barrier's wait is the first place to look."),
+    "release": ([
+        ("bash", "sed -n 1,8p docs/release.md", "# Release\n\n1. Bump the version."),
+    ], "Added the fix to the release notes."),
 }
+
+# The survey's helper, which a later turn can finish.
+HELPER_CALL = "worked-call-survey-helper"
+HELPER_TASK = "worked-task-survey-helper"
 
 
 def frame(**fields):
@@ -42,6 +64,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("turn", choices=sorted(TURNS))
     parser.add_argument("frames")
+    parser.add_argument("--helper-finishes", metavar="RELEASE")
     arguments = parser.parse_args()
     steps, answer = TURNS[arguments.turn]
     lines = []
@@ -70,19 +93,25 @@ def main():
                              "input": {"command": step[1]}}])
             result(uid, call, step[2])
         elif kind == "agent":
+            call = HELPER_CALL
             assistant(uid, [{"type": "tool_use", "id": call, "name": "Agent", "input": {
                 "description": step[1], "subagent_type": "Explore", "run_in_background": True,
                 "prompt": step[1] + " and report what you find."}}])
             lines.append(frame(type="system", subtype="task_started", uuid=record(uid) + "-started",
-                               task_id="worked-task-" + record(uid), tool_use_id=call,
+                               task_id=HELPER_TASK, tool_use_id=call,
                                description=step[1], is_backgrounded=True, task_type="local_agent"))
             result(uid, call, "Async agent launched successfully.\nThe agent is working in the background.",
                    tool_use_result={"isAsync": True, "status": "async_launched",
-                                    "agentId": "worked-task-" + record(uid), "description": step[1]})
+                                    "agentId": HELPER_TASK, "description": step[1]})
         lines.append(frame(_sleep=0.2))
     assistant("answer", [{"type": "text", "text": answer}])
     lines.append(frame(type="result", uuid=record("result"), subtype="success",
                        is_error=False, result=answer))
+    if arguments.helper_finishes:
+        lines.append(frame(_await=arguments.helper_finishes))
+        lines.append(frame(type="system", subtype="task_notification", uuid=record("helper-finished"),
+                           task_id=HELPER_TASK, tool_use_id=HELPER_CALL, status="completed",
+                           summary="No other suite schedules timers that race their readers."))
     lines.append(frame(_end=True))
     with open(arguments.frames, "w") as output:
         output.write("\n".join(lines) + "\n")

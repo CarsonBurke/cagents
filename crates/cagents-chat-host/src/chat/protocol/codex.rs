@@ -2292,6 +2292,7 @@ fn parse_item_with_windows(
                                 reference,
                                 path,
                                 description,
+                                steered: false,
                             },
                             started_at: None,
                             at: None,
@@ -2447,6 +2448,7 @@ fn parse_item_with_windows(
                     reference: None,
                     path: path.into(),
                     description: image_file_name(path).unwrap_or_default().into(),
+                    steered: false,
                 },
                 started_at: None,
                 at: None,
@@ -2483,6 +2485,7 @@ fn parse_item_with_windows(
                             reference: None,
                             path,
                             description: "Generated image".into(),
+                            steered: false,
                         },
                     }]
                 }

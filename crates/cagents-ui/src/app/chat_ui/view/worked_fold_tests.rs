@@ -542,35 +542,245 @@ fn what_follows_an_answer_stays_in_view_with_it() {
     assert_eq!(rows(&runtime), ["p1", "worked", "a1", "report", "c4", "p2"]);
 }
 
+/// An exchange the reader steered twice, once with a picture alone, answered
+/// a minute after it was asked.
+fn steered() -> Vec<chat::Item> {
+    let mut items = exchange();
+    items.truncate(6);
+    items.extend([
+        steers("s1", "Use a barrier rather than a retry", 21_000),
+        command("c4", chat::ToolStatus::Succeeded, 22_000),
+        says("n3", "I'll add a sleep first, to see the race.", 23_000),
+        stamped(
+            "s2",
+            chat::Role::User,
+            ItemContent::Image {
+                path: "/tmp/screenshot.png".into(),
+                description: String::new(),
+                reference: None,
+                steered: true,
+            },
+            24_000,
+        ),
+        command("c5", chat::ToolStatus::Succeeded, 25_000),
+        command("c6", chat::ToolStatus::Succeeded, 26_000),
+        says("a1", "Fixed: the reader now waits on a barrier.", 65_000),
+    ]);
+    items
+}
+
 #[test]
-fn a_message_sent_while_the_agent_works_does_not_fold_its_work() {
-    // The reader steered the work in progress before the agent said a
-    // word to them, only narrating as it went.
+fn a_steered_turn_folds_as_the_one_exchange_it_was() {
+    let mut items = steered();
+    // Neither a steer nor the answer folds anything of the turn.
+    let (runtime, _handle) = working(&items[..12]);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    // Once the reader moves on, the turn's work goes under one line, what
+    // they steered it with staying between that and the answer. What the
+    // agent said before a steer is work, not an answer.
+    items.push(asked("p2", "Thanks", 70_000));
+    let (mut runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "s1", "s2", "a1", "p2"]);
+    let line = runtime.turns[0].fold.as_ref().unwrap().line.as_ref();
+    assert_eq!(
+        worked_line(line.unwrap()),
+        "Worked for 1m 5s · Ran 6 commands"
+    );
+    let key = fold_key(&runtime);
+    runtime.toggle_fold(&key);
+    let open = rows(&runtime);
+    assert_eq!(open.iter().filter(|row| *row == "worked").count(), 1);
+    assert!(open.contains(&"n3".to_owned()), "{open:?}");
+}
+
+#[test]
+fn a_steered_turn_stopped_before_it_answered_keeps_only_what_the_reader_said() {
+    let mut items = steered();
+    items.pop();
+    items.push(asked("p2", "Try another way", 70_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "s1", "s2", "p2"]);
+}
+
+#[test]
+fn a_turn_whose_beginning_is_not_loaded_folds_from_the_first_steer_loaded() {
+    let mut items = steered();
+    items.drain(..6);
+    items.push(asked("p2", "Thanks", 70_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["s1", "worked", "s2", "a1", "p2"]);
+}
+
+/// A message into a turn a helper's report began opens an exchange of its own,
+/// as the daemon placed it, and what steered it after is part of that.
+#[test]
+fn a_message_into_a_turn_a_report_began_leaves_the_answer_before_it_in_view() {
+    let mut items = exchange();
+    items.extend([
+        report("report", "Surveyed the suite.", 70_000),
+        command("c4", chat::ToolStatus::Succeeded, 71_000),
+        command("c5", chat::ToolStatus::Succeeded, 72_000),
+        asked("p2", "Only fix the ones that fail", 73_000),
+        command("c6", chat::ToolStatus::Succeeded, 74_000),
+        steers("s1", "Leave the slow ones", 75_000),
+        command("c7", chat::ToolStatus::Succeeded, 76_000),
+        says("a2", "Fixed the two that fail.", 80_000),
+    ]);
+    let opened = ["p1", "worked", "a1", "report", "c4+c5", "p2"];
+    let (runtime, _handle) = working(&items);
+    assert_eq!(rows(&runtime)[..6], opened);
+    items.push(asked("p3", "Thanks", 90_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    let shown = rows(&runtime);
+    assert_eq!(shown[..6], opened);
+    assert_eq!(shown[6..], ["worked", "s1", "a2", "p3"]);
+}
+
+/// Nothing says that the reader had been answered before a report, rather
+/// than told what the agent was waiting for, so what it said last is taken
+/// for the answer, wherever that is.
+#[test]
+fn what_the_agent_says_of_a_report_is_the_answer_to_what_came_before() {
+    let mut items = exchange();
+    items.extend([
+        report("report", "Surveyed the suite.", 70_000),
+        command("c4", chat::ToolStatus::Succeeded, 71_000),
+        says("a2", "The survey found two more, now fixed.", 80_000),
+        asked("p2", "Thanks", 90_000),
+    ]);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a2", "p2"]);
+}
+
+#[test]
+fn earlier_work_loaded_above_a_fold_in_view_leaves_it_as_the_reader_had_it() {
+    let mut items = steered();
+    items.push(asked("p2", "Thanks", 70_000));
+    // Loaded from the first steer on, the turn is opened there.
+    let (mut runtime, handle) = prepared_runtime_for_test(&items[6..]);
+    let key = fold_key(&runtime);
+    runtime.toggle_fold(&key);
+    let opened = rows(&runtime);
+    assert!(opened.contains(&"n3".to_owned()), "{opened:?}");
+    // Its beginning loads above, folded, as the reader scrolls back.
+    runtime.scroll_memory.save_window(None, &["s1", "c4"]);
+    publishes(&mut runtime, &handle, &items, false);
+    let shown = rows(&runtime);
+    assert_eq!(shown[..2], ["p1", "worked"]);
+    assert_eq!(shown[2..], opened);
+    // Out of view, the turn is the one exchange it was.
+    runtime.scroll_memory.save_window(None, &["p2"]);
+    runtime.regroup();
+    assert_eq!(rows(&runtime), ["p1", "worked", "s1", "s2", "a1", "p2"]);
+}
+
+#[test]
+fn a_fold_in_view_stays_closed_as_a_plan_step_among_its_work_comes_and_goes() {
+    let plans = |runtime: &mut Runtime, handle: &ClientHandle, pinned: bool| {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.plan = vec![chat::PlanStep {
+            text: "Find the race".into(),
+            status: chat::PlanState::Done,
+        }];
+        snapshot.turn_generation = 2;
+        snapshot.plan_turn = Some(if pinned { 2 } else { 1 });
+        handle.publish_snapshot_for_test(snapshot);
+        // The helper going back to work would open the exchange.
+        helper_stands(runtime, handle, chat::ToolStatus::Running, false);
+    };
+    let mut items = helped();
+    items.splice(
+        2..2,
+        [
+            stamped(
+                "todo",
+                chat::Role::Assistant,
+                ItemContent::Tool {
+                    name: "TodoWrite".into(),
+                    input: r#"{"todos":[{"content":"Find the race","status":"completed"}]}"#.into(),
+                    output: String::new(),
+                    status: chat::ToolStatus::Succeeded,
+                },
+                1_200,
+            ),
+            says("n1.1", "The race is in the timer.", 1_300),
+        ],
+    );
+    let (mut runtime, handle) = prepared_runtime_for_test(&items);
+    let folded = ["p1", "worked", "a1", "p2", "a2"];
+    assert_eq!(rows(&runtime), folded);
+    runtime.scroll_memory.save_window(None, &folded);
+    let first = |runtime: &Runtime| runtime.turns[0].prose.len();
+    let apart = first(&runtime);
+    plans(&mut runtime, &handle, true);
+    assert!(first(&runtime) > apart, "the words around the step join");
+    assert_eq!(rows(&runtime), folded);
+    plans(&mut runtime, &handle, false);
+    assert_eq!(first(&runtime), apart);
+    assert_eq!(rows(&runtime), folded);
+}
+
+/// Work the agent had not answered when the reader's next message came, which
+/// nothing marks as a steer, and the agent's answer to it.
+fn followed_unanswered() -> Vec<chat::Item> {
     let mut items = exchange();
     items.truncate(6);
     items[1] = narrates("n1", "Looking at how the test schedules its timers.", 1_000);
     items[4] = narrates("n2", "The timer races the reader.", 10_000);
-    items.push(steers("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
     items.push(command("c4", chat::ToolStatus::Succeeded, 22_000));
-    let (runtime, _handle) = working(&items);
-    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
-    // Once the agent is done, it was a turn of its own like any other.
-    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    items
+}
+
+#[test]
+fn an_unanswered_exchange_stays_folded_while_the_agent_works_on_a_delivery() {
+    // The agent finished what the reader asked for since, then a helper's
+    // report set it to work again.
+    let mut items = followed_unanswered();
+    items.push(says("a2", "Done, with a barrier.", 23_000));
+    let (mut runtime, handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_none(), "the work was still going");
+    publishes(&mut runtime, &handle, &items, false);
+    assert!(runtime.turns[0].fold.is_some());
+    items.push(report("d1", "No other suite has it.", 60_000));
+    items.push(command("c5", chat::ToolStatus::Running, 61_000));
+    begins_a_turn(&handle);
+    publishes(&mut runtime, &handle, &items, true);
     assert!(runtime.turns[0].fold.is_some());
 }
 
 #[test]
-fn a_message_sent_after_narration_does_not_fold_the_work_still_going() {
-    // Claude's narration reads as words to the reader; work went on after
-    // the last of them when the reader steered.
-    let mut items = exchange();
-    items.truncate(6);
-    items.push(steers("p2", "Use a barrier rather than a retry", 21_000));
-    items.push(command("c4", chat::ToolStatus::Succeeded, 22_000));
-    let (runtime, _handle) = working(&items);
-    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
-    let (runtime, _handle) = prepared_runtime_for_test(&items);
-    assert_eq!(rows(&runtime), ["p1", "worked", "n2", "c3", "p2", "c4"]);
+fn an_unanswered_exchange_stays_folded_when_the_delivery_came_while_hidden() {
+    let mut items = followed_unanswered();
+    items.push(says("a2", "Done, with a barrier.", 23_000));
+    let (mut runtime, handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns[0].fold.is_some());
+    runtime.set_visible(false).unwrap();
+    runtime.cool();
+    assert!(!runtime.presents());
+    // The turn begins, and is first heard of, while nothing is presented.
+    items.push(report("d1", "No other suite has it.", 60_000));
+    items.push(command("c5", chat::ToolStatus::Running, 61_000));
+    begins_a_turn(&handle);
+    publishes(&mut runtime, &handle, &items, true);
+    runtime.show(true);
+    // The daemon sends what the shown conversation holds.
+    publishes(&mut runtime, &handle, &items, true);
+    assert!(!runtime.turns.is_empty());
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn an_unanswered_exchange_opens_again_when_its_turn_is_found_still_running() {
+    // The daemon restarted: the conversation shows at rest until the
+    // provider says its turn never ended.
+    let items = followed_unanswered();
+    let (mut runtime, handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns[0].fold.is_some());
+    publishes(&mut runtime, &handle, &items, true);
+    assert!(runtime.turns[0].fold.is_none());
 }
 
 #[test]
@@ -611,23 +821,48 @@ fn stopped_work_folds_while_the_agent_works_on_the_message_after_it() {
 }
 
 #[test]
-fn a_message_of_images_alone_begins_a_turn() {
-    // Only a message's words carry its place, so images read as a request.
+fn a_message_of_images_alone_is_placed_as_its_words_would_be() {
+    let folds = |steered: bool| {
+        let mut items = exchange();
+        items.truncate(6);
+        items.push(stamped(
+            "p2",
+            chat::Role::User,
+            ItemContent::Image {
+                path: "/tmp/screenshot.png".into(),
+                description: String::new(),
+                reference: None,
+                steered,
+            },
+            21_000,
+        ));
+        items.push(command("c4", chat::ToolStatus::Running, 22_000));
+        let (runtime, _handle) = working(&items);
+        runtime.turns[0].fold.is_some()
+    };
+    assert!(folds(false), "it began a turn");
+    assert!(!folds(true), "it steered the work before it");
+}
+
+#[test]
+fn an_image_no_daemon_placed_steers_with_its_words() {
     let mut items = exchange();
     items.truncate(6);
+    items.push(steers("p2", "Like this", 21_000));
     items.push(stamped(
-        "p2",
+        "p2:1",
         chat::Role::User,
         ItemContent::Image {
             path: "/tmp/screenshot.png".into(),
             description: String::new(),
             reference: None,
+            steered: false,
         },
         21_000,
     ));
     items.push(command("c4", chat::ToolStatus::Running, 22_000));
     let (runtime, _handle) = working(&items);
-    assert!(runtime.turns[0].fold.is_some());
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
 }
 
 #[test]
@@ -709,10 +944,9 @@ fn a_message_that_began_a_turn_folds_the_work_before_it_while_the_agent_works() 
 }
 
 #[test]
-fn work_steered_twice_stays_open_until_the_agent_is_done() {
-    // A steer into a turn that has since ended leaves the work before it
-    // free to fold; steers into the turn under way keep everything since
-    // that turn began open, not only the work the newest one followed.
+fn work_steered_twice_stays_open_until_the_reader_moves_on() {
+    // A turn that has since ended folds with its steer; one under way stays
+    // open since it began, not only from the message that last steered it.
     let mut items = exchange();
     items.extend([
         steers("s1", "Mention the flaky test in the changelog", 66_000),
@@ -747,10 +981,13 @@ fn work_steered_twice_stays_open_until_the_agent_is_done() {
     assert!(folded(&runtime, "p1"), "its turn ended before p2 began one");
     assert!(!folded(&runtime, "p2"), "p2 began the turn under way");
     assert!(!folded(&runtime, "s2"), "s2 steered the turn under way");
-    // Once the agent is done, each exchange folds as any other.
+    // Once the agent is done, the turn is one the reader has yet to leave.
     let (runtime, _handle) = prepared_runtime_for_test(&items);
     assert!(folded(&runtime, "p1"));
-    assert!(folded(&runtime, "p2"));
+    assert!(!folded(&runtime, "p2"));
+    items.push(asked("p3", "Thanks", 90_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(folded(&runtime, "p2") && folded(&runtime, "s2") && folded(&runtime, "s3"));
 }
 
 #[test]
@@ -968,14 +1205,43 @@ fn helper_stands(
     status: chat::ToolStatus,
     waiting: bool,
 ) {
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.subagents = vec![chat::Subagent {
+    lists(runtime, handle, helper("helper", status, waiting));
+}
+
+/// The helper listed as `id`, standing at `status`.
+fn helper(id: &str, status: chat::ToolStatus, waiting: bool) -> chat::Subagent {
+    chat::Subagent {
         description: "Survey the suite".into(),
         background: true,
         waiting,
-        ..crate::app::chat_ui::tests::subagent("helper", status, Vec::new())
-    }];
+        ..crate::app::chat_ui::tests::subagent(id, status, Vec::new())
+    }
+}
+
+/// Has the conversation's next snapshot say a turn began.
+fn begins_a_turn(handle: &ClientHandle) {
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.turn_generation += 1;
+    handle.publish_snapshot_for_test(snapshot);
+}
+
+/// Publishes `items` as the conversation's, the agent at work on them or not.
+fn publishes(runtime: &mut Runtime, handle: &ClientHandle, items: &[chat::Item], busy: bool) {
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = items.iter().cloned().map(Arc::new).collect();
+    snapshot.busy = busy;
+    handle.publish_snapshot_for_test(snapshot);
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+}
+
+/// Publishes `helper` as the conversation's one helper.
+fn lists(runtime: &mut Runtime, handle: &ClientHandle, helper: chat::Subagent) {
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.subagents = vec![helper];
     handle.publish_snapshot_for_test(snapshot);
     runtime.refresh();
     preparation::drain_fixture(runtime);
@@ -1045,4 +1311,380 @@ fn a_card_whose_own_call_failed_is_not_hidden_behind_success() {
         .unwrap();
     assert_eq!(line.glyph(), Some(disclosure::Status::PartlyFailed));
     assert_eq!(line.state().as_deref(), Some("1 failed"));
+}
+
+#[test]
+fn a_helper_sent_back_to_work_reopens_its_exchange() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Succeeded, false);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+    // A message to it from the later exchange puts it to work again: its
+    // row, beneath the prompt that started it, shows that again.
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Running, false);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    assert!(rows(&runtime).contains(&"helper".to_owned()));
+    // Done again, the exchange folds again.
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Succeeded, false);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+}
+
+#[test]
+fn a_helper_its_listing_last_saw_running_keeps_its_exchange_open() {
+    // Known only from its provider's listing, it may still be at work; its
+    // row says it was last seen running, which a fold would hide.
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    let mut unloaded = helper("helper", chat::ToolStatus::Running, false);
+    unloaded.detail = chat::UNLOADED_CHILD_RUNNING.into();
+    assert_eq!(unloaded.phase(), chat::SubagentPhase::Earlier);
+    lists(&mut runtime, &handle, unloaded);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    assert!(rows(&runtime).contains(&"helper".to_owned()));
+    // Once the listing says it is over, the exchange folds.
+    let mut over = helper("helper", chat::ToolStatus::Succeeded, false);
+    over.detail = chat::UNLOADED_CHILD.into();
+    lists(&mut runtime, &handle, over);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+}
+
+#[test]
+fn a_codex_helper_still_at_it_keeps_its_exchange_open_until_it_is_done() {
+    // Codex lists the agent it started under its thread, which its launch
+    // names as the key of what it said of the agent.
+    let mut items = followed();
+    items.insert(
+        2,
+        stamped(
+            "spawn",
+            chat::Role::Assistant,
+            ItemContent::Tool {
+                name: "spawnAgent".into(),
+                input: String::new(),
+                output: serde_json::json!({"thread-survey": {
+                    "agentPath": "/root/survey_suites",
+                    "model": "gpt-6-luna",
+                    "reasoningEffort": "low",
+                }})
+                .to_string(),
+                status: chat::ToolStatus::Succeeded,
+            },
+            1_500,
+        ),
+    );
+    let (mut runtime, handle) = super::frame_cost::live_runtime_of(Provider::Codex, &items);
+    assert!(runtime.turns[0].fold.is_some(), "folds while unlisted");
+    let survey = |status| chat::Subagent {
+        description: "Survey suites".into(),
+        ..helper("thread-survey", status, false)
+    };
+    lists(&mut runtime, &handle, survey(chat::ToolStatus::Running));
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    assert!(rows(&runtime).contains(&"spawn".to_owned()));
+    lists(&mut runtime, &handle, survey(chat::ToolStatus::Failed));
+    let line = runtime.turns[0]
+        .fold
+        .as_ref()
+        .unwrap()
+        .line
+        .as_ref()
+        .unwrap();
+    assert_eq!(line.state().as_deref(), Some("1 failed"));
+}
+
+#[test]
+fn a_fold_waits_while_the_reader_is_reading_the_work_it_would_close() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Running, false);
+    // The reader is on the helper's row, watching how it stands, when it
+    // finishes: what they are reading stays where it is.
+    runtime.scroll_memory.save_window(None, &["n1", "helper"]);
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Succeeded, false);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    assert!(rows(&runtime).contains(&"helper".to_owned()));
+    // Still there at the next grouping, it still waits.
+    runtime.regroup();
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    // Once the reader has moved on to the later exchange, it folds where
+    // they are not looking.
+    runtime.scroll_memory.save_window(None, &["p2", "a2"]);
+    runtime.regroup();
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+    assert!(!runtime.fold_open(runtime.turns[0].fold.as_ref().unwrap()));
+}
+
+#[test]
+fn a_fold_closes_at_once_where_the_reader_reads_only_what_stays() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Running, false);
+    // The answer and what follows stay in view through the fold.
+    runtime.scroll_memory.save_window(None, &["a1", "p2", "a2"]);
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Succeeded, false);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+}
+
+#[test]
+fn a_message_leaves_open_the_work_the_reader_has_in_view() {
+    // The reader sent it, or one they queued was taken up, or it came from
+    // another client.
+    let (mut runtime, handle) = prepared_runtime_for_test(&exchange());
+    runtime.scroll_memory.save_window(None, &["c3", "a1"]);
+    publishes(&mut runtime, &handle, &followed(), false);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    // It folds once what followed has carried it out of view.
+    runtime.scroll_memory.save_window(None, &["p2", "a2"]);
+    runtime.regroup();
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+}
+
+#[test]
+fn an_exchange_in_view_stays_folded_when_its_helper_is_sent_back_to_work() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&helped());
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Succeeded, false);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+    // Opening beneath the prompt they see would push the answer away.
+    runtime
+        .scroll_memory
+        .save_window(None, &["p1", "a1", "p2", "a2"]);
+    helper_stands(&mut runtime, &handle, chat::ToolStatus::Running, false);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+    // Out of view, it opens, and shows how the helper stands on the way back.
+    runtime.scroll_memory.save_window(None, &["p2", "a2"]);
+    runtime.regroup();
+    assert!(rows(&runtime).contains(&"helper".to_owned()));
+}
+
+#[test]
+fn work_first_loaded_as_the_reader_scrolls_back_loads_folded() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&[]);
+    runtime.scroll_memory.save_window(None, &["n1", "c1"]);
+    publishes(&mut runtime, &handle, &followed(), false);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2", "a2"]);
+}
+
+/// The exchanges of [`long`], each taller than a page once open.
+const EXCHANGES: usize = 12;
+
+/// A long conversation whose every exchange has narration, a helper, two
+/// groups of work and an answer of several paragraphs. The IDs of the
+/// exchange `n` end in `-n`.
+fn long() -> Vec<chat::Item> {
+    (0..EXCHANGES).flat_map(long_exchange).collect()
+}
+
+fn long_exchange(n: usize) -> Vec<chat::Item> {
+    let start = n as u64 * 100_000;
+    let mut items = vec![
+        asked(
+            &format!("p-{n}"),
+            &format!("Please make change {n}."),
+            start,
+        ),
+        narrates(
+            &format!("n1-{n}"),
+            "Looking at how the test schedules its timers.",
+            start + 1_000,
+        ),
+        launch(
+            &format!("helper-{n}"),
+            chat::ToolStatus::Succeeded,
+            start + 2_000,
+        ),
+    ];
+    // Each group stays short of what a strip hides behind "earlier steps".
+    for step in 0..6 {
+        items.push(narrates(
+            &format!("n2.{step}-{n}"),
+            "The timer races the reader; retrying with a barrier between them.",
+            start + 10_000 + step * 2_000,
+        ));
+        items.push(command(
+            &format!("c{step}-{n}"),
+            chat::ToolStatus::Succeeded,
+            start + 11_000 + step * 2_000,
+        ));
+    }
+    items.push(says(
+        &format!("a-{n}"),
+        &(0..12)
+            .map(|at| format!("Paragraph {at} of what change {n} did, and why it holds."))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        start + 60_000,
+    ));
+    items
+}
+
+/// A reader's place in [`long`], as laid out and drawn.
+struct Reader {
+    pane: super::frame_cost::Pane,
+}
+
+type Places = Vec<(String, f32, f32)>;
+
+impl Reader {
+    fn at_the_end() -> Self {
+        let mut reader = Self {
+            pane: super::frame_cost::Pane::new(long()),
+        };
+        reader.lists(chat::ToolStatus::Succeeded);
+        reader
+    }
+
+    /// Scrolls until the row of `id` starts in the upper half of the view.
+    fn scrolled_to(id: &str) -> Self {
+        let mut reader = Self::at_the_end();
+        for _ in 0..400 {
+            if reader
+                .places()
+                .iter()
+                .any(|(row, y, _)| row == id && (0.0..500.0).contains(y))
+            {
+                return reader;
+            }
+            reader.pane.wheel(60.0);
+        }
+        panic!("{id} never came into view: {:?}", reader.places());
+    }
+
+    /// Has the newest finished exchange's helper stand at `status`.
+    fn lists(&mut self, status: chat::ToolStatus) {
+        self.pane.metadata.subagents =
+            vec![helper(&format!("helper-{}", EXCHANGES - 1), status, false)];
+        self.publishes();
+    }
+
+    fn publishes(&mut self) {
+        self.pane.publish();
+        self.pane.settle_geometry();
+        for _ in 0..3 {
+            self.pane.frame();
+        }
+    }
+
+    fn places(&self) -> Places {
+        self.pane.runtime.scroll_memory.places(None)
+    }
+
+    fn folded(&self, n: usize) -> bool {
+        let id = format!("p-{n}");
+        let turns = &self.pane.runtime.turns;
+        turns
+            .iter()
+            .find(|turn| turn.key == id)
+            .unwrap_or_else(|| panic!("{id} is loaded"))
+            .fold
+            .is_some()
+    }
+
+    /// Has the agent's helper finish and go back to work, and a message the
+    /// reader did not send just now start a turn that works, narrates,
+    /// answers and ends. Calls `check` with what was in view before each and
+    /// what is after.
+    fn lives_on(&mut self, mut check: impl FnMut(&str, &Places, &Places)) {
+        let mut step = |reader: &mut Self, what: &str, change: &mut dyn FnMut(&mut Self)| {
+            let before = reader.places();
+            change(reader);
+            check(what, &before, &reader.places());
+        };
+        let next = long_exchange(EXCHANGES);
+        step(self, "its helper goes back to work", &mut |reader| {
+            reader.lists(chat::ToolStatus::Running);
+        });
+        step(self, "a message begins a turn", &mut |reader| {
+            reader.pane.items.push(next[0].clone());
+            reader.pane.metadata.busy = true;
+            reader.pane.metadata.turn_generation += 1;
+            reader.publishes();
+        });
+        for item in &next[1..] {
+            step(self, &format!("{} arrives", item.id), &mut |reader| {
+                reader.pane.items.push(item.clone());
+                reader.publishes();
+            });
+        }
+        step(self, "the helper finishes", &mut |reader| {
+            reader.lists(chat::ToolStatus::Succeeded);
+        });
+        step(self, "the turn ends", &mut |reader| {
+            reader.pane.metadata.busy = false;
+            reader.publishes();
+        });
+        step(self, "a second message begins a turn", &mut |reader| {
+            reader
+                .pane
+                .items
+                .extend(long_exchange(EXCHANGES + 1).drain(..2));
+            reader.pane.metadata.busy = true;
+            reader.pane.metadata.turn_generation += 1;
+            reader.publishes();
+        });
+    }
+}
+
+#[test]
+fn nothing_a_reader_scrolled_back_to_moves_as_the_conversation_goes_on() {
+    let newest = EXCHANGES - 1;
+    let earlier = newest - 3;
+    for place in [
+        // Work of the newest exchange, still open, which the message folds.
+        format!("c2-{newest}"),
+        // Its answer, below that work.
+        format!("a-{newest}"),
+        // An earlier exchange, folded.
+        format!("p-{earlier}"),
+        format!("a-{earlier}"),
+    ] {
+        let mut reader = Reader::scrolled_to(&place);
+        assert!(reader.folded(earlier));
+        assert!(!reader.folded(newest));
+        reader.lives_on(|what, before, after| {
+            assert!(before.len() > 1, "{place}: something is in view");
+            for (id, y, _) in before {
+                let now = after.iter().find(|(row, ..)| row == id);
+                assert!(
+                    now.is_some_and(|(_, now, _)| (now - y).abs() <= 1.0),
+                    "at {place}, when {what}, {id} was at {y} and is now {now:?}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn work_a_reader_at_the_end_has_in_view_leaves_only_past_the_top() {
+    let newest = EXCHANGES - 1;
+    let mut reader = Reader::at_the_end();
+    assert!(!reader.folded(newest));
+    let finished = |places: &Places| -> Places {
+        places
+            .iter()
+            .filter(|(id, ..)| id.ends_with(&format!("-{newest}")))
+            .cloned()
+            .collect()
+    };
+    reader.lives_on(|what, before, after| {
+        let (before, after) = (finished(before), finished(after));
+        // What follows carries the exchange up as one, and nothing in it
+        // goes from the view but over its top.
+        let shift = after.last().map(|(id, now, _)| {
+            let (_, was, _) = before.iter().find(|(row, ..)| row == id).unwrap();
+            now - was
+        });
+        for (id, y, height) in &before {
+            let now = after.iter().find(|(row, ..)| row == id);
+            match (now, shift) {
+                (Some((_, now, _)), Some(shift)) => assert!(
+                    (now - y - shift).abs() <= 1.0,
+                    "when {what}, {id} went from {y} to {now}, and the rest by {shift}"
+                ),
+                (None, Some(shift)) => assert!(
+                    y + height + shift <= 1.0,
+                    "when {what}, {id} left the view from {y}, the rest moving by {shift}"
+                ),
+                _ => {}
+            }
+        }
+    });
+    // Carried out of view, it has folded.
+    assert!(finished(&reader.places()).is_empty());
+    assert!(reader.folded(newest));
 }

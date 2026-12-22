@@ -43,6 +43,7 @@ fn show_images_stored(
                     sha256: format!("{index:064x}"),
                     extension: "png".into(),
                 }),
+                steered: false,
             };
             let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![index, 0, 0, 255]);
             let item = Arc::new(chat::Item {
