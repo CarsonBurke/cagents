@@ -20,7 +20,8 @@ Further capabilities are optional, and a computer lists those it serves in
 its [features](#features). On computers with `conversation_details`, a client
 can also read saved command and tool output, reported file diffs and stored
 images, and send an image with a message; with `multiple_images`, several
-images with one message.
+images with one message. With `terminal_history`, it can read what a terminal
+agent printed above its screen.
 
 ## Connecting
 
@@ -243,6 +244,7 @@ Decide by features, never by comparing `server_version`.
 | `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
+| `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -321,6 +323,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.unwatch` | `session` | Stops following it. |
 | `terminal.watch` | `session` | Follows a listed terminal agent's live screen. Starting a watch replaces the previous terminal watch on this connection. |
 | `terminal.unwatch` | `session` | Stops following that terminal if it is the current watch. |
+| `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
 | `conversation.load_earlier` | `session` | Extends the window to older items. |
@@ -854,8 +857,40 @@ shell text during that transition.
 `terminal_ended` means the terminal can no longer be followed. Show its
 `message` alongside the last received screen. If the provider leaves the
 terminal, the watch can end before the daemon observes an exit status.
-The API offers no terminal input, resizing or scrollback operations.
-Conversation commands still apply only to watched native chats.
+The API offers no terminal input or resizing. Conversation commands still apply
+only to watched native chats.
+
+#### What is above the screen
+
+On a computer with the `terminal_history` feature, `earlier` on a
+`terminal_screen` says that the terminal keeps rows above it. A program that
+draws the whole screen itself, as an editor does, keeps none.
+
+`terminal.history` answers with a `history`: its `columns`, its `lines` as a
+screen's and, while there are more above them, `above`. The first request,
+without `above`, reads the newest rows, the screen's own included and up to a
+screen more. To read on, send the `above` of the page on top: the answer has the
+rows directly above that page, some 200 of them. Treat `above` as opaque. A row
+longer than 2 KiB is cut there, without saying so. Reading moves neither the
+live screens nor any window on the computer.
+
+The rows are a copy from when they were read, so show them in place of the live
+screen, which still changes, rather than above it, with a way back to it. An
+`above` stays good while output arrives, and on a later watch or connection,
+so what was read can stay on the phone while it is locked or offline. The
+terminal has to be watched, and its first screen received, before a request.
+When a page can't be read, it fails with `unavailable` and the `message` says
+why; the same request can be sent again. It fails with `not_found` once the rows
+it names are gone, because the output was cleared, the terminal dropped them as
+its oldest or its width changed: start again without `above`. The same goes for
+rows that moved by more than some 4,000 while a full terminal dropped its
+oldest.
+
+```json
+{"type":"request","id":67,"op":"terminal.history","params":{"session":"0b5f…"}}
+{"type":"ok","id":67,"history":{"columns":80,"lines":["Running tests","  3 passed"],"above":"412-80-8-9f86d081884c7d65"}}
+{"type":"request","id":68,"op":"terminal.history","params":{"session":"0b5f…","above":"412-80-8-9f86d081884c7d65"}}
+```
 
 ### Starting work
 

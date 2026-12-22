@@ -16,7 +16,8 @@ What it does:
 - **Channels.** A channel's sessions as tabs, in the computer's order, as
   the desktop shows them, opening on the one that needs you. A chat tab is
   its conversation; a terminal agent's tab shows its screen as it changes,
-  read-only.
+  read-only. **Earlier output**, at the top of that screen, reads up through
+  what it printed before, and **Latest** goes back.
 - **Attention.** What waits for your answer, then runs that failed, then
   those that finished. A request whose line says all of it is answered on its
   card, such as Allow once or Deny for a short command. The rest open over
