@@ -544,7 +544,7 @@ jobs:
           path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-dist', runner.temp) || format('{0}/dist/', env.CAGENTS_WORK_ROOT) }}
           if-no-files-found: error
           compression-level: 0
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Keep Linux Cargo build timings
         if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && env.CAGENTS_WORK_ROOT != ''
         continue-on-error: true
@@ -837,7 +837,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Keep Apple Silicon Cargo build timings
         if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
         continue-on-error: true
@@ -1009,7 +1009,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Keep Apple Silicon Cargo build timings
         if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
         continue-on-error: true

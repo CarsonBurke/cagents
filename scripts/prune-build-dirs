@@ -40,6 +40,19 @@ are renamed aside, put back if a rustc locked or wrote to them meanwhile,
 and removed. Rustc remakes what a later build needs, at the cost of that
 crate's next compile being a full one.
 
+With --units, so do its compiled units, as an offload slot's lease bounds
+those: Cargo never removes a unit either, so each revision, feature set and
+toolchain adds more. A unit goes once no build has read or written any of it
+for --unit-days, or --unit-workspace-hours for a crate of the workspace, whose
+next build mostly compiles it again anyway. Both count back from the latest
+any unit in that build directory was used, and a stretch in which none was
+counts as six hours at most: after a week in which nothing was built, what
+the last builds used stays, also once the first of several lanes builds
+again. Units move
+aside in batches, each under its profile's build locks and only if still
+unused then, what makes Cargo build one again first; they are removed after.
+`--units report` only says what would go, with --apply too.
+
 A native-evidence task as a whole, beside its builds, holds a fixture, its
 seed, logs and older layouts' installations and attempts, often gigabytes,
 and the remote route keeps three checkouts of the repository for it, in its
@@ -102,7 +115,8 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
-from cargo_build_layout import PROFILE_LOCKS, cargo_output_root, prunable_incremental_directories
+from cargo_build_layout import (PROFILE_LOCKS, CargoDirectories, cargo_output_root, dated_outputs, last_use,
+                                prunable_incremental_directories)
 
 
 def account_home() -> Path:
@@ -120,6 +134,14 @@ def account_home() -> Path:
 HOMES = list(dict.fromkeys((account_home(), Path.home())))
 MIRROR = Path("/var/tmp/cargo-build")
 MANAGED_LOG_BYTES = 1 << 20
+# Beside a build directory's profiles, where units go on their way out.
+UNITS_ASIDE = "units"
+# Units looked at again and moved aside each time their profile's locks are
+# taken, which bounds how long a build waits for them.
+UNIT_BATCH = 200
+# The most a stretch without any use of a build directory adds to the age of
+# the units in it.
+QUIET_SECONDS = 6 * 3600
 PRUNED = re.compile(r"^\.(?P<name>.+)\.cagents-pruned-(?P<pid>\d+)$")
 # What scripts/native-evidence names a task's builds, beside this marker.
 EVIDENCE_TARGET = re.compile(r"^target-(before|after)$")
@@ -587,6 +609,18 @@ def merge_back(aside: Path, path: Path) -> bool:
     return whole
 
 
+def in_use_since(uses: list[float], seconds: float) -> float:
+    """When the `seconds` of use before the latest of these uses began, a
+    stretch between two of them counting as QUIET_SECONDS at most; 0 when
+    they don't reach back that far."""
+    counted, uses = 0.0, sorted(uses, reverse=True)
+    for later, earlier in zip(uses, uses[1:]):
+        counted += min(later - earlier, QUIET_SECONDS)
+        if counted > seconds:
+            return later
+    return 0.0
+
+
 def rustc_holds(crate: Path) -> bool:
     """Whether a rustc compiles the crate whose incremental directory this
     is: it holds an flock(2) on its session's lock file meanwhile."""
@@ -873,6 +907,14 @@ def main() -> int:
     parser.add_argument("--incremental-grace-hours", type=nonnegative, default=1.0, metavar="HOURS",
                         help="keep incremental state written this recently beyond that budget too, "
                              "as a build may be reading or writing it (default %(default)s)")
+    parser.add_argument("--units", choices=("report", "remove"),
+                        help="also bound the compiled units each build directory in use keeps, "
+                             "or only report what that would remove (default: leave them)")
+    parser.add_argument("--unit-days", type=nonnegative, default=3.0, metavar="DAYS",
+                        help="with --units, units unused this long before the directory's "
+                             "latest use go, quiet stretches counting six hours at most (default 3)")
+    parser.add_argument("--unit-workspace-hours", type=nonnegative, default=48.0, metavar="HOURS",
+                        help="the same for units of the workspace's own crates (default 48)")
     parser.add_argument("--evidence-hours", type=nonnegative, default=12.0, metavar="HOURS",
                         help="remove native-evidence tasks' builds unwritten and unused "
                              "this long (default 12)")
@@ -990,7 +1032,7 @@ def main() -> int:
     orphan_cutoff = now - arguments.orphan_hours * 3600
     evidence_cutoff = now - arguments.evidence_hours * 3600
     task_cutoff = now - arguments.evidence_task_days * 86400
-    removed = kept = trimmed = reclaimed = 0
+    removed = kept = trimmed = units = reclaimed = 0
     freed = 0
     failed = complete = False
     def note(message):
@@ -1101,6 +1143,104 @@ def main() -> int:
             count, size = count + 1, size + bytes_
             print(f"removed {crate} ({bytes_ / 2**30:.1f} GiB, {reason})", flush=True)
             record(crate, bytes_, reason)
+        return count, size
+
+    def trim_units(build):
+        """Bounds the compiled units of a build directory that stays; see
+        --units in this file's description. Returns how many went and their
+        bytes, which is none when it only reports."""
+        for leftover in build.glob(f".{UNITS_ASIDE}.cagents-pruned-*") if arguments.apply and arguments.units == "remove" else ():
+            match = PRUNED.match(leftover.name)
+            if match and not alive(int(match["pid"])):
+                shutil.rmtree(leftover, ignore_errors=True)
+        try:
+            unkept = os.statvfs(build).f_flag & os.ST_NOATIME
+        except OSError:
+            return 0, 0
+        if unkept:
+            note(f"keep the units in {build}: its file system doesn't record when they are read")
+            return 0, 0
+        profiles, unreadable = CargoDirectories(build, build).debris_profiles()
+        for directory in unreadable:
+            print(f"keep the units in {directory}: it holds something this doesn't know", flush=True)
+        dated = []
+        for profile in profiles:
+            if deadline_passed():
+                return 0, 0
+            if not any((profile.build_directory / name).exists() for name in PROFILE_LOCKS):
+                note(f"keep the units in {profile.build_directory}: it has no build lock")
+                continue
+            dated.append((profile.build_directory, list(dated_outputs(profile))))
+        uses = [output.used for _, outputs in dated for output in outputs if output.unit is not None]
+        cutoff = in_use_since(uses, arguments.unit_days * 86400)
+        workspace_cutoff = in_use_since(uses, arguments.unit_workspace_hours * 3600)
+        count = size = 0
+        for profile, outputs in dated:
+            unused = [output for output in outputs if output.unused_since(cutoff, workspace_cutoff)]
+            if not unused:
+                continue
+            total = sum(sum(output.sizes) for output in outputs)
+            what = (f"units unused for {arguments.unit_days:g} days, or {arguments.unit_workspace_hours:g} hours "
+                    "for the workspace's crates")
+            if not arguments.apply or arguments.units == "report":
+                bytes_ = sum(sum(output.sizes) for output in unused)
+                print(f"would remove {len(unused)} of {len(outputs)} {what}, in {profile} "
+                      f"({bytes_ / 2**30:.1f} of {total / 2**30:.1f} GiB)", flush=True)
+                if not arguments.apply:
+                    count, size = count + len(unused), size + bytes_
+                continue
+            gone, bytes_ = move_units(build, profile, unused)
+            if gone:
+                print(f"removed {gone} of {len(outputs)} {what}, in {profile} "
+                      f"({bytes_ / 2**30:.1f} of {total / 2**30:.1f} GiB)", flush=True)
+                record(profile, bytes_, what)
+            count, size = count + gone, size + bytes_
+        return count, size
+
+    def move_units(build, profile, unused):
+        """Removes these outputs of a profile, in batches; stops when a build
+        holds its locks or the budget runs out."""
+        nonlocal failed
+        aside = build / f".{UNITS_ASIDE}.cagents-pruned-{os.getpid()}"
+        count = size = moved = 0
+        for start in range(0, len(unused), UNIT_BATCH):
+            locks = [lock for lock in (profile / name for name in PROFILE_LOCKS) if lock.exists()]
+            if deadline_passed() or not locks:
+                break
+            try:
+                aside.mkdir(exist_ok=True)
+                with held(locks) as free:
+                    if not free:
+                        note(f"keep the units in {profile}: a build holds its lock")
+                        break
+                    for output in unused[start:start + UNIT_BATCH]:
+                        now_used = last_use(output.parts)
+                        if now_used is None or now_used[0] > output.used:
+                            continue
+                        for index, (path, bytes_) in enumerate(zip(output.parts, output.sizes)):
+                            try:
+                                os.rename(path, aside / str(moved))
+                            except OSError as error:
+                                print(f"failed to remove {path}: {error}", file=sys.stderr, flush=True)
+                                failed = True
+                                if index == 0:
+                                    break
+                                continue
+                            moved += 1
+                            size += bytes_
+                            count += index == 0
+            except OSError as error:
+                print(f"failed to trim {profile}: {error}", file=sys.stderr, flush=True)
+                failed = True
+                break
+            finally:
+                try:
+                    if aside.exists():
+                        shutil.rmtree(aside)
+                except OSError as error:
+                    # Left for the next run, which this one's end makes free to.
+                    print(f"failed to remove {aside}: {error}", file=sys.stderr, flush=True)
+                    failed = True
         return count, size
 
     # The remote route's checkouts by task name, as the run starts; each is
@@ -1427,6 +1567,10 @@ def main() -> int:
                 count, size = trim_incremental(directory, cutoff)
                 trimmed += count
                 freed += size
+                if arguments.units:
+                    count, size = trim_units(directory)
+                    units += count
+                    freed += size
             continue
         size, locks = surveyed
         if not arguments.apply:
@@ -1503,7 +1647,8 @@ def main() -> int:
     verb = "removed" if arguments.apply else "would remove"
     print(f"{verb} {removed} build directories, {'reclaimed' if arguments.apply else 'would reclaim'} "
           f"{reclaimed} native-evidence tasks and {trimmed} crates' stale incremental "
-          f"state in the rest ({freed / 2**30:.1f} GiB); kept {kept} in use or recently written",
+          f"state{f' and {units} compiled units' if arguments.units else ''} in the rest "
+          f"({freed / 2**30:.1f} GiB); kept {kept} in use or recently written",
           flush=True)
     return int(failed) if complete else INCOMPLETE
 

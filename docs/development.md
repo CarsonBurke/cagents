@@ -66,7 +66,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
-| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`; none of it compiles Rust |
+| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
 | `install` | [Install your checkout](#installing-your-checkout) |
 | `package`, `package:smoke` | Build Linux packages; exercise package upgrades in a networkless root |
 | `release:build`, `release:verify` | [Build a release](releasing.md#building-a-release) from a tag; verify a bundle without publishing |
@@ -335,7 +335,8 @@ downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
 Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
-tests included, and `check` runs all three: what a change needs before review. A lane's test task, without arguments, does the
+tests included, and `check` runs all three. Before review a change needs the
+lanes it touches that [CI doesn't run](#rust-lanes-in-ci). A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
@@ -1055,7 +1056,8 @@ the single `cagents` crate is most of each.
 
 ### Watching main after merges
 
-GitHub's script checks do not compile Rust. On fw16,
+GitHub CI tests only [some lanes](#rust-lanes-in-ci), each pull request against
+the `main` of its last push. On fw16,
 `scripts/main-build-sentinel --repository /absolute/path/to/cagents` fetches main
 at most once every two minutes and checks its newest commit whenever it has
 moved. A passing tip vouches for the commits merged before it: for one of them
@@ -1405,8 +1407,13 @@ command in it builds in that slot, one at a time, taking its memory shares
 there as it builds. It is for a script that only builds or tests there, such as the
 development runner's three: a launch waits for a slot once rather than three
 times. Tests run in that slot too, as `test:lib --clippy`'s do before it
-checks the lane there. A Cargo command run from another checkout,
-or after the hold's lease has ended, leases a slot of its own. Anything slow
+checks the lane there. A Cargo command run from another
+checkout of the repository inside COMMAND builds in that slot as well, and so
+does a nested `exec --hold`: a second slot would leave the first idle while it
+waited. For another repository or remote build host the held slot cannot serve,
+so the gate refuses at once and says what to do; a build sent to this host with
+`CAGENTS_BUILD_REMOTE=local` needs no slot there and builds as usual. Once the hold's lease has ended, a
+Cargo command leases a slot of its own. Anything slow
 between its builds would keep the slot leased while it ran, so leave `--hold`
 off for such a script. A Cargo
 reached any other way inside COMMAND, by path, through `$CARGO`, `rustup run`
@@ -1458,6 +1465,14 @@ nothing has come from its caller for three minutes, as after a power cut.
 The gate of a native evidence build runs on the build host itself, and so
 leaves the line only once the connection to it closes. A build that already has
 its slot ends with its caller.
+
+A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
+gets in line an hour before it came, because one run tests several finished
+pull requests. It passes builds that have waited less than that when it comes,
+and none that has waited longer. A place it leaves is kept like any other, from
+when it was first taken. The gate tells such a lane by the
+train's own worktree and the lock the train holds, not by a setting. The build
+`--evidence` adds starts on the build host itself and waits its ordinary turn.
 
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
@@ -1519,11 +1534,12 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait.
+`queue_ms` counts only its own wait. `train` marks a merge train's.
 
-For a direct offloaded `build`, `check`, `clippy` or `test` lease,
-`holds.log` can also carry
-`phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
+For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
+`cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry
+`phases`. A hold's times are the sums over its commands, and its `status` is
+the last one's. `lanes` names the isolated graphs they built. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
 covers host preparation before the command, including the wait for a slot
 trim. `share_wait_ms` is memory admission after the lease and is independent
 of the own-slot wait in `leases.log`. `conditional_shares` counts extra shares
@@ -1559,6 +1575,15 @@ belonged to another worktree and had a distance of zero. `probe_fresh`
 confirms that Cargo completed through the compiler guard without compiling.
 `unit_store` counts the compiler units the [shared store](#compiled-units-shared-between-slots)
 served (`hit`), compiled (`miss`), then `kept` or `refused`, and the time spent on that.
+
+`compiles.jsonl` beside the slots records every compile of a second or more, in
+leases and holds alike: its slot, lane, package and mode, whether rustc or
+Clippy ran, its CPU time with its linker's, and why the shared store has no
+use for it. `source` is a digest of the command and the files it read, with the
+slot's own path taken out, so compiles that share it repeat one another
+unless a crate below them changed. `scripts/build-throughput` adds up
+the CPU time that was repeated in the same slot (`again_here_cpu_s`) and in
+another (`again_elsewhere_cpu_s`).
 
 A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
@@ -1879,6 +1904,8 @@ local build, removes them with `scripts/prune-build-dirs` in two ways:
 - **Btrfs metadata.** On Btrfs with no unallocated space left on the device, metadata cannot grow, and once its headroom runs out writes fail with ENOSPC however much `df` reports free. The guard reads that headroom from `/sys/fs/btrfs` and treats less than three times `CAGENTS_BUILD_METADATA_FLOOR_GIB` (default 1) as running low and less than the floor itself as below it, as it does for free space, except that a pruned build directory may not give enough metadata back: after reclaiming it refuses with advice to remove worktrees or have the host owner run a filtered balance such as `btrfs balance start -dusage=10`. A file system that can still allocate metadata chunks, or whose counters it cannot read, is not limited. `0` disables this check alone.
 
 A build directory something still writes to, such as the main build sentinel's, is never idle as a whole, so the pruner bounds the incremental compilation state inside it as an offload slot's lease does. Rustc keeps a directory per crate, profile, feature set and dependency graph, and never removes one left behind when those change; the sentinel's, whose lanes give most crates new ones at nearly every `main` commit, grew by about 100 GiB a day to over 400 GiB. A crate's state goes once no build has compiled it within the same idle time, or, once none has for an hour (`--incremental-grace-hours`), when the crates compiled more recently fill 20 GiB (`--incremental-gib`). Each crate is checked and moved aside under Cargo's locks on its profile, so a build there waits for that rather than finding part of it gone, and state a rustc holds stays. A later build that needs what went compiles that crate in full. The guard keeps its own build's directory out of the run it starts, so the main build sentinel, which builds nearly all the time, also runs the pruner on its checkout and that checkout's mirrored build directory hourly, after a tick's builds and before the next can start, at idle priority within ten minutes and under a lock of its own, so the host's runs that builds wait for are not held up; its output is in `build-trim.log` in the sentinel's state directory. A profile no build has locked yet is left alone.
+
+With `--units remove`, the pruner also bounds the compiled units such a directory keeps. Cargo never removes one, so the sentinel's lanes, which compile every `main` commit, left it growing towards a terabyte. It dates units as [a slot's lease](#building-on-another-host) does: one goes once no build has read or written any of it for 3 days (`--unit-days`), or 48 hours for the workspace's own crates (`--unit-workspace-hours`). Both count back from the latest use of any unit in the directory, and a stretch in which none was used counts as six hours at most, so after a week without builds the last ones' units stay, also when only some lanes have run again. They move aside 200 at a time under Cargo's locks on their profile, each only if still unused then, and are removed after. `--units report` says what would go, even with `--apply`. The sentinel's hourly run uses `BUILD_TRIM_UNITS` in `scripts/main-build-sentinel`, which only reports for now. Native evidence and release prebuilds build in directories of their own.
 
 The pruner searches the repository's main checkout first, then the mirrored `/var/tmp/cargo-build`, then `~/.cache`, `~/.local/state` and `/var/tmp`, six levels deep. `CAGENTS_BUILD_PRUNE_ROOTS` replaces the last three. `~` is the account's home from the password database, because a test fixture's builds run under a private `HOME` that holds none of the account's build output, and a search of only that would find nothing yet count as a complete run. When `HOME` differs, its `~/.cache` and `~/.local/state` are searched as well, for a user who keeps builds under a `HOME` of their own. `~/.local/share` and the offload slots are never touched under either: their leases bound them, as [described above](#building-on-another-host), and before each of the guard's background runs and its run below the floor, `scripts/cargo-offload --trim-slots` beside it bounds the slots under the account's `~/.cache/cagents-offload` (`CAGENTS_BUILD_OFFLOAD_SLOTS`; empty for none) that no lease holds, under their leases' locks, as a lease would. A background run's account of it is in `/var/tmp/cagents-prune-build-dirs-UID.slots.log`. Below the floor the build waits for that trim and its removals beside the pruner, within the same budget. A `CAGENTS_BUILD_PRUNE` command replaces both. It skips a checkout's committed directories, which hold only sources.
 
@@ -2566,6 +2593,42 @@ held build lease: it refuses inherited admission. The ordinary `cargo-gate test`
 commands above remain useful
 for integration targets, broader suites and explicit ignored-test workflows.
 
+#### Rust lanes in CI
+
+`.github/workflows/rust.yml` builds, lints and tests the `cli` and `editor`
+lanes on GitHub's hosted runners, taking no build slot on fw16. The `host`,
+`ui`, `dictate` and `cef` lanes, native evidence and every measurement still
+need fw16.
+
+A pull request runs the covered lanes its merge result changes something in, by
+the rule `scripts/land-pr` uses, or both when it changes the workflow itself.
+Each lane is one job and one check, `Rust cli` or `Rust editor`, that runs what
+`mise run test:LANE` runs, so it also fails on a warning from the workspace's
+crates. A lane the change can't affect builds nothing: its job passes seconds
+after it starts, and its log says `needed=false`. A newer push cancels the older
+run. `scripts/land-pr` also waits for a run that has listed no check yet, as one
+does while the run it supersedes is ending.
+
+A failed job's summary names the compiler errors and failed tests. Its
+`rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
+`verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
+read-only token, no secrets and no cache. At most five jobs of a lane run at
+once over all pull requests and the rest queue, since releases, Pages and the
+script contracts share the same runners.
+
+To test a commit that isn't a pull request, such as a merge train's union, push
+it to a branch under `merge-train/` and name it when starting the workflow:
+
+```sh
+gh workflow run rust.yml -R CarsonBurke/cagents --ref merge-train/NAME -f lanes=cli,editor -f sha=SHA
+```
+
+The run is refused unless that branch is at exactly SHA, and the branch must
+contain the workflow. The job of a lane you didn't name passes without running
+anything, so take each lane's result from its own `verdict.json`.
+
+#### Script contracts
+
 GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts`. Every job checks out the event's own commit: a pull
 request's merge result, which is also where GitHub reads the workflow from, so
@@ -2582,7 +2645,7 @@ job passed.
 A pull request whose change is only Rust sources (`.rs` files under `src/`,
 `crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
 `tests/fixtures/`, runs only the suites that test or read one of them;
-formatting and the protocol checks always run. Nothing here compiles Rust or
+formatting and the protocol checks always run. No suite compiles Rust or
 renders documentation, so most suites cannot be affected by such a change. A
 suite reads one of these files when it is among the suite's `sources`, or
 matches one of its `reads` globs, which scanning suites such as the
@@ -2715,7 +2778,7 @@ protocols live updates start from is a separate decision, recorded in
 such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
 `src/agent_execution/bundled.rs`, and fails unless the current file's SHA-256
 is its last entry; the message names the hash to append. A Rust test checks
-the same, but CI compiles no Rust, so CI runs this instead.
+the same, but this answers in seconds and runs on every pull request.
 
 The four named-tree reconciliation contracts share their cases between the root
 UI target and a focused workspace package. For edits confined to vendored
@@ -3075,8 +3138,9 @@ scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/trai
 `scripts/merge-train` merges each one's pushed head, or a local branch's, in
 the order given onto the current `origin/main`, checks the union out in
 `.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
-the changes reach. The build host may still run them one after another, in the
-slot that already holds this checkout's output. It works out the lanes as
+the changes reach. They go ahead of other builds that wait for a slot, up to
+[a limit](#building-on-another-host). The build host may still run them one after
+another, in the slot that already holds this checkout's output. It works out the lanes as
 `scripts/land-pr` does. The union is never pushed. A change that conflicts is
 left out, naming the files and which of the others edit them, and the rest go
 on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
@@ -3147,7 +3211,9 @@ the branch has uncommitted changes or a merge in progress, any worktree is
 rebasing the branch, or another landing of the same PR is running. It waits
 for CI on the head through `scripts/gh-pr-status`, reading again only when the
 shared cache can refresh, about every two minutes, or later when `retry_at`
-says so. Unknown or missing checks count as not passed. A stale or failed read
+says so. Unknown or missing checks count as not passed. Once every listed check
+has passed it also reads the head's workflow runs, and waits for any that has
+not finished: one that has started no job yet lists no check. A stale or failed read
 decides nothing, even about the same head, because checks can be rerun on it;
 the script waits for a read that succeeds. A read from before the head was
 known, or one that has not yet caught up with the script's own push, cannot

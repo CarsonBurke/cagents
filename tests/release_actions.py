@@ -196,7 +196,7 @@ class ReleaseWorkflow(unittest.TestCase):
                           " || format('{0}/macos-dist', runner.temp) }}", upload)
             self.assertIn("overwrite: true", upload)
             self.assertIn("retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
-                          " && 7 || 1 }}", upload)
+                          " && 3 || 1 }}", upload)
             for skipped_step in (
                 "Take the Apple Silicon ui shard",
                 "Take the Apple Silicon core shard",

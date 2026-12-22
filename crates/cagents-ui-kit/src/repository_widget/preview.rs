@@ -242,6 +242,9 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
             Self::on_link_click,
         )
     }
+    fn task(&self, settings: markdown::Settings, done: bool) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::task(settings, done)
+    }
     fn code_block(
         &self,
         settings: markdown::Settings,

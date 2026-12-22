@@ -41,10 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -69,7 +66,6 @@ import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlin.time.TimeSource
-import kotlinx.coroutines.flow.filterNotNull
 
 /**
  * What needs the person: requests waiting on them first, then failures,
@@ -87,38 +83,24 @@ fun AttentionScreen(
     val inbox = shown.inbox
     val now = rememberNow()
     val answering by vm.answering.collectAsStateWithLifecycle()
-    // The session whose request is open over the list, to answer it here,
-    // with the computer it is on: another's session means nothing here.
-    val settings by vm.settings.collectAsStateWithLifecycle()
-    val computer = remember(settings) { settings.computerId }
-    var decidingOn by rememberSaveable { mutableStateOf<Pair<String, String>?>(null) }
-    val deciding = decidingOn?.takeIf { it.first == computer }?.second
-    // A conversation opened beside the list since, as from a notification,
-    // is what the person wants now.
-    var beside by rememberSaveable { mutableStateOf(selected) }
-    LaunchedEffect(selected) {
-        if (selected != null && selected != beside) decidingOn = null
-        beside = selected
-    }
-    // Also when the one a notification asks for is beside the list already.
-    LaunchedEffect(vm) { vm.requestedConversation.filterNotNull().collect { decidingOn = null } }
+    val deciding by vm.deciding.collectAsStateWithLifecycle()
     DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
         // Showing, the news in it is seen, and so is news that arrives while
         // it shows; but not while a conversation opened from it holds the
         // person's eye beside it, as on a tablet.
         LaunchedEffect(inbox, selected, remote.loaded) { if (selected == null) vm.attentionSeen() }
-        val acts = remember(vm, onOpen, computer) {
-            CardActs(onOpen, onDecide = { decidingOn = computer to it }, onAnswer = vm::answer, onClear = { vm.clear(listOf(it)) })
+        val acts = remember(vm, onOpen) {
+            CardActs(onOpen, onDecide = vm::decide, onAnswer = vm::answer, onClear = { vm.clear(listOf(it)) })
         }
         deciding?.let { session ->
             // In the list's place while it shows: a decision made is a card gone.
             DecisionOverList(
                 vm, session, snackbar,
                 onOpen = {
-                    decidingOn = null
+                    vm.endDeciding()
                     onOpen(session)
                 },
-                onClose = { decidingOn = null },
+                onClose = vm::endDeciding,
             )
         }
         val channels = remember(remote.projects) {
@@ -354,7 +336,7 @@ private fun AttentionCard(
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (entry.answers.isNotEmpty()) {
-                    QuickAnswers(entry, title, live, answering, acts.onAnswer)
+                    QuickAnswers(entry.answers, entry.request?.token, title, live, answering) { acts.onAnswer(entry, it) }
                 } else if (target != null && session.surface == SessionSurface.Chat && entry.request != null) {
                     // What takes more than a tap, or more reading than fits here, opens over the list.
                     FilledTonalButton(
@@ -402,24 +384,32 @@ private fun AttentionCard(
 private fun decideLabel(ask: Ask): String = if (ask == Ask.Question) "Answer" else "Review"
 
 /**
- * The answers [entry]'s request takes in one tap, side by side where their
+ * The [answers] that [request], named by its token, takes in one tap, side by side where their
  * labels fit. None stands out as the one to give, and one given waits here
  * until the card goes.
  */
 @Composable
-private fun QuickAnswers(entry: AttentionEntry, title: String, live: Boolean, answering: String?, onAnswer: (AttentionEntry, QuickAnswer) -> Unit) {
+internal fun QuickAnswers(
+    answers: List<QuickAnswer>,
+    request: String?,
+    /** The agent it answers. */
+    title: String,
+    live: Boolean,
+    answering: String?,
+    onAnswer: (QuickAnswer) -> Unit,
+) {
     // Buttons that appear, or move, under a finger already on its way down
     // mustn't take that tap as an answer, whatever moved them: a card above
     // going, coming or growing, the connection's banner, or a scroll.
-    val place = remember(entry.request?.token) { SettledPlace() }
+    val place = remember(request) { SettledPlace() }
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp).onGloballyPositioned { place.at(it.positionInWindow()) },
     ) {
-        entry.answers.forEach { answer ->
+        answers.forEach { answer ->
             OutlinedButton(
-                onClick = { if (place.settled()) onAnswer(entry, answer) },
+                onClick = { if (place.settled()) onAnswer(answer) },
                 enabled = live && answering == null,
                 // Heard on its own, each says which agent it answers.
                 modifier = Modifier.heightIn(min = 48.dp).semantics {
