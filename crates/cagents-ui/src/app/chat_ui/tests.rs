@@ -9125,7 +9125,7 @@ fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_setti
             .expect("the move is said in the conversation")
             .summary();
         assert!(moved.starts_with("Continued on "), "{moved}");
-        assert!(moved.ends_with(" is out."), "{moved}");
+        assert!(moved.ends_with(" was out."), "{moved}");
     }
 }
 
@@ -28765,6 +28765,7 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             .recipe
             .environment
             .insert("CODEX_HOME".into(), "/removed-account".into());
+        account::routing::Hold::Preferred.record(&mut source.launch.recipe);
         app.install_chat_session(card, source.clone());
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
@@ -28855,6 +28856,13 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         )));
         let target = chat_runtime_attempt(&app, card);
         assert_ne!(app.chat_ui.attempt(card).unwrap().session.id, source.id);
+        assert_eq!(
+            account::routing::Hold::recorded(
+                &app.chat_ui.attempt(card).unwrap().session.launch.recipe
+            ),
+            Some(account::routing::Hold::Pinned),
+            "it stays on the account the person moved it to"
+        );
         assert_eq!(
             app.card_state(card).unwrap().kind,
             CardKind::Chat(source.clone())

@@ -2,14 +2,18 @@
 //! after it: the transcripts its subagents are resumed from, the output it
 //! saved from tools and the conversation's title.
 
-use super::{STAGED_PREFIX, Temporary, open_directory, prepare_copy, sweep};
+use super::{STAGED_PREFIX, Temporary, open_directory, open_transcript, prepare_copy, sweep};
 use crate::fs_safety::{self, FileRevision, ResolveError};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    io::{self, Read, Seek},
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+/// How much of two files is compared at a time.
+const COMPARED: u64 = 64 * 1024;
 
 /// Copies of those files beside their places on the alternate account, made
 /// while the conversation still runs. Dropping them unpublished removes them.
@@ -134,9 +138,10 @@ impl Sidecar {
             }
             self.copies.remove(&file);
             let place = self.destination.join(&file);
-            if is_current(&place, &metadata) {
+            if is_current(&place, &mut original, &metadata)? {
                 continue;
             }
+            original.rewind()?;
             let (temporary, _, mut copy) = prepare_copy(&place, false)?;
             // On Linux this shares the blocks where the file system can.
             io::copy(&mut original, &mut copy)?;
@@ -188,18 +193,65 @@ fn stay_behind(path: &Path, error: io::Error) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `place` holds the copy an earlier switch made of the file
-/// `original` describes, or one written since. A copy keeps the time its
-/// original was written, so `original` can be the older one where it was left
-/// here while its newer version stayed on the other account.
-fn is_current(place: &Path, original: &fs::Metadata) -> bool {
-    let Ok(kept) = fs::symlink_metadata(place) else {
-        return false;
+/// Whether `place` already holds what the alternate account needs of
+/// `original`. A copy keeps the time its original was written, so one of the
+/// same time and length is that copy. A newer file has to hold everything the
+/// original does: it is the older one where it was left here while its newer
+/// version stayed on the other account.
+fn is_current(place: &Path, original: &mut fs::File, metadata: &fs::Metadata) -> io::Result<bool> {
+    let Ok(mut kept) = open_transcript(place) else {
+        return Ok(false);
     };
-    let (Ok(written), Ok(source)) = (kept.modified(), original.modified()) else {
-        return false;
-    };
-    kept.is_file() && (written > source || (written == source && kept.len() == original.len()))
+    let entry = kept.metadata()?;
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    let (written, source) = (entry.modified()?, metadata.modified()?);
+    if written <= source {
+        return Ok(written == source && entry.len() == metadata.len());
+    }
+    // An account's files can also be newer because they were copied or
+    // restored there, and then not whole.
+    Ok(match compare(&mut kept, original)? {
+        Compared::Holds => true,
+        Compared::Lacks => false,
+        // Each account has something the other doesn't. What Claude wrote
+        // last stays, and the older file is still where it was.
+        Compared::Differs => {
+            tracing::warn!(path = %place.display(), "A file beside a moved conversation differs from the newer one already there, which stays");
+            true
+        }
+    })
+}
+
+/// What `kept` is to `original`.
+#[derive(Debug, PartialEq, Eq)]
+enum Compared {
+    /// All of it, or more.
+    Holds,
+    /// Only its beginning.
+    Lacks,
+    Differs,
+}
+
+fn compare(kept: &mut fs::File, original: &mut fs::File) -> io::Result<Compared> {
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    loop {
+        ours.clear();
+        theirs.clear();
+        kept.by_ref().take(COMPARED).read_to_end(&mut ours)?;
+        original.by_ref().take(COMPARED).read_to_end(&mut theirs)?;
+        let shared = ours.len().min(theirs.len());
+        if ours[..shared] != theirs[..shared] {
+            return Ok(Compared::Differs);
+        }
+        if ours.len() < theirs.len() {
+            return Ok(Compared::Lacks);
+        }
+        if theirs.len() < ours.len() || theirs.is_empty() {
+            return Ok(Compared::Holds);
+        }
+    }
 }
 
 /// The regular files beneath `directory`, relative to it.
@@ -430,6 +482,40 @@ mod tests {
         accounts.write(&accounts.destination, file, "one\ntwo\n");
         accounts.stage().publish().unwrap();
         assert_eq!(accounts.moved(), contents(&[(file, "one\ntwo\n")]));
+    }
+
+    /// A copy or a restored backup can be newer than the original and hold
+    /// less. It must not pass for one that was worked on since.
+    #[test]
+    fn a_newer_file_that_lacks_some_of_the_original_is_replaced() {
+        let accounts = Accounts::new();
+        let age = Duration::from_secs(3600);
+        let long = "line\n".repeat(40_000);
+        let cut = &long[..150_000];
+        let (part, empty) = ("subagents/agent-a1.jsonl", "tool-results/output.txt");
+        accounts.write_earlier(&accounts.transcript, part, &long, age);
+        accounts.write_earlier(&accounts.transcript, empty, "output", age);
+        accounts.write(&accounts.destination, part, cut);
+        accounts.write(&accounts.destination, empty, "");
+        accounts.stage().publish().unwrap();
+        assert_eq!(
+            accounts.moved(),
+            contents(&[(part, &long), (empty, "output")])
+        );
+    }
+
+    /// Both accounts went on with it. The move doesn't stop for that, and
+    /// loses neither.
+    #[test]
+    fn a_newer_file_that_differs_stays_and_the_other_is_kept() {
+        let accounts = Accounts::new();
+        let file = "subagents/agent-a1.jsonl";
+        let age = Duration::from_secs(3600);
+        let original = accounts.write_earlier(&accounts.transcript, file, "one\ntwo\n", age);
+        accounts.write(&accounts.destination, file, "one\nother\n");
+        accounts.stage().publish().unwrap();
+        assert_eq!(accounts.moved(), contents(&[(file, "one\nother\n")]));
+        assert_eq!(fs::read_to_string(original).unwrap(), "one\ntwo\n");
     }
 
     #[test]
