@@ -392,13 +392,7 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
                 next_line(&lines),
                 api::ServerLine::Ok {
                     id: 1,
-                    page: None,
-                    commands: None,
-                    session: None,
-                    start: None,
-                    worktree: None,
-                    channel: None,
-                    agent: None,
+                    reply: api::Reply::default()
                 }
             );
         } else {
@@ -485,13 +479,7 @@ fn a_slow_phone_gets_only_the_latest_queued_screen_before_the_end() {
         next_line(&lines),
         api::ServerLine::Ok {
             id: 1,
-            page: None,
-            commands: None,
-            session: None,
-            start: None,
-            worktree: None,
-            channel: None,
-            agent: None,
+            reply: api::Reply::default()
         }
     );
     assert_eq!(next_screen(&lines).lines, ["c"]);

@@ -532,13 +532,7 @@ impl Outbox {
     pub fn ok(&self, id: u64) {
         self.send(api::ServerLine::Ok {
             id,
-            page: None,
-            commands: None,
-            session: None,
-            start: None,
-            worktree: None,
-            channel: None,
-            agent: None,
+            reply: api::Reply::default(),
         });
     }
 
@@ -1159,7 +1153,10 @@ impl Bridge {
                 // soon as it does.
                 drop(slot);
                 match done {
-                    Ok(done) => outbox.send(done.reply(id)),
+                    Ok(done) => outbox.send(api::ServerLine::Ok {
+                        id,
+                        reply: done.reply(),
+                    }),
                     Err(error) => outbox.error(Some(id), error),
                 }
             })
