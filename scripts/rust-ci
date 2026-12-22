@@ -51,7 +51,7 @@ if SCRIPTS not in sys.path:
 sys.dont_write_bytecode = True
 import lane_manifest
 
-LANES = ("cli", "editor")
+LANES = ("cli", "editor"
 # A change to these changes how every lane runs here. land-pr's rule leaves
 # out .github, which no build reads.
 OWN_FILES = {".github/workflows/rust.yml"}
