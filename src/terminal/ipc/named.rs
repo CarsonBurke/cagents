@@ -1241,27 +1241,35 @@ mod tests {
         };
         let request = NamedEnvelope::new(319, 41, proof.clone(), feature, &asked).unwrap();
         assert_eq!(request.decode_payload::<ChatContinueOn>().unwrap(), asked);
-        let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
-        let mut record = |name: &str, envelope: NamedEnvelope| {
+        let bytes = |envelope: NamedEnvelope| {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            frames.insert(name.into(), hex(&bytes).into());
+            bytes
         };
-        record("request", request);
-        for (name, reply) in [
-            ("continued", ChatContinueOnReply::Continued),
-            ("moved", ChatContinueOnReply::Moved),
-            ("withdrawn", ChatContinueOnReply::Withdrawn),
-        ] {
+        // The recording holds the first answer. The others differ in the
+        // last byte, which names which it is.
+        let answers = [
+            ChatContinueOnReply::Continued,
+            ChatContinueOnReply::Moved,
+            ChatContinueOnReply::Withdrawn,
+        ]
+        .map(|reply| {
             let response = NamedEnvelope::new(319, 41, proof.clone(), feature, &reply).unwrap();
             assert_eq!(
                 response.decode_payload::<ChatContinueOnReply>().unwrap(),
                 reply
             );
-            record(name, response);
-        }
-        let current = serde_json::Value::Object(frames);
+            bytes(response)
+        });
+        assert_eq!(
+            answers.each_ref().map(|answer| *answer.last().unwrap()),
+            [0, 1, 2]
+        );
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "request": hex(&bytes(request)),
+            "response": hex(&answers[0]),
+        });
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
             let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
             std::fs::write(&path, &text).unwrap();
