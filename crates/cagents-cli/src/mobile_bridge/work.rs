@@ -289,6 +289,12 @@ impl Request {
                         "Couldn't read the computer's accounts; try again shortly.",
                     ));
                 }
+                // Images can be the whole message, which then only names them.
+                let (first, beside_images) = if images.is_empty() {
+                    (prompt, None)
+                } else {
+                    ("[Image]".into(), Some(prompt))
+                };
                 let mut submit = submission(
                     settings,
                     &accounts,
@@ -303,17 +309,12 @@ impl Request {
                         reasoning,
                         account,
                     },
-                    // Images can be the whole message, which then only names them.
-                    if images.is_empty() {
-                        prompt
-                    } else {
-                        "[Image]".into()
-                    },
+                    first,
                     idempotency_key,
                 )?;
-                if images.is_empty() {
+                let Some(prompt) = beside_images else {
                     return start(control, submit);
-                }
+                };
                 if !control.starts_with_images() {
                     return Err(not_allowed(
                         "This computer can't start an agent with images yet; restart its cagents daemon.",
