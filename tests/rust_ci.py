@@ -312,7 +312,7 @@ class Workflow(unittest.TestCase):
     def test_every_covered_lane_has_a_job(self):
         self.assertEqual(re.findall(r"^  (\w+):\n    name:", WORKFLOW, re.MULTILINE), ["lane"])
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n"
-                      f"        lane: [{', '.join(ci.LANES)}]\n    #", WORKFLOW)
+                      f"        lane: [{', '.join(ci.LANES)}]\n    steps:\n", WORKFLOW)
         self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
 
     def test_a_failed_step_fails_its_lane(self):
@@ -366,18 +366,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n", WORKFLOW)
         self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", WORKFLOW)
 
-    def test_a_lanes_jobs_share_five_places_and_only_queue_for_them(self):
-        group = WORKFLOW[WORKFLOW.index("    concurrency:\n      group: >-\n"):WORKFLOW.index("    steps:\n")]
-        self.assertTrue(group.endswith("      queue: max\n"), group)
-        self.assertNotIn("cancel-in-progress", group)
-        # A dispatched run, tried first, has a place of its own.
-        self.assertIn("        rust-${{ matrix.lane }}-${{\n"
-                      "        github.event_name == 'workflow_dispatch' && github.run_id ||\n"
-                      "        (endsWith(", group)
-        places = dict.fromkeys("0123456789", "e")
-        for digits, place in re.findall(r"\(((?:endsWith\(github\.run_number, '\d'\)(?: \|\| )?)+)\) && '(\w)'", group):
-            places.update(dict.fromkeys(re.findall(r"'(\d)'", digits), place))
-        self.assertEqual("".join(places.values()), "abcde" * 2)
+    def test_a_job_waits_only_for_a_runner(self):
+        # A group for the jobs would have them wait for one another first.
+        self.assertEqual(re.findall(r"^( *)concurrency:", WORKFLOW, re.MULTILINE), [""])
 
 
 if __name__ == "__main__":
