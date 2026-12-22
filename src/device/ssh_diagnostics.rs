@@ -61,9 +61,16 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     // makes, so its own last line says only that it ended. What made the
     // connection says why, just before.
     if line.contains("UNKNOWN port") {
-        let warns = |line: &str| line.starts_with("Warning:") || line.starts_with("**");
+        // Lines that only repeat that it ended, or that aren't about it.
+        const PASSED_OVER: &[&str] = &[
+            "stdio forwarding failed",
+            "kex_exchange_identification",
+            "ssh_exchange_identification",
+            "Warning:",
+            "**",
+        ];
         line = lines
-            .find(|line| *line != "stdio forwarding failed" && !warns(line))
+            .find(|line| !PASSED_OVER.iter().any(|start| line.starts_with(start)))
             .unwrap_or(line);
     }
     let reason = line.strip_prefix("ssh: ").unwrap_or(line);
@@ -113,6 +120,18 @@ mod tests {
             (
                 "tunnel: the computer is offline\nWarning: Permanently added 'studio' (ED25519) to the list of known hosts.\r\n",
                 "tunnel: the computer is offline",
+            ),
+            (
+                "channel 0: open failed: connect failed: Connection refused\r\nstdio forwarding failed\r\nkex_exchange_identification: Connection closed by remote host\r\n",
+                "channel 0: open failed: connect failed: Connection refused",
+            ),
+            (
+                "me@jump: Permission denied (publickey).\r\nkex_exchange_identification: Connection closed by remote host\r\n",
+                "me@jump: Permission denied (publickey)",
+            ),
+            (
+                "kex_exchange_identification: Connection closed by remote host\r\n",
+                "Connection closed by UNKNOWN port 65535",
             ),
             ("", "Connection closed by UNKNOWN port 65535"),
         ] {
