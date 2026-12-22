@@ -45,6 +45,15 @@ pub(super) fn is_git_progress(line: &str) -> bool {
     .any(|start| line.starts_with(start))
 }
 
+/// Whether `line` has no words, such as the frame a server draws around a
+/// message.
+pub(super) fn is_decoration(line: &str) -> bool {
+    !line
+        .strip_prefix("remote:")
+        .unwrap_or(line)
+        .contains(char::is_alphanumeric)
+}
+
 /// What Git closes with when the program it reached a remote through failed,
 /// after what that program printed.
 pub(super) const UNREADABLE_REMOTE: &str = "fatal: Could not read from remote repository.";
@@ -52,19 +61,17 @@ pub(super) const UNREADABLE_REMOTE: &str = "fatal: Could not read from remote re
 /// Whether Git printed `line` to close with after the reason it gave, or that
 /// the program it ran gave: that it failed, or advice for a terminal.
 pub(super) fn is_git_epilogue(line: &str) -> bool {
-    line == "."
-        || [
-            UNREADABLE_REMOTE,
-            "Please make sure you have the correct access rights",
-            "and the repository exists.",
-            "error: failed to push some refs to ",
-            // What `git submodule foreach` says of the command it ran, before a
-            // line with only the full stop.
-            "fatal: run_command returned non-zero status",
-            "hint:",
-        ]
-        .iter()
-        .any(|start| line.starts_with(start))
+    [
+        UNREADABLE_REMOTE,
+        "Please make sure you have the correct access rights",
+        "and the repository exists.",
+        "error: failed to push some refs to ",
+        // What `git submodule foreach` says of the command it ran.
+        "fatal: run_command returned non-zero status",
+        "hint:",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
 }
 
 pub(super) fn bounded(line: String, limit: usize) -> String {

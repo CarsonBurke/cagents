@@ -745,7 +745,10 @@ impl ProcessFailure {
                 first = last;
                 break;
             }
-            if output::is_git_progress(&line) || output::is_git_epilogue(&line) {
+            if output::is_git_progress(&line)
+                || output::is_git_epilogue(&line)
+                || output::is_decoration(&line)
+            {
                 bare.get_or_insert(line);
             } else if line.starts_with("fatal:") || line.starts_with("error:") {
                 first = Some(line);
@@ -1385,6 +1388,13 @@ mod tests {
             )
             .reported_detail(),
             "git@example.invalid: Permission denied (publickey)."
+        );
+        assert_eq!(
+            ssh("remote: \nremote: ========\nremote: \n\
+                 remote: ERROR: The project could not be found.\n\
+                 remote: \nremote: ========\nremote: \n")
+            .reported_detail(),
+            "remote: ERROR: The project could not be found."
         );
         assert_eq!(
             ssh("fatal: '/w/n' does not appear to be a git repository\n").reported_detail(),
