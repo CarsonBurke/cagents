@@ -458,15 +458,15 @@ wrap_life_span_handler! {
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _popup_id: ::std::os::raw::c_int,
+            popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
-            _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            popup_features: Option<&PopupFeatures>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
@@ -474,14 +474,23 @@ wrap_life_span_handler! {
                 return 1;
             }
             let url = text(target_url).filter(|url| !url.is_empty());
+            // The person's page has its window, in a pane the UI then shows.
+            if !self.pane.1 {
+                let (Some(window), Some(client), Some(settings)) = (window_info, client, settings)
+                else {
+                    return 1;
+                };
+                let is_window = popup_features.is_some_and(|features| features.is_popup != 0);
+                *client = host::popup_opening(self.pane.0, popup_id, url, is_window, window, settings);
+                return i32::from(client.is_none());
+            }
             // An agent's page opens no window it couldn't navigate to. A
             // popup opens a whole page, of the opener's origin if a blob,
             // and a file only from a file.
             let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
-            let refused = self.pane.1
-                && !url
-                    .as_deref()
-                    .is_none_or(|url| agent::popup_allowed(url, opener.as_deref()));
+            let refused = !url
+                .as_deref()
+                .is_none_or(|url| agent::popup_allowed(url, opener.as_deref()));
             if refused {
                 eprintln!("cagents-browser: refused a popup from an agent's page");
                 if user_gesture != 0 {
@@ -489,10 +498,18 @@ wrap_life_span_handler! {
                     host::send(Event::Refused { pane: self.pane.0, scheme, popup: true }, Vec::new());
                 }
             } else {
-                host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
+                host::send(Event::Popup { pane: self.pane.0, url, opened: None }, Vec::new());
             }
-            // The UI decides where a new window opens.
+            // The daemon decides where an agent's new window opens.
             1
+        }
+
+        fn on_before_popup_aborted(
+            &self,
+            _browser: Option<&mut Browser>,
+            popup_id: ::std::os::raw::c_int,
+        ) {
+            host::popup_aborted(self.pane.0, popup_id);
         }
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {

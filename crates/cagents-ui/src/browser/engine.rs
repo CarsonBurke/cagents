@@ -20,6 +20,9 @@ pub(crate) struct Registration {
     pub restore: BrowserRestoreState,
     pub visible: bool,
     pub subsurface_factory: Option<Arc<dyn WaylandSubsurfaceFactory>>,
+    /// The window a page opened that this card shows, rather than opening its
+    /// address afresh.
+    pub window: Option<super::PageWindow>,
     /// Held by the engine for as long as this card owns any engine or Wayland
     /// resource. Nothing is ever sent on it: `BrowserHandle::shutdown` waits
     /// for the paired receiver to disconnect, which is what replaces joining a
