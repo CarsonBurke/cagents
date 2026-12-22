@@ -730,7 +730,7 @@ impl Connection {
                     self.outbox.send(api::ServerLine::Ok {
                         id,
                         reply: api::Reply {
-                            page: Some(page),
+                            page: Some(Box::new(page)),
                             ..api::Reply::default()
                         },
                     })

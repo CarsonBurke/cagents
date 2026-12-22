@@ -174,6 +174,17 @@ pub enum Call {
     WatchTerminal { session: String },
     #[serde(rename = "terminal.unwatch")]
     UnwatchTerminal { session: String },
+    /// Read what the watched terminal agent printed above its screen: answered
+    /// with the reply's `history`. Without `above` it is the newest rows, the
+    /// screen's included; with a [`TerminalHistory::above`], the rows above
+    /// that page. The screen this connection watches and the computer's own
+    /// views stay where they are. Under [`Feature::TerminalHistory`].
+    #[serde(rename = "terminal.history")]
+    ReadTerminalHistory {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        above: Option<String>,
+    },
     /// Send a fresh presentation and its checkpoint without reopening the watch.
     #[serde(rename = "conversation.read_checkpoint")]
     RefreshReadCheckpoint { session: String },
@@ -422,6 +433,7 @@ impl Call {
         "conversation.unwatch",
         "terminal.watch",
         "terminal.unwatch",
+        "terminal.history",
         "conversation.read_checkpoint",
         "conversation.read",
         "conversation.load_earlier",
@@ -467,6 +479,7 @@ impl Call {
             | Self::ReadOutput { .. }
             | Self::ReadDiff { .. }
             | Self::ReadImage { .. }
+            | Self::ReadTerminalHistory { .. }
             | Self::ListCommands {} => Access::Read,
             Self::AcknowledgeNotification { .. }
             | Self::RegisterPush { .. }
@@ -575,7 +588,7 @@ pub enum ServerLine {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page: Option<DetailPage>,
+    pub page: Option<Box<DetailPage>>,
     /// The `list_commands` result, including an empty list when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<CommandSummary>>,
@@ -598,6 +611,9 @@ pub struct Reply {
     /// [`Agent::id`] names it once the session is listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The `terminal.history` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Box<TerminalHistory>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,6 +724,9 @@ pub enum Feature {
     /// summary, the first lines an edit changed, and how a settled
     /// conversation's last turn ended.
     StepTitles,
+    /// The `terminal.history` op and [`TerminalScreen::earlier`]: reading what
+    /// a watched terminal agent printed above its screen.
+    TerminalHistory,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -758,7 +777,7 @@ pub enum ErrorCode {
     UnsupportedApi,
     /// The server doesn't know this request's `op`.
     UnknownOp,
-    /// The session or notice no longer exists.
+    /// The session, the notice or what is read no longer exists.
     NotFound,
     /// The request needs a `conversation.watch` of that session first.
     NotWatching,
@@ -1135,6 +1154,22 @@ pub struct TerminalScreen {
     pub lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
+    /// Whether `terminal.history` has rows above these. A program that draws
+    /// the whole screen itself keeps none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+}
+
+/// Rows a terminal printed, from top to bottom, as they stood when read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalHistory {
+    pub columns: u16,
+    pub lines: Vec<String>,
+    /// Where these start, while there are more above: what to send as
+    /// [`Call::ReadTerminalHistory::above`] for the page that ends there, on
+    /// this connection or a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

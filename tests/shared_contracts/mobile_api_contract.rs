@@ -381,16 +381,16 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok output page",
-            server(ServerLine::Ok { id: 20, reply: Reply { page: Some(DetailPage {
+            server(ServerLine::Ok { id: 20, reply: Reply { page: Some(Box::new(DetailPage {
                     body: DetailBody::Output {
                         text: "Done\n".into(),
                     },
                     next: Some("next".into()),
-                }), ..Reply::default() } }),
+                })), ..Reply::default() } }),
         ),
         (
             "ok diff page",
-            server(ServerLine::Ok { id: 21, reply: Reply { page: Some(DetailPage {
+            server(ServerLine::Ok { id: 21, reply: Reply { page: Some(Box::new(DetailPage {
                     body: DetailBody::Diff {
                         patches: vec![DiffPart {
                             item: "edit".into(),
@@ -399,16 +399,16 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         }],
                     },
                     next: None,
-                }), ..Reply::default() } }),
+                })), ..Reply::default() } }),
         ),
         (
             "ok image page",
-            server(ServerLine::Ok { id: 22, reply: Reply { page: Some(DetailPage {
+            server(ServerLine::Ok { id: 22, reply: Reply { page: Some(Box::new(DetailPage {
                     body: DetailBody::Image {
                         base64: "aW1hZ2U=".into(),
                     },
                     next: None,
-                }), ..Reply::default() } }),
+                })), ..Reply::default() } }),
         ),
         (
             "conversation.interrupt",
@@ -1269,6 +1269,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 rows: 2,
                 lines: vec!["Running tests".into(), "  3 passed".into()],
                 clipped: false,
+                earlier: false,
             })),
         ),
         (
@@ -1671,6 +1672,65 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 ],
                 appends: Vec::new(),
             }))),
+        ),
+        (
+            "welcome terminal history",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.20".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::TerminalHistory],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "event terminal_screen with rows above it",
+            event(Event::TerminalScreen(TerminalScreen {
+                session: session(),
+                activity: Activity::Idle,
+                last_output_at: Some(1_700_000_000_000),
+                columns: 80,
+                rows: 1,
+                lines: vec!["  3 passed".into()],
+                clipped: false,
+                earlier: true,
+            })),
+        ),
+        (
+            "terminal.history",
+            request(
+                67,
+                Call::ReadTerminalHistory {
+                    session: session(),
+                    above: None,
+                },
+            ),
+        ),
+        (
+            "terminal.history above",
+            request(
+                68,
+                Call::ReadTerminalHistory {
+                    session: session(),
+                    above: Some("412-80-8-9f86d081884c7d65".into()),
+                },
+            ),
+        ),
+        (
+            "ok terminal history",
+            server(ServerLine::Ok {
+                id: 68,
+                reply: Reply {
+                    history: Some(Box::new(TerminalHistory {
+                        columns: 80,
+                        lines: vec!["Running tests".into(), "".into()],
+                        above: Some("412-80-8-9f86d081884c7d65".into()),
+                    })),
+                    ..Reply::default()
+                },
+            }),
         ),
         (
             "event closing",
