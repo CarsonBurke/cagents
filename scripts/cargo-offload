@@ -114,6 +114,12 @@ PATHS = {"--manifest-path", "--lockfile-path", "--target-dir", "--artifact-dir",
 SCRIPT_SETTINGS = {"CAGENTS_ZIG", "CAGENTS_DEVELOPMENT_HOSTED_BY"}
 SCRIPT_PREFIXES = ("CAGENTS_EVIDENCE_",)
 RUN_MARKER = "cargo-offload-run "
+# How long, in seconds, the build host keeps a checkout's place in line after
+# its waiting build ended, and how long a waiting build's caller may be silent
+# there before it is taken for gone, which it breaks this often.
+PLACE_KEPT = 15 * 60
+CALLER_SILENCE = 180
+CALLER_SIGN = 30
 RUN_READY = b"cargo-offload-ready\n"
 # What `--hold` gives the command it runs: the build host, the slot it holds
 # there and the checkout it holds it for, and a lock it keeps while it does.
@@ -918,16 +924,28 @@ sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
+EXPIRED, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {PLACE_KEPT}, {CALLER_SILENCE}
 ''' + r'''
-import base64, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
+import base64, contextlib, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
 DIRECTORIES_MARKER = "cargo-offload-directories "
 
-def until_closed(then):
+def until_closed(then, silence=lambda: None):
+    """Calls `then` once the calling host's side has ended: its connection
+    closed, or nothing came through it for `silence()` seconds, if any. A
+    host that lost power or its network closes nothing."""
     def watch():
+        incoming = select.poll()
+        incoming.register(sys.stdin, select.POLLIN)
         try:
-            while sys.stdin.buffer.read(65536):
-                pass
+            while True:
+                limit = silence()
+                if not incoming.poll(None if limit is None else limit * 1000):
+                    if silence() is None:
+                        continue
+                    break
+                if not os.read(sys.stdin.fileno(), 65536):
+                    break
         except OSError:
             pass
         then()
@@ -1208,6 +1226,109 @@ def lease_epoch(slot, name):
 INCREMENTAL_EPOCH = "incremental-epoch"
 UNIT_STORE_EPOCH = "unit-store-epoch"
 
+
+class Place:
+    """A checkout's place in the line for a build slot: a file under
+    `waiting` that says since when, locked while its build is in line. The
+    earliest is next. The file of a build whose caller ended stays, unlocked,
+    for the checkout's next build within PLACE_KEPT to take over.
+
+    A file is complete once it appears, and its name is never used again, so
+    who waits for a locked one waits for that very build. That is always an
+    earlier one: no two wait for each other."""
+
+    def __init__(self, base, checkout):
+        self.directory = os.path.join(base, "waiting")
+        # Nothing can come back to the place of a build without a checkout.
+        self.checkout = checkout and hashlib.sha256(checkout.encode()).hexdigest()[:24]
+        self.since = self.path = self.file = None
+        self.returned = False
+
+    @contextlib.contextmanager
+    def changing(self):
+        os.makedirs(self.directory, exist_ok=True)
+        with open(os.path.join(self.directory, ".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def write(self):
+        """The place's file, locked until it is closed."""
+        new = os.path.join(self.directory, ".new")
+        file = open(new, "w")
+        fcntl.flock(file, fcntl.LOCK_EX)
+        file.write(f"{self.since}\n")
+        file.flush()
+        self.path = os.path.join(self.directory, f"{self.checkout or 'none'}-{os.urandom(8).hex()}")
+        os.replace(new, self.path)
+        return file
+
+    def enter(self):
+        """Gets in line: where it was before, or at the earliest place its
+        checkout left, or at the end."""
+        with self.changing():
+            left = []
+            for path, since, waiting in self.places():
+                if waiting:
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    if since is None or time.time() - os.stat(path).st_mtime > PLACE_KEPT:
+                        os.unlink(path)
+                    elif self.checkout and os.path.basename(path).startswith(f"{self.checkout}-"):
+                        left.append((since, path))
+            if self.since is None and left:
+                self.since, path = min(left)
+                self.returned = True
+                os.unlink(path)
+            if self.since is None:
+                self.since = time.time_ns()
+            self.file = self.write()
+
+    def step_out(self):
+        """Lets the others pass, for a slot or for a wait outside the line."""
+        file, self.file = self.file, None
+        if file is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(self.path)
+            file.close()
+
+    def leave(self):
+        """Lets the others pass, and leaves the place to the checkout's next
+        build."""
+        if not self.checkout:
+            return self.step_out()
+        with self.changing():
+            # A grant may take it out of line at the same time.
+            file = self.file
+            if file is not None:
+                os.utime(self.path)
+                file.close()
+            elif self.since is not None:
+                self.write().close()
+
+    def places(self):
+        """Each place's file, since when it is, and whether its build is in
+        line."""
+        for name in os.listdir(self.directory):
+            if name.startswith("."):
+                continue
+            path = os.path.join(self.directory, name)
+            with contextlib.suppress(FileNotFoundError), open(path) as file:
+                try:
+                    fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    waiting = False
+                except BlockingIOError:
+                    waiting = True
+                since = file.read().strip()
+                yield path, int(since) if since.isdecimal() else None, waiting
+
+    def wait(self, told):
+        """Waits to be the first in line, telling `told` how many are ahead."""
+        while ahead := sorted((since, path) for path, since, waiting in self.places()
+                              if waiting and since is not None
+                              and (since, path) < (self.since, self.path)):
+            told(len(ahead))
+            with contextlib.suppress(FileNotFoundError), open(ahead[-1][1]) as earlier:
+                fcntl.flock(earlier, fcntl.LOCK_SH)
 
 def repair_incremental(slot, build, epoch):
     """Evicts suspect crates whole, under this slot's running lock."""
@@ -2205,6 +2326,10 @@ if command == "lease":
     os.makedirs(base, exist_ok=True)
     leases = []
     waiting_for = None
+    # Whose place in line this is; empty for one that must not keep any.
+    place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "")
+    # How long it may have the slot, however its caller does.
+    limit = float(sys.argv[13]) if len(sys.argv) > 13 else None
     proof_gate = threading.Lock()
     lease_proof = None
     # When and how the slot was leased, for the record of how long it was held.
@@ -2212,7 +2337,7 @@ if command == "lease":
     granted_ns = None
     generation = None
     phase_log = None
-    def release():
+    def release(status=0):
         # Revoke new admission before waiting for already-admitted work.
         # Keep proof_gate through exit so startup cannot publish afterwards.
         proof_gate.acquire()
@@ -2259,8 +2384,14 @@ if command == "lease":
                 remove_evicted(leases[:1])
             except OSError:
                 pass
-        os._exit(0)
-    until_closed(release)
+        else:
+            try:
+                place.leave()
+            except Exception:
+                # Nor is a place a reason to stay.
+                pass
+        os._exit(status)
+    until_closed(release, lambda: None if leases else CALLER_SILENCE)
     # Waiters line up on a queue lock, and the one at its head takes the
     # first slot that frees.
     # Tests cannot run faithfully under a stray Git marker; the caller learns
@@ -2271,6 +2402,18 @@ if command == "lease":
     announced = False
     def join_queue():
         global announced
+        def told(ahead):
+            global announced
+            if not announced:
+                say("wait line", ahead)
+                announced = True
+        try:
+            place.enter()
+            place.wait(told)
+        except OSError:
+            # The lock below is a line of its own, in the order of arrival.
+            pass
+        # Gates from before the places wait here.
         queue = open(os.path.join(base, "queue"), "a")
         try:
             fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2421,7 +2564,9 @@ if command == "lease":
         if not taken:
             if same or own_wait is not None:
                 # Out of the queue meanwhile, which other builds go on through.
-                queue.close()
+                if not queue.closed:
+                    queue.close()
+                    place.step_out()
                 reason = "same" if same else "own"
                 if waiting_for != reason:
                     say("wait " + reason)
@@ -2434,6 +2579,10 @@ if command == "lease":
             continue
         break
     leases.append(slot)
+    if limit is not None:
+        ending = threading.Timer(limit, release, (EXPIRED,))
+        ending.daemon = True
+        ending.start()
     # Which leases found their checkout's own slot, the affinity the order
     # above is for: one line each, the older half dropped past a bound.
     previous = owner(index)
@@ -2452,13 +2601,15 @@ if command == "lease":
                 {"time": round(granted["time"]), "slot": index, "own": own,
                  "previous": previous, "key": key, "waited": round(own_waited or 0, 1),
                  "distance": near, "queue_ms": granted["queue_ms"],
-                 "kind": kind, "warm_route": warm_route})
+                 "kind": kind, "warm_route": warm_route,
+                 "returned": place.returned})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
         json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
     queue.close()
+    place.step_out()
     # A previous build's command or transfer may outlive its lease's
     # connection; nothing in the slot changes until it has ended.
     with open(os.path.join(slot, "running"), "a") as running:
@@ -3232,7 +3383,9 @@ class Offload:
         # exits first or this client is killed before it can cancel the child.
         supervisor = Path(__file__).resolve().with_name("cargo-gate-command.py")
         wrapper = [sys.executable, "-I", str(supervisor), "--wrapper", program,
-                   "--parent", str(os.getpid()), "--timeout", str(timeout)]
+                   "--parent", str(os.getpid())]
+        if timeout is not None:
+            wrapper += ["--timeout", str(timeout)]
         if not (self.loopback and remote_long):
             wrapper.append("--drain-on-exit")
         descriptors = tuple(fd for fd in (local_sync_fd, self.held_builds_fd) if fd is not None)
@@ -3425,8 +3578,13 @@ class Offload:
         finally:
             self.close_connection()
 
+    def close_lease_input(self):
+        # A sign that came too late for the lease is still to be written.
+        with contextlib.suppress(OSError):
+            self.lease.stdin.close()
+
     def end_lease(self):
-        self.lease.stdin.close()
+        self.close_lease_input()
         try:
             self.lease.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -3566,7 +3724,7 @@ class Offload:
             outcome, detail = self.try_lease(base, top, deadline)
             if outcome == "slot":
                 return None, detail
-            self.lease.stdin.close()
+            self.close_lease_input()
             if outcome in ("status", "cancelled"):
                 return detail, None
             if outcome == "expired":
@@ -3622,16 +3780,20 @@ class Offload:
     def try_lease(self, base, top, deadline):
         """("slot", path); ("waiting", why) when the host cannot take the build
         now; ("expired", None) when the admission budget ran out; or
-        ("status"/"cancelled", exit status) when the command ends."""
+        ("status"/"cancelled", exit status) when the command ends. Only that
+        budget bounds the wait: the build host ends the lease once it has
+        lasted `command_timeout`."""
         directory = os.path.relpath(os.path.realpath(os.getcwd()), top)
         lease = self.lease = self.spawn(
             self.remote("lease", base, self.slots, f"{os.uname().nodename}:{top}", self.floor,
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
-                        self.compile_identity(directory), self.source_tree(top)),
-            timeout=self.command_timeout, remote_long=True,
+                        self.compile_identity(directory), self.source_tree(top), self.place(top),
+                        self.command_timeout),
+            timeout=None, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
+        threading.Thread(target=self.show_signs, args=(lease,), daemon=True).start()
         lines = Lines(lease.stdout)
 
         def next_line(limit):
@@ -3667,6 +3829,14 @@ class Offload:
                     elif reason == "same":
                         say(f"waiting for the same build of this checkout on {self.host} to "
                             f"finish, which leaves this one little to compile")
+                    elif reason == "line":
+                        told.add("slot")
+                        ahead = int(words[2])
+                        say(f"waiting for a build slot on {self.host}, behind {ahead} other "
+                            f"build{'s' if ahead != 1 else ''}"
+                            + (f"; if this is stopped, this checkout's next build within "
+                               f"{format_duration(PLACE_KEPT)} takes its place in line"
+                               if self.place(top) else ""))
                     else:
                         say(f"waiting for a build slot on {self.host}")
                 line = next_line(None)
@@ -3697,11 +3867,31 @@ class Offload:
         if status == 255:
             # ssh's own failure: no connection.
             return "waiting", f"{self.host} is unreachable"
-        if status == EXPIRED:
-            say(f"connection to {self.host} timed out while waiting for its build slot")
-            return "status", EXPIRED
+        if status == 0:
+            # This host was suspended, say, and is back.
+            return "waiting", f"{self.host} had not heard from this build for a while"
         say(f"{self.host} could not lease a build slot (status {status}); {OPT_OUT}")
         return "status", UNAVAILABLE
+
+    def place(self, top):
+        """What a build's place in line is kept for while no build waits: its
+        checkout, whose next one may be another command. An attempt that
+        gives way to other builds keeps none."""
+        if self.environment.get("CAGENTS_BUILD_YIELD") == "1":
+            return ""
+        return f"{os.uname().nodename}:{top}"
+
+    @staticmethod
+    def show_signs(lease):
+        """Tells the build host that the lease's caller is still there: if
+        this host loses power or its network, nothing else tells it."""
+        try:
+            while lease.poll() is None:
+                lease.stdin.write("\n")
+                lease.stdin.flush()
+                time.sleep(CALLER_SIGN)
+        except (OSError, ValueError):
+            pass  # The lease or its input ended.
 
     def start_command(self, slot, directory, arguments, request):
         """Retry establishing the run channel before sending a Cargo request.
