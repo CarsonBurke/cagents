@@ -3311,6 +3311,34 @@ way to say so: the script changes a closing keyword for one of these issues to
 lands. It reads each issue a PR would close to tell which these are; a PR that
 closes none costs no read.
 
+When a PR closes an issue that has a list of two or more items, its description
+says what became of each thing the issue asks for, under a heading that names
+the issue:
+
+```markdown
+Fixes #8281.
+
+## What #8281 asked for
+
+- Prune merged worktrees: done, `tests/prune_worktrees.py`
+- Stop tools creating `shots/` at the root: not done, #8290
+```
+
+After "done" comes where to see it: a test, a screenshot, the file, or what you
+ran and what it showed. After "not done" comes why, or the issue it went to.
+Without the heading, or with a line that says neither, the landing is refused
+(exit 5) with the lines to add, made from the issue's lists. Editing the
+description is enough; CI doesn't run again. An issue with no list needs only
+`Fixes #N`. If the list holds causes or steps and the issue asks for one thing,
+one line is enough. Count what was asked outside the lists and in comments too.
+For a PR that finishes only part, write "Part of #N" and leave the issue open; a
+commit message or title that says "Fixes #N" would still close it.
+
+The script checks that the lines are there, not that they are true or that none
+is missing; the reviewer reads them against the issue. It prints the title of
+each issue the PR closes, so one closed by a stray "closes #N" is easy to spot.
+If you close an issue by hand, put the same lines in your closing comment.
+
 Per the merge policy, it does not bring the branch up to date with `main`
 merely because `main` moved, and it compiles nothing. When the branch
 conflicts with `main` in Git, it stops and lists the conflicting files for you

@@ -1571,6 +1571,80 @@ class LandTests(unittest.TestCase):
             self.assertEqual(self.run_land(), 0, self.output)
         self.assertEqual(json.loads((self.root / "pr.json").read_text())["body"], "Shots added.\n\nRepairs #3839")
 
+    def several(self, state="open", **fields):
+        """GitHub's issue #12, which asks for two things after listing causes."""
+        self.issues(i12={"number": 12, "title": "Stray folders", "state": state, "body":
+                         "Git hides them:\r\n\r\n1. `shots/` is ignored\r\n2. empty folders are unlisted\r\n\r\n"
+                         "### Goal\r\n- Prune merged worktrees.\r\n- Stop tools creating `shots/`\r\n"
+                         "  at the root.\r\n", **fields})
+
+    def test_closing_an_issue_that_lists_things_needs_a_line_for_each(self):
+        self.several()
+        self.pr(body="Prunes worktrees.\n\nFixes #12")
+        for arguments in ((), ("--dry-run",)):
+            self.assertEqual(self.run_land(*arguments), land.REFUSED, self.output)
+            self.assertIn("## What #12 asked for", self.output)
+            self.assertIn("\n- Prune merged worktrees:\n- Stop tools creating `shots/`:\n", self.output)
+        self.assertFalse((self.root / "status-calls").exists())
+        self.assertIsNone(self.merged())
+        self.pr(body="Fixes #12\n\n## What #12 asked for\n\n- Prune merged worktrees: done, `tests/prune.py`\n"
+                     "- Stop tools creating `shots/`\n  at the root: **not done**, #13\n\n## Other\n- A plain list\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("#7 closes #12: Stray folders", self.output)
+
+    def test_a_line_without_an_outcome_or_anything_after_it_is_named(self):
+        def problem(*lines, heading="### #12"):
+            body = "\n".join((heading, *lines))
+            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- two")
+        for line in ("- One: done, `tests/x.py`", "* One — done: see the screenshot", "1. One - not done; #13 has it",
+                     "- One: **Done** (tests/x.py)", "- One: not done, because nobody needs it",
+                     "- One: done, ![after](https://x/y.webp)", "- One: not done, **#13**", "- One — **Done.** tests/x",
+                     "- **One:** **Done:** tests/x", "- [x] One: done, <https://x>", "- One: _done_ — tests/x", "- One: done, --dry-run refuses"):
+            with self.subTest(line=line):
+                self.assertIsNone(problem(line))
+        for line in ("- One", "- One: done", "- One: not done.", "- One: will be done later", "- Show done steps"):
+            with self.subTest(line=line):
+                self.assertIn(f"    {line}\n", problem("- Two: done, tests/y.py", line))
+                self.assertNotIn("Two:", problem("- Two: done, tests/y.py", line))
+        self.assertIn("has a list", problem("- One: done, x", heading="## Issue #123"))
+        self.assertIn("has a list", problem("- One: done, x", heading="```\n## #12"))
+        self.assertIn("has a list", problem("- One", "## Else", "- One: done, x"))
+        self.assertIn("No line under its heading", problem("- One (done, x)", "- Two: done"))
+        boxes = land.landing_checks.missing_account("", 12, "Two", "- a cause\n- b\n\n- [ ] One.\n- [x] Two")
+        self.assertTrue(boxes.endswith("asked for\n\n- a cause:\n- b:\n- One:\n- Two:\n"), boxes)
+        self.assertIsNone(land.landing_checks.missing_account(boxes.replace(":\n", ": done, x\n"), 12, "Two", "- a\n- b"))
+        # The lines it gives have to be completed.
+        self.assertIn("No line under its heading", problem("- one:", "- two:"))
+        self.assertNotIn("No line under", problem("- One: done, x", heading="## Tests"))
+
+    def test_an_account_may_be_grouped_and_stand_beside_other_sections_on_the_issue(self):
+        account = "## What #12 asked for\n### Tools\n- One: done, x\n### Docs\n- Two: {}\n## Else\n- a"
+        def problem(outcome):
+            body = f"## Paging (#12)\n- reads a page\n- keeps it\n{account.format(outcome)}"
+            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- " + "x" * 200)
+        self.assertIsNone(problem("not done, y"))
+        self.assertIn("    - Two: maybe\n", problem("maybe"))
+        self.assertNotIn("reads a page", problem("maybe"))
+        self.assertIn("    - Two: " + "x" * 102 + "...\n", problem("x" * 200))
+
+    def test_an_issue_that_asks_for_one_thing_needs_nothing_extra(self):
+        for body in (None, "It crashes. It should not.", "- Only one item", "```\n- a\n- b\n```",
+                     "- one\n  - its detail\n  - another\n\nThen\n\n- one more"):
+            with self.subTest(body=body):
+                self.several(body=body)
+                self.pr(body="Fixes #12")
+                self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_an_issue_the_pr_leaves_open_or_finds_closed_needs_no_account(self):
+        self.several()
+        self.pr(body="Part of #12")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.several(state="closed")
+        self.pr(body="Fixes #12")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.several(title="Main test sentinel: test failure")
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_an_issue_that_is_not_the_sentinels_closes_as_written(self):
         self.issues(i12="Main test sentinel: test failure (follow-up)",
                     i13={"number": 13, "title": land.sentinel.TITLE, "pull_request": {}})
