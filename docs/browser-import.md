@@ -88,7 +88,7 @@ cookies without Secure are skipped. Partitioned cookies and Firefox container
 cookies are also skipped to preserve their scope. The import reports unsupported
 and expired cookies as skipped and unsupported encryption as a profile error.
 
-Without the browser host, cagents offers no import and preserves saved browser cards.
+Without the browser host, **Import browser logins** in Settings says why it is unavailable, and saved browser cards are preserved.
 
 ## Implementation and validation
 

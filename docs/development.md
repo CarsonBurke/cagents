@@ -1050,8 +1050,8 @@ The feature lanes coexist in one build directory: a no-op check of one lane
 stays a no-op after building the others. With a per-checkout build directory,
 such as `build-dir = "/var/tmp/cargo-build{workspace-root}/target"` in
 `~/.cargo/config.toml`, the cost per worktree is the first build of each lane. On a 24-thread, 60 GiB host
-a cold check took 35 s for the CLI, 53 s for the host, 62 s for the UI and
-126 s for the UI with the browser, which every UI build now includes; the single `cagents` crate is most of each.
+a cold check took 35 s for the CLI, 53 s for the host and 62 s for the UI;
+the single `cagents` crate is most of each.
 
 ### Watching main after merges
 
@@ -1129,8 +1129,8 @@ code results. It retries lanes with infrastructure or fixture-marker refusals.
 Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
-the shared library with `host` and the daemon, the shared library and application with `ui`,
-the application, UI kit and Settings with the browser's Wayland registry
+the shared library with `host` and the daemon, the shared library with `ui`
+beside the application, UI kit and Settings with the browser's Wayland registry
 fixture (`cagents-ui/browser-protocol-fixture`), the CEF browser host, `-p ceditor`
 and the dictation helper: at least what each `mise run test:*` lane runs. The
 UI lane runs eight test threads (#2058), the others one per CPU, and
@@ -2025,8 +2025,8 @@ The log keeps the active file and one rotated `.log.1` file, each at most 1 MiB.
 
 A script's `cargo test` under `cargo-gate exec` reaches the gate's `cargo`, so it is
 covered, and so is its compile, which runs inside the limit there. A UI test rebuild
-peaked at about 11 GiB with page cache, so it fits, but a cold build and an
-integrated one are unmeasured.
+peaked at about 11 GiB with page cache, so it fits, but a cold build is
+unmeasured.
 
 **Writing a mutation harness:** a mutant can turn a bounded loop into an endless
 one that allocates, so run each mutant through `scripts/cargo-gate test` or
