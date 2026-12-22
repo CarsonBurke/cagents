@@ -257,7 +257,11 @@ impl Cagents {
                 // cannot be found, which would take every added account for
                 // one since removed.
                 if let (Some(cache), Ok(_), Some(_)) = (&cache, &registry, &homes) {
-                    let keep = accounts.iter().filter_map(Account::cache_key).collect();
+                    let keep = accounts
+                        .iter()
+                        .filter_map(Account::cache_key)
+                        .chain(Account::system(Provider::Omp).models_key())
+                        .collect();
                     if let Err(error) = cache.prune(&keep, now) {
                         tracing::debug!(%error, "the account usage cache could not be pruned");
                     }
@@ -1244,11 +1248,7 @@ impl Cagents {
         let id = account.id();
         let provider = account.provider;
         let now = now_ms();
-        // Omp has no probe: its conversations report its models.
-        if provider == Provider::Omp
-            || !self.account_ui.uses(provider)
-            || self.account_ui.cli_missing(provider)
-        {
+        if !self.account_ui.uses(provider) || self.account_ui.cli_missing(provider) {
             return Task::none();
         }
         if self

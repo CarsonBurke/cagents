@@ -28546,7 +28546,7 @@ fn automatic_switching_passes_over_an_account_without_the_model() {
 /// is opened before the answer.
 #[test]
 fn an_open_model_picker_reads_each_account_once_at_a_time() {
-    for provider in [Provider::Claude, Provider::Muse] {
+    for provider in [Provider::Claude, Provider::Muse, Provider::Omp] {
         let (mut app, _card, target) = draft_app_for(provider);
         let directory = tempfile::tempdir().unwrap();
         app.account_ui.cache = Some(crate::account::cache::Cache::at(directory.path()));

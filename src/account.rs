@@ -893,13 +893,34 @@ impl Account {
     /// A brokered account has no home, and needs no cache: the record it is
     /// read from is one every window reads alike.
     pub fn cache_key(&self) -> Option<String> {
-        let home = self.resolved_home()?;
-        let canonical = std::fs::canonicalize(&home).unwrap_or(home);
-        Some(format!(
-            "{}:{}",
-            self.provider.executable(),
-            canonical.display()
-        ))
+        Some(self.key_for(&self.resolved_home()?))
+    }
+
+    /// Where the CLI keeps what decides which models this account offers:
+    /// its home, or for Omp, which signs in to its providers itself, the
+    /// directory it keeps those sign-ins in.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    pub fn models_home(&self) -> Option<PathBuf> {
+        if self.provider == Provider::Omp && self.is_system() {
+            omp::database(&|name| std::env::var(name).ok())?
+                .parent()
+                .map(Path::to_path_buf)
+        } else {
+            self.resolved_home()
+        }
+    }
+
+    /// The key the cache files this account's models under, as
+    /// [`Self::cache_key`] is its figures'.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    pub fn models_key(&self) -> Option<String> {
+        let home = self.models_home()?;
+        Some(self.key_for(&home))
+    }
+
+    fn key_for(&self, home: &Path) -> String {
+        let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        format!("{}:{}", self.provider.executable(), canonical.display())
     }
 }
 

@@ -1474,6 +1474,7 @@ fn fresh_options_read_the_accounts_models_first() {
         own.path(),
         json!([{"id": "sonnet", "label": "Sonnet", "reasoning": []}]),
     );
+    computer.accounts["installed"]["Omp"] = true.into();
     // The model it starts on, and those of the account it doesn't start on
     // where they are its own.
     let choices = |computer: &Computer, params| {
@@ -1494,10 +1495,11 @@ fn fresh_options_read_the_accounts_models_first() {
     let project = computer.project_id();
     let fresh = json!({"project": project, "fresh": true});
     assert_eq!(choices(&computer, fresh.clone()), known);
-    let mut readable = vec![
+    let mut readable = [
         system.id(),
         linked.clone(),
         cagents::account::Account::system(Provider::Codex).id(),
+        cagents::account::Account::system(Provider::Omp).id(),
     ];
     readable.sort();
     assert_eq!(*computer.models_asked.lock().unwrap(), readable);

@@ -59,7 +59,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Total time account routing can wait for provider evidence.
 pub use super::routing::ROUTING_TIMEOUT;
 /// How much of a CLI's stdout a probe reads before giving up on it.
-pub const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
+/// Omp's list of models, the longest answer there is, takes 2.5 MB.
+pub const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// A cached identity cannot override the provider explicitly rejecting its
 /// credentials. Unsupported quota reporting can still confirm an identity.

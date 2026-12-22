@@ -551,9 +551,8 @@ impl Accounts {
     ) {
         let accounts: std::collections::BTreeSet<AccountId> = offered(settings, self)
             .into_iter()
-            // Omp lists its models only to a conversation.
-            .filter(|provider| *provider != Provider::Omp)
             .flat_map(|provider| {
+                // Omp's own sign-ins are no account of the registry's.
                 let runs_as = match self.runs_as(repository, provider) {
                     RunsAs::Fixed(account) => vec![account],
                     RunsAs::Switched(accounts) => accounts,
