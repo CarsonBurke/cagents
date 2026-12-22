@@ -1106,12 +1106,12 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
         labels.0
     };
     let initial = labels(&runtime, &mut tree);
-    // One row: what was done to whom, and how it stands. Its tool call and
+    // One row: what is being done by whom, and how it stands. Its tool call and
     // the agent's transcript are reached from the row, not a footer.
     assert!(
         initial
             .iter()
-            .any(|label| label.starts_with("Started Scout")),
+            .any(|label| label.starts_with("Running Scout")),
         "{initial:?}"
     );
     assert!(
@@ -1149,6 +1149,13 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
     Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Stopped;
     assert_ne!(runtime.turn_fingerprint(&runtime.turns[0], dark), waiting);
     let stopped = labels(&runtime, &mut tree);
+    // Once the agent is done, the row says what the step did.
+    assert!(
+        stopped
+            .iter()
+            .any(|label| label.starts_with("Started Scout")),
+        "{stopped:?}"
+    );
     assert!(
         !stopped
             .iter()
