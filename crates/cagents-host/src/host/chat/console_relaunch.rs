@@ -123,7 +123,7 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    let result = (|| {
+    let result = (|| -> Result<Option<Prepared>, String> {
         let mut sources = previous.to_vec();
         sources.extend([source.clone(), requested.clone()]);
         let mut intent = if let Some(intent) = pending {

@@ -592,6 +592,10 @@ fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), Proto
         // console again.
         Access::Shutdown => state.held_originals().next().map(terminal),
         Access::Target(id) | Access::PrepareResume(id) => by_id(*id),
+        // Attaching a held agent is what tries its console again.
+        Access::Attach(id) => state
+            .original_hold(*id)
+            .map(|reason| terminal((*id, reason))),
         Access::RecoverAccount {
             source,
             replacement,

@@ -229,7 +229,7 @@ impl AdoptionFailures {
         self.remember(saved.source.id, sources, reason);
     }
 
-    pub(super) fn clear(&mut self, id: TerminalId) {
+    pub(in crate::host) fn clear(&mut self, id: TerminalId) {
         self.0.retain(|failure| failure.id != id);
     }
 }

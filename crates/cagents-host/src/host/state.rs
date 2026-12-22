@@ -515,7 +515,7 @@ pub(super) struct StartupCustody {
 /// evidence of what it owns outlives the failed attachment.
 #[derive(Debug, Clone)]
 pub(super) struct HeldAgent {
-    pub agent: Option<crate::agent_execution::AgentId>,
+    pub agent: Option<crate::model::AgentId>,
     pub reason: String,
     /// Every descriptor the helper authenticated for its conversation.
     pub sources: Vec<crate::chat::Session>,
