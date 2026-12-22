@@ -2471,6 +2471,9 @@ pub(super) fn begin_work(
     begin_work_locked(&mut state, chat, handle).unwrap_or_default()
 }
 
+/// Why a conversation between two accounts takes no message yet.
+const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
+
 /// Admit new interactive work and exclude an idle close under the same
 /// host lock. A previously admitted delivery never goes through here again.
 pub(super) fn admit_chat_input(
@@ -2482,6 +2485,15 @@ pub(super) fn admit_chat_input(
     let until = Instant::now() + Duration::from_secs(6);
     let taken_back = continuation::wrote(host, chat);
     loop {
+        // Where a conversation goes on, it first gets back the settings it
+        // had, such as a narrower permission mode than it was launched with.
+        if continuation::arriving(host, chat) && !handle.is_completed() {
+            if Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            return Err(Rejection::Refused(CHANGING_ACCOUNTS.into()));
+        }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // Waiting for a conversation that changes accounts would only find it
         // closed. Once it is, its original refuses input itself. A move the
@@ -2493,9 +2505,7 @@ pub(super) fn admit_chat_input(
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            return Err(Rejection::Refused(
-                "The conversation is changing accounts. Send again once it has.".into(),
-            ));
+            return Err(Rejection::Refused(CHANGING_ACCOUNTS.into()));
         }
         if !moving && let Some(completion) = state.retiring_providers.get(&chat).cloned() {
             drop(state);

@@ -286,6 +286,14 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
     eventually("the conversation being asked to go on", || {
         chat.prompts().len() == 2
     });
+    // What cagents scheduled for it is kept by its lineage.
+    let lineage = registry(&chat.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .session_lineage(successor)
+        .unwrap();
+    assert_eq!(lineage, Some(Lineage(chat.chat.id)));
     let asked = &chat.prompts()[1];
     assert!(
         asked.contains("Continued on Work. Personal is out until ")
@@ -464,6 +472,23 @@ fn a_move_waits_for_a_subagent_that_still_works() {
     chat.assert_moved();
 }
 
+/// A move would cancel what only the provider's own process remembers.
+#[test]
+fn a_conversation_whose_provider_keeps_its_wakeup_stays() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_provider_keeps_its_wakeup_stays").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEFORE_WAKEUP");
+    let handle = chat.handle(chat.chat.id);
+    assert!(!handle.stops_schedule());
+    assert!(handle.schedule_pending_until().is_some());
+    chat.hold(false);
+    chat.settled();
+    chat.assert_stays(1);
+}
+
 /// A close that finds the conversation between its two processes closes both,
 /// and nothing is asked of either.
 #[test]
@@ -599,6 +624,147 @@ fn a_message_between_the_two_processes_leaves_the_next_word_to_the_person() {
     std::fs::write(chat.root.join("initialize-release"), "").unwrap();
     chat.assert_moved();
     assert_eq!(chat.prompts().len(), 1, "it is asked nothing else");
+}
+
+/// A window that can't send to a process that has ended, or one still
+/// starting, keeps the message and says it holds one.
+#[test]
+fn a_message_a_window_could_not_send_keeps_the_conversation_from_going_on() {
+    if isolated("host::agent_execution::continuation::tests::a_message_a_window_could_not_send_keeps_the_conversation_from_going_on").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("hold-initialize"), "").unwrap();
+    });
+    chat.run_out();
+    let original = chat.handle(chat.chat.id);
+    eventually("the original ending", || {
+        chat.scan_unless_moving();
+        original.is_completed()
+    });
+    process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatHoldsFollowups {
+            chat_id: chat.chat.id,
+            held: true,
+        },
+    )
+    .unwrap();
+    std::fs::write(chat.root.join("initialize-release"), "").unwrap();
+    chat.assert_moved();
+    assert_eq!(chat.prompts().len(), 1, "it is asked nothing else");
+}
+
+/// One sent to the next process waits until that has the permission mode the
+/// conversation had, and is the only one it gets.
+#[test]
+fn a_message_to_the_next_process_waits_for_the_settings_it_had() {
+    if isolated("host::agent_execution::continuation::tests::a_message_to_the_next_process_waits_for_the_settings_it_had").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("hold-initialize"), "").unwrap();
+    });
+    let mode = |handle: &runtime::Handle| handle.snapshot(None).unwrap().permission_mode;
+    let original = chat.handle(chat.chat.id);
+    eventually("the provider becoming ready", || original.is_ready());
+    chat.command(
+        chat.chat.id,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    );
+    eventually("the mode changing", || {
+        mode(&original).as_deref() == Some("plan")
+    });
+    chat.run_out();
+    eventually("the original ending", || {
+        chat.scan_unless_moving();
+        original.is_completed()
+    });
+    let courier = chat.continuations();
+    let moving = |look: &dyn Fn(&Moving) -> bool| {
+        courier
+            .continuations()
+            .state()
+            .moving
+            .as_ref()
+            .is_some_and(look)
+    };
+    let successor = courier
+        .continuations()
+        .state()
+        .moving
+        .as_ref()
+        .and_then(|moving| moving.successor)
+        .expect("the conversation is moving");
+    eventually("the next process starting", || {
+        chat.host.chat_presentation().handle(successor).is_some()
+    });
+    let handle = chat.handle(successor);
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| {
+            super::super::admit_chat_input(&chat.host, successor, &handle)
+                .map_err(String::from)
+                .map(|work| (work, mode(&handle)))
+        });
+        eventually("the message waiting", || moving(&|moving| moving.wrote));
+        std::fs::write(chat.root.join("initialize-release"), "").unwrap();
+        let (work, mode) = sent.join().unwrap().unwrap();
+        work.finish(false);
+        assert_eq!(mode.as_deref(), Some("plan"));
+    });
+    assert_eq!(chat.assert_moved(), successor);
+    assert_eq!(chat.prompts().len(), 1, "it is asked nothing else");
+}
+
+/// A move already closing the original's input off yields to a message too.
+#[test]
+fn a_message_waits_for_the_move_it_takes_back() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_message_waits_for_the_move_it_takes_back",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::new();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    let courier = chat.continuations();
+    courier.continuations().state().moving = Some(Moving {
+        source: id,
+        turn: Turn::of(&chat.host, id).unwrap(),
+        successor: None,
+        closed: false,
+        wrote: false,
+        done: Arc::default(),
+    });
+    chat.host
+        .lock()
+        .unwrap()
+        .account_moves
+        .insert(id, TerminalId::new());
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| {
+            super::super::admit_chat_input(&chat.host, id, &handle).map_err(String::from)
+        });
+        eventually("the move being taken back", || {
+            courier
+                .continuations()
+                .state()
+                .moving
+                .as_ref()
+                .is_some_and(|moving| moving.wrote)
+        });
+        assert!(!sent.is_finished());
+        courier.continuations().state().moving = None;
+        chat.host.lock().unwrap().account_moves.remove(&id);
+        sent.join().unwrap().unwrap().finish(false);
+    });
 }
 
 /// The settings that count are those the conversation has when it moves.

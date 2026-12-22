@@ -303,6 +303,11 @@ while IFS= read -r frame; do
         *USAGE_LIMIT*)
           case "$frame" in
             # A subagent goes on in the background until it is released.
+            # A wakeup the provider keeps itself is an hour away.
+            *LIMIT_BEFORE_WAKEUP*)
+              printf '{"type":"assistant","uuid":"set-wakeup","message":{"id":"set-wakeup","role":"assistant","content":[{"type":"tool_use","id":"wakeup","name":"ScheduleWakeup","input":{"delaySeconds":3600,"reason":"watching CI","prompt":"check CI"}}]}}\n'
+              printf '{"type":"user","uuid":"wakeup-set","tool_use_result":{"clampedDelaySeconds":3600,"wasClamped":false},"message":{"content":[{"type":"tool_result","tool_use_id":"wakeup","content":"Next wakeup scheduled"}]}}\n'
+              ;;
             *LIMIT_BEHIND_SUBAGENT*)
               printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"limited-child","name":"Agent","input":{"run_in_background":true}}]}}\n'
               printf '{"type":"user","uuid":"child-launch-result","tool_use_result":{"status":"async_launched","agentId":"limited-agent"},"message":{"content":[{"type":"tool_result","tool_use_id":"limited-child","content":"Launched"}]}}\n'

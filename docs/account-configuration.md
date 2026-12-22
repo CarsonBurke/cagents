@@ -226,22 +226,28 @@ their previous account.
 While the account of a Claude or Codex chat is exhausted or signed out, its
 next message moves it to another, unless that account was chosen for the chat
 or its project. A line above the composer says which account the chat started
-or continued on when that is not the one you would expect, and why. An agent's conversation is a chat too, and naming an account at
-its launch chooses it. A chat saved before cagents recorded that choice may
-move if Automatic chose its account or it is on the provider's default.
+or continued on when that is not the one you would expect, and why. An agent's
+conversation is a chat too, and naming an account at its launch chooses it. A
+chat saved before cagents recorded that choice may move if Automatic chose its
+account or it is on the provider's default.
 
 When the account runs out during a turn, the chat does not wait for that
 message. It moves to an account with usage left and is asked once to finish the
 turn. One line in the chat says what happened, such as "Continued on Work.
 Personal is out until Tuesday." The move first waits for the chat's subagents,
 open questions and queued messages, and for up to three minutes for commands it
-left running in the background. Interrupting or closing the chat, or sending a
-message, keeps it from being asked to finish. If its process has already ended
-by then, the chat still arrives under the other account and waits for you there;
-a message sent in that moment is refused, and can be sent again. The chat does
-not return to an account before that account's usage does. All of this happens
-within ten minutes of the turn stopping: a chat that still waits then, or has
-found no account with usage left, is left to you.
+left running in the background. What cagents scheduled for the chat goes with
+it; a chat whose own provider keeps a wakeup or job stays where it is, since
+the move would cancel it.
+
+Sending a message or closing the chat keeps it from being asked to finish, and
+once it works again Stop stops it as usual. If its process has already ended by
+then, the chat still arrives under the other account and waits for you there,
+or is closed there; a message sent in that moment is refused and stays in the
+composer. The chat does not return to an account before that account's usage
+does. All of this happens within ten minutes of the chat coming to rest, with
+its turn and its subagents finished and its questions answered: one that still
+waits then, or has found no account with usage left, is left to you.
 
 An agent's run goes on the same way and stays the same run, so whoever waits
 for it gets its real result. It also goes on where it is, if its own account

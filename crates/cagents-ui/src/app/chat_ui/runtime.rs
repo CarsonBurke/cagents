@@ -1677,6 +1677,7 @@ impl Runtime {
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
+            send_refused: false,
             update_holds: false,
             routed_chat: None,
             restored_wait: None,

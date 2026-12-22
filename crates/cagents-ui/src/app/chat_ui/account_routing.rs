@@ -2303,7 +2303,12 @@ impl Cagents {
     /// the composer says why, where Enter or Send was pressed; an empty one
     /// has nothing to explain, so the refusal is only recorded.
     pub(super) fn refuse_send(&mut self, target: Target) -> bool {
-        let Some((reason, note)) = self.chat_send_refusal(target) else {
+        let refusal = self.chat_send_refusal(target);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.send_refused = refusal.is_some();
+            let _ = runtime.present();
+        }
+        let Some((reason, note)) = refusal else {
             return false;
         };
         if self

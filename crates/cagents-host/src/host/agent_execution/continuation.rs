@@ -506,6 +506,15 @@ impl Continuations {
         if account_selection::hold(host, &session)? == Hold::Pinned {
             return Ok(Verdict::Leave);
         }
+        if !handle.stops_schedule()
+            && handle
+                .schedule_pending_until()
+                .is_some_and(|until| until > now)
+        {
+            // Its provider keeps the schedule in the process a move closes.
+            // One cagents keeps follows the conversation.
+            return Ok(Verdict::Leave);
+        }
         if mailbox::defers_for_update(host) {
             // The release of the update wakes the courier.
             return Ok(Verdict::Wait(None));

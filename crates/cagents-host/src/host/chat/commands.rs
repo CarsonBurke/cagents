@@ -1322,6 +1322,10 @@ pub(super) fn process_inner(
                 attached_mut(&mut state, client, chat_id)?;
             }
             let changed = host.held_followups().set_held(chat_id, client, held);
+            if changed && held {
+                // The person wrote while it is on its way to another account.
+                super::super::agent_execution::continuation::wrote(host, chat_id);
+            }
             // A message waiting behind them may go now.
             if changed && !held {
                 super::super::agent_execution::mailbox::wake(host);
