@@ -645,7 +645,7 @@ def real_cargo(environment):
 # the helpers beside it, including the compiler wrapper of its probes. The host test helper and its artifact reader travel
 # when this checkout has them.
 TOOLS = ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py",
-         "cargo_lease_timing.py")
+         "cargo_lease_timing.py", "cargo_unit_store.py")
 OPTIONAL_TOOLS = ("cargo-host-test-helper.py", "cargo_artifacts.py")
 TIMED_COMMANDS = ("build", "check", "clippy", "test")
 
@@ -1242,6 +1242,60 @@ def repair_incremental(slot, build, epoch):
             file.write(epoch + "\n")
         os.replace(marker + ".new", marker)
     return safe
+
+
+UNIT_STORE_MARKER = ".cagents-unit-store"
+
+
+def adopt_unit_store(slot, build):
+    """Has Cargo build everything in this slot again, once, through the unit store.
+
+    Slots compiled their dependencies separately, and rustc doesn't always
+    give the same bytes twice, so crates above those could never match. With
+    the fingerprints gone, Cargo asks for each unit, and all slots after the
+    first take the stored one. The outputs go too: Cargo would reuse none of
+    them, and the sweep finds an output by its fingerprint.
+
+    An error here costs shared units, not the build."""
+    marker = os.path.join(build, UNIT_STORE_MARKER)
+    # What wrappers killed under earlier leases left.
+    shutil.rmtree(os.path.join(build, ".cagents-units"), ignore_errors=True)
+    if os.path.exists(marker):
+        return
+    try:
+        for profile in layout.profile_directories(build):
+            if not any(os.path.isdir(os.path.join(profile, name)) for name in (".fingerprint", "deps")):
+                continue  # Some tool's directory, not Cargo's.
+            for name in (".fingerprint", "deps", "build", "examples"):
+                path = os.path.join(profile, name)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    # This build is a cold one: forecast its memory as such.
+                    try:
+                        os.unlink(os.path.join(slot, BUILT_AT))
+                    except FileNotFoundError:
+                        pass
+                    evict(slot, path)
+        os.makedirs(build, exist_ok=True)
+        with open(marker, "w"):
+            pass
+    except (OSError, ValueError) as error:
+        print(f"cargo-gate: this slot does not share compiled units yet: {error}", file=sys.stderr, flush=True)
+    # Make room now: the build about to run writes all of it again.
+    remove_evicted([slot])
+
+
+def share_units(slot, build, environment):
+    """Has this slot use the unit store unless the command or the host turned
+    it off. A command without it leaves units the store knows nothing of, so
+    the next that uses it takes it up anew."""
+    if (environment.get("CAGENTS_UNIT_STORE", "1") not in ("", "0")
+            and not os.path.exists(os.path.join(os.path.dirname(slot), "unit-store", "off"))):
+        adopt_unit_store(slot, build)
+        return
+    try:
+        os.unlink(os.path.join(build, UNIT_STORE_MARKER))
+    except OSError:
+        pass  # It never took the store up.
 
 
 def trim(slot, budget, pressed):
@@ -2839,6 +2893,7 @@ elif command in ("run", "run-client"):
                 and repair_incremental(base, build_dir, incremental_epoch(base))):
             environment["CAGENTS_BUILD_OFFLOAD_BUILD_DIR"] = build_dir
             environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps(described["members"])
+            share_units(base, build_dir, environment)
         else:
             # The configured build directory may be shared with commands
             # outside this slot. Do not read or modify its incremental cache.

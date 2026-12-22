@@ -1535,8 +1535,8 @@ same command kinds and phase sample counts across windows alongside the
 lease rate and slot wait. An exact foreign route means the selected slot
 belonged to another worktree and had a distance of zero. `probe_fresh`
 confirms that Cargo completed through the compiler guard without compiling.
-Metadata shadow comparisons report
-would-be cross-slot candidates and their byte and diagnostic agreement.
+`unit_store` counts the compiler units the [shared store](#compiled-units-shared-between-slots)
+served (`hit`), compiled (`miss`), then `kept` or `refused`, and the time spent on that.
 
 A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
@@ -1709,16 +1709,43 @@ off or on discards the workspace crates' incremental state once. Dependencies,
 commands that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set
 yourself are left as they are.
 
-Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
-debug library metadata compiles of `cagents-git-watch` through this wrapper.
-An eligible successful compile can append fingerprints, compile duration and
-observation duration to the slot's private `metadata-shadow.jsonl`, capped at
-1 MiB per slot. Comparable candidate fingerprints can be checked against the
-recorded metadata and diagnostic digests from other slots. The input
-fingerprints describe files observed after rustc completes. Each command
-still runs its compiler and uses its own incremental state. If a sample
-cannot be read or written, the compiler result stands. Compare the accepted
-samples as a pilot cohort. Leave the variable unset to skip the observer.
+#### Compiled units shared between slots
+
+The same wrapper asks a store beside the slots,
+`~/.cache/cagents-offload/<repository>/unit-store`, before it runs rustc
+(`scripts/cargo_unit_store.py`). Without it, each slot compiles every new
+revision of `main` for itself, and a lease that recompiles the root crate
+costs five to ten times the compiler time of one that doesn't. When any slot has
+already compiled a unit from the same inputs, its outputs are cloned into
+place, its warnings are shown again and rustc doesn't run. The
+[probe](#sharing-a-host-between-several-checkouts) asks too, so a build the
+store covers whole takes no memory shares.
+
+A unit's inputs are the compiler, its arguments, the content of the metadata and
+native archives it links to, every source file and `env!` variable rustc says it
+read, and for a package in the checkout the files a procedural macro can read
+without rustc knowing: its manifest and whatever isn't Rust or Markdown, outside
+hidden directories, `tests`, `benches`, `examples` and packages nested in it.
+The workspace's root package counts only those under `src`. A macro that reads
+files elsewhere needs `package_files` to name them.
+
+The store holds libraries, procedural macros, build scripts and whatever is only
+checked, test targets included. Test harnesses and other executables still link
+in each slot. Outputs mustn't name the slot, so rustc writes `/cagents-slot`
+where the slot's path would go, including in debug information and
+`CAGENTS_CHECKOUT_ROOT`; one that names the slot regardless, as through
+`env!("CARGO_MANIFEST_DIR")`, isn't kept, and `unit-store.jsonl` there says
+which. Every crate above it then compiles in each slot too, so keep such paths
+out of library code. A slot asks for everything again once when it adopts the
+store, and after a command that turned the store off.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `CAGENTS_UNIT_STORE` | `1` | `0` compiles everything. `verify` also compiles what the store has, and notes in `unit-store.jsonl` whether the outputs agree. |
+| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units used longest ago go; a quarter of it below 80 GiB free. |
+
+To turn it off for everyone on the build host, create a file named `off` in the store's
+directory.
 
 A checkout's gate defers to the installed one, `/var/tmp/cagents-cargo-gate`
 (`CAGENTS_BUILD_INSTALLED_GATE`; empty disables this), when the installed
