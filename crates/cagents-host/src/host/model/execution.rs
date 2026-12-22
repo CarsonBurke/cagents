@@ -951,6 +951,15 @@ impl Registry {
     /// Target directories of durable agent work that is running, or accepted
     /// and yet to launch. Removing one would pull it out from under that work.
     pub(crate) fn active_agent_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        Ok(self
+            .active_agents()?
+            .into_iter()
+            .map(|agent| agent.spec.target.directory)
+            .collect())
+    }
+    /// The agents [`Self::active_agent_directories`] is about, among them the
+    /// ones a daemon stop ended, whose conversations can still resume.
+    pub(crate) fn active_agents(&self) -> Result<Vec<Agent>, String> {
         let mut query = self
             .db
             .prepare(
@@ -966,10 +975,7 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        records
-            .iter()
-            .map(|record| decode::<Agent>(record).map(|agent| agent.spec.target.directory))
-            .collect()
+        records.iter().map(|record| decode(record)).collect()
     }
     /// Accepted work can be queued behind the daemon's update write gate before
     /// it owns a hosted actor. Do not lose it from impact merely because there

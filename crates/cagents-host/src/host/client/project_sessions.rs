@@ -2,6 +2,8 @@
 //! resident sources without making the displaying computer attach to them.
 use super::{ClientRequest, ProtocolError, ProtocolErrorCode, ServerResponse, SharedHost};
 use crate::{
+    agent::ActivityState,
+    agent_execution::{Agent, HostedSession},
     device_service::{PreparedWorktreeRemoval, Reply, SessionCloseScope},
     host::{chat, state::ClientId, workspace, worktree_removal::Reservation},
     model::{ProjectKind, TerminalContinuity},
@@ -12,11 +14,16 @@ use crate::{
     },
     repository::{CancellationToken, RepositoryService},
     terminal_ipc::TerminalCloseResult,
+    worktree_deletion::{Session, SessionKind},
 };
 use std::{
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+/// How long the sessions of a worktree being deleted get to close.
+const SESSION_CLOSE_LIMIT: Duration = Duration::from_secs(60);
 
 enum ChatTarget {
     Hosted(Result<Box<chat::CloseTarget>, ProtocolError>),
@@ -58,6 +65,140 @@ pub(super) fn remove_worktree(
             check_close_open(host, deadline).map_err(|error| error.message)
         })
         .map_err(refusal)
+}
+
+/// Closes every session launched in the worktree at `path`. `check` runs
+/// before each one closes.
+pub(in crate::host) fn close_worktree_sessions(
+    host: &SharedHost,
+    client_id: ClientId,
+    path: &Path,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(), ProtocolError> {
+    let deadline = Instant::now() + SESSION_CLOSE_LIMIT;
+    let scope = ProjectSessionScope::new(vec![path.to_owned()], Vec::new());
+    // First, since one that can't be closed then costs no running session.
+    let gate = super::control_gate(host);
+    for agent in stopped_agents(host, client_id, &scope).map_err(refusal)? {
+        let _shared = gate.shared();
+        check_close_open(host, deadline)?;
+        check().map_err(refusal)?;
+        super::super::agent_execution::close_owned(host, &agent.origin, agent.id, None).map_err(
+            |error| {
+                refusal(format!(
+                    "A stopped agent in this worktree couldn't be closed: {error}"
+                ))
+            },
+        )?;
+    }
+    close_owned(host, client_id, None, &scope, || {
+        check_close_open(host, deadline)?;
+        check().map_err(refusal)
+    })
+}
+
+/// The agents in `scope` that no process runs, such as those a daemon stop
+/// ended. Each keeps its place there for a resume until it is closed.
+fn stopped_agents(
+    host: &SharedHost,
+    client_id: ClientId,
+    scope: &ProjectSessionScope,
+) -> Result<Vec<Agent>, String> {
+    let agents = super::super::agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_agents()?;
+    // Read after the agents: one that starts in between is then hosted.
+    let hosted = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        chat::chat_list_inventory(&state)
+            .into_iter()
+            .map(|chat| chat.id)
+            .chain(
+                state
+                    .list(client_id)
+                    .into_iter()
+                    .map(|terminal| terminal.session.id),
+            )
+            .collect::<HashSet<_>>()
+    };
+    Ok(agents
+        .into_iter()
+        .filter(|agent| scope.contains(&agent.spec.target.directory))
+        .filter(|agent| {
+            agent
+                .session
+                .as_ref()
+                .is_some_and(|session| !hosted.contains(&session.id()))
+        })
+        .collect())
+}
+
+/// The sessions [`close_worktree_sessions`] would close.
+pub(in crate::host) fn worktree_sessions(
+    host: &SharedHost,
+    client_id: ClientId,
+    path: &Path,
+) -> Result<Vec<Session>, String> {
+    let working = super::super::agent_execution::live_sessions(host)
+        .into_iter()
+        .filter(|live| live.state == ActivityState::Working || live.state.waits_on_user())
+        .map(|live| live.id)
+        .collect::<HashSet<_>>();
+    let scope = ProjectSessionScope::new(vec![path.to_owned()], Vec::new());
+    let stopped = stopped_agents(host, client_id, &scope)?;
+    let (chats, terminals, background) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // A test run or a server outlives the turn that started it, but not
+        // its session.
+        let background = state
+            .chats
+            .iter()
+            .filter(|(_, record)| {
+                record
+                    .handle()
+                    .background_tasks()
+                    .is_some_and(|tasks| tasks > 0)
+            })
+            .map(|(id, _)| *id)
+            .collect::<HashSet<_>>();
+        (
+            chat::chat_list_inventory(&state),
+            state.list(client_id),
+            background,
+        )
+    };
+    let mut sessions = BTreeMap::new();
+    let chats = chats.into_iter().map(|chat| {
+        let directory = chat.launch.recipe.working_directory;
+        (chat.id, SessionKind::Chat, directory)
+    });
+    let terminals = terminals.into_iter().map(|terminal| {
+        let session = terminal.session;
+        let directory = session.launch.working_directory;
+        (session.id, SessionKind::Terminal, directory)
+    });
+    for (id, kind, directory) in chats.chain(terminals) {
+        if scope.contains(&directory) {
+            // A chat's own terminal closes with it.
+            sessions.entry(id).or_insert(Session {
+                id,
+                kind,
+                working: working.contains(&id) || background.contains(&id),
+            });
+        }
+    }
+    for session in stopped.iter().filter_map(|agent| agent.session.as_ref()) {
+        sessions.entry(session.id()).or_insert(Session {
+            id: session.id(),
+            kind: match session {
+                HostedSession::Chat(_) => SessionKind::Chat,
+                HostedSession::Terminal(_) => SessionKind::Terminal,
+            },
+            working: false,
+        });
+    }
+    Ok(sessions.into_values().collect())
 }
 
 pub(super) fn close(

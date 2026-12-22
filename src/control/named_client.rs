@@ -32,6 +32,15 @@ impl ControlClient {
         )
     }
 
+    /// Reviews or deletes one worktree for the person; see
+    /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
+    pub fn worktree_deletion(
+        &mut self,
+        request: crate::worktree_deletion::Request,
+    ) -> Result<Option<crate::worktree_deletion::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.
