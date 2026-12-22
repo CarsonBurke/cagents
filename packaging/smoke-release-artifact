@@ -26,6 +26,19 @@ require_executable() {
     [[ -f $1 && ! -L $1 && -x $1 ]] || fail "missing executable: ${1##*/}"
 }
 
+# Draws a page with the installed browser host: only that shows its data and
+# resource files, subprocesses and sandbox work as packaged. Chromium refuses to
+# run as root, so a package installed as this namespace's root draws as an
+# ordinary user of a nested one. Releases up to 0.2.19 have no --self-test.
+check_browser_draws() {
+    [[ ${payload[*]} == *browser/cagents-browser* ]] || return 0
+    dpkg --compare-versions "$version" gt 0.2.19 || return 0
+    local -a as_user=()
+    [[ $(id -u) != 0 ]] || as_user=(unshare --user --map-user=1000 --map-group=1000 --)
+    "${as_user[@]}" "$binaries/browser/cagents-browser" --self-test > /tmp/self-test \
+        || fail 'the installed browser host cannot draw a page'
+}
+
 write_payload_report() {
     local -a files=("${payload[@]}")
     if [[ ${payload[*]} == *browser/cagents-browser* ]]; then
@@ -107,6 +120,7 @@ if [[ $artifact == *.AppImage ]]; then
             || fail 'the installed browser host does not run'
         "$binaries/browser/cagents-browser" --help > /tmp/help
         [[ -s /tmp/help ]] || fail 'empty help: browser/cagents-browser'
+        check_browser_draws
     fi
     write_payload_report > /tmp/payload.sha256
     if [[ $CAGENTS_SMOKE_BUNDLED_EDITOR == 1 ]]; then
@@ -268,6 +282,7 @@ if [[ -n $daemon_cli ]]; then
     daemon_cli=
 fi
 if [[ $product != ceditor ]]; then
+    check_browser_draws
     write_payload_report > /tmp/payload.sha256
 fi
 case $artifact in
