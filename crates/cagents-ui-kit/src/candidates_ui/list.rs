@@ -424,6 +424,9 @@ impl<'a> View<'a> {
     /// is one press away.
     fn empty(&self) -> Element<'a, Action> {
         let state = self.state;
+        if state.reads_pull_requests() {
+            return work_ui::reading();
+        }
         let query = state.filter.query.trim();
         let hidden = state.filter.typed().finds_any(&state.rows);
         if hidden || !query.is_empty() {
@@ -463,6 +466,9 @@ impl<'a> View<'a> {
         let state = self.state;
         let nothing = match (state.filter.worked_on, state.filter.pull_requests) {
             (false, PullRequestFilter::Any) => "Nothing",
+            (false, PullRequestFilter::With) if state.misses_pull_requests() => {
+                "Couldn’t read the pull requests"
+            }
             (false, PullRequestFilter::With) => "Nothing with a pull request",
             (false, PullRequestFilter::Without) => "Nothing without a pull request",
             (true, PullRequestFilter::Any) => "Nothing being worked on",
@@ -887,13 +893,22 @@ impl<'a> View<'a> {
         if state.selection.is_empty() {
             return None;
         }
-        let count = state.selection.len();
-        let mut selected = vec![
-            design::body(format!("{count} selected"))
+        let listed = state.selected_rows().len();
+        let hidden = state.selection.len() - listed;
+        let count = |words: String| {
+            design::body(words)
                 .font(cosmic::font::semibold())
                 .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        ];
+        };
+        let all = format!("{} selected", state.selection.len());
+        let mut selected = vec![if hidden == 0 {
+            count(all).into()
+        } else {
+            tooltip(
+                count(format!("{all}, {hidden} hidden")),
+                "Only the selected rows you can see are acted on",
+            )
+        }];
         if !state.selection.covers(&state.shown) {
             let all = format!("Select all {}", state.shown.len());
             selected.push(tooltip(
@@ -944,7 +959,7 @@ impl<'a> View<'a> {
             toolbar = toolbar.push(
                 icon_button(
                     Icon::Delete,
-                    if dismissable == count {
+                    if dismissable == listed {
                         "Dismiss…".to_owned()
                     } else {
                         format!("Dismiss the {dismissable} filed for review…")

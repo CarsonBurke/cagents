@@ -318,6 +318,14 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
     assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
     assert_eq!(current(&state).as_deref(), Some("Third"));
 
+    // A row the filter hides isn't folded away, so nothing unfolds for it.
+    state.update(Action::Query("first".into()));
+    state.open_page(id(2));
+    state.update(Action::Back);
+    assert_eq!(shown(&state), ["# atlas", "First"]);
+    state.update(Action::Query(String::new()));
+    assert!(!state.unfolds());
+
     // A row folded away is unfolded to come back to.
     state.open_page(id(1));
     let effects = state.update(Action::Back);
@@ -365,16 +373,61 @@ fn typing_finds_work_and_enter_opens_the_first() {
     assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
 }
 
+/// Whether the view draws or announces these words.
+fn says(state: &State, words: &str) -> bool {
+    accessible_nodes(state)
+        .iter()
+        .any(|node| node.node().label() == Some(words))
+}
+
+/// The list doesn't say there are no pull requests before GitHub has been
+/// asked, nor when it couldn't be.
+#[test]
+fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
+    let on = |forge: work::Forge, scan_error: Option<&str>| {
+        let mut board = two_projects();
+        board.projects[0].forge = forge;
+        board.projects[0].scan_error = scan_error.map(str::to_owned);
+        let mut state = viewing(board, Vec::new());
+        state.update(Action::PullRequests(PullRequestFilter::With));
+        assert!(shown(&state).is_empty());
+        state
+    };
+    let none = "Nothing with a pull request";
+    let mut state = on(work::Forge::Pending, None);
+    assert!(says(&state, "Reading your work…"));
+    assert!(!says(&state, none) && !says(&state, "Show all"));
+    // The other project's have been read.
+    state.update(Action::Project(Some("/comet/.git".into())));
+    assert!(says(&state, "Nothing with a pull request in comet"));
+
+    // Git couldn't be read, so GitHub won't be asked.
+    assert!(says(
+        &on(work::Forge::Pending, Some("not a repository")),
+        none
+    ));
+
+    let state = on(
+        work::Forge::Unavailable {
+            reason: "gh is not signed in".into(),
+        },
+        None,
+    );
+    assert!(says(&state, "Couldn’t read the pull requests"));
+    assert!(says(&state, "Show all"));
+
+    let synced = work::Forge::Synced {
+        at_unix_ms: NOW,
+        error: None,
+    };
+    assert!(says(&on(synced, None), none));
+}
+
 /// With nothing listed, the view says what was looked for, or which choices
 /// leave nothing. Work that only those hide is one press away, and what is
 /// typed stays.
 #[test]
 fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
-    let says = |state: &State, words: &str| {
-        accessible_nodes(state)
-            .iter()
-            .any(|node| node.node().label() == Some(words))
-    };
     let mut state = viewing(two_projects(), Vec::new());
     state.update(Action::Query("no such thing".into()));
     assert!(says(&state, "Nothing matches “no such thing”"));
@@ -1204,10 +1257,25 @@ fn the_selection_outlasts_reads_and_filters_and_drops_what_is_gone() {
     read(&mut state, Ok(candidates));
     assert_eq!(state.selected(), [filed(1), filed(5)]);
 
-    // A filter hides rows without letting them go: they follow those listed.
+    // A filter hides rows without letting them go, and nothing is done to
+    // them unseen.
     state.update(Action::Query("candidate 5".into()));
     assert_eq!(shown(&state), ["Candidate 5"]);
-    assert_eq!(state.selected(), [filed(5), filed(1)]);
+    assert_eq!(state.selected(), [filed(5)]);
+    assert!(says(&state, "2 selected, 1 hidden"));
+    let effects = state.update(Action::DismissSelected);
+    let [Effect::ConfirmDismiss(targets)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(targets.iter().map(|it| it.id).collect::<Vec<_>>(), [id(5)]);
+
+    state.update(Action::Query("candidate 3".into()));
+    assert!(says(&state, "2 selected, 2 hidden"));
+    assert!(state.update(Action::DismissSelected).is_empty());
+
+    state.update(Action::Query(String::new()));
+    assert_eq!(state.selected(), [filed(1), filed(5)]);
+    assert!(says(&state, "2 selected"));
 }
 
 /// A candidate queued before stewarding was a prompt is still there to
@@ -1992,4 +2060,102 @@ fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
         responsive.iter().any(|name| name == "Try again"),
         "without an active outage banner, Try again remains available: {responsive:?}"
     );
+}
+
+/// The window's projects, by their names, as [`Facts::of`] reads them.
+fn opened(state: &mut State, projects: &[&str]) {
+    state.facts.projects = projects
+        .iter()
+        .map(|name| (PathBuf::from(format!("/{name}/.git")), (*name).to_owned()))
+        .collect();
+}
+
+fn asked(effects: &[Effect]) -> Vec<&work::ItemKey> {
+    let [Effect::ReadAsked(items)] = effects else {
+        panic!("{effects:?}");
+    };
+    items.iter().map(|item| &item.key).collect()
+}
+
+fn refused(effects: &[Effect]) -> &str {
+    let [Effect::Notice { text, warning, .. }] = effects else {
+        panic!("{effects:?}");
+    };
+    assert!(warning);
+    text
+}
+
+/// An agent is asked about the rows selected that the person can see, or
+/// about the row the keyboard is on.
+#[test]
+fn an_agent_is_asked_about_the_rows_on_screen() {
+    let none = Modifiers::empty();
+    let key = |name: &str| work::ItemKey::Branch(name.into());
+    let mut board = two_projects();
+    board.items[0].pull_request = Some(pull_request(7, "First"));
+    let mut state = viewing(board, Vec::new());
+    opened(&mut state, &["atlas", "comet"]);
+
+    let effects = press(&mut state, "/", none);
+    assert_eq!(asked(&effects), [&key("a")]);
+    let [Effect::ReadAsked(items)] = &effects[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        items[0].pull_request.as_deref(),
+        Some(pull_request(7, "First").url.as_str())
+    );
+    assert!(
+        press(&mut state, "/", none).is_empty(),
+        "one chat at a time"
+    );
+    let read: Vec<_> = items
+        .iter()
+        .map(|item| (item.clone(), ItemRecord::default()))
+        .collect();
+    let effects = state.update(Action::AskedRead(Ok(read.clone())));
+    assert!(matches!(&effects[..], [Effect::OpenAsked(items)] if *items == read));
+    assert!(state.selected().is_empty(), "the row is not selected by it");
+
+    press(&mut state, " ", none);
+    press(&mut state, "Down", Modifiers::SHIFT);
+    assert_eq!(picked(&state), ["First", "Second"]);
+    let effects = press(&mut state, "/", none);
+    assert_eq!(asked(&effects), [&key("a"), &key("b")]);
+    let effects = state.update(Action::AskedRead(Err("Restarting".into())));
+    assert!(refused(&effects).starts_with("Couldn't read your comments"));
+
+    // What a filter hides stays selected and is not asked about.
+    state.update(Action::Query("Second".into()));
+    let effects = press(&mut state, "/", none);
+    assert_eq!(asked(&effects), [&key("b")]);
+    state.update(Action::AskedRead(Ok(Vec::new())));
+    state.update(Action::Query("Third".into()));
+    let effects = press(&mut state, "/", none);
+    assert!(refused(&effects).contains("hidden"));
+}
+
+/// An agent works in one project, which has to be open for a chat to start
+/// there. The selection stays, to be narrowed.
+#[test]
+fn an_agent_is_asked_about_one_open_project() {
+    let none = Modifiers::empty();
+    let mut state = viewing(two_projects(), Vec::new());
+    opened(&mut state, &["atlas"]);
+    press(&mut state, "a", Modifiers::CTRL);
+    let effects = press(&mut state, "/", none);
+    assert!(refused(&effects).contains("one project"));
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+
+    state.update(Action::CheckProject("/atlas/.git".into()));
+    assert_eq!(picked(&state), ["Third"]);
+    let effects = press(&mut state, "/", none);
+    assert!(refused(&effects).contains("isn't open"));
+
+    // An answer that comes once the view was let go of opens nothing.
+    state.update(Action::CheckProject("/atlas/.git".into()));
+    state.update(Action::CheckProject("/comet/.git".into()));
+    asked(&press(&mut state, "/", none));
+    state.reset();
+    assert!(state.update(Action::AskedRead(Ok(Vec::new()))).is_empty());
 }

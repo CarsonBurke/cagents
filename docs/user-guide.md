@@ -717,18 +717,20 @@ much is not committed yet. Work nobody touched for as long as makes a card
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
 as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
-mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows keep their
-places while you go through them, and are put in order when you come back to the
-view.
+mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
+stay selected when a filter hides them, but are left alone until they are
+listed again. Rows keep their places while you go through them, and are put in
+order when you come back to the view.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
 there. **Working** keeps only what an agent is on.
 
 An agent can file its branch for review with `cagents candidates create`, which
-gives the row a title and description of its own and a page to read them on. A
-worktree or conversation whose work was filed links to that page. A selection
-of filed work can be dismissed together.
+gives the row a title and description of its own and a page to read them on.
+Until it has a pull request, press the branches button to list it. A worktree
+or conversation whose work was filed links to that page. A selection of filed
+work can be dismissed together.
 
 Candidates are on by default. To remove them, turn off **Show candidates**
 under **Settings → General → Work**. The view, its button, links, palette

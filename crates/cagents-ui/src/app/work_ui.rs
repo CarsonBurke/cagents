@@ -499,6 +499,8 @@ mod tests {
         use crate::work_ui::{CardRef, Layout};
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.settings.candidates_enabled = true;
+        // None of the work pushed here has a pull request.
+        app.settings.candidates_pull_request_filter = crate::settings::PullRequestFilter::Any;
         app.refresh_ui.focused = true;
         drop(app.open_utility_card(CardKind::Work));
         app.workspace.resize_viewport(1200.0);
@@ -541,7 +543,6 @@ mod tests {
                     subject: None,
                     summary: None,
                     size: None,
-                    record: Default::default(),
                 })
                 .collect();
             let projects = vec![crate::work::Project {

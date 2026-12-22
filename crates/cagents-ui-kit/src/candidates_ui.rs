@@ -46,7 +46,7 @@ use crate::{
     settings::PullRequestFilter,
     sidebar::SidebarProject,
     ui_controls::{Icon, listbox::option_id},
-    work::Board,
+    work::{Board, Forge},
     work_ui::{self, CardRef},
 };
 
@@ -542,6 +542,36 @@ impl State {
         }
     }
 
+    /// Whether the list waits for GitHub: it keeps pull requests, and those
+    /// of a project it covers haven't been read yet.
+    fn reads_pull_requests(&self) -> bool {
+        self.keeps_pull_requests_of(|project| {
+            project.forge == Forge::Pending && project.scan_error.is_none()
+        })
+    }
+
+    /// Whether the list may lack pull requests: it keeps those alone, and
+    /// GitHub couldn't be read for a project it covers.
+    fn misses_pull_requests(&self) -> bool {
+        self.keeps_pull_requests_of(|project| matches!(project.forge, Forge::Unavailable { .. }))
+    }
+
+    fn keeps_pull_requests_of(&self, is: impl Fn(&crate::work::Project) -> bool) -> bool {
+        self.filter.pull_requests == PullRequestFilter::With
+            && self.board.as_ref().is_some_and(|board| {
+                board
+                    .projects
+                    .iter()
+                    .filter(|project| {
+                        self.filter
+                            .project
+                            .as_ref()
+                            .is_none_or(|only| *only == project.repository)
+                    })
+                    .any(is)
+            })
+    }
+
     pub fn pull_request_filter(&self) -> PullRequestFilter {
         self.filter.pull_requests
     }
@@ -903,8 +933,10 @@ impl State {
                 // The keyboard returns to the row it left, which a link to
                 // the page may never have been on.
                 if let Some(card) = self.card_of(page.id()) {
+                    let mut old = self.listing.old.iter().map(|row| &self.rows[*row].card);
+                    let folded = !self.unfolds() && old.any(|old| *old == card);
                     self.cursor = Some(Cursor::Card(card));
-                    if self.cursor_line().is_none() && !self.unfolds() {
+                    if folded {
                         self.unfolded = Some(true);
                         self.set_lines();
                     }
@@ -1294,8 +1326,8 @@ impl State {
         self.modifiers = modifiers;
     }
 
-    /// The work selected: what is listed, in the list's order, then any the
-    /// filter hides.
+    /// The selected work an action takes: what is listed, in the list's
+    /// order. Nobody acts on work they can't see is included.
     pub fn selected(&self) -> Vec<CardRef> {
         self.selected_rows()
             .into_iter()
@@ -1303,23 +1335,15 @@ impl State {
             .collect()
     }
 
-    /// The rows selected: those listed, in order, then any the filter hides.
+    /// The selected rows that are listed, in order. What the filters hide or
+    /// the line at the end folds away stays selected, and the bar counts it.
     fn selected_rows(&self) -> Vec<&Row> {
-        if self.selection.is_empty() {
-            return Vec::new();
-        }
-        let mut hidden = vec![true; self.rows.len()];
-        let mut order = Vec::with_capacity(self.rows.len());
-        for line in &self.lines {
-            if let Line::Row(row) = line {
-                hidden[*row] = false;
-                order.push(*row);
-            }
-        }
-        order.extend((0..self.rows.len()).filter(|row| hidden[*row]));
-        order
-            .into_iter()
-            .map(|row| &self.rows[row])
+        self.lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Row(row) => Some(&self.rows[*row]),
+                Line::Project(_) | Line::Old => None,
+            })
             .filter(|row| self.selection.contains(&row.card))
             .collect()
     }
@@ -1371,7 +1395,7 @@ impl State {
         Ok(rows)
     }
 
-    /// The selected work that was filed for review and is in a state
+    /// The selected work listed that was filed for review and is in a state
     /// `admits`, in the list's order.
     fn targets(&self, admits: fn(&CandidateState) -> bool) -> Vec<&Candidate> {
         self.selected_rows()

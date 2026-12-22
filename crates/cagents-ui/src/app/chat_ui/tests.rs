@@ -17001,7 +17001,6 @@ impl PullRequestSurfaces {
             subject: None,
             summary: None,
             size: None,
-            record: Default::default(),
         };
         drop(
             self.app
