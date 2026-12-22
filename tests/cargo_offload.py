@@ -1835,6 +1835,13 @@ fn bounded_allocation() {
                     self.assertIn("`cargo-gate exec` without --hold", result.stderr)
         self.assertFalse((self.root / "local-build").exists())
 
+    def test_a_build_that_cannot_take_its_turn_in_a_hold_is_refused(self):
+        directory = self.root / "runtime" / "cagents-hold-held"
+        (directory / "lock.builds").mkdir(parents=True)
+        result, leases = self.build_under_hold(True)
+        self.assertEqual((result.returncode, leases), (78, 0), result.stderr)
+        self.assertIn("could not take a turn in the build slot", result.stderr)
+
     def test_a_hold_builds_another_checkout_in_its_slot(self):
         # On a host of one slot, a lease for the other checkout would wait
         # for the hold around it.

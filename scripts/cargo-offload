@@ -3539,8 +3539,11 @@ class Offload:
             if not isinstance(held, dict):
                 return None
             descriptor = os.open(held["lock"], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-        except (ValueError, KeyError, TypeError, OSError):
+        except (ValueError, KeyError, TypeError, FileNotFoundError):
             return None
+        except OSError as error:
+            raise Refusal("this runs inside a command that may hold a build slot, but its lock "
+                          f"could not be read: {error}") from None
         try:
             if os.fstat(descriptor).st_uid != os.getuid():
                 return None
@@ -3575,8 +3578,10 @@ class Offload:
         when that hold ended while this waited its turn."""
         try:
             builds = open(held[2] + ".builds", "a")
-        except OSError:
+        except FileNotFoundError:
             return None
+        except OSError as error:
+            raise Refusal(f"could not take a turn in the build slot this command holds: {error}") from None
         with builds:
             # One build at a time in the slot, as a lease of its own would be.
             deadline = admission_deadline(self.environment)

@@ -1408,8 +1408,9 @@ times. Tests run in that slot too, as `test:lib --clippy`'s do before it
 checks the lane there. A Cargo command run from another
 checkout of the repository inside COMMAND builds in that slot as well, and so
 does a nested `exec --hold`: a second slot would leave the first idle while it
-waited. For another repository or build host the held slot cannot serve, so the
-gate refuses at once and says what to do. Once the hold's lease has ended, a
+waited. For another repository or remote build host the held slot cannot serve,
+so the gate refuses at once and says what to do; a build sent to this host with
+`CAGENTS_BUILD_REMOTE=local` needs no slot there and builds as usual. Once the hold's lease has ended, a
 Cargo command leases a slot of its own. Anything slow
 between its builds would keep the slot leased while it ran, so leave `--hold`
 off for such a script. A Cargo
