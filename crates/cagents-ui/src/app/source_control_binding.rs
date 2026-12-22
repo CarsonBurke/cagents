@@ -1119,6 +1119,7 @@ where
             let lost = before.map(|before| LostDiscard {
                 before: before.into_iter().map(|saved| saved.recovery).collect(),
                 selected,
+                problem: None,
             });
             (Err(error), lost.map_or(Ok(None), Err))
         }
@@ -1132,17 +1133,22 @@ pub struct LostDiscard {
     /// The discards already saved when it was asked for.
     before: HashSet<String>,
     selected: HashSet<RepoPath>,
+    /// What the panel said when the answer was lost, which finding the
+    /// discard contradicts.
+    pub(super) problem: Option<sidebar::MutationProblem>,
 }
 
 impl LostDiscard {
-    /// Which of `saved`, latest first, it is. An older one can appear in the
-    /// list only when a newer one leaves it, and after those known before.
+    /// Which of `saved`, latest first, it is: the first made since it was
+    /// asked for, as the same files can have been discarded again after it.
+    /// One from before it can appear in the list when a newer one leaves it,
+    /// but only after those known then.
     pub(super) fn find(&self, saved: &[SavedDiscard]) -> Option<SavedDiscard> {
         let known = |saved: &SavedDiscard| self.before.contains(&saved.recovery);
         let newer = saved.iter().rposition(known).unwrap_or(saved.len());
         saved[..newer]
             .iter()
-            .find(|saved| {
+            .rfind(|saved| {
                 !known(saved) && saved.paths.iter().all(|path| self.selected.contains(path))
             })
             .cloned()

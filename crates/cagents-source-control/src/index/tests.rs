@@ -972,15 +972,13 @@ fn discard_recovery_restores_bytes_modes_non_utf8_paths_and_nested_directories()
     );
     assert!(worktree.join(file.as_path()).symlink_metadata().is_err());
     assert!(worktree.join(link.as_path()).symlink_metadata().is_err());
-    assert_eq!(fs::read_dir(&worktree).unwrap().count(), 2);
+    // Only `.git` is left: the folders this emptied are gone.
+    assert_eq!(fs::read_dir(&worktree).unwrap().count(), 1);
     assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 3);
     fs::write(&other_link, b"changed after discard").unwrap();
     fs::set_permissions(&other_link, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Reopen recovery from the persisted manifest. Remove the now-empty
-    // directories to verify restore can reconstruct the original path.
-    fs::remove_dir(worktree.join("new/inner")).unwrap();
-    fs::remove_dir(worktree.join("new")).unwrap();
+    // Reopen recovery from the persisted manifest.
     let service = service();
     let index = Index::new(&service);
     let recoveries = index.saved_discards(&worktree).unwrap();
@@ -1174,8 +1172,7 @@ fn undoing_a_discard_restores_tracked_deleted_and_untracked_files_exactly() {
     for name in ["modified", "deleted", "gone/nested"] {
         assert_eq!(fs::read(worktree.join(name)).unwrap(), b"committed\n");
     }
-    assert!(!worktree.join("new/file").exists());
-    fs::remove_dir(worktree.join("new")).unwrap();
+    assert!(!worktree.join("new").exists());
 
     let restored = index
         .restore_discarded(&worktree, None, &recovery, &cancel)
@@ -1334,6 +1331,40 @@ fn after_git(
         }
     };
     RepositoryService::new("git", Arc::new(AfterGit(after)))
+}
+
+/// Undo makes folders with ordinary permissions, so one with its own stays.
+#[test]
+fn a_discard_removes_only_the_ordinary_folders_it_empties() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.tracked.clear();
+    let files = ["emptied/deep/file", "shared/file", "private/file"];
+    for name in files {
+        fs::create_dir_all(worktree.join(name).parent().unwrap()).unwrap();
+        fs::write(worktree.join(name), "work\n").unwrap();
+    }
+    fs::write(worktree.join("shared/other"), "stays\n").unwrap();
+    fs::set_permissions(worktree.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+    request.untracked = files.map(path).to_vec();
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    assert!(!worktree.join("emptied").exists());
+    assert!(worktree.join("shared/other").exists());
+    assert!(worktree.join("private").is_dir());
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert_eq!(restored.recovery, None, "{restored:?}");
+    for name in files {
+        assert_eq!(fs::read(worktree.join(name)).unwrap(), b"work\n");
+    }
+    let private = fs::metadata(worktree.join("private")).unwrap();
+    assert_eq!(private.mode() & 0o7777, 0o700);
 }
 
 /// Git would replace the only copy of the one that can't be saved.

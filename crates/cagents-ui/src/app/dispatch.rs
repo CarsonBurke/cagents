@@ -3207,19 +3207,30 @@ impl Cagents {
                 match undo {
                     Ok(Some(undo)) => self.sidebar_state.offer_discard_undo(&key, undo),
                     Ok(None) => {}
-                    Err(lost) => self
-                        .lost_discards
-                        .entry(key.clone())
-                        .or_default()
-                        .push(lost),
+                    Err(mut lost) => {
+                        lost.problem = report.as_ref().map(sidebar::MutationReport::problem);
+                        self.lost_discards
+                            .entry(key.clone())
+                            .or_default()
+                            .push(lost);
+                    }
                 }
                 handled!(self.index_mutation_settled(key, operation, report, false))
             }
             Message::LostDiscardsRead { key, lost, result } => {
                 match result {
                     Ok(saved) => {
-                        for undo in lost.iter().filter_map(|lost| lost.find(&saved)) {
+                        for lost in lost {
+                            let Some(undo) = lost.find(&saved) else {
+                                continue;
+                            };
                             self.sidebar_state.offer_discard_undo(&key, undo);
+                            // The panel said these files weren't discarded.
+                            if let Some(source) = self.source_control_model_mut(&key)
+                                && source.error == lost.problem
+                            {
+                                source.set_error(None);
+                            }
                         }
                     }
                     // The next read of the worktree asks again.

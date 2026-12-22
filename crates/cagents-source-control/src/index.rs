@@ -910,6 +910,9 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 match moved {
                     Ok(warning) => {
                         applied.push(path.clone());
+                        if warning.is_none() {
+                            discard_recovery::prune_empty_parents(checkout.root(), path);
+                        }
                         if let Some(reason) = warning {
                             failures.push(MutationFailure::Path {
                                 path: path.clone(),
@@ -1214,7 +1217,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             .is_ok_and(|kept| kept.is_none_or(|(_, paths)| paths.is_empty()));
         if done && let Err(error) = store.remove_batch(&batch) {
             failures.push(MutationFailure::Rejected {
-                reason: format!("could not retire discard recovery: {error}"),
+                reason: format!("the saved copies could not be cleared: {error}"),
             });
         }
         if let Err(error) = index_lock.release() {

@@ -209,6 +209,19 @@ fn a_device_undoes_a_discard_in_the_checkout_it_was_asked_about() {
     assert_eq!(undone.recovery, None, "{undone:?}");
     assert_eq!(fs::read(checkout.join("notes")).unwrap(), b"work\n");
     assert!(list().is_empty());
+
+    // Each names all its paths, so one answer lists only the latest.
+    for number in 0..=crate::OFFERED_DISCARDS {
+        let name = format!("draft-{number}");
+        fs::write(checkout.join(&name), &name).unwrap();
+        ask(RepositoryRequest::DiscardUndoably(DiscardRequest {
+            worktree: checkout.clone(),
+            tracked: Vec::new(),
+            untracked: vec![RepoPath::parse(&name).unwrap()],
+            confirmed: true,
+        }));
+    }
+    assert_eq!(list().len(), crate::OFFERED_DISCARDS);
 }
 
 #[test]

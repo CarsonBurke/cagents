@@ -16,13 +16,21 @@ fn a_lost_discard_is_looked_for_until_the_worktree_answers() {
     let lost = LostDiscard {
         before: HashSet::new(),
         selected: [path("a.rs")].into(),
+        problem: None,
     };
     drop(app.update(Message::SourceControlDiscarded {
         key: key.clone(),
         operation,
-        report: None,
-        undo: Err(lost.clone()),
+        report: mutation_report(
+            MutationOperation::Discard,
+            Err("the connection closed".to_owned()),
+        ),
+        undo: Err(lost),
     }));
+    let source = |app: &Cagents| app.source_control_model(&key).unwrap().error.clone();
+    let problem = source(&app).expect("the discard is reported as failed");
+    let lost = app.lost_discards[&key].clone();
+    assert_eq!(lost[0].problem.as_ref(), Some(&problem));
     let waits = |app: &Cagents| app.lost_discards.contains_key(&key);
     let read = |app: &mut Cagents, result| {
         drop(app.update(Message::SourceControlLoaded {
@@ -48,7 +56,7 @@ fn a_lost_discard_is_looked_for_until_the_worktree_answers() {
     let found = |app: &mut Cagents, result| {
         drop(app.update(Message::LostDiscardsRead {
             key: key.clone(),
-            lost: vec![lost.clone()],
+            lost: lost.clone(),
             result,
         }));
     };
@@ -57,8 +65,12 @@ fn a_lost_discard_is_looked_for_until_the_worktree_answers() {
     assert!(app.sidebar_state.discard_undo(&key).is_none());
     read(&mut app, answers());
     let kept = saved("1", &["a.rs"]);
+    app.source_control_model_mut(&key)
+        .unwrap()
+        .set_error(Some(problem));
     found(&mut app, Ok(vec![kept.clone()]));
     assert_eq!(app.sidebar_state.discard_undo(&key), Some(&kept));
+    assert_eq!(source(&app), None, "it did discard them");
     assert!(!waits(&app));
 }
 
@@ -156,6 +168,9 @@ fn a_lost_answer_offers_only_what_that_discard_saved() {
         discard_lost.find(&saved.iter().copied().cloned().collect::<Vec<_>>())
     };
     assert_eq!(find(&[&this, &earlier]), Some(this.clone()));
+    // The same files, discarded again before it was found.
+    let later = saved("4", &["a.rs", "new.rs"]);
+    assert_eq!(find(&[&later, &this, &earlier]), Some(this.clone()));
     // Another window's, of other files.
     let other = saved("3", &["a.rs", "elsewhere.rs"]);
     assert_eq!(find(&[&other, &this]), Some(this.clone()));

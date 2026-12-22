@@ -13,14 +13,11 @@ use cagents::{
 use std::{
     collections::{BTreeSet, HashMap},
     ffi::{CString, OsStr, OsString},
-    fs::{File, Metadata, Permissions},
+    fs::{File, Metadata},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt},
-        },
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::Path,
     sync::Arc,
@@ -108,9 +105,7 @@ impl Store {
         if create && directory.metadata()?.mode() & 0o7777 == 0o2700 {
             // A new folder takes the setgid bit from its parent, as in a
             // repository shared by a group.
-            directory
-                .retained_directory()?
-                .set_permissions(Permissions::from_mode(0o700))?;
+            fs_safety::set_directory_permissions(&directory, 0o700)?;
         }
         fs_safety::verify_recovery_directory_private(&directory, &directory.metadata()?)?;
         fs_safety::DirectoryNamespace::acquire(&directory)?;
@@ -369,7 +364,10 @@ fn past_limit() -> io::Error {
 
 /// What stands at a tracked path before Git restores it.
 pub(super) enum TrackedEntry {
-    Absent,
+    Absent {
+        /// The filesystem its folder is on, or would be made on.
+        device: u64,
+    },
     File {
         parent: Root,
         name: OsString,
@@ -390,7 +388,7 @@ pub(super) enum TrackedStamp {
 impl TrackedEntry {
     pub(super) fn stamp(&self) -> TrackedStamp {
         match self {
-            Self::Absent => TrackedStamp::Absent,
+            Self::Absent { .. } => TrackedStamp::Absent,
             Self::File { metadata, .. } => {
                 TrackedStamp::File(identity(metadata), FileRevision::from_metadata(metadata))
             }
@@ -401,7 +399,11 @@ impl TrackedEntry {
     pub(super) fn read(checkout: &Root, path: &RepoPath) -> io::Result<Self> {
         let (parent, name) = match fs_safety::open_parent_beneath(checkout, path.as_path()) {
             Ok(found) => found,
-            Err(error) if error.is_not_found() => return Ok(Self::Absent),
+            Err(error) if error.is_not_found() => {
+                return Ok(Self::Absent {
+                    device: nearest_folder(checkout, path)?.metadata()?.dev(),
+                });
+            }
             // Git would delete whatever took the folder's place.
             Err(error) => {
                 return Err(io::Error::other(format!(
@@ -419,10 +421,26 @@ impl TrackedEntry {
             Ok(_) => Err(io::Error::other(
                 "only regular files and symlinks can be discarded",
             )),
-            Err(error) if error.is_not_found() => Ok(Self::Absent),
+            Err(error) if error.is_not_found() => Ok(Self::Absent {
+                device: parent.metadata()?.dev(),
+            }),
             Err(error) => Err(io::Error::other(error)),
         }
     }
+}
+
+/// The deepest folder above `path` that exists.
+fn nearest_folder(checkout: &Root, path: &RepoPath) -> io::Result<Root> {
+    for folder in path.as_path().ancestors().skip(1) {
+        if folder.as_os_str().is_empty() {
+            break;
+        }
+        match fs_safety::open_directory_beneath(checkout, folder) {
+            Err(error) if error.is_not_found() => {}
+            found => return found.map_err(io::Error::other),
+        }
+    }
+    checkout.try_clone()
 }
 
 impl Batch {
@@ -439,15 +457,21 @@ impl Batch {
     /// for Git to replace.
     pub(super) fn save(&mut self, position: usize, entry: &TrackedEntry) -> io::Result<()> {
         let slot = position.to_string();
-        if let TrackedEntry::File { parent, .. } = entry
-            && parent.metadata()?.dev() != self.directory.metadata()?.dev()
+        // A folder's, since a file in an overlay can report another one's.
+        let device = match entry {
+            TrackedEntry::Absent { device } => Some(*device),
+            TrackedEntry::File { parent, .. } => Some(parent.metadata()?.dev()),
+            TrackedEntry::Directory => None,
+        };
+        if let Some(device) = device
+            && device != self.directory.metadata()?.dev()
         {
             return Err(io::Error::other(
                 "its folder is on another filesystem, where undo could not put it back",
             ));
         }
         match entry {
-            TrackedEntry::Absent => {
+            TrackedEntry::Absent { .. } => {
                 self.remaining.reserve(0)?;
                 fs_safety::open_or_create_within(
                     &self.directory,
@@ -752,11 +776,23 @@ pub(super) fn fingerprint(root: &Root, path: &Path) -> io::Result<String> {
 
 /// Removes the folders above `path` that are now empty, never the checkout
 /// itself. Git shows no empty folder, so nothing else would say they remain.
+///
+/// One with other permissions or another owner than its parent stays: what is
+/// put back later makes its folders anew, and could not give those back.
 pub(super) fn prune_empty_parents(checkout: &Root, path: &RepoPath) {
     let mut directory = path.as_path().parent();
     while let Some(empty) = directory.filter(|path| !path.as_os_str().is_empty()) {
+        let access = |metadata: Metadata| (metadata.mode(), metadata.uid(), metadata.gid());
         let removed = fs_safety::open_parent_beneath(checkout, empty)
-            .and_then(|(parent, name)| fs_safety::remove_directory_within(&parent, &name));
+            .map_err(io::Error::other)
+            .and_then(|(parent, name)| {
+                let folder = fs_safety::metadata_beneath(&parent, Path::new(&name))
+                    .map_err(io::Error::other)?;
+                if access(folder) != access(parent.metadata()?) {
+                    return Err(io::Error::other("the folder has permissions of its own"));
+                }
+                fs_safety::remove_directory_within(&parent, &name).map_err(io::Error::other)
+            });
         if removed.is_err() {
             return;
         }
@@ -779,7 +815,7 @@ fn remove_batch(store: &Root, batch: &Root) -> io::Result<()> {
             if let Some(slot) = slot(name)
                 && left.get(&slot) != Some(&fingerprint(batch, Path::new(name))?)
             {
-                return Err(newer_kept(batch, name));
+                return Err(newer_kept(batch, name, "copy it from there if you need it"));
             }
         }
     }
@@ -854,7 +890,7 @@ fn replace(
     if !taken.as_ref().is_ok_and(|taken| taken == left) {
         return Err(match put_back() {
             Ok(()) => taken.err().unwrap_or_else(changed),
-            Err(_) => newer_kept(batch, aside),
+            Err(_) => newer_kept(batch, aside, MAKE_ROOM),
         });
     }
     let restored = match fs_safety::metadata_beneath(batch, Path::new(slot)) {
@@ -885,8 +921,7 @@ fn drop_gits(batch: &Root, aside: &OsStr, left: &str) -> io::Result<()> {
 
 /// Returns a file an earlier undo took away that turned out not to be Git's,
 /// when something stood in its place by then or the undo was cut short. The
-/// saved copy waits for that, so a batch with nothing left to restore holds
-/// nobody's newer work.
+/// saved copy waits for that, so that undoing again still settles both.
 fn return_newer(
     batch: &Root,
     aside: &OsStr,
@@ -900,7 +935,7 @@ fn return_newer(
     }
     move_into_place(batch, aside, checkout, path).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
-            newer_kept(batch, aside)
+            newer_kept(batch, aside, MAKE_ROOM)
         } else {
             error
         }
@@ -911,10 +946,11 @@ fn changed() -> io::Error {
     io::Error::other("the file changed after it was discarded; move or rename it, then undo again")
 }
 
-fn newer_kept(batch: &Root, aside: &OsStr) -> io::Error {
+const MAKE_ROOM: &str = "move or rename what is in its place, then undo again";
+
+fn newer_kept(batch: &Root, aside: &OsStr, remedy: &str) -> io::Error {
     io::Error::other(format!(
-        "a newer version of the file is kept in {}; move or rename what is in its place, then \
-         undo again",
+        "a newer version of the file is kept in {}; {remedy}",
         batch.path().join(aside).display()
     ))
 }
@@ -1085,7 +1121,10 @@ pub(super) fn left_by_git(batch: &Root) -> io::Result<HashMap<OsString, String>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{
+        fs::{self, Permissions},
+        os::unix::fs::PermissionsExt,
+    };
 
     /// Checkouts that share a folder share its store. Listing from one
     /// waits while another's discard holds it, rather than failing.
@@ -1440,6 +1479,25 @@ mod tests {
         fs::write(undo.aside(), "committed").unwrap();
         undo.remove().unwrap();
         assert!(!undo.batch.path().exists());
+    }
+
+    /// Neither a copy nor Git's file can be moved to another filesystem and
+    /// back, so undoing would fail each time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_on_another_filesystem_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = Root::open(&fixture.path().canonicalize().unwrap()).unwrap();
+        let store = Store::open_in(&checkout, true).unwrap().unwrap();
+        let mounted = Root::open(Path::new(&format!("/proc/{}", std::process::id()))).unwrap();
+        for name in ["cmdline", "deleted", "deleted/nested/file"] {
+            let path = RepoPath::parse(name).unwrap();
+            let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+            let entry = TrackedEntry::read(&mounted, &path).unwrap();
+            let refused = batch.save(0, &entry).unwrap_err().to_string();
+            assert!(refused.contains("another filesystem"), "{name}: {refused}");
+            assert!(!store.finish(batch).unwrap());
+        }
     }
 
     /// A folder made in a setgid one is setgid too, but still private.
