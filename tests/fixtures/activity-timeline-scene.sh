@@ -120,6 +120,19 @@ if found:
 ' "$1"
 }
 
+# Where the composer's placeholder reads that sending steers. Only the screen
+# shows it, and reading that can miss the first letters.
+steering_composer() {
+    local at
+    for _ in 1 2 3 4 5; do
+        at=$(find_text 'er this turn')
+        [ -z "$at" ] || { printf '%s\n' "$at"; return 0; }
+        sleep 1
+    done
+    printf '%s\n' 'activity-timeline-scene: no steering composer' >&2
+    return 1
+}
+
 open_channel() {
     local opened=false
     for _ in 1 2 3; do
@@ -238,16 +251,13 @@ if [ "$scene" = steered ]; then
     # step running; the reader steers it there.
     wait_recorded 'activity-steered-05-' 120
     sleep 2
-    # The composer's placeholder; reading it can drop the first letter, or
-    # join it to the Add button before it, so click well inside the words.
-    at=$(find_text 'teer this turn')
-    [ -n "$at" ] || { printf '%s\n' 'activity-timeline-scene: no steering composer' >&2; exit 1; }
-    evidence drive click "$((${at%,*} + 60)),${at#*,}" >/dev/null
+    at=$(steering_composer)
+    evidence drive click "$((${at%,*} + 30)),${at#*,}" >/dev/null
     evidence drive type 'Use the fonts the worker image already installs rather than bundling one.' >/dev/null
     evidence drive key ctrl+Return >/dev/null
     sleep 2
     # Sent, the words are in the transcript and the composer is empty again.
-    if [ -z "$(find_text 'worker image already')" ] || [ -z "$(find_text 'teer this turn')" ]; then
+    if [ -z "$(find_text 'worker image already')" ] || ! steering_composer >/dev/null; then
         printf '%s\n' 'activity-timeline-scene: the steer was not sent' >&2
         exit 1
     fi
