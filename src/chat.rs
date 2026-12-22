@@ -2835,6 +2835,43 @@ pub const CONTINUE_AFTER_UPDATE: &str = "cagents was updated while you were work
 /// The summary of the notice that stands for [`CONTINUE_AFTER_UPDATE`].
 pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents update";
 
+/// What the daemon asks a conversation it moved to another account, because
+/// the one it was on ran out during a turn. [`continue_on_account`] puts the
+/// line the reader sees before it.
+///
+/// A message sent in the moment before the move is in the conversation
+/// without an answer, which only the conversation itself can tell.
+pub const CONTINUE_ON_ACCOUNT: &str = "cagents moved this conversation to another account because the one it was using ran out of usage, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again. If a message above has no answer yet, answer it.";
+
+/// The sentence every prompt [`internal_prompt`] recognizes contains, for a
+/// search of encoded items that opens only those that may hold one.
+pub const CARRY_ON: &str =
+    "Check what you had already done, then carry on with the task from where you left off.";
+
+/// The prompt that carries a conversation on after a move to another
+/// account. `notice` is one line and says what happened to a reader; `ended`
+/// is how many background commands ended with the account's process.
+#[cfg(feature = "host")]
+pub fn continue_on_account(notice: &str, ended: usize) -> String {
+    let ended = match ended {
+        0 => String::new(),
+        1 => "\n\nThe move ended a command you had running in the background. Start it again if you still need it.".into(),
+        ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
+    };
+    format!("{notice}\n\n{CONTINUE_ON_ACCOUNT}{ended}")
+}
+
+/// The line a reader sees for a prompt of cagents' own, and the words it
+/// stands for.
+fn internal_notice(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
+    if text == CONTINUE_AFTER_UPDATE {
+        return Some((CONTINUED_AFTER_UPDATE_NOTICE, text));
+    }
+    let (notice, words) = text.split_once("\n\n")?;
+    (!notice.contains('\n') && words.starts_with(CONTINUE_ON_ACCOUNT)).then_some((notice, words))
+}
+
 /// A prompt cagents itself sent a conversation, as the notice a reader sees
 /// in its place: the person did not write it, so it must not read as their
 /// message. Its words stay in the notice's body for whoever opens it.
@@ -2852,15 +2889,16 @@ pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
     else {
         return None;
     };
-    if item.role != Role::User || text.trim() != CONTINUE_AFTER_UPDATE {
+    if item.role != Role::User {
         return None;
     }
+    let (summary, body) = internal_notice(text)?;
     Some(ItemContent::Delivery {
         kind: DeliveryKind::Notice,
         from: String::new(),
         sender: String::new(),
-        summary: CONTINUED_AFTER_UPDATE_NOTICE.into(),
-        body: CONTINUE_AFTER_UPDATE.into(),
+        summary: summary.into(),
+        body: body.into(),
     })
 }
 
@@ -4148,7 +4186,7 @@ impl OpeningTitle {
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
         // What cagents or another agent sent names nothing the person asked.
-        if text.is_empty() || mailbox_prompt(text) || text == CONTINUE_AFTER_UPDATE {
+        if text.is_empty() || mailbox_prompt(text) || internal_notice(text).is_some() {
             return None;
         }
         let title = crate::workspace_model::channel_title_from_prompt_with_images(text, has_image)

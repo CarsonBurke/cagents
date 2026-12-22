@@ -828,6 +828,30 @@ impl Account {
         self.bind_home_in(recipe, &|name| std::env::var(name).ok())
     }
 
+    /// Moves `recipe` to this account: its home, and the credential policy
+    /// that goes with it. Every other launch option stays.
+    pub fn bind_launch(&self, recipe: &mut crate::model::LaunchRecipe) -> Result<(), String> {
+        self.bind_credentials(recipe);
+        self.bind_home(recipe)
+    }
+
+    /// The credential half of [`Self::bind_launch`], for a home only the
+    /// device that owns it can resolve.
+    pub fn bind_credentials(&self, recipe: &mut crate::model::LaunchRecipe) {
+        let names = credential_overrides(self.provider);
+        recipe
+            .environment
+            .retain(|name, _| !names.contains(&name.as_str()));
+        recipe
+            .unset_environment
+            .retain(|name| !names.contains(&name.as_str()));
+        recipe.unset_environment.extend(
+            self.credential_overrides()
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
+    }
+
     /// [`Self::bind_home`] against `environment`.
     pub fn bind_home_in(
         &self,

@@ -1479,6 +1479,8 @@ struct Inner {
     /// When the courier first found each conversation idle while a window
     /// held the person's follow-ups for it, in milliseconds since the epoch.
     yielding: Mutex<BTreeMap<TerminalId, u64>>,
+    /// The limited conversations that go on under another account.
+    continuations: super::continuation::Continuations,
     #[cfg(test)]
     scanned_generation: Mutex<Option<u64>>,
     #[cfg(test)]
@@ -1504,6 +1506,10 @@ impl Handle {
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation = state.generation.wrapping_add(1);
         self.0.wait.wake();
+    }
+
+    pub(super) fn continuations(&self) -> &super::continuation::Continuations {
+        &self.0.continuations
     }
 
     /// Keep unclaimed inputs durable during an update. Follow the
@@ -1633,6 +1639,7 @@ impl Courier {
             devices: devices::Relays::default(),
             limits: Mutex::new(BTreeMap::new()),
             yielding: Mutex::new(BTreeMap::new()),
+            continuations: Default::default(),
             #[cfg(test)]
             scanned_generation: Mutex::new(None),
             #[cfg(test)]
@@ -1897,6 +1904,7 @@ impl Handle {
         }
         let (queued_failed, deferred) = self.start_queued(host);
         let compaction_due = self.deliver_compactions(host, &limits);
+        let continuation_due = self.0.continuations.step(self, host, &limits, super::now());
         let delivery = self.deliver_messages(host, &limits);
         self.0.devices.kick_with_room(&self.0.registry);
         self.poll_late_answers();
@@ -1921,6 +1929,7 @@ impl Handle {
             retry,
             deferred,
             compaction_due,
+            continuation_due,
             self.deferred_deadline(super::now()),
         ]
         .into_iter()
@@ -2524,7 +2533,7 @@ impl Handle {
     /// window holds the person's follow-ups for it, still waits for that
     /// window to send them; `None` once it has waited [`PERSON_FIRST`], so a
     /// window that cannot send them holds no message back for longer.
-    fn yields(&self, session: TerminalId, now: u64) -> Option<u64> {
+    pub(super) fn yields(&self, session: TerminalId, now: u64) -> Option<u64> {
         let mut yielding = self.0.yielding.lock().unwrap_or_else(|p| p.into_inner());
         let until = yielding
             .entry(session)

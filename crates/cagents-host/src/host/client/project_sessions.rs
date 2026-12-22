@@ -5,7 +5,13 @@ use crate::{
     agent::ActivityState,
     agent_execution::{Agent, HostedSession},
     device_service::{PreparedWorktreeRemoval, Reply, SessionCloseScope},
-    host::{chat, state::ClientId, workspace, worktree_removal::Reservation},
+    host::{
+        agent_execution::continuation,
+        chat,
+        state::{ClientId, HostState},
+        workspace,
+        worktree_removal::Reservation,
+    },
     model::{ProjectKind, TerminalContinuity},
     persistence::add_saved_owners,
     project_sessions::{
@@ -312,25 +318,26 @@ fn close_owned(
     };
     check()?;
     let gate = super::control_gate(host);
+    let capture = |state: &HostState, session: crate::chat::Session| {
+        let target = match state.chats.get(&session.id) {
+            Some(record) if record.handle().is_close_only() => {
+                ChatTarget::CleanupAttachment(record.execution_instance())
+            }
+            Some(record) => ChatTarget::Hosted(
+                chat::CloseTarget::for_execution(state, record, &session).map(Box::new),
+            ),
+            None => ChatTarget::Starting,
+        };
+        (session, target)
+    };
     let sessions = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         chat::chat_list_inventory(&state)
             .into_iter()
-            .map(|session| {
-                let target = match state.chats.get(&session.id) {
-                    Some(record) if record.handle().is_close_only() => {
-                        ChatTarget::CleanupAttachment(record.execution_instance())
-                    }
-                    Some(record) => ChatTarget::Hosted(
-                        chat::CloseTarget::for_execution(&state, record, &session).map(Box::new),
-                    ),
-                    None => ChatTarget::Starting,
-                };
-                (session, target)
-            })
+            .map(|session| capture(&state, session))
             .collect::<Vec<_>>()
     };
-    for (session, target) in sessions {
+    for (mut session, mut target) in sessions {
         if !owns(session.id, &session.launch.recipe.working_directory)
             || project.is_some()
                 && session
@@ -339,6 +346,14 @@ fn close_owned(
                     .is_some_and(|terminal| !owns(terminal.id, &terminal.launch.working_directory))
         {
             continue;
+        }
+        // One on its way to another account closes where it arrives. The move
+        // needs the control gate to get there.
+        if let Some(moving) = continuation::closed(host, session.id)
+            && let Some(arrived) = moving.wait().map_err(refusal)?
+        {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            (session, target) = capture(&state, arrived);
         }
         let _shared = gate.shared();
         check()?;

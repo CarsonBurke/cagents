@@ -1889,12 +1889,7 @@ impl Cagents {
             return Task::none();
         };
         let source = source.clone();
-        let mut replacement = source.clone();
-        replacement.native_continuity = chat::NativeContinuity::ReconnectOnly;
-        replacement.reset_owned_codex_listener();
-        replacement.id = TerminalId::new();
-        replacement.proof = None;
-        replacement.terminal = None;
+        let mut replacement = source.account_successor();
         if let Err(error) = bind_chat_account(&mut replacement.launch.recipe, &account) {
             self.say_in_chat(
                 card,

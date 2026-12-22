@@ -24,11 +24,13 @@ pub(super) fn chat_attachment_extras(
 /// running nor stopped. Nothing is prepared yet: busy asks the update to try
 /// again, as it does for any busy source.
 fn ensure_no_account_move(host: &SharedHost) -> Result<(), ProtocolError> {
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .account_moves
-        .is_empty()
+    let moving = super::super::agent_execution::continuation::moving(host);
+    if !moving
+        && host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .account_moves
+            .is_empty()
     {
         Ok(())
     } else {

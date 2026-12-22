@@ -170,6 +170,8 @@ printf 'spawn\n' >> "$HOME/../spawns"
 printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
+# Refuses to run under an account a test spoils, or waits there.
+[ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
 n=0
 held=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
@@ -222,7 +224,7 @@ while IFS= read -r frame; do
       case "$frame" in
         # Stay in initialization until the test releases the provider.
         *'"subtype":"initialize"'*)
-          if [ -e "$HOME/../hold-initialize" ]; then
+          if [ -e "$HOME/../hold-initialize" ] || [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/hold-initialize" ]; then
             while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
           fi
           ;;
@@ -299,7 +301,26 @@ while IFS= read -r frame; do
         *EXIT_NOW*) exit 3 ;;
         # Refuses the turn as Claude does when the account is out of usage.
         *USAGE_LIMIT*)
+          case "$frame" in
+            # A subagent goes on in the background until it is released.
+            *LIMIT_BEHIND_SUBAGENT*)
+              printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"limited-child","name":"Agent","input":{"run_in_background":true}}]}}\n'
+              printf '{"type":"user","uuid":"child-launch-result","tool_use_result":{"status":"async_launched","agentId":"limited-agent"},"message":{"content":[{"type":"tool_result","tool_use_id":"limited-child","content":"Launched"}]}}\n'
+              printf '{"type":"system","subtype":"task_started","task_id":"limited-agent","tool_use_id":"limited-child","task_type":"local_agent"}\n'
+              ;;
+          esac
           printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Nov 8, 8am (America/Vancouver)","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$session"
+          case "$frame" in
+            *LIMIT_BEHIND_SUBAGENT*)
+              attempts=0
+              while [ ! -e "$HOME/../subagent-release" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              printf '{"type":"system","subtype":"task_notification","uuid":"limited-child-done","task_id":"limited-agent","tool_use_id":"limited-child","status":"completed","summary":"Done"}\n'
+              ;;
+          esac
           continue
           ;;
       esac

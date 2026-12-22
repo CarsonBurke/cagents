@@ -1,0 +1,1034 @@
+//! Carries a conversation on under another account when the one it runs on is
+//! used up during a turn.
+//!
+//! The courier judges on each pass which conversations a usage limit stops.
+//! One that nobody chose an account for goes on under another account with
+//! room: its process ends, a successor opens the same conversation there, and
+//! one prompt asks it to finish what it was stopped in. The move runs on its
+//! own thread, one at a time, since a provider takes seconds to start.
+//!
+//! The person always comes first. An interrupt or a close ends the
+//! continuation, a message they send takes the move back or the place of the
+//! prompt, and an account they chose is kept. What follows from that:
+//!
+//! - A stop is carried on once, while it is recent. The prompt is sent once,
+//!   and one whose outcome is unknown is not sent again.
+//! - A conversation doesn't return to an account it left before that account
+//!   is back, so it can't go round between accounts that are used up.
+//! - Nothing here is saved. A daemon that ends during a move leaves a
+//!   conversation the person can resume, never one that starts by itself.
+
+use super::{
+    EXECUTION_CLIENT, SharedHost, account_selection, announce, mailbox, now, registry, resume,
+};
+use crate::{
+    account::{
+        Account, AccountId,
+        routing::{Hold, Selected},
+    },
+    agent::Provider,
+    agent_execution::{Lineage, directory::UsageLimit},
+    chat::{self, Command, runtime},
+    host::chat::Availability,
+    model::TerminalId,
+    moment::{Calendar, timestamp_ms},
+    terminal_ipc::{ProtocolErrorCode, ServerResponse},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+/// How old a stop may be and still be carried on. After longer, starting work
+/// again by itself would surprise the person more than it helps them.
+const RECENT: Duration = Duration::from_secs(10 * 60);
+/// How long commands the agent left running in the background may still
+/// finish before the move ends them.
+const BACKGROUND_WORK: Duration = Duration::from_secs(3 * 60);
+/// How soon to look again at a stop that could not be carried on yet.
+const RETRY: Duration = Duration::from_secs(15);
+/// How soon to look for an account again when none has room.
+const RECHECK: Duration = Duration::from_secs(60);
+/// How many moves of one stop may be refused before it is left as it is.
+const ATTEMPTS: u8 = 4;
+/// How long an account whose reset is unknown counts as used up.
+const UNKNOWN_RESET: Duration = Duration::from_secs(60 * 60);
+/// How long the move waits to be admitted before the original closes.
+const PATIENCE: Duration = Duration::from_secs(35);
+/// How long the successor's provider has to become ready, and to confirm the
+/// settings the conversation had.
+const READY: Duration = Duration::from_secs(20);
+const CONFIRM: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(50);
+/// How long a close waits for the move it interrupts: what a provider may take
+/// to open the conversation, and then to be ready.
+const CLOSE_WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Continuations {
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The stops being followed, by the conversation each stopped.
+    stops: BTreeMap<TerminalId, Stop>,
+    /// The turn up to which the person ended each conversation's work.
+    ended: BTreeMap<TerminalId, Turn>,
+    /// The accounts each conversation left, and when each is back.
+    left: BTreeMap<Lineage, BTreeMap<AccountId, u64>>,
+    moving: Option<Moving>,
+}
+
+/// A turn of a conversation, in the process that ran it: a process counts its
+/// own turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Turn {
+    instance: uuid::Uuid,
+    number: u64,
+}
+
+impl Turn {
+    /// The turn `chat` is in, or was in last.
+    fn of(host: &SharedHost, chat: TerminalId) -> Option<Self> {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&chat)?;
+        Some(Self {
+            instance: record.execution_instance(),
+            number: record.handle().turn_generation(),
+        })
+    }
+
+    /// Whether ending the work up to `self` ends `turn`.
+    fn ends(&self, turn: &Self) -> bool {
+        self.instance == turn.instance && self.number >= turn.number
+    }
+}
+
+/// One turn a usage limit stopped.
+#[derive(Clone, Copy)]
+struct Stop {
+    turn: Turn,
+    at: u64,
+    /// Whether the other accounts' usage was read again for it.
+    refreshed: bool,
+    attempts: u8,
+    next: Next,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Look at it at this time, or on the next pass.
+    Look(Option<u64>),
+    /// Carried on, or left as it is.
+    Settled,
+}
+
+struct Moving {
+    source: TerminalId,
+    /// The turn it carries on, for when the original's process is gone.
+    turn: Turn,
+    /// The process it goes on in, from just before that one starts. A window
+    /// shows it before it was asked to go on.
+    successor: Option<TerminalId>,
+    /// The person closed the conversation, so neither process is to stay.
+    closed: bool,
+    /// The person wrote to the conversation, so it is asked nothing else.
+    wrote: bool,
+    done: Arc<Done>,
+}
+
+impl Moving {
+    fn carries(&self, chat: TerminalId) -> bool {
+        self.source == chat || self.successor == Some(chat)
+    }
+}
+
+/// The end of a move, for a close that waits for it.
+#[derive(Default)]
+pub(in crate::host) struct Done {
+    /// The conversation's process once the move has ended: `Some(None)` where
+    /// it is still the original.
+    ended: Mutex<Option<Option<chat::Session>>>,
+    changed: Condvar,
+}
+
+impl Done {
+    fn end(&self, successor: Option<chat::Session>) {
+        *self.ended.lock().unwrap_or_else(|p| p.into_inner()) = Some(successor);
+        self.changed.notify_all();
+    }
+
+    /// The process the conversation moved to, once the move has ended. `None`
+    /// where it did not move.
+    pub(in crate::host) fn wait(&self) -> Result<Option<chat::Session>, String> {
+        let ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+        let (ended, _) = self
+            .changed
+            .wait_timeout_while(ended, CLOSE_WAIT, |ended| ended.is_none())
+            .unwrap_or_else(|p| p.into_inner());
+        ended.clone().ok_or_else(|| {
+            "The conversation is still moving to another account. Try again when it has.".into()
+        })
+    }
+}
+
+/// What to do about a stop now.
+enum Verdict {
+    /// Nothing: this conversation stays where it is.
+    Leave,
+    /// Look again at this time, or at the next edge.
+    Wait(Option<u64>),
+    Move,
+}
+
+fn after(now: u64, wait: Duration) -> u64 {
+    now.saturating_add(wait.as_millis() as u64)
+}
+
+impl Continuations {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether a conversation is on its way to another account, from before
+    /// its original ends until it was asked to go on.
+    pub(super) fn moving(&self) -> bool {
+        self.state().moving.is_some()
+    }
+
+    /// The person ended the work of `chat` up to `turn`, or up to the turn a
+    /// move carries on where its process is already gone. Returns the move
+    /// the conversation is on its way with, if it is.
+    fn end(&self, chat: TerminalId, turn: Option<Turn>, close: bool) -> Option<Arc<Done>> {
+        let mut state = self.state();
+        let moving = state
+            .moving
+            .as_mut()
+            .filter(|moving| moving.carries(chat))
+            .map(|moving| {
+                moving.closed |= close;
+                (moving.source, moving.turn, Arc::clone(&moving.done))
+            });
+        if let Some(turn) = turn {
+            state.ended.insert(chat, turn);
+        }
+        let (source, carried, done) = moving?;
+        // The move looks here before it asks for more, whichever of the two
+        // processes the person ended.
+        if source != chat || turn.is_none() {
+            state.ended.insert(source, carried);
+        }
+        Some(done)
+    }
+
+    /// The person writes to `chat`. Returns whether it is on its way to
+    /// another account, which it then doesn't leave its own for, or where it
+    /// is asked nothing before they are answered.
+    fn write(&self, chat: TerminalId) -> bool {
+        self.state()
+            .moving
+            .as_mut()
+            .filter(|moving| moving.carries(chat))
+            .map(|moving| moving.wrote = true)
+            .is_some()
+    }
+
+    fn has_ended(&self, chat: TerminalId, turn: &Turn) -> bool {
+        self.state()
+            .ended
+            .get(&chat)
+            .is_some_and(|ended| ended.ends(turn))
+    }
+
+    /// Takes one step for each conversation `limits` says a usage limit
+    /// stops. Returns when to look again.
+    pub(super) fn step(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+        now: u64,
+    ) -> Option<u64> {
+        let open = self.follow(host, limits, now);
+        let mut due = None;
+        for (chat, stop) in open {
+            let Some(limit) = limits.get(&chat) else {
+                continue;
+            };
+            let next = match self.judge(courier, host, chat, stop, now) {
+                Ok(Verdict::Leave) => Next::Settled,
+                Ok(Verdict::Wait(until)) => Next::Look(until),
+                Ok(Verdict::Move) => {
+                    if self.start(courier, host, chat, stop, limit) {
+                        // Its end wakes the courier for the others.
+                        return None;
+                    }
+                    Next::Look(Some(after(now, RETRY)))
+                }
+                Err(error) => {
+                    tracing::warn!(%chat, %error, "cannot tell whether a limited conversation can go on under another account");
+                    Next::Look(Some(after(now, RETRY)))
+                }
+            };
+            self.settle(chat, stop.turn, next);
+            if let Next::Look(Some(at)) = next {
+                due = Some(due.map_or(at, |due: u64| due.min(at)));
+            }
+        }
+        due
+    }
+
+    /// Brings the followed stops up to date with `limits`, and returns those
+    /// to look at now. None while a conversation is moving.
+    fn follow(
+        &self,
+        host: &SharedHost,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+        now: u64,
+    ) -> Vec<(TerminalId, Stop)> {
+        let presentation = host.chat_presentation();
+        let stopped: Vec<_> = limits
+            .keys()
+            .filter_map(|id| {
+                let (provider, handle) = presentation.provider_and_handle(*id)?;
+                matches!(provider, Provider::Claude | Provider::Codex).then_some((
+                    *id,
+                    Turn::of(host, *id)?,
+                    handle.finished_at()?,
+                ))
+            })
+            .collect();
+        let mut state = self.state();
+        if state.moving.is_some() {
+            return Vec::new();
+        }
+        state
+            .ended
+            .retain(|id, _| presentation.handle(*id).is_some());
+        for accounts in state.left.values_mut() {
+            accounts.retain(|_, back| *back > now);
+        }
+        state.left.retain(|_, accounts| !accounts.is_empty());
+        let current: BTreeSet<_> = stopped.iter().map(|(id, ..)| *id).collect();
+        state.stops.retain(|id, _| current.contains(id));
+        let mut open = Vec::new();
+        for (id, turn, at) in stopped {
+            let ended = state.ended.get(&id).is_some_and(|ended| ended.ends(&turn));
+            let stop = state
+                .stops
+                .entry(id)
+                .and_modify(|stop| {
+                    if (stop.turn, stop.at) != (turn, at) {
+                        *stop = Stop::new(turn, at);
+                    }
+                })
+                .or_insert_with(|| Stop::new(turn, at));
+            if ended || now.saturating_sub(at) > RECENT.as_millis() as u64 {
+                stop.next = Next::Settled;
+            }
+            if stop.next != Next::Settled {
+                open.push((id, *stop));
+            }
+        }
+        open
+    }
+
+    fn settle(&self, chat: TerminalId, turn: Turn, next: Next) {
+        if let Some(stop) = self
+            .state()
+            .stops
+            .get_mut(&chat)
+            .filter(|stop| stop.turn == turn)
+        {
+            stop.next = next;
+        }
+    }
+
+    /// Whether `stop` is one to carry on, and whether it can be now.
+    fn judge(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        chat: TerminalId,
+        stop: Stop,
+        now: u64,
+    ) -> Result<Verdict, String> {
+        if let Next::Look(Some(at)) = stop.next
+            && at > now
+        {
+            return Ok(Verdict::Wait(Some(at)));
+        }
+        let Some((availability, handle)) = host.chat_presentation().availability_and_handle(chat)
+        else {
+            return Ok(Verdict::Leave);
+        };
+        if availability != Availability::Running
+            || handle.is_read_only_history()
+            || handle.confirmed_session_id().is_none()
+        {
+            return Ok(Verdict::Leave);
+        }
+        let session = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = state.chats.get(&chat) else {
+                return Ok(Verdict::Leave);
+            };
+            if record.paired_terminal.is_some() || record.returning_terminal() {
+                // It runs in a terminal too, which keeps the account it has.
+                return Ok(Verdict::Leave);
+            }
+            if state.chat_spawning.contains_key(&chat) || state.chat_handoffs.contains_key(&chat) {
+                return Ok(Verdict::Wait(Some(after(now, RETRY))));
+            }
+            record.current_session()
+        };
+        if session.launch.session_id.is_none() {
+            return Ok(Verdict::Leave);
+        }
+        {
+            let registry = registry(host)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(agent) = registry.agent_for_session(chat)?
+                && !agent.closed
+                && !registry.agent_is_interactive(agent.id)?
+            {
+                // Its owner follows its runs, which a prompt outside them
+                // would leave behind.
+                return Ok(Verdict::Leave);
+            }
+        }
+        if account_selection::hold(host, &session)? == Hold::Pinned {
+            return Ok(Verdict::Leave);
+        }
+        if mailbox::defers_for_update(host) {
+            // The release of the update wakes the courier.
+            return Ok(Verdict::Wait(None));
+        }
+        if !handle.takes_courier() || !handle.requests().is_empty() {
+            // A message the person queued goes first, and a question waits
+            // for its answer. Either ends in an edge.
+            return Ok(Verdict::Wait(None));
+        }
+        if !handle.background_subagents().is_empty()
+            || handle.background_tasks().is_some_and(|tasks| tasks > 0)
+                && now < after(stop.at, BACKGROUND_WORK)
+        {
+            return Ok(Verdict::Wait(Some(after(now, RETRY))));
+        }
+        if host.held_followups().is_held(chat)
+            && let Some(until) = courier.yields(chat, now)
+        {
+            return Ok(Verdict::Wait(Some(until)));
+        }
+        Ok(Verdict::Move)
+    }
+
+    /// Moves `chat` on a thread of its own. False where none could be
+    /// started.
+    fn start(
+        &self,
+        courier: &mailbox::Handle,
+        host: &SharedHost,
+        chat: TerminalId,
+        stop: Stop,
+        limit: &UsageLimit,
+    ) -> bool {
+        let done = Arc::new(Done::default());
+        self.state().moving = Some(Moving {
+            source: chat,
+            turn: stop.turn,
+            successor: None,
+            closed: false,
+            wrote: false,
+            done: Arc::clone(&done),
+        });
+        let (courier, host, limit) = (courier.clone(), Arc::clone(host), limit.clone());
+        let ended = Arc::clone(&done);
+        let worker = std::thread::Builder::new()
+            .name("account-continue".into())
+            .spawn(move || {
+                let attempt = Attempt {
+                    host: &host,
+                    continuations: courier.continuations(),
+                    chat,
+                    stop,
+                    limit: &limit,
+                };
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attempt.run()))
+                        .unwrap_or_else(|_| Outcome::left(Next::Settled));
+                courier.continuations().finish(chat, stop, &outcome);
+                ended.end(outcome.successor);
+                courier.wake();
+            });
+        if let Err(error) = worker {
+            tracing::warn!(%chat, %error, "cannot move a limited conversation to another account");
+            self.state().moving = None;
+            done.end(None);
+            return false;
+        }
+        true
+    }
+
+    fn finish(&self, chat: TerminalId, stop: Stop, outcome: &Outcome) {
+        let mut state = self.state();
+        state.moving = None;
+        if let Some(followed) = state
+            .stops
+            .get_mut(&chat)
+            .filter(|followed| followed.turn == stop.turn)
+        {
+            followed.next = outcome.next;
+            followed.refreshed |= outcome.refreshed;
+            followed.attempts += u8::from(outcome.refused);
+            if followed.attempts >= ATTEMPTS {
+                followed.next = Next::Settled;
+            }
+        }
+    }
+}
+
+impl Stop {
+    fn new(turn: Turn, at: u64) -> Self {
+        Self {
+            turn,
+            at,
+            refreshed: false,
+            attempts: 0,
+            next: Next::Look(None),
+        }
+    }
+}
+
+/// How an attempt to carry a conversation on ended.
+struct Outcome {
+    next: Next,
+    /// Whether the other accounts' usage was read again.
+    refreshed: bool,
+    /// Whether the move was refused before it changed anything.
+    refused: bool,
+    /// The process that now runs the conversation, where it moved.
+    successor: Option<chat::Session>,
+}
+
+impl Outcome {
+    fn left(next: Next) -> Self {
+        Self {
+            next,
+            refreshed: false,
+            refused: false,
+            successor: None,
+        }
+    }
+
+    fn refused() -> Self {
+        Self {
+            refused: true,
+            ..Self::left(Next::Look(Some(after(now(), RETRY))))
+        }
+    }
+}
+
+/// One attempt to carry `chat` on, on its own thread.
+struct Attempt<'a> {
+    host: &'a SharedHost,
+    continuations: &'a Continuations,
+    chat: TerminalId,
+    stop: Stop,
+    limit: &'a UsageLimit,
+}
+
+/// The account a conversation goes on under.
+struct Choice {
+    account: Account,
+    left: AccountId,
+    /// What to tell the reader.
+    notice: String,
+    reservation: account_selection::ReservationGuard,
+}
+
+/// The settings a conversation keeps when it moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    model: Option<String>,
+    reasoning: Option<String>,
+    permission_mode: Option<String>,
+}
+
+impl Kept {
+    fn of(snapshot: &chat::Snapshot) -> Self {
+        Self {
+            model: snapshot.selected_model.clone(),
+            reasoning: snapshot.reasoning.clone(),
+            permission_mode: snapshot.permission_mode.clone(),
+        }
+    }
+
+    /// What `shown` still has to be told to match, in the order a provider
+    /// takes it.
+    fn commands(&self, shown: &Self) -> Vec<Command> {
+        let mut commands = Vec::new();
+        if (&self.model, &self.reasoning) != (&shown.model, &shown.reasoning)
+            && let Some(model) = &self.model
+        {
+            commands.push(Command::SetModel {
+                model: model.clone(),
+                reasoning: self.reasoning.clone(),
+            });
+        }
+        if self.permission_mode != shown.permission_mode
+            && let Some(mode) = &self.permission_mode
+        {
+            commands.push(Command::SetPermissionMode { mode: mode.clone() });
+        }
+        commands
+    }
+}
+
+impl Attempt<'_> {
+    fn ended(&self) -> bool {
+        self.continuations.has_ended(self.chat, &self.stop.turn)
+    }
+
+    /// What the person did about the conversation while it moves.
+    fn during(&self, did: impl Fn(&Moving) -> bool) -> bool {
+        self.continuations.state().moving.as_ref().is_some_and(did)
+    }
+
+    fn wrote(&self) -> bool {
+        self.during(|moving| moving.wrote)
+    }
+
+    fn run(&self) -> Outcome {
+        let chat = self.chat;
+        let source = {
+            let state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+            match state.chats.get(&chat) {
+                Some(record) => (record.current_session(), record.handle()),
+                None => return Outcome::left(Next::Settled),
+            }
+        };
+        let (source, original) = source;
+        let Some(snapshot) = original.snapshot(None) else {
+            return Outcome::refused();
+        };
+        let kept = Kept::of(&snapshot);
+        let mut refreshed = false;
+        let choice = match self.choose(&source, &kept, &mut refreshed) {
+            Ok(Some(choice)) => choice,
+            Ok(None) => {
+                return Outcome {
+                    refreshed,
+                    ..Outcome::left(Next::Look(Some(after(now(), RECHECK))))
+                };
+            }
+            Err(error) => {
+                tracing::warn!(%chat, %error, "cannot choose another account for a limited conversation");
+                return Outcome {
+                    refreshed,
+                    ..Outcome::refused()
+                };
+            }
+        };
+        if self.ended() || self.wrote() {
+            return Outcome::left(Next::Settled);
+        }
+        let mut outcome = self.move_to(&source, &original, choice, &kept);
+        outcome.refreshed = refreshed;
+        outcome
+    }
+
+    /// The account to go on under. Reads the other accounts' usage once for
+    /// each stop, where what is known of them shows none with room.
+    fn choose(
+        &self,
+        source: &chat::Session,
+        kept: &Kept,
+        refreshed: &mut bool,
+    ) -> Result<Option<Choice>, String> {
+        let provider = source.launch.provider;
+        let model = super::settings::normalize_recorded_model(provider, kept.model.clone());
+        let effort = kept.reasoning.as_deref();
+        let lineage = self.lineage()?;
+        loop {
+            let accounts = account_selection::AccountSelection::installation()?.for_conversation();
+            let Some(current) = accounts.running(self.host, source) else {
+                return Ok(None);
+            };
+            let mut left: BTreeSet<_> = self
+                .continuations
+                .state()
+                .left
+                .get(&lineage)
+                .into_iter()
+                .flat_map(|accounts| accounts.keys().cloned())
+                .collect();
+            left.insert(current.id());
+            let reservations = Arc::clone(self.host.account_reservations());
+            let mut routing = account_selection::Routing::lock(&reservations);
+            let accounts = accounts.with_load(self.host, &mut routing);
+            if let Some(Selected {
+                account, decision, ..
+            }) = accounts.select_elsewhere(provider, &left, model.as_deref(), effort)
+            {
+                let notice = notice(
+                    accounts.label(&account),
+                    accounts.label(&current),
+                    self.limit.resets_at,
+                    &Calendar::now(),
+                );
+                let reservation = routing.reserve(
+                    &account,
+                    accounts.proposal().autonomous,
+                    accounts.now(),
+                    decision,
+                );
+                return Ok(Some(Choice {
+                    account,
+                    left: current.id(),
+                    notice,
+                    reservation,
+                }));
+            }
+            drop(routing);
+            if self.stop.refreshed || *refreshed {
+                return Ok(None);
+            }
+            *refreshed = true;
+            let Some(refresh) = accounts.prepare_refresh_elsewhere(self.host, provider, &left)
+            else {
+                return Ok(None);
+            };
+            refresh.run(self.host).map_err(|error| error.message)?;
+        }
+    }
+
+    fn lineage(&self) -> Result<Lineage, String> {
+        Ok(registry(self.host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_lineage(self.chat)?
+            .unwrap_or(Lineage(self.chat)))
+    }
+
+    /// Closes the conversation's process and opens it again under `choice`,
+    /// then asks it to go on.
+    fn move_to(
+        &self,
+        source: &chat::Session,
+        original: &runtime::Handle,
+        choice: Choice,
+        kept: &Kept,
+    ) -> Outcome {
+        let chat = self.chat;
+        let lineage = match self.lineage() {
+            Ok(lineage) => lineage,
+            Err(error) => {
+                tracing::warn!(%chat, %error, "cannot read a limited conversation's lineage");
+                return Outcome::refused();
+            }
+        };
+        let mut replacement = source.account_successor();
+        if Hold::recorded(&replacement.launch.recipe).is_none() {
+            // Its account told that nobody had chosen one. The next can't.
+            Hold::Preferred.record(&mut replacement.launch.recipe);
+        }
+        if let Err(error) = choice.account.bind_launch(&mut replacement.launch.recipe) {
+            tracing::warn!(%chat, %error, "cannot bind a limited conversation to another account");
+            return Outcome::left(Next::Settled);
+        }
+        if !chat::is_account_recovery(source, &replacement) {
+            tracing::warn!(%chat, "a limited conversation can't keep its launch settings under another account");
+            return Outcome::left(Next::Settled);
+        }
+        let ended_commands = original.background_tasks().unwrap_or(0);
+        let successor = replacement.id;
+        // Mail for the conversation waits for the prompt that carries it on,
+        // as it would for the person's own message.
+        let _first = First::hold(self.host, successor);
+        if let Some(moving) = &mut self.continuations.state().moving {
+            moving.successor = Some(successor);
+        }
+        let started = match self.recover(source, original, replacement, kept) {
+            Ok(started) => started,
+            Err(outcome) => return *outcome,
+        };
+        choice.reservation.bind_chat(successor);
+        {
+            let back = self
+                .limit
+                .resets_at
+                .and_then(|at| u64::try_from(at).ok())
+                .map_or_else(|| after(now(), UNKNOWN_RESET), |at| at.saturating_mul(1000));
+            self.continuations
+                .state()
+                .left
+                .entry(lineage)
+                .or_default()
+                .insert(choice.left, back);
+        }
+        match registry(self.host) {
+            Ok(registry) => {
+                resume::save_pane(self.host, &registry, source, &started);
+                announce(self.host, &registry);
+            }
+            Err(error) => {
+                tracing::warn!(%chat, %error, "a moved conversation's pane still names its stopped process");
+            }
+        }
+        let prompt = chat::continue_on_account(&choice.notice, ended_commands);
+        match self.ask(&started, kept, prompt) {
+            Ok(true) => {
+                tracing::info!(%chat, successor = %started.id, "carried a conversation on under another account");
+            }
+            Ok(false) => {
+                tracing::info!(%chat, successor = %started.id, "a moved conversation was not asked to go on: the person came first");
+            }
+            Err(error) => {
+                tracing::warn!(%chat, successor = %started.id, %error, "a moved conversation could not be asked to go on");
+            }
+        }
+        Outcome {
+            successor: Some(started),
+            ..Outcome::left(Next::Settled)
+        }
+    }
+
+    fn recover(
+        &self,
+        source: &chat::Session,
+        original: &runtime::Handle,
+        replacement: chat::Session,
+        kept: &Kept,
+    ) -> Result<chat::Session, Box<Outcome>> {
+        let chat = self.chat;
+        let gate = Arc::clone(
+            &self
+                .host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .control_gate,
+        );
+        let Some(shared) = gate.shared_or_exit() else {
+            return Err(Outcome::left(Next::Settled).into());
+        };
+        if crate::host::client::ensure_control_open(self.host).is_err()
+            || mailbox::defers_for_update(self.host)
+        {
+            return Err(Outcome::left(Next::Look(Some(after(now(), RETRY)))).into());
+        }
+        // The original closes only as it is now: at rest after the turn that
+        // was stopped, with nothing sent to it since. One whose settings
+        // changed while an account was chosen is looked at again with those.
+        let Some(snapshot) = original.snapshot(None) else {
+            return Err(Outcome::refused().into());
+        };
+        let generation = snapshot.generation;
+        if Turn::of(self.host, chat) != Some(self.stop.turn)
+            || !original.takes_courier()
+            || Kept::of(&snapshot) != *kept
+        {
+            return Err(Outcome::left(Next::Look(None)).into());
+        }
+        let withdrawn = || self.ended() || self.wrote();
+        let recovered = super::super::chat::recover_account(
+            self.host,
+            EXECUTION_CLIENT,
+            source.clone(),
+            replacement,
+            Some(super::super::chat::AutomaticSwitch {
+                generation,
+                shared: Some(shared),
+                until: Instant::now() + PATIENCE,
+                withdrawn: &withdrawn,
+            }),
+            original.execution_environment(),
+        );
+        let failure = match recovered {
+            Ok(ServerResponse::ChatAttached { session, .. }) => return Ok(session),
+            Ok(_) => "The daemon did not attach the moved conversation".to_owned(),
+            Err(failure) => {
+                if !original.is_completed() {
+                    if withdrawn() {
+                        return Err(Outcome::left(Next::Settled).into());
+                    }
+                    if failure.code != ProtocolErrorCode::NotAdmitted {
+                        tracing::info!(%chat, error = %failure.message, "a limited conversation could not move to another account yet");
+                    }
+                    return Err(Outcome::refused().into());
+                }
+                failure.message
+            }
+        };
+        tracing::warn!(%chat, error = %failure, "a limited conversation stopped on its way to another account; reopening it where it was");
+        if self.during(|moving| moving.closed) {
+            return Err(Outcome::left(Next::Settled).into());
+        }
+        // The switch gave its admission up when it failed.
+        let reopened = mailbox::with_control(self.host, || {
+            resume::reopen(self.host, source, resume::Basis::Prompt)
+        })
+        .unwrap_or_else(|| Err("the daemon is closing or updating".into()));
+        match reopened {
+            Ok(reopened) => Err(Box::new(Outcome {
+                successor: Some(reopened.session),
+                ..Outcome::left(Next::Settled)
+            })),
+            Err(error) => {
+                tracing::warn!(%chat, %error, "a limited conversation could not be reopened after its move failed");
+                Err(Outcome::left(Next::Settled).into())
+            }
+        }
+    }
+
+    /// Sends `prompt` to the moved conversation once it has the settings it
+    /// had, unless the person has ended it or written first.
+    fn ask(&self, started: &chat::Session, kept: &Kept, prompt: String) -> Result<bool, String> {
+        let handle = self
+            .host
+            .chat_presentation()
+            .handle(started.id)
+            .ok_or("the conversation is no longer hosted")?;
+        let turn = handle.turn_generation();
+        let ready = until(READY, &handle, |snapshot| snapshot.ready)
+            .ok_or("its provider did not become ready")?;
+        let commands = kept.commands(&Kept::of(&ready));
+        if !commands.is_empty() {
+            for command in commands {
+                handle.try_command(command).map_err(String::from)?;
+            }
+            until(CONFIRM, &handle, |snapshot| {
+                kept.commands(&Kept::of(snapshot)).is_empty()
+            })
+            .ok_or("its provider did not confirm the settings the conversation had")?;
+        }
+        // An update that began meanwhile waits for this move to end.
+        mailbox::with_open_control(self.host, || {
+            if self.ended() || self.wrote() || handle.turn_generation() != turn {
+                return Ok(false);
+            }
+            super::submit_work(Some(self.host), started.id, &handle, || {
+                handle.try_courier_prompt(prompt, runtime::CourierEntry::Prompt)
+            })
+            .map_err(String::from)?;
+            // An interrupt between the look above and the prompt reached the
+            // process before there was a turn to interrupt.
+            if self.ended() {
+                handle
+                    .try_command(Command::Interrupt)
+                    .map_err(String::from)?;
+            }
+            Ok(true)
+        })
+        .unwrap_or_else(|| Err("the daemon is closing".into()))
+    }
+}
+
+/// The person interrupts `chat`, so what it was doing stays stopped.
+pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
+    if let Some(courier) = host.services().mailbox() {
+        courier
+            .continuations()
+            .end(chat, Turn::of(host, chat), false);
+    }
+}
+
+/// The person closes `chat`. Returns the move to wait for before the close, if
+/// the conversation is on its way to another account.
+pub(in crate::host) fn closed(host: &SharedHost, chat: TerminalId) -> Option<Arc<Done>> {
+    let courier = host.services().mailbox()?;
+    courier
+        .continuations()
+        .end(chat, Turn::of(host, chat), true)
+}
+
+/// The person writes to `chat`. Returns whether it was on its way to another
+/// account by itself, which is then taken back while it can be.
+pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
+    host.services()
+        .mailbox()
+        .is_some_and(|courier| courier.continuations().write(chat))
+}
+
+/// Whether `chat` is where a conversation goes on, not yet given the settings
+/// it had before.
+pub(in crate::host) fn arriving(host: &SharedHost, chat: TerminalId) -> bool {
+    host.services().mailbox().is_some_and(|courier| {
+        courier
+            .continuations()
+            .state()
+            .moving
+            .as_ref()
+            .is_some_and(|moving| moving.successor == Some(chat))
+    })
+}
+
+/// Whether a conversation is on its way to another account.
+pub(in crate::host) fn moving(host: &SharedHost) -> bool {
+    host.services()
+        .mailbox()
+        .is_some_and(|courier| courier.continuations().moving())
+}
+
+/// The first snapshot of `handle` within `wait` that `wanted` holds for.
+fn until(
+    wait: Duration,
+    handle: &runtime::Handle,
+    wanted: impl Fn(&chat::Snapshot) -> bool,
+) -> Option<chat::Snapshot> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let snapshot = handle.snapshot(None)?;
+        if snapshot.exited || handle.is_completed() {
+            return None;
+        }
+        if wanted(&snapshot) {
+            return Some(snapshot);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Holds mail back from a conversation that is about to be asked to go on, as
+/// a window does while it has the person's follow-ups for one.
+struct First<'a>(&'a SharedHost, TerminalId);
+
+impl<'a> First<'a> {
+    fn hold(host: &'a SharedHost, chat: TerminalId) -> Self {
+        host.held_followups().set_held(chat, EXECUTION_CLIENT, true);
+        Self(host, chat)
+    }
+}
+
+impl Drop for First<'_> {
+    fn drop(&mut self) {
+        self.0
+            .held_followups()
+            .set_held(self.1, EXECUTION_CLIENT, false);
+    }
+}
+
+/// The line that says what happened: where the conversation goes on, and until
+/// when the account it left is out. The conversation's provider receives it,
+/// so it names accounts only as the reader named them, never by their e-mail.
+fn notice(to: Option<&str>, from: Option<&str>, back: Option<i64>, calendar: &Calendar) -> String {
+    let to = to.unwrap_or("another account");
+    let from = from.unwrap_or("The last one");
+    let until = back
+        .and_then(|at| u64::try_from(at).ok())
+        .and_then(|at| timestamp_ms(at.saturating_mul(1000)))
+        .and_then(|at| calendar.until(at));
+    match until {
+        Some(until) => format!("Continued on {to}. {from} is out until {until}."),
+        None => format!("Continued on {to}. {from} is out."),
+    }
+}
+
+#[cfg(test)]
+#[path = "continuation_tests.rs"]
+mod tests;

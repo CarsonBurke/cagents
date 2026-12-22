@@ -230,6 +230,19 @@ or continued on when that is not the one you would expect, and why. An agent's c
 its launch chooses it. A chat saved before cagents recorded that choice may
 move if Automatic chose its account or it is on the provider's default.
 
+When the account runs out during a turn, the chat does not wait for that
+message. It moves to an account with usage left and is asked once to finish the
+turn. One line in the chat says what happened, such as "Continued on Work.
+Personal is out until Tuesday." The move first waits for the chat's subagents,
+open questions and queued messages, and for up to three minutes for commands it
+left running in the background. Interrupting or closing the chat, or sending a
+message, keeps it from being asked to finish. If its process has already ended
+by then, the chat still arrives under the other account and waits for you there;
+a message sent in that moment is refused, and can be sent again. The chat does
+not return to an account before that account's usage does. All of this happens
+within ten minutes of the turn stopping: a chat that still waits then, or has
+found no account with usage left, is left to you.
+
 The daemon fences the exact idle actor, transfers only that conversation's
 history to the alternate home, and requires the provider to confirm the same
 conversation before saving the change and sending the untouched message. Busy

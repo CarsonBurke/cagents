@@ -26,6 +26,7 @@ pub(super) mod account_workload;
 pub(super) mod candidates;
 pub(super) use account_selection::selected_account;
 mod commands;
+pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
 pub(super) use directory::{live_sessions, named};
@@ -2450,12 +2451,19 @@ pub(super) fn admit_chat_input(
 ) -> Result<WorkAttempt, chat::runtime::Rejection> {
     use chat::runtime::Rejection;
     let until = Instant::now() + Duration::from_secs(6);
+    let taken_back = continuation::wrote(host, chat);
     loop {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // Waiting for a conversation that changes accounts would only find it
-        // closed. Once it is, its original refuses input itself.
+        // closed. Once it is, its original refuses input itself. A move the
+        // daemon began by itself yields to the input instead.
         let moving = state.account_moves.contains_key(&chat);
         if moving && !handle.is_completed() {
+            if taken_back && Instant::now() < until {
+                drop(state);
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             return Err(Rejection::Refused(
                 "The conversation is changing accounts. Send again once it has.".into(),
             ));
@@ -3087,6 +3095,8 @@ pub(super) fn close_owned(
             .account_moves
             .contains_key(&session.id)
     {
+        // It was to end here, so it isn't asked to go on under the next one.
+        continuation::closed(host, session.id);
         return Err(
             "The agent's conversation is changing accounts. Close the agent once it has.".into(),
         );
@@ -3620,6 +3630,9 @@ fn control(
         Control::Interrupt {
             including_subagents,
         } => {
+            if let Some(HostedSession::Chat(session)) = &agent.session {
+                continuation::interrupted(host, session.id);
+            }
             // An interrupt stops all of the owner's work, so the prompts
             // they queued behind the current run are withdrawn unsent.
             // Messages others sent stay queued as runs, in order, and still
@@ -4067,6 +4080,7 @@ fn console(
         ConsoleCommand::Interrupt {
             including_subagents,
         } => {
+            continuation::interrupted(host, terminal.id);
             let gate = agent_gate(host, id);
             let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
             // The person's interrupt stands, even over a turn a confirmed

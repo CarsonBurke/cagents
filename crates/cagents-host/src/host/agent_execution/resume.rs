@@ -1331,7 +1331,7 @@ fn attach_codex_pair(
     }
 }
 
-fn save_pane(
+pub(super) fn save_pane(
     host: &SharedHost,
     registry: &super::SharedRegistry,
     source: &Session,

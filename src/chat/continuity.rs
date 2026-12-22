@@ -1,5 +1,21 @@
 use super::*;
 
+impl Session {
+    /// This conversation under a new identity, for the caller to bind to
+    /// another account. It resumes the saved conversation, and carries over
+    /// nothing that belongs to the process it leaves.
+    pub fn account_successor(&self) -> Self {
+        let mut successor = self.clone();
+        successor.native_continuity = NativeContinuity::ReconnectOnly;
+        // While the old identity still names the listener it allocated.
+        successor.reset_owned_codex_listener();
+        successor.id = crate::model::TerminalId::new();
+        successor.proof = None;
+        successor.terminal = None;
+        successor
+    }
+}
+
 /// Account recovery changes only account selection. It never changes the
 /// provider, conversation, executable, working directory, or launch options.
 /// Runtime identities and daemon-allocated listener paths may be refreshed,

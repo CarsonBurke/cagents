@@ -17,6 +17,19 @@ pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
     command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
+/// Closes the process of `chat_id`, which `client` is attached to.
+pub(super) fn close_attached(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: crate::model::TerminalId,
+) -> Result<ServerResponse, ProtocolError> {
+    let target = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
+    }?;
+    close_captured(host, target)
+}
+
 /// Runs `command` in the chat `chat_id`, once under `delivery` where it has
 /// one.
 pub(super) fn chat_command(
@@ -36,6 +49,19 @@ pub(super) fn chat_command(
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
+    if matches!(command, chat::Command::Interrupt) {
+        super::super::agent_execution::continuation::interrupted(host, chat_id);
+    }
+    if matches!(
+        command,
+        chat::Command::SetModel { .. } | chat::Command::SetPermissionMode { .. }
+    ) && super::super::agent_execution::continuation::arriving(host, chat_id)
+    {
+        // It is about to be given the settings it had, over these.
+        return Err(unavailable(
+            "The conversation is changing accounts. Change its settings once it has.",
+        ));
+    }
     let deliveries = delivery.and_then(|_| host.services().chat_deliveries());
     let registry = delivery.and_then(|_| host.services().execution_registry());
     let awaits_prompt_receipt = command.awaits_prompt_receipt(provider);
@@ -1740,11 +1766,10 @@ pub(super) fn process_inner(
             Ok(ServerResponse::Accepted)
         }
         ClientRequest::ChatClose { chat_id } => {
-            let target = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                CloseTarget::capture(&state, attached(&state, client, chat_id)?)?
-            };
-            let closed = close_captured(host, target)?;
+            // Also where its process has already ended on the way to another
+            // account, which then asks nothing of the next one.
+            super::super::agent_execution::continuation::closed(host, chat_id);
+            let closed = close_attached(host, client, chat_id)?;
             // What the reader closes for good takes its schedule with it.
             super::super::schedules::closed(host, chat_id);
             Ok(closed)

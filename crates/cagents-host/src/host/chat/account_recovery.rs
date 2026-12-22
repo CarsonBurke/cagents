@@ -558,8 +558,9 @@ fn start_successor(
         current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
     });
     if let Err(failure) = response {
-        // Another client may have closed it while it was starting.
-        if let Err(close) = process(host, client, ClientRequest::ChatClose { chat_id: id })
+        // Another client may have closed it while it was starting. This isn't
+        // the person's close of the conversation, which stays theirs to resume.
+        if let Err(close) = commands::close_attached(host, client, id)
             && !handle.is_completed()
         {
             return Err(unavailable(format!(
