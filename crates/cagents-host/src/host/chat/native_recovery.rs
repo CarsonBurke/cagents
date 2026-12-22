@@ -314,8 +314,6 @@ pub(in crate::host) fn reconnect_held_agent(
         source
     };
     let Err(failure) = restore_with_policy_for_start(host, 0, &source, None, true) else {
-        // Prompts sent to it meanwhile are still queued.
-        super::super::agent_execution::mailbox::wake(host);
         return Ok(());
     };
     let state = host.lock().unwrap_or_else(|p| p.into_inner());

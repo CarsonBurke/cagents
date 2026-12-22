@@ -6187,6 +6187,41 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
             .is_none()
     );
     assert!(client.list().unwrap().is_empty());
+    // An agent held under this terminal's ID is reconnected only for someone
+    // who opens the pane, not for a window asking what became of it.
+    let conversation = crate::chat::Session {
+        proof: Some(proof.clone()),
+        ..crate::chat::fresh_session(
+            crate::agent::Provider::Claude,
+            source.id,
+            root.clone(),
+            &crate::account::Account::system(crate::agent::Provider::Claude),
+        )
+        .unwrap()
+    };
+    host.lock().unwrap().hold_agent(
+        source.id,
+        super::super::state::HeldAgent {
+            agent: None,
+            reason: "the console did not start".into(),
+            sources: vec![conversation],
+            runs: None,
+        },
+    );
+    assert!(
+        client
+            .recover_terminal_on_device(inspect())
+            .unwrap()
+            .is_none()
+    );
+    let Err(crate::control::ControlError::Remote { message, .. }) =
+        client.recover_terminal_on_device(replay())
+    else {
+        panic!("a held agent whose helper is gone must not start another console");
+    };
+    assert!(message.contains("console could not reconnect"), "{message}");
+    assert!(client.list().unwrap().is_empty());
+    host.lock().unwrap().settle_native_adoption(source.id);
     let pid = i32::MAX - 1;
     let possible_survivor = proc_root.join(pid.to_string());
     std::fs::create_dir(&possible_survivor).unwrap();

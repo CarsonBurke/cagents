@@ -142,36 +142,22 @@ fn discovery_in(
         // connection, and a returned plan must use a fresh handle.
         while let Some(request) = read_frame::<ClientEnvelope>(&mut stream).unwrap() {
             assert_eq!(request.proof, Some(proof.clone()));
-            let message = match request.request {
-                ClientRequest::Attach { terminal_id, .. } => {
-                    ServerMessage::Error(not_found(terminal_id))
-                }
-                request => ServerMessage::Response {
-                    response: match request {
-                        // A daemon lists in identity order.
-                        ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
-                            terminals: {
-                                let mut terminals = terminals.clone();
-                                terminals.sort_by_key(|terminal| terminal.session.id);
-                                terminals
-                            },
-                            complete: true,
-                        },
-                        ClientRequest::StartupState => ServerResponse::StartupState(state.clone()),
-                        other => panic!("recovery sent {other:?}"),
+            let response = match request.request {
+                ClientRequest::Attach { terminal_id, .. } => attached(&terminals, terminal_id),
+                ClientRequest::Detach { .. } => Ok(ServerResponse::Detached),
+                // A daemon lists in identity order.
+                ClientRequest::ListPage { after: None } => Ok(ServerResponse::ListedPage {
+                    terminals: {
+                        let mut terminals = terminals.clone();
+                        terminals.sort_by_key(|terminal| terminal.session.id);
+                        terminals
                     },
-                },
+                    complete: true,
+                }),
+                ClientRequest::StartupState => Ok(ServerResponse::StartupState(state.clone())),
+                other => panic!("recovery sent {other:?}"),
             };
-            write_frame(
-                &mut stream,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request.request_id),
-                    proof: proof.clone(),
-                    message,
-                },
-            )
-            .unwrap();
+            answer(&mut stream, &proof, request.request_id, response);
         }
         for _ in 0..probes {
             accept_within(&listener);
@@ -179,12 +165,56 @@ fn discovery_in(
     })
 }
 
-fn not_found(terminal: TerminalId) -> ProtocolError {
-    ProtocolError::new(
-        ProtocolErrorCode::TerminalNotFound,
-        format!("terminal {terminal} does not exist"),
-        false,
-    )
+/// How a daemon with these terminals answers an attach.
+fn attached(
+    terminals: &[TerminalDescriptor],
+    id: TerminalId,
+) -> Result<ServerResponse, ProtocolError> {
+    terminals
+        .iter()
+        .find(|terminal| terminal.session.id == id)
+        .map(|terminal| ServerResponse::Attached {
+            terminal: terminal.clone(),
+        })
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ProtocolErrorCode::TerminalNotFound,
+                format!("terminal {id} does not exist"),
+                false,
+            )
+        })
+}
+
+/// Sends `response`, and after an attach its end of an empty replay.
+fn answer(
+    stream: &mut impl io::Write,
+    proof: &HostSessionProof,
+    request: u64,
+    response: Result<ServerResponse, ProtocolError>,
+) {
+    let replayed = match &response {
+        Ok(ServerResponse::Attached { terminal }) => Some(ServerMessage::Synchronized {
+            terminal_id: terminal.session.id,
+            generation: 0,
+            event_sequence: 0,
+        }),
+        _ => None,
+    };
+    let message = match response {
+        Ok(response) => ServerMessage::Response { response },
+        Err(error) => ServerMessage::Error(error),
+    };
+    for (request_id, message) in
+        std::iter::once((Some(request), message)).chain(replayed.map(|message| (None, message)))
+    {
+        let envelope = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id,
+            proof: proof.clone(),
+            message,
+        };
+        write_frame(stream, &envelope).unwrap();
+    }
 }
 
 fn hosted(session: &TerminalSession) -> TerminalDescriptor {
@@ -1489,21 +1519,18 @@ fn inventory(
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         while let Some(request) = read_frame::<ClientEnvelope>(&mut stream).unwrap() {
-            let mut replayed = None;
-            let answer = match request.request {
+            let response = match request.request {
                 ClientRequest::Attach { terminal_id, .. } => match inventory.held.take() {
                     Some(Ok(console)) => {
-                        assert_eq!(console.session.id, terminal_id);
-                        inventory.terminals.push(console.clone());
-                        replayed = Some(terminal_id);
-                        Ok(ServerResponse::Attached { terminal: console })
+                        inventory.terminals.push(console);
+                        attached(&inventory.terminals, terminal_id)
                     }
                     Some(Err(reason)) => Err(ProtocolError::new(
                         ProtocolErrorCode::TerminalUnavailable,
                         reason,
                         false,
                     )),
-                    None => Err(not_found(terminal_id)),
+                    None => attached(&inventory.terminals, terminal_id),
                 },
                 request => Ok(match request {
                     ClientRequest::Connect { .. } => ServerResponse::Connected {
@@ -1558,33 +1585,7 @@ fn inventory(
                     other => panic!("a Close proof sent {other:?}"),
                 }),
             };
-            let message = match answer {
-                Ok(response) => ServerMessage::Response { response },
-                Err(error) => ServerMessage::Error(error),
-            };
-            let mut send = |request_id, message| {
-                write_frame(
-                    &mut stream,
-                    &ServerEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id,
-                        proof: proof.clone(),
-                        message,
-                    },
-                )
-                .unwrap();
-            };
-            send(Some(request.request_id), message);
-            if let Some(terminal_id) = replayed {
-                send(
-                    None,
-                    ServerMessage::Synchronized {
-                        terminal_id,
-                        generation: 0,
-                        event_sequence: 0,
-                    },
-                );
-            }
+            answer(&mut stream, &proof, request.request_id, response);
         }
         for _ in 0..inventory.owner_probes {
             accept_within(&listener);
@@ -1887,7 +1888,7 @@ fn every_path_that_would_rely_on_a_restoring_daemon_says_it_is_restoring() {
     assert_eq!(result.unwrap().session.id, saved.id);
     // The console of a held agent is listed once the press has the daemon
     // reconnect it. When that fails, the pane says what the daemon says.
-    let failure = "Reopen its pane to reconnect it: the console did not start";
+    let failure = "Use Retry on its pane to reconnect it: the console did not start";
     for reconnects in [true, false] {
         for retry in [true, false] {
             let directory = tempfile::tempdir().unwrap();

@@ -4286,6 +4286,10 @@ impl HostState {
         self.native_adoption_failures.clear(id);
         if self.startup_custody.release_agent(id) {
             crate::daemon::wake();
+            // What was sent to it meanwhile is still queued.
+            if let Some(courier) = self.services.mailbox() {
+                courier.wake();
+            }
         }
     }
 

@@ -617,10 +617,10 @@ fn refusal_beside_held(hold: Hold<'_>) -> ProtocolError {
             reason,
             ..
         }) => format!(
-            "An agent's console could not reconnect, and the agent may still be working. Reopen its pane to reconnect it, or run `cagents agent close {agent}` to end it, then try again: {reason}"
+            "An agent's console could not reconnect, and the agent may still be working. Use Retry on its pane to reconnect it, or run `cagents agent close {agent}` in a terminal outside Cagents to end it, then try again: {reason}"
         ),
         Hold::Agent(HeldAgent { reason, .. }) => format!(
-            "An agent's console could not reconnect, and the agent may still be working. Reopen its pane to reconnect it, or close it, then try again: {reason}"
+            "An agent's console could not reconnect, and the agent may still be working. Use Retry on its pane to reconnect it, or close it, then try again: {reason}"
         ),
     };
     ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, false)

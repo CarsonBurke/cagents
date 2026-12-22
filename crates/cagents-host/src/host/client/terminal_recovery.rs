@@ -25,6 +25,8 @@ struct RecoveryInventory<'a> {
     client: ClientId,
     proof: HostSessionProof,
     workers: HashMap<TerminalId, uuid::Uuid>,
+    /// Someone asked for this terminal, rather than for what became of it.
+    requested: bool,
 }
 
 impl Inventory for RecoveryInventory<'_> {
@@ -57,6 +59,13 @@ impl Inventory for RecoveryInventory<'_> {
     }
 
     fn reconnect(&mut self, source: &TerminalSession) -> Result<(), String> {
+        if !self.requested {
+            return Ok(());
+        }
+        // Held through the console's start, as for any other.
+        let gate = super::control_gate(self.host);
+        let _shared = gate.shared();
+        super::ensure_control_open(self.host).map_err(|error| error.message)?;
         crate::host::chat::reconnect_held_agent(self.host, source.id).map_err(|error| error.message)
     }
 }
@@ -101,6 +110,7 @@ pub(super) fn answer(
         client,
         proof,
         workers: HashMap::new(),
+        requested: request.open.is_some(),
     };
     // Inspection still needs a ready inventory before it can report absence.
     // It can evaluate what an explicit replay would do without starting one.

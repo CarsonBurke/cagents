@@ -5113,7 +5113,6 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
         state.chats.insert(session.id, attached);
         state.settle_native_adoption(session.id);
     }
-    mailbox::wake(&host);
     let next = settled(&host, next.run.id);
     assert_eq!(next.state, State::Succeeded, "{next:?}");
     assert_eq!(prompts(root), 2);
