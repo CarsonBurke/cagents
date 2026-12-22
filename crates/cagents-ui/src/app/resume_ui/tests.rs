@@ -1675,7 +1675,7 @@ fn a_resumed_conversations_ended_terminal_closes_in_its_turn() {
     let terminal = app.workspace.focused().unwrap();
     app.cards.insert(terminal, CardRuntime::Completed);
     app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
-    app.terminal_close_state.completed_release = Some(other.unwrap_or_else(CardId::new));
+    app.terminal_close_state.completed_release = Some(other.unwrap_or_default());
 
     drop(app.resume_saved_conversation(entry));
     assert_ne!(app.workspace.focused(), Some(terminal));
