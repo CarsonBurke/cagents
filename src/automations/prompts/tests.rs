@@ -56,18 +56,37 @@ fn question() -> chat::Request {
 }
 
 fn verdict(json: &str) -> Verdict {
-    parse_verdicts(json).unwrap().remove(0)
+    parse_verdicts(json).unwrap().get("P1").unwrap()
 }
 
 #[test]
 fn reads_the_last_decision_object_in_a_reply_with_prose_and_fences() {
     let reply = "I looked at it.\n```json\n{\"prompts\": [{\"ref\": \"P1\", \"decision\": \"answer\", \"action\": \"allow\", \"reason\": \"The task runs tests.\"}]}\n```\n";
-    let verdicts = parse_verdicts(reply).unwrap();
-    assert_eq!(verdicts.len(), 1);
-    assert_eq!(verdicts[0].reference, "P1");
-    assert_eq!(verdicts[0].action.as_deref(), Some("allow"));
+    let decided = verdict(reply);
+    assert_eq!(decided.reference, "P1");
+    assert_eq!(decided.action.as_deref(), Some("allow"));
     assert!(parse_verdicts("no json here").is_err());
     assert!(parse_verdicts("{\"other\": 1}").is_err());
+    assert!(parse_verdicts("{\"prompts\": \"P1\"}").is_err());
+}
+
+#[test]
+fn a_malformed_decision_leaves_only_its_own_prompt() {
+    let verdicts = parse_verdicts(
+        r#"{"prompts": [
+            {"ref": "P1", "decision": "approve", "action": "allow"},
+            {"ref": "P2", "decision": "answer", "action": "allow"},
+            "P3",
+            {"ref": "P4", "decision": "answer", "action": "allow"},
+            {"ref": "P4", "decision": "defer"}
+        ]}"#,
+    )
+    .unwrap();
+    assert!(verdicts.get("P1").unwrap_err().contains("malformed"));
+    assert_eq!(verdicts.get("P2").unwrap().action.as_deref(), Some("allow"));
+    assert!(verdicts.get("P3").unwrap_err().contains("did not decide"));
+    // Two decisions about one prompt settle nothing.
+    assert!(verdicts.get("P4").unwrap_err().contains("more than once"));
 }
 
 #[test]

@@ -145,7 +145,7 @@ impl Draft {
                     Action::Scope,
                 ))
                 .push(crate::design::caption(
-                    "Each run is shown the prompts waiting, after its instructions, and answers each as you would or leaves it for you. One answering this project's prompts comes before one answering every project's. A prompt not answered within a minute stays yours.",
+                    "Each run is shown the prompts waiting, after its instructions, and answers each as you would or leaves it for you. One answering this project's prompts comes before one answering every project's. You can answer any prompt first.",
                 ));
         } else {
             schedule = schedule.push(crate::design::caption("Repeat")).push(

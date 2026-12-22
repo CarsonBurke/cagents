@@ -1017,9 +1017,12 @@ and when that project closes it moves to another open one and keeps answering.
 It turns off only when you close the last open project, and moves to the next
 project you open, still off until you turn it on.
 
-They never race you. If you answer first, the automation's answer is dropped,
-and a prompt it hasn't decided within about a minute stays for you, as does
-whatever was already waiting when you turned it on. Each decision appears in the
+They never race you. You can answer a prompt at any time, and if you answer
+first, the automation's answer is dropped. A prompt has no time limit: when many
+arrive at once, they wait their turn. One is left for you when the automation
+can't tell what you'd want, when its run fails, and when it was already waiting
+as you turned the automation on. A run that stops responding is ended and its
+prompts are tried once more. Each decision appears in the
 session's transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its
 session. A waiting prompt says whether an automation is still deciding it or has

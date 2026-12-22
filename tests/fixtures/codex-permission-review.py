@@ -12,7 +12,9 @@ Each chat runs its own app server, and this one plays both sides:
   one verdict per prompt section: it approves running tests, denies deleting
   outside the worktree and defers a production deploy, with a reason each.
   A turn deciding a prompt whose task says "take your time" finishes only
-  after 25 seconds, so the prompt shows the reviewer deciding it.
+  after 25 seconds, so the prompt shows the reviewer deciding it. One whose
+  task says "stop responding" never finishes, as a hung provider's doesn't;
+  "stop responding once" finishes in the reviewer's next conversation.
 
 No provider, account, model or network is contacted.
 """
@@ -53,6 +55,8 @@ SCENARIO = "Offline permission review"
 # the prompt shows that it is.
 SLOW = "take your time"
 SLOW_SECONDS = 25
+HANG = "stop responding"
+HANG_ONCE = "stop responding once"
 
 COMMANDS = (
     ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
@@ -124,6 +128,8 @@ class Scenario(peer.Scenario):
         text = prompt_text(params)
         frames = [{"id": identifier, "result": {"turn": started}},
                   self._notify("turn/started", turn=started)]
+        if ANSWERING in text and self._hangs(text.lower()):
+            return frames
         if ANSWERING in text:
             answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
                       "text": verdicts(text)}
@@ -155,6 +161,18 @@ class Scenario(peer.Scenario):
              "params": {"threadId": self.thread, "turnId": turn, "itemId": item["id"],
                         "command": command, "cwd": item["cwd"], "reason": reason}},
         ]
+
+    def _hangs(self, text):
+        """Whether this turn never says anything more."""
+        if HANG not in text:
+            return False
+        if HANG_ONCE not in text:
+            return True
+        # Each conversation has its own peer, so the first leaves a mark.
+        mark = Path(self.home) / "fixture-reviewer-hung"
+        hung = mark.exists()
+        mark.touch()
+        return not hung
 
     def _answered(self, identifier, frame):
         """Finish the turn whose approval the client answered."""

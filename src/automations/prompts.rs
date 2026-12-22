@@ -10,8 +10,9 @@
 //!
 //! The automation's own prompt says how to judge; this module adds the
 //! prompts themselves and the reply contract after it, and checks the reply
-//! down to exactly one of the answers each prompt offers. A prompt not
-//! answered within [`ANSWER_WINDOW_MS`] stays the person's.
+//! down to exactly one of the answers each prompt offers. A prompt waits as
+//! long as its decision takes: the person can answer it at any time, and an
+//! answer is taken only while that very prompt still waits.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -22,9 +23,6 @@ use crate::{
     model::{AgentId, TerminalId},
 };
 
-/// A prompt not answered within this long after it first appeared stays for
-/// the person; a later answer is dropped.
-pub const ANSWER_WINDOW_MS: u64 = 60 * 1000;
 /// Prompts one run decides at most.
 pub const MAX_PROMPTS_PER_TURN: usize = 8;
 /// Decisions one history reply holds at most.
@@ -41,7 +39,7 @@ pub struct Status {
     /// not it is turned off for the session.
     pub sessions: Vec<Coverage>,
     /// The prompts no automation will answer, which stay the person's:
-    /// those left for them or not decided in time, and those already
+    /// those left for them or whose run failed, and those already
     /// waiting when the automation was turned on. Kept for a day after each
     /// was last seen.
     pub left: Vec<Left>,
@@ -96,7 +94,8 @@ pub enum Outcome {
     Deferred,
     /// The person, or the provider, settled the prompt first.
     Superseded,
-    /// No answer came within [`ANSWER_WINDOW_MS`]; the prompt stays.
+    /// No answer came within the minute a prompt once had. Only in
+    /// decisions recorded before prompts waited for theirs.
     TimedOut,
     /// It could not answer; the prompt stays.
     Failed,
@@ -466,27 +465,46 @@ pub struct Verdict {
     pub reason: String,
 }
 
-#[derive(Deserialize)]
-struct Verdicts {
-    prompts: Vec<Verdict>,
+/// The reviewer's reply, each decision read on its own, so that one it got
+/// wrong leaves only that prompt for the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdicts(Vec<serde_json::Value>);
+
+impl Verdicts {
+    /// The decision about the prompt the reply names `reference`.
+    pub fn get(&self, reference: &str) -> Result<Verdict, String> {
+        let mut entries = self
+            .0
+            .iter()
+            .filter(|entry| entry["ref"].as_str() == Some(reference));
+        let entry = entries
+            .next()
+            .ok_or("The automation did not decide this prompt")?;
+        if entries.next().is_some() {
+            return Err("The automation decided this prompt more than once".into());
+        }
+        Verdict::deserialize(entry)
+            .map_err(|error| format!("The automation's decision is malformed: {error}"))
+    }
 }
 
 /// The verdicts in the reviewer's reply: the last JSON object in it with a
 /// `prompts` list, whether or not it is fenced as code.
-pub fn parse_verdicts(reply: &str) -> Result<Vec<Verdict>, String> {
+pub fn parse_verdicts(reply: &str) -> Result<Verdicts, String> {
     let starts: Vec<_> = reply.match_indices('{').map(|(at, _)| at).collect();
     for start in starts.into_iter().rev() {
         let mut stream =
             serde_json::Deserializer::from_str(&reply[start..]).into_iter::<serde_json::Value>();
-        let Some(Ok(value)) = stream.next() else {
+        let Some(Ok(mut value)) = stream.next() else {
             continue;
         };
-        if value.get("prompts").is_none() {
+        let Some(prompts) = value.get_mut("prompts") else {
             continue;
-        }
-        return serde_json::from_value::<Verdicts>(value)
-            .map(|verdicts| verdicts.prompts)
-            .map_err(|error| format!("The automation's reply is malformed: {error}"));
+        };
+        return match prompts.take() {
+            serde_json::Value::Array(prompts) => Ok(Verdicts(prompts)),
+            _ => Err("The automation's reply is malformed: its decisions are not a list".into()),
+        };
     }
     Err("The automation's reply has no decisions".into())
 }

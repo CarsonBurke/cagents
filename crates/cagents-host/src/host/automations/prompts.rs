@@ -5,8 +5,9 @@
 //! waits. Whatever it decides is recorded and noted in the session.
 //!
 //! It never races the person: a prompt they answer first is gone when the
-//! actor checks, and one not decided within [`ANSWER_WINDOW_MS`](shared::ANSWER_WINDOW_MS) is left for
-//! them. It adds no permission policy: its answer is one the prompt offers,
+//! actor checks. A prompt has no deadline; the run deciding it is watched
+//! instead, and one that stops making progress is ended and its prompts
+//! tried once more before they are left for the person. It adds no permission policy: its answer is one the prompt offers,
 //! as the person's would be.
 //!
 //! The runs are the automation's own, started through the broker like any
@@ -22,7 +23,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -30,7 +31,7 @@ use uuid::Uuid;
 pub(super) use self::ledger::SETTLED_RETENTION_MS;
 use self::ledger::{Claim, Key, Ledger, Routed, Turn};
 use crate::{
-    agent_execution::{Origin, Run, State},
+    agent_execution::{HostedSession, Origin, Run, State},
     automations::{
         Firing, PromptScope, Request, Response,
         prompts::{self as shared, Coverage, Decision, Left, Outcome, Status},
@@ -52,6 +53,13 @@ const ACTIVE_RECHECK: Duration = Duration::from_secs(1);
 const IDLE_RECHECK: Duration = Duration::from_secs(15);
 /// How long a session's actor has to take up an answer before refusing it.
 const ANSWER_DELIVERY_MS: u64 = 5_000;
+/// A run whose conversation hasn't changed for this long has hung. Codex
+/// gives up on a silent connection after five minutes and says it is trying
+/// again, so a run that is only slow to hear from its model is not one.
+const STALLED_AFTER: Duration = Duration::from_secs(6 * 60);
+/// How often a run is checked for progress.
+const PROGRESS_SAMPLE: Duration = Duration::from_secs(30);
+const STALLED: &str = "The automation's run stopped responding";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
     let handle = Handle(Arc::new(Inner {
@@ -126,12 +134,59 @@ struct Work {
     /// last changed at. One turned off, edited or removed since stops, and
     /// one newly on leaves what already waits for the person.
     armed: BTreeMap<Uuid, u64>,
+    /// Whether it has looked at the sessions since the daemon started. An
+    /// automation already on at the first look was on before, so a prompt
+    /// that waited across the restart unsettled is still its own.
+    looked: bool,
+    /// The run each automation has in flight, and when it last made progress.
+    watches: BTreeMap<Uuid, Watch>,
     /// Whether every built-in automation was added, as it is once a project
     /// is open.
     seeded: bool,
     /// Why each automation that couldn't move to an open project last
     /// failed, so a failure repeated at every look is reported once.
     move_failures: BTreeMap<Uuid, String>,
+}
+
+/// Whether a run is still getting somewhere, by its conversation's
+/// generation.
+struct Watch {
+    firing: Uuid,
+    generation: Option<u64>,
+    progressed: Instant,
+    sampled: Instant,
+}
+
+impl Watch {
+    fn new(firing: Uuid, now: Instant) -> Self {
+        Self {
+            firing,
+            generation: None,
+            progressed: now,
+            sampled: now,
+        }
+    }
+
+    /// Whether the run has hung. `newer` reads its conversation's generation
+    /// if that is no longer the one given.
+    fn stalled(&mut self, now: Instant, newer: impl FnOnce(Option<u64>) -> Option<u64>) -> bool {
+        if now.duration_since(self.sampled) < PROGRESS_SAMPLE {
+            return false;
+        }
+        self.sampled = now;
+        if let Some(generation) = newer(self.generation) {
+            self.generation = Some(generation);
+            self.progressed = now;
+        }
+        now.duration_since(self.progressed) >= STALLED_AFTER
+    }
+}
+
+/// A run that hung, to end once the work lock is released.
+struct Stalled {
+    owner: Uuid,
+    firing: Uuid,
+    agent: AgentId,
 }
 
 impl Work {
@@ -159,6 +214,7 @@ pub(in crate::host) struct Handle(Arc<Inner>);
 enum Tick {
     Wait(Option<Duration>),
     Deliver(agent_execution::SharedRegistry, Vec<PendingAnswer>),
+    End(agent_execution::SharedRegistry, Vec<Stalled>),
 }
 
 /// A resolved verdict, claimed under the work lock and delivered outside it.
@@ -167,7 +223,6 @@ struct PendingAnswer {
     expected: chat::Request,
     answer: Option<chat::Command>,
     decision: Decision,
-    deadline_ms: u64,
     /// The automation's edit it was decided under, and its name.
     revision: u64,
     name: String,
@@ -268,9 +323,17 @@ impl Handle {
             return Ok(Some(retry));
         }
         let tick = self.tick(host)?;
+        if let Tick::End(registry, stalled) = tick {
+            // Under the control admission its close needs.
+            for stalled in stalled {
+                self.end_stalled(host, &registry, stalled)?;
+            }
+            return Ok(Some(ACTIVE_RECHECK));
+        }
         drop(control_guard);
         match tick {
             Tick::Wait(next) => Ok(next),
+            Tick::End(..) => unreachable!("ended above"),
             Tick::Deliver(registry, answers) => {
                 for answer in answers {
                     let decision = self.deliver(host, &registry, answer);
@@ -326,6 +389,7 @@ impl Handle {
             .watching
             .store(!answerers.is_empty(), Ordering::Release);
         if answerers.is_empty() {
+            work.looked = true;
             return Ok(Tick::Wait(None));
         }
         let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
@@ -334,13 +398,14 @@ impl Handle {
             .filter(|answerer| work.armed.get(&answerer.id) != Some(&answerer.revision))
             .map(|answerer| answerer.id)
             .collect();
+        let resuming = !std::mem::replace(&mut work.looked, true);
         if !fresh.is_empty() {
-            // Whatever already waits when an automation is turned on, or
-            // when the daemon starts, is the person's: it only answers
-            // prompts that arrive while it watches.
+            // Whatever already waits when an automation is turned on is the
+            // person's. One that was on before the daemon started keeps what
+            // it had not decided; what was the person's then is settled.
             let waiting = pending
                 .iter()
-                .filter(|(owner, _, _)| fresh.contains(owner))
+                .filter(|(owner, _, _)| !resuming && fresh.contains(owner))
                 .map(|(_, session, request)| (*session, request.clone()));
             let settled = work.ledger.settle_untracked(waiting, now);
             keep_settled(&registry, &settled, now);
@@ -349,21 +414,7 @@ impl Handle {
             }
         }
         let observed = work.ledger.observe(pending, withheld, now);
-        keep_settled(&registry, &observed.settled, now);
-        for (owner, key, request) in observed.expired {
-            let firing = work.ledger.turn(owner).and_then(|turn| {
-                turn.prompts
-                    .iter()
-                    .any(|(_, prompt, _)| *prompt == key)
-                    .then_some(turn.firing)
-            });
-            let by = By {
-                automation: owner,
-                firing,
-                agent: None,
-            };
-            record(&registry, &timed_out(&key, &request, by, now));
-        }
+        keep_settled(&registry, &observed, now);
         let mut answers = Vec::new();
         for (owner, turn) in work.ledger.turns() {
             let Some(answerer) = answerers.iter().find(|answerer| answerer.id == owner) else {
@@ -381,8 +432,16 @@ impl Handle {
         if !answers.is_empty() {
             return Ok(Tick::Deliver(registry, answers));
         }
-        if let Some(broker) = &broker {
-            for (owner, due) in work.ledger.due(now) {
+        let stalled = stalled(host, &registry, &mut work, &answerers);
+        if !stalled.is_empty() {
+            return Ok(Tick::End(registry, stalled));
+        }
+        // A confirmed update holds new runs; the prompts wait for it.
+        if let Some(broker) = broker
+            .as_ref()
+            .filter(|_| !agent_execution::mailbox::defers_for_update(host))
+        {
+            for (owner, due) in work.ledger.due() {
                 let Some(answerer) = answerers.iter().find(|answerer| answerer.id == owner) else {
                     continue;
                 };
@@ -477,11 +536,11 @@ impl Handle {
                 let by = By::turn(owner, turn, firing.agent);
                 for (_, key, expected) in &turn.prompts {
                     match work.ledger.claim(key, expected, now) {
-                        Claim::Current { .. } | Claim::Late => {
+                        Claim::Current => {
                             keep_settled(registry, &[(key.clone(), expected.clone())], now);
                             record(registry, &failed(key, expected, &error, by, now));
                         }
-                        Claim::Expired => {}
+                        Claim::Settled => {}
                         Claim::Gone => record(registry, &superseded(key, expected, by, now)),
                     }
                 }
@@ -596,32 +655,20 @@ impl Handle {
         }
         let mut answers = Vec::new();
         for (reference, key, expected) in &turn.prompts {
-            let deadline_ms = match work.ledger.claim(key, expected, now) {
-                Claim::Current { deadline_ms } => {
+            match work.ledger.claim(key, expected, now) {
+                Claim::Current => {
                     keep_settled(registry, &[(key.clone(), expected.clone())], now);
-                    deadline_ms
                 }
-                Claim::Late => {
-                    keep_settled(registry, &[(key.clone(), expected.clone())], now);
-                    record(registry, &timed_out(key, expected, by, now));
-                    continue;
-                }
-                Claim::Expired => continue,
+                Claim::Settled => continue,
                 Claim::Gone => {
                     record(registry, &superseded(key, expected, by, now));
                     continue;
                 }
-            };
+            }
             let resolution = verdicts
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|verdicts| {
-                    let verdict = verdicts
-                        .iter()
-                        .find(|verdict| verdict.reference == *reference)
-                        .ok_or("The automation did not decide this prompt")?;
-                    shared::resolve(expected, verdict)
-                });
+                .and_then(|verdicts| shared::resolve(expected, &verdicts.get(reference)?));
             let resolution = match resolution {
                 Ok(resolution) => resolution,
                 Err(error) => {
@@ -640,7 +687,6 @@ impl Handle {
                 expected: expected.clone(),
                 answer: resolution.answer,
                 decision,
-                deadline_ms,
                 revision: answerer.revision,
                 name: answerer.name.clone(),
             });
@@ -667,7 +713,6 @@ impl Handle {
             ref expected,
             answer,
             decision,
-            deadline_ms,
             revision,
             ref name,
         } = pending;
@@ -702,10 +747,6 @@ impl Handle {
                 decision.at_ms,
             );
         };
-        if sent >= deadline_ms {
-            return timed_out(key, expected, by, sent);
-        }
-        let expires_at_ms = sent.saturating_add(ANSWER_DELIVERY_MS).min(deadline_ms);
         let result = answer_session(
             host,
             key.0,
@@ -716,7 +757,7 @@ impl Handle {
                 note: shared::note(&decision, name),
                 // Well inside the wait for the session's reply, so an answer
                 // it gives up on is refused rather than applied later.
-                expires_at_ms,
+                expires_at_ms: sent.saturating_add(ANSWER_DELIVERY_MS),
             },
         );
         let at = decision.at_ms;
@@ -739,9 +780,6 @@ impl Handle {
                 )
             }
             Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LATE => {
-                if expires_at_ms == deadline_ms {
-                    return timed_out(key, expected, by, at);
-                }
                 failed(
                     key,
                     expected,
@@ -797,6 +835,72 @@ impl Handle {
         }
     }
 
+    /// Ends a run that hung by closing its agent, so the next one starts a
+    /// new conversation. Its prompts go to that run, unless they hung one
+    /// before or the agent can't be closed, which leaves the automation
+    /// unable to start another: then they are left for the person.
+    fn end_stalled(
+        &self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+        stalled: Stalled,
+    ) -> Result<(), String> {
+        let Stalled {
+            owner,
+            firing,
+            agent,
+        } = stalled;
+        tracing::warn!(automation = %owner, %agent, "a run answering prompts stopped responding; ending it");
+        // One the person took over is theirs, whatever it is doing.
+        let taken_over = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.automation_chat_detached(agent)? || registry.agent_is_interactive(agent)?
+        };
+        let closed = if taken_over {
+            Err("You took over the automation's session".to_owned())
+        } else {
+            agent_execution::close_owned(host, &Origin::Automation { id: owner }, agent, None)
+                .map(drop)
+        };
+        let now = now()?;
+        let mut work = self.work();
+        work.watches.remove(&owner);
+        let turn = work
+            .ledger
+            .turn(owner)
+            .is_some_and(|turn| turn.firing == firing)
+            .then(|| work.ledger.end_turn(owner))
+            .flatten();
+        let by = By {
+            automation: owner,
+            firing: Some(firing),
+            agent: Some(agent),
+        };
+        for (_, key, expected) in turn.iter().flat_map(|turn| &turn.prompts) {
+            if closed.is_ok() && work.ledger.retry(key, expected) {
+                continue;
+            }
+            match work.ledger.claim(key, expected, now) {
+                Claim::Current => {
+                    keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                    record(registry, &failed(key, expected, STALLED, by, now));
+                }
+                Claim::Settled => {}
+                Claim::Gone => record(registry, &superseded(key, expected, by, now)),
+            }
+        }
+        if let Err(error) = closed {
+            tracing::warn!(%error, automation = %owner, %agent, "a run that stopped responding couldn't be ended");
+            // What waits behind it can't be decided either.
+            let (_, waiting) = work.ledger.disarm(owner, now);
+            keep_settled(registry, &waiting, now);
+            for (key, request) in &waiting {
+                record(registry, &failed(key, request, STALLED, by, now));
+            }
+        }
+        Ok(())
+    }
+
     /// Stops `owner` deciding anything, as when it is turned off: what went
     /// to it stays the person's, and a run in flight answers nothing.
     fn withdraw(
@@ -824,11 +928,7 @@ impl Handle {
             let decision = if current {
                 withdrawn(key, expected, by, now)
             } else {
-                // The person, or its window, settled it first; that was
-                // recorded when it happened, or is the person's own answer.
-                if work.ledger.claim(key, expected, now) == Claim::Expired {
-                    continue;
-                }
+                // The person, or the provider, settled it first.
                 superseded(key, expected, by, now)
             };
             record(registry, &decision);
@@ -917,6 +1017,73 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
         sessions,
         left: still_shown(host, settled),
     })
+}
+
+/// The runs in flight that hung. One kept from before the daemon restarted
+/// is watched too: it holds up the automation's next.
+fn stalled(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    work: &mut Work,
+    answerers: &[Answerer],
+) -> Vec<Stalled> {
+    let now = Instant::now();
+    work.watches.retain(|owner, watch| {
+        answerers
+            .iter()
+            .any(|answerer| answerer.id == *owner && answerer.active_firing == Some(watch.firing))
+    });
+    let mut stalled = Vec::new();
+    for answerer in answerers {
+        let Some(firing) = answerer.active_firing else {
+            continue;
+        };
+        let watch = work
+            .watches
+            .entry(answerer.id)
+            .or_insert_with(|| Watch::new(firing, now));
+        let mut agent = None;
+        let hung = watch.stalled(now, |after| {
+            // A run still queued for a free slot, or being wound up, has
+            // nothing to hang: it counts as progress.
+            let Some(running) = running_agent(registry, firing) else {
+                return Some(after.unwrap_or_default());
+            };
+            agent = Some(running.id);
+            let Some(HostedSession::Chat(session)) = running.session else {
+                return None;
+            };
+            let handle = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .chats
+                .get(&session.id)
+                .map(|record| record.handle())?;
+            handle.snapshot(after).map(|snapshot| snapshot.generation)
+        });
+        if let Some(agent) = agent.filter(|_| hung) {
+            stalled.push(Stalled {
+                owner: answerer.id,
+                firing,
+                agent,
+            });
+        }
+    }
+    stalled
+}
+
+/// The agent running `firing` now.
+fn running_agent(
+    registry: &agent_execution::SharedRegistry,
+    firing: Uuid,
+) -> Option<agent_execution::Agent> {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let firing = registry.automation_firing(firing).ok()?;
+    let run = registry.agent_run(firing.run?).ok()?;
+    if !firing.state.is_active() || run.state.is_terminal() {
+        return None;
+    }
+    registry.agent(run.agent).ok()
 }
 
 /// Stops an automation's run in flight. Best effort: one already ending
@@ -1029,17 +1196,6 @@ fn unanswered(
 
 fn failed(key: &Key, request: &chat::Request, error: &str, by: By, now: u64) -> Decision {
     unanswered(key, request, Outcome::Failed, error, by, now)
-}
-
-fn timed_out(key: &Key, request: &chat::Request, by: By, now: u64) -> Decision {
-    unanswered(
-        key,
-        request,
-        Outcome::TimedOut,
-        "No decision within a minute, so the prompt was left for you",
-        by,
-        now,
-    )
 }
 
 fn superseded(key: &Key, request: &chat::Request, by: By, now: u64) -> Decision {
@@ -1282,9 +1438,34 @@ fn answer_session(
 mod tests {
     use super::{
         super::service::{Moved, Moves},
-        Work,
+        PROGRESS_SAMPLE, STALLED_AFTER, Watch, Work,
     };
+    use std::time::{Duration, Instant};
     use uuid::Uuid;
+
+    #[test]
+    fn a_run_hangs_only_once_its_conversation_stops_changing() {
+        let start = Instant::now();
+        let mut watch = Watch::new(Uuid::new_v4(), start);
+        assert!(!watch.stalled(start + Duration::from_secs(1), |_| panic!(
+            "sampled too soon"
+        )));
+        // Slow but changing, for far longer than a hang takes.
+        let mut now = start;
+        for generation in 1..=30 {
+            now += PROGRESS_SAMPLE;
+            assert!(!watch.stalled(now, |_| Some(generation)));
+        }
+        let last = now;
+        while now + PROGRESS_SAMPLE < last + STALLED_AFTER {
+            now += PROGRESS_SAMPLE;
+            assert!(!watch.stalled(now, |after| {
+                assert_eq!(after, Some(30));
+                None
+            }));
+        }
+        assert!(watch.stalled(last + STALLED_AFTER, |_| None));
+    }
 
     #[test]
     fn a_moved_automation_keeps_watching_and_a_repeated_failure_is_noted_once() {
