@@ -46,7 +46,7 @@ pub struct RemovalRequest {
 
 /// A worktree Git has just removed at the user's request, as it was right
 /// before the removal.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemovedWorktree {
     /// The canonical common directory of its repository.
     pub common_dir: PathBuf,
@@ -378,6 +378,60 @@ pub fn remove_fenced(
     )
 }
 
+/// Removes a worktree as [`remove_fenced`] does, for a person who confirmed
+/// what would be lost. It takes no window lease: a window showing the
+/// worktree, theirs included, does not stop its deletion. The caller holds
+/// the worktree's removal reservation, and `verify` rules out other
+/// processes.
+#[cfg(feature = "host")]
+pub fn remove_confirmed(
+    target: FencedTarget,
+    verify: impl FnOnce() -> Result<(), String>,
+    timeout: std::time::Duration,
+) -> Result<RemovedWorktree, String> {
+    remove_fenced_checkout(
+        target,
+        verify,
+        true,
+        timeout,
+        &crate::repository::RepositoryService::system("git"),
+    )
+}
+
+/// The running cagents windows. Each holds the directories it shows open to
+/// protect them from automatic cleanup, which is no use of a worktree the
+/// person deletes. A window that is starting, or another deletion, holds this
+/// up for a moment.
+#[cfg(feature = "host")]
+pub fn running_windows() -> Result<Vec<crate::instance::VerifiedWindow>, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let read = match crate::instance::worktree_mutation_launch_fence() {
+            Ok(_launch) => crate::instance::verified_admitted_windows().map_err(|error| {
+                let reason = error.to_string();
+                (error, reason)
+            }),
+            Err(error) => Err((
+                error,
+                "An update or another worktree deletion is in progress. Try again shortly.".into(),
+            )),
+        };
+        match read {
+            Ok(windows) => return Ok(windows),
+            Err((error, _))
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err((error, reason)) => {
+                tracing::warn!(%error, "could not identify the running windows");
+                return Err(reason);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "host")]
 fn remove_fenced_checkout(
     target: FencedTarget,
@@ -461,8 +515,17 @@ fn remove_fenced_checkout(
         let records = service
             .list_worktrees(&target.repository, &cancellation)
             .map_err(|_| error.reported_detail())?;
-        if path.exists() || records.iter().any(|record| record.path == path) {
+        if records.iter().any(|record| record.path == path) {
             return Err(error.reported_detail());
+        }
+        // Git retires the record even when it can't delete every file.
+        if path.exists() {
+            return Err(format!(
+                "Git removed this worktree but couldn't delete all of its folder. Delete {} \
+                 yourself. Git said: {}",
+                path.display(),
+                error.reported_detail()
+            ));
         }
     }
     head.retired_with_directory();

@@ -433,20 +433,16 @@ impl State {
     pub(super) fn deletion_running(&self) -> bool {
         self.running().next().is_some()
     }
+}
 
-    pub(super) fn focus_target(&self) -> widget::Id {
-        if self.remove_dialog.is_some() {
-            super::dialog_ui::Question::RemoveProject.initial_focus(
-                widget::Id::new("dialog.project.remove.cancel"),
-                widget::Id::new("dialog.project.remove.confirm"),
-            )
-        } else {
-            super::dialog_ui::Question::DeleteWorktree.initial_focus(
-                widget::Id::new("dialog.project.close"),
-                widget::Id::new("dialog.project.confirm"),
-            )
-        }
-    }
+const REMOVAL: settings::Confirmation = settings::Confirmation::RemoveProject;
+
+fn delete_cancel_id() -> widget::Id {
+    widget::Id::new("dialog.project.close")
+}
+
+fn delete_confirm_id() -> widget::Id {
+    widget::Id::new("dialog.project.confirm")
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +456,9 @@ struct ProjectRemoval {
     channels: BTreeSet<ChannelId>,
     local_channels: BTreeSet<ChannelId>,
     registry: uuid::Uuid,
+    /// Asked again because what goes changed after an answer, so the
+    /// question opens on Cancel.
+    changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -480,6 +479,9 @@ struct Dialog {
     /// Why the last confirmed deletion of this worktree failed, when the
     /// dialog is opened again from its row. Confirming retries it.
     failure: Option<String>,
+    /// That deletion stopped because the worktree changed, so this is a
+    /// second look at it and opens on Cancel.
+    changed: bool,
     /// The device check a device window awaits, asking the device whether
     /// it would remove the worktree; confirming waits for the answer, which
     /// can be a blocker.
@@ -496,6 +498,11 @@ struct Dialog {
 }
 
 impl Dialog {
+    /// Whether nothing the dialog knows of stands in the deletion's way.
+    fn can_confirm(&self) -> bool {
+        self.blocker.is_none() && self.checking.is_none()
+    }
+
     fn message(&self) -> Option<&str> {
         self.blocker.as_deref().or(self.failure.as_deref())
     }
@@ -1698,21 +1705,7 @@ impl Cagents {
                         return self.ask_worktree_deletion(target);
                     }
                     ProjectCommand::Remove => {
-                        let Some(project) = self.sidebar_model.project(project_id) else {
-                            return Task::none();
-                        };
-                        if self.project_ui.removing.contains_key(&project.repository) {
-                            self.status = Some(TransientNotice::warning(
-                                "Project removal is already in progress.",
-                            ));
-                            return Task::none();
-                        }
-                        let channels = self
-                            .workspace_model
-                            .project_channels(&project.repository)
-                            .map(|channel| channel.id)
-                            .collect();
-                        return self.ask_project_removal(project_id, channels);
+                        return self.remove_project(project_id, self.asks(REMOVAL));
                     }
                     ProjectCommand::Reveal => {
                         self.project_ui.dialog = None;
@@ -1789,6 +1782,7 @@ impl Cagents {
             }
             Action::Dismiss => {
                 self.project_ui.remove_dialog = None;
+                self.dismiss_confirmation(REMOVAL);
                 let dismissed = self.project_ui.dialog.take();
                 // Declining to run a failed deletion again is the answer to
                 // it, so its row stops asking.
@@ -1835,11 +1829,12 @@ impl Cagents {
                 }
                 if self.project_ui.closing.contains_key(&project_id) {
                     let retry = if self.project_ui.close_failed.remove(&project_id) {
+                        let remember = self.commit_confirmation(REMOVAL);
                         self.project_ui.close_requested_here.insert(project_id);
                         self.project_ui
                             .close_started
                             .insert(project_id, Instant::now());
-                        self.complete_closed_projects()
+                        Task::batch([remember, self.complete_closed_projects()])
                     } else {
                         Task::none()
                     };
@@ -1854,7 +1849,7 @@ impl Cagents {
                         .project_channels(&removal.repository)
                         .map(|channel| channel.id)
                         .collect();
-                    return self.ask_project_removal(project_id, channels);
+                    return self.ask_project_removal(project_id, channels, true);
                 }
                 let worktrees = project_worktree_roots(project);
                 self.project_ui.close_failed.remove(&project_id);
@@ -1945,12 +1940,13 @@ impl Cagents {
                             {
                                 match (project, channels) {
                                     (Some(project), Some(channels)) => {
-                                        return self.ask_project_removal(project, channels);
+                                        return self.ask_project_removal(project, channels, true);
                                     }
                                     (None, channels) => {
                                         return self.ask_unavailable_project_removal(
                                             &repository,
                                             channels,
+                                            true,
                                         );
                                     }
                                     (Some(_), None) => {}
@@ -1994,6 +1990,9 @@ impl Cagents {
                             ));
                         }
                     }
+                    // The question opened on Cancel while the device was
+                    // asked, and stays there: an Enter meant for Cancel may
+                    // already be on its way.
                 }
             }
             Action::ConfirmDelete => {
@@ -2016,7 +2015,9 @@ impl Cagents {
                     let dialog = self.project_ui.dialog.as_mut().unwrap();
                     dialog.blocker = Some(blocker);
                     dialog.failure = None;
-                    return Task::none();
+                    // Delete can no longer be pressed, nor keep the keyboard.
+                    return iced::widget::operation::focus(delete_cancel_id())
+                        .map(cosmic::Action::App);
                 }
                 // Confirmed is registered: the row reports the deletion from
                 // here, so the dialog has nothing left to say.
@@ -2267,8 +2268,9 @@ impl Cagents {
         let failure = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .and_then(|deletion| deletion.failure.as_ref())
-            .map(DeletionFailure::confirming);
+            .and_then(|deletion| deletion.failure.as_ref());
+        let changed = failure.is_some_and(|failure| failure.reconfirm);
+        let failure = failure.map(DeletionFailure::confirming);
         // The device gives its own removal preflight before confirmation.
         let check = blocker
             .is_none()
@@ -2279,13 +2281,14 @@ impl Cagents {
             target,
             blocker,
             failure,
+            changed,
             checking,
             device_checkout: None,
             device_refusal: false,
             unchecked: None,
         });
         let focus =
-            iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App);
+            iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);
         Task::batch([focus, check.unwrap_or_else(Task::none)])
     }
 
@@ -2525,10 +2528,73 @@ impl Cagents {
             .then_some("That worktree is being deleted.")
     }
 
+    /// Removes a listed project, once the person confirms it when `ask`.
+    pub(super) fn remove_project(&mut self, id: ProjectId, ask: bool) -> Task<Message> {
+        let Some(project) = self.sidebar_model.project(id) else {
+            return Task::none();
+        };
+        if self.project_ui.removing.contains_key(&project.repository) {
+            self.status = Some(TransientNotice::warning(
+                "Project removal is already in progress.",
+            ));
+            return Task::none();
+        }
+        let channels = self
+            .workspace_model
+            .project_channels(&project.repository)
+            .map(|channel| channel.id)
+            .collect();
+        let asked = self.ask_project_removal(id, channels, false);
+        self.confirm_removal_unless(ask, asked)
+    }
+
+    /// Removes a project whose checkout this window can't read, asking first
+    /// unless the person chose not to be asked.
+    pub(super) fn remove_unavailable_project(&mut self, repository: &Path) -> Task<Message> {
+        let asked = self.ask_unavailable_project_removal(repository, None, false);
+        self.confirm_removal_unless(self.asks(REMOVAL), asked)
+    }
+
+    /// Leaves the removal just prepared to its question, `asked`, or answers
+    /// it as Remove would, with every check that makes.
+    fn confirm_removal_unless(&mut self, ask: bool, asked: Task<Message>) -> Task<Message> {
+        if ask || self.project_ui.remove_dialog.is_none() || self.workspace_write_held() {
+            return asked;
+        }
+        self.handle_project_action(Action::ConfirmRemove)
+    }
+
+    /// Where the open project or worktree question takes the keyboard.
+    pub(super) fn project_dialog_focus(&self) -> widget::Id {
+        let held = self.workspace_write_held();
+        if let Some(removal) = &self.project_ui.remove_dialog {
+            super::dialog_ui::Question::RemoveProject.initial_focus_if(
+                !held && !removal.changed,
+                widget::Id::new("dialog.project.remove.cancel"),
+                widget::Id::new("dialog.project.remove.confirm"),
+            )
+        } else {
+            let ready = !held
+                && self.project_ui.dialog.as_ref().is_some_and(|dialog| {
+                    dialog.can_confirm()
+                            && !dialog.changed
+                            // Uncommitted work is news to whoever asked only
+                            // for the worktree to go, and lost for good.
+                            && self.worktree_deletion_warning(&dialog.target).is_none()
+                });
+            super::dialog_ui::Question::DeleteWorktree.initial_focus_if(
+                ready,
+                delete_cancel_id(),
+                delete_confirm_id(),
+            )
+        }
+    }
+
     fn ask_project_removal(
         &mut self,
         id: ProjectId,
         channels: BTreeSet<ChannelId>,
+        changed: bool,
     ) -> Task<Message> {
         let Some(project) = self.sidebar_model.project(id) else {
             return Task::none();
@@ -2541,8 +2607,10 @@ impl Cagents {
             local_channels: self.local_removal_channels(id, &channels),
             channels,
             registry: self.workspace_model.identity,
+            changed,
         });
-        iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App)
+        self.dismiss_confirmation(REMOVAL);
+        iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App)
     }
 
     /// Asks to remove a shared project whose checkout this window cannot
@@ -2550,10 +2618,11 @@ impl Cagents {
     /// local channels, editors or worktrees to account for; the registry's
     /// channels are all the dialog has to name: `channels` when the registry
     /// has just said which they are, or those this window last heard of.
-    pub(super) fn ask_unavailable_project_removal(
+    fn ask_unavailable_project_removal(
         &mut self,
         repository: &Path,
         channels: Option<BTreeSet<ChannelId>>,
+        changed: bool,
     ) -> Task<Message> {
         let Some(row) = self
             .sidebar_model
@@ -2586,8 +2655,10 @@ impl Cagents {
             }),
             local_channels: BTreeSet::new(),
             registry: model.identity,
+            changed,
         });
-        iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App)
+        self.dismiss_confirmation(REMOVAL);
+        iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App)
     }
 
     /// What removing the project closes, and what it leaves where it is.
@@ -2646,7 +2717,7 @@ impl Cagents {
                 .project_channels(&removal.repository)
                 .map(|channel| channel.id)
                 .collect();
-            return self.ask_project_removal(project, channels);
+            return self.ask_project_removal(project, channels, true);
         }
         if !self
             .sidebar_model
@@ -2658,7 +2729,7 @@ impl Cagents {
             return self.project_dialog_closed();
         }
         if self.workspace_model.identity != removal.registry {
-            return self.ask_unavailable_project_removal(&removal.repository, None);
+            return self.ask_unavailable_project_removal(&removal.repository, None, true);
         }
         self.start_project_removal(removal, Vec::new())
     }
@@ -2692,7 +2763,8 @@ impl Cagents {
                 result: result.map(Box::new),
             })
         });
-        Task::batch([close, self.project_dialog_closed()])
+        let remember = self.commit_confirmation(REMOVAL);
+        Task::batch([remember, close, self.project_dialog_closed()])
     }
 
     fn local_removal_channels(
@@ -2840,6 +2912,13 @@ impl Cagents {
         Some(format!("The branch {branch} is kept."))
     }
 
+    /// What deleting `worktree` loses that isn't committed or saved, as far
+    /// as this window knows.
+    pub(super) fn worktree_loss(&self, project: ProjectId, worktree: WorktreeId) -> Option<String> {
+        self.project_target(project, Some(worktree))
+            .and_then(|target| self.worktree_deletion_warning(&target))
+    }
+
     fn worktree_deletion_warning(&self, target: &Target) -> Option<String> {
         let dirty = self
             .deletion_target_row(target)
@@ -2938,6 +3017,9 @@ impl Cagents {
             if let Some(reason) = workspace_hold {
                 rows.push(super::notice_detail(reason));
             }
+            if self.asks(REMOVAL) {
+                rows.push(self.dont_ask_again_control(REMOVAL, true));
+            }
             return Some(super::dialog_ui::confirmation_surface(
                 super::dialog_ui::Question::RemoveProject,
                 widget::column::with_children(rows).spacing(space::M),
@@ -2994,16 +3076,15 @@ impl Cagents {
         // Reopened from a row whose deletion failed, the dialog says why and
         // confirming runs it again; `ConfirmDelete` re-checks every
         // precondition first either way.
-        let confirm =
-            (workspace_hold.is_none() && dialog.blocker.is_none() && dialog.checking.is_none())
-                .then_some(Message::ProjectUi(Action::ConfirmDelete));
+        let confirm = (workspace_hold.is_none() && dialog.can_confirm())
+            .then_some(Message::ProjectUi(Action::ConfirmDelete));
         let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
-                .id(widget::Id::new("dialog.project.close"))
+                .id(delete_cancel_id())
                 .on_press(Message::ProjectUi(Action::Dismiss)),
             crate::ui_controls::button::destructive("Delete worktree")
                 .instead("Retry delete", dialog.failure.is_some())
-                .id(widget::Id::new("dialog.project.confirm"))
+                .id(delete_confirm_id())
                 .on_press_maybe(confirm),
         );
         // The warning, what else closes and why a delete failed can run

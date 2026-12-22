@@ -967,7 +967,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
                         'printf "fixture 100000 99000 %s 99%% /\\n" "$FIXTURE_AVAILABLE_KIB"\n')
         self.environment.update(FIXTURE_SPACE_DIRECTORY=str(self.directory), FIXTURE_AVAILABLE_KIB="8")
         self.assert_archive_refused(
-            rf"cagents {VERSION} needs 1 MiB free in {re.escape(str(self.directory))}, which has 0 MiB")
+            rf"(?m)^cagents-install: cagents {VERSION} needs 1 MiB free in {re.escape(str(self.directory))}, which has 0 MiB")
         self.environment["FIXTURE_AVAILABLE_KIB"] = "100000"
         self.assert_installed(self.install(), 'candidate')
         # Installing a version already there unpacks it again to compare.

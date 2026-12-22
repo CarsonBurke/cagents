@@ -386,18 +386,23 @@ To replay a provider stream exactly, write `fixture-frames.jsonl`: one
 stream-json frame per line, emitted in order on every turn before its answer.
 `@TURN@` in any string becomes the turn number, so IDs stay unique across
 turns. Assistant and user frames are recorded in the synthetic history; system
-frames, such as a background task's `task_started` and `task_notification`,
-are live only, as they are from Claude Code. A frame with `"_history": true` is
+frames, such as a background task's `task_started` and `task_notification`, are
+live only, as they are from Claude Code. A frame with `"_history": true` is
 only recorded, the way Claude Code records a queued notification as a
 `queue-operation`. A line `{"_sleep": SECONDS}` pauses the stream, so a running
-state can be captured. A line `{"_exit": STATUS}` makes the provider exit
-there with that status, from 0 to 255, mid-turn and without a result, as a
-crash does. Every turn that reaches the line exits again: the app doesn't
-resend the interrupted prompt, but the next prompt sent after it reconnects
-replays the same frames. Add `"_once": true` to exit only the first time a
-turn reaches that line: the fixture records each such line's number in
-`fixture-frames.exited`, so the reconnected provider goes on, and removing
-that file arms them all again.
+state can be captured. An assistant frame with `"_streamed": true` has its text
+sent in deltas first, at the rate `fixture-stream-reply` sets, so a turn can
+stream several messages with tool calls between them. Input that ends during one
+cancels the turn. Each turn takes the whole file as it starts, so one file can be
+rewritten for the next conversation while earlier ones still replay theirs;
+`tests/fixtures/streaming-chats-scene.sh` keeps eight chats streaming that way.
+A line `{"_exit": STATUS}` makes the provider exit there with that status, from
+0 to 255, mid-turn and without a result, as a crash does. Every turn that reaches the
+line exits again: the app doesn't resend the interrupted prompt, but the next
+prompt sent after it reconnects replays the same frames. Add `"_once": true` to
+exit only the first time a turn reaches that line: the fixture records each
+such line's number in `fixture-frames.exited`, so the reconnected provider goes
+on, and removing that file arms them all again.
 
 An assistant frame's call to one of cagents' scheduling tools, such as
 `mcp__cagents__CronCreate`, is carried out as Claude Code carries it out:
@@ -506,12 +511,12 @@ status 2 and say so.
 
 While `home/.claude/fixture-turns.jsonl` exists, each turn appends a line when
 it starts and one when it ends (`started`, `succeeded` or `interrupted`), and a
-`frames` line once it has opened `fixture-frames.jsonl`, after which replacing
-that file no longer changes what the turn plays. Each
-line holds the time, the provider's process ID, the executables of the
-processes above it, the conversation, the turn number and the prompts it took.
-A check can tell from them which daemon ran a prompt, and when. The file must
-exist when the provider starts.
+`frames` line once it has read all of `fixture-frames.jsonl`, after which
+rewriting that file no longer changes what the turn plays. Each line holds the
+time, the provider's process ID, the executables of the processes above it, the
+conversation, the turn number and the prompts it took. A check can tell from
+them which daemon ran a prompt, and when. The file must exist when the provider
+starts.
 
 To run a real command, write it as the first line of
 `home/.claude/fixture-run-command`, such as `sleep 6001`. Every turn then runs

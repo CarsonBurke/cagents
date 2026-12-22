@@ -23,7 +23,7 @@ mod holders;
 mod items;
 pub(in crate::host) mod merged_notices;
 mod merges;
-mod removal;
+pub(in crate::host) mod removal;
 mod scan;
 mod store;
 mod tickets;

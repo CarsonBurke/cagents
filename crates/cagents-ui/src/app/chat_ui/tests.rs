@@ -15766,14 +15766,14 @@ fn a_device_window_keeps_typing_a_mention_and_asks_the_device_for_files() {
 }
 
 #[test]
-fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
+fn a_device_window_stages_any_dropped_or_chosen_file() {
     const CHILD: &str = "CAGENTS_TEST_DEVICE_ATTACHMENT_CHOOSER";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "app::chat_ui::tests::a_device_window_opens_its_file_chooser_and_stages_any_file",
+                "app::chat_ui::tests::a_device_window_stages_any_dropped_or_chosen_file",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -15804,18 +15804,48 @@ fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
         .capabilities
         .attachments = true;
-    drop(app.update(Message::ChatUi(Action::DropHover(target, true))));
-    assert!(chat_runtime(&app, card).drop_hover);
-    drop(app.update(Message::ChatUi(Action::Dropped(
-        target,
-        file_drop::Payload::new(
-            "text/uri-list".into(),
-            b"file:///fixture/local.txt\r\n".to_vec(),
-        ),
-    ))));
+    // The device has a file of its own at the path the first drop names here,
+    // which must not pass for the one being dropped.
+    let attached = Attachment::file("/fixture/local.txt");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_attachments(vec![attached.clone()]);
+    let dropped = |app: &mut Cagents, uris: &str| {
+        drop(app.update(Message::ChatUi(Action::DropHover(target, true))));
+        assert!(chat_runtime(app, card).drop_hover);
+        drop(app.update(Message::ChatUi(Action::Dropped(
+            target,
+            file_drop::Payload::new("text/uri-list".into(), uris.as_bytes().to_vec()),
+        ))));
+        assert!(
+            !chat_runtime(app, card).drop_hover,
+            "the drop ends the hover"
+        );
+    };
+    for loading in 1..=2 {
+        dropped(&mut app, "file:///fixture/local.txt\r\n");
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), loading);
+        assert_eq!(runtime.composer_note(), None);
+        assert!(runtime.composer.text().is_empty());
+        assert!(app.status.is_none());
+    }
+    // One past the two that load at once goes in only as far as the device
+    // can use it: its link, and no path on this computer.
+    dropped(
+        &mut app,
+        "file:///fixture/third.txt\r\nhttps://example.com/spec\r\n",
+    );
     let runtime = chat_runtime(&app, card);
-    assert!(!runtime.drop_hover, "the refused drop ends the hover");
-    assert!(runtime.composer.text().is_empty());
+    assert_eq!(runtime.attachment_inserts.count(), 2);
+    assert_eq!(runtime.composer.text(), "https://example.com/spec ");
+    let note = runtime.composer_note().expect("the left-out file is named");
+    assert!(note.contains("Left out third.txt"), "{note}");
+    assert!(note.contains("Drop the files again"), "{note}");
+    assert_eq!(runtime.attachments, [attached]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::new());
+    runtime.drop_attempt_note();
     assert_eq!(runtime.attachment_inserts.count(), 0);
 
     drop(app.update(Message::ChatUi(Action::Attach(target))));
@@ -15848,6 +15878,50 @@ fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
     app.settings_ui.reset_confirm = true;
     drop(app.update(Message::ChatUi(Action::Attached(choice, Ok(None)))));
     assert!(!chat_runtime(&app, card).choosing_attachments());
+    app.settings_ui.reset_confirm = false;
+
+    // Neither an empty file nor a folder can be sent. Each is named, whether
+    // or not there is a draft, and a Send waiting for the drop doesn't go
+    // without them.
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("empty.py"), "").unwrap();
+    std::fs::create_dir(files.path().join("folder")).unwrap();
+    let uris: String = ["empty.py", "folder"]
+        .map(|name| {
+            format!(
+                "{}\r\n",
+                Url::from_file_path(files.path().join(name)).unwrap()
+            )
+        })
+        .concat();
+    for draft in ["Read these", ""] {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        runtime.replace_attachments(Vec::new());
+        let task = app.handle_chat_ui(Action::Dropped(
+            target,
+            file_drop::Payload::new("text/uri-list".into(), uris.clone().into_bytes()),
+        ));
+        submit(&mut app, card);
+        let admission = &chat_runtime(&app, card).attachment_inserts.admission;
+        assert!(admission.has_pending_send());
+        let answer = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(attachment_inserts::tests::file_answer(task));
+        drop(app.update(answer));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer.text(), draft);
+        let note = runtime.composer_note().expect("what was left out is named");
+        assert!(
+            note.contains("Left out empty.py and folder: folders, empty files"),
+            "{note}"
+        );
+    }
 }
 
 #[test]
