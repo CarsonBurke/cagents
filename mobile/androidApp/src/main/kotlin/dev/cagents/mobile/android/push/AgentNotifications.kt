@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
@@ -15,10 +16,12 @@ import dev.cagents.mobile.android.MainActivity
 import dev.cagents.mobile.android.R
 import dev.cagents.mobile.android.ui.asideLine
 import dev.cagents.mobile.android.ui.askHeadline
+import dev.cagents.mobile.android.ui.sessionPlace
 import dev.cagents.mobile.android.ui.sessionTitle
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AlertKind
 import dev.cagents.mobile.client.AlertPost
+import dev.cagents.mobile.client.NotifiedAnswer
 import dev.cagents.mobile.client.PostedAlert
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Session
@@ -41,6 +44,9 @@ class AgentNotifications(
 
     /** Agents' notifications posted moments ago, which Android may not list yet. */
     private val settling = Settling<Recent>(SETTLE_MILLIS) { SystemClock.elapsedRealtime() }
+
+    /** The answers on their way, so none is offered again meanwhile. */
+    private val onTheirWay = OnTheirWay<Showing>()
 
     /** Makes the channels, or renames them for an update; the system keeps the person's choices. */
     fun createChannels() {
@@ -184,12 +190,185 @@ class AgentNotifications(
             .forEach { manager.cancel(it.tag, it.id) }
         settling.current().keys.forEach { tag -> AGENTS_IDS.forEach { manager.cancel(tag, it) } }
         settling.clear()
+        onTheirWay.clear()
         store.shown = emptySet()
     }
 
-    /** What shows while a woken check runs as a foreground service, before Android 12. */
-    fun checking(): Notification = builder(CHECKING)
-        .setContentTitle("Checking your agents")
+    /** What came of tapping an answer. */
+    enum class Tapped {
+        /** Its notification says it is on its way: send it. */
+        Taken,
+
+        /** One to the same request is on its way already, and is the one that counts. */
+        AlreadyAnswering,
+
+        /** No notification asks for it any more. */
+        NoLongerAsked,
+    }
+
+    /**
+     * The person tapped [answer]. Once taken, its notification says so and
+     * offers nothing meanwhile.
+     */
+    @Synchronized
+    fun tapped(answer: NotifiedAnswer): Tapped {
+        val tag = tag(answer.computer, answer.session)
+        if (beingAnswered(tag, answer.token)) return Tapped.AlreadyAnswering
+        val shown = offering(tag, answer.token) ?: return Tapped.NoLongerAsked
+        answering(tag, answer, shown)
+        return Tapped.Taken
+    }
+
+    /** Says [why] [answer], tapped, can't be sent as things are, unless one to the same request is on its way. */
+    @Synchronized
+    fun notTaken(answer: NotifiedAnswer, why: String) {
+        if (!beingAnswered(tag(answer.computer, answer.session), answer.token)) notAnswered(answer, why, again = true)
+    }
+
+    /**
+     * [answer], tapped before, is being sent: this says so again if the app
+     * was started again since. The person may have swiped it away by then,
+     * which takes nothing back.
+     */
+    @Synchronized
+    fun sending(answer: NotifiedAnswer) {
+        val tag = tag(answer.computer, answer.session)
+        if (!onTheirWay.has(tag, answer.token)) answering(tag, answer, offering(tag, answer.token))
+    }
+
+    private fun answering(tag: String, answer: NotifiedAnswer, shown: Showing?) {
+        onTheirWay.begin(tag, answer.token, shown)
+        if (shown == null) return
+        again(shown, "Sending \u201c${answer.answer.label}\u201d\u2026") {
+            addExtras(Bundle().apply { putString(SENDING, answer.encode()) })
+            setProgress(0, 0, true).setOnlyAlertOnce(true).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+        }
+    }
+
+    /**
+     * Whether an answer to the request [token] is on its way: as this
+     * process knows, or as the notification says, when one before it took
+     * the answer. The notification is believed only while that answer would
+     * still be sent, in case it never got as far as being queued.
+     */
+    private fun beingAnswered(tag: String, token: String): Boolean = onTheirWay.has(tag, token) ||
+        showing(tag)?.notification?.extras?.getString(SENDING)?.let(NotifiedAnswer::decode)
+            ?.let { it.token == token && !it.expired(System.currentTimeMillis()) } == true
+
+    /** The computer took [answer]: its notification goes, unless it asks for something else by now. */
+    @Synchronized
+    fun answered(answer: NotifiedAnswer) {
+        val tag = tag(answer.computer, answer.session)
+        onTheirWay.end(tag, answer.token)
+        if (offering(tag, answer.token) == null) return
+        val others = posted(answer.computer).mapTo(HashSet()) { it.session } - answer.session
+        cancelAgent(answer.computer, answer.session)
+        reconcile(answer.computer, others, lockScreen())
+    }
+
+    /**
+     * Says [why] [answer] wasn't taken, or may not have been, in its
+     * notification, alerting: the person has likely looked away by now,
+     * believing it was. [again] when it can be given again, which takes
+     * reading the request again: what pops up says only [why].
+     */
+    @Synchronized
+    fun notAnswered(answer: NotifiedAnswer, why: String, again: Boolean) {
+        val tag = tag(answer.computer, answer.session)
+        val kept = onTheirWay.end(tag, answer.token)
+        val shown = showing(tag) ?: kept ?: return
+        // It asks for something else by now.
+        if (!shown.asks(answer.token)) return
+        again(shown, why) {
+            addExtras(
+                Bundle().apply {
+                    putBoolean(DIRECT, false)
+                    putString(SENDING, null)
+                },
+            )
+            if (again) offer(offers(shown.notification), direct = false)
+            setProgress(0, 0, false).setOnlyAlertOnce(false).setGroupAlertBehavior(Notification.GROUP_ALERT_ALL)
+        }
+        // Swiped away meanwhile, its summary went too.
+        reconcile(answer.computer, posted(answer.computer).mapTo(HashSet()) { it.session }, lockScreen())
+    }
+
+    /** An agent's notification under [tag], showing or just posted. */
+    private class Showing(val tag: String, val notification: Notification)
+
+    /** The notification showing under [tag]. */
+    private fun showing(tag: String): Showing? =
+        manager.activeNotifications.firstOrNull { it.tag == tag && it.id in AGENTS_IDS }?.let { Showing(tag, it.notification) }
+            ?: settling.current()[tag]?.let { Showing(tag, it.notification) }
+
+    /** The notification under [tag] that asks for the request [token], if it still shows. */
+    private fun offering(tag: String, token: String): Showing? = showing(tag)?.takeIf { it.asks(token) }
+
+    private fun Showing.asks(token: String): Boolean = offers(notification).any { it.token == token }
+
+    /**
+     * Posts [shown] again with [says] above what it asks, offering nothing
+     * but what [change] adds. The app lock may have been turned on or off
+     * since, so it follows the rule of now, under that rule's ID.
+     */
+    private fun again(shown: Showing, says: String, change: Notification.Builder.() -> Unit) {
+        val asked = shown.notification.extras.getString(ASKED).orEmpty()
+        val content = lockScreen()
+        val rebuilt = Notification.Builder.recoverBuilder(context, shown.notification)
+            .setContentText(says)
+            .setStyle(Notification.BigTextStyle().bigText("$says\n$asked"))
+            .setActions()
+            .onLockScreen(content)
+            .apply(change)
+            .build()
+        manager.notify(shown.tag, agentId(content), rebuilt)
+        manager.cancel(shown.tag, agentId(content.other()))
+        rebuilt.extras.getString(KEY)?.let { settling.posted(shown.tag, Recent(it, agentId(content), rebuilt)) }
+    }
+
+    /** What [notification] was posted to offer, kept with it since the app may not be running when that is asked. */
+    private fun offers(notification: Notification): List<NotifiedAnswer> =
+        notification.extras.getStringArray(OFFERS).orEmpty().mapNotNull(NotifiedAnswer::decode)
+
+    /** Adds the answers [notification] was posted to offer, as the app lock now has them given. */
+    private fun Notification.Builder.offer(notification: Notification): Notification.Builder =
+        offer(offers(notification), notification.extras.getBoolean(DIRECT))
+
+    /** Offers [answers] as its buttons when [direct], or else one that shows the whole request with them. */
+    private fun Notification.Builder.offer(answers: List<NotifiedAnswer>, direct: Boolean): Notification.Builder {
+        val locks = lockScreen() == LockScreenContent.NeedsYouOnly
+        val buttons = when {
+            answers.isEmpty() -> emptyList()
+            direct -> answers.map { it.answer.label to NotificationAnswers.give(context, it, locks) }
+            else -> listOf("Review" to NotificationAnswers.review(context, answers.first()))
+        }
+        val actions = buttons.map { (label, does) ->
+            Notification.Action.Builder(null, label, does)
+                .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAuthenticationRequired(true) }
+                .build()
+        }
+        return setActions(*actions.toTypedArray())
+    }
+
+    /** What an agent's notification asks, in full, [where] it works and the [answers] it takes. */
+    class Asked(val agent: String, val where: String?, val request: String, val answers: List<NotifiedAnswer>)
+
+    /** What the notification about [session] on [computer] asks, while it still asks for the request [token]. */
+    @Synchronized
+    fun asked(computer: String, session: String, token: String): Asked? {
+        val notification = offering(tag(computer, session), token)?.notification ?: return null
+        val extras = notification.extras
+        return Asked(
+            extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty(),
+            extras.getString(WHERE),
+            extras.getString(ASKED).orEmpty(),
+            offers(notification),
+        )
+    }
+
+    /** What shows while [doing] something as a foreground service, before Android 12. */
+    fun working(doing: String): Notification = builder(CHECKING)
+        .setContentTitle(doing)
         .setOngoing(true)
         .build()
 
@@ -221,6 +400,8 @@ class AgentNotifications(
                 .setOnlyAlertOnce(true)
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 .onLockScreen(content)
+                // What an answer does follows the app lock too.
+                .apply { if (!notification.actions.isNullOrEmpty()) offer(notification) }
                 .build()
             manager.notify(tag, agentId(content), rebuilt)
             manager.cancel(tag, other)
@@ -274,12 +455,16 @@ class AgentNotifications(
         val tag = tag(computer, session)
         AGENTS_IDS.forEach { manager.cancel(tag, it) }
         settling.gone(tag)
+        onTheirWay.takenDown(tag)
     }
 
     private fun post(computer: String, post: AlertPost, content: LockScreenContent, quiet: Boolean) {
         val alert = post.alert
         val entry = alert.entry
         val session = entry.session ?: return
+        val offers = if (alert.kind == AlertKind.NeedsYou) NotifiedAnswer.offered(computer, entry) else emptyList()
+        // Being answered: what shows says so until it's known how that went.
+        if (offers.isNotEmpty() && beingAnswered(tag(computer, session.id), offers.first().token)) return
         val silent = quiet || !post.alerting
         val text = when (alert.kind) {
             // Without the request's own words, the newest aside says what came.
@@ -293,6 +478,7 @@ class AgentNotifications(
         } else {
             (listOf(text) + entry.asides.map(::asideLine)).joinToString("\n")
         }
+        val direct = entry.detail != null && AnswerRoom.fits(context, text, offers.map { it.answer.label })
         val notification = builder(AGENTS)
             .setContentTitle(sessionTitle(session))
             .setContentText(text)
@@ -311,7 +497,16 @@ class AgentNotifications(
             .setAutoCancel(true)
             .setContentIntent(ConversationLinks.pendingIntent(context, computer, session.id))
             .setDeleteIntent(onDismissed(tag(computer, session.id)))
-            .addExtras(Bundle().apply { putString(KEY, alert.key) })
+            .offer(offers, direct)
+            .addExtras(
+                Bundle().apply {
+                    putString(KEY, alert.key)
+                    putString(ASKED, expanded)
+                    putString(WHERE, sessionPlace(session))
+                    putBoolean(DIRECT, direct)
+                    putStringArray(OFFERS, offers.map { it.encode() }.toTypedArray())
+                },
+            )
             .build()
         val tag = tag(computer, session.id)
         manager.notify(tag, agentId(content), notification)
@@ -438,10 +633,24 @@ class AgentNotifications(
         /** The foreground service's while a check runs. */
         const val CHECKING_ID = 4
 
+        /** The foreground service's while an answer is given. */
+        const val ANSWERING_ID = 7
+
         private val AGENTS_IDS = setOf(AGENT, AGENT_SECRET)
         private val CHROME = setOf(SUMMARY, LOCKED_NOTICE)
 
         private const val KEY = "dev.cagents.mobile.alert"
+
+        /** All that an agent's notification asks, the answers it takes and whether its buttons give them, to post it again from. */
+        private const val ASKED = "dev.cagents.mobile.asked"
+        private const val DIRECT = "dev.cagents.mobile.direct"
+        private const val OFFERS = "dev.cagents.mobile.offers"
+
+        /** Where the agent works, for the person. */
+        private const val WHERE = "dev.cagents.mobile.where"
+
+        /** The answer on its way, while one is. */
+        private const val SENDING = "dev.cagents.mobile.sending"
 
         /** The data of an agent's delete intent, which carries its tag. */
         const val DISMISSED_SCHEME = "cagents-dismissed"
