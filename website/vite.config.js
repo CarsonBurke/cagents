@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+import { INDEXNOW_KEY, INDEXNOW_KEY_FILE } from "./lib/indexnow.js";
 import { renderSitePage } from "./lib/page.js";
 import { pages, renderSitemap } from "./lib/pages.js";
 import { fetchLatestRelease } from "./lib/release.js";
@@ -75,6 +76,7 @@ export default defineConfig({
       },
       generateBundle() {
         this.emitFile({ type: "asset", fileName: "sitemap.xml", source: renderSitemap() });
+        this.emitFile({ type: "asset", fileName: INDEXNOW_KEY_FILE, source: INDEXNOW_KEY });
       },
     },
     {

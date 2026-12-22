@@ -55,6 +55,8 @@ use crate::agent::Provider;
 
 mod creation;
 pub use creation::NewHomeCreationReceipt;
+#[cfg(any(feature = "host", test))]
+pub mod trust;
 
 // Legacy destructive fixtures only. Product discovery preserves old parked
 // homes; their names grant no authority to finish a deletion.
@@ -502,6 +504,10 @@ fn read_configuration(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let Some(file) = open_configuration(path)? else {
         return Ok(None);
     };
+    read_open_configuration(file).map(Some)
+}
+
+fn read_open_configuration(file: fs::File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > CONFIG_LIMIT {
@@ -510,7 +516,7 @@ fn read_configuration(path: &Path) -> io::Result<Option<Vec<u8>>> {
             "Configuration exceeds the 8 MiB limit",
         ));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 fn write_configuration(path: &Path, bytes: &[u8]) -> io::Result<()> {

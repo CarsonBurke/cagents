@@ -1277,6 +1277,9 @@ impl Cagents {
                 self.browser_document_started(id, arrival);
             }
             BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
+            BrowserEvent::ContextMenuGone(menu) => {
+                tasks.push(self.browser_menu_gone(id, menu));
+            }
             // Taken in above.
             BrowserEvent::OfferImport(_) => {}
             BrowserEvent::FocusChanged(_)

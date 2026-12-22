@@ -556,7 +556,14 @@ impl Worker {
         drop(startup);
         let worker = Self {
             terminal_id: session.id,
-            resume_hint: crate::model::agent_recovery::observed_hint_from_launch(&execution),
+            // An adopted terminal may have left its launch's conversation, and
+            // after an update the host has the last one observed. Say nothing
+            // until this worker observes one itself.
+            resume_hint: if config.adoption.is_none() {
+                crate::model::agent_recovery::observed_hint_from_launch(&execution)
+            } else {
+                None
+            },
             conversation_reports,
             reported_session: None,
             resume_foreground: None,
@@ -3409,10 +3416,26 @@ impl Worker {
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
-        if hint != self.resume_hint {
+        // An exiting root stops being recognizable before its exit is
+        // reported. Finding no agent then is the end of the conversation last
+        // observed, not the agent leaving it for another, so it stays the one
+        // this terminal ran. Read after the walk: a root that wasn't exiting
+        // here was still whole when the walk read it.
+        let ended = self.agent_exited || self.root_exiting();
+        if hint != self.resume_hint && !(ended && hint.is_none()) {
             self.resume_hint = hint.clone();
             self.emit(TerminalEvent::ResumeHintChanged(hint));
         }
+    }
+
+    /// Whether the root is exiting or has exited, reported or not.
+    fn root_exiting(&self) -> bool {
+        self.foreground_group().is_none()
+            || !self.child.unreaped()
+            || self
+                .child_identity
+                .as_ref()
+                .is_some_and(close_processes::RootIdentity::exiting)
     }
 
     /// Keeps live pins of the current foreground job group while the root is

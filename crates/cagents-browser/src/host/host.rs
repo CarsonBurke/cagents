@@ -160,8 +160,64 @@ struct Pane {
     /// the page hears no more of the pointer than it would at a drag's end.
     let_go: bool,
     /// The context menu the UI shows for it, until the person chooses from
-    /// it, a newer one replaces it or a new document arrives.
+    /// it, a newer one replaces it or its frame or page has a new document.
     menu: Option<Menu>,
+}
+
+impl Pane {
+    /// The person's pane, shown and drawn on the GPU, whose browser CEF has
+    /// yet to create.
+    fn new(size: wire::Size, scale: f32) -> Self {
+        Self {
+            browser: None,
+            size,
+            scale,
+            hidden: false,
+            focused: false,
+            pending_url: None,
+            restore_scroll: None,
+            closing: false,
+            retiring: false,
+            frames: Frames::default(),
+            software: false,
+            targets: Vec::new(),
+            buffers: Vec::new(),
+            painted: false,
+            committed: false,
+            loaded: false,
+            stopped: false,
+            copy_failures: 0,
+            waiting_for_gpu: false,
+            input: Input::default(),
+            popup: Popup::default(),
+            cursor: None,
+            text_input: None,
+            pastes: HashMap::new(),
+            read: None,
+            held: None,
+            paste_keys: VecDeque::new(),
+            last_press: None,
+            last_focus_input: None,
+            last_download: None,
+            download_asked: None,
+            pending_asked_downloads: VecDeque::new(),
+            pending_downloads: Vec::new(),
+            fields: HashMap::new(),
+            field_frame: None,
+            guarded: HashSet::new(),
+            profile: None,
+            driven: false,
+            connected: false,
+            dialog: None,
+            devtools: None,
+            forgetting: None,
+            workers: None,
+            drag: None,
+            selection: None,
+            let_go: false,
+            menu: None,
+        }
+    }
 }
 
 /// A drag in a pane, which the host plays back into that pane's browser
@@ -1784,53 +1840,13 @@ fn open(
         host.panes.insert(
             pane,
             Pane {
-                browser: None,
-                size,
-                scale,
                 hidden,
                 focused,
-                pending_url: None,
                 restore_scroll: scroll.filter(|scroll| !scroll.is_origin()),
-                closing: false,
-                retiring: false,
-                frames: Frames::default(),
                 software,
-                targets: Vec::new(),
-                buffers: Vec::new(),
-                painted: false,
-                committed: false,
-                loaded: false,
-                stopped: false,
-                copy_failures: 0,
-                waiting_for_gpu: false,
-                input: Input::default(),
-                popup: Popup::default(),
-                cursor: None,
-                text_input: None,
-                pastes: HashMap::new(),
-                read: None,
-                held: None,
-                paste_keys: VecDeque::new(),
-                last_press: None,
-                last_focus_input: None,
-                last_download: None,
-                download_asked: None,
-                pending_asked_downloads: VecDeque::new(),
-                pending_downloads: Vec::new(),
-                fields: HashMap::new(),
-                field_frame: None,
-                guarded: HashSet::new(),
                 driven: driven && profile.is_some(),
-                connected: false,
-                dialog: None,
                 profile: profile.clone(),
-                devtools: None,
-                forgetting: None,
-                workers: None,
-                drag: None,
-                selection: None,
-                let_go: false,
-                menu: None,
+                ..Pane::new(size, scale)
             },
         );
         Some(software)
@@ -1941,13 +1957,22 @@ fn set_hidden(pane: PaneId, hidden: bool) {
     }
 }
 
+/// Closes `browser` from the loop, by force. A windowless browser is destroyed
+/// as it is closed, so closing it within one of its own callbacks, such as the
+/// one that says it was created, leaves CEF using a browser that is gone, which
+/// crashes the host.
+fn close_browser(browser: Browser) {
+    let mut task = client::close_task(browser);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
 pub fn close(pane: PaneId) {
     cancel_drag(pane, false);
     let (browser, pending_downloads) = with_host(|host| match host.panes.get_mut(&pane) {
         Some(state) => {
             state.closing = true;
             let pending = std::mem::take(&mut state.pending_downloads);
-            (state.browser.as_ref().and_then(|b| b.host()), pending)
+            (state.browser.clone(), pending)
         }
         None => (None, Vec::new()),
     });
@@ -1963,9 +1988,9 @@ pub fn close(pane: PaneId) {
     }
     // A held `beforeunload` must not keep the pane open.
     dismiss_dialog(pane);
-    // A browser not created yet closes in on_after_created.
+    // A browser not created yet closes once it is: see [`created`].
     if let Some(browser) = browser {
-        browser.close_browser(1);
+        close_browser(browser);
     }
 }
 
@@ -2040,7 +2065,7 @@ fn quit() {
         let checker = match &host.checker {
             None => None,
             Some(Checker::Creating) => Some(None),
-            Some(Checker::Created(browser)) => Some(browser.host()),
+            Some(Checker::Created(browser)) => Some(Some(browser.clone())),
         };
         (host.panes.keys().copied().collect::<Vec<_>>(), checker)
     });
@@ -2050,7 +2075,7 @@ fn quit() {
     }
     // A checking browser still being created closes once it is.
     if let Some(Some(browser)) = checker {
-        browser.close_browser(1);
+        close_browser(browser);
     }
     for pane in open {
         close(pane);
@@ -2846,14 +2871,18 @@ pub fn context_menu(pane: PaneId, frame: &Frame, params: &ContextMenuParams) {
     );
 }
 
-/// The pane's context menu no longer stands for what it shows: a new
-/// document replaced the one it was asked over.
-pub fn forget_menu(pane: PaneId) {
-    with_host(|host| {
-        if let Some(state) = host.panes.get_mut(&pane) {
-            state.menu = None;
-        }
+/// A new document came to `frame`, or to the whole page with its `main` one:
+/// a context menu asked over the document it replaced has nothing left to act
+/// on, and the UI is told to close it. A frame can keep its identifier from
+/// one document to the next, so the menu would act on the new one.
+pub fn forget_menu(pane: PaneId, frame: &str, main: bool) {
+    let gone = with_host(|host| {
+        let menu = &mut host.panes.get_mut(&pane)?.menu;
+        menu.take_if(|menu| main || menu.frame == frame)
     });
+    if let Some(Menu { id, .. }) = gone {
+        send(Event::ContextMenuGone { pane, id }, Vec::new());
+    }
 }
 
 /// What a context menu's command comes to in the frame it was asked over.
@@ -3063,7 +3092,7 @@ pub fn created(pane: PaneId, created: Browser) {
     };
     if closing {
         refuse_pending(pending_downloads);
-        browser.close_browser(1);
+        close_browser(created);
         return;
     }
     if hidden {
@@ -3840,8 +3869,8 @@ pub fn check_created(browser: Browser) {
         host.check.is_none()
     });
     // Over, or the host is quitting: it has nothing more to check.
-    if ended && let Some(browser) = browser.host() {
-        browser.close_browser(1);
+    if ended {
+        close_browser(browser);
     }
 }
 
@@ -3992,7 +4021,7 @@ fn end_check(software: Option<String>) {
             host.display = None;
         }
         let checker = match &host.checker {
-            Some(Checker::Created(browser)) => browser.host(),
+            Some(Checker::Created(browser)) => Some(browser.clone()),
             _ => None,
         };
         Some((check.held, checker, device))
@@ -4014,7 +4043,7 @@ fn end_check(software: Option<String>) {
     };
     send(Event::FrameMode { mode }, Vec::new());
     if let Some(checker) = checker {
-        checker.close_browser(1);
+        close_browser(checker);
     }
     for request in held {
         handle(Some(request));
@@ -4551,6 +4580,57 @@ mod tests {
         })
     }
 
+    /// Closing a pane whose browser CEF has yet to create, which only here is
+    /// sure to come before the creation: a running host's may land between any
+    /// two requests.
+    #[test]
+    fn closing_a_pane_refuses_the_download_retries_waiting_for_its_browser() {
+        let (ours, theirs) = Channel::pair().unwrap();
+        let writer = start(Arc::new(theirs));
+        let (pane, unknown) = (PaneId(1), PaneId(2));
+        with_host(|host| {
+            host.panes
+                .insert(pane, Pane::new(wire::Size::new(400, 300), 1.0));
+        });
+        let retry = |pane, retry| {
+            handle(Some(Request::StartDownload {
+                pane,
+                retry,
+                url: "https://example.test/report.zip".into(),
+            }));
+        };
+        retry(pane, 1);
+        retry(pane, 2);
+        // Answered at once, so its answer comes before those of retries that
+        // wait.
+        retry(unknown, 3);
+        handle(Some(Request::Close { pane }));
+        retry(pane, 4);
+        finish(writer);
+
+        let mut answers = Vec::new();
+        while let Ok(Some(received)) = ours.try_recv::<Event>() {
+            // Another test's events go to the same writer.
+            if let Event::DownloadRetry {
+                pane,
+                retry,
+                started,
+            } = received.message
+            {
+                answers.push((pane, retry, started));
+            }
+        }
+        assert_eq!(
+            answers,
+            [
+                (unknown, 3, false),
+                (pane, 1, false),
+                (pane, 2, false),
+                (pane, 4, false),
+            ]
+        );
+    }
+
     #[test]
     fn a_menu_command_acts_once_in_the_frame_the_menu_was_asked_over() {
         let mut current = menu(4);
@@ -4601,6 +4681,23 @@ mod tests {
             (MenuWork::Nothing, None)
         );
         assert_eq!(current, None, "dismissing forgets the menu");
+    }
+
+    #[test]
+    fn a_menu_is_forgotten_once_its_own_frame_or_the_page_has_a_new_document() {
+        let pane = PaneId(1);
+        let after = |frame, main| {
+            with_host(|host| {
+                let mut state = Pane::new(wire::Size::new(400, 300), 1.0);
+                state.menu = menu(3);
+                host.panes.insert(pane, state);
+            });
+            forget_menu(pane, frame, main);
+            with_host(|host| host.panes[&pane].menu.clone())
+        };
+        assert_eq!(after("frame", false), None);
+        assert_eq!(after("page", true), None);
+        assert_eq!(after("other", false), menu(3), "another frame's leaves it");
     }
 
     #[test]

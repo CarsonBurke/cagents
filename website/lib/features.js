@@ -16,7 +16,10 @@ import { featureImage, featureMetadata, hubMetadata } from "./seo.js";
 //
 // The page's own source (NAME/index.html) holds its copy; the build adds the
 // breadcrumb, install actions, related pages and structured data.
-export const GROUPS = ["Agents", "Code"];
+export const GROUPS = ["Agents", "Code", "Works with"];
+
+// A group's name as part of an element's id.
+export const groupId = (group) => group.toLowerCase().replaceAll(" ", "-");
 
 const DOCS = "/docs/";
 
@@ -44,7 +47,7 @@ export const features = {
     group: "Agents",
     icon: "terminal",
     title: "Terminals for Claude Code, Codex and your shell · cagents",
-    description: "Run Claude Code, Codex and any shell in real terminals. See which agents are working or waiting, switch a session to chat, and keep it running after the window closes.",
+    description: "Run Claude Code, Codex and any shell in real terminals. See which agents are working or waiting, and keep them running after the window closes.",
     screenshot: "terminals",
     highlights: [
       "Working and waiting status for each agent",
@@ -76,7 +79,7 @@ export const features = {
     group: "Agents",
     icon: "devices",
     title: "Run coding agents on a remote machine over SSH · cagents",
-    description: "Connect cagents to a Linux server or a Mac over SSH. Terminals and agent chats run there and keep going when you disconnect, with no open ports or copied credentials.",
+    description: "Connect cagents to a Linux server or a Mac over SSH. Terminals and agents run there and keep going when you disconnect, with no open ports.",
     screenshot: "devices",
     highlights: [
       "Ordinary SSH, with no open ports",
@@ -92,7 +95,7 @@ export const features = {
     group: "Agents",
     icon: "phone",
     title: "Answer your coding agents from your phone · cagents for Android",
-    description: "The cagents Android app connects to your computer over SSH: follow your agents' conversations, approve commands, answer questions, and steer or queue messages, with alerts that carry none of your work.",
+    description: "The cagents Android app connects to your computer over SSH: follow your agents, approve commands, answer questions and steer their work.",
     // The page leads with the app's own screen (lib/phone.js) rather than a
     // capture of the desktop app, and its action is the app, not cagents.
     phone: true,
@@ -111,7 +114,7 @@ export const features = {
     group: "Agents",
     icon: "cli",
     title: "Run coding agents from the command line · cagents",
-    description: "Spawn Claude Code, Codex and other agents from scripts with cagents agent spawn, let agents delegate within their own permissions, and schedule prompts as automations.",
+    description: "Spawn Claude Code, Codex and other agents from scripts, let agents delegate within their own permissions, and schedule prompts as automations.",
     screenshot: "cli",
     highlights: [
       "Spawn, wait, send and answer from scripts",
@@ -127,7 +130,7 @@ export const features = {
     group: "Code",
     icon: "worktrees",
     title: "Git worktrees for parallel coding agents · cagents",
-    description: "Give each coding agent its own Git worktree, from a branch or a Linear issue. The Work board tracks the branches in progress, and removal stops before it would lose uncommitted changes or commits.",
+    description: "Give each coding agent its own Git worktree, from a branch or a Linear issue. A board tracks them all, and removal stops before it would lose uncommitted work.",
     screenshot: "worktrees",
     highlights: [
       "Create one from a branch name or a Linear issue",
@@ -143,7 +146,7 @@ export const features = {
     group: "Code",
     icon: "review",
     title: "Review GitHub pull requests beside your coding agents · cagents",
-    description: "Review GitHub pull requests in cagents, with viewed marks that sync to GitHub and comments in your draft review, and stage your own changes file by file or change by change.",
+    description: "Review GitHub pull requests in cagents, with viewed marks that sync and comments in your draft review, and stage your own changes by file or hunk.",
     screenshot: "pr-review",
     highlights: [
       "Viewed marks that sync with GitHub, comments in your draft review",
@@ -167,6 +170,40 @@ export const features = {
       "Runs standalone on Linux, without agents or terminals",
     ],
     docs: { href: `${DOCS}editor/`, label: "Read the editor guide" },
+  },
+  // What cagents does with one agent, and what it doesn't: for people who
+  // already use that agent and are looking for an app for it.
+  "claude-code": {
+    path: "claude-code/",
+    name: "Claude Code",
+    summary: "Your Claude Code CLI in chat or a terminal, on every account",
+    group: "Works with",
+    icon: "claude",
+    title: "A desktop app for Claude Code on Linux and macOS · cagents",
+    description: "Use the Claude Code you already have in a free desktop app: chat or terminal, several accounts, plan mode, and a Git worktree per task. For Linux and macOS.",
+    screenshot: "review",
+    highlights: [
+      "Approve plans, permissions and questions in chat",
+      "Move a session to its terminal and back between turns",
+      "Switch accounts when one runs out",
+    ],
+    docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },
+  },
+  codex: {
+    path: "codex/",
+    name: "Codex",
+    summary: "Your Codex CLI in chat or a terminal, switching mid-response",
+    group: "Works with",
+    icon: "codex",
+    title: "A desktop app for the Codex CLI on Linux and macOS · cagents",
+    description: "Run the Codex CLI in a free desktop app for Linux and macOS: switch a live thread between chat and a terminal, branch it, and use several accounts.",
+    screenshot: "codex-terminal",
+    highlights: [
+      "Switch between chat and a terminal mid-response",
+      "Branch a conversation from a finished turn",
+      "Subagents in tabs of their own, nested ones too",
+    ],
+    docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },
   },
 };
 
@@ -243,7 +280,7 @@ export function renderFeature(html, name, { screens, release, android }) {
 export function renderHub(html) {
   const groups = GROUPS.map((group) => {
     const pages = Object.values(features).filter((page) => page.group === group);
-    const id = `group-${group.toLowerCase()}`;
+    const id = `group-${groupId(group)}`;
     const cards = pages.map((page) => featureCard(page, { highlights: true }));
     return `<section class="section hub-group" aria-labelledby="${id}">
         <header class="section-head"><h2 id="${id}">${escapeHtml(group)}</h2></header>

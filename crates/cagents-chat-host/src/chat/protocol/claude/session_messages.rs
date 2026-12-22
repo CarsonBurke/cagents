@@ -229,6 +229,15 @@ impl Claude {
         &mut self,
         records: &[HistoryRecord],
     ) -> Result<Step, String> {
+        self.replay_history_from(records, 0).map(|(step, _)| step)
+    }
+    /// Replays `records` as [`Self::replay_history_page`] does, and says
+    /// where among its events those of the record at `mark` begin.
+    pub(super) fn replay_history_from(
+        &mut self,
+        records: &[HistoryRecord],
+        mark: usize,
+    ) -> Result<(Step, usize), String> {
         // An indexed page already accounts for superseded records and strips
         // `supersedes` from its frames. Validate every message before replay
         // can update correlation or overwrite cached tool bodies.
@@ -254,7 +263,11 @@ impl Claude {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mut step = Step::default();
-        for (record, message) in records.iter().zip(messages) {
+        let mut marked = None;
+        for (index, (record, message)) in records.iter().zip(messages).enumerate() {
+            if index == mark {
+                marked = Some(step.events.len());
+            }
             if let Some(gap) = record.gap {
                 step.events.push(Event::Item(gap_item(gap)));
                 continue;
@@ -277,7 +290,8 @@ impl Claude {
                     .map(|id| Event::Item(chat::stopped_notice(id.clone()))),
             );
         }
-        Ok(step)
+        let marked = marked.unwrap_or(step.events.len());
+        Ok((step, marked))
     }
     pub(super) fn message_with_tools(
         &mut self,

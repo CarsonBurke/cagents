@@ -49,7 +49,9 @@ pub struct AnswerSubmission {
 pub enum Action {
     PreparationAvailable,
     /// The daemon's answer about its update restore (see `update_recovery`).
-    UpdateRecoveryAnswered(Result<crate::terminal::ipc::StartupState, String>),
+    UpdateRecoveryAnswered(
+        Result<crate::terminal::ipc::StartupState, super::update_recovery::Unanswered>,
+    ),
     /// Time to ask the daemon about its update restore again.
     UpdateRecoveryDue,
     /// Time for a disconnected conversation to try its connection again (see

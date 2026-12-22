@@ -135,6 +135,18 @@ impl RootIdentity {
         })
     }
 
+    /// Whether the root has begun to exit, or is gone. The kernel says so
+    /// before it frees the process's memory and with it the command line,
+    /// which it does before the process gives up its terminal.
+    pub(super) fn exiting(&self) -> bool {
+        match read_exiting(self.process.pid) {
+            Ok((start, exiting)) => exiting || start != self.process.start,
+            Err(error) => {
+                error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+            }
+        }
+    }
+
     /// Reconstructs an exited root's identity from a holder child whose root
     /// was already reaped before adoption, so `capture_after_root_exit` can
     /// still use the holder's subreaper tree (Linux) or pre-reap pinned
@@ -1170,6 +1182,30 @@ fn read_process(pid: libc::pid_t) -> io::Result<CloseProcess> {
             _ => b'R',
         },
     })
+}
+
+/// The start of the process at `pid`, and whether it is exiting.
+#[cfg(target_os = "linux")]
+fn read_exiting(pid: libc::pid_t) -> io::Result<(u64, bool)> {
+    // include/linux/sched.h; `stat` reports the task's flags unmasked.
+    const PF_EXITING: u32 = 0x4;
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    let process = parse_process(pid, &stat).ok_or_else(changed)?;
+    let flags: u32 = crate::model::agent_recovery::process_stat_fields(&stat)
+        .and_then(|mut fields| fields.nth(6)?.parse().ok())
+        .ok_or_else(changed)?;
+    Ok((process.start, flags & PF_EXITING != 0))
+}
+
+#[cfg(target_os = "macos")]
+fn read_exiting(pid: libc::pid_t) -> io::Result<(u64, bool)> {
+    // sys/proc_info.h: the process is working on its exit.
+    const PROC_FLAG_INEXIT: u32 = 0x4;
+    let record = crate::process::table::record(pid)?;
+    Ok((
+        record.start.unwrap_or_default(),
+        record.bsd.pbsi_status == libc::SZOMB || record.bsd.pbsi_flags & PROC_FLAG_INEXIT != 0,
+    ))
 }
 
 fn reread_process(previous: &CloseProcess) -> io::Result<CloseProcess> {
@@ -2865,6 +2901,27 @@ mod tests {
         };
         let pin = open_target(&process).unwrap();
         (process, pin)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_is_exiting_from_its_exit_until_after_it_is_reaped() {
+        let running = isolated_child("exec sleep 60");
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        assert!(!root.exiting());
+
+        let mut child = isolated_child("exit 0");
+        let (process, pin) = exited_member(&child);
+        let exited = RootIdentity {
+            process,
+            pidfd: pin,
+            executable: None,
+            kill_receipt: Arc::default(),
+            reaper: None,
+        };
+        assert!(exited.exiting());
+        assert!(child.0.wait().unwrap().success());
+        assert!(exited.exiting());
     }
 
     #[cfg(target_os = "linux")]

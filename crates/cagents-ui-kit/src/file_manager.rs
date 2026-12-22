@@ -59,9 +59,29 @@ async fn show_validated_file_in_file_manager(
         .send(file)
         .await
         .map_err(|_| Unavailable::DesktopUnavailable)?;
-    request
-        .response()
-        .map_err(|_| Unavailable::DesktopUnavailable)
+    match request.response() {
+        // Without a file manager to show the folder, the portal asks which
+        // application should open it. Closing that is the person's answer,
+        // not an unavailable desktop.
+        Err(error) if dismissed(&error) => Ok(()),
+        result => result.map_err(|_| Unavailable::DesktopUnavailable),
+    }
+}
+
+/// Whether the portal answered that the person closed its application chooser.
+///
+/// The GTK, GNOME and KDE choosers answer
+/// [`Cancelled`](ashpd::desktop::ResponseError::Cancelled) however they are
+/// closed: Cancel, Escape or the window's close button. (The GTK file chooser
+/// differs, and answers `Other` for Escape.) The portal's own answer of
+/// [`Other`](ashpd::desktop::ResponseError::Other) is a failure: its chooser
+/// crashed or couldn't start, or the application it picked is missing.
+#[cfg(target_os = "linux")]
+fn dismissed(error: &ashpd::Error) -> bool {
+    matches!(
+        error,
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
+    )
 }
 
 /// Finder takes a path, not a descriptor, so this is weaker than the Linux
@@ -211,6 +231,9 @@ pub enum SystemUrlOpener {
 }
 
 impl SystemUrlOpener {
+    /// Opens `url`, for a caller that reports only a failure: a chooser the
+    /// person closed is no failure. A caller that reports success uses
+    /// [`Self::open_item`], since then nothing opened.
     pub fn open(&self, url: Url) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let opened = self.open_item(url);
         async move { opened.await.map(drop) }
@@ -251,6 +274,10 @@ pub enum Opened {
     /// The item could run as a program, so the file manager only shows it,
     /// for the person to open deliberately.
     ShownInFolder,
+    /// The desktop asked which application to use and the person closed
+    /// the chooser, so nothing opened. That is their answer: neither an
+    /// open to report nor a failure.
+    Dismissed,
 }
 
 #[derive(Debug)]
@@ -397,6 +424,7 @@ async fn macos_open(url: &Url) -> Result<MacosOpen, String> {
 ///
 /// Web and other links go to the OpenURI portal, which may ask which
 /// application to use, and to `xdg-open` when the portal cannot take them.
+/// When the person closes the portal's chooser, nothing opens.
 /// The portal refuses `file:` URIs in that method, so local items go to
 /// `xdg-open` directly, which opens them without asking: a folder opens in
 /// the file manager and a document or script in the application its kind
@@ -424,9 +452,9 @@ async fn open_system_url_tracked(url: Url) -> Result<Opened, OpenFailure> {
         Ok(()) => Ok(Opened::WithApplication),
         // Portal diagnostics are also intentionally omitted: they are an
         // external error boundary and may include the URI supplied above.
-        Err(error) => fallback_from_portal(&url, error, tokio::process::Command::new("xdg-open"))
-            .await
-            .map(|()| Opened::WithApplication),
+        Err(error) => {
+            fallback_from_portal(&url, error, tokio::process::Command::new("xdg-open")).await
+        }
     }
 }
 
@@ -541,14 +569,19 @@ where
     }
 }
 
+/// Answers the portal's failure to open `url`: a chooser the person closed
+/// opens nothing, and anything else tries `opener` instead.
 #[cfg(target_os = "linux")]
 async fn fallback_from_portal(
     url: &Url,
     error: ashpd::Error,
     opener: tokio::process::Command,
-) -> Result<(), OpenFailure> {
+) -> Result<Opened, OpenFailure> {
     use ashpd::zbus::{Error as BusError, fdo};
 
+    if dismissed(&error) {
+        return Ok(Opened::Dismissed);
+    }
     // A refusal or an unavailable service cannot hand off the path. A lost
     // or malformed reply after dispatch might have reached an application.
     let may_have_opened = match error {
@@ -583,6 +616,7 @@ async fn fallback_from_portal(
     };
     open_system_url_with_opener_tracked(url, opener)
         .await
+        .map(|()| Opened::WithApplication)
         .map_err(|failure| OpenFailure {
             may_have_opened: may_have_opened || failure.may_have_opened,
             ..failure
@@ -676,6 +710,35 @@ mod tests {
                 .unwrap_err();
             assert_eq!(failure.may_have_opened(), may_have_opened);
         }
+    }
+
+    /// Closing the portal's chooser is the person's answer: the link never
+    /// reaches `xdg-open`, which would open it in the application they just
+    /// declined. A chooser that failed is not an answer, so it does.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dismissed_chooser_opens_nothing() {
+        use ashpd::desktop::ResponseError;
+
+        let root = tempfile::tempdir().unwrap();
+        let url = Url::parse("https://example.test/page").unwrap();
+        let marker = root.path().join("opened");
+        let opener = || {
+            let mut opener = tokio::process::Command::new("/bin/sh");
+            opener.args(["-c", "touch \"$0\"", marker.to_str().unwrap()]);
+            opener
+        };
+        let cancelled = ashpd::Error::Response(ResponseError::Cancelled);
+        let outcome = fallback_from_portal(&url, cancelled, opener())
+            .await
+            .unwrap();
+        assert_eq!(outcome, Opened::Dismissed);
+        assert!(!marker.exists(), "a dismissed link reached the opener");
+
+        let failed = ashpd::Error::Response(ResponseError::Other);
+        let outcome = fallback_from_portal(&url, failed, opener()).await.unwrap();
+        assert_eq!(outcome, Opened::WithApplication);
+        assert!(marker.exists());
     }
 
     /// Local items never reach the portal, which refuses `file:` URIs: a

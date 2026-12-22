@@ -52,6 +52,9 @@ pub(super) struct History {
     /// Latest actual user prompt on the displayed chain; provider notices and
     /// tool-result carriers never advance the current failure scope.
     pub(super) latest_prompt: Option<u64>,
+    /// Where the displayed branch's last turn starts, whoever or whatever
+    /// started it ([`opens_turn`]).
+    pub(super) latest_turn: Option<u64>,
     pub(super) opening_title: Option<crate::chat::OpeningTitle>,
     /// Active-branch `(call_offset, block_index)` sites for top-level plan tool
     /// calls (`TodoWrite`, `TaskCreate`, `TaskUpdate`, `TaskList`), consumed

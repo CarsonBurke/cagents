@@ -1747,26 +1747,6 @@ fn overlay_over_backdrop(placed: Element<'_, Message>, dismiss: Message) -> Elem
     cagents_ui_kit::interaction::layer(backdrop, placed)
 }
 
-fn tab_title_style() -> cosmic::theme::Button {
-    fn appearance(focused: bool, theme: &cosmic::Theme) -> widget::button::Style {
-        widget::button::Style {
-            border_radius: theme.cosmic().corner_radii.radius_s.into(),
-            background: focused.then(|| iced::Background::Color(ui_controls::hover_fill(theme))),
-            border_width: 0.0,
-            ..widget::button::Style::new()
-        }
-    }
-    cosmic::theme::Button::Custom {
-        active: Box::new(appearance),
-        disabled: Box::new(|_| widget::button::Style::new()),
-        hovered: Box::new(|_, theme| appearance(true, theme)),
-        pressed: Box::new(|focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(ui_controls::pressed_fill(theme))),
-            ..appearance(focused, theme)
-        }),
-    }
-}
-
 mod actions;
 mod application;
 

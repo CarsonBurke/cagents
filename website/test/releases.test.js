@@ -88,7 +88,7 @@ test("every curated release renders with its anchor, date, lists and GitHub link
 test("the page has one h1, a unique title and description, and a canonical URL", () => {
   const html = render(releaseNotes(curated, null));
   assert.equal([...html.matchAll(/<title>[^<]+<\/title>/g)].length, 1);
-  assert.match(html, /<title>Release notes · cagents<\/title>/);
+  assert.match(html, /<title>cagents release notes: what's new in each version<\/title>/);
   assert.ok(html.includes('<link rel="canonical" href="https://cagents.carsonburke.com/releases/"'));
   const levels = [...html.matchAll(/<h([1-6])\b/g)].map(([, level]) => Number(level));
   assert.equal(levels.filter((level) => level === 1).length, 1);

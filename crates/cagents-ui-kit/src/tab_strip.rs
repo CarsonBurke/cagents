@@ -6,6 +6,9 @@ use cosmic::{Element, widget};
 
 use crate::design;
 
+mod focus_outline;
+pub use focus_outline::focus_outline;
+
 /// Gap between adjacent tabs. A caller computing a reveal offset needs the
 /// same pitch the strip lays out with.
 pub const SPACING: f32 = 4.0;
@@ -85,6 +88,44 @@ pub fn reveal_offset(
         offset.clamp(least, greatest)
     };
     ((target - offset).abs() >= 0.5).then_some(target)
+}
+
+/// A tab's surface. The focused pane's tab is the selected one. A hovered tab
+/// lifts by less, so the tab under the pointer never reads as a second
+/// focused pane.
+pub fn tab_style(theme: &cosmic::Theme, selected: bool, hovered: bool) -> widget::container::Style {
+    let fill = if selected {
+        Some(crate::ui_controls::selected_fill(theme))
+    } else {
+        hovered.then(|| crate::ui_controls::hover_fill(theme))
+    };
+    widget::container::Style {
+        background: fill.map(cosmic::iced::Background::Color),
+        border: cosmic::iced::Border {
+            radius: theme.cosmic().corner_radii.radius_s.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// The button around a tab's mark and title, which draws no surface of its
+/// own in any state. The tab around it owns the fill, in [`tab_style`], and
+/// the keyboard's cue, in [`focus_outline`]: either drawn here would be a
+/// box inside the tab that stops short of the tab's other controls.
+pub fn title_style() -> cosmic::theme::Button {
+    fn appearance(theme: &cosmic::Theme) -> widget::button::Style {
+        widget::button::Style {
+            icon_color: Some(design::muted_icon_color(theme)),
+            ..widget::button::Style::new()
+        }
+    }
+    cosmic::theme::Button::Custom {
+        active: Box::new(|_, theme| appearance(theme)),
+        disabled: Box::new(|_| widget::button::Style::new()),
+        hovered: Box::new(|_, theme| appearance(theme)),
+        pressed: Box::new(|_, theme| appearance(theme)),
+    }
 }
 
 /// Wraps a tab so a middle click closes it without changing left-click
@@ -254,6 +295,40 @@ mod tests {
         widget::{Operation, Tree, operation},
     };
     use cosmic::iced::{Rectangle, Size, Vector};
+
+    #[test]
+    fn whole_tab_hover_is_visible_and_preserves_selection() {
+        for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+            let fill = |selected, hovered| tab_style(&theme, selected, hovered).background;
+            assert!(fill(false, false).is_none());
+            assert!(fill(false, true).is_some());
+            assert_eq!(fill(true, true), fill(true, false));
+            // The tab under the pointer must not look like the focused
+            // pane's.
+            assert_ne!(fill(false, true), fill(true, false));
+        }
+    }
+
+    #[test]
+    fn a_tabs_title_paints_no_box_inside_the_tab() {
+        let cosmic::theme::Button::Custom {
+            active,
+            hovered,
+            pressed,
+            ..
+        } = title_style()
+        else {
+            unreachable!();
+        };
+        let theme = cosmic::Theme::dark();
+        for appearance in [active, hovered, pressed] {
+            for focused in [false, true] {
+                let style = appearance(focused, &theme);
+                assert!(style.background.is_none());
+                assert_eq!((style.border_width, style.outline_width), (0.0, 0.0));
+            }
+        }
+    }
 
     /// The room `count` tabs `width` wide take, insets included.
     fn row(count: usize, width: f32) -> f32 {

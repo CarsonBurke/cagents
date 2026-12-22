@@ -9,10 +9,11 @@ import { build } from "vite";
 import { SITE } from "../lib/downloads.js";
 import { escapeHtml, plainText } from "../lib/html.js";
 import { PLATFORMS, RELEASE_API } from "../lib/release.js";
-import { RELEASES_API } from "../lib/releases.js";
+import { loadCurated, releaseNotes, RELEASES_API } from "../lib/releases.js";
 import { features, HUB, renderFeature } from "../lib/features.js";
 import { DIGESTS, PREVIEWS, previewCard } from "../lib/og.js";
-import { pages } from "../lib/pages.js";
+import { renderSitePage } from "../lib/page.js";
+import { pages, pageSource } from "../lib/pages.js";
 import { loadScreens } from "../lib/screens.js";
 import { HOME_HEADLINE, renderHomeSeo } from "../lib/seo.js";
 
@@ -218,9 +219,62 @@ test("the built home page has a canonical preview and structured data matching i
   assert.deepEqual(ids.filter((id, at) => ids.indexOf(id) !== at), [], "ids are unique");
 });
 
-test("the home page's title and link preview say the hero's headline", () => {
-  const index = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-  assert.equal(plainText(index.match(/<h1 id="hero-title">([^]*?)<\/h1>/)[1]), HOME_HEADLINE);
+// Every page as served, as search engines and link previews read it.
+const site = new URL("../", import.meta.url);
+const screens = loadScreens(site);
+const releases = releaseNotes(loadCurated(site), null);
+const served = Object.fromEntries(Object.keys(pages).map((name) =>
+  [name, renderSitePage(pageSource(name, site), { root: site, screens, release: null, releases, page: name })]));
+const meta = (html, name) => plainText(html.match(new RegExp(`<meta (?:name|property)="${name}" content="([^"]*)"`))[1]);
+
+test("every indexed page has its own title and description, short enough for a search result", () => {
+  const titles = new Map();
+  const descriptions = new Map();
+  for (const [name, html] of Object.entries(served)) {
+    if (pages[name].indexed === false) continue;
+    const title = plainText(html.match(/<title>([^<]+)<\/title>/)[1]);
+    const description = meta(html, "description");
+    assert.ok(title.includes("cagents") && title.length <= 70, `${name}: a ${title.length}-character title`);
+    assert.ok(description.length >= 70 && description.length <= 165, `${name}: a ${description.length}-character description`);
+    assert.equal(titles.get(title), undefined, `${name} repeats a title`);
+    assert.equal(descriptions.get(description), undefined, `${name} repeats a description`);
+    titles.set(title, name);
+    descriptions.set(description, name);
+    assert.equal(meta(html, "robots"), "max-image-preview:large", name);
+  }
+});
+
+test("every indexed page's structured data names the site, the app and the page's place in the site", () => {
+  for (const [name, html] of Object.entries(served)) {
+    if (pages[name].indexed === false) continue;
+    const graph = structuredData(html)["@graph"];
+    const url = new URL(pages[name].path, SITE).href;
+    assert.ok(graph.some((entry) => entry["@type"] === "WebSite"), name);
+    const page = graph.find((entry) => entry.url === url && /Page$|Article$/.test(entry["@type"]));
+    assert.ok(page, `${name} describes itself`);
+    assert.equal(page.about.name, "cagents", name);
+    if (name === "home") continue;
+    const trail = graph.find((entry) => entry["@type"] === "BreadcrumbList");
+    assert.equal(page.breadcrumb["@id"], trail["@id"], name);
+    assert.equal(trail.itemListElement.at(-1).item, url, name);
+  }
+  const notes = structuredData(served.releases)["@graph"].find((entry) => entry["@type"] === "WebPage");
+  assert.equal(notes.dateModified, releases[0].publishedAt);
+});
+
+test("every page offers the icon files its head names", () => {
+  const icons = [...served.home.matchAll(/<link rel="(?:icon|apple-touch-icon)"[^>]*? href="\/([^"]+)"/g)].map(([, path]) => path);
+  assert.deepEqual(icons, ["favicon.ico", "icon.svg", "apple-touch-icon.png"]);
+  for (const path of icons) {
+    assert.ok(readFileSync(new URL(`public/${path}`, site)).length > 0, path);
+  }
+  assert.deepEqual(pngSize(readFileSync(new URL("public/apple-touch-icon.png", site))), [180, 180]);
+  assert.deepEqual([...readFileSync(new URL("public/favicon.ico", site)).subarray(0, 4)], [0, 0, 1, 0]);
+});
+
+test("the home page's link preview says the hero's headline", () => {
+  assert.equal(plainText(served.home.match(/<h1 id="hero-title">([^]*?)<\/h1>/)[1]), HOME_HEADLINE);
+  assert.ok(meta(served.home, "og:title").endsWith(HOME_HEADLINE));
 });
 
 test("each page's preview image was drawn from its current name, summary and screenshot", () => {

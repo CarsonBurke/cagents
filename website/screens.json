@@ -78,6 +78,12 @@
     "mobile": "terminals-mobile",
     "origin": [521, 90]
   },
+  "codex-terminal": {
+    "alt": "Codex in a cagents terminal, adding a test for an invoice export and running it.",
+    "themes": ["dark"],
+    "full": "terminals-dark.webp",
+    "origin": [1752, 92]
+  },
   "cli": {
     "alt": "Terminal output listing active agent sessions and the accounts’ remaining allowance.",
     "themes": ["dark"],

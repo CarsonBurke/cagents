@@ -2137,6 +2137,9 @@ impl Client {
                         can_select_all: edit.select_all,
                     }));
             }
+            Event::ContextMenuGone { id, .. } => {
+                card.events.semantic(BrowserEvent::ContextMenuGone(id));
+            }
             Event::Popup { url, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 card.events

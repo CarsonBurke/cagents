@@ -1769,7 +1769,16 @@ impl Registry {
         let mut automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
-        require_project(&tx, &definition)?;
+        // A place saved earlier may have closed since; the next run replaces it.
+        let (chosen, saved) = (
+            &definition.agent.target,
+            &automation.definition.agent.target,
+        );
+        if (&chosen.repository, &chosen.placement) == (&saved.repository, &saved.placement) {
+            require_open_project(&tx, &definition)?;
+        } else {
+            require_project(&tx, &definition)?;
+        }
         let previous_target = read_target_identity(&tx, id, automation.execution_revision)?;
         let target_changed = !previous_target.matches(&target_identity);
         // Saving the unchanged target after its directory was replaced is an
@@ -2082,7 +2091,7 @@ pub(super) fn set_enabled_in(
         if automation.definition.when.is_event() != next.is_none() {
             return Err("Only a scheduled automation has a next occurrence".into());
         }
-        require_project(tx, &automation.definition)?;
+        require_open_project(tx, &automation.definition)?;
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before enabling this automation".into());
         }
@@ -2282,18 +2291,10 @@ fn require_revision(automation: &Automation, expected: u64) -> Result<(), String
     Ok(())
 }
 
+/// Refuses a newly chosen target whose project, or the place its runs would be
+/// shown in, is not open.
 pub(super) fn require_project(tx: &Transaction<'_>, definition: &Definition) -> Result<(), String> {
-    let repository = super::repository_key(&definition.agent.target.repository)?;
-    let exists: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
-            [repository],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    if !exists {
-        return Err("The automation's project is no longer open".into());
-    }
+    require_open_project(tx, definition)?;
     match &definition.agent.target.placement {
         // Its agents start in the checkout's channel, so the checkout, not a
         // worktree strip, must still be the project's.
@@ -2314,6 +2315,46 @@ pub(super) fn require_project(tx: &Transaction<'_>, definition: &Definition) -> 
         return Err("The automation's selected channel no longer belongs to its project".into());
     }
     Ok(())
+}
+
+fn require_open_project(tx: &Transaction<'_>, definition: &Definition) -> Result<(), String> {
+    let repository = super::repository_key(&definition.agent.target.repository)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
+            [repository],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !exists {
+        return Err("The automation's project is no longer open".into());
+    }
+    Ok(())
+}
+
+/// What a run of `definition` starts from. Its placement says only where runs
+/// are shown, so one that is gone is dropped and acceptance opens a new
+/// channel, which the automation then keeps. The approved definition is left
+/// as it is, and the launch still checks its directory's identity.
+fn launch_spec(
+    tx: &Transaction<'_>,
+    definition: &Definition,
+) -> Result<crate::agent_execution::Spec, String> {
+    use crate::agent_execution::Placement;
+    let mut spec = definition.agent.clone();
+    let repository = &spec.target.repository;
+    let open = match &spec.target.placement {
+        Some(Placement::Channel(channel)) => channel_in_project(tx, *channel, repository)?,
+        Some(Placement::Worktree {
+            repository: owner,
+            path,
+        }) => super::execution::require_checkout(owner, path, repository).is_ok(),
+        None => true,
+    };
+    if !open {
+        spec.target.placement = None;
+    }
+    Ok(spec)
 }
 
 fn channel_in_project(
@@ -2932,6 +2973,11 @@ fn accept_firing(
     {
         automation.channel = None;
     }
+    // A channel it already keeps takes the place of the approved one.
+    let launch = match automation.channel {
+        Some(_) => definition.agent.clone(),
+        None => launch_spec(tx, definition)?,
+    };
     let target_override: Option<std::path::PathBuf> = tx
         .query_row(
             "SELECT target_override FROM automation_firings WHERE id=?1",
@@ -2947,7 +2993,7 @@ fn accept_firing(
     {
         Destination::Existing(agent)
     } else {
-        let mut spec = definition.agent.clone();
+        let mut spec = launch.clone();
         if let Some(checkout) = &target_override {
             spec.target.directory = checkout.clone();
             if let Some(checkout_common) =
@@ -3003,7 +3049,7 @@ fn accept_firing(
                 tx,
                 agent,
                 automation.channel,
-                &definition.agent,
+                &launch,
                 &definition.prompt,
             )?,
             Destination::New(_) => false,

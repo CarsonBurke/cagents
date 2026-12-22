@@ -399,7 +399,7 @@ test("every platform the page shows content for is one the visitor can have", ()
 
 test("every text link is an arrow link, with the arrow drawn rather than typed", () => {
   // Links that aren't arrow links each have a role of their own.
-  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link", "card-link", "hero-phone"]);
+  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link", "card-link", "hero-phone", "provider-link"]);
   for (const html of [page, released, ...otherPages]) {
     // A breadcrumb is navigation, styled as a trail rather than a link.
     const main = html.slice(html.indexOf("<main"), html.indexOf("</main>")).replace(/<nav class="breadcrumb"[\s\S]*?<\/nav>/, "");

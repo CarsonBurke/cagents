@@ -2,6 +2,7 @@
 //! Wire reference: anthropics/claude-agent-sdk-python, _internal/query.py,
 //! _internal/transport/subprocess_cli.py and types.py; matched SDK 0.3.236.
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
+use super::saved_plan::SavedPlan;
 use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
@@ -2314,6 +2315,29 @@ fn actual_user_prompt(frame: &Value) -> bool {
                     .any(|block| matches!(string(block, "type"), "text" | "image" | "document"))
         });
     prompt && delivery(frame).is_empty()
+}
+
+/// Whether a record on the main conversation starts a turn: a prompt of the
+/// person's, or what Claude Code woke the agent with once it was idle, as a
+/// background task's notification, a peer's message or a schedule. What
+/// reached a turn under way is an attachment instead, and neither the record
+/// of a stop nor a compaction's summary starts anything.
+fn opens_turn(frame: &Value) -> bool {
+    string(frame, "type") == "user"
+        && string(frame, "parent_tool_use_id").is_empty()
+        && frame["isCompactSummary"] != true
+        && !stop_record(&frame["message"])
+        && !frame["message"]["content"]
+            .as_array()
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| string(block, "type") == "tool_result")
+            })
+        && (!string(frame, "promptSource").is_empty()
+            || string(frame, "turnOrigin") == "scheduled"
+            || actual_user_prompt(frame)
+            || !delivery(frame).is_empty())
 }
 
 /// Name the opening from human text on the saved chain, using images

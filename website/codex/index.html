@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <!--site-head-->
+  </head>
+  <body>
+    <div class="scroll-sentinel" aria-hidden="true"></div>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <!--site-header-->
+
+    <main class="feature-page" id="main">
+      <section class="page-hero" aria-labelledby="page-title">
+        <div class="page-hero-copy">
+          <!--feature-hero-->
+          <h1 id="page-title">A desktop app for the Codex CLI</h1>
+          <p class="lede">
+            Run Codex in chat or in its own terminal, and switch between them
+            while it works, beside your other agents. cagents runs the CLI you
+            installed, with your login, <code>config.toml</code> and
+            <code>AGENTS.md</code>.
+          </p>
+          <!--feature-actions-->
+        </div>
+        <div class="stage">
+          <figure class="shot shot-hero pane">
+            <!--screenshot:codex-terminal:eager-->
+          </figure>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="thread-title">
+        <header class="section-head">
+          <h2 id="thread-title">One live thread, two views</h2>
+          <p class="section-lede">
+            Chat and Codex's own terminal interface attach to the same thread, so you can switch in the middle of a response.
+          </p>
+        </header>
+        <ul class="points">
+          <li><h3>Nothing restarts</h3><p>The turn keeps running, and your draft and attachments stay where they were.</p></li>
+          <li><h3>Steps you can scan</h3><p>In chat, each command, edit and search is one line until you open it.</p></li>
+          <li><h3>Steer or queue</h3><p>Add to the running turn, or line up messages and pick which goes next.</p></li>
+          <li><h3>Side questions</h3><p><code>/btw</code> asks about the conversation without adding to it.</p></li>
+        </ul>
+      </section>
+
+      <section class="section" aria-labelledby="control-title">
+        <header class="section-head">
+          <h2 id="control-title">Decide what Codex may do</h2>
+          <p class="section-lede">
+            Choose how far Codex can go on its own, and answer the rest from the conversation.
+          </p>
+        </header>
+        <ul class="points">
+          <li><h3>Permission modes</h3><p>Read only, workspace write or YOLO, changed from the chat between turns.</p></li>
+          <li><h3>Approvals</h3><p>Commands, file changes and extra permissions ask in the chat. A subagent's requests are labelled as its own.</p></li>
+          <li><h3>Branches</h3><p>Open a separate conversation from the whole thread, or from a finished turn, and leave the original as it was.</p></li>
+          <li><h3>Subagents</h3><p>Each opens in a tab of its own, including the ones another subagent started.</p></li>
+        </ul>
+      </section>
+
+      <section class="section" aria-labelledby="accounts-title">
+        <header class="section-head">
+          <h2 id="accounts-title">More than one Codex account</h2>
+          <p class="section-lede">
+            Keep work and personal accounts signed in together, and choose
+            which one each conversation or project uses.
+          </p>
+          <a class="arrow-link" href="/accounts/">More about accounts</a>
+        </header>
+        <ul class="points">
+          <li><h3>See what's left</h3><p>Each account shows the usage it has left and when it resets.</p></li>
+          <li><h3>Automatic</h3><p>When an account runs out, your next message can move to another one, and the conversation goes with it.</p></li>
+          <li><h3>One setup</h3><p>Accounts share your <code>config.toml</code>, <code>AGENTS.md</code>, skills, prompts and rules.</p></li>
+          <li><h3>Or separate ones</h3><p>Give new accounts their own copy of the config to change its model or MCP servers alone.</p></li>
+        </ul>
+      </section>
+
+      <section class="section" aria-labelledby="parallel-title">
+        <header class="section-head">
+          <h2 id="parallel-title">Several Codex sessions at once</h2>
+          <p class="section-lede">
+            Give each task its own Git worktree, so sessions never edit the same files, and let the sidebar tell you which one needs an answer.
+          </p>
+        </header>
+        <ul class="points">
+          <li><h3>A worktree per task</h3><p>Start one from a branch name or a Linear issue, and follow them all on one board. <a class="arrow-link" href="/worktrees/">More about worktrees</a></p></li>
+          <li><h3>Runs without the window</h3><p>Close cagents and your sessions keep going in the background.</p></li>
+          <li><h3>On another machine</h3><p>Run Codex on a server or a Mac over SSH. <a class="arrow-link" href="/devices/">More about remote devices</a></p></li>
+          <li><h3>From a script</h3><p><code>cagents agent spawn --provider codex</code> starts a session from the command line. <a class="arrow-link" href="/cli/">More about the command line</a></p></li>
+        </ul>
+      </section>
+
+      <section class="section" aria-labelledby="specs-title">
+        <header class="section-head">
+          <h2 id="specs-title">The details</h2>
+        </header>
+        <dl class="specs">
+          <div><dt>Codex</dt><dd>The CLI, installed and signed in as usual</dd></div>
+          <div><dt>Platforms</dt><dd>x86_64 Linux with Wayland, and Apple Silicon Macs with macOS 13 or newer</dd></div>
+          <div><dt>Past conversations</dt><dd>Resumed from chat by title, project or account, including ones you started outside cagents</dd></div>
+          <div><dt>Only in the terminal</dt><dd>Codex's plan mode, <code>/review</code>, goals and background terminal controls</dd></div>
+          <div><dt>Codex you start yourself</dt><dd>If you type <code>codex</code> in a shell, that terminal can't switch to chat. Quit Codex and use Resume conversation instead</dd></div>
+        </dl>
+      </section>
+
+      <section class="section split" id="faq" aria-labelledby="faq-title">
+        <header class="section-head">
+          <h2 id="faq-title">Questions about Codex in cagents</h2>
+        </header>
+        <div class="faq-answers">
+          <details><summary>Is cagents made by OpenAI?</summary><p>No. cagents is an independent, open-source app under the MIT License. It runs the Codex CLI that OpenAI publishes, which you install separately.</p></details>
+          <details><summary>Does it work on Linux?</summary><p>Yes, on x86_64 Linux in a Wayland session, as an AppImage or a Debian package. It also runs on Apple Silicon Macs, but not on Windows.</p></details>
+          <details><summary>Do I need another subscription?</summary><p>No. cagents is free, and Codex runs on the account you sign it in with.</p></details>
+          <details><summary>Can I continue conversations I started in a terminal?</summary><p>Yes. Choose Resume conversation and find it by title, project or account. cagents opens that exact thread, never just the most recent one.</p></details>
+          <details><summary>Can Codex and Claude Code work together?</summary><p>Yes. Run them side by side in one window, and an agent can start another of either kind with <code>cagents agent spawn</code>, within its own permissions.</p></details>
+        </div>
+      </section>
+
+      <!--related-features-->
+      <!--site-closing-->
+    </main>
+
+    <!--site-footer-->
+
+    <!--site-viewer-->
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

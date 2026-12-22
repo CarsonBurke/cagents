@@ -312,6 +312,97 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
     assert!(automation.next.is_none());
 }
 
+/// Only where runs are shown is recovered: a directory put in place of the
+/// approved one still waits for the person's review.
+#[test]
+fn a_replaced_directory_pauses_an_automation_whose_channel_is_gone() {
+    use crate::{model::ChannelId, model::ProjectKind, workspace_model::ModelEdit};
+
+    let (directory, host, handle, automation) = manual_precheck_fixture();
+    let target = directory.path().canonicalize().unwrap().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let identity =
+        crate::host::automations::target::Identity::capture(&std::fs::File::open(&target).unwrap())
+            .unwrap();
+    let channel = ChannelId::new();
+    let mut definition = automation.definition;
+    definition.precheck = None;
+    definition.agent.target = crate::agent_execution::Target {
+        repository: target.clone(),
+        directory: target.clone(),
+        placement: Some(crate::agent_execution::Placement::Channel(channel)),
+    };
+    let claim = {
+        let mut registry = handle.0.registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: target.clone(),
+                name: "Target".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::CreateChannel {
+                id: channel,
+                repository: target.clone(),
+                title: "Chosen".into(),
+                title_source: Default::default(),
+                checkout: None,
+            })
+            .unwrap();
+        let automation = registry
+            .create_automation(definition, 100, identity)
+            .unwrap();
+        let automation = registry
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(crate::automations::Occurrence {
+                    due_ms: 60_000,
+                    local: "1970-01-01T00:01".into(),
+                }),
+                true,
+                110,
+            )
+            .unwrap();
+        assert!(automation.enabled);
+        registry
+            .apply(&ModelEdit::DeleteChannel { id: channel })
+            .unwrap();
+        std::fs::rename(&target, directory.path().join("approved")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                200,
+            )
+            .unwrap()
+    };
+    let firing = claim.firing.id;
+    let run = claim.accepted.as_ref().unwrap().run.id;
+    handle.launch(&host, claim).unwrap();
+    let registry = handle.0.registry.lock().unwrap();
+    let firing = registry.automation_firing(firing).unwrap();
+    assert_eq!(firing.state, FiringState::Failed);
+    assert_eq!(
+        firing.diagnostic.as_deref(),
+        Some("Automation target was replaced; review and save its target again before running")
+    );
+    assert_eq!(
+        registry.agent_run(run).unwrap().state,
+        crate::agent_execution::State::Failed
+    );
+    assert!(!registry.automation(firing.automation).unwrap().enabled);
+}
+
 #[test]
 fn an_unremovable_retired_precheck_receipt_does_not_block_due_work() {
     retired_precheck_receipt_does_not_block_due_work(true);

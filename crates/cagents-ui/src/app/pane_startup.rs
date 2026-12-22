@@ -1049,7 +1049,9 @@ impl Cagents {
             && let Some(reason) = self.browser_unavailable_reason()
             && matches!(session.current_url.scheme(), "http" | "https" | "file")
         {
-            let opened = self.system_url_opener.open(session.current_url.clone());
+            let opened = self
+                .system_url_opener
+                .open_item(session.current_url.clone());
             return Task::batch([
                 cosmic::task::future(async move {
                     Message::BrowserFallbackOpened {
@@ -1486,7 +1488,7 @@ impl Cagents {
         if let Some(reason) = self.browser_unavailable_reason()
             && matches!(url.scheme(), "http" | "https" | "file")
         {
-            let opened = self.system_url_opener.open(url);
+            let opened = self.system_url_opener.open_item(url);
             return Task::batch([
                 cosmic::task::future(async move {
                     Message::BrowserFallbackOpened {
@@ -1606,7 +1608,7 @@ impl Cagents {
     }
 
     pub(super) fn open_external_url(&self, url: Url) -> Task<Message> {
-        let opened = self.system_url_opener.open(url);
+        let opened = self.system_url_opener.open_item(url);
         cosmic::task::future(async move { Message::ExternalUrlOpened(opened.await) })
     }
 }
