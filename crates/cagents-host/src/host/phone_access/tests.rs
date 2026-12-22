@@ -214,8 +214,9 @@ fn a_damaged_record_allows_no_phone_until_the_person_allows_it_again() {
     }
     let aside = computer.record().with_extension("damaged.json");
     assert_eq!(std::fs::read_to_string(aside).unwrap(), "{");
-    computer.allow(&key(1), Allowed::follow());
-    assert!(computer.connect(1, follow).is_ok());
+    // Which closes any bridge that may be the phone's.
+    assert_eq!(computer.allow(&key(1), Allowed::follow()), [1]);
+    assert_eq!(computer.connect(2, follow), Ok(Allowed::follow()));
 }
 
 #[test]
