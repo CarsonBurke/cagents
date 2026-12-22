@@ -367,6 +367,9 @@ pub(super) struct PullRequestPane {
     pub(super) pending_number: Option<u64>,
     pub(super) file_panel_width: f32,
     pub(super) file_panel_collapsed: Option<bool>,
+    /// What the pane says in place of a pull request, as the page of a card
+    /// without one to show here.
+    pub(super) note: Option<candidate_page::PageNote>,
 }
 
 impl PullRequestPane {
@@ -389,10 +392,11 @@ pub(super) fn narrow_review(width: f32) -> bool {
 /// person's choice, or else whether a narrow card needs the room for the
 /// pull request's description or a file's diff. Until one is chosen the panel
 /// holds the pull requests to choose from, and the rest of the card is empty,
-/// so it is never folded away unasked.
+/// so it is folded away unasked only where the pane says something else
+/// there.
 pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
     pane.file_panel_collapsed
-        .unwrap_or(narrow_review(width) && pane.review.is_open())
+        .unwrap_or(pane.note.is_some() || narrow_review(width) && pane.review.is_open())
 }
 
 /// What a pull request pane with no review open says in place of one, and

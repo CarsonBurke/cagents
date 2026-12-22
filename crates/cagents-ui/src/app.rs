@@ -11,6 +11,7 @@ mod browser_clipboard;
 mod browser_import_ui;
 #[cfg(target_os = "linux")]
 mod browser_menu;
+mod candidate_page;
 mod candidates_pane;
 mod card_index;
 #[cfg(test)]
@@ -557,6 +558,8 @@ pub struct Cagents {
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
+    /// What the page beside the list of work was last turned to.
+    candidate_page: Option<candidate_page::Page>,
     agents_ui: crate::agents_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
@@ -1623,6 +1626,7 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
+            candidate_page: None,
             agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()

@@ -136,7 +136,13 @@ impl Cagents {
             main.push(
                 widget::container(
                     widget::row::with_children(vec![
-                        design::heading("Changes").width(Length::Fill).into(),
+                        design::heading(if pane.note.is_some() {
+                            "Pull request"
+                        } else {
+                            "Changes"
+                        })
+                        .width(Length::Fill)
+                        .into(),
                         file_panel_toggle().into(),
                     ])
                     .align_y(Alignment::Center),
@@ -149,7 +155,23 @@ impl Cagents {
         }
         main.push(design::horizontal_rule());
         let in_review = move |action| Message::PullRequestReview { card: id, action };
-        if let Some(opening) = review.opening_page(collapsed, modal_open) {
+        if let Some(note) = &pane.note {
+            let page = crate::ui_controls::placeholder(note.title.as_str())
+                .icon(Icon::PullRequest)
+                .detail(note.detail.as_str());
+            main.push(match &note.link {
+                None => page.into(),
+                Some(link) => page
+                    .action(
+                        crate::ui_controls::button::secondary("Open on GitHub").on_press_maybe(
+                            (!modal_open).then(|| {
+                                in_review(pull_request_review::Action::OpenUrl(link.clone()))
+                            }),
+                        ),
+                    )
+                    .into(),
+            });
+        } else if let Some(opening) = review.opening_page(collapsed, modal_open) {
             main.push(opening.map(in_review));
         } else if review.shows_description() {
             // Without the side panel, what it says about the review comes

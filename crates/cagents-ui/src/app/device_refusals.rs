@@ -264,6 +264,11 @@ impl Cagents {
         self.reach_elsewhere(&Reach::Row(SelectionRow::Card(card)))
     }
 
+    /// The device other than the primary that `project` is on.
+    pub(super) fn project_elsewhere_device(&self, project: ProjectId) -> Option<DeviceKey> {
+        self.reach_elsewhere(&Reach::Project(project))
+    }
+
     /// Whether `channel` is on a device other than the primary.
     pub(super) fn channel_elsewhere(&self, channel: ChannelId) -> bool {
         self.channel_elsewhere_device(channel).is_some()
@@ -347,6 +352,13 @@ pub(super) fn pane_move_notice(device: DeviceKey) -> String {
 pub(super) fn pull_requests_elsewhere_notice(device: DeviceKey) -> String {
     let on = place(device).name();
     format!("Pull requests for projects on {on} can't be listed in this window yet.")
+}
+
+/// What the page of a pull request says while its project is on another
+/// device.
+pub(super) fn pull_request_elsewhere_notice(device: DeviceKey) -> String {
+    let on = place(device).name();
+    format!("Its project is on {on}, whose pull requests this window can't read yet.")
 }
 
 /// What a pane showing another device's checkout says in place of its

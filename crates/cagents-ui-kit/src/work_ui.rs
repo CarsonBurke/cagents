@@ -1062,7 +1062,8 @@ impl State {
         }
     }
 
-    fn item(&self, card: &CardRef) -> Option<&Item> {
+    /// What the board says of `card`, while it lists it.
+    pub fn item(&self, card: &CardRef) -> Option<&Item> {
         self.board
             .as_ref()?
             .items

@@ -56,7 +56,11 @@ impl Cagents {
         // Another device's pull requests would be listed and reviewed with
         // this computer's gh and Git, in a checkout that isn't here: the
         // pane says so and links to them on GitHub instead.
-        if let Some(device) = self.card_elsewhere_device(card) {
+        let elsewhere = self.card_elsewhere_device(card).or_else(|| {
+            let project = pane.project(&self.sidebar_model)?;
+            self.project_elsewhere_device(project)
+        });
+        if let Some(device) = elsewhere {
             let link = pane.project(&self.sidebar_model).and_then(|project| {
                 let repository = self.repository_load.read_repository(project)?;
                 device_refusals::github_pull_requests_url(repository, pane.pending_number)
@@ -76,6 +80,12 @@ impl Cagents {
             .map(|repository| pull_request_review::ReviewSource {
                 repository: repository.clone(),
                 worktree: pane.repository.clone(),
+            })
+            // A page opened from the list of work knows its repository from
+            // the pull request, before the project's own has been read.
+            .or_else(|| {
+                let held = pane.review.source()?;
+                (held.worktree == pane.repository).then(|| held.clone())
             });
         let reason = pane.project(&self.sidebar_model).and_then(|id| {
             self.repository_load
@@ -136,15 +146,25 @@ impl Cagents {
         &mut self,
         repository: PathBuf,
     ) -> (CardId, Task<Message>) {
-        let card_id = CardId::new();
-        let view = crate::model::PullRequestView {
-            repository: repository.clone(),
-            selected_number: None,
-            file_panel_width: None,
-            file_panel_collapsed: None,
-        };
-        let title = self
-            .sidebar_model
+        let (card, opened) = self.insert_pull_requests_card(repository, None);
+        let source = self.ensure_pull_request_source(card);
+        (card, Task::batch([opened, source]))
+    }
+
+    /// Opens a pull request pane directly after `beside`, which keeps the
+    /// keyboard and the view. It reads nothing until it is turned to
+    /// something.
+    pub(super) fn add_pull_requests_card_beside(
+        &mut self,
+        repository: PathBuf,
+        beside: CardId,
+    ) -> (CardId, Task<Message>) {
+        self.insert_pull_requests_card(repository, Some(beside))
+    }
+
+    /// What a pull request pane for `repository` is titled.
+    fn pull_requests_title(&self, repository: &Path) -> String {
+        self.sidebar_model
             .projects
             .iter()
             .find(|project| project.repository == repository)
@@ -154,7 +174,61 @@ impl Cagents {
                     .file_name()
                     .and_then(|name| normalize_card_name(&name.to_string_lossy()))
                     .map_or_else(|| "Pull requests".to_owned(), |name| format!("{name} PRs"))
-            });
+            })
+    }
+
+    /// Points pull request pane `card` at another repository, in place. The
+    /// caller has left the review it was on, whose drafts the pane keeps,
+    /// and gives it the source it reads next.
+    pub(super) fn point_pull_requests_card(&mut self, card: CardId, repository: PathBuf) {
+        let title = self.pull_requests_title(&repository);
+        let project = self
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.repository == repository)
+            .map_or_else(ProjectId::new, |project| project.id);
+        let tracked = self.tracks_review_requests(&repository);
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        let (api, git) = cagents_source_control::window_review(&repository);
+        pane.repository = repository.clone();
+        pane.pending_number = None;
+        pane.review.set_forge(api, git.clone());
+        pane.review.set_review_requests_tracked(tracked);
+        pane.runtime.set_git(git);
+        let descriptor = &mut pane.runtime.descriptor;
+        descriptor.project = project;
+        descriptor.repository = repository.clone();
+        descriptor.worktree = repository.clone();
+        let named = self.given_pane_name(card).is_some();
+        if let Some(state) = self.card_state_mut(card)
+            && let CardKind::PullRequests(view) = &mut state.kind
+        {
+            view.repository = repository;
+            view.selected_number = None;
+            state.title.clone_from(&title);
+        }
+        if !named && let Err(error) = self.workspace.rename_card(card, title) {
+            tracing::debug!(%card, %error, "kept a pull request pane's name");
+        }
+        self.persist();
+    }
+
+    fn insert_pull_requests_card(
+        &mut self,
+        repository: PathBuf,
+        beside: Option<CardId>,
+    ) -> (CardId, Task<Message>) {
+        let card_id = CardId::new();
+        let view = crate::model::PullRequestView {
+            repository: repository.clone(),
+            selected_number: None,
+            file_panel_width: None,
+            file_panel_collapsed: None,
+        };
+        let title = self.pull_requests_title(&repository);
         let card = CardState {
             id: card_id,
             generation: self.durable.generation,
@@ -163,10 +237,15 @@ impl Cagents {
             existence: Existence::Open,
             kind: CardKind::PullRequests(view.clone()),
         };
-        let (index, durable_index) = self.pane_insertion_indices();
+        let (index, durable_index) = match beside {
+            Some(opener) => self.pane_insertion_indices_after(opener),
+            None => self.pane_insertion_indices(),
+        };
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.insert(durable_index, card);
-        durable.focused = Some(card_id);
+        if beside.is_none() {
+            durable.focused = Some(card_id);
+        }
         // A review is work in the workspace where the user opened it. Unlike
         // a global browser, it must not reappear when another worktree's
         // metadata refresh rebuilds that worktree's strip.
@@ -176,10 +255,20 @@ impl Cagents {
             self.worktree_owners.insert(card_id, scope);
         }
         self.set_presence(card_id, Exposure::Visible, Residency::Hot);
-        self.register_channel_card(card_id);
+        if beside.is_some() {
+            self.file_channel_card(card_id);
+        } else {
+            self.register_channel_card(card_id);
+        }
         let pane = self.pull_request_pane(&view);
         self.cards
             .insert(card_id, CardRuntime::PullRequests(Box::new(pane)));
+        if let Some(beside) = beside
+            && self.slots_shown()
+        {
+            self.persist();
+            return (card_id, self.open_slot_after(card_id, beside));
+        }
         let update = self
             .workspace
             .add_card(
@@ -192,20 +281,16 @@ impl Cagents {
                 )
                 .expect("pull request card is valid"),
                 index,
-                true,
+                beside.is_none(),
             )
             .unwrap_or_else(|error| {
                 self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
                 ViewportUpdate::unchanged()
             });
         self.persist();
-        let source = self.ensure_pull_request_source(card_id);
         (
             card_id,
-            Task::batch([
-                self.apply_viewport(update, true, DurableChange::None),
-                source,
-            ]),
+            self.apply_viewport(update, true, DurableChange::None),
         )
     }
 
@@ -296,6 +381,10 @@ impl Cagents {
             pane.pending_number = None;
         }
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        // What was opened here takes the place of what the page said.
+        if pane.review.is_open() {
+            pane.note = None;
+        }
         let observed_reads = pane.review.take_observed_reads();
         // A panel opened to go from the description to a file, or back, has
         // served its purpose where it leaves no room to read either.

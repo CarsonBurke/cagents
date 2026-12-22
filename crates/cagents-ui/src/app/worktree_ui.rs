@@ -1278,6 +1278,21 @@ impl Cagents {
     /// In the workspace, the pane joins whatever holds the pane it was
     /// opened from, which is the one it replaces on screen.
     pub(super) fn register_channel_card(&mut self, card: CardId) {
+        self.file_channel_card(card);
+        if !self.slots_shown()
+            && let Some(id) = self.durable.active_channel
+            && let Some(channel) = Arc::make_mut(&mut self.durable)
+                .channels
+                .iter_mut()
+                .find(|channel| channel.id == id)
+        {
+            channel.focused = Some(card);
+        }
+    }
+
+    /// [`Self::register_channel_card`] for a pane opened beside the one that
+    /// keeps the keyboard.
+    pub(super) fn file_channel_card(&mut self, card: CardId) {
         if self.slots_shown() {
             self.register_slots_card(card);
             return;
@@ -1295,7 +1310,6 @@ impl Cagents {
             if !channel.cards.contains(&card) {
                 channel.cards.push(card);
             }
-            channel.focused = Some(card);
         }
     }
 

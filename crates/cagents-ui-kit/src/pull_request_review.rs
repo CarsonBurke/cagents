@@ -806,6 +806,8 @@ pub struct State {
     /// The description, in shells that show one while no file is open.
     description: Option<description::Description>,
     git: ReviewGit,
+    /// When GitHub may be read for what opens next; see [`Self::rest_until`].
+    rests_until: Option<Instant>,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
     list: ListState,
@@ -1089,6 +1091,7 @@ impl State {
             landing: None,
             description: None,
             git,
+            rests_until: None,
             source: None,
             list: ListState::Idle,
             browser_generation: 0,
@@ -1386,6 +1389,41 @@ impl State {
             (None, Some(number)) => Some((&self.source.as_ref()?.repository, number)),
             (None, None) => None,
         }
+    }
+
+    /// Whether the pane was last asked for pull request `number`: it is on
+    /// it, or says why it couldn't open it.
+    pub fn answers_for(&self, number: u64) -> bool {
+        self.subject().is_some_and(|(_, open)| open == number)
+            || self
+                .open_error
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed == number)
+    }
+
+    /// Whether the open pull request can be left for another. What it is
+    /// still sending or saving can't, which the error says.
+    pub fn leave(&mut self) -> Result<(), String> {
+        if self.block_discussion_navigation() {
+            Err(self.notice.clone().unwrap_or_default())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Reads GitHub for what opens next only from `at` on, and not at all
+    /// for what the pane has left by then. Someone going down a list by its
+    /// arrow keys passes pull requests they never stop at; what is on this
+    /// computer shows at once either way.
+    pub fn rest_until(&mut self, at: Instant) {
+        self.rests_until = Some(at);
+    }
+
+    /// Reads with `api` and `git` from now on, for the repository the pane
+    /// goes to next.
+    pub fn set_forge(&mut self, api: Arc<dyn GitHubReviewApi>, git: ReviewGit) {
+        self.api = api;
+        self.git = git;
     }
 
     /// Whether the pane is on a pull request rather than its list.
@@ -2104,30 +2142,37 @@ impl State {
         let cancellation = self.cancellation.clone();
         let api = Arc::clone(&self.api);
         let cache = self.cache.clone();
+        let rests_until = self.rests_until;
         let load = ActionTask::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let look_up = async {
                     let key = PullRequestKey::new(source.repository.clone(), number)
                         .map_err(|error| error.to_string())?;
-                    if let Some(cache) = cache
-                        && let Ok(Some(snapshot)) = cache.load(&key)
-                    {
-                        return Ok(ReviewTarget {
-                            repository: source.repository,
-                            worktree: source.worktree,
-                            pull_request: Arc::new(snapshot.pull_request),
-                        });
+                    let cached = match cache {
+                        Some(cache) => {
+                            let key = key.clone();
+                            tokio::task::spawn_blocking(move || cache.load(&key).ok().flatten())
+                                .await
+                                .map_err(|error| format!("Pull request lookup failed: {error}"))?
+                        }
+                        None => None,
+                    };
+                    if let Some(snapshot) = cached {
+                        return Ok(snapshot.pull_request);
                     }
-                    api.pull_request(&key, &cancellation)
-                        .map(|pull_request| ReviewTarget {
-                            repository: source.repository,
-                            worktree: source.worktree,
-                            pull_request: Arc::new(pull_request),
-                        })
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .unwrap_or_else(|error| Err(format!("Pull request lookup failed: {error}")));
+                    rested(rests_until, &cancellation).await?;
+                    tokio::task::spawn_blocking(move || {
+                        api.pull_request(&key, &cancellation)
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("Pull request lookup failed: {error}")))
+                };
+                let result = look_up.await.map(|pull_request| ReviewTarget {
+                    repository: source.repository,
+                    worktree: source.worktree,
+                    pull_request: Arc::new(pull_request),
+                });
                 Action::TargetLoaded {
                     generation,
                     number,
@@ -2177,6 +2222,7 @@ impl State {
             page_limit(append, loaded),
             cancellation,
             generation,
+            self.rests_until,
         )
     }
 
@@ -2213,6 +2259,7 @@ impl State {
             page_limit(append, loaded),
             cancellation,
             generation,
+            self.rests_until,
         )
     }
 
@@ -2769,20 +2816,24 @@ impl State {
         let api = Arc::clone(&self.api);
         let git = self.git.clone();
         let previous = self.loaded_snapshot.clone();
+        let rests_until = self.rests_until;
         ActionTask::perform(
             async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    let result = load_review(
-                        api.as_ref(),
-                        git.as_ref(),
-                        &target,
-                        previous.as_deref(),
-                        &cancellation,
-                    );
-                    result.map(Arc::new)
-                })
-                .await
-                .unwrap_or_else(|error| Err(format!("review load task failed: {error}")));
+                let result = match rested(rests_until, &cancellation).await {
+                    Ok(()) => tokio::task::spawn_blocking(move || {
+                        load_review(
+                            api.as_ref(),
+                            git.as_ref(),
+                            &target,
+                            previous.as_deref(),
+                            &cancellation,
+                        )
+                        .map(Arc::new)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("review load task failed: {error}"))),
+                    Err(left) => Err(left),
+                };
                 Action::Loaded {
                     generation,
                     load,
@@ -4461,8 +4512,21 @@ fn page_limit(append: bool, loaded: usize) -> usize {
     }
 }
 
+/// Waits until GitHub may be read (see [`State::rest_until`]), unless what
+/// was to be read has been left by then.
+async fn rested(until: Option<Instant>, cancellation: &CancellationToken) -> Result<(), String> {
+    if let Some(until) = until {
+        tokio::time::sleep_until(until.into()).await;
+    }
+    if cancellation.is_cancelled() {
+        return Err("The pane went on to something else.".into());
+    }
+    Ok(())
+}
+
 /// Fetches up to `page_limit` pages of the open list, or of the repository
-/// search for a non-empty `query`, answering as `generation`.
+/// search for a non-empty `query`, answering as `generation`, no sooner than
+/// [`State::rest_until`] says.
 fn fetch_browser_pages(
     api: Arc<dyn GitHubReviewApi>,
     source: ReviewSource,
@@ -4471,9 +4535,17 @@ fn fetch_browser_pages(
     page_limit: usize,
     cancellation: CancellationToken,
     generation: u64,
+    rests_until: Option<Instant>,
 ) -> ActionTask {
     ActionTask::perform(
         async move {
+            if let Err(left) = rested(rests_until, &cancellation).await {
+                return Action::ListLoaded {
+                    generation,
+                    reader: None,
+                    result: Err(left),
+                };
+            }
             let (reader, result) = tokio::task::spawn_blocking(move || {
                 let reader_before = api.reader();
                 let mut cursor = cursor;

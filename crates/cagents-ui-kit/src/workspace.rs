@@ -2540,6 +2540,33 @@ impl Workspace {
         }
     }
 
+    /// Brings `id` into view beside the focused pane, which keeps the
+    /// keyboard and stays in view: where both don't fit, nothing moves.
+    pub fn reveal_beside_focused(&mut self, id: CardId) -> ViewportUpdate {
+        let viewport = self.viewport_width;
+        let current = self.camera.target();
+        let geometry = &self.geometry;
+        let keeps_focused = |offset: &f32| {
+            self.focused
+                .and_then(|focused| geometry.card(focused))
+                .is_none_or(|focused| {
+                    focused.start >= offset - WIDTH_TOLERANCE
+                        && focused.end <= offset + viewport + WIDTH_TOLERANCE
+                })
+        };
+        let target = [
+            geometry.rest_offset(id, viewport, current),
+            geometry.focus_offset(id, viewport, current),
+        ]
+        .into_iter()
+        .flatten()
+        .find(keeps_focused);
+        if let Some(target) = target {
+            self.camera.animate_to(target);
+        }
+        self.refresh_visibility(false)
+    }
+
     fn refresh_visibility(&mut self, offset_changed: bool) -> ViewportUpdate {
         #[cfg(any(test, feature = "test-support"))]
         rebuilds::VISIBILITY_REFRESHES.set(rebuilds::VISIBILITY_REFRESHES.get() + 1);

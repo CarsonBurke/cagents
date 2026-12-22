@@ -1273,6 +1273,7 @@ impl Cagents {
                 .file_panel_width
                 .map_or(design::NAVIGATION_DEFAULT_WIDTH, f32::from),
             file_panel_collapsed: view.file_panel_collapsed,
+            note: None,
         }
     }
 
