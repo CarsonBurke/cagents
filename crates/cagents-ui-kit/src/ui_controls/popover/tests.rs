@@ -1629,7 +1629,11 @@ fn a_press_the_popovers_pane_never_sees_closes_it() {
     for (kind, build) in kinds {
         for open in [true, false] {
             let element = iced::widget::stack![
-                widget::container(build(open)).padding(100),
+                // The base fills the window, as it sizes the layer over it.
+                widget::container(build(open))
+                    .padding(100)
+                    .width(iced::Length::Fill)
+                    .height(iced::Length::Fill),
                 widget::container(
                     widget::button::custom(iced::widget::Space::new().width(60).height(40))
                         .padding(0)
