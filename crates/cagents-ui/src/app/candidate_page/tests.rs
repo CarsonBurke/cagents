@@ -117,6 +117,11 @@ fn listing(width: f32) -> (Cagents, CardId) {
     (app, list)
 }
 
+/// A window on the list, and a pull request it lists.
+pub(in crate::app) fn listed_pull_request() -> (Cagents, CardRef) {
+    (listing(1600.0).0, card(HERE, "seven"))
+}
+
 fn page(app: &Cagents) -> CardId {
     let pages = pull_request_cards(app);
     assert_eq!(pages.len(), 1, "one page serves every card");
@@ -261,32 +266,180 @@ fn a_card_that_is_gone_or_already_shown_changes_nothing() {
     assert_eq!(app.workspace.camera(), camera);
 }
 
-/// Another pull request opened in the pane by hand is what it shows then,
-/// not the list's selection, which can be shown again.
+fn shown_in(app: &Cagents, card: CardId, number: u64) -> bool {
+    matches!(app.cards.get(&card), Some(CardRuntime::PullRequests(pane))
+        if pane.review.answers_for(number))
+}
+
+/// A pull request opened from elsewhere gets a pane of its own, which the
+/// list never turns, unless the page already shows it.
 #[test]
-fn a_pull_request_opened_in_the_page_by_hand_is_not_the_lists() {
+fn a_pull_request_opened_from_elsewhere_leaves_the_page_alone() {
     let (mut app, _) = listing(1600.0);
     let project = app.sidebar_model.projects[0].id;
     drop(app.show_candidate(card(HERE, "seven"), false));
-    drop(app.update(open_pull_request(project, 8)));
-    assert!(pane(&app).review.answers_for(8));
-    assert_eq!(app.shown_candidate(), None);
+    let page = page(&app);
+    drop(app.update(open_pull_request(project, 7)));
+    assert_eq!(pull_request_cards(&app).len(), 1);
 
-    drop(app.show_candidate(card(HERE, "seven"), false));
-    assert!(pane(&app).review.answers_for(7));
+    drop(app.update(open_pull_request(project, 8)));
+    let opened = pull_request_cards(&app)
+        .into_iter()
+        .map(|(card, _)| card)
+        .find(|card| *card != page)
+        .expect("it has a pane of its own");
+    assert!(shown_in(&app, opened, 8));
     assert_eq!(app.shown_candidate(), Some(&card(HERE, "seven")));
+
+    drop(app.show_candidate(card(OTHER, "seven"), false));
+    drop(app.show_candidate(card(HERE, "seven"), false));
+    assert!(shown_in(&app, page, 7));
+    assert!(shown_in(&app, opened, 8));
+    assert_eq!(pull_request_cards(&app).len(), 2);
 }
 
-/// The pane left beside the list is its page again after a restart.
+/// Another pull request opened in the page itself makes the pane the
+/// person's: the list goes on in a page of its own and leaves that one be.
 #[test]
-fn the_pane_beside_the_list_is_its_page_after_a_restart() {
+fn a_page_taken_for_another_pull_request_is_kept() {
+    let (mut app, list) = listing(1600.0);
+    drop(app.show_candidate(card(HERE, "seven"), false));
+    let taken = page(&app);
+    drop(app.update(Message::PullRequestReview {
+        card: taken,
+        action: Action::OpenNumber(8),
+    }));
+    assert_eq!(app.shown_candidate(), None);
+
+    drop(app.show_candidate(card(OTHER, "seven"), false));
+    drop(app.show_candidate(card(HERE, "seven"), false));
+    assert!(shown_in(&app, taken, 8));
+    let page = app.list_page().expect("the list has a page");
+    assert_ne!(page, taken);
+    assert!(shown_in(&app, page, 7));
+    assert_eq!(pull_request_cards(&app).len(), 2);
+    assert_eq!(
+        app.workspace.order().take(2).collect::<Vec<_>>(),
+        [list, page]
+    );
+}
+
+/// The list turns the same pane after a restart, but not one the person has
+/// opened something else in since.
+#[test]
+fn the_list_has_the_same_page_after_a_restart() {
+    let restarted = |app: &mut Cagents| {
+        let saved = serde_json::to_string(&app.capture_window_view()).unwrap();
+        app.candidate_page = serde_json::from_str::<WindowView>(&saved)
+            .unwrap()
+            .candidate_page;
+        assert_eq!(app.shown_candidate(), None);
+    };
     let (mut app, _) = listing(1600.0);
     drop(app.show_candidate(card(HERE, "seven"), false));
     let opened = page(&app);
-    app.candidate_page = None;
-    assert_eq!(app.shown_candidate(), None);
+    restarted(&mut app);
     drop(app.show_candidate(card(HERE, "eight"), false));
     assert_eq!(page(&app), opened);
+
+    drop(app.update(Message::PullRequestReview {
+        card: opened,
+        action: Action::OpenNumber(7),
+    }));
+    restarted(&mut app);
+    drop(app.show_candidate(card(HERE, "eight"), false));
+    assert!(shown_in(&app, opened, 7));
+    assert_eq!(pull_request_cards(&app).len(), 2);
+}
+
+/// The list is of this computer's work wherever it is open: its page keeps
+/// the pull request it is on when it is filed in another computer's channel,
+/// though that one has a project at the same path.
+#[test]
+fn a_list_in_another_computers_channel_reads_this_computers_pull_requests() {
+    use super::super::device_keys::{away, place_card_on};
+    let (mut app, list) = listing(1600.0);
+    let here = app.sidebar_model.projects[0].id;
+    let there = ProjectId::new();
+    app.sidebar_model.projects.insert(
+        0,
+        SidebarProject::new(
+            there,
+            RepositoryId::new(),
+            "project".into(),
+            HERE.into(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    app.project_devices.assign(there, away());
+    place_card_on(&mut app, list, away());
+    let channel = app
+        .durable
+        .channels
+        .iter()
+        .find(|channel| channel.cards.contains(&list))
+        .unwrap()
+        .id;
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+
+    drop(app.show_candidate(card(HERE, "seven"), false));
+    let page = page(&app);
+    assert_eq!(app.card_elsewhere_device(page), Some(away()));
+    assert_eq!(app.pull_request_project(page), Some(here));
+    drop(app.open_pending_pull_requests(here));
+    drop(app.open_pending_pull_requests(there));
+    assert!(pane(&app).review.is_open());
+    assert!(pane(&app).review.source().is_some());
+    assert_eq!(app.shown_candidate(), Some(&card(HERE, "seven")));
+}
+
+/// Work the page had no pull request for shows the one it gets, without
+/// another press.
+#[test]
+fn a_page_without_a_pull_request_shows_the_one_opened_since() {
+    let (mut app, list) = listing(1600.0);
+    drop(app.show_candidate(card(HERE, "later"), false));
+    assert!(pane(&app).note.is_some());
+    show_board(&mut app, 2, board());
+    assert!(pane(&app).note.is_some());
+
+    let mut items = board();
+    items[2] = work(HERE, "later", Some((8, "o/r")));
+    show_board(&mut app, 3, items);
+    assert_eq!(pane(&app).note, None);
+    assert!(pane(&app).review.answers_for(8));
+    assert_eq!(app.shown_candidate(), Some(&card(HERE, "later")));
+    keyboard_stays_in(&app, list);
+}
+
+/// The workspace's slots hold the page too: it takes one where there is
+/// room, comes back to one after leaving, and never adds one too many.
+#[test]
+fn the_page_takes_a_slot_of_the_workspace_while_one_is_free() {
+    let (mut app, list) = listing(1600.0);
+    app.settings
+        .set_experiment(crate::settings::Experiment::WorkspaceView, true);
+    app.settings.panes_side_by_side = 1;
+    drop(app.update(Message::Slots(slots::Action::Toggle)));
+    assert_eq!(app.slots_ui.slots.cards(), [list]);
+    app.notices.clear();
+
+    drop(app.show_candidate(card(HERE, "seven"), false));
+    assert!(pull_request_cards(&app).is_empty());
+    assert!(app.status.is_some() || app.notices.recent().next().is_some());
+
+    app.settings.panes_side_by_side = 2;
+    drop(app.show_candidate(card(HERE, "seven"), false));
+    let opened = page(&app);
+    assert_eq!(app.slots_ui.slots.cards(), [list, opened]);
+
+    drop(app.update(Message::Slots(slots::Action::Remove(opened))));
+    assert_eq!(app.slots_ui.slots.cards(), [list]);
+    drop(app.show_candidate(card(HERE, "eight"), false));
+    assert_eq!(page(&app), opened);
+    assert_eq!(app.slots_ui.slots.cards(), [list, opened]);
+    assert!(pane(&app).review.answers_for(8));
 }
 
 /// A review with something still on its way stays, and the window says why.

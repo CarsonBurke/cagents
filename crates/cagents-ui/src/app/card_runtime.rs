@@ -370,16 +370,8 @@ pub(super) struct PullRequestPane {
     /// What the pane says in place of a pull request, as the page of a card
     /// without one to show here.
     pub(super) note: Option<candidate_page::PageNote>,
-}
-
-impl PullRequestPane {
-    pub(super) fn project(&self, model: &sidebar::SidebarModel) -> Option<ProjectId> {
-        model
-            .projects
-            .iter()
-            .find(|project| project.repository == self.repository)
-            .map(|project| project.id)
-    }
+    /// Being turned to another pull request, which is saved once it has been.
+    pub(super) turning: bool,
 }
 
 /// Whether a pull request card is too narrow to show its side panel beside

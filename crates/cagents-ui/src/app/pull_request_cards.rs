@@ -9,13 +9,9 @@ impl Cagents {
             return Task::none();
         };
         let repository = project.repository.clone();
-        let existing = self.durable.cards.iter().find(|card| {
-            card.existence.is_open()
-                && self.workspace.card(card.id).is_some()
-                && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
-        });
+        let existing = self.pull_requests_card(&repository, None);
         let (card, created) = match existing {
-            Some(card) => (card.id, Task::none()),
+            Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
         let source = self.ensure_pull_request_source(card);
@@ -26,6 +22,33 @@ impl Cagents {
             close,
             cosmic::task::message(Message::FocusCard(card)),
         ])
+    }
+
+    /// The open pull request pane for `repository` to show `number` in, or
+    /// its list. The list of work turns its own page, so that one serves only
+    /// what it already shows.
+    pub(super) fn pull_requests_card(
+        &self,
+        repository: &Path,
+        number: Option<u64>,
+    ) -> Option<CardId> {
+        let page = self.list_page().filter(|page| {
+            number.is_none_or(|number| {
+                !matches!(self.cards.get(page), Some(CardRuntime::PullRequests(pane))
+                    if pane.repository == repository && pane.review.answers_for(number))
+            })
+        });
+        self.durable
+            .cards
+            .iter()
+            .find(|card| {
+                card.existence.is_open()
+                    && Some(card.id) != page
+                    && self.workspace.card(card.id).is_some()
+                    && matches!(&card.kind, CardKind::PullRequests(view)
+                        if view.repository == repository)
+            })
+            .map(|card| card.id)
     }
 
     pub(super) fn navigate_local_diff(
@@ -49,6 +72,37 @@ impl Cagents {
         }
     }
 
+    /// The project pull request pane `card` is about. Two computers can have
+    /// one at the same path: the list's page is about this one's, which the
+    /// list is of, and another pane about the one its channel is on.
+    pub(super) fn pull_request_project(&self, card: CardId) -> Option<ProjectId> {
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        let at = || {
+            self.sidebar_model
+                .projects
+                .iter()
+                .filter(|project| project.repository == pane.repository)
+                .map(|project| project.id)
+        };
+        let device = (self.list_page() != Some(card))
+            .then(|| self.card_elsewhere_device(card))
+            .flatten();
+        at().find(|project| self.project_elsewhere_device(*project) == device)
+            .or_else(|| at().next())
+    }
+
+    /// The device other than the primary whose pull requests pane `card` is
+    /// about: its project's, whichever channel the pane is filed in, or else
+    /// its channel's.
+    pub(super) fn pull_requests_elsewhere_device(&self, card: CardId) -> Option<DeviceKey> {
+        match self.pull_request_project(card) {
+            Some(project) => self.project_elsewhere_device(project),
+            None => self.card_elsewhere_device(card),
+        }
+    }
+
     pub(super) fn ensure_pull_request_source(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return Task::none();
@@ -56,12 +110,9 @@ impl Cagents {
         // Another device's pull requests would be listed and reviewed with
         // this computer's gh and Git, in a checkout that isn't here: the
         // pane says so and links to them on GitHub instead.
-        let elsewhere = self.card_elsewhere_device(card).or_else(|| {
-            let project = pane.project(&self.sidebar_model)?;
-            self.project_elsewhere_device(project)
-        });
-        if let Some(device) = elsewhere {
-            let link = pane.project(&self.sidebar_model).and_then(|project| {
+        let project = self.pull_request_project(card);
+        if let Some(device) = self.pull_requests_elsewhere_device(card) {
+            let link = project.and_then(|project| {
                 let repository = self.repository_load.read_repository(project)?;
                 device_refusals::github_pull_requests_url(repository, pane.pending_number)
             });
@@ -74,8 +125,7 @@ impl Cagents {
             return self
                 .apply_pull_request_review(card, pull_request_review::Action::SetSource(None));
         }
-        let source = pane
-            .project(&self.sidebar_model)
+        let source = project
             .and_then(|id| self.repository_load.read_repository(id))
             .map(|repository| pull_request_review::ReviewSource {
                 repository: repository.clone(),
@@ -87,7 +137,7 @@ impl Cagents {
                 let held = pane.review.source()?;
                 (held.worktree == pane.repository).then(|| held.clone())
             });
-        let reason = pane.project(&self.sidebar_model).and_then(|id| {
+        let reason = project.and_then(|id| {
             self.repository_load
                 .github_availability
                 .get(&id)
@@ -179,7 +229,7 @@ impl Cagents {
 
     /// Points pull request pane `card` at another repository, in place. The
     /// caller has left the review it was on, whose drafts the pane keeps,
-    /// and gives it the source it reads next.
+    /// gives it the source it reads next, and saves it.
     pub(super) fn point_pull_requests_card(&mut self, card: CardId, repository: PathBuf) {
         let title = self.pull_requests_title(&repository);
         let project = self
@@ -197,11 +247,7 @@ impl Cagents {
         pane.pending_number = None;
         pane.review.set_forge(api, git.clone());
         pane.review.set_review_requests_tracked(tracked);
-        pane.runtime.set_git(git);
-        let descriptor = &mut pane.runtime.descriptor;
-        descriptor.project = project;
-        descriptor.repository = repository.clone();
-        descriptor.worktree = repository.clone();
+        pane.runtime.move_to(project, repository.clone(), git);
         let named = self.given_pane_name(card).is_some();
         if let Some(state) = self.card_state_mut(card)
             && let CardKind::PullRequests(view) = &mut state.kind
@@ -213,7 +259,6 @@ impl Cagents {
         if !named && let Err(error) = self.workspace.rename_card(card, title) {
             tracing::debug!(%card, %error, "kept a pull request pane's name");
         }
-        self.persist();
     }
 
     fn insert_pull_requests_card(
@@ -350,13 +395,13 @@ impl Cagents {
         card: CardId,
         action: pull_request_review::Action,
     ) -> Task<Message> {
+        let project = self.pull_request_project(card);
         let action = {
             let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
                 return Task::none();
             };
             let Some(action) = pane.review.resolve_action(action, |number| {
-                pane.project(&self.sidebar_model)
-                    .and_then(|project| self.pull_request_target(project, number))
+                project.and_then(|project| self.pull_request_target(project, number))
             }) else {
                 return Task::none();
             };
@@ -404,11 +449,11 @@ impl Cagents {
         let selection = applied
             .selection_changed
             .or_else(|| dismissed_pending.then_some(None));
+        let turning = pane.turning;
         let links = applied.open_urls;
-        let checkout = applied.checkout.and_then(|target| {
-            pane.project(&self.sidebar_model)
-                .map(|project| (project, target))
-        });
+        let checkout = applied
+            .checkout
+            .and_then(|target| project.map(|project| (project, target)));
         let checkout_open = applied.open_checkout;
         let descriptions_open = applied.descriptions_open;
         if !observed_reads.is_empty() {
@@ -425,14 +470,18 @@ impl Cagents {
             // Saved now, though it is browsing: a shared view holds the
             // pane's kind, and an update to that view arriving before a
             // deferred save would put the previous pull request back.
-            self.persist();
+            if !turning {
+                self.persist();
+            }
         }
         if chosen
             && let Some(state) = self.card_state_mut(card)
             && let CardKind::PullRequests(view) = &mut state.kind
         {
             view.file_panel_collapsed = None;
-            self.persist();
+            if !turning {
+                self.persist();
+            }
         }
         if let Some(open) = descriptions_open {
             self.settings.expand_description_sections = open;

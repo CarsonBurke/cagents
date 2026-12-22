@@ -372,8 +372,11 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved
   discussion counts; the viewed progress stays visible above the list.
-- One pane serves each repository, and a restored pane reopens its pull request,
-  at the file you left it on, once GitHub has been read.
+- One pane serves each repository, apart from the one beside the Candidates
+  list, which shows whichever row you are on. Open another pull request in that
+  pane and it is yours to keep: the list goes on in a new one. A restored pane
+  reopens its pull request, at the file you left it on, once GitHub has been
+  read.
 - Settings → Links → **Open pull requests in** switches rows back to plain
   links.
 

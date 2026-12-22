@@ -884,11 +884,17 @@ impl Cagents {
             Placement::New => true,
             Placement::Slot(slot) => slot >= slots,
         };
-        let new_pane = self.opens_a_new_slot(row);
-        let most = self.panes_side_by_side();
-        if !adds || !new_pane || slots < most {
+        adds && self.opens_a_new_slot(row) && self.refuse_another_slot()
+    }
+
+    /// Whether the workspace has all the slots Panes side by side allows, so
+    /// that another is refused with a notice saying so.
+    pub(super) fn refuse_another_slot(&mut self) -> bool {
+        if !self.slots_full() {
             return false;
         }
+        let slots = self.slots_ui.slots.cards().len();
+        let most = self.panes_side_by_side();
         self.status = Some(
             TransientNotice::warning(if slots == most {
                 format!("The workspace has {most} slots, the most Panes side by side allows.")

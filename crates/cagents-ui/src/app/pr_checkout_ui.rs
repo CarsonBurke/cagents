@@ -43,7 +43,7 @@ impl Cagents {
             && !self.project_ui.closing.contains_key(&origin.project)
             && self.sidebar_model.project(origin.project).is_some()
             && matches!(self.cards.get(&origin.card), Some(CardRuntime::PullRequests(pane))
-                if pane.project(&self.sidebar_model) == Some(origin.project)
+                if self.pull_request_project(origin.card) == Some(origin.project)
                     && pane.review.selection_generation() == origin.generation
                     && pane.review.checkout_target_is_current(&origin.target))
     }
@@ -137,7 +137,7 @@ impl Cagents {
             return Task::none();
         }
         if !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
-            if pane.project(&self.sidebar_model) == Some(project)
+            if self.pull_request_project(card) == Some(project)
                 && pane.review.selection_generation() == generation
                 && pane.review.checkout_target_is_current(&target))
         {

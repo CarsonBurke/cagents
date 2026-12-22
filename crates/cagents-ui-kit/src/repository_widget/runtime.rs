@@ -278,6 +278,23 @@ impl RepositoryRuntime {
         self.git = git;
     }
 
+    /// Reads another repository from now on, in the same pane. The caller has
+    /// closed the file it was on; where the others were left belongs to
+    /// theirs.
+    pub fn move_to(
+        &mut self,
+        project: crate::model::ProjectId,
+        repository: PathBuf,
+        git: Arc<dyn crate::repository::PullRequestGit>,
+    ) {
+        self.git = git;
+        self.descriptor.project = project;
+        self.descriptor.worktree.clone_from(&repository);
+        self.descriptor.repository = repository;
+        self.file_histories.clear();
+        self.retained_viewports.clear();
+    }
+
     pub fn set_external_editors(&mut self, editors: Vec<crate::sidebar::SidebarEditor>) {
         self.external_editors = editors;
     }
