@@ -1157,7 +1157,9 @@ impl Cagents {
                 beside
                     .and_then(|(source, _)| self.card_state(source))
                     .map_or(self.settings.default_column_fraction, |source| {
-                        if matches!(source.kind, CardKind::Chat(_)) {
+                        // A started conversation placed at a terminal is the
+                        // one it ran, and takes its place.
+                        if matches!(source.kind, CardKind::Chat(_)) || !session.is_unstarted() {
                             source.width_fraction
                         } else {
                             self.settings.default_column_fraction
@@ -2802,9 +2804,10 @@ impl Cagents {
                     Ok(session) => session,
                     Err(reason) => return Some(Cow::Owned(reason)),
                 };
-                // A stopped Codex terminal reattaches the listener it owns or
-                // opens a new conversation beside it; neither needs a view of
-                // a served thread.
+                // A stopped Codex terminal reattaches the listener it owns,
+                // continues its conversation in a new chat or, where it names
+                // none, opens an empty one beside it; none of these needs a
+                // view of a served thread.
                 if session.launch.provider == Provider::Codex
                     && terminal.continuity.live_proof().is_some()
                     && !codex_cli_view(terminal, &session)

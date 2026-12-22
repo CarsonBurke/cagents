@@ -1282,7 +1282,9 @@ Enter, or click a conversation to open it.
 The picker includes saved native chats that were closed in an earlier run and
 conversation history from the configured Claude, Codex, and OMP accounts. It
 keeps the exact conversation, original account, and working directory; an
-already-open conversation takes you to its existing pane. Claude's terminal
+already-open conversation takes you to its existing pane. A conversation whose
+agent has ended in a terminal pane continues in chat in that pane's place, as
+**Switch to native chat** on the pane does. Claude's terminal
 resume picker excludes SDK sessions, so use this picker for native Claude chats.
 Closing a pane does not delete its saved conversation.
 
@@ -1740,8 +1742,8 @@ across native and CLI views automatically.
   agent run in one. Codex started any other way in a terminal, such as by
   typing `codex` in a shell, keeps its conversation inside its own
   process, so its switch is unavailable and says what to do instead: quit
-  Codex, close its tab, and open the conversation from **Resume
-  conversation**, which continues it in chat.
+  Codex and open the conversation from **Resume conversation**, which
+  continues it in chat.
   cagents never picks a thread by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust

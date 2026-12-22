@@ -22816,23 +22816,19 @@ fn stopped_agent_terminal(app: &mut Cagents, arguments: &[&str], exited: bool) -
     card
 }
 
-/// A stopped agent terminal switched to chat opens a new conversation in
-/// a card of its own beside the terminal. It used to become that
+/// A stopped agent terminal that names no conversation, switched to chat,
+/// opens a new one in a card of its own beside the terminal. It used to become that
 /// conversation in place while still naming the terminal as its source,
 /// which storage refuses for anything but the exact handoff of one
 /// conversation, so every later save of the window failed and the next
 /// launch brought back the window as it was before the switch. The
-/// terminal stays, because it still relaunches the conversation it ran.
+/// terminal stays, because it may still relaunch a conversation it ran.
 #[test]
 fn a_stopped_terminal_switched_to_chat_opens_a_new_conversation_beside_it() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let directory = tempfile::tempdir().unwrap();
     open_session(&mut app, directory.path());
-    let card = stopped_agent_terminal(
-        &mut app,
-        &["--resume", KNOWN_THREAD, "--dangerously-skip-permissions"],
-        true,
-    );
+    let card = stopped_agent_terminal(&mut app, &["--dangerously-skip-permissions"], true);
     let terminal = app.card_state(card).unwrap().clone();
     let neighbour = live_chat(&mut app, Some("neighbour"));
     // Filed under a worktree its directory is not in, as an adopted
@@ -22884,19 +22880,7 @@ fn a_stopped_terminal_switched_to_chat_opens_a_new_conversation_beside_it() {
         panic!("the new card is a chat");
     };
     assert_eq!(session.launch.provider, Provider::Claude);
-    assert_eq!(
-        session.launch.session_id, None,
-        "the stopped thread is not joined"
-    );
-    assert!(
-        !session
-            .launch
-            .recipe
-            .arguments
-            .contains(&KNOWN_THREAD.to_owned()),
-        "{:?}",
-        session.launch.recipe.arguments
-    );
+    assert_eq!(session.launch.session_id, None);
     assert_eq!(session.terminal, None, "no source it did not come from");
     assert!(
         chat_runtime(&app, chat).is_draft(),
@@ -22923,10 +22907,154 @@ fn a_stopped_terminal_switched_to_chat_opens_a_new_conversation_beside_it() {
     assert!(!app.chat_ui.transition_pending());
 }
 
+/// An ended agent terminal that names its exact conversation continues it in
+/// chat, in the terminal's place, and lists nothing to reopen that could
+/// start a second agent on it (#8742).
+#[test]
+fn an_ended_terminal_switched_to_chat_continues_its_conversation_in_its_place() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let card = stopped_agent_terminal(
+        &mut app,
+        &["--resume", KNOWN_THREAD, "--dangerously-skip-permissions"],
+        true,
+    );
+    let working_directory = directory.path().to_path_buf();
+    let CardKind::Terminal(terminal) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    terminal.launch.working_directory = working_directory.clone();
+    terminal.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe: terminal.launch.clone(),
+        last_exit: Some(crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        }),
+    };
+    let ran = terminal.clone();
+    app.card_state_mut(card).unwrap().width_fraction = 0.7;
+    app.chrome_ui.user_titles.insert(card, "My name".into());
+    let neighbour = live_chat_in(
+        &mut app,
+        Provider::Codex,
+        directory.path(),
+        Some("neighbour"),
+    );
+    let _ = app.update(Message::FocusCard(card));
+
+    let _ = app.update(Message::ChatUi(Action::Switch(card)));
+    assert!(errors(&app).is_empty(), "{:?}", errors(&app));
+    let chat = app.workspace.focused().unwrap();
+    assert_ne!(chat, card);
+    let state = app.card_state(chat).unwrap();
+    assert!((state.width_fraction - 0.7).abs() < f32::EPSILON);
+    let CardKind::Chat(session) = &state.kind else {
+        panic!("the conversation is a chat");
+    };
+    assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
+    assert_eq!(session.launch.recipe, ran.agent_resume_recipe().unwrap());
+    assert_eq!(session.launch.recipe.working_directory, working_directory);
+    assert_eq!(session.terminal, None);
+    assert_ne!(session.id, ran.id);
+    assert_eq!(
+        app.chat_start_intent_for_test(chat),
+        Some(chat::Intent::Start)
+    );
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&chat).map(String::as_str),
+        Some("My name")
+    );
+
+    // What the agent left running is the reader's to stop, and kept, the
+    // terminal offers the chat rather than a second agent.
+    let answered = |result| Message::CompletedTerminalClosed {
+        card,
+        session: Box::new(ran.clone()),
+        allow_active: false,
+        result: Ok(Box::new(result)),
+    };
+    assert_eq!(app.terminal_close_state.completed_release, Some(card));
+    let _ = app.update(answered(
+        crate::app::terminal_close::CompletedCloseOutcome::Active(crate::model::HostSessionProof {
+            host_session_id: "host".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        }),
+    ));
+    assert!(app.terminal_close_dialog_visible());
+    let _ = app.update(Message::CancelTerminalClose);
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(
+        app.terminal_relaunch(card, &ran),
+        crate::app::terminal_end_ui::TerminalRelaunch::ShowOpen
+    );
+    let relaunch = app.update(Message::RetryCard(card));
+    assert!(
+        crate::app::tests::ready_app_messages(relaunch)
+            .iter()
+            .any(|message| matches!(message, Message::FocusCard(shown) if *shown == chat))
+    );
+    assert!(!app.terminal_start_in_flight(card));
+
+    // Closed at last, it leaves only the chat.
+    let _ = app.update(Message::CloseCard(card));
+    let _ = app.update(answered(
+        crate::app::terminal_close::CompletedCloseOutcome::Closed,
+    ));
+    let _ = app.update(Message::CommitClose(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [chat, neighbour]);
+    assert!(
+        app.recently_closed
+            .iter()
+            .all(|(closed, _)| closed.id != card)
+    );
+    let writer = app.session.as_ref().unwrap();
+    writer.flush(Duration::from_secs(10)).unwrap();
+    assert_eq!(writer.last_error(), None);
+}
+
+/// Switching an ended terminal whose conversation a chat already shows goes
+/// to that chat rather than starting a second agent on it.
+#[test]
+fn an_ended_terminal_goes_to_the_chat_already_on_its_conversation() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let card = stopped_agent_terminal(&mut app, &["--resume", KNOWN_THREAD], true);
+    let chat = live_chat(&mut app, Some(KNOWN_THREAD));
+    let CardKind::Terminal(terminal) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    let recipe = terminal.agent_resume_recipe().unwrap();
+    let CardKind::Chat(session) = &mut app.card_state_mut(chat).unwrap().kind else {
+        unreachable!()
+    };
+    session.launch.provider = Provider::Claude;
+    session.launch.session_id = Some(KNOWN_THREAD.into());
+    session.launch.recipe = recipe;
+    let _ = app.update(Message::FocusCard(card));
+    let before = app.durable.cards.len();
+
+    let switched = app.update(Message::ChatUi(Action::Switch(card)));
+    assert!(
+        crate::app::tests::ready_app_messages(switched)
+            .iter()
+            .any(|message| matches!(message, Message::FocusCard(shown) if *shown == chat))
+    );
+    assert_eq!(app.durable.cards.len(), before);
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(!app.chat_start_pending(chat));
+}
+
 #[test]
 fn a_stopped_terminal_moves_its_restored_chat_draft_to_the_new_card() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
-    let terminal = stopped_agent_terminal(&mut app, &["--resume", KNOWN_THREAD], true);
+    let terminal = stopped_agent_terminal(&mut app, &[], true);
     let text = "Continue this thought\n  with indentation";
     // The file attached to that draft moves with it (#2202).
     let file = Attachment::file("/project/notes.txt");
