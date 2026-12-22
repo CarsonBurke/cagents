@@ -1727,6 +1727,7 @@ mod tests {
                     project: "/repo/.git".into(),
                     key: ItemKey::Branch("fix/quota".into()),
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
+                    worktree: Some("/worktrees/quota".into()),
                 },
                 id,
                 text: text.into(),
@@ -1744,6 +1745,7 @@ mod tests {
                     at_unix_ms: 2_000,
                     text: text.into(),
                     place: Some(place),
+                    earlier_pull_request: None,
                 },
                 Comment {
                     id: uuid::Uuid::from_u128(2),
@@ -1757,6 +1759,7 @@ mod tests {
                             down: 30,
                         }),
                     }),
+                    earlier_pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                 },
             ],
         }]);

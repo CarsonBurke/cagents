@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     os::unix::{ffi::OsStrExt, net::UnixStream},
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 use uuid::Uuid;
@@ -15,10 +15,7 @@ use crate::{
         items::{Lines, Side, Spot},
     },
     control::{ControlClient, ControlError},
-    host::{
-        candidates::tests::{close_shell, fixture, hosted_shell},
-        work,
-    },
+    host::candidates::tests::{close_shell, fixture, hosted_shell},
     terminal_ipc::ProtocolErrorCode,
 };
 
@@ -35,8 +32,6 @@ struct Desk {
 impl Desk {
     fn new() -> Self {
         let (temp, host, repo, _) = fixture();
-        host.services()
-            .set_work(Some(work::Handle::idle(Weak::new())));
         Self {
             temp,
             host,
@@ -55,34 +50,12 @@ impl Desk {
             .set_candidates(Some(Handle::at(&store).unwrap()));
     }
 
-    /// Has the board know these pull requests of `me/repo`.
-    fn pull_requests(&self, states: &[(u32, &str)]) {
-        let pull_requests = states
-            .iter()
-            .map(|(number, state)| {
-                serde_json::from_value(serde_json::json!({
-                    "number": number,
-                    "title": "Fix",
-                    "state": state,
-                    "isDraft": false,
-                    "headRefName": "fix",
-                    "headRefOid": HEAD,
-                    "baseRefName": "main",
-                    "updatedAt": "2026-10-01T00:00:00Z",
-                    "url": url(*number),
-                }))
-                .unwrap()
-            })
-            .collect();
-        let board = self.host.services().work().unwrap();
-        board.set_pull_requests(&self.project, pull_requests);
-    }
-
     fn branch(&self, name: &str) -> ItemRef {
         ItemRef {
             project: self.project.clone(),
             key: ItemKey::Branch(name.into()),
             pull_request: None,
+            worktree: None,
         }
     }
 
@@ -119,9 +92,14 @@ impl Desk {
     }
 
     fn look(&self, item: &ItemRef, head: &str) -> Look {
+        self.look_at(item, head, None)
+    }
+
+    fn look_at(&self, item: &ItemRef, head: &str, at_unix_ms: Option<u64>) -> Look {
         let request = ItemRequest::Seen {
             item: item.clone(),
             head: Some(head.into()),
+            at_unix_ms,
         };
         self.ask(request).unwrap().seen.unwrap()
     }
@@ -169,39 +147,83 @@ fn a_comment_follows_its_branch_into_a_pull_request_and_outlives_the_branch() {
     assert!(desk.comments(&desk.branch("other")).is_empty());
 }
 
+/// A comment nobody took up yet is not lost because its pull request merged or
+/// was closed for another, and says which one it was about.
 #[test]
-fn a_branch_used_again_after_its_merge_starts_afresh() {
+fn a_comment_stays_with_its_branch_whatever_becomes_of_its_pull_request() {
     let desk = Desk::new();
-    let merged = desk.pull_request(7);
-    desk.comment(&merged, "First");
-    desk.look(&merged, HEAD);
-    desk.pull_requests(&[(7, "MERGED")]);
+    let first = desk.pull_request(7);
+    desk.comment(&first, "First");
+    let look = desk.look(&first, HEAD);
+    let shown = |item: &ItemRef| {
+        let record = desk.record(item);
+        let comments: Vec<_> = record
+            .comments
+            .into_iter()
+            .map(|comment| (comment.text, comment.earlier_pull_request))
+            .collect();
+        (comments, record.seen)
+    };
+    let of = |text: &str, number: Option<u32>| (text.to_owned(), number.map(url));
 
+    // The branch went on after the merge, so its work is in none.
     let again = desk.branch("fix");
-    assert_eq!(desk.record(&again), ItemRecord::default());
+    assert_eq!(shown(&again), (vec![of("First", Some(7))], Some(look)));
     desk.comment(&again, "Second");
-    let look = desk.look(&again, NEXT_HEAD);
-    // Whatever is done on the merged one's page is not about the new work.
-    desk.comment(&merged, "Late");
-    desk.look(&merged, HEAD);
-    assert_eq!(desk.comments(&again), ["Second"]);
-    assert_eq!(desk.record(&again).seen, Some(look.clone()));
 
-    desk.pull_requests(&[(8, "OPEN"), (7, "MERGED")]);
-    let opened = desk.pull_request(8);
-    assert_eq!(desk.comments(&opened), ["Second"]);
-    assert_eq!(desk.record(&opened).seen, Some(look));
-    desk.comment(&opened, "Third");
-    assert_eq!(desk.comments(&opened), ["Second", "Third"]);
-    assert_eq!(desk.comments(&merged), ["First", "Late"]);
+    let second = desk.pull_request(8);
+    let look = desk.look(&second, NEXT_HEAD);
+    desk.comment(&second, "Third");
+    assert_eq!(
+        shown(&second),
+        (
+            vec![of("First", Some(7)), of("Second", None), of("Third", None)],
+            Some(look.clone())
+        )
+    );
+    assert_eq!(shown(&again).1, Some(look));
+    let elsewhere = ItemRef {
+        project: "/other/.git".into(),
+        ..second
+    };
+    assert_eq!(
+        shown(&elsewhere).0,
+        [of("Second", None), of("Third", None)],
+        "the second one's are known by it"
+    );
 }
 
 #[test]
-fn a_pull_request_opened_in_place_of_a_closed_one_keeps_its_comments() {
+fn what_was_done_with_a_worktree_goes_to_the_branch_it_gets() {
     let desk = Desk::new();
-    desk.comment(&desk.pull_request(7), "Kept");
-    desk.pull_requests(&[(8, "OPEN"), (7, "CLOSED")]);
-    assert_eq!(desk.comments(&desk.pull_request(8)), ["Kept"]);
+    let tree = PathBuf::from("/worktrees/tree");
+    let detached = ItemRef {
+        key: ItemKey::Worktree(tree.clone()),
+        ..desk.branch("fix")
+    };
+    let id = desk.comment(&detached, "Early");
+    let look = desk.look(&detached, HEAD);
+    let on = |name: &str| ItemRef {
+        worktree: Some(tree.clone()),
+        ..desk.branch(name)
+    };
+    let branch = on("fix");
+    let record = desk.record(&branch);
+    assert_eq!(record.comments[0].text, "Early");
+    assert_eq!(record.seen, Some(look));
+
+    let remove = |item: &ItemRef| {
+        desk.ask(ItemRequest::Remove {
+            item: item.clone(),
+            id,
+        })
+    };
+    desk.comment(&branch, "Late");
+    assert_eq!(desk.comments(&branch), ["Early", "Late"]);
+    // Another branch in that worktree is other work.
+    assert!(desk.comments(&on("other")).is_empty());
+    assert!(remove(&on("other")).is_err());
+    assert_eq!(remove(&desk.branch("fix")).unwrap().comments.len(), 1);
 }
 
 #[test]
@@ -245,6 +267,14 @@ fn a_look_counts_wherever_the_work_is_shown() {
         assert_eq!(desk.record(item).seen, Some(look.clone()));
     }
     assert_eq!(desk.record(&desk.branch("other")).seen, None);
+
+    // One that arrives late doesn't undo a later one, nor count as to come.
+    assert_eq!(desk.look_at(&opened, HEAD, Some(1)), look);
+    let ahead = desk.look_at(&opened, HEAD, Some(u64::MAX));
+    assert_eq!(ahead.head.as_deref(), Some(HEAD));
+    assert!((look.at_unix_ms..=now_ms()).contains(&ahead.at_unix_ms));
+    let early = desk.branch("early");
+    assert_eq!(desk.look_at(&early, HEAD, Some(1)).at_unix_ms, 1);
 }
 
 #[test]
@@ -260,17 +290,31 @@ fn a_repeated_request_changes_nothing() {
     let other = desk.branch("other");
     assert!(desk.ask(comment(&other, id, "Why?")).is_err());
 
-    let reword = |text: &str| ItemRequest::Reword {
+    let reword = |was: &str, text: &str| ItemRequest::Reword {
         item: item.clone(),
         id,
+        was: was.into(),
         text: text.into(),
     };
-    assert_eq!(desk.ask(reword("Why?")).unwrap(), kept);
+    assert_eq!(desk.ask(reword("Why?", "Why?")).unwrap(), kept);
     assert_eq!(desk.revision(), revision);
-    let reworded = desk.ask(reword("Why now?")).unwrap();
     let mut expected = kept;
     expected.comments[0].text = "Why now?".into();
-    assert_eq!(reworded, expected);
+    for _ in 0..2 {
+        let reworded = desk.ask(reword("Why?", "Why now?")).unwrap();
+        assert_eq!(reworded, expected);
+    }
+    // One made from what it said before does not undo that.
+    assert!(desk.ask(reword("Why?", "Who?")).is_err());
+    assert_eq!(desk.ask(comment(&item, id, "Why?")).unwrap(), expected);
+    let elsewhere = ItemRequest::Reword {
+        item: other.clone(),
+        id,
+        was: "Why now?".into(),
+        text: "Who?".into(),
+    };
+    assert!(desk.ask(elsewhere).is_err());
+    assert_eq!(desk.record(&item), expected);
 
     let remove = ItemRequest::Remove {
         item: item.clone(),
@@ -281,8 +325,17 @@ fn a_repeated_request_changes_nothing() {
     let revision = desk.revision();
     assert_eq!(desk.ask(remove).unwrap(), gone);
     assert_eq!(desk.ask(comment(&item, id, "Why?")).unwrap(), gone);
-    assert!(desk.ask(reword("Why?")).is_err());
+    assert!(desk.ask(reword("Why now?", "Why?")).is_err());
     assert_eq!(desk.revision(), revision);
+
+    // The comment can arrive after the request that takes it back.
+    let id = Uuid::new_v4();
+    let remove = ItemRequest::Remove {
+        item: item.clone(),
+        id,
+    };
+    assert_eq!(desk.ask(remove).unwrap(), gone);
+    assert_eq!(desk.ask(comment(&item, id, "Why?")).unwrap(), gone);
 }
 
 #[test]
@@ -382,7 +435,7 @@ fn an_item_needs_a_name_that_finds_it_again() {
 
     let read = |count| {
         let items = vec![item.clone(); count];
-        desk.candidates().read_items(&desk.host, &items)
+        desk.candidates().read_items(&items)
     };
     let most = usize::from(MAX_LIMIT);
     assert_eq!(read(most).unwrap().len(), most);
@@ -437,6 +490,7 @@ fn only_the_person_writes() {
         project: worktree,
         key: ItemKey::Branch("fix".into()),
         pull_request: None,
+        worktree: None,
     };
     let id = Uuid::new_v4();
     let writes = [
@@ -444,11 +498,13 @@ fn only_the_person_writes() {
         ItemRequest::Reword {
             item: item.clone(),
             id,
+            was: "Why?".into(),
             text: "What?".into(),
         },
         ItemRequest::Seen {
             item: item.clone(),
             head: None,
+            at_unix_ms: None,
         },
         ItemRequest::Remove {
             item: item.clone(),
