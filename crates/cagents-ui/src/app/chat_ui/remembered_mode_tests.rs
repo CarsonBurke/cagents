@@ -53,6 +53,27 @@ fn settle_draft_permission(app: &mut Cagents, card: CardId) {
     drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, reading)));
 }
 
+/// Sends `target`'s draft, which the daemon routes to `account`.
+fn send_on(app: &mut Cagents, target: Target, account: AccountId) -> Task<Message> {
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::Routed(crate::terminal_ipc::named::ChatAccountRouteReply {
+            account,
+            reason: crate::commands::RoutingReason::SelectedAccount,
+        }),
+    ))
+}
+
+/// [`send_on`] the account the draft shows.
+fn send_where_shown(app: &mut Cagents, target: Target) -> Task<Message> {
+    let launch = &app.chat_runtime(target).unwrap().session.launch;
+    let account = app.chat_account(launch.provider, &launch.recipe).unwrap();
+    send_on(app, target, account)
+}
+
 /// The mode a draft's composer shows, and the mode its launch will start in
 /// (explicit recipe override, or the off-thread remembered resolution).
 fn draft_mode(app: &Cagents, card: CardId) -> (Option<String>, Option<String>) {
@@ -623,7 +644,7 @@ async fn draft_permission_reads_stay_off_ui_thread_and_enforce_policy_on_send() 
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Check policy off-thread"));
-    let send_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    let send_task = send_where_shown(&mut app, target);
     assert_eq!(
         UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.get()),
         0,
@@ -798,16 +819,7 @@ async fn claude_non_remembered_automatic_routing_refuses_unsettled_preview_and_p
     // Sending before read_draft_permission settles must refuse rather than
     // spawning Account B in its own bypassPermissions default.
     assert_send_refusal(target, SendRefusal::PermissionModeChanged, prompt, || {
-        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
-        drop(app.handle_chat_ui(Action::CapacityRouted(
-            target,
-            receipt,
-            CapacityRouteOutcome::Routed(crate::terminal_ipc::named::ChatAccountRouteReply {
-                account: backup_account.id(),
-                reason: crate::commands::RoutingReason::SelectedAccount,
-            }),
-        )));
+        drop(send_on(&mut app, target, backup_account.id()));
     });
     assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
 
@@ -826,16 +838,7 @@ async fn claude_non_remembered_automatic_routing_refuses_unsettled_preview_and_p
         chat_runtime(&app, card).chosen_permission_mode(),
         Some("acceptEdits")
     );
-    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
-    let send_task = app.handle_chat_ui(Action::CapacityRouted(
-        target,
-        receipt,
-        CapacityRouteOutcome::Routed(crate::terminal_ipc::named::ChatAccountRouteReply {
-            account: backup_account.id(),
-            reason: crate::commands::RoutingReason::SelectedAccount,
-        }),
-    ));
+    let send_task = send_on(&mut app, target, backup_account.id());
     assert!(
         chat_runtime(&app, card)
             .draft_permission
@@ -931,7 +934,7 @@ async fn draft_permission_resolved_is_frozen_during_local_start_check_and_fallba
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Fast send"));
-    let send_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    let send_task = send_where_shown(&mut app, target);
     assert!(
         chat_runtime(&app, card)
             .draft_permission
@@ -984,7 +987,7 @@ async fn draft_permission_resolved_is_frozen_during_local_start_check_and_fallba
     app.chat_runtime_mut(target2)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Policy restricted"));
-    let send_task2 = app.handle_chat_ui(Action::Submit(target2, PromptMode::Send));
+    let send_task2 = send_where_shown(&mut app, target2);
     for message in collect_messages(send_task2).await {
         if matches!(
             message,
@@ -1017,7 +1020,8 @@ async fn draft_permission_resolved_is_frozen_during_local_start_check_and_fallba
 }
 
 #[tokio::test]
-async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_is_forbidden() {
+async fn a_send_that_keeps_its_account_preserves_project_claude_settings_when_remembered_mode_is_forbidden()
+ {
     use crate::account::{AccountHome, registry::Registry};
     use iced::futures::StreamExt;
     use std::fs;
@@ -1092,12 +1096,13 @@ async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_
         Some("manual")
     );
 
-    // Non-routed Send must leave --permission-mode unset so Claude honors
-    // project/.claude/settings.json ("plan") instead of pinning "default".
+    // A Send that keeps its account must leave --permission-mode unset so
+    // Claude honors project/.claude/settings.json ("plan") instead of pinning
+    // "default".
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Honor project settings"));
-    let send_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    let send_task = send_where_shown(&mut app, target);
     for message in collect_messages(send_task).await {
         if matches!(
             message,
@@ -1127,8 +1132,8 @@ async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_
     );
 
     // If policy later relaxes to allow bypassPermissions while another open
-    // draft still shows "manual", non-routed Send must decline instead of
-    // silently escalating from "manual" to "bypassPermissions".
+    // draft still shows "manual", a Send that keeps its account must decline
+    // instead of silently escalating from "manual" to "bypassPermissions".
     let opened2 = app.new_native_chat(provider, Some(project));
     let card2 = app.workspace.focused().unwrap();
     let target2 = chat_runtime(&app, card2).target;
@@ -1148,7 +1153,7 @@ async fn non_routed_send_preserves_project_claude_settings_when_remembered_mode_
     app.chat_runtime_mut(target2)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Do not escalate"));
-    let send_task2 = app.handle_chat_ui(Action::Submit(target2, PromptMode::Send));
+    let send_task2 = send_where_shown(&mut app, target2);
     for message in collect_messages(send_task2).await {
         if matches!(
             message,

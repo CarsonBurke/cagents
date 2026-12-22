@@ -733,7 +733,7 @@ fn account_route_notice_view_exposes_details_toggle_and_wraps_cleanly_narrow() {
             .unwrap(),
         account_label: "firstname.lastname+team@long-corporate-domain.example.com".into(),
         previous_label: Some("first@invalid".into()),
-        previous_blocked: false,
+        cause: super::RouteCause::Compared,
         reason: RoutingReason::Capacity {
             remaining_basis_points: 6000,
             committed_basis_points: 0,
@@ -742,6 +742,7 @@ fn account_route_notice_view_exposes_details_toggle_and_wraps_cleanly_narrow() {
             safe: true,
             reset_ms: None,
         },
+        moved: false,
         expanded: false,
     });
     let renderer = crate::app::tests::headless_renderer();
@@ -7330,6 +7331,7 @@ fn fixture_accounts() -> ChatAccounts<'static> {
         gauge: None,
         choosable: true,
         choices: Default::default(),
+        held: None,
     }
 }
 
@@ -7905,6 +7907,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 gauge: Some(&gauge),
                 choosable,
                 choices: Default::default(),
+                held: None,
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");

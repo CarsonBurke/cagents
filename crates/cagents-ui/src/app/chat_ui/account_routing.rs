@@ -412,7 +412,7 @@ impl Cagents {
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
         let account = self.default_account_for_directory(provider, &directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &directory);
+        let movable = self.project_leaves_account(provider, &directory);
         let remembered_mode = self
             .settings
             .chat_permission_mode(provider)
@@ -431,7 +431,7 @@ impl Cagents {
                 runtime.session.id,
                 runtime.session.launch.recipe.working_directory.clone(),
                 &account,
-                automatic,
+                movable,
             ) {
                 // A draft moved to another provider starts as a new one of
                 // that provider would.
@@ -1006,7 +1006,7 @@ impl Cagents {
             || runtime.choosing_attachments()
             || runtime.attachment_inserts.count() > 0
             || runtime.composer.text().trim().is_empty() && runtime.attachments.is_empty()
-            || !runtime.automatic_account_enabled()
+            || self.chat_holds_account(runtime)
             || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
             || resume_invocation(&runtime.composer.text()).is_some()
             || runtime.is_draft()
@@ -1037,6 +1037,10 @@ impl Cagents {
             &runtime.session.launch.recipe,
         )?;
         let current = self.known_account(&id)?;
+        // With nowhere to go the message is the provider's to answer.
+        if !self.another_account(&current) {
+            return None;
+        }
         (runtime.reported_account_limit() || self.routing_account_blocked(&current))
             .then_some((current, runtime))
     }
@@ -1045,7 +1049,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        if !runtime.automatic_account_enabled() || !runtime.reported_account_limit() {
+        if !runtime.reported_account_limit() || self.chat_holds_account(runtime) {
             return Task::none();
         }
         let launch = &runtime.session.launch;
@@ -1286,21 +1290,11 @@ impl Cagents {
         mode: PromptMode,
     ) -> Task<Message> {
         if generation.is_none() {
-            let notice = self.chat_runtime(target).and_then(|runtime| {
-                let current = self.chat_account(
-                    runtime.session.launch.provider,
-                    &runtime.session.launch.recipe,
-                );
-                (current.is_some() && current.as_ref() != Some(&account.id())).then(|| {
-                    self.build_account_route_notice(
-                        runtime.session.launch.provider,
-                        &runtime.session.launch.recipe,
-                        &account,
-                        crate::commands::RoutingReason::SelectedAccount,
-                        true,
-                    )
-                })
-            });
+            let notice = self.started_elsewhere_notice(
+                target,
+                &account.id(),
+                crate::commands::RoutingReason::SelectedAccount,
+            );
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.update_holds = held_for_update;
@@ -1322,23 +1316,26 @@ impl Cagents {
         if let Some(refusal) = account_switch_hold(&runtime.snapshot) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, refusal);
         }
+        let settings = SendSettings::shown(runtime);
         let send = AutomaticSend {
             revision,
             mode,
-            settings: SendSettings::shown(runtime),
+            settings,
             cancel: SwitchCancel::default(),
+            notice: self.moved_notice(target, &account.id()),
             cancelled: None,
         };
         self.change_chat_account(target.card, account.id(), generation, Some(send))
     }
 
     /// Starts a draft's conversation on the account the daemon chooses for
-    /// it by capacity, given every conversation it hosts and the launches
-    /// reserved on each account. The daemon reserves that account for the
-    /// conversation until it is hosted, so drafts sent together spread out
-    /// instead of all starting on the account that looked emptiest. Drafts
-    /// pinned to an account, on another device or with only one account to
-    /// choose from start as they are.
+    /// it: the reader's default unless it is out, or else by capacity, given
+    /// every conversation it hosts and the launches reserved on each
+    /// account. The daemon reserves that account for the conversation until
+    /// it is hosted, so drafts sent together spread out instead of all
+    /// starting on the account that looked emptiest. Drafts pinned to an
+    /// account, on another device or with only one account to choose from
+    /// start as they are.
     pub(super) fn route_chat_draft(&mut self, target: Target) -> Task<Message> {
         if self.chat_ui.capacity_routes.contains_key(&target) {
             return Task::none();
@@ -1450,7 +1447,6 @@ impl Cagents {
         // The skills a draft names were read from the account it shows, and
         // another account may not have them.
         if crate::chat::compose::names_skill(&text, &runtime.snapshot.skills)
-            || !runtime.automatic_account_enabled()
             || !self.routes_new_chats(provider)
             || draft_start_backend().is_some()
             || self.card_device(target.card) != crate::device::DeviceKey::Primary
@@ -1462,15 +1458,23 @@ impl Cagents {
         {
             return false;
         }
-        self.automatic_accounts_for_directory(provider, &launch.recipe.working_directory)
+        !self.chat_holds_account(runtime)
+    }
+
+    /// Whether `runtime`'s conversation stays on its account while that
+    /// account is out.
+    fn chat_holds_account(&self, runtime: &Runtime) -> bool {
+        let launch = &runtime.session.launch;
+        self.account_held_by(launch.provider, &launch.recipe)
+            .is_some()
     }
 
     /// Whether `target`'s draft may still start on `account` after off-thread
     /// permission checks settle. Daemon-routed drafts trust the daemon's
     /// routing choice (which may have refreshed a stale alternate the window
-    /// hasn't re-read yet) while automatic routing remains enabled and
-    /// `account` is still the same listed alternate (including home path) for
-    /// the same provider.
+    /// hasn't re-read yet) while nothing holds them to the account they show
+    /// and `account` is still the same listed alternate (including home path)
+    /// for the same provider.
     pub(super) fn can_start_routed_draft_on(&self, target: Target, account: &Account) -> bool {
         if self.draft_routes_through_daemon(target) {
             let Some(runtime) = self.chat_runtime(target) else {
@@ -1610,14 +1614,15 @@ impl Cagents {
                 (None, None)
             }
             CapacityRouteOutcome::Routed(routed) => {
+                let notice = self.started_elsewhere_notice(target, &routed.account, routed.reason);
                 if current.as_ref() == Some(&routed.account) {
-                    (None, None)
+                    (None, notice)
                 } else {
                     if !self.draft_routes_through_daemon(target) {
                         return self.decline_send(
                             target,
                             SendRefusal::AccountUnavailable,
-                            "Automatic account routing changed while choosing its account. Review it and send again.",
+                            "The account settings changed while choosing its account. Review them and send again.",
                         );
                     }
                     let Some(account) =
@@ -1629,20 +1634,6 @@ impl Cagents {
                             "The chosen account is no longer available. Review it and send again.",
                         );
                     };
-                    let notice = current.is_some().then(|| {
-                        let failover = current_blocked
-                            && matches!(
-                                routed.reason,
-                                crate::commands::RoutingReason::SelectedAccount
-                            );
-                        self.build_account_route_notice(
-                            route.launch.provider,
-                            &route.launch.recipe,
-                            &account,
-                            routed.reason,
-                            failover,
-                        )
-                    });
                     (Some(account), notice)
                 }
             }
@@ -1654,30 +1645,104 @@ impl Cagents {
         self.start_routed_draft(target, account, route.chat, notice)
     }
 
-    fn build_account_route_notice(
+    /// What to say of `target`'s draft starting on `account`, where its
+    /// reader would expect another: their default, or without one that can
+    /// be told from it, the account the draft showed.
+    pub(super) fn started_elsewhere_notice(
+        &self,
+        target: Target,
+        account: &AccountId,
+        reason: crate::commands::RoutingReason,
+    ) -> Option<AccountRouteNotice> {
+        let runtime = self.chat_runtime(target)?;
+        if self.chat_holds_account(runtime) {
+            return None;
+        }
+        let launch = &runtime.session.launch;
+        let expected = self
+            .reader_default(launch.provider)
+            .filter(|default| default != account)
+            .or_else(|| {
+                self.chat_account(launch.provider, &launch.recipe)
+                    .filter(|shown| shown != account)
+            })?;
+        let model = runtime.chosen_model();
+        let cause = self.account_route_cause(
+            launch.provider,
+            &expected,
+            account,
+            model.id,
+            model.reasoning,
+        );
+        Some(self.account_route_notice(launch.provider, &expected, account, cause, reason))
+    }
+
+    /// What to say of a draft that starts on the account it shows, `account`,
+    /// while its reader's default can't take it. Where nothing here says the
+    /// default can't, the draft said enough by showing the account.
+    pub(super) fn stand_in_notice(
+        &self,
+        target: Target,
+        account: &AccountId,
+    ) -> Option<AccountRouteNotice> {
+        self.started_elsewhere_notice(
+            target,
+            account,
+            crate::commands::RoutingReason::SelectedAccount,
+        )
+        .filter(|notice| {
+            matches!(
+                notice.cause,
+                RouteCause::Out { .. } | RouteCause::SignedOut | RouteCause::ModelOut { .. }
+            )
+        })
+    }
+
+    /// What to say once `target`'s conversation has moved to `account`,
+    /// because its own can't take the next message.
+    fn moved_notice(&self, target: Target, account: &AccountId) -> Option<AccountRouteNotice> {
+        let runtime = self.chat_runtime(target)?;
+        let launch = &runtime.session.launch;
+        let previous = self.chat_account(launch.provider, &launch.recipe)?;
+        let model = runtime.chosen_model();
+        // The conversation can report its limit before the account's usage
+        // is read again.
+        let cause = self
+            .account_out(&previous, model.id, model.reasoning)
+            .unwrap_or(RouteCause::Unavailable);
+        Some(AccountRouteNotice {
+            moved: true,
+            ..self.account_route_notice(
+                launch.provider,
+                &previous,
+                account,
+                cause,
+                crate::commands::RoutingReason::SelectedAccount,
+            )
+        })
+    }
+
+    fn account_route_notice(
         &self,
         provider: Provider,
-        previous_recipe: &LaunchRecipe,
-        account: &Account,
+        previous: &AccountId,
+        account: &AccountId,
+        cause: RouteCause,
         reason: crate::commands::RoutingReason,
-        previous_blocked: bool,
     ) -> AccountRouteNotice {
-        let account_id = account.id();
-        let account_label = self.account_label(&account_id).unwrap_or_else(|| {
+        let account_label = self.account_label(account).unwrap_or_else(|| {
             format!(
                 "another {} account",
                 crate::account::probe::cli_name(provider)
             )
         });
-        let previous_label = self
-            .chat_account_name(provider, previous_recipe)
-            .map(str::to_owned);
         AccountRouteNotice {
-            account_id,
+            cause,
+            account_id: account.clone(),
             account_label,
-            previous_label,
-            previous_blocked,
+            previous_label: self.account_label(previous),
             reason,
+            moved: false,
             expanded: false,
         }
     }
@@ -1762,7 +1827,7 @@ impl Cagents {
             TerminalId::new(),
             directory,
             &account,
-            false,
+            true,
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -1836,6 +1901,14 @@ impl Cagents {
                 format!("Couldn’t move this conversation to that account. {error}"),
             );
             return Task::none();
+        }
+        // A conversation from before cagents kept how firmly it holds to its
+        // account was free to move because it was on the default. It is no
+        // longer, so from here on it says so itself.
+        if submit.is_some()
+            && account::routing::Hold::recorded(&replacement.launch.recipe).is_none()
+        {
+            account::routing::Hold::Preferred.record(&mut replacement.launch.recipe);
         }
         if !chat::is_account_recovery(&source, &replacement) {
             self.say_in_chat(

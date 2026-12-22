@@ -3,7 +3,7 @@ use super::*;
 use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
-use crate::app::account_ui::ChatAccounts;
+use crate::app::account_ui::{ChatAccounts, HeldBy};
 use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
@@ -756,6 +756,8 @@ struct AutomaticSend {
     mode: PromptMode,
     settings: SendSettings,
     cancel: SwitchCancel,
+    /// What to say of the move once the conversation is on the other account.
+    notice: Option<AccountRouteNotice>,
     /// How far the switch had gone when the person cancelled the send.
     cancelled: Option<Cancelled>,
 }
@@ -843,16 +845,41 @@ const ALREADY_STARTED: &str = "This conversation has already started, so it can'
 const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
     "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
 
-/// Explains why a newly sent draft started on a different account than the
-/// draft showed under Automatic account routing.
+/// Explains why a conversation is on an account other than the one its reader
+/// would expect: their default, the one its draft showed, or the one it ran on
+/// until now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AccountRouteNotice {
     pub(super) account_id: AccountId,
     pub(super) account_label: String,
     pub(super) previous_label: Option<String>,
-    pub(super) previous_blocked: bool,
+    pub(super) cause: RouteCause,
     pub(super) reason: crate::commands::RoutingReason,
+    /// Whether the conversation was already under way and moved here, rather
+    /// than started here.
+    pub(super) moved: bool,
     pub(super) expanded: bool,
+}
+
+/// What took a conversation off the account expected of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RouteCause {
+    /// That account is out, until this time in Unix milliseconds where its
+    /// usage says so.
+    Out { until: Option<u64> },
+    /// That account needs a sign-in.
+    SignedOut,
+    /// The account has usage left, but none for the conversation's model until
+    /// this time in Unix milliseconds where its usage says so.
+    ModelOut { until: Option<u64> },
+    /// The account was left as unable to take the conversation, for a reason
+    /// this window's own readings don't show.
+    Unavailable,
+    /// The reader's default takes it. The draft opened while the default was
+    /// out, or before it was chosen.
+    Default,
+    /// Another account compared better.
+    Compared,
 }
 
 impl AccountRouteNotice {
@@ -896,6 +923,40 @@ impl AccountRouteNotice {
         }
     }
 
+    /// Why the conversation left the expected account, where that account is why,
+    /// as the start of a sentence. `exact` gives the time beside the day it
+    /// is back.
+    fn left_because(&self, calendar: &crate::ui_controls::Calendar, exact: bool) -> Option<String> {
+        let previous = self
+            .previous_label
+            .as_deref()
+            .unwrap_or("The other account");
+        let until = |until: Option<u64>| {
+            until
+                .and_then(crate::ui_controls::timestamp_ms)
+                .and_then(|at| {
+                    if exact {
+                        calendar.until_time(at)
+                    } else {
+                        calendar.until(at)
+                    }
+                })
+                .map_or_else(String::new, |until| format!(" until {until}"))
+        };
+        match self.cause {
+            RouteCause::Out { until: reset } => Some(format!("{previous} is out{}", until(reset))),
+            RouteCause::SignedOut => Some(format!("{previous} isn't signed in")),
+            RouteCause::ModelOut { until: reset } => Some(format!(
+                "{previous} has no usage left for this model{}",
+                until(reset)
+            )),
+            RouteCause::Unavailable => {
+                Some(format!("{previous} can't take this conversation right now"))
+            }
+            RouteCause::Default | RouteCause::Compared => None,
+        }
+    }
+
     pub(super) fn summary(&self) -> String {
         let calendar = crate::ui_controls::Calendar::now();
         self.summary_with(&calendar)
@@ -903,17 +964,12 @@ impl AccountRouteNotice {
 
     pub(super) fn summary_with(&self, calendar: &crate::ui_controls::Calendar) -> String {
         use crate::commands::RoutingReason;
-        if self.previous_blocked && !matches!(self.reason, RoutingReason::Capacity { .. }) {
-            return match self.previous_label.as_deref() {
-                Some(prev) => format!(
-                    "Started on {} — {prev} wasn't available",
-                    self.account_label
-                ),
-                None => format!(
-                    "Started on {} — the draft's account wasn't available",
-                    self.account_label
-                ),
-            };
+        if let Some(because) = self.left_because(calendar, false) {
+            let verb = if self.moved { "Continued" } else { "Started" };
+            return format!("{verb} on {}. {because}.", self.account_label);
+        }
+        if self.cause == RouteCause::Default {
+            return format!("Started on {}, your default account.", self.account_label);
         }
         match &self.reason {
             RoutingReason::Capacity {
@@ -972,22 +1028,24 @@ impl AccountRouteNotice {
         use crate::account::routing::{ScoredWindow, UsageGap};
         use crate::commands::RoutingReason;
 
-        let blocked_failover =
-            self.previous_blocked && !matches!(self.reason, RoutingReason::Capacity { .. });
-        let context = match self.previous_label.as_deref() {
-            Some(prev) if blocked_failover => format!(
-                "Draft showed {prev}, which wasn't available for a new chat. Automatic routing started this conversation on {}.",
+        let context = match (
+            self.left_because(calendar, true),
+            self.previous_label.as_deref(),
+        ) {
+            (Some(because), _) => format!(
+                "{because}, so this conversation {} on {}.",
+                if self.moved { "continued" } else { "started" },
                 self.account_label
             ),
-            Some(prev) => format!(
+            (None, Some(prev)) if self.cause == RouteCause::Default => format!(
+                "Draft showed {prev}. New conversations start on {} while it has usage.",
+                self.account_label
+            ),
+            (None, Some(prev)) => format!(
                 "Draft showed {prev}. Automatic routing started this conversation on {}.",
                 self.account_label
             ),
-            None if blocked_failover => format!(
-                "The draft's account wasn't available for a new chat, so automatic routing started this conversation on {}.",
-                self.account_label
-            ),
-            None => format!(
+            (None, None) => format!(
                 "Automatic routing started this conversation on {}.",
                 self.account_label
             ),
@@ -4262,7 +4320,7 @@ pub(super) struct Runtime {
     /// beside the draft until it is sent or the notice is dismissed.
     restored_waiting: Option<RestoredWaiting>,
     /// Dismissible note shown when a newly sent draft started on a different
-    /// account than the draft displayed under Automatic routing.
+    /// account than the draft displayed.
     account_route_notice: Option<AccountRouteNotice>,
     queue_draft_position: QueueDraftPosition,
     /// The provider queue a parked runtime last saved, by entry, as a parked

@@ -666,6 +666,15 @@ fn moving_between_an_unset_and_a_linked_home_is_an_account_recovery() {
     let on_linked = moved(&source, &linked);
     assert!(is_account_recovery(&source, &on_linked));
     assert!(is_account_recovery(&on_linked, &moved(&on_linked, &system)));
+    // A conversation from before cagents kept how firmly it holds to its
+    // account may keep that from now on. One that kept it cannot change it.
+    let mut kept = on_linked.clone();
+    crate::account::routing::Hold::Preferred.record(&mut kept.launch.recipe);
+    assert!(is_account_recovery(&source, &kept));
+    let mut changed = moved(&kept, &system);
+    assert!(is_account_recovery(&kept, &changed));
+    crate::account::routing::Hold::Pinned.record(&mut changed.launch.recipe);
+    assert!(!is_account_recovery(&kept, &changed));
     // Staying on the same home changes no account.
     assert!(!is_account_recovery(&source, &moved(&source, &system)));
 }

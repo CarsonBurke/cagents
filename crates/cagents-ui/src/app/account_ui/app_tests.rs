@@ -4887,6 +4887,42 @@ fn project_choice_routes_new_shells_and_chats_without_changing_other_projects() 
     );
 }
 
+/// New work leaves the reader's default while it is out, but never the
+/// account chosen for its project. Work saved for later keeps the account
+/// chosen for it either way.
+#[test]
+fn only_the_readers_default_is_left_while_it_is_out() {
+    let mut app = app_in_repo();
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Codex;
+    let [default, own, spare] = [120, 121, 122].map(|key| {
+        let id = app.account_ui.add_managed_fixture(provider, key);
+        app.account_ui.account(&id).unwrap().account.clone()
+    });
+    app.choose_accounts_for_test(|registry| {
+        registry.set_default(&default);
+        registry.set_project_default(Path::new("/repo"), &own);
+    });
+    for (account, used) in [(&default, 1.0), (&own, 1.0), (&spare, 0.1)] {
+        app.account_ui
+            .set_session_usage_fixture(&account.id(), Some(used));
+    }
+    let now = |app: &Cagents, directory: &str| {
+        app.default_account_for_directory(provider, Path::new(directory))
+    };
+    let later = |app: &Cagents, directory: &str| {
+        app.lasting_account_for_directory(provider, Path::new(directory))
+    };
+    assert_eq!(now(&app, "/other"), spare);
+    assert_eq!(later(&app, "/other"), default);
+    assert_eq!(now(&app, "/repo/subdir"), own);
+    assert_eq!(later(&app, "/repo/subdir"), own);
+
+    // With no default, what is saved is what cagents would choose now.
+    app.choose_accounts_for_test(|registry| registry.set_automatic(provider));
+    assert_eq!(later(&app, "/other"), now(&app, "/other"));
+}
+
 #[test]
 fn accounts_project_uses_the_selected_channel_when_its_workspace_path_is_stale() {
     let mut app = app_in_repo();
@@ -7080,7 +7116,6 @@ fn queued_check_now_starts_when_the_running_account_is_forgotten() {
         assert!(state.probe.pending_for_test().is_none());
 
         app.settings.show_status_bar = visible;
-        assert_eq!(app.accounts_surface_visible(), visible);
         registry.unregister(key).unwrap();
         if forgotten_here {
             drop(app.update(Message::AccountUi(Action::Removed {
@@ -7145,13 +7180,16 @@ fn forgetting_a_running_account_does_not_start_a_hidden_automatic_check() {
         Some(Trigger::Focus)
     );
 
+    // With a second account, usage decides where new work starts, so it is
+    // kept current whether or not it shows. A sole account decides nothing.
     app.settings.show_status_bar = false;
-    assert!(!app.accounts_surface_visible());
+    assert!(app.accounts_surface_visible());
     registry.unregister(key).unwrap();
     drop(app.update(Message::AccountUi(Action::Removed {
         id: running.clone(),
         result: Ok(Box::new((registry, None))),
     })));
+    assert!(!app.accounts_surface_visible());
 
     assert!(app.account_ui.account(&running).is_none());
     assert!(app.account_ui.pending_probe_for_test(&waiting).is_none());
@@ -9123,7 +9161,6 @@ fn a_blocked_queued_limit_does_not_starve_another_account_when_usage_views_are_c
             .registry
             .set_default(&Account::system(provider));
     }
-    assert!(!app.accounts_surface_visible());
     let now = now_ms();
     let state = app.account_ui.account_mut(&blocked).unwrap();
     state.schedule_for_test().start(Trigger::Limit, now);

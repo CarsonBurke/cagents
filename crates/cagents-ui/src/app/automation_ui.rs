@@ -141,7 +141,7 @@ impl Cagents {
                     defaults: crate::agent::Provider::ALL
                         .into_iter()
                         .map(|provider| {
-                            let account = self.default_account_for_directory(provider, directory);
+                            let account = self.lasting_account_for_directory(provider, directory);
                             (provider, account.id())
                         })
                         .collect(),

@@ -570,7 +570,7 @@ fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
 }
 
 #[test]
-fn automatic_defaults_use_a_fresh_signed_in_plan_and_explicit_defaults_pin() {
+fn new_work_leaves_an_account_that_is_signed_out_for_a_fresh_signed_in_plan() {
     let mut app = context_inspector_test_app(false);
     let system = Account::system(Provider::Codex);
     let managed = app.account_ui.add_managed_fixture(Provider::Codex, 101);
@@ -603,8 +603,9 @@ fn automatic_defaults_use_a_fresh_signed_in_plan_and_explicit_defaults_pin() {
         now,
     ));
     assert_eq!(app.default_account(Provider::Codex).id(), managed);
+    // The reader's default comes first, and is left just the same.
     app.account_ui.registry.set_default(&system);
-    assert_eq!(app.default_account(Provider::Codex), system);
+    assert_eq!(app.default_account(Provider::Codex).id(), managed);
     app.account_ui.registry.set_automatic(Provider::Codex);
     app.account_ui
         .account_mut(&managed)
@@ -617,9 +618,8 @@ fn automatic_defaults_use_a_fresh_signed_in_plan_and_explicit_defaults_pin() {
     assert_eq!(app.default_account(Provider::Codex), system);
 }
 
-/// The status bar reports the account new conversations use: in
-/// Automatic mode, the signed-in plan they switch to while the default
-/// is signed out; once an account is pinned, that one, whatever it says.
+/// The status bar reports the account new conversations use: the default,
+/// or while it is signed out, the signed-in plan they start on instead.
 #[test]
 fn the_status_bar_reports_the_account_new_work_uses() {
     let mut app = context_inspector_test_app(false);
@@ -657,7 +657,92 @@ fn the_status_bar_reports_the_account_new_work_uses() {
     ));
     assert_eq!(lead(&app), (managed.clone(), 1));
     app.account_ui.registry.set_default(&system);
+    assert_eq!(lead(&app), (managed.clone(), 1));
+    // Signed in again, the default leads again.
+    app.account_ui
+        .account_mut(&system.id())
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(account::codex::parse_rate_limits(
+        &serde_json::json!({"ordinaryUsageAllowed": true}),
+        now,
+    ));
     assert_eq!(lead(&app), (system.id(), 1));
+}
+
+/// What a new conversation's line says took it off the account its draft
+/// showed.
+#[test]
+fn a_draft_leaves_the_account_it_showed_for_a_reason_the_reader_can_check() {
+    use crate::app::chat_ui::RouteCause;
+
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Codex;
+    let system = Account::system(provider).id();
+    let first = app.account_ui.add_managed_fixture(provider, 104);
+    let other = app.account_ui.add_managed_fixture(provider, 105);
+    for id in [&system, &first, &other] {
+        app.account_ui.set_session_usage_fixture(id, Some(0.2));
+    }
+    let cause = |app: &Cagents, previous: &AccountId, account: &AccountId| {
+        app.account_route_cause(provider, previous, account, Some("gpt-spark"), None)
+    };
+    // While cagents chooses, one account compared better than another.
+    assert_eq!(cause(&app, &system, &other), RouteCause::Compared);
+
+    let default = app.account_ui.account(&first).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default));
+    // The daemon can know the default is out before this window does, and
+    // that it is out is then not for this window to say.
+    assert_eq!(cause(&app, &first, &other), RouteCause::Unavailable);
+    app.account_ui.set_session_usage_fixture(&first, Some(1.0));
+    let reset = app.account_ui.snapshot_for_test(&first).unwrap().windows[0].reset_ms();
+    assert!(reset.is_some());
+    assert_eq!(
+        cause(&app, &first, &other),
+        RouteCause::Out { until: reset }
+    );
+    app.account_ui
+        .account_mut(&first)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(UsageSnapshot::state(
+        UsageStatus::NeedsLogin,
+        "signed out",
+        app.account_ui.now_ms,
+    ));
+    assert_eq!(cause(&app, &first, &other), RouteCause::SignedOut);
+    let starts = app.starts_new_work(provider).unwrap();
+    for id in [&first, &starts.account] {
+        let (_, why) = starts.tag(id).unwrap();
+        assert!(why.contains("isn't signed in"), "{why}");
+    }
+    // One model's own allowance is spent, and the account is not.
+    app.account_ui.set_session_usage_fixture(&first, Some(0.4));
+    let snapshot = app
+        .account_ui
+        .account_mut(&first)
+        .unwrap()
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap();
+    let model = UsageWindow {
+        key: "spark:secondary".into(),
+        kind: account::WindowKind::Scoped,
+        used: 1.0,
+        ..snapshot.windows[0].clone()
+    };
+    let reset = model.reset_ms();
+    snapshot.windows.push(model);
+    assert_eq!(
+        cause(&app, &first, &other),
+        RouteCause::ModelOut { until: reset }
+    );
+    // A draft opened while the default was out, and sent once it is back.
+    app.account_ui.set_session_usage_fixture(&first, Some(0.0));
+    assert_eq!(cause(&app, &other, &first), RouteCause::Default);
 }
 
 #[test]

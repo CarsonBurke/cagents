@@ -2,7 +2,8 @@ use super::*;
 
 /// Account recovery changes only account selection. It never changes the
 /// provider, conversation, executable, working directory, or launch options.
-/// Runtime identities and daemon-allocated listener paths may be refreshed.
+/// Runtime identities and daemon-allocated listener paths may be refreshed,
+/// and a launch that recorded no account choice may start to record one.
 pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     if source.id == replacement.id
         || source.launch.session_id.is_none()
@@ -28,6 +29,12 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     candidate.reset_owned_codex_listener();
     let original = &mut original.launch.recipe;
     let candidate = &mut candidate.launch.recipe;
+    let marker = crate::account::routing::AUTOMATIC_MARKER;
+    if !original.environment.contains_key(marker) {
+        // Launched before the choice was kept. Its account alone told how
+        // firmly it held to that account, which the other account cannot.
+        candidate.environment.remove(marker);
+    }
     if source.launch.provider == Provider::Antigravity {
         use crate::agent::antigravity::{bind_home, selected_home};
 

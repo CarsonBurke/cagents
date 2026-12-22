@@ -76,14 +76,15 @@ impl Cagents {
     }
 
     /// The usage surfaces and the existing background policy for providers
-    /// that can switch accounts between turns. An Accounts pane behind
-    /// another tab is not one: it catches up when it comes back into view.
+    /// whose work can go on another account, which is chosen by what each has
+    /// left. An Accounts pane behind another tab is not one: it catches up
+    /// when it comes back into view.
     pub(super) fn accounts_surface_visible(&self) -> bool {
         self.settings.show_status_bar
             || self.accounts_pane_on_screen()
             || [Provider::Claude, Provider::Codex]
                 .into_iter()
-                .any(|provider| self.account_ui.registry.automatic(provider))
+                .any(|provider| self.account_ui.chooses_account(provider))
     }
 
     /// Whether the Accounts pane is open and on screen.
@@ -139,7 +140,7 @@ impl Cagents {
                             Some(CardRuntime::Accounts) => true,
                             Some(CardRuntime::Chat(runtime)) => {
                                 runtime.session.launch.provider == provider
-                                    && self.account_ui.registry.automatic(provider)
+                                    && self.account_ui.chooses_account(provider)
                             }
                             _ => false,
                         }
@@ -3968,12 +3969,7 @@ impl Cagents {
     /// leaves the choice to cagents: the provider has no default account and
     /// the pane's project chose none.
     pub(in crate::app) fn most_to_spare(&self, provider: Provider) -> Option<&forecast::NextUp> {
-        let registry = &self.account_ui.registry;
-        if !registry.automatic(provider)
-            || self.accounts_project().is_some_and(|(_, _, repository)| {
-                registry.project_choice(repository, provider).is_some()
-            })
-        {
+        if !self.account_ui.registry.automatic(provider) || self.project_decides(provider) {
             return None;
         }
         // The forecast is a tick old at most; an account archived or found
@@ -3988,23 +3984,31 @@ impl Cagents {
         })
     }
 
-    /// Which of `provider`'s accounts new work started from the pane's
-    /// project, or outside one, starts on, and whether the reader chose it
-    /// or cagents does. None where the project's own choice decides, which
-    /// the pane tags "This project".
-    pub(in crate::app) fn starts_new_work(&self, provider: Provider) -> Option<StartsNewWork> {
-        let registry = &self.account_ui.registry;
-        if registry.automatic(provider)
-            && self.accounts_project().is_some_and(|(_, _, repository)| {
-                registry.project_choice(repository, provider).is_some()
-            })
-        {
-            return None;
-        }
-        self.account_ui.starts_new_work(provider, now_ms())
+    /// Whether the pane's project chose an account of `provider` for its own
+    /// work, which then starts there whatever is chosen outside it.
+    pub(super) fn project_decides(&self, provider: Provider) -> bool {
+        self.accounts_project().is_some_and(|(_, _, repository)| {
+            self.account_ui
+                .registry
+                .project_choice(repository, provider)
+                .is_some()
+        })
     }
 
-    /// The account `provider` starts new work on outside a project.
+    /// Which of `provider`'s accounts new work started from the pane's
+    /// project, or outside one, starts on, and whether the reader chose it
+    /// or cagents does. Where the project's own choice decides, which the
+    /// pane tags "This project", only the reader's default is left to name.
+    pub(in crate::app) fn starts_new_work(&self, provider: Provider) -> Option<StartsNewWork> {
+        let starts = self.account_ui.starts_new_work(provider, now_ms())?;
+        if self.project_decides(provider) {
+            starts.default_only()
+        } else {
+            Some(starts)
+        }
+    }
+
+    /// The account `provider` starts new work on outside a project now.
     pub(in crate::app) fn default_account(&self, provider: Provider) -> Account {
         self.account_ui.new_work_account(provider, now_ms())
     }
@@ -4021,24 +4025,135 @@ impl Cagents {
                 .is_some()
     }
 
-    pub(in crate::app) fn automatic_accounts_for_directory(
+    /// Whether no account of `provider` was chosen for the project that
+    /// holds `directory`.
+    pub(in crate::app) fn project_leaves_account(
         &self,
         provider: Provider,
         directory: &Path,
     ) -> bool {
-        self.account_ui.registry.automatic(provider)
-            && self
-                .project_for_directory(directory)
-                .is_none_or(|(_, _, repository)| {
-                    self.account_ui
-                        .registry
-                        .project_choice(repository, provider)
-                        .is_none()
+        self.project_for_directory(directory)
+            .is_none_or(|(_, _, repository)| {
+                self.account_ui
+                    .registry
+                    .project_choice(repository, provider)
+                    .is_none()
+            })
+    }
+
+    /// Whose choice keeps a conversation launched as `recipe` on its account
+    /// while that account is out, or None where it goes on under another.
+    pub(in crate::app) fn account_held_by(
+        &self,
+        provider: Provider,
+        recipe: &LaunchRecipe,
+    ) -> Option<HeldBy> {
+        let registry = &self.account_ui.registry;
+        let account = self
+            .running_account(provider, recipe)
+            .and_then(|choice| self.account_ui.account(&choice.id))
+            .map(|state| &state.account);
+        let recorded = Hold::recorded(recipe);
+        // Every composer drawn asks, so its project is looked for only
+        // where some project has an account of its own.
+        if registry.projects_choose(provider)
+            && let Some((_, _, repository)) = self
+                .project_for_directory(&recipe.working_directory)
+                .filter(|(_, _, repository)| {
+                    registry.project_choice(repository, provider).is_some()
                 })
+        {
+            return Some(
+                if account.is_some_and(|account| registry.is_project_default(repository, account)) {
+                    HeldBy::Project
+                } else if recorded == Some(Hold::Pinned) {
+                    HeldBy::Conversation
+                } else {
+                    HeldBy::ProjectElsewhere
+                },
+            );
+        }
+        match registry.hold(None, provider, account, recorded) {
+            Hold::Preferred => None,
+            Hold::Pinned => Some(HeldBy::Conversation),
+        }
+    }
+
+    /// The account the reader set as `provider`'s default, or None where they
+    /// leave the choice to cagents.
+    pub(in crate::app) fn reader_default(&self, provider: Provider) -> Option<AccountId> {
+        self.account_ui.reader_default(provider)
+    }
+
+    /// Whether work on `current` has another listed account it could go to,
+    /// whatever that one has left.
+    pub(in crate::app) fn another_account(&self, current: &Account) -> bool {
+        self.account_ui.another_account(current)
+    }
+
+    /// Why a draft that would have started on `previous` starts on `account`.
+    /// The reader's default is left only while it can't take the draft, which
+    /// the daemon may have read before this window has.
+    pub(in crate::app) fn account_route_cause(
+        &self,
+        provider: Provider,
+        previous: &AccountId,
+        account: &AccountId,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> crate::app::chat_ui::RouteCause {
+        use crate::app::chat_ui::RouteCause;
+
+        let default = self.reader_default(provider);
+        if default.as_ref() == Some(account) {
+            return RouteCause::Default;
+        }
+        self.account_out(previous, model, reasoning_effort)
+            .unwrap_or(if default.as_ref() == Some(previous) {
+                RouteCause::Unavailable
+            } else {
+                RouteCause::Compared
+            })
+    }
+
+    /// Why `account` can't take work on `model` now, where this window's
+    /// readings say it can't.
+    pub(in crate::app) fn account_out(
+        &self,
+        account: &AccountId,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<crate::app::chat_ui::RouteCause> {
+        use crate::app::chat_ui::RouteCause;
+
+        let now = now_ms();
+        let account = self.account_ui.account(account)?;
+        if self.account_ui.signed_out(account, now) {
+            return Some(RouteCause::SignedOut);
+        }
+        let snapshot = account
+            .usage()
+            .snapshot
+            .as_ref()
+            .filter(|_| !account.probe.usage_superseded(now))?;
+        if self.account_ui.routing_blocked(&account.account, now) {
+            return Some(RouteCause::Out {
+                until: account::routing::back_at(snapshot, now),
+            });
+        }
+        account::routing::model_out(
+            account.account.provider,
+            snapshot,
+            now,
+            model,
+            reasoning_effort,
+        )
+        .map(|out| RouteCause::ModelOut { until: out.until })
     }
 
     /// Keep an account until the provider reports exhaustion. Alternatives
     /// need current successful quota evidence and a nonconflicting identity.
+    #[cfg(test)]
     pub(in crate::app) fn automatic_account(&self, current: &Account) -> Option<Account> {
         self.account_ui.automatic_alternate(current, now_ms())
     }
@@ -4076,19 +4191,12 @@ impl Cagents {
             .map(|state| state.account.clone())
     }
 
+    /// Changes which accounts are chosen, as a saved choice does.
     #[cfg(test)]
-    pub(in crate::app) fn set_provider_automatic_for_test(
-        &mut self,
-        provider: Provider,
-        automatic: bool,
-    ) {
-        if automatic {
-            self.account_ui.registry.set_automatic(provider);
-        } else {
-            self.account_ui
-                .registry
-                .set_default(&Account::system(provider));
-        }
+    pub(in crate::app) fn choose_accounts_for_test(&mut self, change: impl FnOnce(&mut Registry)) {
+        let mut registry = self.account_ui.registry.clone();
+        change(&mut registry);
+        self.account_ui.set_registry(registry);
     }
 
     /// While Send checks stale backups, prefer the first confirmed account in
@@ -4202,28 +4310,45 @@ impl Cagents {
             .and_then(|directory| self.project_for_directory(directory))
     }
 
+    /// The account `provider` starts new work in `directory` on now: its
+    /// project's own, whatever is left of it, or the one new work starts on
+    /// outside a project.
     pub(in crate::app) fn default_account_for_directory(
         &self,
         provider: Provider,
         directory: &Path,
     ) -> Account {
-        let Some((_, _, repository)) = self.project_for_directory(directory) else {
-            return self.default_account(provider);
-        };
-        let preferred = self.account_ui.registry.project_default_account(
+        self.project_account(provider, directory)
+            .unwrap_or_else(|| self.default_account(provider))
+    }
+
+    /// The account to save with work that will start in `directory` later:
+    /// the one chosen for it, by its project or as the reader's default, even
+    /// while it is out, or the one cagents would choose now.
+    pub(in crate::app) fn lasting_account_for_directory(
+        &self,
+        provider: Provider,
+        directory: &Path,
+    ) -> Account {
+        self.project_account(provider, directory)
+            .unwrap_or_else(|| {
+                if self.account_ui.registry.automatic(provider) {
+                    self.default_account(provider)
+                } else {
+                    self.account_ui.chosen_account(provider)
+                }
+            })
+    }
+
+    /// The account the project holding `directory` chose for `provider`.
+    fn project_account(&self, provider: Provider, directory: &Path) -> Option<Account> {
+        let (_, _, repository) = self.project_for_directory(directory)?;
+        let account = self.account_ui.registry.fixed_account(
             repository,
             provider,
             self.account_ui.homes.as_ref(),
-        );
-        let preferred = self
-            .account_ui
-            .account(&preferred.id())
-            .map_or(preferred.clone(), |state| state.account.clone());
-        if self.automatic_accounts_for_directory(provider, directory) {
-            self.automatic_account(&preferred).unwrap_or(preferred)
-        } else {
-            preferred
-        }
+        )?;
+        Some(self.known_account(&account.id()).unwrap_or(account))
     }
 
     /// The account named `id`, if it is still known.
@@ -4331,6 +4456,7 @@ impl Cagents {
                 accounts: &offered.accounts,
                 current: running,
             },
+            held: self.account_held_by(provider, recipe),
         })
     }
 

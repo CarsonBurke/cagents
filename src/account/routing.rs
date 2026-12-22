@@ -1018,12 +1018,15 @@ pub fn admission_block(
         {
             return Some(AdmissionBlock::ModelNotOffered);
         }
-        let pool = AntigravityPool::for_model(model)?;
-        return (pool.remaining(snapshot, now) == Some(0.0)).then(|| {
-            let windows = pool.windows(snapshot).into_iter().flatten();
-            AdmissionBlock::Exhausted {
-                reset_ms: resets_after_exhaustion(windows, now),
-            }
+        return model_out(
+            account.provider,
+            snapshot,
+            now,
+            Some(model),
+            reasoning_effort,
+        )
+        .map(|out| AdmissionBlock::Exhausted {
+            reset_ms: out.until,
         });
     }
     exhausted(snapshot, now).then(|| AdmissionBlock::Exhausted {
@@ -1048,20 +1051,61 @@ pub fn refuses(
     ) {
         return true;
     }
+    // The check above reads the pool an Antigravity model draws on.
+    account.provider != Provider::Antigravity
+        && model_out(
+            account.provider,
+            &reading.entry.snapshot,
+            now,
+            model,
+            reasoning_effort,
+        )
+        .is_some()
+}
+
+/// A model's own allowance on an account that is spent, whatever else the
+/// account has left.
+#[cfg(any(feature = "ui", feature = "host"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelOut {
+    /// When it resets, in Unix milliseconds, where the usage says so.
+    pub until: Option<u64>,
+}
+
+/// Whether `snapshot`, of an account of `provider`, says the allowance
+/// `model` has of its own is spent now.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn model_out(
+    provider: Provider,
+    snapshot: &UsageSnapshot,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<ModelOut> {
+    if provider == Provider::Antigravity {
+        let pool = AntigravityPool::for_model(model?)?;
+        return (pool.remaining(snapshot, now) == Some(0.0)).then(|| ModelOut {
+            until: resets_after_exhaustion(pool.windows(snapshot).into_iter().flatten(), now),
+        });
+    }
     let variant = CommandVariant {
-        provider: account.provider,
+        provider,
         model,
         effort: reasoning_effort,
     };
-    let snapshot = &reading.entry.snapshot;
-    // The check above reads the pool an Antigravity model draws on.
-    account.provider != Provider::Antigravity
-        && snapshot.windows.iter().any(|window| {
+    let spent: Vec<_> = snapshot
+        .windows
+        .iter()
+        .filter(|window| {
             window.used >= 1.0
-                && model_scope(account.provider, window).is_some()
+                && model_scope(provider, window).is_some()
                 && command_window_kind(&variant, None, window).is_some()
                 && window_is_current(snapshot, window, now)
         })
+        .collect();
+    (!spent.is_empty()).then(|| ModelOut {
+        until: resets_after_exhaustion(spent.into_iter(), now),
+    })
 }
 
 /// When a spent account can take work again, where its usage says so.

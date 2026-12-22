@@ -803,6 +803,12 @@ impl Cagents {
             .selected_model
             .clone()
             .map(|model| (model, runtime.snapshot.reasoning.clone()));
+        let started_on = match &verify_route {
+            Some((_, account)) => Some(account.id()),
+            None => self.chat_account(provider, &candidate.launch.recipe),
+        };
+        let route_notice =
+            route_notice.or_else(|| self.stand_in_notice(target, started_on.as_ref()?));
         let attempt = uuid::Uuid::new_v4();
         let pending = DraftStartCheckpoint {
             target,

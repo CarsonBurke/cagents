@@ -655,6 +655,13 @@ impl Cagents {
                 let disconnect_task = disconnect.map_or_else(Task::none, |error| {
                     self.handle_chat_ui_inner(Action::Wake(target, Wake::Disconnected(error)))
                 });
+                if let Some(notice) = automatic_submit
+                    .as_ref()
+                    .and_then(|send| send.notice.clone())
+                    && let Some(runtime) = self.chat_runtime_mut(target)
+                {
+                    runtime.account_route_notice = Some(notice);
+                }
                 if cancelled.is_some() {
                     // The switch went ahead before the person's
                     // cancel reached it. The conversation stays on

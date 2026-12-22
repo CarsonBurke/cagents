@@ -1528,7 +1528,7 @@ impl Runtime {
     }
 
     /// Explains why a newly sent draft started on a different account than the
-    /// draft showed under Automatic routing, with on-demand details and dismiss.
+    /// draft showed, with on-demand details and dismiss.
     pub(super) fn account_route_notice_view(&self) -> Option<Element<'_, Message>> {
         if self.is_draft() {
             return None;

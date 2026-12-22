@@ -6594,7 +6594,11 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
     let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     let card = draft_chat(&mut app);
     let target = chat_runtime(&app, card).target;
-    assert!(chat_runtime(&app, card).automatic_account_enabled());
+    assert_eq!(
+        account::routing::Hold::recorded(&chat_runtime(&app, card).session.launch.recipe),
+        Some(account::routing::Hold::Preferred),
+        "nobody picked the account a new draft shows"
+    );
     let routed = |account: &AccountId| {
         CapacityRouteOutcome::Routed(ChatAccountRouteReply {
             account: account.clone(),
@@ -6700,29 +6704,28 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
     let hour = 3_600_000u64;
     let day = 24 * hour;
 
-    let make = |reason: RoutingReason, previous_blocked: bool| AccountRouteNotice {
+    let make = |reason: RoutingReason, cause: RouteCause| AccountRouteNotice {
         account_id: "codex/00000000-0000-4000-8000-000000000002"
             .parse()
             .unwrap(),
         account_label: "second@invalid".into(),
         previous_label: Some("first@invalid".into()),
-        previous_blocked,
+        cause,
         reason,
+        moved: false,
         expanded: false,
     };
+    let compared = |reason| make(reason, RouteCause::Compared);
 
     // Safe capacity routing resetting tomorrow.
-    let safe_tomorrow = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 6000,
-            committed_basis_points: 0,
-            risk_basis_points: 100,
-            risk_window: ScoredWindow::Weekly,
-            safe: true,
-            reset_ms: Some(now_ms + day + 2 * hour),
-        },
-        false,
-    );
+    let safe_tomorrow = compared(RoutingReason::Capacity {
+        remaining_basis_points: 6000,
+        committed_basis_points: 0,
+        risk_basis_points: 100,
+        risk_window: ScoredWindow::Weekly,
+        safe: true,
+        reset_ms: Some(now_ms + day + 2 * hour),
+    });
     assert_eq!(
         safe_tomorrow.summary_with(&calendar),
         "Started on second@invalid — more of its allowance resets tomorrow"
@@ -6734,17 +6737,14 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
     assert!(details.contains("expire unused"));
 
     // Safe capacity routing resetting later today with committed work.
-    let safe_today = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 4500,
-            committed_basis_points: 1200,
-            risk_basis_points: 200,
-            risk_window: ScoredWindow::Weekly,
-            safe: true,
-            reset_ms: Some(now_ms + 4 * hour),
-        },
-        false,
-    );
+    let safe_today = compared(RoutingReason::Capacity {
+        remaining_basis_points: 4500,
+        committed_basis_points: 1200,
+        risk_basis_points: 200,
+        risk_window: ScoredWindow::Weekly,
+        safe: true,
+        reset_ms: Some(now_ms + 4 * hour),
+    });
     assert_eq!(
         safe_today.summary_with(&calendar),
         "Started on second@invalid — more of its allowance resets today"
@@ -6756,17 +6756,14 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
     );
 
     // Unsafe/tight capacity routing names risk and window allowance in details.
-    let tight = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 1500,
-            committed_basis_points: 300,
-            risk_basis_points: 4500,
-            risk_window: ScoredWindow::Session,
-            safe: false,
-            reset_ms: Some(now_ms + 3 * day),
-        },
-        false,
-    );
+    let tight = compared(RoutingReason::Capacity {
+        remaining_basis_points: 1500,
+        committed_basis_points: 300,
+        risk_basis_points: 4500,
+        risk_window: ScoredWindow::Session,
+        safe: false,
+        reset_ms: Some(now_ms + 3 * day),
+    });
     assert_eq!(
         tight.summary_with(&calendar),
         "Started on second@invalid — least likely to stall ongoing work"
@@ -6777,17 +6774,14 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
 
     // Safe capacity routing resetting within 5 minutes must not produce
     // "on now" or "just now" from clock-skew clamping.
-    let safe_soon_today = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 5000,
-            committed_basis_points: 0,
-            risk_basis_points: 100,
-            risk_window: ScoredWindow::Session,
-            safe: true,
-            reset_ms: Some(now_ms + 120_000),
-        },
-        false,
-    );
+    let safe_soon_today = compared(RoutingReason::Capacity {
+        remaining_basis_points: 5000,
+        committed_basis_points: 0,
+        risk_basis_points: 100,
+        risk_window: ScoredWindow::Session,
+        safe: true,
+        reset_ms: Some(now_ms + 120_000),
+    });
     assert_eq!(
         safe_soon_today.summary_with(&calendar),
         "Started on second@invalid — more of its allowance resets today"
@@ -6798,16 +6792,99 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
             .contains("resets today at 12:02")
     );
 
-    // Blocked previous account failover names the unavailable draft account.
-    let blocked = make(RoutingReason::SelectedAccount, true);
+    // An account that is out says until when, as far as its usage does. Why
+    // the other one was chosen is still in the details.
+    let spare = RoutingReason::Capacity {
+        remaining_basis_points: 6000,
+        committed_basis_points: 0,
+        risk_basis_points: 100,
+        risk_window: ScoredWindow::Weekly,
+        safe: true,
+        reset_ms: Some(now_ms + day + 2 * hour),
+    };
+    let out = |until| make(spare.clone(), RouteCause::Out { until });
+    for (until, summary, detail) in [
+        (
+            Some(now_ms + 2 * hour),
+            "first@invalid is out until 14:00.",
+            "first@invalid is out until 14:00, so",
+        ),
+        (
+            Some(now_ms + day),
+            "first@invalid is out until tomorrow.",
+            "first@invalid is out until tomorrow at 12:00, so",
+        ),
+        (
+            Some(now_ms + 3 * day),
+            "first@invalid is out until Saturday.",
+            "first@invalid is out until Saturday at 12:00, so",
+        ),
+        // Unknown, or already past by the time it is read.
+        (None, "first@invalid is out.", "first@invalid is out, so"),
+        (
+            Some(now_ms),
+            "first@invalid is out.",
+            "first@invalid is out, so",
+        ),
+    ] {
+        let notice = out(until);
+        assert_eq!(
+            notice.summary_with(&calendar),
+            format!("Started on second@invalid. {summary}")
+        );
+        let details = notice.details_with(&calendar);
+        assert!(
+            details.starts_with(&format!(
+                "{detail} this conversation started on second@invalid. 60% of its allowance left"
+            )),
+            "{details}"
+        );
+    }
+    let signed_out = make(RoutingReason::SelectedAccount, RouteCause::SignedOut);
     assert_eq!(
-        blocked.summary_with(&calendar),
-        "Started on second@invalid — first@invalid wasn't available"
+        signed_out.summary_with(&calendar),
+        "Started on second@invalid. first@invalid isn't signed in."
+    );
+    let default = make(RoutingReason::SelectedAccount, RouteCause::Default);
+    assert_eq!(
+        default.summary_with(&calendar),
+        "Started on second@invalid, your default account."
+    );
+    assert_eq!(
+        default.details_with(&calendar),
+        "Draft showed first@invalid. New conversations start on second@invalid while it has usage."
+    );
+    let mut moved = out(Some(now_ms + 3 * day));
+    moved.moved = true;
+    assert_eq!(
+        moved.summary_with(&calendar),
+        "Continued on second@invalid. first@invalid is out until Saturday."
     );
     assert!(
-        blocked
+        moved
             .details_with(&calendar)
-            .contains("wasn't available for a new chat")
+            .contains("so this conversation continued on second@invalid.")
+    );
+    let model_out = make(
+        RoutingReason::SelectedAccount,
+        RouteCause::ModelOut {
+            until: Some(now_ms + 3 * day),
+        },
+    );
+    assert_eq!(
+        model_out.summary_with(&calendar),
+        "Started on second@invalid. first@invalid has no usage left for this model until Saturday."
+    );
+    let unavailable = make(RoutingReason::SelectedAccount, RouteCause::Unavailable);
+    assert_eq!(
+        unavailable.summary_with(&calendar),
+        "Started on second@invalid. first@invalid can't take this conversation right now."
+    );
+    let mut unnamed = out(None);
+    unnamed.previous_label = None;
+    assert_eq!(
+        unnamed.summary_with(&calendar),
+        "Started on second@invalid. The other account is out."
     );
 
     // Defensive variants (PaceSurplus, MissingUsage, SelectedAccount, UserOverride)
@@ -6816,42 +6893,37 @@ fn account_route_notice_formats_every_reason_in_user_terms() {
         safe_tomorrow,
         safe_today,
         tight,
-        blocked,
-        make(
-            RoutingReason::Capacity {
-                remaining_basis_points: 8000,
-                committed_basis_points: 0,
-                risk_basis_points: 0,
-                risk_window: ScoredWindow::Other,
-                safe: true,
-                reset_ms: None,
-            },
-            false,
-        ),
-        make(
-            RoutingReason::PaceSurplus {
-                remaining_basis_points: 7000,
-                window_remaining_basis_points: 5000,
-                in_flight_debit_basis_points: 0,
-                reset_ms: Some(now_ms + day),
-            },
-            false,
-        ),
-        make(
-            RoutingReason::MissingUsage {
-                gap: UsageGap::Stale,
-            },
-            false,
-        ),
-        make(RoutingReason::SelectedAccount, false),
-        make(RoutingReason::UserOverride, false),
+        out(Some(now_ms + day)),
+        signed_out,
+        model_out,
+        unavailable,
+        default,
+        compared(RoutingReason::Capacity {
+            remaining_basis_points: 8000,
+            committed_basis_points: 0,
+            risk_basis_points: 0,
+            risk_window: ScoredWindow::Other,
+            safe: true,
+            reset_ms: None,
+        }),
+        compared(RoutingReason::PaceSurplus {
+            remaining_basis_points: 7000,
+            window_remaining_basis_points: 5000,
+            in_flight_debit_basis_points: 0,
+            reset_ms: Some(now_ms + day),
+        }),
+        compared(RoutingReason::MissingUsage {
+            gap: UsageGap::Stale,
+        }),
+        compared(RoutingReason::SelectedAccount),
+        compared(RoutingReason::UserOverride),
     ] {
         let combined = format!(
             "{} {}",
             notice.summary_with(&calendar),
             notice.details_with(&calendar)
         );
-        assert!(combined.starts_with("Started on second@invalid — "));
+        assert!(combined.starts_with("Started on second@invalid"));
         for jargon in ["RoutingReason", "basis_points", "ScoredWindow", "AccountId"] {
             assert!(
                 !combined.contains(jargon),
@@ -6904,6 +6976,45 @@ fn routed_draft_installs_toggles_dismisses_and_clears_routing_notice() {
         }),
     );
     assert!(app.chat_ui.draft_checkpoints[&card].route_notice.is_none());
+
+    // Unless the reader has a default that it isn't: the draft opened while
+    // that was out, and already showed the account it starts on.
+    let shown = draft_chat(&mut app);
+    let shown_target = chat_runtime(&app, shown).target;
+    let default = app.known_account(&alternate).unwrap();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default));
+    report_codex_quota(&mut app, &alternate, false);
+    send_and_route(
+        &mut app,
+        shown_target,
+        CapacityRouteOutcome::Routed(ChatAccountRouteReply {
+            account: initial_account.clone(),
+            reason: RoutingReason::SelectedAccount,
+        }),
+    );
+    let notice = app.chat_ui.draft_checkpoints[&shown]
+        .route_notice
+        .as_ref()
+        .expect("the default was passed over");
+    assert_eq!(notice.account_id, initial_account);
+    assert_eq!(notice.cause, RouteCause::Out { until: None });
+    // As it is when the daemon could not choose, and the draft just starts.
+    let shown = draft_chat(&mut app);
+    let shown_target = chat_runtime(&app, shown).target;
+    let mut session = chat_runtime(&app, shown).session.clone();
+    let system = app.known_account(&initial_account).unwrap();
+    bind_chat_account(&mut session.launch.recipe, &system).unwrap();
+    app.chat_runtime_mut(shown_target).unwrap().session = session.clone();
+    app.replace_chat_conversation(shown, session);
+    send_and_route(&mut app, shown_target, CapacityRouteOutcome::Fallback);
+    assert!(
+        app.chat_ui.draft_checkpoints[&shown]
+            .route_notice
+            .as_ref()
+            .is_some_and(|notice| matches!(notice.cause, RouteCause::Out { .. }))
+    );
+    report_codex_quota(&mut app, &alternate, true);
+    app.choose_accounts_for_test(|registry| registry.set_automatic(Provider::Codex));
 
     // Routing to a DIFFERENT account with Capacity attaches the notice to the
     // checkpoint, installs it when checkpointed, toggles details, dismisses,
@@ -6967,8 +7078,9 @@ fn routed_draft_installs_toggles_dismisses_and_clears_routing_notice() {
         account_id: alternate,
         account_label: "second@invalid".into(),
         previous_label: Some("first@invalid".into()),
-        previous_blocked: false,
+        cause: RouteCause::Compared,
         reason,
+        moved: false,
         expanded: false,
     });
     drop(app.handle_chat_ui(Action::DismissRoutingNotice(target2)));
@@ -7153,8 +7265,22 @@ fn route_draft_reply(account: &AccountId) -> CapacityRouteOutcome {
     })
 }
 
+/// Lists a project whose folder is [`FIXTURE_DIRECTORY`].
+fn add_fixture_project(app: &mut Cagents) {
+    app.sidebar_model
+        .projects
+        .push(crate::sidebar::SidebarProject::new(
+            crate::model::ProjectId::new(),
+            crate::repository::RepositoryId::new(),
+            "project".into(),
+            FIXTURE_DIRECTORY.into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+}
+
 /// Refused / unavailable daemon routes never launch on an exhausted account,
-/// disabling Automatic during routing refuses instead of silently falling back,
+/// an account chosen for the project during routing refuses the other one,
 /// and relinking an account's home during permission verification is rejected.
 #[test]
 fn daemon_draft_routing_refuses_blocked_fallbacks_and_mid_flight_account_changes() {
@@ -7205,23 +7331,31 @@ fn daemon_draft_routing_refuses_blocked_fallbacks_and_mid_flight_account_changes
     drop(app.handle_chat_ui(Action::CancelAutomaticSend(card)));
     assert!(cancel.is_cancelled());
 
-    // 4. Turning Automatic off while the daemon chooses refuses switching to
-    // the alternate instead of silently falling back to the blocked account.
+    // 4. An account chosen for the draft's project while the daemon chooses
+    // refuses the other one instead of silently starting there, or on the
+    // blocked account.
+    add_fixture_project(&mut app);
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
-    app.set_provider_automatic_for_test(Provider::Codex, false);
+    let project = Path::new(FIXTURE_DIRECTORY);
+    app.choose_accounts_for_test(|registry| {
+        registry.set_project_default(project, &Account::system(Provider::Codex))
+    });
     drop(app.handle_chat_ui(Action::CapacityRouted(
         target,
         receipt,
         route_draft_reply(&alternate),
     )));
     assert!(!app.chat_start_pending(card));
-    assert!(
-        chat_runtime(&app, card)
-            .composer_note()
-            .is_some_and(|note| note.contains("Automatic account routing changed"))
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            "The account settings changed while choosing its account. Review them and send again."
+        )
     );
-    app.set_provider_automatic_for_test(Provider::Codex, true);
+    app.choose_accounts_for_test(|registry| {
+        registry.clear_project_default(project, Provider::Codex)
+    });
 
     // 5. `can_start_routed_draft_on` checks full Account equality (including
     // home path), rejecting a stale Account if the home was relinked.
@@ -8222,6 +8356,127 @@ fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
     (card, target)
 }
 
+/// A conversation's next message takes it to another account while its own is
+/// out, unless someone picked that account for it or for its project. The
+/// composer says which.
+#[test]
+fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
+    use account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target) = limited_automatic_chat(&mut app, "Carry on");
+    add_fixture_project(&mut app);
+    let system = Account::system(Provider::Codex);
+    let state = |app: &Cagents| {
+        let launch = &app.chat_runtime(target).unwrap().session.launch;
+        (
+            app.automatic_chat_account(target, PromptMode::Send)
+                .is_some(),
+            app.chat_accounts(launch.provider, &launch.recipe)
+                .expect("two accounts to choose from")
+                .held,
+        )
+    };
+    let record = |app: &mut Cagents, hold: Option<Hold>| {
+        let recipe = &mut app.chat_runtime_mut(target).unwrap().session.launch.recipe;
+        recipe
+            .environment
+            .remove(account::routing::AUTOMATIC_MARKER);
+        if let Some(hold) = hold {
+            hold.record(recipe);
+        }
+    };
+    let moves = (true, None);
+    let picked = (false, Some(HeldBy::Conversation));
+    assert_eq!(state(&app), moves);
+    record(&mut app, Some(Hold::Pinned));
+    assert_eq!(state(&app), picked);
+    // Conversations older than the record of who chose their account count
+    // as picked, unless they are on the reader's default.
+    record(&mut app, None);
+    assert_eq!(state(&app), picked);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+    assert_eq!(state(&app), moves);
+
+    // A project's own account holds its conversations, whoever chose theirs.
+    // That choice is read anew each time, so its new ones don't record it.
+    let project = Path::new(FIXTURE_DIRECTORY);
+    let new_draft = |app: &Cagents| {
+        let draft = app.new_draft_session(Provider::Codex, project.into());
+        Hold::recorded(&draft.unwrap().launch.recipe)
+    };
+    record(&mut app, Some(Hold::Preferred));
+    assert_eq!(new_draft(&app), Some(Hold::Preferred));
+    app.choose_accounts_for_test(|registry| registry.set_project_default(project, &system));
+    assert_eq!(state(&app), (false, Some(HeldBy::Project)));
+    assert_eq!(new_draft(&app), None);
+    // It keeps cagents from moving one on another account too, whose account
+    // is then not the project's.
+    let other = app
+        .automation_account_choices()
+        .into_iter()
+        .find(|choice| choice.provider == Provider::Codex && choice.id != system.id())
+        .and_then(|choice| app.known_account(&choice.id))
+        .expect("the other account");
+    app.choose_accounts_for_test(|registry| registry.set_project_default(project, &other));
+    assert_eq!(state(&app), (false, Some(HeldBy::ProjectElsewhere)));
+    record(&mut app, Some(Hold::Pinned));
+    assert_eq!(state(&app), picked);
+    record(&mut app, Some(Hold::Preferred));
+    app.choose_accounts_for_test(|registry| {
+        registry.clear_project_default(project, Provider::Codex)
+    });
+    assert_eq!(state(&app), moves);
+}
+
+/// A conversation from before cagents recorded who chose its account could
+/// move because it was on the default. After it has, it is not, and must not
+/// read as one whose account somebody picked.
+#[test]
+fn an_older_conversation_that_moved_off_the_default_can_move_again() {
+    use account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Carry on");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .session
+        .launch
+        .recipe
+        .environment
+        .remove(account::routing::AUTOMATIC_MARKER);
+    let session = chat_runtime(&app, card).session.clone();
+    app.replace_chat_conversation(card, session);
+    let system = Account::system(Provider::Codex);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let attempt = app.chat_ui.attempt(card).expect("the conversation moves");
+    assert_eq!(
+        Hold::recorded(&attempt.session.launch.recipe),
+        Some(Hold::Preferred)
+    );
+}
+
+/// With no other account to go to, a message goes to the provider, whose own
+/// answer says what is wrong.
+#[test]
+fn a_sole_account_that_is_out_still_sends() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let system = Account::system(Provider::Codex);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    report_codex_quota(&mut app, &system.id(), false);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    account::routing::Hold::Preferred.record(&mut runtime.session.launch.recipe);
+    runtime.replace_draft(text_editor::Content::with_text("Hello"));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert_eq!(runtime.composer.text().trim(), "");
+}
+
 #[test]
 fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -8817,6 +9072,14 @@ fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_setti
                 .composer_note()
                 .is_some_and(|note| note.starts_with(notice))
         );
+        // The conversation has moved, whatever becomes of the message.
+        let moved = runtime
+            .account_route_notice
+            .as_ref()
+            .expect("the move is said in the conversation")
+            .summary();
+        assert!(moved.starts_with("Continued on "), "{moved}");
+        assert!(moved.ends_with(" is out."), "{moved}");
     }
 }
 
