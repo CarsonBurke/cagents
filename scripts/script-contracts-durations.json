@@ -129,6 +129,7 @@
   "GitHub request telemetry": 7,
   "GitHub request coordination": 12,
   "pull request landing": 47,
+  "scripts Rust uses": 1,
   "Rust lanes in CI": 1,
   "merge train": 6,
   "main test sentinel reads": 1,

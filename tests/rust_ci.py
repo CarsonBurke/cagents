@@ -32,6 +32,9 @@ class Planning(unittest.TestCase):
                 "Cargo.toml": '[package]\nname = "cagents"\n[workspace]\nmembers = ["crates/*"]\n',
                 "src/lib.rs": "", "docs/guide.md": "", ".github/workflows/rust.yml": "",
                 "crates/cagents-cli/Cargo.toml": '[package]\nname = "cagents-cli"\n', "crates/cagents-cli/src/lib.rs": "",
+                "crates/cagents-cli/tests/install.rs": 'root.join("scripts/install-ceditor")\n',
+                **{f"scripts/{name}": "" for name in ("cargo-lane", "install-ceditor", "release", "rust-ci",
+                                                      "script_reads.py")},
                 "crates/cagents-ui/Cargo.toml": '[package]\nname = "cagents-ui"\n', "crates/cagents-ui/src/lib.rs": "",
                 "crates/ceditor/Cargo.toml": '[package]\nname = "ceditor"\n[dependencies]\ncagents = "0"\n',
                 "crates/ceditor/src/lib.rs": "", "Cargo.lock": "version = 4\n"}.items():
@@ -71,9 +74,25 @@ class Planning(unittest.TestCase):
         self.assertEqual(self.lanes("docs/guide.md"), [])
         self.assertEqual(self.lanes("crates/cagents-ui/src/lib.rs"), [])
 
-    def test_a_change_to_the_workflow_runs_every_lane(self):
-        self.assertEqual(self.lanes(".github/workflows/rust.yml"), list(ci.LANES))
-        self.assertTrue(all((ROOT / path).is_file() for path in ci.OWN_FILES))
+    def test_a_change_to_how_the_lanes_run_runs_them_all(self):
+        for path in (".github/workflows/rust.yml", "scripts/rust-ci", "scripts/script_reads.py", "scripts/cargo-lane"):
+            with self.subTest(path=path):
+                self.assertEqual(self.lanes(path), list(ci.LANES))
+
+    def test_a_script_runs_only_the_lanes_of_the_rust_that_uses_it(self):
+        self.assertEqual(self.lanes("scripts/release"), [])
+        self.assertEqual(self.lanes("scripts/install-ceditor"), ["cli"])
+
+    def test_only_scripts_the_lane_is_known_to_use_stay_in_its_checkout(self):
+        self.assertEqual(ci.hide_scripts(self.repo, "editor"), ["scripts/install-ceditor", "scripts/release"])
+        self.git("sparse-checkout", "disable")
+        self.assertEqual(ci.hide_scripts(self.repo, "cli"), ["scripts/release"])
+        self.assertEqual({path.name for path in (self.repo / "scripts").iterdir()},
+                         {"cargo-lane", "install-ceditor", "rust-ci", "script_reads.py"})
+        self.assertTrue((self.repo / "src/lib.rs").is_file())
+        # The workflow ends by checking that the source did not change.
+        self.git("diff", "--exit-code")
+        self.git("diff", "--cached", "--exit-code")
 
     def dispatch(self, lanes="cli,editor", sha=SHA, ref="refs/heads/merge-train/1", at=SHA):
         return self.needed("workflow_dispatch", lanes, sha, GITHUB_REF=ref, GITHUB_SHA=at)
@@ -276,6 +295,20 @@ class Verdicts(unittest.TestCase):
                              ["-p cagents-os --lib", "-p cagents --lib", "-p cagents-cli --test cli_contracts"])
             self.assertIn("harness `-p cagents-os --lib`", ci.summary(found))
 
+    def test_a_failed_lane_says_which_script_it_lacked(self):
+        def missed(tests, line):
+            (self.out / "hidden-scripts").write_text("scripts/release\nscripts/helper.py\n")
+            return self.verdict(0, tests, test_log=line + "\n")
+
+        for line, script in (("sh: 1: /home/x/scripts/release: not found", "scripts/release"),
+                             ("ModuleNotFoundError: No module named 'helper'", "scripts/helper.py")):
+            with self.subTest(line=line):
+                found = missed(101, line)
+                self.assertEqual(found["hidden_scripts"], [script])
+                self.assertIn(f"the log names `{script}`", ci.summary(found))
+        self.assertEqual(missed(101, "scripts/release-metadata: failed")["hidden_scripts"], [])
+        self.assertEqual(missed(0, "ran scripts/release")["hidden_scripts"], [])
+
     def test_a_lane_only_warnings_fail_says_so(self):
         self.assertIn("from the workspace's crates\"", (ROOT / "scripts/cargo-lane").read_text())
         # Whether or not the warning is one whose place can be read.
@@ -321,6 +354,13 @@ class Workflow(unittest.TestCase):
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n"
                       f"        lane: [{', '.join(ci.LANES)}]\n    steps:\n", WORKFLOW)
         self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
+
+    def test_the_scripts_a_lane_does_not_use_are_gone_before_it_builds(self):
+        names = list(steps())
+        hide = "Take away the scripts the lane is not known to use"
+        self.assertIn("rust-ci hide-scripts ${{ matrix.lane }}\n", steps()[hide])
+        self.assertLess(names.index("Decide whether the lane has to run"), names.index(hide))
+        self.assertLess(names.index(hide), names.index("Build and lint"))
 
     def test_a_failed_step_fails_its_lane(self):
         for step, command in (("Build and lint", "build"), ("Test", "test")):
