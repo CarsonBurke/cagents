@@ -4283,6 +4283,9 @@ pub(super) struct Runtime {
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
     followups: Vec<Followup>,
+    /// Whether the last Send was refused, so what it was to send is still in
+    /// the composer.
+    send_refused: bool,
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,

@@ -8920,6 +8920,27 @@ fn a_busy_refusal_gives_way_to_an_exit_reported_after_it() {
     assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
 }
 
+/// The daemon moves a limited conversation by itself, and between its two
+/// processes there is nothing here to send to. It still learns that the
+/// person wrote, so it asks nothing of the conversation ahead of them.
+#[test]
+fn a_message_refused_between_two_processes_is_reported_as_held() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    republish(&handle, |snapshot| snapshot.exited = true);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    assert!(!chat_runtime(&app, card).holds_messages());
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.holds_messages());
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::new());
+    assert!(!chat_runtime(&app, card).holds_messages());
+}
+
 /// A conversation whose provider exited during the wait keeps its exit as
 /// the reason, not advice to send again.
 #[test]

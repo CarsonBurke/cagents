@@ -391,9 +391,9 @@ impl Runtime {
                     handle.hand_off_source_body()
                 } else {
                     // The daemon's courier waits while the person has
-                    // follow-ups lined up here, so they go before its messages.
+                    // messages lined up here, so they go before its own.
                     handle
-                        .set_holds_followups(!self.followups.is_empty())
+                        .set_holds_followups(self.holds_messages())
                         .and_then(|()| handle.set_interest(interested, retain_body))
                 };
                 match result {
@@ -406,6 +406,18 @@ impl Runtime {
             _ => Ok(()),
         }
     }
+
+    /// Whether the person has a message here for the conversation's next
+    /// turn: one lined up, or one they sent while no process could take it.
+    /// The daemon asks a conversation it is moving to another account to go
+    /// on by itself only where they have none.
+    pub(in crate::app::chat_ui) fn holds_messages(&self) -> bool {
+        !self.followups.is_empty()
+            || (self.send_refused
+                && self.composer_has_draft()
+                && (self.provider_stopped() || self.provider_coming_up()))
+    }
+
     pub(in crate::app) fn show(&mut self, visible: bool) {
         if let Err(error) = self.set_visible(visible) {
             self.error = Some(error);
