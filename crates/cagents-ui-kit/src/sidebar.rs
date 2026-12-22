@@ -499,6 +499,7 @@ impl SidebarModel {
         ProjectMenus {
             editors: &self.external_editors,
             device: self.device.as_deref(),
+            primary: false,
         }
     }
 

@@ -6398,6 +6398,29 @@ fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager
     );
 }
 
+/// The main checkout can't be deleted, alone; a selection says why instead.
+#[test]
+fn the_main_checkout_offers_no_deletion() {
+    let deletes = |primary, selected| {
+        project_menu_commands(
+            project_id(1),
+            Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
+            true,
+            true,
+            ProjectMenus {
+                primary,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .iter()
+        .any(|(_, _, command)| *command == ProjectCommand::Delete)
+    };
+    assert!(deletes(false, 1));
+    assert!(!deletes(true, 1));
+    assert!(deletes(true, 2));
+}
+
 #[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
@@ -6415,6 +6438,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             ProjectMenus {
                 editors: &editors,
                 device,
+                primary: false,
             },
             Some(1),
         )
