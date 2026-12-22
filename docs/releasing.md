@@ -968,3 +968,5 @@ zones, so minimal images exercise the same schedule contract as desktops. The
 runtime smoke cache uses provisioning version 6, which adds the libraries the
 CEF browser host loads; its default directory changes with the version, and a
 `CAGENTS_RELEASE_SMOKE_CACHE` prepared for an older version must be replaced.
+
+A scratch line.
