@@ -916,6 +916,9 @@ fn names_link_where_only_a_file_is_named_so() {
         "app.js",
         "server.js",
         "vite.config.ts",
+        "next.config.js",
+        "vue.config.js",
+        "nuxt.config.ts",
         "main.c",
         "utils.h",
         "config.json",
@@ -998,6 +1001,33 @@ fn a_streamed_reference_is_linked_when_it_completes() {
         streamed.push_str(&ch.to_string());
     }
     assert_eq!(links(&streamed), links(&Content::parse(answer)));
+}
+
+/// A file named without a position links however the answer arrives: whole,
+/// in two pieces or a character at a time.
+#[test]
+fn a_streamed_file_name_is_linked_wherever_the_pieces_fall() {
+    for answer in [
+        "Wrote report.html.",
+        "Wrote report.html",
+        "Wrote report.html and moved on",
+        "See docs/report.html, e.g. and/or so",
+        "Changed Sources/App.swift today",
+    ] {
+        let whole = links(&Content::parse(answer));
+        assert_eq!(whole.len(), 1, "{answer}");
+        for cut in 1..answer.len() {
+            let mut streamed = Content::new();
+            streamed.push_str(&answer[..cut]);
+            streamed.push_str(&answer[cut..]);
+            assert_eq!(links(&streamed), whole, "{answer} cut at {cut}");
+        }
+        let mut streamed = Content::new();
+        for ch in answer.chars() {
+            streamed.push_str(&ch.to_string());
+        }
+        assert_eq!(links(&streamed), whole, "{answer}");
+    }
 }
 
 #[test]
