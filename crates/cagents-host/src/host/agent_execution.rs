@@ -3115,11 +3115,14 @@ pub(super) fn close_owned(
             .account_moves
             .contains_key(&session.id)
     {
-        // It was to end here, so it isn't asked to go on under the next one.
-        continuation::closed(host, session.id);
-        return Err(
-            "The agent's conversation is changing accounts. Close the agent once it has.".into(),
-        );
+        // It was to end here, so one that moves by itself isn't asked to go
+        // on under the next account, and ends once it is there.
+        return Err(if continuation::closed_wherever(host, session.id) {
+            "The agent's conversation is changing accounts and closes once it has. If the agent is still open after that, close it again."
+        } else {
+            "The agent's conversation is changing accounts. Close the agent once it has."
+        }
+        .into());
     }
     if ended {
         super::chat::codex_reconnect::reconcile_startup(host, &registry, id)?;

@@ -441,6 +441,52 @@ fn a_conversation_waits_while_every_account_is_out() {
     });
 }
 
+/// An account that was out when the others were read is read again once its
+/// reset has passed.
+#[test]
+fn a_waiting_conversation_reads_an_account_again_after_its_reset() {
+    if isolated("host::agent_execution::continuation::tests::a_waiting_conversation_reads_an_account_again_after_its_reset").is_some() {
+        return;
+    }
+    let hour = 3_600_000;
+    let chat = Limited::held("1", |accounts, _| {
+        // Back since an hour ago.
+        let at = now() - 25 * hour;
+        accounts.reported(&accounts.other, UsageStatus::Limited, 1.0, 0.0, at);
+    });
+    chat.hold(true);
+    chat.run_out();
+    let courier = chat.continuations();
+    let read = now() - 2 * hour;
+    eventually("the stop being followed", || {
+        chat.scan();
+        let mut state = courier.continuations().state();
+        let stop = state.stops.get_mut(&chat.chat.id);
+        stop.map(|stop| stop.refreshed = Some(read)).is_some()
+    });
+    chat.hold(false);
+    eventually("the account being read again", || {
+        chat.scan();
+        let state = courier.continuations().state();
+        state
+            .stops
+            .get(&chat.chat.id)
+            .is_none_or(|stop| stop.refreshed > Some(read))
+    });
+}
+
+/// A turn that never began left no message in the conversation to go on with.
+#[test]
+fn a_turn_refused_before_it_began_is_not_carried_on() {
+    assert!(refused_before_it_began(Some(
+        "Codex RPC error: You've hit your usage limit."
+    )));
+    assert!(!refused_before_it_began(Some(
+        "You've hit your usage limit."
+    )));
+    assert!(!refused_before_it_began(None));
+}
+
 /// A subagent that still works would end with the process it works in.
 #[test]
 fn a_move_waits_for_a_subagent_that_still_works() {
@@ -519,6 +565,38 @@ fn a_close_during_the_move_closes_where_the_conversation_arrives() {
         1,
         "a closed conversation is asked nothing"
     );
+}
+
+/// Not every close waits for the move. The process the conversation arrives
+/// in still ends.
+#[test]
+fn a_close_that_does_not_wait_for_the_move_leaves_nothing_running() {
+    if isolated("host::agent_execution::continuation::tests::a_close_that_does_not_wait_for_the_move_leaves_nothing_running").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("hold-initialize"), "").unwrap();
+    });
+    chat.run_out();
+    let original = chat.handle(chat.chat.id);
+    eventually("the original ending", || {
+        chat.scan_unless_moving();
+        original.is_completed()
+    });
+    assert!(chat.continuations().continuations().moving());
+    // Whether it still finds the original is a race it can lose.
+    let _ = process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatClose {
+            chat_id: chat.chat.id,
+        },
+    );
+    std::fs::write(chat.root.join("initialize-release"), "").unwrap();
+    chat.settled();
+    eventually("the next process ending", || chat.running().is_empty());
+    assert_eq!(chat.prompts().len(), 1);
 }
 
 /// The window shows the next process before it is asked anything. An interrupt
@@ -743,6 +821,7 @@ fn a_message_waits_for_the_move_it_takes_back() {
         turn: Turn::of(&chat.host, id).unwrap(),
         successor: None,
         closed: false,
+        ends: false,
         wrote: false,
         done: Arc::default(),
     });

@@ -1775,8 +1775,9 @@ pub(super) fn process_inner(
         }
         ClientRequest::ChatClose { chat_id } => {
             // Also where its process has already ended on the way to another
-            // account, which then asks nothing of the next one.
-            super::super::agent_execution::continuation::closed(host, chat_id);
+            // account. The move then asks nothing of the next one, and
+            // closes it.
+            super::super::agent_execution::continuation::closed_wherever(host, chat_id);
             let closed = close_attached(host, client, chat_id)?;
             // What the reader closes for good takes its schedule with it.
             super::super::schedules::closed(host, chat_id);

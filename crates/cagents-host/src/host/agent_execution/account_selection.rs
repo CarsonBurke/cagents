@@ -867,18 +867,32 @@ impl AccountSelection {
     }
 
     /// Provider reads that could show an account outside `left` to have room
-    /// for a conversation that can't go on where it is.
+    /// for a conversation that can't go on where it is. Where they were read
+    /// at `since`, only of those with a reset after it.
     pub(in crate::host) fn prepare_refresh_elsewhere(
         &self,
         host: &SharedHost,
         provider: Provider,
         left: &BTreeSet<AccountId>,
+        since: Option<u64>,
     ) -> Option<RoutingRefresh> {
+        let reset = |account: &Account| {
+            since.is_none_or(|since| {
+                self.reading(account).is_some_and(|reading| {
+                    let snapshot = reading.snapshot();
+                    let since = since.max(snapshot.observed_at);
+                    snapshot
+                        .windows
+                        .iter()
+                        .any(|window| window.reset_since(since, self.now))
+                })
+            })
+        };
         let known = self
             .registry
             .accounts(self.homes.as_ref())
             .into_iter()
-            .filter(|account| left.contains(&account.id()))
+            .filter(|account| left.contains(&account.id()) || !reset(account))
             .filter_map(|account| account.cache_key())
             .collect();
         self.refresh_of(host, provider, known)
@@ -1087,7 +1101,14 @@ pub(super) mod tests {
 
         /// `account` reported `status` at `at`, a day before its allowance is
         /// back, with `used` of it spent and `spark` of what that model has.
-        fn reported(&self, account: &Account, status: UsageStatus, used: f32, spark: f32, at: u64) {
+        pub(in crate::host::agent_execution) fn reported(
+            &self,
+            account: &Account,
+            status: UsageStatus,
+            used: f32,
+            spark: f32,
+            at: u64,
+        ) {
             use crate::account::{UsageWindow, WindowKind};
             let weekly = |key: &str, kind, used| UsageWindow {
                 key: key.into(),
@@ -1139,6 +1160,40 @@ pub(super) mod tests {
                 ..spec
             }
         }
+    }
+
+    /// What was read while every account was out says nothing once one of
+    /// them is back, so that one is read again, once.
+    #[test]
+    fn an_account_is_read_again_only_once_its_reset_has_passed() {
+        if isolated("an_account_is_read_again_only_once_its_reset_has_passed").is_none() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let accounts = Accounts::new();
+        let hour = 3_600_000;
+        // Back since an hour ago.
+        accounts.reported(
+            &accounts.other,
+            UsageStatus::Limited,
+            1.0,
+            0.0,
+            accounts.now - 25 * hour,
+        );
+        let left = BTreeSet::from([accounts.default.id()]);
+        let selection = AccountSelection::installation().unwrap();
+        let reads = |since| {
+            selection
+                .prepare_refresh_elsewhere(&host, Accounts::PROVIDER, &left, since)
+                .map(|refresh| {
+                    let ids: Vec<_> = refresh.candidates.iter().map(Account::id).collect();
+                    ids
+                })
+        };
+        let other = Some(vec![accounts.other.id()]);
+        assert_eq!(reads(None), other);
+        assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
+        assert_eq!(reads(Some(accounts.now - hour / 2)), None);
     }
 
     /// The reader's default takes new work for as long as it can, whatever
