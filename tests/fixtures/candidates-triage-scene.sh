@@ -36,7 +36,8 @@ require_fixture_home CLAUDE_CONFIG_DIR "$turns"
 
 cmd_live() {
     local project
-    evidence env python3 -I "$here/tests/fixtures/candidates-triage.py" "$@" >/dev/null
+    evidence env sh -c 'exec python3 -I "$0" --cagents "$CARGO_TARGET_DIR/dev-runtime/cagents" "$@"' \
+        "$here/tests/fixtures/candidates-triage.py" "$@" >/dev/null
     for project in atlas beacon comet; do
         evidence cli project open "$fixture/triage/$project" >/dev/null
     done

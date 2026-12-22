@@ -11512,6 +11512,7 @@ fn image_handle_changes_invalidate_retained_turns_even_without_a_loading_frame()
             path: "/image.png".into(),
             description: "Image".into(),
             reference: None,
+            steered: false,
         },
         started_at: None,
         at: None,

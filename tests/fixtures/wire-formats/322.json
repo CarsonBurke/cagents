@@ -6917,6 +6917,10 @@
                     "Container": "cagents::chat::ImageReference"
                   }
                 }
+              ],
+              [
+                "steered",
+                "Bool"
               ]
             ]
           }

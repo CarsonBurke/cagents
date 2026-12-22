@@ -3,14 +3,19 @@
 
 use super::protocol::{COMPACT_CONTEXT, HOOK_CONTEXT};
 use super::{Event, Item, ItemContent, Role};
+use crate::agent_execution::mailbox::may_be_frame;
 
 /// What has been seen so far of the parent turn: whether one is under way,
-/// and whether the agent has said or done anything in it.
+/// whether the reader began it, and whether the agent has said or done
+/// anything in it.
 ///
 /// A reader's message is a steer ([`Phase::Steer`](super::Phase::Steer))
-/// when it reaches a turn the agent has been at work in, whatever began that
-/// turn: a message, another agent's delivery, or the provider alone, as with
-/// a goal it carries on with. The message that begins a turn never is, on
+/// when it reaches work in a turn the reader began. In a turn that began
+/// otherwise, with another agent's delivery, on a schedule or by the provider
+/// alone, as with a goal it carries on with, the reader's first message
+/// begins an exchange and those after it steer: what they had asked before
+/// was over, whatever the agent has gone on to do. The message that begins a
+/// turn never is a steer, on
 /// either side of the turn's start (Claude and ACP report it before the
 /// start, Codex after) and whatever the harness does ahead of it
 /// ([`works`]). Nor is one the reader queued for after the turn that the
@@ -25,6 +30,9 @@ use super::{Event, Item, ItemContent, Role};
 pub(crate) struct TurnWork {
     /// A parent turn is under way.
     active: bool,
+    /// The reader began the turn under way, or an exchange in it; or they
+    /// have sent the message that is about to begin one.
+    asked: bool,
     /// The agent said or did something in it, since the newest message that
     /// began an exchange there.
     worked: bool,
@@ -48,6 +56,8 @@ impl TurnWork {
             Event::TurnStarted => self.begin(),
             Event::TurnAdopted => {
                 self.begin();
+                // Nothing says what began it, and most turns are the reader's.
+                self.asked = true;
                 self.worked = adopted();
             }
             Event::TurnSettled
@@ -55,8 +65,10 @@ impl TurnWork {
             | Event::Reset { .. }
             | Event::Exited { .. }
             | Event::Status { busy: false, .. } => *self = Self::default(),
-            // A repeat neither begins an exchange nor steers one.
-            Event::Item(item) if item.reader_message() && held(&item.id) => {}
+            // A repeat is not placed again, but the turn may begin with it.
+            Event::Item(item) if item.reader_message() && held(&item.id) => {
+                self.asked |= !self.worked;
+            }
             Event::Item(item) => {
                 let follow_up = item.reader_message() && follow_up(&item.id);
                 self.place_item(item, follow_up);
@@ -77,7 +89,8 @@ impl TurnWork {
     pub(crate) fn begin(&mut self) {
         *self = Self {
             active: true,
-            ..Self::default()
+            asked: self.asked && !self.worked,
+            worked: false,
         };
     }
 
@@ -86,12 +99,15 @@ impl TurnWork {
     pub(crate) fn place_item(&mut self, item: &mut Item, follow_up: bool) {
         if works(item) {
             self.work();
-        } else if item.reader_message() {
-            if follow_up {
-                // It begins the exchange the agent now works on.
-                self.worked = false;
-            } else if self.worked {
+        } else if item.reader_message() && !may_be_frame(item) {
+            // A message cagents delivered is a frame in a saved conversation,
+            // where its seal is yet to be checked, and is not the reader's.
+            if self.worked && self.asked && !follow_up {
                 item.set_steered(true);
+            } else {
+                // It begins the exchange the agent now works on.
+                self.asked = true;
+                self.worked = false;
             }
         }
     }
@@ -218,15 +234,83 @@ mod tests {
     }
 
     #[test]
-    fn the_first_message_into_a_turn_the_reader_did_not_begin_steers_it() {
-        // The provider went on by itself, as with a goal or a job of its own.
+    fn the_first_message_into_a_turn_the_reader_did_not_begin_begins_an_exchange() {
+        let message = |id: &str, content| Item {
+            content,
+            ..text(id, Role::User)
+        };
+        let report = message(
+            "report",
+            ItemContent::Delivery {
+                kind: crate::chat::DeliveryKind::Report,
+                from: "Survey".into(),
+                sender: String::new(),
+                summary: String::new(),
+                body: "Done.".into(),
+            },
+        );
+        // As a saved conversation holds one cagents delivered.
+        let framed = message(
+            "framed",
+            ItemContent::Text {
+                text: "[cagents message from session 1234 \"Survey\"]\nDone.".into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+        );
+        // Another agent began the turn, or the provider went on by itself, as
+        // with a goal or a job of its own.
+        for begun_by in [Some(report), Some(framed), None] {
+            let mut turn = TurnWork::default();
+            // The turn before was the reader's, and is over.
+            placed(
+                &mut turn,
+                vec![
+                    Event::Item(text("prompt", Role::User)),
+                    Event::TurnStarted,
+                    Event::Item(text("answer", Role::Assistant)),
+                    Event::TurnSettled,
+                ],
+                &[],
+            );
+            let mut events: Vec<_> = begun_by.into_iter().map(Event::Item).collect();
+            events.extend([
+                Event::TurnStarted,
+                Event::Item(text("work", Role::Assistant)),
+                Event::Item(text("begins", Role::User)),
+                Event::Item(text("more work", Role::Assistant)),
+                Event::Item(text("steer", Role::User)),
+            ]);
+            let placed = placed(&mut turn, events, &[]);
+            assert_eq!(
+                placed[placed.len() - 2..],
+                expect(&[("begins", false), ("steer", true)])
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_is_placed_as_words_are() {
+        let image = |id: &str| Item {
+            content: ItemContent::Image {
+                path: "/shot.png".into(),
+                description: String::new(),
+                reference: None,
+                steered: false,
+            },
+            ..text(id, Role::User)
+        };
         let mut turn = TurnWork::default();
         let events = vec![
             Event::TurnStarted,
+            Event::Item(image("prompt")),
             Event::Item(text("work", Role::Assistant)),
-            Event::Item(text("steer", Role::User)),
+            Event::Item(image("steer")),
         ];
-        assert_eq!(placed(&mut turn, events, &[]), expect(&[("steer", true)]));
+        assert_eq!(
+            placed(&mut turn, events, &[]),
+            expect(&[("prompt", false), ("steer", true)])
+        );
     }
 
     #[test]

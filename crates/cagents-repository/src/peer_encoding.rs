@@ -51,7 +51,7 @@ pub fn before_conversation_pull_request_files<T>(_: &T) -> bool {
 /// whose pull requests say their size, when they were opened and whether they
 /// merge without conflicts. A client before it is sent cards without, and
 /// names work by its pull request or branch.
-pub const WORK_DESCRIPTIONS: u16 = 321;
+pub const WORK_DESCRIPTIONS: u16 = 322;
 
 /// Omit the trailing descriptions from older wire layouts.
 pub fn before_work_descriptions<T>(_: &T) -> bool {

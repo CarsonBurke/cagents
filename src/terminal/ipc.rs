@@ -607,13 +607,16 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 319 appends `chat::Phase::Steer`, which marks a reader's message
 /// that reached a turn already at work rather than beginning one; see
 /// `READER_STEERS`.
-/// Version 320 appended what version 321 does and a `record` to
+/// Version 320 appended what version 322 does and a `record` to
 /// `work::Item`, which nothing ever filled. No release carried it.
-/// Version 321 appends `subject`, `summary` and `size` to `work::Item`, and
+/// Version 321 appends `chat::ItemContent::Image::steered`, which marks an
+/// image the reader sent as `chat::Phase::Steer` does their words; see
+/// `IMAGE_STEERS`. It still carried 320's `record`, and no release carried it.
+/// Version 322 appends `subject`, `summary` and `size` to `work::Item`, and
 /// `size`, `created_at` and `mergeable` to `work::PullRequest`, so a list of
 /// work can say what each card is and how much it changes; see
 /// `WORK_DESCRIPTIONS`.
-pub const PROTOCOL_VERSION: u16 = 321;
+pub const PROTOCOL_VERSION: u16 = 322;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -669,7 +672,7 @@ pub use peer_encoding::{
     AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY,
     COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING,
     DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS, IMAGE_REFUSAL,
-    INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES,
+    IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES,
     OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS,
     PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS,
     QUEUE_WITH_AGENT, READER_STEERS, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES, SCHEDULES,
@@ -679,10 +682,10 @@ pub use peer_encoding::{
     before_acp_reasoning_observations, before_agent_names, before_browser_agents,
     before_choices_only, before_compaction_status, before_conversation_issues,
     before_conversation_pull_request_files, before_conversation_taking, before_file_opens,
-    before_history_extents, before_image_refusal, before_kept_schedules, before_owned_schedules,
-    before_plan_turn, before_project_order, before_provider_parking, before_pull_request_reads,
-    before_queue_holds, before_reader_stop_attribution, before_resumed_pane_moves,
-    before_schedules, before_send_queued_now, before_side_questions,
+    before_history_extents, before_image_refusal, before_image_steers, before_kept_schedules,
+    before_owned_schedules, before_plan_turn, before_project_order, before_provider_parking,
+    before_pull_request_reads, before_queue_holds, before_reader_stop_attribution,
+    before_resumed_pane_moves, before_schedules, before_send_queued_now, before_side_questions,
     before_terminal_minimum_contrast, before_terminal_scheduled_runs, before_work_descriptions,
     before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
 };

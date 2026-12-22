@@ -331,6 +331,7 @@ fn a_picture_the_agent_shows_does_not_end_the_preview() {
             path: "/project/shot.png".into(),
             description: "Screenshot".into(),
             reference: None,
+            steered: false,
         },
         8_000,
     ));

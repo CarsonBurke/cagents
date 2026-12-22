@@ -2464,6 +2464,8 @@ struct Grouping<'c> {
     working: bool,
     subagents: &'c [chat::Subagent],
     addresses: &'c std::collections::BTreeMap<String, String>,
+    /// The folds the transcript had when the turn under way began.
+    settled_folds: &'c HashSet<String>,
     /// Whether the lead's plan card is pinned over this transcript.
     plan_pinned: bool,
     directory: &'c std::path::Path,
@@ -2488,15 +2490,15 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     fn working(&self) -> bool {
         self.working
     }
+    fn settled(&self, key: &str) -> bool {
+        self.settled_folds.contains(key)
+    }
     fn listed(&self, address: &str) -> Option<&'c str> {
         self.addresses.get(address).map(String::as_str)
     }
-    fn helper(&self, agent: &str) -> Option<chat::SubagentPhase> {
+    fn helper(&self, agent: &str) -> Option<&'c chat::Subagent> {
         let listed = self.listed(agent).unwrap_or(agent);
-        self.subagents
-            .iter()
-            .find(|helper| helper.id == listed)
-            .map(chat::Subagent::phase)
+        self.subagents.iter().find(|helper| helper.id == listed)
     }
     fn publishes_plan(&self, item: &chat::Item) -> bool {
         // Claude Code's to-do list is the conversation's plan, whether
@@ -2562,13 +2564,15 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
 
 /// Whether two listings of a conversation's subagents are alike in what
 /// grouping reads of them: which agents there are, what they are described
-/// as, by which a report finds the launch it folds into, and whether each is
-/// still at it or failed, which keeps the exchange holding its row from
+/// as, by which a report finds the launch it folds into, and whether each may
+/// still be at it or failed, which keeps the exchange holding its row from
 /// folding or marks that exchange's fold.
 fn same_agents(previous: &[chat::Subagent], next: &[chat::Subagent]) -> bool {
     let standing = |agent: &chat::Subagent| {
-        let phase = agent.phase();
-        (phase.is_live(), phase == chat::SubagentPhase::Failed)
+        (
+            turn::at_work(agent),
+            agent.phase() == chat::SubagentPhase::Failed,
+        )
     };
     previous.len() == next.len()
         && previous.iter().zip(next).all(|(old, new)| {
@@ -4421,6 +4425,12 @@ pub(super) struct Runtime {
     /// Explicit reader choices override the configured default and survive
     /// history-page eviction within a bounded disclosure budget.
     opened: Revised<HashMap<String, bool>>,
+    /// The exchanges that were folded when the turn under way began, which
+    /// its work leaves folded. A turn found already running, as when the
+    /// daemon restarts, did not begin then.
+    settled_folds: HashSet<String>,
+    /// The turn `settled_folds` was recorded for, by its generation.
+    settled_generation: u64,
     /// The live previews the reader opened a row in, by group key, each as
     /// the id of the item naming the first row it shows.
     ///
