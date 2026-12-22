@@ -9083,6 +9083,53 @@ fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_setti
     }
 }
 
+/// The message that asked for the move goes to the conversation on its new
+/// account, once, without the person sending it again.
+#[test]
+fn a_message_goes_once_to_the_conversation_on_its_new_account() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    app.persist();
+    flush_session(&app);
+    let original = chat_runtime(&app, card).session.clone();
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle(), "nothing goes to the original");
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    let switch = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
+    let moved = handle.session();
+    assert_ne!(moved.id, original.id);
+    let task = app.update(Message::ChatUi(Action::Ready(
+        switch,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle.clone()))))),
+    )));
+    drop(app.update(account_commit_reply(task)));
+
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, moved);
+    assert!(Arc::ptr_eq(runtime.handle().unwrap(), &handle));
+    let sent = runtime.commands.in_flight().expect("the message is sent");
+    assert_eq!(
+        sent.sent.as_deref().map(str::trim),
+        Some("Keep this message")
+    );
+    let id = sent.id;
+    assert_eq!(runtime.commands.waiting(), 0);
+    assert!(runtime.composer.text().trim().is_empty());
+
+    let target = runtime.target;
+    drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none(), "it went once");
+    assert_eq!(runtime.commands.waiting(), 0);
+    assert!(runtime.queued.is_none());
+    assert!(runtime.composer.text().trim().is_empty());
+}
+
 /// The cancel of the send waiting at `card` for its automatic account
 /// switch.
 fn automatic_send_cancel(app: &Cagents, card: CardId) -> chat::client::SwitchCancel {
