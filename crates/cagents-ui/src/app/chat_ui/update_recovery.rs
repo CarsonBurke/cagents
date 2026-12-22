@@ -10,13 +10,16 @@
 //! that its recovery has finished, panes it refused reopen, or let their
 //! message be sent, without anyone having to find out that they can.
 use super::*;
+use crate::app::terminal_rejoin::Refused;
+use crate::device::DeviceEndpoint;
 use crate::terminal::ipc::StartupState;
 
 /// How often a window asks while the daemon restores what the update carried.
 const WAITING_EVERY: Duration = Duration::from_secs(2);
-/// How often it asks otherwise: a held restore lasts as long as its daemon,
-/// and while panes still wait after the daemon said it is ready, or could not
-/// answer, a later daemon can start out holding its restore.
+/// How often it asks otherwise: a held restore lasts as long as its daemon, a
+/// device out of reach is rarely back within seconds, and while panes still
+/// wait after the daemon said it is ready, or could not answer, a later daemon
+/// can start out holding its restore.
 const SETTLED_EVERY: Duration = Duration::from_secs(10);
 
 /// What the daemon last said about its update restore, for a pane that
@@ -36,10 +39,24 @@ pub(super) const RESTORING_TITLE: &str = "Reopening after the update";
 pub(super) const HELD_TITLE: &str = "Held after the update";
 const RESTORING: &str = "cagents is still reopening conversations after the update.";
 /// The hold lasts as long as the daemon that holds it, so nothing here says
-/// it ends by itself. A pane may learn of the hold after the window's
-/// retained notice is gone, so it carries the same steps.
+/// it ends by itself.
 const HELD: &str = "The update couldn't reopen every conversation, so cagents is holding them as they were. Nothing was closed or deleted.";
-const HELD_STEPS: &str = "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on the computer that runs them and reopen cagents.";
+
+/// How the reader ends a hold. A pane may learn of it after the window's
+/// retained notice is gone, so it carries the same steps. In a window showing
+/// `device` they name it: run where the window is, the command would stop this
+/// computer's daemon instead.
+fn held_steps(device: Option<&str>) -> String {
+    let place = device.map_or_else(String::new, |device| format!(" on {device}"));
+    format!(
+        "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\"{place} and reopen cagents."
+    )
+}
+
+/// The name of the device this window shows, if it isn't this computer.
+fn shown_device() -> Option<&'static str> {
+    crate::device::selected().map(|device| device.name.as_str())
+}
 
 impl UpdateWait {
     fn of(state: &StartupState) -> Self {
@@ -57,8 +74,8 @@ impl UpdateWait {
     }
 
     /// The caption under a refusal that waits on the update.
-    pub(super) fn guidance(self, draft: bool) -> &'static str {
-        match (self, draft) {
+    pub(super) fn guidance(self, draft: bool) -> String {
+        let text = match (self, draft) {
             // The pane's notice already says it is reopening after the
             // update, and the message box why nothing can be sent yet.
             (Self::Restoring, false) => "",
@@ -66,10 +83,10 @@ impl UpdateWait {
                 "Your message is kept here, and you can send it once that finishes."
             }
             (Self::Held, false) => {
-                "The update couldn't reopen every conversation, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New conversations can start meanwhile. To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on the computer that runs them and reopen cagents."
+                "The update couldn't reopen every conversation, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New conversations can start meanwhile."
             }
             (Self::Held, true) => {
-                "Your message wasn't sent and is kept here: cagents is holding conversations from the update, and this one can't start during the hold. To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on the computer that runs them and reopen cagents."
+                "Your message wasn't sent and is kept here: cagents is holding conversations from the update, and this one can't start during the hold."
             }
             // The action is on the button beside it, whose label differs
             // between a pane and a pane that has no conversation yet.
@@ -79,6 +96,11 @@ impl UpdateWait {
             (Self::Unconfirmed, true) => {
                 "Your message wasn't sent: cagents was still reopening conversations after the update. It's kept here."
             }
+        };
+        if self == Self::Held {
+            format!("{text} {}", held_steps(shown_device()))
+        } else {
+            text.to_owned()
         }
     }
 
@@ -96,7 +118,7 @@ impl UpdateWait {
             ),
             (Self::Held, _) => (
                 Some(HELD_TITLE),
-                format!("{HELD} {HELD_STEPS} {DRAFT_KEPT}"),
+                format!("{HELD} {} {DRAFT_KEPT}", held_steps(shown_device())),
             ),
             (Self::Unconfirmed, None) => (
                 None,
@@ -112,8 +134,41 @@ pub struct Unanswered {
     pub(super) reason: String,
     /// The device could not be reached, which says nothing of its daemon: a
     /// hold it reported may well stand. Never for this computer, whose
-    /// daemon is gone when it can't be reached.
+    /// daemon is gone when it can't be reached, nor for a daemon that
+    /// answered with an error: what an earlier one said is no longer known
+    /// to hold.
     pub(super) away: bool,
+}
+
+impl Unanswered {
+    /// `remote`: the daemon asked is on another device.
+    fn new(refused: Refused, remote: bool) -> Self {
+        let away = remote && matches!(refused, Refused::Unreached(_));
+        let (Refused::Unreached(reason) | Refused::NoDaemon(reason) | Refused::Answered(reason)) =
+            refused;
+        Self { reason, away }
+    }
+}
+
+/// Asks the daemon at `endpoint` where its update restore stands. The
+/// question must never start a daemon, here or on a device.
+fn ask(endpoint: DeviceEndpoint) -> Result<StartupState, Refused> {
+    // Only this computer's end of the connection can fail here, before
+    // anything is asked of the daemon.
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| Refused::Unreached(error.to_string()))?;
+    crate::control::ControlClient::connect(&socket)
+        .and_then(|mut client| client.startup_state())
+        .map_err(|error| Refused::connecting(error, endpoint.existing_daemon_missing()))
+}
+
+/// How long after `answer` the window asks again.
+fn ask_again_after(answer: &Result<StartupState, Unanswered>) -> Duration {
+    match answer {
+        Ok(StartupState::Restoring { .. }) => WAITING_EVERY,
+        Ok(StartupState::Ready | StartupState::Retained { .. }) | Err(_) => SETTLED_EVERY,
+    }
 }
 
 /// The window's question to the daemon: at most one out, and at most one
@@ -137,23 +192,11 @@ impl Cagents {
         self.chat_ui.update_recovery.asking = true;
         let endpoint = crate::device::registry().primary();
         cosmic::task::future(async move {
-            let answer = tokio::task::spawn_blocking(move || {
-                // This question must never start a daemon, here or on the
-                // device this window shows.
-                let socket = endpoint
-                    .existing_socket_path()
-                    .map_err(|error| error.to_string())?;
-                crate::control::ControlClient::connect(&socket)
-                    .and_then(|mut client| client.startup_state())
-                    .map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|answer| answer)
-            .map_err(|reason| Unanswered {
-                reason,
-                away: endpoint.is_remote() && !endpoint.existing_daemon_missing(),
-            });
+            let answer = tokio::task::spawn_blocking(move || ask(endpoint))
+                .await
+                .map_err(|error| Refused::Unreached(error.to_string()))
+                .and_then(|answer| answer)
+                .map_err(|refused| Unanswered::new(refused, endpoint.is_remote()));
             action(Action::UpdateRecoveryAnswered(answer))
         })
     }
@@ -235,11 +278,7 @@ impl Cagents {
             return released;
         }
         self.chat_ui.update_recovery.scheduled = true;
-        let every = if wait == UpdateWait::Restoring {
-            WAITING_EVERY
-        } else {
-            SETTLED_EVERY
-        };
+        let every = ask_again_after(&answer);
         Task::batch([
             released,
             cosmic::task::future(async move {
@@ -315,6 +354,8 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::ControlError;
+    use crate::terminal::ipc::FrameError;
 
     #[test]
     fn verified_update_ready_keeps_its_reconnect_until_the_workspace_is_writable() {
@@ -413,20 +454,111 @@ mod tests {
         );
         assert!(app.chat_retry_blocked(card), "a retry meets the hold again");
 
+        // The steps end the hold where it is, not where the window is.
+        for text in [
+            UpdateWait::Held.guidance(false),
+            UpdateWait::Held.guidance(true),
+            UpdateWait::Held.admission(None).1,
+        ] {
+            assert!(
+                text.contains("run \"cagents daemon stop\" on recovery-test and reopen cagents."),
+                "{text}"
+            );
+        }
+
         // Losing the device for a moment does not end its daemon's hold.
-        let unanswered = |away| {
-            Err(Unanswered {
-                reason: "the connection closed".into(),
-                away,
-            })
+        let failed = |error, daemon_missing| {
+            Err(Unanswered::new(
+                Refused::connecting(error, daemon_missing),
+                crate::device::is_remote(),
+            ))
         };
-        drop(app.update_recovery_answered(unanswered(true)));
+        drop(app.update_recovery_answered(failed(ControlError::ConnectionClosed, false)));
         assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Held);
         assert!(app.chat_retry_blocked(card));
 
-        // A daemon known to be gone holds nothing.
-        drop(app.update_recovery_answered(unanswered(false)));
-        assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Unconfirmed);
-        assert!(!app.chat_retry_blocked(card));
+        // A daemon that answers with an error, or is known to be gone, no
+        // longer vouches for the hold, so trying again is offered.
+        for (error, daemon_missing) in [
+            (ControlError::UnsupportedVersion { actual: 1 }, false),
+            (ControlError::ConnectionClosed, true),
+        ] {
+            app.set_update_wait(UpdateWait::Held);
+            assert!(app.chat_retry_blocked(card));
+            drop(app.update_recovery_answered(failed(error, daemon_missing)));
+            assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Unconfirmed);
+            assert!(!app.chat_retry_blocked(card));
+        }
+    }
+
+    /// Only a device that could not be reached leaves its daemon's last
+    /// answer standing, whether the connection or the question on it failed.
+    #[test]
+    fn only_an_unreached_device_keeps_its_daemons_last_answer() {
+        let away = |error, daemon_missing, remote| {
+            Unanswered::new(Refused::connecting(error, daemon_missing), remote).away
+        };
+        let io = || std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let transport: [fn(std::io::Error) -> ControlError; 4] = [
+            ControlError::Connect,
+            |error| ControlError::Frame(FrameError::Io(error)),
+            |error| ControlError::ReplyTimeout {
+                timeout: Duration::from_secs(1),
+                error: FrameError::Io(error),
+            },
+            |_| ControlError::ConnectionClosed,
+        ];
+        for error in transport {
+            assert!(away(error(io()), false, true), "{}", error(io()));
+            assert!(!away(error(io()), true, true), "no daemon runs there");
+            assert!(!away(error(io()), false, false), "this computer");
+        }
+        for error in [
+            ControlError::UnsupportedVersion { actual: 1 },
+            ControlError::Remote {
+                code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+                message: "unknown request".into(),
+                retryable: false,
+            },
+            ControlError::UnexpectedResponse {
+                expected: "daemon startup state",
+                actual: "request acceptance",
+            },
+        ] {
+            let reason = error.to_string();
+            assert!(!away(error, false, true), "{reason}");
+        }
+    }
+
+    /// A restore under way is followed closely; a device that can't be
+    /// reached is not, even while its last answer still says restoring.
+    #[test]
+    fn an_unreached_device_is_asked_as_seldom_as_a_settled_daemon() {
+        assert_eq!(
+            ask_again_after(&Ok(StartupState::Restoring { awaiting: 1 })),
+            WAITING_EVERY
+        );
+        for refused in [
+            Refused::Unreached("the connection closed".into()),
+            Refused::Answered("unsupported".into()),
+        ] {
+            assert_eq!(
+                ask_again_after(&Err(Unanswered::new(refused, true))),
+                SETTLED_EVERY
+            );
+        }
+        assert_eq!(ask_again_after(&Ok(StartupState::Ready)), SETTLED_EVERY);
+    }
+
+    #[test]
+    fn the_steps_for_ending_a_hold_name_the_device_the_window_shows() {
+        assert_eq!(
+            held_steps(Some("build-host")),
+            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents."
+        );
+        assert_eq!(
+            held_steps(None),
+            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" and reopen cagents."
+        );
     }
 }
