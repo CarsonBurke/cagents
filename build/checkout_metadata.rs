@@ -79,6 +79,8 @@ fn git_metadata(base: &str, checkout: &Path) -> Option<String> {
             println!("cargo:rerun-if-changed={}", index.display());
         }
     } else {
+        // Watched for the version text alone, which no test compares.
+        // test-plan reads: nothing
         for source in [
             "Cargo.toml",
             "Cargo.lock",

@@ -72,8 +72,6 @@ import script_reads
 PULL_REQUEST_LANES = ("cli", "editor")
 REQUESTED_LANES = ("ui", "host")
 LANES = (*PULL_REQUEST_LANES, *REQUESTED_LANES)
-# What a lane's mise task adds to its selection when it tests every target.
-FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
 # machine's memory together, one to a core.
 JOBS = {"ui": 3}
@@ -178,7 +176,8 @@ def lane_command(root, lane, *options):
         raise Refused(f"{lane} is not covered here; it needs the build host")
     selection = lane_manifest.load_lanes(root)[lane].raw_args
     gate = [str(root / "scripts/cargo-lane"), *options, "--gate", "cargo", "test"]
-    features = ["--features", FEATURES[lane]] if lane in FEATURES else []
+    opt_in = lane_manifest.opt_in_features(root).get(lane)
+    features = ["--features", ",".join(opt_in)] if opt_in else []
     return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
 
 
