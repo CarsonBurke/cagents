@@ -14242,11 +14242,7 @@ fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
     snapshot.files.paths.retain(|path| *path != ignored);
     snapshot.files.ignored = vec![ignored.clone()];
     let model = SourceControlModel::ready(main_key(), &snapshot);
-    let row = model
-        .files
-        .iter()
-        .find(|row| row.path == ignored)
-        .unwrap();
+    let row = model.files.iter().find(|row| row.path == ignored).unwrap();
     assert_eq!((row.ignored, row.git_status), (true, None));
 }
 
