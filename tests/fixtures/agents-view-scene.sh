@@ -249,19 +249,25 @@ cmd_width() {
     sleep 2
 }
 
+# A window that has only just opened can miss the first shortcut, and text
+# recognition reads the palette's placeholder or an entry, depending on the
+# theme.
 cmd_open() {
-    local opened=false
+    local opened=false words
     ensure_projects
-    for _ in 1 2 3; do
+    for _ in 1 2 3 4 5; do
         evidence drive key ctrl+shift+p >/dev/null
-        if evidence drive wait 'Search commands' --timeout 5 >/dev/null 2>&1; then
-            opened=true
-            break
-        fi
+        for words in 'Search commands' 'Open settings'; do
+            if evidence drive wait "$words" --timeout 3 >/dev/null 2>&1; then
+                opened=true
+                break 2
+            fi
+        done
+        # Close a palette that opened too late to be seen.
         evidence drive key Escape >/dev/null
-        sleep 1
+        sleep 2
     done
-    [ "$opened" = true ] || { echo 'the command palette did not open' >&2; return 1; }
+    [ "$opened" = true ] || { echo 'agents-view-scene: the command palette did not open' >&2; return 1; }
     evidence drive type 'Open Agents' >/dev/null
     evidence drive key Return >/dev/null
     # The view reads the sessions every few seconds.
