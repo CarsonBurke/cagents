@@ -1761,16 +1761,14 @@ impl<'a> View<'a> {
                 Action::SelectAll,
             )
         };
-        crate::interaction::tooltip(
-            field::checkbox(selected)
-                .name("Select all candidates")
-                .on_press_maybe(
-                    (state.list.loaded() && !state.row_ids.is_empty())
-                        .then_some(action)
-                        .and_then(|action| self.gated(action)),
-                ),
-            crate::interaction::TipBody::from(tip).shortcut(Some(chord)),
-        )
+        field::checkbox(selected)
+            .name("Select all candidates")
+            .on_press_maybe(
+                (state.list.loaded() && !state.row_ids.is_empty())
+                    .then_some(action)
+                    .and_then(|action| self.gated(action)),
+            )
+            .tip(crate::interaction::TipBody::from(tip).shortcut(Some(chord)))
     }
 
     /// What can be done to the selection: what is selected at the start,
@@ -2173,13 +2171,13 @@ impl<'a> View<'a> {
             .into(),
         ])
         .spacing(space::XXS);
-        let check = crate::interaction::tooltip(
-            field::checkbox(checked)
-                .name(format!("Select {}", candidate.title))
-                .on_press_maybe(self.gated(Action::Check(candidate.id))),
-            crate::interaction::TipBody::from(if checked { "Deselect" } else { "Select" })
-                .shortcut(Some("x")),
-        );
+        let check = field::checkbox(checked)
+            .name(format!("Select {}", candidate.title))
+            .on_press_maybe(self.gated(Action::Check(candidate.id)))
+            .tip(
+                crate::interaction::TipBody::from(if checked { "Deselect" } else { "Select" })
+                    .shortcut(Some("x")),
+            );
         let current = state.cursor == Some(candidate.id);
         let button = widget::button::custom(
             widget::row::with_children(vec![check, lines.width(Length::Fill).into()])
