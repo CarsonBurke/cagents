@@ -3162,21 +3162,22 @@ screenshots in the description, or `--nothing-visible REASON`, before it rides.
 Stopping `add`, or losing the machine it runs on, loses nothing. The queue, the
 union, each finished lane and what tracing a failure has found are in
 `.git/merge-train/queue.json`. The next `add` that is waiting carries on from
-there, and running yours again rejoins. One train runs at a time.
-`scripts/merge-train run` runs it until the queue is empty, `list` shows it, and
-`drop PR` takes one out.
+there, and running yours again rejoins. If nobody follows a group any more once
+part of it has landed, adding a landed one again names what is still queued, and
+`run` lands it. One train runs at a time. `scripts/merge-train run` runs it
+until the queue is empty, `list` shows it, and `drop PR` takes one out.
 
 When a lane fails, only its failing tests run again, on the same union. One that
 passes then is reported as flaky. For the rest, the train looks for the first
-merge they fail with, starting at the change that edits the test's file, and
-the change it finds leaves the queue. A compiler error or warning is traced by
+merge they fail with, starting at the change that edits the test's file, and the
+change it finds leaves the queue. A compiler error or warning is traced by
 building what the lane builds. The tests that ran beside a warning say only
-which tests to trace: the lane still has to pass without that change. A test that fails on `main` too is nobody's fault
-here. The others ride the next union, which runs only what they still need. Only
-Cargo's complete account of a failure counts. A crashed test binary, a lost
-build host or a commit that doesn't compile says nothing about a test. A lane
-that ends without a verdict runs once more, then its changes leave without
-blame.
+which tests to trace: the lane still has to pass without that change. A test
+that fails on `main` too is nobody's fault here. The others ride the next union,
+which runs only what they still need. Only Cargo's complete account of a failure
+counts. A crashed test binary, a lost build host or a commit that doesn't
+compile says nothing about a test. A lane that ends without a verdict runs once
+more, then its changes leave without blame.
 
 A change that left stays out until its head moves and you add the new one, or
 `--retry` queues the same head again. One that conflicts with `main` leaves
@@ -3184,14 +3185,14 @@ at once; one that conflicts only with another queued change waits for the next
 union.
 
 A lane that passes on a union counts for each head in it that reaches the lane,
-for as long as the others that do have landed or are still queued. If one
-leaves, the lane runs again without it, whatever took it out. Changes tested
-together land one after another, once all of them have passed and `land-pr
---dry-run` would let each of them. If one is refused even then, `add` says which
-changes `main` now holds without it, and the rest run its lanes again. `main`
-may also have moved since the union was made. Its
-[test sentinel](#watching-main-after-merges) reports what breaks either way. A
-push after review needs a new review and `add`; `main` moving does not.
+for as long as the others that do have landed or are still queued. If one leaves
+or gets a new head, the lane runs again without it, whatever took it out.
+Changes tested together land one after another, once all of them have passed and
+`land-pr --dry-run` would let each of them. If one is refused even then, `add`
+says which changes `main` now holds without it, and the rest run its lanes
+again. `main` may also have moved since the union was made. Its [test
+sentinel](#watching-main-after-merges) reports what breaks either way. A push
+after review needs a new review and `add`; `main` moving does not.
 
 If `add` itself is broken, or a fix for a `main` that doesn't compile can't pass
 because a test fails there too, run the lanes with the form below and land the

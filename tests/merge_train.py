@@ -112,7 +112,7 @@ class Fixture(unittest.TestCase):
         if also:
             (self.repo / also).write_text("also\n")
         head = self.commit(path, text)
-        self.git("push", "-q", "origin", f"{head}:refs/pull/{number}/head")
+        self.git("push", "-q", "--force", "origin", f"{head}:refs/pull/{number}/head")
         return head
 
     def run_train(self, *args):
@@ -689,6 +689,156 @@ class Queue(Fixture):
         self.patch(train, "ATTEMPTS", 2)
         self.assertEqual(self.run_train("run"), 2, self.output)
         self.assertIsNotNone(train.queued(train.look(self.directory), 3))
+
+    # ---- Changes that were tested together
+
+    def passed(self, number, lane, *others):
+        """Records a lane as passed on a union that also held OTHERS."""
+        with train.recorded(self.directory) as state:
+            train.queued(state, number)["passed"][lane] = {
+                "on": "union", "with": [[other, self.head(other)] for other in others]}
+
+    def test_a_new_head_cannot_replace_one_that_is_landing(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.queue(2, 3)
+        real, refused = train.attempt_landing, []
+
+        def attempt(root, directory, entry, *options):
+            if not options and not refused:
+                self.pull(3, "src/three.rs", "rewritten\n")
+                with self.assertRaisesRegex(train.Stop, "#3 is landing now") as found:
+                    self.queue(3)
+                refused.append(found.exception.status)
+            return real(root, directory, entry, *options)
+
+        self.patch(train, "attempt_landing", attempt)
+        self.run_train("run")
+        self.assertEqual(refused, [2])
+
+    def test_a_replaced_head_has_left_what_it_was_tested_with(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.queue(2, 3)
+        self.passed(2, "host", 3)
+        self.pull(3, "src/three.rs", "rewritten\n")
+        with train.recorded(self.directory) as state:
+            self.assertIn("host", train.passes(state, train.queued(state, 2)))
+            train.leave(state, 2, self.two, 0, "landed")
+        self.queue(3)
+        self.assertIn("main now holds #2 without #3", self.left(2)["notes"][0])
+
+    def test_nothing_lands_on_a_pass_that_ended_after_it_was_claimed(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.queue(2, 3)
+        real = train.attempt_landing
+
+        def attempt(root, directory, entry, *options):
+            if not options:
+                with train.recorded(directory) as state:
+                    train.leave(state, 3, self.head(3), train.LEFT_QUEUE, "gone")
+            return real(root, directory, entry, *options)
+
+        self.passed(2, "host", 3)
+        self.passed(3, "host", 2)
+        with patch.object(train, "attempt_landing", attempt):
+            for number in (3, 2):  # The first look says which lanes #3 reaches.
+                train.land_one(self.repo, self.directory, number, self.head(number))
+        self.assertEqual((self.lines("checked"), self.lines("landings")), (["2", "3"], []))
+
+    def test_a_follower_looks_at_what_its_change_lands_with(self):
+        # Nobody follows #3, whose CI ends only once the train has nothing left to run.
+        self.pull(3, "src/cli_three.rs", "cli\n", also="src/three.rs")
+        self.checks[self.head(3)] = {"Rust cli": "running"}
+        self.queue(3)
+        real, looks = train.ci_results, []
+
+        def ci_results(root, head, lanes):
+            if self.commands():
+                looks.append(head)
+                if len(looks) == 4:
+                    self.checks[self.head(3)] = {"Rust cli": "pass"}
+            return real(root, head, lanes)
+
+        self.patch(train, "ci_results", ci_results)
+        self.assertEqual(self.add(2), 0, self.output)
+        self.assertEqual((sorted(self.landed()), self.commands()), ([2, 3], ["test:host"]))
+        self.assertEqual(self.output.count("#2 waits for CI: Rust cli on #3"), 1)
+
+    def test_a_follower_looks_at_one_it_lands_with_that_nobody_has_looked_at(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.queue(2, 3)
+        self.passed(2, "host", 3)
+        self.passed(3, "host", 2)
+        self.assertEqual(self.add(2), 0, self.output)
+        self.assertEqual((self.landed(), self.commands()), ([2, 3], []))
+
+    def test_a_union_that_would_run_no_lane_is_not_made(self):
+        self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
+        self.queue(2, 3)
+        self.passed(2, "host", 3)
+        self.passed(3, "host", 2)
+        train.assemble(self.repo, self.directory, unreadable=(3,))
+        self.assertIsNone(train.look(self.directory)["union"])
+        train.assemble(self.repo, self.directory)
+        union = train.look(self.directory)["union"]
+        self.assertEqual(([change["number"] for change in union["changes"]], union["lanes"]), ([3, 2], {"ui": None}))
+
+    def test_groups_that_conflict_take_turns(self):
+        # Each group's finished change conflicts with what the other still has to test.
+        self.pull(3, "src/one.rs", "three\n")
+        self.pull(4, "src/two.rs", "four\n", also="src/a_four.rs")
+        self.pull(5, "src/two.rs", "five\n")
+        self.pull(6, "src/one.rs", "six\n", also="src/a_six.rs")
+        self.queue(3, 5, 4, 6)
+        for one, other in ((3, 4), (5, 6)):
+            self.passed(one, "host", other)
+            self.passed(other, "host", one)
+        train.assemble(self.repo, self.directory)
+        union = train.look(self.directory)["union"]
+        self.assertEqual(([change["number"] for change in union["changes"]], union["lanes"]), ([4, 3], {"ui": None}))
+
+    def test_a_lane_that_tests_a_moved_file_rests_on_who_edits_it(self):
+        self.pull(3, "src/b.rs", "fn edited() {}\n")
+        self.git("switch", "-q", "--detach", self.main)
+        self.git("mv", "src/b.rs", "src/a_moved.rs")
+        self.git("push", "-q", "origin", f"{self.commit('src/a_new.rs', 'four')}:refs/pull/4/head")
+        # Sharing a file that is still where it was says nothing of the kind.
+        self.pull(5, "src/five.rs", "five\n", also="shared.md")
+        self.pull(6, "src/a_six.rs", "six\n", also="shared.md")
+        self.queue(2, 3, 4, 5, 6)
+        train.assemble(self.repo, self.directory)
+        union = train.look(self.directory)["union"]
+        self.assertIn("edited", self.git("show", f"{union['sha']}:src/a_moved.rs"))
+        train.test_union(self.repo, self.directory)
+        state = train.look(self.directory)
+        self.assertEqual(train.passes(state, train.queued(state, 4))["ui"],
+                         [[3, self.head(3)], [6, self.head(6)]])
+        for number in (2, 5):
+            self.assertNotIn("ui", train.passes(state, train.queued(state, number)))
+
+    def test_a_pass_that_still_counts_is_kept(self):
+        self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
+        self.queue(1, 3)
+        self.passed(3, "ui")
+        train.assemble(self.repo, self.directory)
+        train.test_union(self.repo, self.directory)
+        state = train.look(self.directory)
+        self.assertEqual(train.passes(state, train.queued(state, 3)), {"ui": [], "host": []})
+        self.assertEqual(train.passes(state, train.queued(state, 1)), {"ui": [[3, self.head(3)]]})
+
+    def test_a_group_cut_off_while_landing_is_pointed_out(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.pull(5, "docs/five.md", "five\n")
+        self.queue(2, 3, 5)
+        self.passed(2, "host", 3)
+        self.passed(3, "host", 2)
+        with train.recorded(self.directory) as state:
+            train.leave(state, 2, self.two, 0, "landed")
+        self.assertEqual(self.add(2), 0, self.output)
+        self.assertIn("#3 was tested with it and is still queued", self.output)
+        self.assertNotIn("#5", self.output)
+        # Only those it was tested with hear what main holds without it.
+        self.assertEqual(self.run_train("drop", "3"), 0)
+        self.assertEqual((len(self.left(2)["notes"]), train.look(self.directory)["queue"][0]["notes"]), (1, []))
 
     # ---- What land-pr answers
 

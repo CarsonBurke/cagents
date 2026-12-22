@@ -460,7 +460,9 @@ def leave(state, number, head, status, reason):
         note = (f"{land.BASE} now holds {' and '.join(f'#{other}' for other in sorted(beside, key=int))} without "
                 f"#{number}, which they were tested with. No lane has run on that combination")
         say(note)
-        for one in (left, *beside.values(), *state["queue"]):
+        with_it = [one for one in state["queue"]
+                   if any([number, head] in found["with"] for found in one["passed"].values())]
+        for one in (left, *beside.values(), *with_it):
             one["notes"].append(note)
     state["left"][str(number)] = left
 
@@ -491,7 +493,10 @@ def join(root, directory, args):
         if rejoined(state):
             return None
         if entry := queued(state, number):
-            state["queue"].remove(entry)
+            if landing(entry):
+                raise Stop(2, f"#{number} is landing now at {entry['head'][:12]}, with what it was tested with; add "
+                              "this head again once `scripts/merge-train list` no longer says so")
+            leave(state, number, entry["head"], LEFT_QUEUE, f"replaced by {reviewed[:12]}")
         left = state["left"].pop(str(number), None)
         state["queue"].append({
             "number": number, "head": reviewed, "by": args.by, "unseen": args.unseen, "options": options,
@@ -695,18 +700,20 @@ def attempt_landing(root, directory, entry, *options):
     """Runs land-pr for a change this process has claimed. None if it landed,
     or with --dry-run would; else whether to try again."""
     number, head = entry["number"], entry["head"]
-    process = subprocess.Popen(
-        [f"{SCRIPTS}/land-pr", str(number), "--expect-head", head, "--timeout", LAND_MINUTES, *entry["options"],
-         *options], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        start_new_session=True)
+    process = None
     try:
         with recorded(directory) as state:
-            if (entry := queued(state, number, head)) is None:
-                return False  # Another head of it was queued meanwhile.
+            # What it was tested with may have left since it was claimed.
+            if (entry := queued(state, number, head)) is None or not ready(state, entry):
+                return False
+            process = subprocess.Popen(
+                [f"{SCRIPTS}/land-pr", str(number), "--expect-head", head, "--timeout", LAND_MINUTES,
+                 *entry["options"], *options], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, start_new_session=True)
             entry["landing"].append([process.pid, started_at(process.pid)])
         output = process.communicate()[0]
     finally:
-        if process.poll() is None:
+        if process and process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait()
     status = process.returncode
@@ -746,29 +753,46 @@ def assemble(root, directory, unreadable=()):
         if change.head == entry["head"]:
             changes.append(change)
 
-    _, aboard, _ = merge(root, base, changes)
+    merge(root, base, changes)  # Adds the lanes they reach once merged.
     # Only what still needs a lane rides, so that a lane runs for no one else,
-    # with what will land beside it.
+    # each followed by what will land beside it, so that every union gets
+    # something further.
     state = look(directory)
+    entries = {id(change): queued(state, change.entry["number"], change.head) for change in changes}
+    union, riding, tried, needed = base, [], [], set()
 
-    def rides(change):
-        entry = queued(state, change.entry["number"], change.head)
-        return entry and (lacks(state, entry, change.lanes) or waits_for_union(state, entry))
+    def board(change):
+        nonlocal union
+        if change not in tried:
+            tried.append(change)
+            merged, on, _ = merge(root, union, [change])
+            if on:
+                union = merged
+                needed.update(lacks(state, entries[id(change)], change.lanes))
+                riding.append((change, union))
+        return any(change is other for other, _ in riding)
 
-    union, chain, needed = base, [], set()
-    for change in aboard:
-        if not rides(change):
-            continue
-        merged, on, _ = merge(root, union, [change])
-        if on:
-            union = merged
-            needed |= lacks(state, queued(state, change.entry["number"], change.head), change.lanes)
-            chain.append({"number": change.entry["number"], "head": change.head, "at": union,
-                          "lanes": sorted(change.lanes)})
-    riding = {link["number"] for link in chain}
     for change in changes:
-        if change.entry["number"] not in riding and rides(change):
+        entry = entries[id(change)]
+        if not entry or not lacks(state, entry, change.lanes):
+            continue
+        if not board(change):
             say(f"{change.name} waits for the next union, because it conflicts with another change")
+            continue
+        for other in changes:
+            beside = entries[id(other)]
+            if beside and (beside in together(state, entry) or entry in together(state, beside)):
+                board(other)
+    # A lane that one change reaches with a file it moved also tests what
+    # another did to that file, wherever that was.
+    lanes = {id(change): set(change.lanes) for change, _ in riding}
+    for change, _ in riding:
+        for other, _ in riding:
+            if other is not change and any(git(root, "cat-file", "-e", f"{union}:{path}", check=False).returncode
+                                           for path in change.files & other.files):
+                lanes[id(change)] |= other.lanes
+    chain = [{"number": change.entry["number"], "head": change.head, "at": at, "lanes": sorted(lanes[id(change)])}
+             for change, at in riding]
     with recorded(directory) as state:
         state["union"] = {"base": base, "sha": union, "changes": chain, "lanes": dict.fromkeys(sorted(needed)),
                           "unclear": [], "probes": {}} if chain else None
@@ -1013,7 +1037,8 @@ def test_union(root, directory):
             if result == PASSED:
                 tested = [[change["number"], change["head"]] for change in union["changes"] if lane in change["lanes"]]
                 for change in riding(state):
-                    if lane in change["lanes"]:
+                    # One it has already rests on fewer changes, or as many.
+                    if lane in change["lanes"] and lane not in passes(state, queued(state, change["number"])):
                         queued(state, change["number"])["passed"][lane] = {"on": union["sha"], "with": [
                             other for other in tested if other[0] != change["number"]]}
 
@@ -1124,7 +1149,7 @@ def follow(root, directory, number, head):
             return {"status": LEFT_QUEUE, "reason": "somebody queued another head of it", "notes": []}
         return None
 
-    said, tried, again, failed = False, None, 0, 0
+    said, told, tried, again, failed = False, "", None, 0, 0
     while (result := outcome(state := look(directory))) is None:
         entry = queued(state, number, head)
         now = [entry["passed"], ready(state, entry)]
@@ -1132,6 +1157,11 @@ def follow(root, directory, number, head):
             tried = now
             try:
                 waits = land_one(root, directory, number, head)
+                # What it lands with may have nobody of its own to look at it.
+                state = look(directory)
+                for one in together(state, entry) if (entry := queued(state, number, head)) else ():
+                    if one is not entry and (one["lanes"] is None or one["ci"]):
+                        waits = land_one(root, directory, one["number"], one["head"]) or waits
                 failed = 0
             except PASSING_ERRORS as error:
                 failed += 1
@@ -1144,6 +1174,11 @@ def follow(root, directory, number, head):
         # With no lane left to run, it waits only for its CI, not for a union.
         if not waits_for_union(state, entry):
             again = min(again, time.monotonic() + LAND_RETRY)
+            behind = ", ".join(f"Rust {lane} on #{one['number']}"
+                               for one in together(state, entry) for lane in one["ci"])
+            if behind and behind != told:
+                say(f"#{number} waits for CI: {behind}")
+            told = behind
             time.sleep(FOLLOW)
             continue
         with contextlib.suppress(Busy), only_train(directory):
@@ -1217,6 +1252,12 @@ def queue_main(root, argv):
             raise
     for note in result["notes"]:
         print(note)
+    if result["status"] == 0:
+        # Its followers may all have stopped once this one had landed.
+        for entry in look(directory)["queue"]:
+            if [args.number, args.reviewed] in [other for found in entry["passed"].values() for other in found["with"]]:
+                print(f"#{entry['number']} was tested with it and is still queued. If nobody follows that one, "
+                      "`scripts/merge-train run` does")
     print(f"#{args.number} at {args.reviewed[:12]}: {result['reason']}", flush=True)
     return result["status"]
 
