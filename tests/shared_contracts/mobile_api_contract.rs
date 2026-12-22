@@ -381,27 +381,16 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok output page",
-            server(ServerLine::Ok {
-                id: 20,
-                page: Some(DetailPage {
+            server(ServerLine::Ok { id: 20, reply: Reply { page: Some(DetailPage {
                     body: DetailBody::Output {
                         text: "Done\n".into(),
                     },
                     next: Some("next".into()),
-                }),
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                }), ..Reply::default() } }),
         ),
         (
             "ok diff page",
-            server(ServerLine::Ok {
-                id: 21,
-                page: Some(DetailPage {
+            server(ServerLine::Ok { id: 21, reply: Reply { page: Some(DetailPage {
                     body: DetailBody::Diff {
                         patches: vec![DiffPart {
                             item: "edit".into(),
@@ -410,32 +399,16 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         }],
                     },
                     next: None,
-                }),
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                }), ..Reply::default() } }),
         ),
         (
             "ok image page",
-            server(ServerLine::Ok {
-                id: 22,
-                page: Some(DetailPage {
+            server(ServerLine::Ok { id: 22, reply: Reply { page: Some(DetailPage {
                     body: DetailBody::Image {
                         base64: "aW1hZ2U=".into(),
                     },
                     next: None,
-                }),
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                }), ..Reply::default() } }),
         ),
         (
             "conversation.interrupt",
@@ -515,36 +488,18 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok command list",
-            server(ServerLine::Ok {
-                id: 28,
-                page: None,
-                commands: Some(vec![CommandSummary {
+            server(ServerLine::Ok { id: 28, reply: Reply { commands: Some(vec![CommandSummary {
                     id: command(),
                     revision: 2,
                     name: "Review changes".into(),
                     description: Some("Review a pull request".into()),
                     accepts: CommandAccepts::PullRequest,
                     input: Some("What to focus on".into()),
-                }]),
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                }]), ..Reply::default() } }),
         ),
         (
             "ok command run started",
-            server(ServerLine::Ok {
-                id: 29,
-                page: None,
-                commands: None,
-                session: Some(session()),
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 29, reply: Reply { session: Some(session()), ..Reply::default() } }),
         ),
         (
             "error command already running",
@@ -685,16 +640,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok",
-            server(ServerLine::Ok {
-                id: 7,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 7, reply: Reply::default() }),
         ),
         (
             "error",
@@ -1404,12 +1350,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok work options",
-            server(ServerLine::Ok {
-                id: 50,
-                page: None,
-                commands: None,
-                session: None,
-                start: Some(Box::new(StartOptions {
+            server(ServerLine::Ok { id: 50, reply: Reply { start: Some(Box::new(StartOptions {
                     providers: vec![
                         StartProvider {
                             id: "claude".into(),
@@ -1444,29 +1385,16 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     default_provider: Some("claude".into()),
                     can_create_worktrees: true,
                     worktrees: vec!["feature/invoices".into()],
-                })),
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "ok work options for a folder with no provider",
-            server(ServerLine::Ok {
-                id: 51,
-                page: None,
-                commands: None,
-                session: None,
-                start: Some(Box::new(StartOptions {
+            server(ServerLine::Ok { id: 51, reply: Reply { start: Some(Box::new(StartOptions {
                     providers: Vec::new(),
                     default_provider: None,
                     can_create_worktrees: false,
                     worktrees: Vec::new(),
-                })),
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "worktree.create",
@@ -1480,16 +1408,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok worktree",
-            server(ServerLine::Ok {
-                id: 52,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: Some("fix/totals".into()),
-                channel: None,
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 52, reply: Reply { worktree: Some("fix/totals".into()), ..Reply::default() } }),
         ),
         (
             "channel.create",
@@ -1517,16 +1436,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok channel",
-            server(ServerLine::Ok {
-                id: 53,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: Some("6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into()),
-                agent: None,
-            }),
+            server(ServerLine::Ok { id: 53, reply: Reply { channel: Some("6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into()), ..Reply::default() } }),
         ),
         (
             "session.start",
@@ -1562,29 +1472,11 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok session started",
-            server(ServerLine::Ok {
-                id: 55,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e2f".into()),
-            }),
+            server(ServerLine::Ok { id: 55, reply: Reply { agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e2f".into()), ..Reply::default() } }),
         ),
         (
             "ok session started with its session",
-            server(ServerLine::Ok {
-                id: 56,
-                page: None,
-                commands: None,
-                session: Some(session()),
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e30".into()),
-            }),
+            server(ServerLine::Ok { id: 56, reply: Reply { session: Some(session()), agent: Some("0f5c9d1e-2a3b-4c5d-8e6f-7a8b9c0d1e30".into()), ..Reply::default() } }),
         ),
         (
             "error session.start outcome unknown",
@@ -1622,12 +1514,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "ok work options with the remembered model",
-            server(ServerLine::Ok {
-                id: 59,
-                page: None,
-                commands: None,
-                session: None,
-                start: Some(Box::new(StartOptions {
+            server(ServerLine::Ok { id: 59, reply: Reply { start: Some(Box::new(StartOptions {
                     providers: vec![StartProvider {
                         id: "codex".into(),
                         label: "Codex".into(),
@@ -1644,11 +1531,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     default_provider: Some("codex".into()),
                     can_create_worktrees: true,
                     worktrees: Vec::new(),
-                })),
-                worktree: None,
-                channel: None,
-                agent: None,
-            }),
+                })), ..Reply::default() } }),
         ),
         (
             "session.start with a model and reasoning",

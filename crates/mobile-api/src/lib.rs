@@ -557,30 +557,8 @@ pub enum ServerLine {
     Welcome(Welcome),
     Ok {
         id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        page: Option<DetailPage>,
-        /// The `list_commands` result, including an empty list when applicable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        commands: Option<Vec<CommandSummary>>,
-        /// The conversation UUID for a started or replayed `run_command`,
-        /// or the session a `session.start` began, when the computer has
-        /// made it by the time it answers.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<String>,
-        /// The `work.options` result.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        start: Option<Box<StartOptions>>,
-        /// The worktree `worktree.create` made or found, as
-        /// [`Channel::worktree`] names it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree: Option<String>,
-        /// The channel `channel.create` made, by [`Channel::id`].
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        channel: Option<String>,
-        /// The agent `session.start` started, as a session's
-        /// [`Agent::id`] names it once the session is listed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent: Option<String>,
+        #[serde(flatten)]
+        reply: Reply,
     },
     /// `id` is absent for an error that answers no request, such as a line
     /// that isn't JSON or a refused `hello`.
@@ -590,6 +568,36 @@ pub enum ServerLine {
         error: Error,
     },
     Event(Event),
+}
+
+/// What an answered request returns beside its `id`: at most what its op
+/// says it answers with, and nothing for most.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<DetailPage>,
+    /// The `list_commands` result, including an empty list when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<CommandSummary>>,
+    /// The conversation UUID for a started or replayed `run_command`,
+    /// or the session a `session.start` began, when the computer has
+    /// made it by the time it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The `work.options` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Box<StartOptions>>,
+    /// The worktree `worktree.create` made or found, as
+    /// [`Channel::worktree`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The channel `channel.create` made, by [`Channel::id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The agent `session.start` started, as a session's
+    /// [`Agent::id`] names it once the session is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
