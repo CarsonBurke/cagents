@@ -10,7 +10,11 @@ worked-fold scene sends, one after another:
     frames.py thanks FRAMES     work the reader steers, and a long answer: it
                                 pauses until the scene, having steered it,
                                 creates fixture-release.worked-steer
-    frames.py release FRAMES    one command and its answer
+    frames.py release FRAMES    one command and a long answer: it pauses
+                                before the answer until the scene creates
+                                fixture-release.worked-release
+    frames.py credits FRAMES    one command and its answer, pausing likewise
+                                for fixture-release.worked-credits
 
 With --helper-finishes RELEASE, once the turn has answered, the survey's
 helper finishes when the scene creates fixture-release.RELEASE.
@@ -56,7 +60,23 @@ TURNS = {
        "If the test flakes again, the barrier's wait is the first place to look."),
     "release": ([
         ("bash", "sed -n 1,8p docs/release.md", "# Release\n\n1. Bump the version."),
-    ], "Added the fix to the release notes."),
+        ("pause", "worked-release"),
+        # Long enough to keep the exchange before it clear of a short window's
+        # end, where a reader would be following rather than reading back.
+    ], "Added the fix to the release notes, under Fixes:\n\n"
+       "- A timer test no longer fails when its reader starts late.\n\n"
+       "The rest of the draft is unchanged. Before it goes out:\n\n"
+       "1. Bump the version in the workspace manifest.\n"
+       "2. Move the changelog's Unreleased entries under that version.\n"
+       "3. Run the whole suite once from a clean checkout.\n"
+       "4. Tag the commit and push the tag.\n"
+       "5. Wait for the packages to finish building.\n"
+       "6. Read the published notes against the changelog.\n\n"
+       "The nightly job runs from the tag, so it needs no change of its own."),
+    "credits": ([
+        ("bash", "sed -n 1,6p CONTRIBUTORS.md", "# Contributors"),
+        ("pause", "worked-credits"),
+    ], "The notes credit whoever reported the flaky test, as the last ones did."),
 }
 
 # The survey's helper, which a later turn can finish.
