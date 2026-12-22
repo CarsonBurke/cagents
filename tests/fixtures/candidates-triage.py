@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 """Give a native-evidence fixture a Candidates list to triage.
 
-Run it in a session's fixture, with the session's `cagents` on PATH, before
-the projects are opened:
-    scripts/native-evidence env python3 tests/fixtures/candidates-triage.py
+Run it in a session's fixture before the projects are opened, with the
+session's own `cagents`, which is not on its PATH:
+    scripts/native-evidence env sh -c 'exec python3 "$0" \\
+        --cagents "$CARGO_TARGET_DIR/dev-runtime/cagents"' \\
+        "$PWD/tests/fixtures/candidates-triage.py"
 
 It makes three Git projects, atlas, beacon and comet, under triage/ in the
 fixture, each with a github.com remote under octo-org, and seeds the offline
