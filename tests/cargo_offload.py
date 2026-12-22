@@ -3042,6 +3042,7 @@ class RemoteRun(unittest.TestCase):
     def test_test_lease_records_the_build_and_run_phases_on_release(self):
         for kind, subcommand, expected in (("test:2:run", "test", True),
                                            ("clippy:2", "clippy", True),
+                                           ("hold:lanes.sh", "clippy", True),
                                            ("doc:2", "doc", False)):
             with self.subTest(kind=kind), self.slots() as base:
                 lease, lines = self.lease(base, slots=1, kind=kind)
@@ -3067,6 +3068,7 @@ class RemoteRun(unittest.TestCase):
                 if expected:
                     phases = row["phases"]
                     self.assertEqual((phases["version"], phases["sync_ms"], phases["status"]), (1, 123, 0))
+                    self.assertEqual(phases["lanes"], ["cli"])
                     fields = ["prepare_ms", "share_wait_ms", "build_ms"]
                     if subcommand == "test":
                         fields.append("run_ms")

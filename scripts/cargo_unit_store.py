@@ -126,6 +126,29 @@ def parse_dep_info(text):
     return sorted(files), environment
 
 
+def source_key(arguments, slot, dep_info):
+    """What a compile was of, whichever slot ran it: its command, the files it
+    read and the variables it used, but not the crates it links to. Two
+    compiles of one key repeat each other unless a crate below them changed."""
+    named = re.compile(re.escape(str(slot)) + r"(?![\w.-])")
+    words, given = [], iter(arguments)
+    for word in given:
+        value = word
+        if word in ("-C", "-L", "--extern"):
+            value = next(given, "")
+        name = value.removeprefix("-C").removeprefix("--extern=")
+        if (word.startswith("-L") or name.startswith("incremental=")
+                or word.startswith(("--remap-path-prefix=", "-Zthreads="))):
+            continue
+        if word.startswith("--extern"):
+            value = name.partition("=")[0]
+        words.append(named.sub(VIRTUAL, value))
+    text = dep_info.read_text()
+    files, environment = parse_dep_info(re.sub(re.escape(VIRTUAL) + r"(?![\w.-])", lambda _: str(slot), text))
+    return digest_of([words, [[named.sub(VIRTUAL, name), file_digest(name)] for name in files],
+                      sorted((name, value and named.sub(VIRTUAL, value)) for name, value in environment.items())])
+
+
 def package_files(package, workspace):
     """The files a procedural macro might read from a package in the checkout
     without rustc reporting it: manifests, as `proc-macro-crate` does, and
@@ -562,8 +585,13 @@ class Unit:
                         shutil.rmtree(path, ignore_errors=True)
 
 
+# Why `unit` gave None for a command the store can't share.
+unsupported = None
+
+
 def unit(arguments):
     """The store's view of this rustc command, or None to compile it as is."""
+    global unsupported
     if os.environ.get(SETTING, "1") in ("", "0"):
         return None
     try:
@@ -574,5 +602,9 @@ def unit(arguments):
         if (slot.parent / "unit-store/off").exists():
             return None  # For every caller of this host at once.
         return Unit(arguments, slot, slot / "src", Path(build))
-    except (Unsupported, OSError, KeyError, ValueError):
+    except Unsupported as error:
+        unsupported = str(error)
+        return None
+    except (OSError, KeyError, ValueError) as error:
+        unsupported = type(error).__name__
         return None

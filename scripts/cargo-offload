@@ -2664,7 +2664,7 @@ if command == "lease":
     # drops its flock, even if it leaves the file behind.
     with proof_gate:
         generation = os.urandom(16).hex()
-        if kind.partition(":")[0] in TIMED_COMMANDS:
+        if kind.partition(":")[0] in (*TIMED_COMMANDS, "hold"):
             phase_log = timing.open_lease(slot, generation)
         proof_path = os.path.join(slot, "lease-live")
         lease_proof = open(proof_path + ".new", "w")
@@ -2922,12 +2922,15 @@ elif command in ("run", "run-client"):
     environment.pop("CAGENTS_BUILD_OFFLOAD_TEST_GENERATION", None)
     phase_log = None
     sync_ms = request.get("phase_sync_ms")
-    if type(sync_ms) is int and not request.get("operation"):
+    lane = timing.lane(arguments)
+    environment[timing.LANE] = lane
+    if type(sync_ms) is int:
         try:
             path = timing.path_for(base, request.get("generation"))
             if path.is_file():
                 phase_log = path
                 timing.record(phase_log, "sync_ms", sync_ms)
+                timing.record(phase_log, "lane", lane)
                 environment[timing.ENV] = str(phase_log)
         except (OSError, ValueError):
             pass
@@ -4030,7 +4033,7 @@ class Offload:
                    "outputs": sorted({remote_target, *(remote for remote, _ in directories.values())}),
                    "tools": self.tools, "shares": self.shares,
                    "compiles": self.compile_identity(os.path.relpath(os.path.realpath(os.getcwd()), top))}
-        if self.plan.subcommand in TIMED_COMMANDS and self.held_operation is None:
+        if self.plan.subcommand in TIMED_COMMANDS:
             request["phase_sync_ms"] = sync_ms
         command, status = self.start_command(slot, os.path.relpath(cwd, top), arguments, request)
         if command is None:
