@@ -106,9 +106,11 @@ class Fixture(unittest.TestCase):
         self.git("commit", "-q", "-m", path)
         return self.git("rev-parse", "HEAD")
 
-    def pull(self, number, path, text):
+    def pull(self, number, path, text, also=None):
         """A pull request from main as the fixture made it, known here only through origin."""
         self.git("switch", "-q", "--detach", self.main)
+        if also:
+            (self.repo / also).write_text("also\n")
         head = self.commit(path, text)
         self.git("push", "-q", "origin", f"{head}:refs/pull/{number}/head")
         return head
@@ -458,6 +460,9 @@ class Queue(Fixture):
     def commands(self):
         return [line.split()[0] for line in self.lines("commands")]
 
+    def holds(self, commit, path):
+        return bool(self.git("ls-tree", commit, "--", path))
+
     @property
     def directory(self):
         return train.train_directory(self.repo)
@@ -585,9 +590,11 @@ class Queue(Fixture):
                 words = ("add", str(number), "--reviewed", self.head(number))
                 self.assertEqual(self.run_train(*words), train.LEFT_QUEUE, self.output)
                 self.assertLeft(number, train.LEFT_QUEUE, "no before and after screenshots")
+                self.assertEqual(self.commands(), [] if number == 1 else ["test:ui"])
                 self.bodies[number] = "![](x/pr-screenshots/before-a.webp) ![](x/pr-screenshots/after-a.webp)"
                 self.assertEqual(self.run_train(*words, "--retry"), 0, self.output)
-        # The lane it passed still counts for that head.
+                self.assertEqual(self.commands(), ["test:ui"])
+        # Without them it takes no lane's time, and here only one had a lane.
         self.assertEqual(self.commands(), ["test:ui"])
 
     def test_what_cannot_be_read_does_not_land(self):
@@ -753,6 +760,38 @@ class Queue(Fixture):
         self.assertEqual(self.landed(), [1])
         self.assertEqual(self.commands(), ["test:ui", "build:ui", "build:ui", "test:ui"])
 
+    def test_what_passed_with_a_change_that_leaves_runs_again_without_it(self):
+        # As when a branch only warned in ui, while the host lane it also
+        # reaches had passed for everyone.
+        self.pull(3, "src/a_warns.rs", "WARN\n", also="src/host.rs")
+        self.ride(2, 3)
+        self.assertLeft(3, train.FAILED, "ui: it doesn't compile without warnings with it and not without it")
+        self.assertEqual(self.landed(), [2])
+        hosts = [line.split()[1] for line in self.lines("commands") if line.startswith("test:host")]
+        self.assertEqual([self.holds(union, "src/host.rs") for union in hosts], [True, False])
+        self.assertTrue(all(self.holds(union, "src/c.rs") for union in hosts))
+
+    def test_changes_tested_together_wait_for_each_other_and_ride_together(self):
+        self.pull(3, "src/a_more.rs", "three\n", also="src/host.rs")
+        self.pull(4, "src/a_break.rs", "BREAK far\n")
+        self.queue(2, 3, 4)
+        real, landed = train.Trial.blame, []
+
+        def blame(trial, lane):
+            # Host has passed for #2 and #3, and ui, which #3 needs too, hasn't.
+            self.assertFalse(train.land_one(self.repo, self.directory, 2, self.two))
+            landed.append(self.landed())
+            return real(trial, lane)
+
+        with patch.object(train.Trial, "blame", blame):
+            self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual((landed, sorted(self.landed())), ([[]], [2, 3]))
+        self.assertLeft(4, train.FAILED, "fails with it and not without it")
+        # #4 doesn't reach host, so that stands; #2 rides along as it lands with #3.
+        tested = [line.split() for line in self.lines("commands") if line.startswith("test:")]
+        self.assertEqual(sorted(name for name, _ in tested), ["test:host", "test:ui", "test:ui"])
+        self.assertTrue(self.holds(tested[-1][1], "src/c.rs"))
+
     def test_tests_that_ran_beside_a_warning_still_count(self):
         self.pull(3, "src/a_warns.rs", "WARN\n")
         self.pull(4, "src/a_fine.rs", "four\n")
@@ -803,7 +842,7 @@ class Queue(Fixture):
         ended = failed + "error: 1 target failed:\n    `-p app --test it`\n"
         crash = "  process didn't exit successfully: `it` (signal: 6, SIGABRT: process abort signal)\n"
         warning = "warning: unused import\n --> src/lib.rs:1:1\n"
-        warned = warning + "cargo-lane: 1 warning from the workspace's crates (src/lib.rs:1); main's build check fails\n"
+        warned = warning + "cargo-lane: 1 warning from the workspace's crates (src/lib.rs:1); main's check fails\n"
         refused = "error[E0061]: wrong arguments\n --> src/lib.rs:1:1\n"
         killed = warned + "error: could not compile `app` (lib)\n\nCaused by:\n  (signal: 9, SIGKILL: kill)\n"
         nothing = (train.UNKNOWN, [], [])

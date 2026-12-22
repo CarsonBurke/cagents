@@ -20,9 +20,10 @@ queue is empty.
 
 A failed lane's failing tests run again on the same union, then at points
 along the order its changes were merged in, until the first change they fail
-with is known. That one leaves the queue; the others that reach the lane ride
-the next union. A lane that passed is not run again for the same head. Only
-Cargo's own complete account of a failure counts: a crash, a lost build host
+with is known. That one leaves the queue, and the others ride the next union.
+Whatever a change passed with one that left runs again without it. Other passes
+stand for the same head, and changes tested together land once all of them can.
+Only Cargo's own complete account of a failure counts: a crash, a lost build host
 or a commit that doesn't compile says nothing about a test.
 
 A change leaves the queue when it lands, when its head is no longer the
@@ -481,7 +482,7 @@ def join(root, directory, args):
         left = state["left"].pop(str(number), None)
         state["queue"].append({
             "number": number, "head": reviewed, "by": args.by, "unseen": args.unseen, "options": options,
-            "passed": left["passed"] if left and left["head"] == reviewed else {}, "lanes": [], "ci": [],
+            "passed": left["passed"] if left and left["head"] == reviewed else {}, "lanes": None, "ci": [],
             "notes": [], "errors": 0, "landing": [], "added": time.time()})
         say(f"#{number} queued at {reviewed[:12]}, reviewed according to {args.by}; {len(state['queue'])} in the queue")
     if not args.unseen and not shows(pr.get("body")):
@@ -557,14 +558,47 @@ def withdraw(root, directory, number, head, reason):
     return False
 
 
-def lacks(entry):
+def present(state, number, head):
+    """Whether a change is on main, or still to land."""
+    left = state["left"].get(str(number))
+    return bool(queued(state, number, head) or left and left["head"] == head and left["status"] == 0)
+
+
+def passes(state, entry):
+    """The lanes a queued change has passed, each with the other changes it was
+    tested with. One of those that leaves takes the pass with it, because
+    nothing has tested what main becomes without that one."""
+    return {lane: found["with"] for lane, found in entry["passed"].items()
+            if all(present(state, *other) for other in found["with"])}
+
+
+def lacks(state, entry, lanes=None):
     """The lanes a queued change needs from a union."""
-    return set(entry["lanes"]) - set(entry["passed"]) - set(entry["ci"])
+    return set(entry["lanes"] or () if lanes is None else lanes) - set(passes(state, entry)) - set(entry["ci"])
+
+
+def together(state, entry):
+    """The change and every queued one its passes rest on, which land once all
+    of them can."""
+    found = [entry]
+    for one in found:
+        others = (queued(state, *other) for tested in passes(state, one).values() for other in tested)
+        found += [other for other in {id(other): other for other in others if other}.values() if other not in found]
+    return found
+
+
+def waits_for_union(state, entry):
+    return any(lacks(state, one) for one in together(state, entry))
+
+
+def ready(state, entry):
+    return all(one["lanes"] is not None and not lacks(state, one) and not one["ci"] for one in together(state, entry))
 
 
 def land_one(root, directory, number, head):
-    """Lands the queued change if every lane it reaches has passed. Whether it
-    now waits only for something outside the train, such as its CI."""
+    """Lands the queued change if every lane it reaches has passed, and every
+    lane of the changes it was tested with. Whether it now waits only for
+    something outside the train, such as CI."""
     base = fetch_change(root, directory)
     change = fetch_change(root, directory, number)
     if change.head != head:
@@ -577,7 +611,12 @@ def land_one(root, directory, number, head):
     entry = queued(look(directory), number, head)
     if entry is None:
         return False
-    ask = (change.lanes & CI_LANES) - set(entry["passed"])
+    visible = change.lanes & VISIBLE or any(path.startswith(VISIBLE_FOLDERS) for path in change.files)
+    if visible and not entry["unseen"]:
+        if not shows(land.api(f"repos/{land.origin_repository(root)}/pulls/{number}").get("body")):
+            return withdraw(root, directory, number, head, "its description has no before and after screenshots; put "
+                            "them there, or say --nothing-visible REASON, and add it with --retry")
+    ask = (change.lanes & CI_LANES) - set(passes(look(directory), entry))
     results = ci_results(root, head, ask) if ask else {}
     ended = {result: ", ".join(f"Rust {lane}" for lane in sorted(results) if results[lane] == result)
              for result in (BROKE, UNKNOWN)}
@@ -586,7 +625,7 @@ def land_one(root, directory, number, head):
         if entry is None:
             return False
         entry["lanes"] = sorted(change.lanes)
-        entry["passed"].update({lane: "CI" for lane, result in results.items() if result == PASSED})
+        entry["passed"].update({lane: {"on": "CI", "with": []} for lane, result in results.items() if result == PASSED})
         entry["ci"] = sorted(lane for lane, result in results.items() if result is None)
         if ended[BROKE]:
             leave(state, number, head, FAILED, f"CI's check {ended[BROKE]} failed. If its summary says `none` it "
@@ -596,19 +635,12 @@ def land_one(root, directory, number, head):
             leave(state, number, head, LEFT_QUEUE, f"CI's check {ended[UNKNOWN]} ended without judging it; run it "
                   "again there, then add this with --retry")
             return False
-        if lacks(entry):
+        if waits_for_union(state, entry):
             return False
-        if entry["ci"] or landing(entry):
+        if landing(entry) or not ready(state, entry):
             return True
         entry["landing"] = [me()]
     try:
-        visible = change.lanes & VISIBLE or any(path.startswith(VISIBLE_FOLDERS) for path in change.files)
-        if visible and not entry["unseen"]:
-            if not shows(land.api(f"repos/{land.origin_repository(root)}/pulls/{number}").get("body")):
-                with recorded(directory) as state:
-                    leave(state, number, head, LEFT_QUEUE, "it is ready, but its description has no before and after "
-                          "screenshots; put them there, or say --nothing-visible REASON, and add it with --retry")
-                return False
         return attempt_landing(root, directory, entry)
     finally:
         # Held until here, so that nobody drops or lands it while this one
@@ -669,24 +701,28 @@ def assemble(root, directory, unreadable=()):
         if change.head == entry["head"]:
             changes.append(change)
 
-    def needs(change, lanes):
-        return set(lanes) - set(change.entry["passed"]) - set(change.entry["ci"])
-
     _, aboard, _ = merge(root, base, changes)
-    # Only what still needs a lane rides, so that a lane runs for no one else.
+    # Only what still needs a lane rides, so that a lane runs for no one else,
+    # with what will land beside it.
+    state = look(directory)
+
+    def rides(change):
+        entry = queued(state, change.entry["number"], change.head)
+        return entry and (lacks(state, entry, change.lanes) or waits_for_union(state, entry))
+
     union, chain, needed = base, [], set()
     for change in aboard:
-        if not needs(change, change.lanes):
+        if not rides(change):
             continue
         merged, on, _ = merge(root, union, [change])
         if on:
             union = merged
-            needed |= needs(change, change.lanes)
+            needed |= lacks(state, queued(state, change.entry["number"], change.head), change.lanes)
             chain.append({"number": change.entry["number"], "head": change.head, "at": union,
                           "lanes": sorted(change.lanes)})
     riding = {link["number"] for link in chain}
     for change in changes:
-        if change.entry["number"] not in riding and needs(change, change.lanes):
+        if change.entry["number"] not in riding and rides(change):
             say(f"{change.name} waits for the next union, because it conflicts with another change")
     with recorded(directory) as state:
         state["union"] = {"base": base, "sha": union, "changes": chain, "lanes": dict.fromkeys(sorted(needed)),
@@ -930,12 +966,17 @@ def test_union(root, directory):
                 return
             state["union"]["lanes"][lane] = result
             if result == PASSED:
+                tested = [[change["number"], change["head"]] for change in union["changes"] if lane in change["lanes"]]
                 for change in riding(state):
                     if lane in change["lanes"]:
-                        queued(state, change["number"])["passed"][lane] = union["sha"]
+                        queued(state, change["number"])["passed"][lane] = {"on": union["sha"], "with": [
+                            other for other in tested if other[0] != change["number"]]}
 
+    # Passing with a change that has left meanwhile would count for nobody.
     pending = [lane for lane, result in union["lanes"].items()
-               if result is None and any(lane in change["lanes"] for change in riding(state))]
+               if result is None and any(lane in change["lanes"] for change in riding(state))
+               and all(present(state, change["number"], change["head"])
+                       for change in union["changes"] if lane in change["lanes"])]
     if pending:
         say(f"{union['sha'][:12]} carries {', '.join(f"#{change['number']}" for change in union['changes'])} and "
             f"runs {', '.join(pending)}; logs in {trial.logs}")
@@ -1040,9 +1081,10 @@ def follow(root, directory, number, head):
 
     said, tried, again, failed = False, None, 0, 0
     while (result := outcome(state := look(directory))) is None:
-        passed = queued(state, number, head)["passed"]
-        if passed != tried or time.monotonic() >= again:
-            tried = passed
+        entry = queued(state, number, head)
+        now = [entry["passed"], ready(state, entry)]
+        if now != tried or time.monotonic() >= again:
+            tried = now
             try:
                 waits = land_one(root, directory, number, head)
                 failed = 0
@@ -1055,12 +1097,12 @@ def follow(root, directory, number, head):
             again = time.monotonic() + LAND_RETRY if waits else float("inf")
             continue
         # With no lane left to run, it waits only for its CI, not for a union.
-        if not lacks(queued(state, number, head)):
+        if not waits_for_union(state, entry):
             again = min(again, time.monotonic() + LAND_RETRY)
             time.sleep(FOLLOW)
             continue
         with contextlib.suppress(Busy), only_train(directory):
-            drive(root, directory, outcome, lambda state: not lacks(queued(state, number, head)))
+            drive(root, directory, outcome, lambda state: not waits_for_union(state, queued(state, number, head)))
             continue
         if not said:
             say(f"another merge train is running; following #{number}")
@@ -1096,7 +1138,7 @@ def queue_main(root, argv):
             aboard = any((change["number"], change["head"]) == (entry["number"], entry["head"])
                          for change in union["changes"])
             print(f"#{entry['number']} {entry['head']} by {entry['by']}, passed: "
-                  f"{', '.join(sorted(entry['passed'])) or 'nothing yet'}{', in the union' if aboard else ''}"
+                  f"{', '.join(sorted(passes(state, entry))) or 'nothing yet'}{', in the union' if aboard else ''}"
                   f"{', nothing visible: ' + entry['unseen'] if entry['unseen'] else ''}"
                   f"{', landing' if landing(entry) else ''}")
         for lane, result in union["lanes"].items():
