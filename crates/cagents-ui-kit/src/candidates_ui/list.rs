@@ -669,7 +669,7 @@ impl<'a> View<'a> {
             .align_y(Alignment::Center),
         )
         .name(format!(
-            "{} {number} older",
+            "{} {number} {words}",
             if unfolded { "Hide" } else { "Show" }
         ))
         .id(fold_id(fold))
