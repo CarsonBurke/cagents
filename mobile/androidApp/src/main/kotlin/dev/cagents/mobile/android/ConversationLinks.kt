@@ -46,11 +46,7 @@ class ConversationLinks(private val paired: () -> String) {
         fun pendingIntent(context: Context, computer: String, session: String): PendingIntent = PendingIntent.getActivity(
             context,
             requestCode(computer, session),
-            Intent(context, OpenConversationActivity::class.java)
-                // Tells each session's PendingIntent apart, as extras don't.
-                .setData(Uri.Builder().scheme("cagents-session").authority(computer).appendPath(session).build())
-                .putExtra(OpenConversationActivity.EXTRA_COMPUTER, computer)
-                .putExtra(OpenConversationActivity.EXTRA_SESSION, session),
+            OpenConversationActivity.intent(context, computer, session),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
@@ -85,5 +81,13 @@ class OpenConversationActivity : Activity() {
 
         /** The session whose conversation to open. */
         const val EXTRA_SESSION = "dev.cagents.mobile.extra.SESSION"
+
+        /** Opens [session]'s conversation on [computer], a computer ID. */
+        fun intent(context: Context, computer: String, session: String): Intent =
+            Intent(context, OpenConversationActivity::class.java)
+                // Tells each session's PendingIntent apart, as extras don't.
+                .setData(Uri.Builder().scheme("cagents-session").authority(computer).appendPath(session).build())
+                .putExtra(EXTRA_COMPUTER, computer)
+                .putExtra(EXTRA_SESSION, session)
     }
 }

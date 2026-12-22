@@ -106,8 +106,8 @@ class AttentionInboxTest {
             Call.AnswerRequest("s", "tok", "answer", listOf(FieldAnswer("which", listOf("staging")))),
             first.toCall("s", request),
         )
-        assertTrue("may have been given" in answerFailure(ConnectionLost("gone"), "desk"))
-        assertTrue("nothing was answered" in answerFailure(ConnectionLost("gone", unsent = true), "desk"))
+        assertTrue("may have been answered" in answerFailure(ConnectionLost("gone"), "desk"))
+        assertTrue("Nothing was answered" in answerFailure(ConnectionLost("gone", unsent = true), "desk"))
         assertEquals("Already answered.", answerFailure(RequestFailed(RemoteError(ErrorCode.NotFound, "Already answered.")), "desk"))
         assertEquals("Update cagents on desk to do this.", answerFailure(RequestFailed(RemoteError(ErrorCode.UnknownOp, "?")), "desk"))
     }

@@ -241,8 +241,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** A conversation the app's own notification asked for, until it is shown. */
     val requestedConversation: StateFlow<String?> = graph.conversationLinks.requested
 
+    /** It shows, in place of whatever was open over the lists: it is what the person wants now. */
     fun conversationOpened(session: String) {
+        endDeciding()
         graph.conversationLinks.opened(session)
+    }
+
+    /** The session whose request is open over the Attention list, with its computer's ID. */
+    private val decidingOn = MutableStateFlow<Pair<String, String>?>(null)
+
+    /**
+     * The session whose request is open over the Attention list, to answer
+     * it there. Kept here since the app lock takes the screen away while a
+     * notification can still open something else.
+     */
+    val deciding: StateFlow<String?> = combine(decidingOn, settings) { on, settings ->
+        // Another computer's session means nothing here.
+        on?.takeIf { it.first == settings.computerId }?.second
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    fun decide(session: String) {
+        decidingOn.value = settings.value.computerId to session
+    }
+
+    fun endDeciding() {
+        decidingOn.value = null
     }
 
     private val _phoneKey = MutableStateFlow<Result<PhoneKeyInfo>?>(null)
