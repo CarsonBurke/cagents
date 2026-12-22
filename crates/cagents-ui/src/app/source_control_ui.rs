@@ -1,5 +1,6 @@
 //! Applying source control results to the bound worktree: a loaded status
 //! snapshot, a page of commit history, and the end of a staged mutation.
+use super::source_control_binding::show_mutation_in;
 use super::*;
 use crate::device_folders::{DeviceFolders, DeviceSession};
 use crate::repository::SnapshotDigest;
