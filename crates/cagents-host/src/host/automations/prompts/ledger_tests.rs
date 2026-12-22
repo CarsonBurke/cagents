@@ -143,6 +143,24 @@ fn a_prompt_whose_run_hung_is_tried_once_more() {
 }
 
 #[test]
+fn a_prompt_no_run_could_be_started_for_is_tried_once_more() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let mut ledger = Ledger::default();
+    ledger.observe(to_a([(session, prompt.clone())]), none(), 0);
+    let (key, due) = due_for(&ledger, A).remove(0);
+    assert!(ledger.retry(&key, &due));
+    assert_eq!(due_for(&ledger, A).len(), 1, "it stays due");
+    assert!(!ledger.retry(&key, &due));
+    assert!(ledger.settle(&key, &due, 1_000));
+    // One settled, or replaced by another request of its ID, isn't tried.
+    assert!(!ledger.retry(&key, &due));
+    let mut ledger = Ledger::default();
+    ledger.observe(to_a([(session, request("r1", "Force push"))]), none(), 0);
+    assert!(!ledger.retry(&key, &prompt));
+}
+
+#[test]
 fn a_prompt_whose_run_an_update_stopped_is_not_held_against_it() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");

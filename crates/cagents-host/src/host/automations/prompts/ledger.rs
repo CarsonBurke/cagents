@@ -31,8 +31,8 @@ struct Tracked {
     request: chat::Request,
     seen_ms: u64,
     reviewing: bool,
-    /// Whether a turn that hung was already deciding it. It is given back
-    /// to the automation once.
+    /// Whether a turn that hung or failed was already deciding it, or none
+    /// could be started for it. It is given back to the automation once.
     retried: bool,
 }
 
@@ -233,17 +233,17 @@ impl Ledger {
         true
     }
 
-    /// Gives a prompt of a turn that hung back to its automation for its next
-    /// turn, once. False when it no longer waits on that turn, or was given
-    /// back before.
+    /// Gives a prompt whose turn hung, failed or could not be started back to
+    /// its automation for its next turn, once. False when it no longer waits,
+    /// or was given back before.
     pub(super) fn retry(&mut self, key: &Key, request: &chat::Request) -> bool {
-        if !self.is_current(key, request) {
+        let Some(tracked) = self
+            .prompts
+            .get_mut(key)
+            .filter(|tracked| tracked.request == *request && !tracked.retried)
+        else {
             return false;
-        }
-        let tracked = self.prompts.get_mut(key).expect("current");
-        if tracked.retried {
-            return false;
-        }
+        };
         tracked.reviewing = false;
         tracked.retried = true;
         true

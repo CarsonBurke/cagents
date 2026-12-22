@@ -34,7 +34,7 @@ use self::ledger::{Claim, Key, Ledger, Routed, Turn};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
-        Firing, PromptScope, Request, Response,
+        Firing, FiringState, PromptScope, Request, Response,
         prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status},
     },
     chat,
@@ -500,7 +500,9 @@ impl Handle {
                             agent: None,
                         };
                         for (key, request) in due {
-                            if work.ledger.settle(&key, &request, now) {
+                            if !work.ledger.retry(&key, &request)
+                                && work.ledger.settle(&key, &request, now)
+                            {
                                 keep_settled(&registry, &[(key.clone(), request.clone())], now);
                                 record(&registry, &failed(&key, &request, &error, by, now));
                             }
@@ -582,6 +584,9 @@ impl Handle {
                 });
                 let by = By::turn(owner, turn, firing.agent);
                 for (_, key, expected) in &turn.prompts {
+                    if firing.state != FiringState::Cancelled && work.ledger.retry(key, expected) {
+                        continue;
+                    }
                     match work.ledger.claim(key, expected, now) {
                         Claim::Current => {
                             keep_settled(registry, &[(key.clone(), expected.clone())], now);
@@ -700,8 +705,14 @@ impl Handle {
         if let Err(error) = &verdicts {
             tracing::warn!(%error, automation = %answerer.id, "an automation gave no usable answer to prompts");
         }
+        // One that lost its provider or its connection says nothing about its
+        // prompts, so another run gets to try.
+        let again = matches!(run.state, State::Failed | State::Interrupted);
         let mut answers = Vec::new();
         for (reference, key, expected) in &turn.prompts {
+            if again && work.ledger.retry(key, expected) {
+                continue;
+            }
             match work.ledger.claim(key, expected, now) {
                 Claim::Current => {
                     keep_settled(registry, &[(key.clone(), expected.clone())], now);

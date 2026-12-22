@@ -894,6 +894,156 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
     assert!(handle.0.workers.lock().unwrap().is_empty());
 }
 
+/// A provider that dies under a run pauses an automation until a person has
+/// looked, but one answering prompts only reads, and pausing it would leave
+/// every later prompt waiting. Its agent is closed and it stays on.
+#[test]
+fn an_automation_answering_prompts_outlives_its_provider() {
+    use crate::{
+        agent_execution::Destination,
+        automations::{Definition, PromptScope, Schedule, SchedulePattern, When},
+        host::agent_execution::{
+            self,
+            tests::{fixture, isolated, settled},
+        },
+    };
+    if isolated(
+        "host::automations::broker::tests::an_automation_answering_prompts_outlives_its_provider",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let registry = agent_execution::registry(&host).unwrap();
+    let handle = Handle(Arc::new(Inner {
+        host: Arc::downgrade(&host),
+        registry: registry.clone(),
+        root: path.parent().unwrap().join("prechecks"),
+        wake: Wake::default(),
+        workers: Mutex::default(),
+        launching: Mutex::default(),
+        cleanup: Mutex::new(None),
+        attention: Mutex::default(),
+        notifications: Mutex::default(),
+        slots: Mutex::default(),
+        unretired: Mutex::default(),
+    }));
+    for answers in [true, false] {
+        let mut definition = Definition {
+            name: "Lost provider fixture".into(),
+            prompt: "EXIT_NOW".into(),
+            agent: spec.clone(),
+            when: When::Schedule(Schedule {
+                pattern: SchedulePattern::Hourly { minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: None,
+            session_mode: SessionMode::Reuse,
+            reuse_minutes: None,
+            precheck: None,
+        };
+        let automation = service::create(&host, definition.clone()).unwrap();
+        let accepted = {
+            let mut registry = registry.lock().unwrap();
+            let enabled = registry
+                .set_automation_enabled(
+                    automation.id,
+                    automation.revision,
+                    Some(crate::automations::Occurrence {
+                        due_ms: 300,
+                        local: "fixture".into(),
+                    }),
+                    true,
+                    100,
+                )
+                .unwrap();
+            let accepted = registry
+                .claim_automation(
+                    enabled.id,
+                    enabled.execution_revision,
+                    None,
+                    Trigger::Manual {
+                        request: Uuid::new_v4(),
+                    },
+                    None,
+                    true,
+                    None,
+                    200,
+                )
+                .unwrap()
+                .accepted
+                .unwrap();
+            if answers {
+                // The fixture's provider isn't one that may answer prompts,
+                // so the saved definition is made one that does.
+                definition.when = When::PermissionPrompt {
+                    scope: PromptScope::Everywhere,
+                };
+                registry
+                    .fixture_connection()
+                    .execute(
+                        "UPDATE automation_revisions SET definition=?2 WHERE automation=?1",
+                        [
+                            automation.id.to_string(),
+                            serde_json::to_string(&definition).unwrap(),
+                        ],
+                    )
+                    .unwrap();
+            }
+            accepted
+        };
+        agent_execution::dispatch_accepted(&host, accepted.clone()).unwrap();
+        let run = settled(&host, accepted.run.id);
+        assert!(
+            matches!(
+                run.state,
+                crate::agent_execution::State::Failed | crate::agent_execution::State::Interrupted
+            ),
+            "{run:?}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let ended = loop {
+            let firing = registry
+                .lock()
+                .unwrap()
+                .reconcile_automation_run(run.id, 220)
+                .unwrap()
+                .unwrap();
+            if firing.release_pending {
+                // Past the few seconds a finished provider gets to settle.
+                let settled = if answers { 0 } else { 10_000 };
+                let now = service::now().unwrap() + settled;
+                handle.release_run(&host, &firing, now).unwrap();
+            }
+            let ended = registry.lock().unwrap().automation(automation.id).unwrap();
+            if ended.active_firing.is_none() || !ended.enabled {
+                break ended;
+            }
+            assert!(std::time::Instant::now() < deadline, "{ended:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(ended.enabled, answers, "{ended:?}");
+        assert_eq!(ended.blocked.is_none(), answers, "{ended:?}");
+        if answers {
+            assert_eq!(ended.active_firing, None);
+            assert_eq!(ended.reuse_agent, None, "the next run starts afresh");
+            assert!(
+                registry
+                    .lock()
+                    .unwrap()
+                    .agent(accepted.agent.id)
+                    .unwrap()
+                    .closed
+            );
+        }
+    }
+}
+
 #[test]
 fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
     use crate::{

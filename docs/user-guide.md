@@ -1020,9 +1020,10 @@ project you open, still off until you turn it on.
 They never race you. You can answer a prompt at any time, and if you answer
 first, the automation's answer is dropped. A prompt has no time limit: when many
 arrive at once, they wait their turn. One is left for you when the automation
-can't tell what you'd want, when its run fails, and when it was already waiting
-as you turned the automation on. A run that makes no progress for six minutes is
-ended and its prompts are tried once more, then left for you. Prompts still
+can't tell what you'd want, and when it was already waiting as you turned the
+automation on. When a run fails, or is ended because it made no progress for six
+minutes, its prompts are tried once more in a new conversation, then left for
+you. Prompts still
 undecided when cagents restarts are decided afterwards. Each decision appears in the
 session's transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its
