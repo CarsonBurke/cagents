@@ -473,6 +473,6 @@ impl Cagents {
 }
 
 #[cfg(test)]
-pub(super) use tests::listed_pull_request;
+pub(super) use tests::{going_through_the_list, listed_pull_request};
 #[cfg(test)]
 mod tests;

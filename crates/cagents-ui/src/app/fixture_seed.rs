@@ -275,6 +275,7 @@ pub(crate) fn seed_store(
         acknowledged_merged_worktree_notices: Default::default(),
         slots: Default::default(),
         candidate_pages: Vec::new(),
+        comment_drafts: Default::default(),
     };
     store
         .save_window_view(&serde_json::to_string(&view).map_err(|error| error.to_string())?)

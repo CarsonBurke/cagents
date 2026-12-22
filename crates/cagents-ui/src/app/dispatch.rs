@@ -2743,6 +2743,7 @@ impl Cagents {
                 *target,
                 result.map(|prepared| *prepared),
             ),
+            Message::PullRequestComments(event) => self.update_pull_request_comments(event),
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }

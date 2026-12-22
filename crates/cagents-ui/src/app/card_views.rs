@@ -227,10 +227,23 @@ impl Cagents {
                 .into(),
             );
         }
-        let main = widget::column::with_children(main)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        // The comments' field keeps its place in the tree, and with it the
+        // keyboard, whatever the page above turns to.
+        let main = widget::column::with_children(vec![
+            widget::column::with_children(main)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            self.pull_request_comments(id).map_or_else(
+                || widget::Space::new().into(),
+                |comments| {
+                    widget::column::with_children(vec![design::horizontal_rule(), comments]).into()
+                },
+            ),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
         let mut children = Vec::with_capacity(3);
         if !collapsed {
             children.push(side);

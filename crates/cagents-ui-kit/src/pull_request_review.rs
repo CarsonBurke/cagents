@@ -1437,6 +1437,20 @@ impl State {
             .is_some_and(|(shown, open)| open == number && shown.same_repository(repository))
     }
 
+    /// The pull request the pane is on, as what is kept with it names it.
+    pub fn about(&self) -> Option<crate::pull_request_comments::About> {
+        let (repository, number) = self.subject()?;
+        let shown = self.target.as_ref().map(|target| &target.pull_request);
+        crate::pull_request_comments::About::new(
+            shown.map_or_else(
+                || repository.pull_request_url(number),
+                |shown| shown.url.to_string(),
+            ),
+            shown.map(|shown| shown.head_ref_name.as_str()),
+            shown.map(|shown| shown.head_ref_oid.as_str()),
+        )
+    }
+
     /// Resolves a listed number to a target when this state owns the list.
     pub fn listed_target(&self, number: u64) -> Option<ReviewTarget> {
         let source = self.source.as_ref()?;

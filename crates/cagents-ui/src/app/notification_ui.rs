@@ -1105,7 +1105,10 @@ impl Cagents {
                 self.notification_ui.host = Some(proof);
                 // Watching again after a disconnect or outage: catch live
                 // panes up once, merged with `DaemonHealth`'s return signal.
-                self.live_panes_host_bound()
+                Task::batch([
+                    self.live_panes_host_bound(),
+                    self.pull_request_comments_reconnected(),
+                ])
             }
             Action::HostDisconnected => {
                 if self.notification_ui.host.take().is_some() {
@@ -1221,7 +1224,10 @@ impl Cagents {
                 self.automations_changed(true);
                 Task::none()
             }
-            Action::CandidatesChanged => self.candidates_changed(),
+            Action::CandidatesChanged => Task::batch([
+                self.candidates_changed(),
+                self.pull_request_comments_changed(),
+            ]),
             Action::AutomationsUnwatched => {
                 self.automations_changed(false);
                 Task::none()

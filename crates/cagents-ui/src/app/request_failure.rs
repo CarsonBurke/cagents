@@ -20,6 +20,9 @@ pub(super) enum Activity {
     /// Sending feedback, dismissing, promoting, or opening a candidate's
     /// channel.
     ChangeCandidates,
+    /// Reading the comments kept with a pull request.
+    ViewComments,
+    ChangeComments,
     /// Taking over or returning an agent's browser page, or opening its
     /// page's popup beside it.
     ControlBrowser,
@@ -85,6 +88,8 @@ impl Activity {
             Self::PinWork => "change Work",
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
+            Self::ViewComments => "read comments",
+            Self::ChangeComments => "change comments",
             Self::ControlBrowser => "control agents' browser pages",
             Self::RemoveAgentNames => "remove the agent's name",
             Self::ViewCommands => "view saved commands",

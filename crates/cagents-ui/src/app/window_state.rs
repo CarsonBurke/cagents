@@ -223,6 +223,10 @@ pub(super) struct WindowView {
     /// was used in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) candidate_pages: Vec<candidate_page::Page>,
+    /// The comments on pull requests that were not finished, or that the
+    /// daemon has yet to keep.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) comment_drafts: crate::pull_request_comments::Drafts,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

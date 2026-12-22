@@ -234,6 +234,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::DecisionInbox(_) => true,
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
+        Message::PullRequestComments(event) => event.waits_for_dialogs(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
         Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
             !action.answers_confirmation() && !matches!(action, SidebarAction::ListHover(_))

@@ -314,6 +314,7 @@ impl Cagents {
                 .clone(),
             slots: self.slots_ui.slots.clone(),
             candidate_pages: self.candidate_pages.clone(),
+            comment_drafts: self.comments.drafts(),
         };
         // The workspace's camera is not the scope's under it.
         if !self.slots_ui.installed {

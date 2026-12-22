@@ -500,6 +500,7 @@ impl Cagents {
         }
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
+        tasks.push(self.rest_on_comments(card));
         Task::batch(tasks)
     }
 

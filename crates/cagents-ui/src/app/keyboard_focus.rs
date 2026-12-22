@@ -968,6 +968,11 @@ impl Cagents {
                 Some(target) => target,
                 None => self.card_header_widget_id(card),
             },
+            // From the list the person goes on to say something about what
+            // the page beside it shows.
+            Some(CardRuntime::PullRequests(_)) => self
+                .comment_focus(card)
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),

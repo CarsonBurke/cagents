@@ -117,6 +117,28 @@ fn listing(width: f32) -> (Cagents, CardId) {
     (app, list)
 }
 
+/// A window on the list as someone goes through it, on the first of its rows,
+/// with the page beside it. Gives the list and the page.
+pub(in crate::app) fn going_through_the_list() -> (Cagents, CardId, CardId) {
+    use crate::candidates_ui::{Action, Listed};
+    let (mut app, list) = listing(1600.0);
+    app.settings.candidates_enabled = true;
+    drop(app.update_work_ui(crate::work_ui::Action::Layout(
+        crate::work_ui::Layout::Candidates,
+    )));
+    drop(app.candidates_shown());
+    let ticket = app
+        .candidates_ui
+        .reading_ticket()
+        .expect("the list is being read");
+    let listed = Listed::new(Vec::new(), Vec::new(), None);
+    drop(app.update_candidates_ui(Action::Listed(ticket, Ok(Some(listed)))));
+    drop(app.update_candidates_ui(Action::Old(true)));
+    drop(app.update_candidates_ui(Action::Step(isize::MIN)));
+    let page = app.list_page().expect("the row is on the page");
+    (app, list, page)
+}
+
 /// A window on the list, and a pull request it lists.
 pub(in crate::app) fn listed_pull_request() -> (Cagents, CardRef) {
     (listing(1600.0).0, card(HERE, "seven"))

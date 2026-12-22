@@ -95,6 +95,7 @@ mod message;
 mod notices;
 mod projection_state;
 mod pull_request_cards;
+mod pull_request_comments;
 use pull_request_cards::PullRequestNotSent;
 mod repository_load;
 mod routing;
@@ -560,6 +561,7 @@ pub struct Cagents {
     candidates_ui: crate::candidates_ui::State,
     /// What the page beside the list of work was last turned to.
     candidate_pages: Vec<candidate_page::Page>,
+    comments: pull_request_comments::State,
     agents_ui: crate::agents_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
@@ -1630,6 +1632,7 @@ impl Application for Cagents {
                 .as_ref()
                 .map(|view| view.candidate_pages.clone())
                 .unwrap_or_default(),
+            comments: pull_request_comments::State::restored(window_view.as_ref()),
             agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()

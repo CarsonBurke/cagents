@@ -686,6 +686,7 @@ pub enum Message {
         target: Box<pull_request_review::CheckoutTarget>,
         result: Result<Box<pull_request_review::checkout::PreparedCheckout>, String>,
     },
+    PullRequestComments(pull_request_comments::Event),
     PullRequestReview {
         card: CardId,
         action: pull_request_review::Action,
