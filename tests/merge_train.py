@@ -378,6 +378,7 @@ class Queue(Fixture):
     def setUp(self):
         super().setUp()
         self.output = ""
+        self.closed, self.pushed = set(), {}
         (self.root / "bin/mise").write_text(JUDGING_MISE)
         scripts = self.root / "scripts"
         scripts.mkdir()
@@ -390,7 +391,8 @@ class Queue(Fixture):
 
         def lanes(root, base, head):
             return {"ui" if path.startswith("src/a") else "cli" if path.startswith("src/cli") else "host"
-                    for path in self.git("diff", "--name-only", base, head).splitlines() if path.startswith("src/")}
+                    for path in self.git("diff", "--no-renames", "--name-only", base, head).splitlines()
+                    if path.startswith("src/")}
 
         for name, value in (("SCRIPTS", str(scripts)), ("GATHER", 0), ("FOLLOW", 0.05), ("LAND_RETRY", 0.05),
                             ("STOPPING", 5)):
@@ -407,10 +409,17 @@ class Queue(Fixture):
         self.addCleanup(patched.stop)
 
     def pr(self, number):
-        return {"head": {"sha": self.head(number)}, "body": self.bodies.get(number),
+        return {"number": number, "head": {"sha": self.head(number), "ref": f"pr-{number}"},
+                "body": self.bodies.get(number),
                 "merged": (self.root / f"merged-{number}").exists()}
 
     def api(self, path):
+        if "/pulls?state=open&" in path:
+            numbers = [int(ref.split("/")[2]) for ref in
+                       self.git("for-each-ref", "--format=%(refname)", "refs/pull", where=self.origin).splitlines()]
+            page = int(path.split("&page=")[1]) - 1
+            still = [self.pr(number) for number in numbers if number not in self.closed | {*self.landed()}]
+            return still[page * train.PAGE:][:train.PAGE]
         if "/pulls/" in path:
             return self.pr(int(path.split("/")[-1]))
         if "/actions/jobs/" in path:
@@ -418,7 +427,8 @@ class Queue(Fixture):
                               zip(("Set up job", *train.CI_STEPS), ("success", *self.jobs[int(path.split("/")[-1])]))]}
         if "/actions/runs?" in path:
             head = path.split("head_sha=")[1].split("&")[0]
-            return {"workflow_runs": [{"conclusion": end} for end in self.runs.get(head, ["success"])]}
+            return {"workflow_runs": [{"conclusion": end, "head_branch": self.pushed.get(head)}
+                                      for end in self.runs.get(head, ["success"])]}
         # Each check ends as its job did: `skip` is a lane its plan left out.
         ends = {"pass": ("success", "success", "success"), "skip": ("success", "skipped", "skipped"),
                 "build": ("failure", "failure", "skipped"), "test": ("failure", "success", "failure"),
@@ -636,6 +646,72 @@ class Queue(Fixture):
                 else:
                     self.assertLeft(number, train.LEFT_QUEUE, "CI's check Rust cli ended without judging it")
 
+    def test_what_main_already_holds_needs_no_lane(self):
+        # Made from #3, which main then got as another commit.
+        self.git("switch", "-q", "--detach", self.pull(3, "src/cli_three.rs", "cli\n"))
+        self.git("push", "-q", "origin", f"{self.commit('src/four.rs', 'four')}:refs/pull/4/head")
+        self.closed = {3}
+        self.onto_main("src/cli_three.rs", "cli\n")
+        self.checks[self.head(4)] = {"Rust cli": "skip"}
+        self.assertEqual(self.add(4), 0, self.output)
+        self.assertEqual((self.landed(), self.commands()), ([4], ["test:host"]))
+
+    def test_a_skipped_lane_is_waited_for_once_its_run_starts_again(self):
+        self.pull(3, "src/cli_three.rs", "cli\n")
+        self.checks[self.head(3)], self.runs[self.head(3)] = {"Rust cli": "skip"}, ["success", None]
+        self.assertEqual(train.ci_results(self.repo, self.head(3), {"cli"}), {"cli": None})
+
+    # ---- Built on another pull request
+
+    def onto(self, number, below, path, text):
+        """A pull request made from another's head, as it is now."""
+        self.git("switch", "-q", "--detach", self.head(below))
+        self.pushed[self.head(below)] = f"pr-{below}"
+        self.git("push", "-q", "--force", "origin", f"{self.commit(path, text)}:refs/pull/{number}/head")
+
+    def test_one_built_on_another_waits_until_that_has_landed(self):
+        self.pull(3, "docs/three.md", "three\n")
+        self.onto(4, 3, "docs/four.md", "four\n")
+        self.onto(5, 4, "docs/five.md", "five\n")
+        self.patch(train, "PAGE", 2)
+        self.assertEqual(self.add(5), train.land.REFUSED, self.output)
+        self.assertIn("#5 contains commits of #3 and #4, which have to land first", self.output)
+        self.assertEqual(train.look(self.directory)["queue"], [])
+        for number in (3, 4, 5):
+            self.assertEqual(self.add(number), 0, self.output)
+        self.assertEqual(self.landed(), [3, 4, 5])
+
+    def test_one_built_on_an_earlier_head_of_another_waits_too(self):
+        self.pull(3, "docs/three.md", "three\n")
+        self.onto(4, 3, "docs/four.md", "four\n")
+        self.onto(3, 3, "docs/fixed.md", "fixed\n")
+        self.assertEqual(self.add(4), train.land.REFUSED, self.output)
+        self.assertIn("#4 contains commits of #3, which has to land first", self.output)
+        self.assertEqual((self.add(3), self.add(4)), (0, 0), self.output)
+
+    def test_two_built_on_the_same_one_do_not_wait_for_each_other(self):
+        self.pull(3, "docs/three.md", "three\n")
+        self.onto(4, 3, "docs/four.md", "four\n")
+        self.onto(5, 3, "docs/five.md", "five\n")
+        self.closed = {3}
+        self.assertEqual((self.add(4), self.add(5)), (0, 0), self.output)
+
+    def test_of_two_at_the_same_head_the_older_goes_first(self):
+        self.git("push", "-q", "origin", f"{self.pull(3, 'docs/three.md', 'three')}:refs/pull/4/head")
+        self.assertEqual(self.add(4), train.land.REFUSED, self.output)
+        self.assertEqual(self.add(3), 0, self.output)
+
+    def test_one_found_to_be_built_on_another_does_not_land(self):
+        # #3 is opened, for part of #4, only once #4 is queued.
+        self.pull(3, "docs/three.md", "three\n")
+        self.onto(4, 3, "docs/four.md", "four\n")
+        self.closed = {3}
+        self.queue(4)
+        self.closed = set()
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertLeft(4, train.LEFT_QUEUE, "#4 contains commits of #3, which has to land first")
+        self.assertEqual((self.landed(), self.lines("checked")), ([], []))
+
     def test_ci_still_names_its_checks_and_steps_as_they_are_read_here(self):
         workflow = (ROOT / ".github/workflows/rust.yml").read_text()
         self.assertIn("name: Rust ${{ matrix.lane }}\n", workflow)
@@ -843,6 +919,70 @@ class Queue(Fixture):
                          [[3, self.head(3)], [6, self.head(6)]])
         for number in (2, 5):
             self.assertNotIn("ui", train.passes(state, train.queued(state, number)))
+
+    def moves(self, number, path="src/b.rs", to="src/a_moved.rs"):
+        """A pull request that moves a file to where another lane builds it."""
+        self.git("switch", "-q", "--detach", self.main)
+        self.git("mv", path, to)
+        self.git("commit", "-q", "-m", "move")
+        self.git("push", "-q", "origin", f"HEAD:refs/pull/{number}/head")
+
+    def settled(self, *lanes):
+        """The recorded union as it is once only LANES have passed."""
+        run = train.run
+
+        def some(worktree, logs, commands, ended):
+            run(worktree, logs, {lane: command for lane, command in commands.items() if lane in lanes}, ended)
+            raise KeyboardInterrupt
+
+        with patch.object(train, "run", some), self.assertRaises(KeyboardInterrupt):
+            train.test_union(self.repo, self.directory)
+
+    def test_one_that_edits_a_moved_file_waits_for_the_lane_that_now_builds_it(self):
+        self.moves(4)
+        self.pull(3, "src/b.rs", "fn edited() {}\n")
+        for order in ((4, 3), (3, 4)):
+            for kept in (False, True):
+                with self.subTest(order=order, kept=kept):
+                    (self.directory / "queue.json").unlink(missing_ok=True)
+                    self.queue(*order)
+                    self.passed(4, "ui")
+                    if kept:
+                        # Only what moved the file then says they were tested together.
+                        self.pull(5, "src/five.rs", "five\n")
+                        self.queue(5)
+                        self.passed(3, "host", 5)
+                    for number in order:
+                        train.land_one(self.repo, self.directory, number, self.head(number))
+                    train.assemble(self.repo, self.directory)
+                    self.assertEqual(train.look(self.directory)["union"]["lanes"], {"host": None, "ui": None})
+                    self.settled("host")
+                    for number in order:
+                        train.land_one(self.repo, self.directory, number, self.head(number))
+                    self.assertEqual(self.landed(), [])
+                    self.assertEqual(train.lacks(state := train.look(self.directory), train.queued(state, 3)), {"ui"})
+
+    def test_a_crash_in_a_lane_only_a_moved_file_needs_lands_nothing(self):
+        self.moves(4)
+        self.pull(3, "src/b.rs", "fn edited() {}\n")
+        self.queue(4, 3)
+        self.passed(4, "ui")
+        (self.root / "crash").touch()
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertLeft(3, train.LEFT_QUEUE, "ui ended without a result")
+        self.assertEqual(self.landed(), [4])
+
+    def test_a_pass_that_rests_on_what_has_landed_is_kept(self):
+        self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
+        self.pull(4, "src/a_four.rs", "four\n")
+        self.queue(1, 3)
+        self.passed(3, "ui", 4)
+        with train.recorded(self.directory) as state:
+            state["left"]["4"] = {"head": self.head(4), "status": 0, "reason": "landed #4", "passed": {}, "notes": []}
+        train.assemble(self.repo, self.directory)
+        train.test_union(self.repo, self.directory)
+        state = train.look(self.directory)
+        self.assertEqual(train.passes(state, train.queued(state, 3))["ui"], [[4, self.head(4)]])
 
     def test_a_pass_that_still_counts_is_kept(self):
         self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")

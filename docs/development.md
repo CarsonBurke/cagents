@@ -3188,6 +3188,11 @@ it is refused when the pull request is at another commit. A change to an
 interface, the mobile apps or the website also needs its before and after
 screenshots in the description, or `--nothing-visible REASON`, before it rides.
 
+A pull request that contains commits of another open one is refused until that
+one has landed, because it would take those commits to `main` even if the other
+fails or is dropped. `add` says which has to land first. The queue looks again
+just before it lands anything.
+
 Stopping `add`, or losing the machine it runs on, loses nothing. The queue, the
 union, each finished lane and what tracing a failure has found are in
 `.git/merge-train/queue.json`. The next `add` that is waiting carries on from
@@ -3206,14 +3211,16 @@ that fails on `main` too is nobody's fault here. The others ride the next union,
 which runs only what they still need. Only Cargo's complete account of a failure
 counts. A crashed test binary, a lost build host or a commit that doesn't
 compile says nothing about a test. A lane that ends without a verdict runs once
-more, then its changes leave without blame.
+more, then the changes that still need it leave without blame.
 
 A change that left stays out until its head moves and you add the new one, or
 `--retry` queues the same head again. One that conflicts with `main` leaves
 at once; one that conflicts only with another queued change waits for the next
 union.
 
-A lane that passes on a union counts for each head in it that reaches the lane,
+A change can reach a lane only beside another, as when it edits a file that the
+other moved. It then needs that lane too for as long as they land together. A
+lane that passes on a union counts for each head in it that reaches the lane,
 for as long as the others that do have landed or are still queued. If one leaves
 or gets a new head, the lane runs again without it, whatever took it out.
 Changes tested together land one after another, once all of them have passed and

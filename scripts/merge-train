@@ -94,6 +94,7 @@ FOLLOW = 5  # How often a follower looks at the recorded queue.
 LAND_RETRY = 120  # land-pr shares one GitHub read per PR in this interval.
 LAND_MINUTES = "3"  # Its wait for CI, which others may be waiting behind.
 ATTEMPTS = 5
+PAGE = 100  # As many pull requests as GitHub lists at once.
 # Lanes and folders whose changes someone may see.
 VISIBLE, VISIBLE_FOLDERS = {"ui", "editor", "cef"}, ("mobile/", "website/")
 # The lanes GitHub CI runs on each pull request, as its check `Rust LANE`.
@@ -468,6 +469,43 @@ def leave(state, number, head, status, reason):
     state["left"][str(number)] = left
 
 
+def built_on(root, directory, number, head):
+    """Why a change can't land yet, if it contains commits of other open pull
+    requests: it would take them to main even if they never pass, or are dropped."""
+    repository, pulls, page = f"repos/{land.origin_repository(root)}", [], 1
+    while len(pulls) == (page - 1) * PAGE:
+        pulls += land.api(f"{repository}/pulls?state=open&per_page={PAGE}&page={page}")
+        page += 1
+    fetch_change(root, directory)
+    git(root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+        *{head, *(pull["head"]["sha"] for pull in pulls)}, timeout=FETCHING)
+
+    def own(commit):
+        return set(git(root, "rev-list", commit, f"^{MAIN}").stdout.split())
+
+    def pushed_by(pull, commit):
+        """Whether it is, or was, that pull request's head: CI runs on each."""
+        return commit == pull["head"]["sha"] or any(run["head_branch"] == pull["head"]["ref"] for run in land.api(
+            f"{repository}/actions/runs?head_sha={commit}&event=pull_request&per_page=100")["workflow_runs"])
+
+    mine, below = own(head), []
+    for pull in pulls:
+        other = pull["head"]["sha"]
+        # Of two at one head, the older goes first.
+        if pull["number"] == number or other == head and pull["number"] > number:
+            continue
+        theirs = own(other)
+        if not mine & theirs or other != head and head in theirs:
+            continue
+        # Both may be built on a third instead, which is looked at by itself.
+        shared = git(root, "merge-base", "--all", head, other).stdout.split()
+        if any(commit in mine and pushed_by(pull, commit) for commit in shared):
+            below.append((len(theirs), pull["number"]))
+    names = [f"#{other}" for _, other in sorted(below)]
+    return names and (f"#{number} contains commits of {' and '.join(names)}, which "
+                      f"{'has' if len(names) == 1 else 'have'} to land first; then add it again")
+
+
 def join(root, directory, args):
     """Queues the change, or finds it queued. Its outcome if it already has one."""
     number, reviewed = args.number, args.reviewed
@@ -490,6 +528,8 @@ def join(root, directory, args):
     if pr["head"]["sha"] != reviewed:
         raise Stop(2, f"#{number} is at {pr['head']['sha'][:12]}, not the reviewed {reviewed[:12]}; "
                       "queue the head its reviewer approved, once it is pushed")
+    if reason := built_on(root, directory, number, reviewed):
+        raise Stop(land.REFUSED, reason)
     with recorded(directory) as state:
         if rejoined(state):
             return None
@@ -522,7 +562,11 @@ def fetch_change(root, directory, number=None):
     with open(directory / "fetch.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if number is not None:
-            return Change(root, str(number))
+            change = Change(root, str(number))
+            # Merging it says what it needs, as for CI and land-pr. Its own diff
+            # also has what it was made from, which main may hold by now.
+            change.lanes.clear()
+            return change
         fetch(root, f"+refs/heads/{land.BASE}:{MAIN}")
         return git(root, "rev-parse", f"{MAIN}^{{commit}}").stdout.strip()
 
@@ -551,7 +595,7 @@ def ci_results(root, head, lanes):
                 results[lane] = PASSED
             else:
                 results[lane] = UNRUN
-    if UNKNOWN in results.values() or any(f"Rust {lane}" not in checks for lane in lanes):
+    if {UNKNOWN, UNRUN} & set(results.values()) or any(f"Rust {lane}" not in checks for lane in lanes):
         # A run that waits for a runner, or for the one it supersedes, lists no
         # check yet, and a head just pushed no run. It couldn't land before
         # its CI ends anyway.
@@ -559,7 +603,7 @@ def ci_results(root, head, lanes):
         if runs and all(run["conclusion"] for run in runs):
             results = {lane: result if f"Rust {lane}" in checks else UNRUN for lane, result in results.items()}
         else:
-            results = {lane: None if result == UNKNOWN else result for lane, result in results.items()}
+            results = {lane: None if result in (UNKNOWN, UNRUN) else result for lane, result in results.items()}
     return results
 
 
@@ -595,8 +639,14 @@ def passes(state, entry):
 
 
 def lacks(state, entry, lanes=None):
-    """The lanes a queued change needs from a union."""
-    return set(entry["lanes"] or () if lanes is None else lanes) - set(passes(state, entry)) - set(entry["ci"])
+    """The lanes a queued change needs from a union: those it reaches by itself,
+    and those it reached on a union that a pass still rests on. There, a file
+    it edits may be one that another change moved to where they build it."""
+    needed = set(entry["lanes"] or () if lanes is None else lanes)
+    for one in state["queue"]:
+        for lane in passes(state, one):
+            needed.update(one["passed"][lane].get("reached", {}).get(str(entry["number"]), ()))
+    return needed - set(passes(state, entry)) - set(entry["ci"])
 
 
 def together(state, entry):
@@ -690,6 +740,9 @@ def unshown(root, number, visible):
 def land_together(root, directory, group):
     """Lands the changes this process has claimed, in turn, if land-pr's own
     checks would let every one of them land. Whether to try again."""
+    for entry in group:
+        if reason := built_on(root, directory, entry["number"], entry["head"]):
+            return withdraw(root, directory, entry["number"], entry["head"], reason, claimed=True)
     if len(group) > 1:
         for entry in group:
             if unshown(root, entry["number"], entry["visible"] and not entry["unseen"]):
@@ -759,14 +812,15 @@ def assemble(root, directory, unreadable=()):
         if change.head == entry["head"]:
             changes.append(change)
 
-    merge(root, base, changes)  # Adds the lanes they reach once merged.
+    for change in changes:
+        merge(root, base, [change])  # Adds the lanes it reaches by itself.
     # Only what still needs a lane rides, so that a lane runs for no one else,
     # each followed by what will land beside it, so that every union gets
     # something further.
     state = look(directory)
     entries = {id(change): queued(state, change.entry["number"], change.head) for change in changes}
     fetched = {change.entry["number"] for change in changes if entries[id(change)]}
-    union, riding, tried, needed = base, [], [], set()
+    union, riding, tried = base, [], []
 
     def missing(change):
         """What it would land with but can't be merged here, as GitHub didn't
@@ -780,7 +834,6 @@ def assemble(root, directory, unreadable=()):
             merged, on, _ = merge(root, union, [change])
             if on:
                 union = merged
-                needed.update(lacks(state, entries[id(change)], change.lanes))
                 riding.append((change, union))
         return any(change is other for other, _ in riding)
 
@@ -801,12 +854,15 @@ def assemble(root, directory, unreadable=()):
                 board(other)
     # A lane that one change reaches with a file it moved also tests what
     # another did to that file, wherever that was.
+    needed = set()
     lanes = {id(change): set(change.lanes) for change, _ in riding}
     for change, _ in riding:
         for other, _ in riding:
             if other is not change and any(git(root, "cat-file", "-e", f"{union}:{path}", check=False).returncode
                                            for path in change.files & other.files):
                 lanes[id(change)] |= other.lanes
+    for change, _ in riding:
+        needed.update(lacks(state, entries[id(change)], lanes[id(change)]))
     chain = [{"number": change.entry["number"], "head": change.head, "at": at, "lanes": sorted(lanes[id(change)])}
              for change, at in riding]
     with recorded(directory) as state:
@@ -1052,13 +1108,16 @@ def test_union(root, directory):
             state["union"]["lanes"][lane] = result
             if result == PASSED:
                 tested = [[change["number"], change["head"]] for change in union["changes"] if lane in change["lanes"]]
+                reached = {str(change["number"]): change["lanes"] for change in union["changes"]
+                           if lane in change["lanes"]}
                 for change in riding(state):
                     entry = queued(state, change["number"])
                     beside = [other for other in tested if other[0] != change["number"]]
-                    # One it has already counts for more if it rests on nothing else.
+                    # One it has already counts for more if it waits for nothing else.
                     kept = passes(state, entry).get(lane)
-                    if lane in change["lanes"] and (kept is None or any(other not in beside for other in kept)):
-                        entry["passed"][lane] = {"on": union["sha"], "with": beside}
+                    if lane in change["lanes"] and (kept is None or any(
+                            other not in beside and queued(state, *other) for other in kept)):
+                        entry["passed"][lane] = {"on": union["sha"], "with": beside, "reached": reached}
 
     # Passing with a change that has left meanwhile would count for nobody.
     pending = [lane for lane, result in union["lanes"].items()
