@@ -1823,6 +1823,7 @@ impl SidebarState {
     /// no longer the last one.
     pub(super) fn amends_another_commit(&self, source: &SourceControlModel) -> bool {
         source.operation.is_none()
+            && source.head_oid.is_some()
             && source.mutation != Some(MutationKind::Commit)
             && self
                 .amended_commit(&source.key)
