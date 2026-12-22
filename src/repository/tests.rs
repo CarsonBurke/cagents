@@ -2999,7 +2999,12 @@ fn an_uncertain_push_whose_remote_differs_stays_unknown() {
 
 /// What `push` says when Git exits with `code` and the remote is then found
 /// to hold `remote`.
-fn push_that_exits(code: i32, stderr: &[u8], remote: Option<ProcessOutput>) -> PushOutcome {
+fn push_that_exits(
+    code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+    remote: Option<ProcessOutput>,
+) -> PushOutcome {
     let mut responses = vec![
         success(b""),
         success(b""),
@@ -3010,7 +3015,7 @@ fn push_that_exits(code: i32, stderr: &[u8], remote: Option<ProcessOutput>) -> P
         success(b"/origin\n"),
         Ok(ProcessOutput {
             stderr: stderr.to_vec(),
-            ..exit(code, b"").unwrap()
+            ..exit(code, stdout).unwrap()
         }),
     ];
     if let Some(remote) = remote {
@@ -3036,14 +3041,20 @@ fn a_push_its_hook_refused_is_not_pushed() {
     let other = success(format!("{}\trefs/heads/feature\n", oid(5)).as_bytes()).unwrap();
     for remote in [other.clone(), exit(2, b"").unwrap()] {
         assert!(matches!(
-            push_that_exits(1, refused, Some(remote)),
+            push_that_exits(1, b"", refused, Some(remote)),
             PushOutcome::NotPushed { .. }
         ));
     }
     // The remote didn't say, or Git lost it and it may still be at work.
-    for (code, remote) in [(1, exit(128, b"").unwrap()), (128, other)] {
+    let silent = b"To /origin\n!\trefs/heads/feature:refs/heads/feature\t\
+        [remote failure] (remote failed to report status)\nDone\n";
+    for (code, stdout, remote) in [
+        (1, b"".as_slice(), exit(128, b"").unwrap()),
+        (128, b"", other.clone()),
+        (1, silent, other),
+    ] {
         assert!(matches!(
-            push_that_exits(code, refused, Some(remote)),
+            push_that_exits(code, stdout, refused, Some(remote)),
             PushOutcome::OutcomeUnknown { .. }
         ));
     }
@@ -3061,7 +3072,7 @@ fn a_push_that_never_reached_the_remote_is_not_pushed_and_asks_it_nothing() {
           fatal: repository 'https://example.invalid/a.git/' not found\n",
     ] {
         assert!(matches!(
-            push_that_exits(128, stderr, None),
+            push_that_exits(128, b"", stderr, None),
             PushOutcome::NotPushed { .. }
         ));
     }

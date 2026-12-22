@@ -2453,8 +2453,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 });
             }
             Ok(output) => {
-                // It dies with 128 when it loses the connection.
-                finished = output.exit_code == Some(1);
+                // It dies with 128 when it loses the connection, or reports a
+                // remote that never said what it did.
+                const SILENT: &[u8] = b"[remote failure]";
+                finished = output.exit_code == Some(1)
+                    && !output
+                        .stdout
+                        .windows(SILENT.len())
+                        .any(|window| window == SILENT);
                 let unsent =
                     push_refused_everywhere(&output.stdout, &refspec, destinations.as_deref())
                         || push_never_connected(&output.stdout, &output.stderr);
