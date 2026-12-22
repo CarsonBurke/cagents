@@ -1,5 +1,6 @@
-//! The Work pane's Agents view: reads live multi-agent sessions from the daemon
-//! off the UI thread and focuses any clicked session or pending approval.
+//! The Work pane's Agents view: reads the daemon's sessions off the UI thread,
+//! adds what this window knows of the ones it has open, and opens the one
+//! chosen.
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::work_ui::transport;
@@ -8,7 +9,7 @@ use crate::agent_execution::{
     Operation, Reply,
     directory::{Listed, Listing, Scope, Sessions},
 };
-use crate::agents_ui::{Action, Effect, SessionUsage};
+use crate::agents_ui::{Action, Effect, Pane};
 
 impl Cagents {
     /// Reads the daemon's session directory again when it falls due, while
@@ -42,45 +43,39 @@ impl Cagents {
             .map_or_else(Task::none, fetch_agents)
     }
 
-    /// Snapshots live token and spend figures from open chat panes so the
-    /// Agents view rolls up provider-reported and API-equivalent spend by
-    /// session, project, worktree, and channel with no extra daemon RPCs.
-    fn sync_agents_session_usage(&mut self) {
-        let mut usage_map = HashMap::new();
-        for runtime in self.cards.values() {
-            if let CardRuntime::Chat(runtime) = runtime {
-                let usage = runtime.usage();
-                if usage.input_tokens > 0
-                    || usage.output_tokens > 0
-                    || usage.cost_microusd.is_some()
-                    || usage.cost_estimate.is_some()
-                {
-                    usage_map.insert(
-                        runtime.session.id,
-                        SessionUsage {
-                            input_tokens: usage.input_tokens,
-                            output_tokens: usage.output_tokens,
-                            cost_microusd: usage.cost_microusd,
-                            cost_estimate: usage.cost_estimate,
-                        },
-                    );
-                }
-            }
+    /// Hands the view the names given to this window's panes and which hold
+    /// unread news, while it is on screen: a row says what its tab does.
+    pub(super) fn sync_agents_panes(&mut self) {
+        if !self.work_ui.shows_agents() || !self.work_pane_visible() {
+            return;
         }
-        self.agents_ui.set_session_usage(usage_map);
+        let panes = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| {
+                let session = notification_ui::card_session(card)?;
+                let pane = Pane {
+                    name: self.given_pane_name(card.id).map(str::to_owned),
+                    unread: self.sidebar_state.has_card_update(card.id),
+                };
+                (pane != Pane::default()).then_some((session, pane))
+            })
+            .collect();
+        self.agents_ui.set_panes(panes);
     }
 
     /// Triggers an immediate refresh when the Agents view comes on screen.
     pub(super) fn agents_shown(&mut self) -> Task<Message> {
         self.agents_ui
             .offer_candidates(self.work_ui.offers_candidates());
-        self.sync_agents_session_usage();
         self.agents_ui
             .begin_fetch()
             .map_or_else(Task::none, fetch_agents)
     }
 
-    /// Opens the Work pane directly on the Agents topology & rollups view.
+    /// Opens the Work pane on the Agents view.
     pub(super) fn open_agents(&mut self) -> Task<Message> {
         let layout = self.update_work_ui(crate::work_ui::Action::Layout(
             crate::work_ui::Layout::Agents,
@@ -94,8 +89,8 @@ impl Cagents {
         if matches!(action, Action::Due) {
             return self.agents_caught_up();
         }
-        if matches!(action, Action::Loaded { .. } | Action::Refresh) {
-            self.sync_agents_session_usage();
+        if matches!(action, Action::Loaded { .. }) {
+            self.sync_agents_panes();
         }
         let Some(effect) = self.agents_ui.update(action) else {
             return Task::none();

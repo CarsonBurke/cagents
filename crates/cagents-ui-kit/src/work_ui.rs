@@ -132,9 +132,8 @@ pub enum Layout {
     /// The work agents filed for review, which [`crate::candidates_ui`]
     /// draws from the daemon's candidates rather than from its board.
     Candidates,
-    /// Live multi-agent orchestration topology and per-project / per-worktree
-    /// context rollups, which [`crate::agents_ui`] draws from the daemon's
-    /// session directory.
+    /// Every agent and whether it needs the person, which
+    /// [`crate::agents_ui`] draws from the daemon's session directory.
     Agents,
 }
 
@@ -485,7 +484,7 @@ impl State {
         self.layout == Layout::Candidates
     }
 
-    /// Whether the pane shows the live agents topology & rollups view.
+    /// Whether the pane shows the agents.
     pub fn shows_agents(&self) -> bool {
         self.layout == Layout::Agents
     }

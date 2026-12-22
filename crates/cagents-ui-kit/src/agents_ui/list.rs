@@ -1,0 +1,413 @@
+//! What the Agents view lists, worked out from the daemon's session listing
+//! and what the window knows of the sessions it has open.
+//!
+//! [`Agents`] is built once for each listing read; [`Agents::items`] lays out
+//! its rows again when only the search, the open helpers or the older rows
+//! change. Neither runs while drawing.
+
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
+
+use crate::{
+    agent::{ActivityState, Provider},
+    agent_execution::{
+        Lineage,
+        directory::{Member, Owner, Sessions, Surface, UsageLimit},
+    },
+    model::TerminalId,
+    sidebar::{AttentionState, fold_query},
+};
+
+/// The rows Done shows before it folds the rest. Unread rows always show.
+pub(super) const DONE_SHOWN: usize = 10;
+
+/// What the window knows of a session it has open, which the daemon doesn't.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pane {
+    /// The name someone gave its pane, which its tab shows.
+    pub name: Option<String>,
+    /// It has news the person has not read.
+    pub unread: bool,
+}
+
+/// The view's groups, in the order they are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Group {
+    NeedsYou,
+    NotFinished,
+    Working,
+    Done,
+}
+
+impl Group {
+    pub(super) const fn title(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "Needs you",
+            Self::NotFinished => "Not finished",
+            Self::Working => "Working",
+            Self::Done => "Done",
+        }
+    }
+}
+
+/// One agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Row {
+    pub id: TerminalId,
+    pub provider: Provider,
+    pub title: String,
+    /// What it asks, or why it stopped, in one line.
+    pub text: Option<String>,
+    pub project: Option<String>,
+    /// How it stands, where that asks something of the person or moves; a
+    /// finished agent shows its provider's icon instead.
+    pub mark: Option<AttentionState>,
+    pub unread: bool,
+    /// The agent that started it, on a helper listed by itself.
+    pub helps: Option<String>,
+    /// When it last did something, in Unix milliseconds. A working agent has
+    /// none: the listing says only when it last asked its model for something,
+    /// which is always just now.
+    pub at: Option<u64>,
+    pub group: Group,
+    /// What the search looks in, folded.
+    search: Box<str>,
+}
+
+/// One line of the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Item {
+    Heading {
+        group: Group,
+        count: usize,
+    },
+    Agent {
+        row: usize,
+        /// Agents it started that are folded into it.
+        helpers: usize,
+        /// Its helpers are listed beneath it.
+        open: bool,
+    },
+    /// An agent beneath the one that started it.
+    Helper {
+        row: usize,
+    },
+    /// The rest of Done.
+    Older {
+        count: usize,
+        open: bool,
+    },
+}
+
+/// Every agent, grouped.
+#[derive(Debug, Default)]
+pub(super) struct Agents {
+    pub rows: Vec<Row>,
+    /// The rows listed by themselves, in order.
+    heads: Vec<usize>,
+    /// The helpers folded into a head, in order.
+    helpers: HashMap<usize, Vec<usize>>,
+}
+
+impl Agents {
+    pub(super) fn new(sessions: &Sessions, panes: &HashMap<TerminalId, Pane>, now_ms: u64) -> Self {
+        let mut seen = HashSet::new();
+        let members: Vec<(&Member, Provider)> = sessions
+            .caller
+            .iter()
+            .chain(&sessions.sessions)
+            .filter_map(|member| Some((member, listed(member)?)))
+            .filter(|(member, _)| seen.insert(member.session.id))
+            .collect();
+        let mut rows: Vec<Row> = members
+            .iter()
+            .map(|(member, provider)| row(member, *provider, panes.get(&member.session.id), now_ms))
+            .collect();
+        let by_lineage: HashMap<Lineage, usize> = members
+            .iter()
+            .enumerate()
+            .map(|(index, (member, _))| (member.session.lineage, index))
+            .collect();
+        let parents: Vec<Option<usize>> = members
+            .iter()
+            .enumerate()
+            .map(|(index, (member, _))| {
+                let Owner::Session(parent) = member.session.delegation.as_ref()?.owner else {
+                    return None;
+                };
+                by_lineage
+                    .get(&parent)
+                    .copied()
+                    .filter(|parent| *parent != index)
+            })
+            .collect();
+        let mut heads = Vec::new();
+        let mut helpers: HashMap<usize, Vec<usize>> = HashMap::new();
+        for index in 0..rows.len() {
+            match head(index, &rows, &parents) {
+                own if own == index => heads.push(index),
+                head => helpers.entry(head).or_default().push(index),
+            }
+        }
+        for &index in &heads {
+            if let Some(parent) = parents[index] {
+                let parent = rows[parent].title.clone();
+                rows[index].helps = Some(parent);
+            }
+            // An agent whose helpers are still at work is not done: what
+            // they find comes back to it.
+            if rows[index].group == Group::Done
+                && helpers.get(&index).is_some_and(|helpers| {
+                    helpers
+                        .iter()
+                        .any(|helper| rows[*helper].group == Group::Working)
+                })
+            {
+                rows[index].group = Group::Working;
+                rows[index].mark = Some(AttentionState::Working);
+                rows[index].at = None;
+            }
+        }
+        heads.sort_by(|a, b| order(&rows[*a], &rows[*b]));
+        for helpers in helpers.values_mut() {
+            helpers.sort_by(|a, b| order(&rows[*a], &rows[*b]));
+        }
+        Self {
+            rows,
+            heads,
+            helpers,
+        }
+    }
+
+    /// The list's lines: each group that has any agents, under its heading.
+    ///
+    /// A search lists what matches it, and opens an agent whose helpers do.
+    pub(super) fn items(
+        &self,
+        query: &str,
+        open: &HashSet<TerminalId>,
+        older_open: bool,
+    ) -> Vec<Item> {
+        let query = fold_query(query);
+        let searching = !query.is_empty();
+        let matches = |row: usize| self.rows[row].search.contains(&*query);
+        let shown: Vec<usize> = self
+            .heads
+            .iter()
+            .copied()
+            .filter(|head| {
+                matches(*head) || self.helpers(*head).iter().any(|helper| matches(*helper))
+            })
+            .collect();
+        let mut items = Vec::with_capacity(shown.len() + 5);
+        for group in shown.chunk_by(|a, b| self.rows[*a].group == self.rows[*b].group) {
+            let kind = self.rows[group[0]].group;
+            items.push(Item::Heading {
+                group: kind,
+                count: group.len(),
+            });
+            let recent = if kind == Group::Done && !searching {
+                self.recent(group)
+            } else {
+                group.len()
+            };
+            let listed = if older_open { group.len() } else { recent };
+            for (place, &row) in group.iter().enumerate() {
+                // The line that folds the older rows stays where it was
+                // when it opens them.
+                if place == recent {
+                    items.push(Item::Older {
+                        count: group.len() - recent,
+                        open: older_open,
+                    });
+                }
+                if place >= listed {
+                    break;
+                }
+                // Listed for its helpers, so it shows the ones that match.
+                let found = searching && !matches(row);
+                let helpers = self.helpers(row);
+                let expanded = found || open.contains(&self.rows[row].id);
+                items.push(Item::Agent {
+                    row,
+                    helpers: helpers.len(),
+                    open: expanded && !helpers.is_empty(),
+                });
+                if expanded {
+                    items.extend(
+                        helpers
+                            .iter()
+                            .filter(|helper| !found || matches(**helper))
+                            .map(|helper| Item::Helper { row: *helper }),
+                    );
+                }
+            }
+        }
+        items
+    }
+
+    fn helpers(&self, head: usize) -> &[usize] {
+        self.helpers.get(&head).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many of Done's rows show before the rest folds: every unread row,
+    /// then the most recent. One row isn't folded, as the line that says so
+    /// would take its place.
+    fn recent(&self, done: &[usize]) -> usize {
+        let unread = done
+            .iter()
+            .take_while(|row| self.rows[**row].unread)
+            .count();
+        let shown = unread.max(DONE_SHOWN);
+        if done.len() <= shown + 1 {
+            done.len()
+        } else {
+            shown
+        }
+    }
+}
+
+/// The row that lists `index`: its own, or that of the agent it works for,
+/// however many agents lie between them. A helper that needs the person is
+/// listed by itself, and so holds its own helpers.
+fn head(index: usize, rows: &[Row], parents: &[Option<usize>]) -> usize {
+    let mut at = index;
+    for _ in 0..rows.len() {
+        match parents[at] {
+            Some(parent) if rows[at].group != Group::NeedsYou => at = parent,
+            _ => return at,
+        }
+    }
+    // Agents that name each other as the one that started them.
+    index
+}
+
+/// By group. Needs you starts with the one that has waited longest, so a new
+/// request joins its end instead of moving the others; Done starts with its
+/// unread rows. The rest of each list is latest first. Working rows have no
+/// time, so they keep an order that does not move.
+fn order(a: &Row, b: &Row) -> std::cmp::Ordering {
+    let key = |row: &Row| {
+        let waits = row.group == Group::NeedsYou;
+        (
+            row.group,
+            row.group == Group::Done && !row.unread,
+            waits.then(|| row.at.unwrap_or(u64::MAX)),
+            (!waits).then_some(Reverse(row.at)),
+        )
+    };
+    key(a)
+        .cmp(&key(b))
+        .then_with(|| a.title.cmp(&b.title))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// The agent `member` is, unless it is a shell where none has been seen or a
+/// chat nobody has asked anything of.
+fn listed(member: &Member) -> Option<Provider> {
+    let provider = member.session.provider?;
+    let unasked = member.session.surface == Surface::Chat
+        && member.session.title.is_none()
+        && member.context.is_none()
+        && member.failure.is_none()
+        && matches!(
+            member.session.state,
+            ActivityState::Idle | ActivityState::Unknown
+        );
+    (!unasked).then_some(provider)
+}
+
+fn row(member: &Member, provider: Provider, pane: Option<&Pane>, now_ms: u64) -> Row {
+    let session = &member.session;
+    let title = pane
+        .and_then(|pane| pane.name.clone())
+        .or_else(|| session.title.clone())
+        .unwrap_or_else(|| match session.surface {
+            Surface::Chat => provider.chat_title().to_owned(),
+            Surface::Terminal => format!("{} in a terminal", provider.label()),
+        });
+    let (group, mark, text) = standing(member, now_ms);
+    let project = session.project_name.clone();
+    let search = fold_query(
+        &[
+            title.as_str(),
+            text.as_deref().unwrap_or_default(),
+            project.as_deref().unwrap_or_default(),
+            provider.label(),
+        ]
+        .join("\n"),
+    );
+    Row {
+        id: session.id,
+        provider,
+        title,
+        text,
+        project,
+        mark,
+        unread: pane.is_some_and(|pane| pane.unread),
+        helps: None,
+        at: (group != Group::Working)
+            .then(|| {
+                member
+                    .active_at
+                    .or_else(|| member.cache.as_ref().map(|cache| cache.requested_at))
+            })
+            .flatten(),
+        group,
+        search,
+    }
+}
+
+/// The group an agent belongs to, its mark, and what its row says.
+fn standing(member: &Member, now_ms: u64) -> (Group, Option<AttentionState>, Option<String>) {
+    let waits = match member.session.state {
+        ActivityState::Approval => Some(AttentionState::Approval),
+        ActivityState::Question => Some(AttentionState::Question),
+        ActivityState::Plan => Some(AttentionState::Plan),
+        ActivityState::Waiting => Some(AttentionState::Waiting),
+        ActivityState::Working | ActivityState::Idle | ActivityState::Unknown => None,
+    };
+    if let Some(waits) = waits.filter(|_| !member.exited) {
+        let asks = member
+            .request
+            .as_ref()
+            .map(|request| request.summary.clone())
+            .filter(|summary| !summary.is_empty())
+            .unwrap_or_else(|| waits.look().label.to_owned());
+        return (Group::NeedsYou, Some(waits), Some(asks));
+    }
+    if member.session.state == ActivityState::Working && !member.exited {
+        return (Group::Working, Some(AttentionState::Working), None);
+    }
+    if let Some(limit) = &member.limit {
+        return (
+            Group::NotFinished,
+            Some(AttentionState::Limited),
+            Some(out_of_usage(limit, now_ms)),
+        );
+    }
+    if let Some(failure) = &member.failure {
+        return (
+            Group::NotFinished,
+            Some(AttentionState::Failed),
+            Some(failure.clone()),
+        );
+    }
+    (Group::Done, None, None)
+}
+
+fn out_of_usage(limit: &UsageLimit, now_ms: u64) -> String {
+    let now = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
+    limit
+        .resets_at
+        .filter(|at| *at > now)
+        .map(|at| crate::account::format_local_moment(at, now))
+        .filter(|at| !at.is_empty())
+        .or_else(|| limit.reset.clone())
+        .map_or_else(
+            || "Out of usage".to_owned(),
+            |at| format!("Out of usage until {at}"),
+        )
+}

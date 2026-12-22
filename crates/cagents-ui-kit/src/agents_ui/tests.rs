@@ -1,0 +1,529 @@
+//! The Agents view, driven as the window drives it.
+
+use super::{list::DONE_SHOWN, *};
+use crate::{
+    agent::{ActivityState, Provider},
+    agent_execution::{
+        Lineage, State as RunState,
+        directory::{
+            ContextUsage, Delegation, Entry, Member, Owner, PromptCache, Relation, Scope, Surface,
+            TtlBasis, UsageLimit,
+        },
+    },
+    chat::{RequestKind, RequestSummary},
+    model::AgentId,
+    sidebar::AttentionState,
+};
+
+const NOW: u64 = 1_000_000_000;
+
+fn session(id: u128) -> TerminalId {
+    TerminalId::from_uuid(uuid::Uuid::from_u128(id))
+}
+
+/// A chat titled `title` that did something `minutes` ago.
+fn chat(id: u128, title: &str, state: ActivityState, minutes: u64) -> Member {
+    let id = session(id);
+    Member {
+        session: Entry {
+            id,
+            surface: Surface::Chat,
+            provider: Some(Provider::Claude),
+            title: Some(title.to_owned()),
+            channel: None,
+            view_scope: None,
+            channel_repository: None,
+            lineage_channel: None,
+            state,
+            directory: Some("/src/acme".into()),
+            worktree: Some("/src/acme".into()),
+            project: Some("/src/acme".into()),
+            project_name: Some("acme".to_owned()),
+            delegation: None,
+            relation: Relation::Peer,
+            lineage: Lineage(id),
+        },
+        exited: false,
+        failure: None,
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: Some(PromptCache {
+            requested_at: NOW - minutes * 60_000,
+            ttl_ms: 1,
+            basis: TtlBasis::Assumed,
+            context_tokens: 1,
+        }),
+        context: Some(ContextUsage {
+            tokens: 1,
+            budget: None,
+        }),
+        request: None,
+    }
+}
+
+fn helper_of(parent: u128, mut member: Member) -> Member {
+    member.session.delegation = Some(Delegation {
+        agent: AgentId::new(),
+        owner: Owner::Session(Lineage(session(parent))),
+        run: None,
+        run_state: Some(RunState::Running),
+    });
+    member
+}
+
+fn asks(mut member: Member, summary: &str) -> Member {
+    member.request = Some(RequestSummary {
+        kind: RequestKind::Question,
+        summary: summary.to_owned(),
+        id: String::new(),
+        token: String::new(),
+        quick: Vec::new(),
+    });
+    member
+}
+
+fn sessions(sessions: Vec<Member>) -> Sessions {
+    Sessions {
+        scope: Scope::All,
+        caller: None,
+        sessions,
+    }
+}
+
+fn listing(members: Vec<Member>) -> State {
+    let mut state = State::default();
+    state.take(sessions(members), NOW);
+    state
+}
+
+fn unread(ids: impl IntoIterator<Item = u128>) -> HashMap<TerminalId, Pane> {
+    ids.into_iter()
+        .map(|id| {
+            (
+                session(id),
+                Pane {
+                    name: None,
+                    unread: true,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The list, a line each: a group and its count, or a title.
+fn lines(state: &State) -> Vec<String> {
+    state
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Heading { group, count } => format!("{} {count}", group.title()),
+            Item::Agent { row, helpers, .. } if *helpers > 0 => {
+                format!("{} +{helpers}", state.agents.rows[*row].title)
+            }
+            Item::Agent { row, .. } => state.agents.rows[*row].title.clone(),
+            Item::Helper { row } => format!("> {}", state.agents.rows[*row].title),
+            Item::Older { count, .. } => format!("{count} older"),
+        })
+        .collect()
+}
+
+fn row<'a>(state: &'a State, title: &str) -> &'a list::Row {
+    state
+        .agents
+        .rows
+        .iter()
+        .find(|row| row.title == title)
+        .unwrap()
+}
+
+fn draw(state: &State, width: f32) -> Vec<String> {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    struct Texts<'a>(&'a mut Vec<String>);
+    impl iced::advanced::widget::Operation for Texts<'_> {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<()>),
+        ) {
+            operate(self);
+        }
+        fn text(
+            &mut self,
+            _id: Option<&iced::advanced::widget::Id>,
+            _bounds: iced::Rectangle,
+            text: &str,
+        ) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let health = crate::daemon_health::State::Responsive;
+    let mut element = state.view(false, &shortcuts, &health);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 700.0)),
+    );
+    let mut texts = Vec::new();
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut Texts(&mut texts),
+    );
+    texts
+}
+
+#[test]
+fn each_agent_is_listed_once_under_what_it_needs() {
+    let mut limited = chat(3, "Export taxes", ActivityState::Idle, 20);
+    limited.limit = Some(UsageLimit {
+        summary: "Weekly limit reached".into(),
+        reset: Some("6pm".into()),
+        resets_at: None,
+    });
+    limited.failure = Some("Weekly limit reached".into());
+    let mut failed = chat(4, "Prorate", ActivityState::Idle, 10);
+    failed.failure = Some("The provider is overloaded".into());
+    let state = listing(vec![
+        chat(1, "Offline mode", ActivityState::Idle, 8),
+        asks(
+            chat(2, "Rank results", ActivityState::Question, 4),
+            "Should recency win?",
+        ),
+        limited,
+        failed,
+        chat(5, "Renew certificates", ActivityState::Working, 0),
+        // The same session listed twice is one agent.
+        chat(5, "Renew certificates", ActivityState::Working, 0),
+        chat(6, "Fix login", ActivityState::Approval, 11),
+    ]);
+    assert_eq!(
+        lines(&state),
+        [
+            "Needs you 2",
+            // The one that has waited longest.
+            "Fix login",
+            "Rank results",
+            "Not finished 2",
+            "Prorate",
+            "Export taxes",
+            "Working 1",
+            "Renew certificates",
+            "Done 1",
+            "Offline mode",
+        ]
+    );
+    let text = |title| row(&state, title).text.as_deref();
+    assert_eq!(text("Rank results"), Some("Should recency win?"));
+    // It says what it waits for even when the listing has no request.
+    assert_eq!(text("Fix login"), Some("Waiting for your permission"));
+    assert_eq!(text("Export taxes"), Some("Out of usage until 6pm"));
+    assert_eq!(text("Prorate"), Some("The provider is overloaded"));
+    assert_eq!(text("Renew certificates"), None);
+    assert_eq!(
+        row(&state, "Export taxes").mark,
+        Some(AttentionState::Limited)
+    );
+    assert_eq!(row(&state, "Offline mode").mark, None);
+}
+
+#[test]
+fn a_shell_and_a_chat_nobody_used_are_not_agents() {
+    let mut shell = chat(1, "vim", ActivityState::Unknown, 1);
+    shell.session.surface = Surface::Terminal;
+    shell.session.provider = None;
+    let mut unused = chat(2, "", ActivityState::Idle, 1);
+    unused.session.title = None;
+    unused.context = None;
+    let mut terminal = chat(3, "", ActivityState::Idle, 1);
+    terminal.session.surface = Surface::Terminal;
+    terminal.session.title = None;
+    terminal.context = None;
+    let state = listing(vec![shell, unused, terminal]);
+    assert_eq!(lines(&state), ["Done 1", "Claude Code in a terminal"]);
+}
+
+#[test]
+fn helpers_fold_into_the_agent_they_work_for() {
+    let mut state = State::default();
+    state.set_panes(unread([1]));
+    state.take(
+        sessions(vec![
+            chat(1, "Lead", ActivityState::Idle, 5),
+            helper_of(1, chat(2, "Survey", ActivityState::Working, 0)),
+            // A helper's own helper folds into the same agent.
+            helper_of(2, chat(3, "Lookup", ActivityState::Idle, 3)),
+            // One that asks something is listed by itself, naming who it helps.
+            helper_of(1, chat(4, "Migrate", ActivityState::Question, 2)),
+            // One whose parent isn't listed is an agent like any other.
+            helper_of(9, chat(5, "Orphan", ActivityState::Idle, 1)),
+        ]),
+        NOW,
+    );
+    // Work a helper is still doing comes back to its parent, which isn't
+    // done until then.
+    assert_eq!(
+        lines(&state),
+        [
+            "Needs you 1",
+            "Migrate",
+            "Working 1",
+            "Lead +2",
+            "Done 1",
+            "Orphan"
+        ]
+    );
+    // What it already said can still be news.
+    assert!(row(&state, "Lead").unread);
+    assert_eq!(row(&state, "Migrate").helps.as_deref(), Some("Lead"));
+    assert_eq!(row(&state, "Orphan").helps, None);
+
+    state.update(Action::ToggleHelpers(session(1)));
+    assert_eq!(
+        lines(&state)[2..6],
+        ["Working 1", "Lead +2", "> Survey", "> Lookup"]
+    );
+    state.update(Action::ToggleHelpers(session(1)));
+    assert_eq!(lines(&state).len(), 6);
+}
+
+#[test]
+fn agents_that_name_each_other_as_parent_are_all_listed() {
+    let state = listing(vec![
+        helper_of(2, chat(1, "One", ActivityState::Idle, 1)),
+        helper_of(1, chat(2, "Two", ActivityState::Idle, 2)),
+        helper_of(3, chat(3, "Self", ActivityState::Idle, 3)),
+    ]);
+    assert_eq!(lines(&state), ["Done 3", "One", "Two", "Self"]);
+}
+
+#[test]
+fn done_lists_unread_then_recent_and_folds_the_rest() {
+    let members: Vec<_> = (1..=20_u128)
+        .map(|id| chat(id, &format!("Chat {id:02}"), ActivityState::Idle, id as u64))
+        .collect();
+    let mut state = State::default();
+    state.set_panes(unread([15, 18]));
+    state.take(sessions(members), NOW);
+    let shown = lines(&state);
+    assert_eq!(shown[..4], ["Done 20", "Chat 15", "Chat 18", "Chat 01"]);
+    assert_eq!(shown.len(), 1 + DONE_SHOWN + 1);
+    assert_eq!(shown.last().unwrap(), "10 older");
+    let before = shown.len();
+    state.update(Action::ToggleOlder);
+    let open = lines(&state);
+    assert_eq!(open.len(), 1 + 20 + 1);
+    // The line that opened them has not moved.
+    assert_eq!(open[before - 1], "10 older");
+
+    // Unread rows never fold.
+    let mut state = listing(
+        (1..=20_u128)
+            .map(|id| chat(id, &format!("Chat {id:02}"), ActivityState::Idle, id as u64))
+            .collect(),
+    );
+    state.set_panes(unread(1..=15));
+    assert_eq!(lines(&state).last().unwrap(), "5 older");
+
+    // A single row isn't folded behind a line of the same height.
+    let state = listing(
+        (0..=DONE_SHOWN as u128)
+            .map(|id| chat(id, &format!("Chat {id:02}"), ActivityState::Idle, id as u64))
+            .collect(),
+    );
+    assert_eq!(state.items.len(), 1 + DONE_SHOWN + 1);
+    assert!(!matches!(state.items.last(), Some(Item::Older { .. })));
+}
+
+#[test]
+fn a_row_has_its_pane_s_name_and_reads_unread_until_it_is_read() {
+    let mut state = listing(vec![chat(1, "Provider title", ActivityState::Idle, 1)]);
+    let named = |unread| {
+        HashMap::from([(
+            session(1),
+            Pane {
+                name: Some("Given name".into()),
+                unread,
+            },
+        )])
+    };
+    state.set_panes(named(true));
+    assert!(row(&state, "Given name").unread);
+    state.set_panes(named(false));
+    assert!(!row(&state, "Given name").unread);
+}
+
+#[test]
+fn a_search_lists_what_it_finds_and_opens_an_agent_for_its_helpers() {
+    let mut other = chat(3, "Offline mode", ActivityState::Idle, 1);
+    other.session.project_name = Some("journal".into());
+    let mut state = listing(vec![
+        chat(1, "Lead", ActivityState::Working, 5),
+        helper_of(1, chat(2, "Survey", ActivityState::Idle, 1)),
+        helper_of(1, chat(4, "Draft", ActivityState::Idle, 1)),
+        other,
+    ]);
+    // Typing with no field focused opens the field and searches.
+    let Some(Effect::Focus(field)) = state.update(Action::Type("S".into())) else {
+        panic!("typing focuses the search field");
+    };
+    assert_eq!(field, widget::Id::new(FILTER_ID));
+    state.update(Action::Type("urv".into()));
+    assert_eq!(state.filter.query(), "Surv");
+    assert_eq!(lines(&state), ["Working 1", "Lead +2", "> Survey"]);
+
+    state.update(Action::Filter(SearchEvent::Input("journal".into())));
+    assert_eq!(lines(&state), ["Done 1", "Offline mode"]);
+    // Enter opens the first result.
+    assert_eq!(
+        state.update(Action::OpenCurrent),
+        Some(Effect::FocusSession(session(3)))
+    );
+
+    state.update(Action::Filter(SearchEvent::Input("nothing".into())));
+    assert!(state.items.is_empty());
+    assert!(
+        draw(&state, 1200.0)
+            .iter()
+            .any(|text| text == "No agents match")
+    );
+    state.update(Action::Filter(SearchEvent::Close));
+    assert_eq!(lines(&state).len(), 4);
+}
+
+#[test]
+fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
+    let first = || chat(1, "First", ActivityState::Idle, 1);
+    let second = || chat(2, "Second", ActivityState::Idle, 2);
+    let mut state = listing(vec![first(), second()]);
+    // Nothing is chosen until a key chooses it.
+    assert_eq!(state.update(Action::OpenCurrent), None);
+    let reveals = |id| Some(Effect::Focus(row_id(Spot::Agent(session(id)))));
+    assert_eq!(state.update(Action::Step(1)), reveals(1));
+    assert_eq!(state.update(Action::Step(1)), reveals(2));
+    assert_eq!(state.update(Action::Step(1)), reveals(2));
+
+    // It moves to another group, and Enter still opens it.
+    let mut asking = second();
+    asking.session.state = ActivityState::Question;
+    state.take(sessions(vec![first(), asking]), NOW + 3_000);
+    assert_eq!(lines(&state)[1], "Second");
+    assert_eq!(
+        state.update(Action::OpenCurrent),
+        Some(Effect::FocusSession(session(2)))
+    );
+    assert_eq!(state.update(Action::Step(1)), reveals(1));
+
+    // Closed elsewhere, it is no longer there to open.
+    state.take(sessions(vec![second()]), NOW + 6_000);
+    assert_eq!(state.update(Action::OpenCurrent), None);
+    assert_eq!(state.update(Action::Step(-1)), reveals(2));
+}
+
+#[test]
+fn a_narrow_pane_gives_up_the_project_then_the_text() {
+    let mut asking = asks(
+        chat(1, "Rank results", ActivityState::Question, 4),
+        "Should recency win?",
+    );
+    asking.session.project_name = Some("atlas".into());
+    let state = listing(vec![asking]);
+    let has = |width, text: &str| draw(&state, width).iter().any(|drawn| drawn == text);
+    for width in [1200.0, 700.0, 400.0] {
+        assert!(has(width, "Rank results"), "{width}");
+        assert!(has(width, "4m"), "{width}");
+    }
+    assert!(has(1200.0, "atlas") && has(1200.0, "Should recency win?"));
+    assert!(!has(700.0, "atlas") && has(700.0, "Should recency win?"));
+    assert!(!has(400.0, "atlas") && !has(400.0, "Should recency win?"));
+}
+
+#[test]
+fn hundreds_of_agents_are_worked_out_once_and_only_those_in_view_are_built() {
+    let members: Vec<_> = (0..600_u128)
+        .map(|id| {
+            let state = if id % 3 == 0 {
+                ActivityState::Question
+            } else {
+                ActivityState::Working
+            };
+            chat(id, &format!("Chat {id:03}"), state, id as u64)
+        })
+        .collect();
+    let mut state = listing(members.clone());
+    assert_eq!(state.builds, 1);
+    let drawn = draw(&state, 1200.0)
+        .iter()
+        .filter(|text| text.starts_with("Chat "))
+        .count();
+    assert!((10..100).contains(&drawn), "{drawn} rows built");
+    let _ = draw(&state, 500.0);
+    state.update(Action::Step(1));
+    state.update(Action::Filter(SearchEvent::Input("Chat 1".into())));
+    assert_eq!(state.builds, 1, "drawing and searching reuse the agents");
+    // Nor does a read that found nothing new.
+    state.take(sessions(members), NOW + 3_000);
+    assert_eq!(state.builds, 1);
+}
+
+fn loaded(ticket: Ticket) -> Action {
+    Action::Loaded {
+        ticket,
+        result: Ok(Box::new((sessions(Vec::new()), 5_000))),
+    }
+}
+
+#[test]
+fn overlapping_reads_are_one_and_try_again_waits_for_it() {
+    let mut state = State::default();
+    let first = state
+        .begin_fetch()
+        .expect("the view coming on screen reads");
+    assert_eq!(state.update(Action::Refresh), None);
+    assert_eq!(state.update(Action::Due), None);
+    state.update(loaded(first));
+    assert!(state.directory.is_some());
+    // A second answer to the same read changes nothing.
+    state.update(Action::Loaded {
+        ticket: first,
+        result: Err("late".into()),
+    });
+    assert_eq!(state.read.0.error(), None);
+}
+
+#[test]
+fn a_failed_read_keeps_the_directory_and_backs_off() {
+    let mut state = State::default();
+    let first = state.begin_fetch().unwrap();
+    state.update(loaded(first));
+    let Some(Effect::Fetch(second)) = state.update(Action::Refresh) else {
+        panic!("Try again reads");
+    };
+    state.update(Action::Loaded {
+        ticket: second,
+        result: Err("The daemon isn't running".into()),
+    });
+    assert!(state.directory.is_some(), "the last good directory stays");
+    assert_eq!(state.read.0.stale(), Some("The daemon isn't running"));
+    // Not read again at the 3 s cadence while it fails, but a daemon
+    // that answers again is read at once.
+    assert_eq!(state.update(Action::Due), None);
+    state.owe();
+    let Some(Effect::Fetch(third)) = state.update(Action::Due) else {
+        panic!("an owed read is due at once");
+    };
+    state.update(loaded(third));
+    assert_eq!(state.read.0.stale(), None);
+}
+
+#[test]
+fn an_answer_from_before_a_reset_is_dropped() {
+    let mut state = State::default();
+    let first = state.begin_fetch().unwrap();
+    state.reset();
+    state.update(loaded(first));
+    assert!(state.directory.is_none());
+}

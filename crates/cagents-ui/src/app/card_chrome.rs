@@ -188,6 +188,7 @@ impl Cagents {
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
+        projection_stage!("agents_pane", self.sync_agents_panes());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
         // must not show the last binding for a frame.
