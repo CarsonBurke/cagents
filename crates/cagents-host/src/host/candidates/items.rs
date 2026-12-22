@@ -164,17 +164,6 @@ pub(super) fn subject(item: &ItemRef) -> Result<Subject, String> {
     })
 }
 
-/// The pull requests known to have merged in the items' projects.
-pub(super) fn merged(host: &SharedHost, items: &[ItemRef]) -> HashSet<String> {
-    let projects: BTreeSet<&Path> = items.iter().map(|item| item.project.as_path()).collect();
-    host.services().work().map_or_else(HashSet::new, |work| {
-        work.merged_pull_requests(&projects)
-            .iter()
-            .map(PullRequestKey::canonical)
-            .collect()
-    })
-}
-
 fn new_comment(id: uuid::Uuid, text: String, place: Option<Place>) -> Result<Comment, String> {
     if id.is_nil() {
         return Err("Use a nonempty comment ID".into());
