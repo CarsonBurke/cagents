@@ -29,10 +29,10 @@ require_executable() {
 # Draws a page with the installed browser host: only that shows its data and
 # resource files, subprocesses and sandbox work as packaged. Chromium refuses to
 # run as root, so a package installed as this namespace's root draws as an
-# ordinary user of a nested one. Releases up to 0.2.19 have no --self-test.
+# ordinary user of a nested one. A host built before --self-test doesn't list it.
 check_browser_draws() {
     [[ ${payload[*]} == *browser/cagents-browser* ]] || return 0
-    dpkg --compare-versions "$version" gt 0.2.19 || return 0
+    [[ $("$binaries/browser/cagents-browser" --help) == *--self-test* ]] || return 0
     local -a as_user=()
     [[ $(id -u) != 0 ]] || as_user=(unshare --user --map-user=1000 --map-group=1000 --)
     "${as_user[@]}" "$binaries/browser/cagents-browser" --self-test > /tmp/self-test \
