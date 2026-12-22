@@ -83,6 +83,7 @@ CASES = (
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
+    Case("claude-steered-history.py", "HOME", "steered-history"),
     Case("conversation-work.py", "HOME", "conversation"),
     Case("candidates-triage.py", "HOME", "candidates"),
     Case("live-agent-status-seed.py", "HOME", "status-seed"),
@@ -370,7 +371,7 @@ class Home(unittest.TestCase):
                        "-T", "-o", "BatchMode=yes", "--", "fixture-device", "true"]
         elif mode == "long-history":
             command.extend((str(self.home / "project"), "--turns", "129"))
-        elif mode == "damaged-history":
+        elif mode in ("damaged-history", "steered-history"):
             command.append(str(self.home / "project"))
         elif mode == "status-seed":
             command.append(str(self.home))
@@ -1506,6 +1507,7 @@ class NewWriterContracts(Home):
             ("cleared-terminal-recovery", ["history", str(self.home)]),
             ("claude-long-history", [str(self.home / "project"), "--turns", "129"]),
             ("claude-damaged-history", [str(self.home / "project")]),
+            ("claude-steered-history", [str(self.home / "project")]),
         ):
             with self.subTest(script=script):
                 self.assert_untouched([sys.executable, "-I", str(FIXTURES / f"{script}.py"), *arguments],
