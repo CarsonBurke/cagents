@@ -115,8 +115,8 @@ in notifications, which a computer with no window never shows, so there run
 the app can resume (see
 [Resume a saved conversation](user-guide.md#resume-a-saved-conversation)).
 
-Full and browserless production builds share one daemon socket
-(`$XDG_RUNTIME_DIR/cagents/`) and one session store. IPC protocol changes
+Production builds share one daemon socket (`$XDG_RUNTIME_DIR/cagents/`) and
+one session store. IPC protocol changes
 deliberately keep that socket namespace, so a newer daemon cannot start as a
 second owner while an incompatible older daemon is still running. The
 handshake rejects incompatible clients without terminating their PTYs.

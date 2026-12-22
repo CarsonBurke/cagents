@@ -1051,7 +1051,7 @@ stays a no-op after building the others. With a per-checkout build directory,
 such as `build-dir = "/var/tmp/cargo-build{workspace-root}/target"` in
 `~/.cargo/config.toml`, the cost per worktree is the first build of each lane. On a 24-thread, 60 GiB host
 a cold check took 35 s for the CLI, 53 s for the host, 62 s for the UI and
-126 s for the integrated UI; the single `cagents` crate is most of each.
+126 s for the UI with the browser, which every UI build now includes; the single `cagents` crate is most of each.
 
 ### Watching main after merges
 
@@ -1066,11 +1066,10 @@ the earliest commit at which each fails. It does not fetch again until it has
 finished the bisection and posted its report. Each tip it checks
 gets separate `scripts/cargo-gate clippy --locked --no-default-features`
 commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
-The host and application lanes include the Git watcher, and both application
-lanes also check the Settings package. The integrated browser lane enables the
-Wayland registry fixture. The dictation and CEF lanes select their engines.
+The host and `app` lanes include the Git watcher, and `app` also checks the
+Settings package. The dictation and CEF lanes select their engines.
 The editor lane lints the kit with its production features. The application
-tests enable the kit's `test-support` feature in the two application lanes.
+tests enable the kit's `test-support` feature in the `app` lane.
 
 The `daemon` lane checks `--lib --bins` for the host packages. The host lane's
 test targets enable the shared library's `test-support` feature.
@@ -1131,10 +1130,10 @@ Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
 the shared library with `host` and the daemon, the shared library and application with `ui`,
-the application, UI kit and Settings with the integrated browser
-(`cagents-ui/browser-protocol-fixture`), `-p ceditor`
+the application, UI kit and Settings with the browser's Wayland registry
+fixture (`cagents-ui/browser-protocol-fixture`), the CEF browser host, `-p ceditor`
 and the dictation helper: at least what each `mise run test:*` lane runs. The
-UI and browser lanes run two test threads (#2058), the others one per CPU, and
+UI lane runs eight test threads (#2058), the others one per CPU, and
 a caller's `CAGENTS_TEST_*`, `RUST_TEST_*` and compiler-flag variables are
 not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
@@ -1930,7 +1929,7 @@ isolated command and the mismatching observation. Stop other writers using
 those same build directories. From the selected checkout, run a package-scoped
 clean, then immediately repeat the **same isolated command** with the **same
 Cargo environment, profile, target and build directories**. For example, after
-identifying `libsqlite3-sys` as the affected package in a browserless UI check:
+identifying `libsqlite3-sys` as the affected package in a UI check:
 
 ```sh
 # Explicit maintenance operation: only after evidence identifies this package.
@@ -1985,9 +1984,9 @@ and optimized `dev-runtime` dependencies are intentional.
 
 Rust, C/C++, Zig, and linker allocations consume **system RAM**, not GPU VRAM.
 Lowering Cargo concurrency does not reclaim memory held by other workloads or
-guarantee a build fits when RAM and swap are already under pressure. Browserless
-lanes skip building the CEF browser host when embedded-browser behavior is
-not being changed.
+guarantee a build fits when RAM and swap are already under pressure. Only
+the `cef` lane builds the CEF browser host; skip it when embedded-browser
+behavior is not being changed.
 
 ### Memory limits
 
@@ -2413,9 +2412,7 @@ runs the application's tests (`-p cagents-ui`), `ui-kit`
 the widgets' and views' tests (`-p cagents-ui-kit`), `ui-transcript` the chat
 pane's rendering leaves' tests (`-p cagents-ui-transcript`), which build
 without the application's library and its test harness;
-`shared-ui` runs the shared library's tests under `--features ui`, and `browser`
-runs the application's tests with the integrated browser, which is the only
-lane that compiles its `browser::` modules:
+`shared-ui` runs the shared library's tests under `--features ui`:
 
 ```sh
 scripts/test-lib cli --prefix control::completions::
@@ -2428,7 +2425,7 @@ scripts/test-lib ui --profile dev-runtime --prefix app::chat_ui::
 scripts/test-lib ui-kit --prefix editor::
 scripts/test-lib ui-transcript --prefix chat_ui::markdown::
 scripts/test-lib shared-ui --prefix settings::
-scripts/test-lib browser --prefix browser::
+scripts/test-lib ui --prefix browser::
 ```
 
 On glibc Linux (x86-64 or ARM64), run the provider-update contract from a

@@ -2,7 +2,7 @@
 """Check that tests run only in the cli lane cannot depend on a feature.
 
 The cli, host and ui lanes each build the root library's tests with different
-features (the browser lane does not build them). A test module whose code
+features (the cef lane does not build them). A test module whose code
 never branches on a feature would run the same tests three times, so it is
 declared with
 

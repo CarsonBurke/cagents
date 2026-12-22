@@ -186,7 +186,7 @@ scripts/cargo-gate build --locked --profile dev-runtime --no-default-features \
 scripts/cargo-gate build --locked --profile dev-runtime -p cagents-ui \
     --features development --bin cagents-ui
 scripts/fixture-workspace apply --root "$root" --bin-dir target/dev-runtime --instance seeded
-scripts/run-development --browserless --instance seeded
+scripts/run-development --instance seeded
 ```
 
 `--bin-dir` is `dev-runtime` under the checkout's Cargo target directory,

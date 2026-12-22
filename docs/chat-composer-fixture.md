@@ -61,7 +61,7 @@ ln -s "$PWD/tests/fixtures/chat-composer-claude.sh" "$fixture_root/bin/claude"
 git init --initial-branch=main "$fixture_root/project"
 ```
 
-Run the UI through `scripts/run-development --browserless`. Prefix both the
+Run the UI through `scripts/run-development`. Prefix both the
 runner and every CLI command with the same fixture environment:
 
 ```sh
@@ -78,7 +78,7 @@ fixture_env() {
     CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
     RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" "$@"
 }
-fixture_env scripts/run-development --browserless --debug --log-file "$fixture_root/ui.log"
+fixture_env scripts/run-development --debug --log-file "$fixture_root/ui.log"
 ```
 
 Keep the existing Cargo target/cache configuration when using a worktree; do

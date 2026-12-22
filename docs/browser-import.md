@@ -88,7 +88,7 @@ cookies without Secure are skipped. Partitioned cookies and Firefox container
 cookies are also skipped to preserve their scope. The import reports unsupported
 and expired cookies as skipped and unsupported encryption as a profile error.
 
-The browserless build contains no importer and preserves saved browser cards.
+Without the browser host, cagents offers no import and preserves saved browser cards.
 
 ## Implementation and validation
 
@@ -132,7 +132,7 @@ encrypts.
 
 Firefox schema versions through 17 are supported. Versions 16 and 17 store
 expiration in milliseconds; older schemas store seconds. Newer schemas are
-rejected until their semantics have been checked. Integrated builds suppress
+rejected until their semantics have been checked. cagents suppresses
 info, debug, and trace diagnostics from network and keyring dependencies
 even when requested through `RUST_LOG`, because upstream diagnostics can include
 cookie values, HTTP headers, or secret-store replies.
