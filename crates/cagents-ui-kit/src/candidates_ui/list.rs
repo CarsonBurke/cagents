@@ -33,7 +33,7 @@ use crate::{
         listbox::{listbox, option_id, option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
     },
-    work::{CheckState, Item, PullRequest},
+    work::{CheckState, Item, PullRequest, WorkSession as _},
     work_ui::{self, Layout, Toned, sized_glyph},
 };
 

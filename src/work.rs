@@ -13,8 +13,9 @@ pub use cagents_repository::work::{
     ConversationWorktree, DAY_MS, DEFAULT_STALE_AFTER_DAYS, DiffStat, Dirty, Filed, Forge, Head,
     HeadComparison, IssueState, ItemKey, Keep, LinearTicket, MAX_STALE_AFTER_DAYS, Project,
     PullRequest, PullRequestState, Read, Record, Relation, Removal, RemovalPlan, Removed, Request,
-    Review, SavedSnapshot, Scope, Size, TicketSource, TranscriptCoverage, Worktree, branch_display,
-    branch_identity, branch_name, first_sentence, last_activity, ticket_from_branch,
+    Review, SavedSnapshot, Scope, Size, TicketSource, TranscriptCoverage, WorkSession, Worktree,
+    branch_display, branch_identity, branch_name, first_sentence, last_activity,
+    ticket_from_branch,
 };
 
 pub type Board = cagents_repository::work::Board<Session>;
