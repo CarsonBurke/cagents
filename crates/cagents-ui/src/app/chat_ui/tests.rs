@@ -16877,6 +16877,9 @@ impl PullRequestSurfaces {
             review: None,
             updated_at: format!("2026-12-01T00:{minute:02}:00Z"),
             read,
+            size: None,
+            created_at: None,
+            mergeable: None,
         }
     }
 
@@ -16921,6 +16924,10 @@ impl PullRequestSurfaces {
             derived: crate::work::Column::InReview,
             pinned: false,
             head_comparison: None,
+            subject: None,
+            summary: None,
+            size: None,
+            record: Default::default(),
         };
         drop(
             self.app

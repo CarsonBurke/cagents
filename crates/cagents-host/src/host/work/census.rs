@@ -8,9 +8,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::repository::{
-    CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
-    StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
+use super::own::Commit;
+use crate::{
+    repository::{
+        CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
+        StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
+    },
+    work::{Size, first_sentence},
 };
 
 /// One ref as `for-each-ref` reports it.
@@ -83,6 +87,41 @@ fn parse_divergence(output: &[u8]) -> Result<BTreeMap<OsString, Divergence>, Git
         counts.insert(bytes_path(refname).into_os_string(), divergence);
     }
     Ok(counts)
+}
+
+const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
+/// The longest subject kept, in characters. A message without an empty line
+/// is all subject.
+const SUBJECT_CHARS: usize = 240;
+
+/// Parses [`COMMIT_FORMAT`] records.
+fn parse_commits(output: &[u8]) -> Result<Vec<(String, Commit)>, GitParseError> {
+    nul_terminated_lines(output)
+        .enumerate()
+        .map(|(index, record)| {
+            let mut fields = record.splitn(4, |byte| *byte == 0);
+            let (Some(oid), Some(parents), Some(subject), Some(body)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(malformed("git log", index, "expected 4 fields"));
+            };
+            Ok((
+                String::from_utf8_lossy(oid).into_owned(),
+                Commit {
+                    parents: String::from_utf8_lossy(parents)
+                        .split_ascii_whitespace()
+                        .map(str::to_owned)
+                        .collect(),
+                    subject: String::from_utf8_lossy(subject)
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(SUBJECT_CHARS)
+                        .collect(),
+                    summary: first_sentence(&String::from_utf8_lossy(body)),
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Two whitespace-separated counts, `AHEAD BEHIND`.
@@ -223,6 +262,78 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             ahead: counts.behind,
             behind: counts.ahead,
         })
+    }
+
+    /// Every commit one of `heads` reaches and `base` doesn't, in as few
+    /// processes as the argument budget allows. A head that is not here is
+    /// passed over.
+    pub(super) fn commits_beyond(
+        &self,
+        repository: &Path,
+        base: &str,
+        heads: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(String, Commit)>, RepositoryError> {
+        let heads = heads.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut commits = Vec::new();
+        for batch in ref_batches(&heads) {
+            commits.extend(
+                self.git
+                    .query(
+                        repository,
+                        [
+                            "log",
+                            "--ignore-missing",
+                            "--no-show-signature",
+                            "--encoding=UTF-8",
+                            &format!("--format={COMMIT_FORMAT}"),
+                            &format!("^{base}"),
+                        ]
+                        .into_iter()
+                        .map(OsString::from)
+                        .chain(batch.iter().cloned())
+                        .chain(["--".into()]),
+                    )
+                    .local_objects()
+                    .parse(cancellation, parse_commits)?,
+            );
+        }
+        Ok(commits)
+    }
+
+    /// What the commits `head` has and `base` lacks change together. A
+    /// renamed file is one file, and a binary one counts no lines.
+    pub(super) fn size_beyond(
+        &self,
+        repository: &Path,
+        base: &str,
+        head: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Size, RepositoryError> {
+        let records = self
+            .git
+            .query(
+                repository,
+                [
+                    "diff",
+                    "--numstat",
+                    "-z",
+                    "--find-renames",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--ignore-submodules=dirty",
+                    &format!("{base}...{head}"),
+                    "--",
+                ],
+            )
+            .local_objects()
+            .parse(cancellation, parse_numstat)?;
+        Ok(records.iter().fold(Size::default(), |size, record| Size {
+            additions: size.additions + record.added.unwrap_or(0),
+            deletions: size.deletions + record.removed.unwrap_or(0),
+            files: size.files + 1,
+        }))
     }
 
     /// Whether `ancestor` is reachable from `descendant`. A commit that is not

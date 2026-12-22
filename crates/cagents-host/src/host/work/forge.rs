@@ -730,7 +730,7 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     let read = reading.finish();
     let mut detailed = 0;
     for (head, answer) in ask.into_iter().zip(answers) {
-        let found = match answer {
+        let mut found = match answer {
             // The board counts an open pull request's checks, so it is read
             // again with them when the batch answer omitted check details.
             // A shared cross-process cache hit populated by `gh pr view` or
@@ -760,6 +760,9 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             // Asked again next poll; the cards stand.
             crate::github::BranchPullRequest::Unanswered => continue,
         };
+        if let Some((found, _)) = &mut found {
+            found.summarize();
+        }
         memory.others.insert(
             head.branch.clone(),
             (Instant::now(), head.head_oid, found.clone()),

@@ -23,7 +23,10 @@ use crate::{
     work::{Comparison, Dirty, Head, branch_identity, branch_name},
 };
 
-use super::census::{Census, Divergence, RefTip};
+use super::{
+    census::{Census, Divergence, RefTip},
+    own::{self, OwnCommits},
+};
 
 /// Dirty paths whose modification time is read per scan. A worktree with more
 /// changes than this is being worked on, and the newest of a sample still dates
@@ -86,6 +89,8 @@ pub(super) struct Local {
     pub branches: BTreeMap<String, Branch>,
     /// Every local branch name, for telling remote-only pull requests apart.
     pub branch_names: BTreeSet<String>,
+    /// What the commits those branches and worktrees add say about them.
+    pub own: Arc<OwnCommits>,
     /// Whether a pull request holds a local branch's commit, by (local
     /// commit, pull request head). Its head holds it when that head is the
     /// commit or a descendant of it. When Git lacks an open pull request's
@@ -552,6 +557,31 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         }
     }
 
+    // The words a card goes by come from the commits its branch adds. A
+    // detached checkout adds some too, but may only be a look at part of a
+    // branch, so no branch is said to be built on it.
+    let own = base.as_ref().map_or_else(Arc::default, |base| {
+        let adds = |comparison: &Option<Comparison>| {
+            comparison
+                .as_ref()
+                .is_some_and(|comparison| (1..=own::MOST_COMMITS).contains(&comparison.ahead))
+        };
+        let detached = worktrees
+            .iter()
+            .filter(|worktree| adds(&worktree.comparison))
+            .filter_map(|worktree| Some((worktree.head.as_ref()?.oid.as_str(), false)));
+        let named = branches
+            .values()
+            .filter(|branch| adds(&branch.comparison))
+            .map(|branch| (branch.oid.as_str(), true));
+        OwnCommits::read(
+            previous.map(|previous| &previous.own),
+            &base.oid,
+            detached.chain(named).collect(),
+            |heads| census.commits_beyond(repository, &base.oid, heads, cancellation),
+        )
+    });
+
     // Git's answers are kept by commit, so a rescan asks only about commits
     // that moved. A commit Git could not answer for, such as a pull request
     // head it was never sent, is asked about again once the refs move, as a
@@ -772,6 +802,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         worktrees,
         branches,
         branch_names: local_tips.into_keys().collect(),
+        own,
         ancestry,
         behind,
         reachable,

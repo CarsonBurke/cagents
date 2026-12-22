@@ -14,7 +14,8 @@
 //! Checks and reviews are read in different detail by each reader, and checks
 //! move without `updatedAt`, so each surface keeps the ones it read for as
 //! long as they are of the head and of the open or finished pull request it
-//! shows.
+//! shows. So it does with the lines a pull request changes and whether it
+//! still merges.
 
 use crate::{
     github_identity::PullRequestKey,
@@ -195,6 +196,8 @@ impl Observations {
             checks: row.checks.filter(|_| same_head && same_phase),
             review: row.review.filter(|_| same_phase),
             read: Some(seen.read),
+            size: row.size.filter(|_| same_head),
+            mergeable: row.mergeable.filter(|_| same_head && same_phase),
             ..row.clone()
         })
     }
@@ -435,6 +438,9 @@ mod tests {
             review: None,
             updated_at: format!("2026-12-01T00:00:{updated:02}Z"),
             read: Some(Read::new("me", at)),
+            size: None,
+            created_at: None,
+            mergeable: None,
         }
     }
 
@@ -639,6 +645,10 @@ mod tests {
                 derived: crate::work::Column::InReview,
                 pinned: false,
                 head_comparison: None,
+                subject: None,
+                summary: None,
+                size: None,
+                record: Default::default(),
             }],
             linear_unavailable: None,
         });

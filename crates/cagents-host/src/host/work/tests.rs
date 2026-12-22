@@ -453,6 +453,7 @@ fn non_utf8_branch_work_cards(previous_scan: bool) {
             stale_after_days: shared.stale_after_days,
             pins: &shared.pins,
             session_activity: &shared.session_activity,
+            sizes: &shared.sizes,
             sessions: &[],
             tickets: &shared.tickets,
             linear_unavailable: None,

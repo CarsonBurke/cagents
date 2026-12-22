@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName updatedAt mergedAt closedAt url additions deletions changedFiles";
+const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName createdAt updatedAt mergedAt closedAt url additions deletions changedFiles";
 /// A check run or status context, in the shape gh's rollup gives it.
 macro_rules! context {
     () => {
@@ -13,11 +13,12 @@ macro_rules! context {
     };
 }
 /// Review and check state, which GitHub computes per pull request (a hundred
-/// rollups can time out a query), so it is asked for open ones alone. A
-/// rollup lists a hundred checks at a time; its own state and count say what
-/// all of them come to.
+/// rollups can time out a query), so it is asked for open ones alone, as is
+/// the description, of which only its first sentence is kept. A rollup lists
+/// a hundred checks at a time; its own state and count say what all of them
+/// come to.
 const REVIEW: &str = concat!(
-    "reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
+    "body mergeable reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
     context!(),
     "}}}}}}"
 );
@@ -321,7 +322,8 @@ fn decode_authored(
             if let Some(object) = node.as_object_mut() {
                 object.remove("commits");
             }
-            let pull_request: PullRequest = decode_value(&node)?;
+            let mut pull_request: PullRequest = decode_value(&node)?;
+            pull_request.summarize();
             validate_pull_request(&pull_request, repository)?;
             Ok(pull_request)
         })
