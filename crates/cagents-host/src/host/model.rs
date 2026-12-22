@@ -57,7 +57,9 @@ mod execution_deltas;
 #[cfg(any(debug_assertions, feature = "development"))]
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
-pub(super) use execution::{AuthorityError, ExecutionError, ResidentRelease, Retained};
+pub(super) use execution::{
+    AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
+};
 mod lineage;
 mod mailbox;
 mod main_channel_names;

@@ -6429,3 +6429,224 @@ fn update_agent_settings_updates_spec_bumps_sequence_and_preserves_run_requests(
     assert_eq!(normalized.spec.model, None);
     assert_eq!(normalized.spec.reasoning_effort.as_deref(), Some("low"));
 }
+
+#[test]
+fn adopt_authenticated_terminal_ignores_mutable_observations_and_rejects_proofless_or_foreign() {
+    let (mut registry, directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let id = TerminalId::new();
+    let launch = crate::model::LaunchRecipe {
+        program: "/usr/local/bin/claude".into(),
+        arguments: vec!["auth".into(), "login".into(), "--claudeai".into()],
+        working_directory: directory.path().to_path_buf(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let launch_hint = crate::model::agent_recovery::observed_hint_from_launch(&launch)
+        .expect("provider launch produces recognized hint");
+    let proof = |incarnation: &str| crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("session"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new(incarnation),
+    };
+    let detached = |incarnation: &str| crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new("session"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new(incarnation),
+    };
+    let live = |incarnation: &str| crate::model::TerminalContinuity::Live {
+        host_session_id: crate::model::HostSessionId::new("session"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new(incarnation),
+    };
+    let terminal = |continuity, resume_hint, transcript_path| crate::model::TerminalSession {
+        id,
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        launch: launch.clone(),
+        transcript_path,
+        resume_hint,
+        continuity,
+    };
+
+    // Daemon B's authority was stored as DetachedSameBoot + launch hint while
+    // the holder retained DetachedSameBoot + resume_hint: None.
+    let stored_authority = HostedSession::Terminal(terminal(
+        detached("daemon-b"),
+        Some(launch_hint.clone()),
+        Some(directory.path().join("learned.log")),
+    ));
+    let learned_hint = Some("claude --resume learned-conversation".to_owned());
+    let stored_agent = HostedSession::Terminal(terminal(
+        live("daemon-b"),
+        learned_hint.clone(),
+        Some(directory.path().join("agent.log")),
+    ));
+    let token = registry
+        .register_agent_authority(&stored_authority)
+        .unwrap();
+    registry
+        .bind_agent(accepted.agent.id, None, stored_agent)
+        .unwrap();
+
+    // Holder discovery reports DetachedSameBoot with resume_hint: None and no transcript.
+    let holder_source = HostedSession::Terminal(terminal(detached("daemon-b"), None, None));
+
+    // Proofless successor must be rejected before touching any row.
+    let relaunch_successor = HostedSession::Terminal(terminal(
+        crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: launch.clone(),
+            last_exit: None,
+        },
+        None,
+        None,
+    ));
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                std::slice::from_ref(&holder_source),
+                &relaunch_successor,
+            )
+            .unwrap_err()
+            .contains("Only proved live terminal lineage")
+    );
+    assert_eq!(
+        registry.checked_agent_authority_source(&token).unwrap(),
+        Some(stored_authority.clone())
+    );
+
+    // Foreign proof, changed launch, and incomplete proof must all be rejected.
+    let successor_c = HostedSession::Terminal(terminal(
+        detached("daemon-c"),
+        Some(launch_hint.clone()),
+        None,
+    ));
+    let foreign = HostedSession::Terminal(terminal(detached("unrelated"), None, None));
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(std::slice::from_ref(&foreign), &successor_c)
+            .unwrap_err()
+            .contains("belongs to another session lineage")
+    );
+    let mut different_launch = terminal(detached("daemon-b"), None, None);
+    different_launch.launch.arguments.push("--extra".into());
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                &[HostedSession::Terminal(different_launch)],
+                &successor_c,
+            )
+            .unwrap_err()
+            .contains("belongs to another session lineage")
+    );
+    let mut different_origin = terminal(detached("daemon-b"), None, None);
+    different_origin.recovery_origin = Some(TerminalId::new());
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                &[HostedSession::Terminal(different_origin)],
+                &successor_c,
+            )
+            .unwrap_err()
+            .contains("belongs to another session lineage")
+    );
+    let mut different_predecessor = terminal(detached("daemon-b"), None, None);
+    different_predecessor.predecessor = Some(TerminalId::new());
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                &[HostedSession::Terminal(different_predecessor)],
+                &successor_c,
+            )
+            .unwrap_err()
+            .contains("belongs to another session lineage")
+    );
+    let incomplete = HostedSession::Terminal(terminal(
+        crate::model::TerminalContinuity::DetachedSameBoot {
+            host_session_id: crate::model::HostSessionId::new(""),
+            boot_id: proof("daemon-b").boot_id,
+            host_incarnation: proof("daemon-b").host_incarnation,
+        },
+        None,
+        None,
+    ));
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(std::slice::from_ref(&incomplete), &successor_c)
+            .unwrap_err()
+            .contains("belongs to another session lineage")
+    );
+
+    // Adopting with the authenticated holder lineage succeeds across
+    // DetachedSameBoot/Live and resume_hint/transcript_path differences, and
+    // preserves the agent's dynamically learned resume_hint and transcript_path.
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(std::slice::from_ref(&holder_source), &successor_c)
+            .unwrap()
+    );
+    assert_eq!(
+        registry.checked_agent_authority_source(&token).unwrap(),
+        Some(successor_c.clone())
+    );
+    let adopted_agent = registry.agent(accepted.agent.id).unwrap().session.unwrap();
+    let HostedSession::Terminal(adopted_terminal) = adopted_agent else {
+        panic!("expected terminal session");
+    };
+    assert_eq!(adopted_terminal.continuity, detached("daemon-c"));
+    assert_eq!(adopted_terminal.resume_hint, learned_hint);
+    assert_eq!(
+        adopted_terminal.transcript_path,
+        Some(directory.path().join("agent.log"))
+    );
+
+    // Repeating with the same successor is idempotent.
+    assert!(
+        !registry
+            .adopt_authenticated_agent_session(std::slice::from_ref(&holder_source), &successor_c)
+            .unwrap()
+    );
+
+    // A newer non-default resume_hint on the successor replaces the older hint.
+    let newer_hint = Some("claude --resume newer-conversation".to_owned());
+    let successor_newer =
+        HostedSession::Terminal(terminal(detached("daemon-c2"), newer_hint.clone(), None));
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                std::slice::from_ref(&successor_c),
+                &successor_newer,
+            )
+            .unwrap()
+    );
+    let HostedSession::Terminal(adopted_newer) =
+        registry.agent(accepted.agent.id).unwrap().session.unwrap()
+    else {
+        panic!("expected terminal session");
+    };
+    assert_eq!(adopted_newer.resume_hint, newer_hint);
+    assert_eq!(
+        adopted_newer.transcript_path,
+        Some(directory.path().join("agent.log"))
+    );
+
+    // A proofless stored authority row can never match a live holder.
+    registry
+        .db
+        .execute(
+            "UPDATE agent_authorities SET source = ?2 WHERE session_id = ?1",
+            params![id.to_string(), encode(&relaunch_successor).unwrap()],
+        )
+        .unwrap();
+    let successor_d = HostedSession::Terminal(terminal(detached("daemon-d"), None, None));
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                std::slice::from_ref(&successor_newer),
+                &successor_d,
+            )
+            .unwrap_err()
+            .contains("belongs to another session lineage")
+    );
+}
