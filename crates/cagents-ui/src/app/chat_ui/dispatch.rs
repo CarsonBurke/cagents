@@ -4351,11 +4351,14 @@ impl Cagents {
                 if open {
                     // The field takes focus with the popup, so opening the
                     // picker and naming a model are one gesture.
-                    return widget::text_input::focus(card_control_id(
-                        target.card,
-                        "chat-model-search",
-                    ))
-                    .map(cosmic::Action::App);
+                    return Task::batch([
+                        widget::text_input::focus(card_control_id(
+                            target.card,
+                            "chat-model-search",
+                        ))
+                        .map(cosmic::Action::App),
+                        self.load_draft_models(target, true),
+                    ]);
                 }
             }
             Action::ModelQuery(target, query) => {

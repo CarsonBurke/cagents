@@ -5,6 +5,31 @@ use crate::app::tests::context_inspector_test_app;
 const NOW: Millis = 1_790_000_000_000;
 
 #[test]
+fn accounts_that_share_a_home_each_get_its_models() {
+    let provider = Provider::Claude;
+    let system = Account::system(provider).id();
+    let managed = Account::managed(provider, uuid::Uuid::from_u128(1), "/shared".into()).id();
+    let listed = CatalogObservation::from(crate::account::cache::Catalog {
+        models: Vec::new(),
+        observed_at: 10,
+        default_model: None,
+        reasoning_defaults: Default::default(),
+    });
+    let cached = BTreeMap::from([("claude:/shared".to_owned(), listed.clone())]);
+    let catalogs = account_catalogs(
+        &cached,
+        [
+            (provider, system.clone(), Some("claude:/shared")),
+            (provider, managed.clone(), Some("claude:/shared")),
+        ],
+    );
+    assert_eq!(
+        catalogs[&provider],
+        BTreeMap::from([(system, listed.clone()), (managed, listed)])
+    );
+}
+
+#[test]
 fn hidden_explicit_account_policy_waits_for_the_authoritative_startup_read() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::at(directory.path());
@@ -49,6 +74,7 @@ fn hidden_explicit_account_policy_waits_for_the_authoritative_startup_read() {
                 })
                 .collect(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -302,6 +328,7 @@ fn a_successful_empty_registry_read_releases_normal_automatic_probes() {
             registry: Ok(registry),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -355,6 +382,7 @@ fn a_startup_read_finishing_after_newer_discovery_still_releases_probes() {
             registry: Ok(store.load().unwrap()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -387,6 +415,7 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
             registry: Err("registry unreadable".into()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),

@@ -1338,6 +1338,36 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
     assert_eq!((offered.model, offered.reasoning), (None, None));
 }
 
+/// The phone offers what the account it would start on lists, not whichever
+/// account's list the computer read last.
+#[test]
+fn options_offer_the_models_of_the_account_a_start_runs_as() {
+    let mut computer = Computer::new();
+    let home = tempfile::tempdir().unwrap();
+    let mut accounts = claude_accounts(
+        &cagents::account::registry::Registry::default(),
+        home.path(),
+        json!([{"id": "sonnet", "label": "Sonnet", "reasoning": []}]),
+    );
+    let system = cagents::account::Account::system(cagents::agent::Provider::Claude).id();
+    accounts["cache_keys"] = json!(
+        [(system, "claude:/system")]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
+    accounts["account_catalogs"] = json!({"claude:/system": {
+        "models": [{"id": "opus", "label": "Opus", "reasoning": ["high"]}],
+        "observed_at": 1,
+        "probed": true,
+    }});
+    computer.accounts = accounts;
+    let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+    let Done::Options(options) = done.unwrap() else {
+        panic!("options");
+    };
+    assert_eq!(options.providers[0].model.as_deref(), Some("opus"));
+}
+
 #[test]
 fn a_start_takes_only_a_model_and_effort_the_provider_lists() {
     let mut computer = Computer::new();

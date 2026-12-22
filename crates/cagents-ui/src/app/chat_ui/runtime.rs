@@ -1652,6 +1652,7 @@ impl Runtime {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
+            unlisted_preference: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
