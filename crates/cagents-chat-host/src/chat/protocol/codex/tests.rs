@@ -10677,8 +10677,8 @@ fn images_left_after_a_reference_is_deleted_keep_their_own_labels() {
     });
 }
 
-/// A decision Codex offers with terms is labelled by its name and described
-/// by its terms, in words. Terms this version doesn't know read as Codex sent
+/// A decision Codex offers with terms is labelled by what it remembers and
+/// described by its terms, in words. Terms this version doesn't know read as Codex sent
 /// them, never as fewer than it sent.
 #[test]
 fn decisions_with_terms_read_as_words() {
@@ -10690,22 +10690,22 @@ fn decisions_with_terms_read_as_words() {
         (json!("accept"), "Allow once", ""),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
-            "Allow and remember",
+            "Allow and remember git push",
             "Remembers commands starting with: git push",
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
-            "Allow and remember",
+            "Allow and remember git commit -m 'two words'",
             "Remembers commands starting with: git commit -m 'two words'",
         ),
         (
             network("allow"),
-            "Allow and remember",
+            "Allow and remember registry.npmjs.org",
             "Remembers to allow network access to registry.npmjs.org",
         ),
         (
             network("deny"),
-            "Deny and remember",
+            "Deny and remember registry.npmjs.org",
             "Remembers to refuse network access to registry.npmjs.org",
         ),
         // Nothing the wording would leave out goes unsaid.
@@ -10717,7 +10717,7 @@ fn decisions_with_terms_read_as_words() {
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"],"expires":true}}),
             "Allow and remember",
-            "execpolicy_amendment:\n  - git\nexpires: true",
+            "expires: true\nexecpolicy_amendment:\n  - git",
         ),
         (
             json!({"acceptWithNetworkPolicy":{"host":"example.com"}}),
@@ -10727,20 +10727,104 @@ fn decisions_with_terms_read_as_words() {
         (
             json!({"acceptForFolder":{"path":"/srv"},"notifyOwner":true}),
             "Accept for folder, Notify owner",
-            "acceptForFolder:\n  path: /srv\nnotifyOwner: true",
+            "notifyOwner: true\nacceptForFolder:\n  path: /srv",
         ),
     ];
     for (decision, label, says) in cases {
-        assert_eq!(terms::decision_label("decision-1", &decision), label);
-        assert_eq!(terms::decision_terms("decision-1", &decision), says);
+        assert_eq!(answer("decision-1", decision), (label.into(), says.into()));
     }
     // The adapter's own decisions grant what the request lists.
     let grant = json!({"permissions":{"network":{"enabled":true}},"scope":"session"});
     assert_eq!(
-        terms::decision_label("grant-session", &grant),
-        "Grant for session"
+        answer("grant-session", grant),
+        ("Grant for session".into(), String::new())
     );
-    assert_eq!(terms::decision_terms("grant-session", &grant), "");
+}
+
+/// The label and description of a request's only answer.
+fn answer(id: &str, value: Value) -> (String, String) {
+    let [choice] = terms::choices([(&id.to_owned(), &value)])
+        .try_into()
+        .unwrap();
+    (choice.label, choice.description)
+}
+
+/// A person tells two lasting rules apart by their buttons: each names what
+/// it covers, shortened where it is long, and never reads the same as another.
+#[test]
+fn answers_that_remember_different_things_never_read_the_same() {
+    let command =
+        |words: &[&str]| json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":words}});
+    let network = |action: &str, host: &str| {
+        json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":
+            {"action":action,"host":host}}})
+    };
+    let labels = |decisions: &[Value]| -> Vec<String> {
+        let decisions: Vec<_> = decisions
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (format!("decision-{index}"), value.clone()))
+            .collect();
+        terms::choices(decisions.iter().map(|(id, value)| (id, value)))
+            .into_iter()
+            .map(|choice| choice.label)
+            .collect()
+    };
+    assert_eq!(
+        labels(&[
+            json!("accept"),
+            command(&["npm", "install"]),
+            network("allow", "registry.npmjs.org"),
+            network("deny", "registry.npmjs.org"),
+        ]),
+        [
+            "Allow once",
+            "Allow and remember npm install",
+            "Allow and remember registry.npmjs.org",
+            "Deny and remember registry.npmjs.org",
+        ]
+    );
+    // A command keeps both its ends; a host keeps the end that says whose it
+    // is.
+    let host = "registry.npmjs.org.packages.mirror.example.com";
+    assert_eq!(
+        labels(&[
+            command(&[
+                "cargo",
+                "test",
+                "--package",
+                "first",
+                "--",
+                "--exact",
+                "a::test"
+            ]),
+            network("allow", host),
+        ]),
+        [
+            "Allow and remember cargo test --package… -- --exact a::test",
+            "Allow and remember …y.npmjs.org.packages.mirror.example.com",
+        ]
+    );
+    // Rules that only differ in what the label leaves out are numbered.
+    let long = |package: &str| {
+        command(&[
+            "cargo",
+            "test",
+            "--package",
+            package,
+            "--",
+            "--exact",
+            "a::first::test",
+        ])
+    };
+    let numbered = labels(&[long("one"), long("two")]);
+    assert!(numbered[0].ends_with(" (1)"), "{numbered:?}");
+    assert!(numbered[1].ends_with(" (2)"), "{numbered:?}");
+    // A name that would break out of its line or turn it around is left to
+    // the terms.
+    for word in ["push\nDeny", "push\u{202e}", "push\u{2028}"] {
+        assert_eq!(labels(&[command(&["git", word])]), ["Allow and remember"]);
+    }
 }
 
 /// What a command approval and a permissions request ask for reads in words,

@@ -2951,8 +2951,15 @@ fn mentions(choice: &chat::Choice, needle: &str) -> bool {
 
 fn stake(choice: &chat::Choice) -> Stake {
     const REFUSALS: [&str; 5] = ["deny", "decline", "reject", "cancel", "abort"];
-    // Codex's "Allow and remember" keeps a rule past the session.
     const BREADTH: [&str; 4] = ["session", "always", "every", "remember"];
+    // What follows names the rule, and a command or a host can hold any of
+    // the words below.
+    if choice.label.starts_with(chat::DENY_AND_REMEMBER) {
+        return Stake::Refuse;
+    }
+    if choice.label.starts_with(chat::ALLOW_AND_REMEMBER) {
+        return Stake::Session;
+    }
     if REFUSALS.iter().any(|word| mentions(choice, word)) {
         Stake::Refuse
     } else if BREADTH.iter().any(|word| mentions(choice, word)) {
@@ -4518,8 +4525,19 @@ fn answers_view<'a>(
     let note = noted_refusal(request)
         .filter(|_| !noting && surface != RequestSurface::Permissions)
         .map(|choice| &choice.id);
-    widget::row::with_children(
-        ordered_answers(request)
+    let ordered = ordered_answers(request);
+    let terms: Vec<_> = ordered
+        .iter()
+        .filter(|choice| lists_terms(request, choice))
+        .map(|choice| {
+            design::caption(format!("{}: {}", choice.label, choice.description))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into()
+        })
+        .collect();
+    let answers = widget::row::with_children(
+        ordered
             .into_iter()
             .flat_map(|choice| {
                 let dropped = revised && chat::plan_approval_mode(&choice.id).is_some();
@@ -4549,14 +4567,9 @@ fn answers_view<'a>(
                         control.into()
                     }
                 };
-                let control = if choice.description.is_empty() {
+                let control = if choice.description.is_empty() || lists_terms(request, choice) {
                     control
                 } else {
-                    // Providers put the whole payload a decision sends in
-                    // its description, which is a paragraph of JSON on a
-                    // button. Held here it stays available to a reader who
-                    // wants it without being in the way of one who does
-                    // not.
                     crate::interaction::tooltip(control, choice.description.as_str())
                 };
                 let note =
@@ -4575,8 +4588,34 @@ fn answers_view<'a>(
     .align_y(Alignment::Center)
     // Answers wrap rather than run off the edge of a narrow pane: an
     // answer a reader cannot see is an answer they do not have.
-    .wrap()
+    .wrap();
+    if terms.is_empty() {
+        return answers.into();
+    }
+    // Beneath the answers, so that long terms never push them out of view.
+    widget::column::with_children(vec![
+        answers.into(),
+        widget::column::with_children(terms)
+            .spacing(step::GAP_XS)
+            .into(),
+    ])
+    .spacing(step::GAP_S)
     .into()
+}
+
+/// Whether an answer's description is written out beneath the answers rather
+/// than held in a tooltip: what an approval would allow beyond this request
+/// has to be readable before it is given, with a keyboard as with a pointer.
+fn lists_terms(request: &chat::Request, choice: &chat::Choice) -> bool {
+    matches!(
+        request.kind,
+        chat::RequestKind::Approval | chat::RequestKind::Consent
+    ) && !choice.description.is_empty()
+        && ![
+            chat::ACP_ALLOW_ONCE_DESCRIPTION,
+            chat::ACP_REJECT_ONCE_DESCRIPTION,
+        ]
+        .contains(&choice.description.as_str())
 }
 
 pub(super) fn ordered_answers(request: &chat::Request) -> Vec<&chat::Choice> {
