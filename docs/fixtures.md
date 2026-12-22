@@ -170,16 +170,19 @@ Claude Code records them:
 | #41 Key the response cache by locale, **Created**, worktree `fix/cache-key` | edited it, committed, pushed and ran `gh pr create`, then left a test uncommitted | open; checks build passed, lint failed, test running |
 | #38 Bound the retry budget, **Pushed**, worktree `feat/retry-budget` | edited it, committed and pushed its branch | open, approved, every check passed |
 | #44 Count cache misses per locale, **Pushed**, worktree `feat/cache-metrics` | edited it, committed and pushed its branch | merged after `main` was merged into it on GitHub, so its head there is not the worktree's commit; the worktree is shown on its row |
-| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged |
+| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged; the project never fetched it |
 | `docs/locale-notes`, a worktree with no pull request | edited `docs/locales.md`, uncommitted | |
 | #47 Page the archive by number, **Edited**, worktree `pr-47-rework` | read it with `gh pr view 47`, added a worktree on a new local branch `pr-47-rework` from its head, edited and committed there without pushing | open, octocat's; its head is the worktree's parent, so the row marks commits not pushed to it |
 | #12 and #29, **Mentioned** | named by URL and by `#29` in prose | merged; closed |
 
-#41, #38 and #47, the open ones, can be reviewed: pressing one's row opens it
-in a pull request pane, with its files from the forge and its commits fetched
-by Git. The project's remote is still github.com, but its Git transfers go to
+All but the mentioned ones can be reviewed: pressing one's row opens it in a
+pull request pane, with its files from the forge and its commits fetched by
+Git. The project's remote is still github.com, but its Git transfers go to
 `fixture-app.git`, a repository beside the project, through a `url.*.insteadOf`
-in the project's own configuration.
+in the project's own configuration. `main` there has #35 and #44, which the
+project hasn't fetched. As on GitHub, each pull request records the commit
+`main` was at when it was last pushed to or merged: `main` is still there for
+#41, and has moved on for the others.
 
 Every Claude turn in the fixture replays the same frames until
 `home/.claude/fixture-frames.jsonl` is removed. Running the script again

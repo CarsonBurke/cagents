@@ -133,6 +133,10 @@ class ConversationWork(unittest.TestCase):
         self.git(project, "fetch", "--quiet", "--refmap=", "origin", f"+refs/pull/{number}/head:{reference}")
         return self.git(project, "rev-parse", reference)
 
+    def has(self, project, oid):
+        return subprocess.run(["git", "-C", str(project), "cat-file", "-e", oid], capture_output=True,
+                              env={**os.environ, **QUIET_GIT}).returncode == 0
+
     def review(self, number):
         """What the forge answers the app's own query for a review."""
         query = re.search(r'let query = "([^"]+)";', REVIEW_QUERY.read_text())[1]
@@ -141,29 +145,39 @@ class ConversationWork(unittest.TestCase):
                                 text=True, capture_output=True, env=self.environment())
         return answer.returncode, json.loads(answer.stdout)["data"]["repository"]["pullRequest"]
 
-    def test_the_open_pull_requests_can_be_reviewed(self):
+    def test_the_open_and_merged_pull_requests_can_be_reviewed(self):
         self.helper()
         project = self.fixture / "project"
-        base = self.git(project, "rev-parse", "main")
-        listed = self.gh("pr", "list", "--state", "open", "--json", "number,body,changedFiles,additions,deletions")
-        self.assertEqual([row["number"] for row in listed], [41, 38, 47])
-        for row in listed:
-            with self.subTest(number=row["number"]):
-                status, review = self.review(row["number"])
+        listed = {row["number"]: row for row in self.gh(
+            "pr", "list", "--state", "all", "--json", "number,state,body,changedFiles,additions,deletions")}
+        served = self.git(project, "ls-remote", "origin", "refs/heads/main").split()[0]
+        self.assertFalse(self.has(project, served), "main has moved on since the project fetched it")
+        for number, moved in ((41, False), (38, True), (44, True), (35, True), (47, True)):
+            with self.subTest(number=number):
+                row = listed[number]
+                status, review = self.review(number)
                 self.assertEqual(status, 0)
-                self.assertEqual(review["baseRefOid"], base)
-                # The commit the forge names is the one Git fetches, and the
-                # files it lists are the ones that commit changes.
-                self.assertEqual(self.fetched(project, row["number"]), review["headRefOid"])
+                base, head = review["baseRefOid"], review["headRefOid"]
+                self.assertEqual(self.has(project, head), row["state"] == "OPEN")
+                # The commits the forge names are the ones Git fetches, the
+                # base by its own ID since its branch may be past it.
+                self.assertEqual(self.fetched(project, number), head)
+                self.git(project, "fetch", "--quiet", "origin", base)
+                self.assertEqual(base != served, moved)
+                # The files it lists are the ones the head changes.
                 files = [(node["path"], node["additions"], node["deletions"]) for node in review["files"]["nodes"]]
                 counted = [line.split("\t") for line in
-                           self.git(project, "diff", "--numstat", base, review["headRefOid"]).splitlines()]
+                           self.git(project, "diff", "--no-renames", "--numstat", f"{base}...{head}").splitlines()]
+                self.assertTrue(files)
                 self.assertEqual(files, [(path, int(added), int(removed)) for added, removed, path in counted])
                 self.assertEqual((row["changedFiles"], row["additions"], row["deletions"]),
                                  (len(files), sum(file[1] for file in files), sum(file[2] for file in files)))
                 self.assertTrue(row["body"])
-        # The forge keeps nothing of the merged ones but their listing.
-        self.assertEqual(self.review(44), (1, None))
+        # #44 merged with its worktree's commit in it, and main taken in.
+        self.git(project, "merge-base", "--is-ancestor", "feat/cache-metrics", "refs/cagents/pull/44/head")
+        # The forge keeps nothing of the mentioned ones but their listing.
+        for number in (29, 12):
+            self.assertEqual(self.review(number), (1, None))
 
     def test_spent_graphql_quota_preserves_rest_and_expires(self):
         self.helper()
@@ -264,8 +278,10 @@ class ConversationWork(unittest.TestCase):
         frames = self.fixture / "home" / ".claude" / "fixture-frames.jsonl"
         written = frames.read_text()
         frames.write_text("")
+        on_github = self.git(project, "ls-remote", "origin")
         self.helper()
         self.assertEqual(frames.read_text(), written)
+        self.assertEqual(self.git(project, "ls-remote", "origin"), on_github)
         self.assertEqual(self.git(project, "rev-parse", "main", "fix/cache-key", "feat/retry-budget"), before)
         self.assertEqual(len(self.gh("pr", "list", "--state", "all", "--json", "number")), 7)
         self.assertEqual(self.git(project, "config", "remote.origin.url"),
@@ -278,9 +294,7 @@ class ConversationWork(unittest.TestCase):
         listed = self.gh("pr", "list", "--state", "all", "--json", "number,headRefOid")
         head = next(row["headRefOid"] for row in listed if row["number"] == 47)
         self.assertNotEqual(head, self.git(project, "rev-parse", "origin/octo/numbered-pages"))
-        missing = subprocess.run(["git", "-C", str(project), "cat-file", "-e", head],
-                                 env={**os.environ, **QUIET_GIT}, capture_output=True)
-        self.assertEqual(missing.returncode, 1, "the new head is not fetched here")
+        self.assertFalse(self.has(project, head), "the new head is not fetched here")
         # The rest of the forge is as it was.
         self.assertEqual(len(listed), 7)
 
