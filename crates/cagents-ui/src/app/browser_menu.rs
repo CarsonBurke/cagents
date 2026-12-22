@@ -774,6 +774,7 @@ pub(super) mod tests {
                 document: None,
                 find: None,
                 zoom: cagents_browser::zoom::FULL,
+                dialog: None,
                 profile: None,
                 driven: false,
                 agent_connected: false,
