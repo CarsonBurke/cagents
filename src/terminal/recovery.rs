@@ -104,7 +104,9 @@ pub fn ensure_admitted(client: &mut ControlClient) -> Result<(), String> {
 }
 
 /// Has a ready daemon reconnect `source` if it is the console of an agent it
-/// holds, so that listing again shows it. Nothing else is attached or started.
+/// holds, so that listing again shows it. Nothing else is started. A terminal
+/// that exited but is still listed is attached and detached: it can be such a
+/// console too, and launching another beside it would give the agent two.
 pub fn reconnect_held(client: &mut ControlClient, source: &TerminalSession) -> Result<(), String> {
     client
         .reconnect_held_console(source.id)
