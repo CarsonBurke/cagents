@@ -246,8 +246,10 @@ rotation. Shell terminals retain their launch homes for their lifetime.
 
 The history of a Claude conversation is its transcript and the directory
 Claude keeps beside it, which holds its subagents, so you can still open them
-on the new account. Codex saves each subagent as a thread of its own, and those
-stay in the original home.
+on the new account. If both accounts went on with the same subagent, the newer
+transcript is used, and the older one is kept beside it with `.replaced-` and
+the time it was written after its name. Codex saves each subagent as a thread of
+its own, and those stay in the original home.
 
 Device windows read quota and account configuration from their selected
 daemon, save account preferences there, and run sign-in on that device.
