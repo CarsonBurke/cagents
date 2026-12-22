@@ -541,20 +541,22 @@ impl GalleryState {
         .spacing(space::XL)
         .padding([0.0, space::M]);
         let surfaces = CHECKBOX_SURFACES.iter().map(|(name, fill)| {
-            let name = design::caption(*name)
-                .width(Length::Fixed(NAME_WIDTH))
-                .into();
-            let tiles = CHECKBOX_POSES
-                .iter()
-                .map(|(_, access, pointer, focused, quiet)| {
-                    widget::row::with_children(
-                        [
+            let mut tiles: Vec<Element<'_, GalleryMessage>> = vec![
+                design::caption(*name)
+                    .width(Length::Fixed(NAME_WIDTH))
+                    .into(),
+            ];
+            tiles.extend(
+                CHECKBOX_POSES
+                    .iter()
+                    .map(|(_, access, pointer, focused, quiet)| {
+                        let states = [
                             CheckState::Unchecked,
                             CheckState::Mixed,
                             CheckState::Checked,
-                        ]
-                        .map(|state| {
-                            Element::new(PosedTile {
+                        ];
+                        let states = states.map(|state| {
+                            Element::<'_, GalleryMessage>::new(PosedTile {
                                 look: Look {
                                     state,
                                     access: *access,
@@ -563,32 +565,34 @@ impl GalleryState {
                                 },
                                 focused: *focused,
                             })
-                        })
-                        .into(),
-                    )
-                    .spacing(TILE_GAP)
-                    .into()
-                });
-            widget::container(
-                widget::row::with_children(std::iter::once(name).chain(tiles).collect())
-                    .spacing(space::XL)
-                    .align_y(Alignment::Center),
+                        });
+                        Element::<'_, GalleryMessage>::from(
+                            widget::row::with_children(states).spacing(TILE_GAP),
+                        )
+                    }),
+            );
+            Element::<'_, GalleryMessage>::from(
+                widget::container(
+                    widget::row::with_children(tiles)
+                        .spacing(space::XL)
+                        .align_y(Alignment::Center),
+                )
+                .padding([space::S, space::M])
+                .class(design::surface(Some(*fill), [design::RADIUS_S; 4], false)),
             )
-            .padding([space::S, space::M])
-            .class(design::surface(Some(*fill), [design::RADIUS_S; 4], false))
-            .into()
         });
-        let matrix =
-            widget::column::with_children(std::iter::once(poses.into()).chain(surfaces).collect())
-                .spacing(space::XXS);
+        let mut matrix: Vec<Element<'_, GalleryMessage>> = vec![poses.into()];
+        matrix.extend(surfaces);
+        let matrix = widget::column::with_children(matrix).spacing(space::XXS);
 
         let checked = self.checked.iter().filter(|checked| **checked).count();
         let choices = CHECKBOX_LABELS.iter().zip(self.checked).enumerate().map(
             |(index, (label, checked))| {
-                field::checkbox(checked)
-                    .label(*label)
-                    .on_toggle(|checked| GalleryMessage::Check(index, checked))
-                    .into()
+                Element::<'_, GalleryMessage>::from(
+                    field::checkbox(checked)
+                        .label(*label)
+                        .on_toggle(move |checked| GalleryMessage::Check(index, checked)),
+                )
             },
         );
         let live = widget::column::with_children(vec![
@@ -596,7 +600,7 @@ impl GalleryState {
                 .label("All of these")
                 .on_toggle(GalleryMessage::CheckAll)
                 .into(),
-            widget::column::with_children(choices.collect())
+            widget::column::with_children(choices)
                 .spacing(space::S)
                 .padding(iced::Padding::ZERO.left(tile::SIZE + space::S))
                 .into(),
@@ -694,7 +698,7 @@ impl GalleryState {
                 .on_press(GalleryMessage::Noop);
                 hover_reveal::region(row, &region)
             });
-        let list = widget::column::with_children(rows.collect::<Vec<_>>());
+        let list = widget::column::with_children(rows);
 
         specimen(
             "7. Row Marks",
