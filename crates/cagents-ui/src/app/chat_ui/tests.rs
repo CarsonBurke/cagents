@@ -8100,10 +8100,11 @@ fn a_chat_routed_to_another_account_names_it_in_the_footer_and_reports_a_failed_
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
         let routed = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        // Before the draft opens, so its pane is on screen, and wide enough
+        // that the footer names the account beside its avatar.
+        let _ = app.workspace.resize_viewport(1200.0);
         let card = draft_chat(&mut app);
         let target = chat_runtime(&app, card).target;
-        // Wide enough that the footer names the account beside its avatar.
-        let _ = app.workspace.resize_viewport(1200.0);
         let account = |app: &Cagents| {
             let launch = &chat_runtime(app, card).session.launch;
             app.chat_account_name(launch.provider, &launch.recipe)
