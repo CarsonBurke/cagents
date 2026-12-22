@@ -394,9 +394,9 @@ impl Cagents {
                 }
                 // The question is about the phone it shows: one that takes
                 // that phone's place isn't what the person is answering.
-                if let (Progress::Requested(asked), Progress::Requested(now)) =
-                    (&pairing.progress, &progress)
-                    && asked != now
+                if matches!(pairing.progress, Progress::Requested(_))
+                    && matches!(progress, Progress::Requested(_) | Progress::Waiting)
+                    && pairing.progress != progress
                 {
                     pairing.ending = true;
                     self.phone_ui.busy = true;
@@ -1491,6 +1491,14 @@ mod tests {
     /// takes its place ends the pairing instead of changing the question.
     #[test]
     fn a_request_that_replaces_the_one_asked_about_ends_the_pairing() {
+        for replaced in [Some(2), None] {
+            assert_replacing_the_request_ends_the_pairing(replaced);
+        }
+    }
+
+    /// `replaced` is the key asking instead, or `None` for no request, which
+    /// another could follow.
+    fn assert_replacing_the_request_ends_the_pairing(replaced: Option<u8>) {
         let home = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let request = |seed: u8| {
@@ -1518,7 +1526,8 @@ mod tests {
         drop(app.update_phone(Action::Progressed(request(1))));
         assert!(!app.phone_ui.pairing.as_ref().unwrap().ending);
 
-        drop(app.update_phone(Action::Progressed(request(2))));
+        let progress = replaced.map_or(Progress::Waiting, request);
+        drop(app.update_phone(Action::Progressed(progress)));
         let pairing = app.phone_ui.pairing.as_ref().unwrap();
         assert!(pairing.ending);
         assert_eq!(pairing.progress, request(1));
