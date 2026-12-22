@@ -2663,13 +2663,25 @@ so take each lane's result from its own `verdict.json`.
 GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts`. Every job checks out the event's own commit: a pull
 request's merge result, which is also where GitHub reads the workflow from, so
-the suite list and the files it tests always come from the same tree. The
-workflow is four jobs, since every pull request of the account shares its 20
-hosted runners. Each job works out the same plan and runs its own part, five
-suites at once. The first also makes the source checks: it refuses missing,
-symlinked or unlisted suites and shell syntax errors, then checks formatting
-and the protocol contract, before its suites start. When a change needs fewer
-than four jobs, the rest end as soon as they have planned.
+the suite list and the files it tests always come from the same tree. There are
+at most four jobs, since every pull request of the account shares its 20 hosted
+runners. Each job works out the same plan and runs its own part, five suites at
+once. The first, in `script-contracts.yml`, also makes the source checks: it
+refuses missing, symlinked or unlisted suites and shell syntax errors, then
+checks formatting and the protocol contract, before its suites start. The other
+three are in `script-contracts-more.yml`. When a change needs fewer jobs than
+it started, the rest end as soon as they have planned.
+
+Each workflow's `paths` filter keeps it from starting, and from waiting for a
+runner, for a pull request that can't need it: the first when only the website,
+the mobile clients or guides change, the second also when only Rust sources do.
+`tests/script_contracts.py` holds the filters to the plan. GitHub shows nothing
+for a workflow it did not start, so `scripts/land-pr` works out from the merge
+with the current `main` which of the two are needed, by `main`'s own copy of the
+planner, and refuses a pull request whose head has no run of one. A run also
+doesn't count when its title says it was planned to merge into another branch,
+as a stacked pull request's was before it was retargeted. Closing and reopening
+the pull request starts what is missing at the same head, as for the Rust lanes.
 
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than
@@ -2679,21 +2691,28 @@ suite shares its runner with four others, which may be its own shards, so its
 tests must keep files, ports and home directories in places of their own, and
 must not count processes or files that they did not make.
 
-A pull request whose change is only Rust sources (`.rs` files under `src/`,
-`crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
-`tests/fixtures/`, runs only the suites that test or read one of them;
-formatting and the protocol checks always run. No suite compiles Rust or
-renders documentation, so most suites cannot be affected by such a change. A
-suite reads one of these files when it is among the suite's `sources`, or
-matches one of its `reads` globs, which scanning suites such as the
-credential guard declare. Any other changed path or event runs every suite,
-and every `main` push runs them all, so a dependency the manifest misses is
-caught as soon as it merges. A pull request whose change Git cannot say is
-refused, since each of its jobs has to plan the same suites. When a
-suite starts reading Rust sources or Markdown from the checkout, directly or
-through Git, list them in its `sources` or `reads`; `verify` refuses a `reads`
-glob that matches no file. The first job always runs the planner's own suite,
-`tests/script_contracts.py`, since the selection could skip it.
+A pull request runs the suites that its change can affect: those whose own file
+it changes, and those that declare a changed file. A suite declares the files it
+tests or reads as `sources`, or as `reads` globs when there are too many to
+list. A check that only looks through the whole tree, such as the credential
+guard, gives it as `scans`, which select the suite but don't count as declaring
+the file. A pull request runs every suite when it changes what runs them (the
+script, the workflow or its setup action), or a file that no suite declares and
+that isn't in `UNREAD`: the Rust, mobile and website trees, `tests/fixtures/`
+and Markdown, which suites read only where they say so. The source checks run
+whenever the first workflow does, among them the planner's own suite,
+`tests/script_contracts.py`, which the selection could skip. A pull request whose change Git cannot say is
+refused, since each of its jobs has to plan the same suites.
+
+Declarations stay complete because a suite fails when it opens, imports, links
+to or starts a tracked file that it doesn't declare, wherever it runs, and names
+the file. What this can't see is a file that a program started by the suite
+reads, one that Git reads from the repository's history, one the suite only
+lists or checks for, and a script it starts by a relative path other than as the
+program or its first operand, or without `subprocess`. A change to such a file alone
+would not run the suite on its pull request; the `main` push after it runs
+every suite and would fail. When a suite starts a script that loads another,
+declare both. `verify` refuses a glob that matches no file.
 
 Run the same steps locally:
 
