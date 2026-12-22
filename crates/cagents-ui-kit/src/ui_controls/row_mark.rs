@@ -146,8 +146,9 @@ impl<Message> RowMark<'_, Message> {
     /// The tile it shows, or `None` for its glyph.
     fn look(&self, state: &State, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Look> {
         let access = self.access();
-        let over = access == Access::Ready && cursor.is_over(bounds);
-        let hovered = access == Access::Ready && self.region.as_ref().is_some_and(Region::hovered);
+        let points = access == Access::Ready && (state.tapped || !state.touched);
+        let over = points && cursor.is_over(bounds);
+        let hovered = points && self.region.as_ref().is_some_and(Region::hovered);
         let checked = self.state != CheckState::Unchecked;
         (over || hovered || checked || state.focus.held()).then_some(Look {
             state: self.state,
@@ -169,6 +170,7 @@ impl<Message> RowMark<'_, Message> {
     ) where
         Message: Clone,
     {
+        checkbox::touched(&mut state.touched, event);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 state.focus.put_away(shell);
@@ -249,6 +251,7 @@ struct State {
     focus: Focus,
     /// Whether a finger went down on it and hasn't lifted.
     tapped: bool,
+    touched: bool,
     /// Whether the list's drag is on this row.
     reached: bool,
     motion: Motion,
