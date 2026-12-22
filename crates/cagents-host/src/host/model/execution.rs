@@ -1,9 +1,11 @@
 //! Durable records and transitions for hosted agent execution.
 
 mod admission;
+pub(super) mod limits;
 
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
+pub(in crate::host) use limits::HeldRun;
 
 use super::{Registry, repository_key};
 use crate::{
@@ -630,6 +632,11 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, ExecutionE
 /// way to what carrying on produces. The update's mark ends here, so a daemon
 /// lost while the run carries on leaves it as any run under way.
 fn take_back_for_continuation_in(tx: &Transaction<'_>, run: Run) -> Result<Run, ExecutionError> {
+    // One already past a usage limit now carries on from the update instead.
+    tx.execute(
+        "DELETE FROM agent_run_limits WHERE run = ?1",
+        [run.id.to_string()],
+    )?;
     take_back_in(tx, run, true)
 }
 
@@ -2056,7 +2063,7 @@ impl Registry {
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        if already_claimed {
+        if already_claimed || limits::is_held(&tx, accepted.run.id)? {
             return Ok(false);
         }
         if !Self::automation_dispatch_allowed_in(&tx, accepted, &agent, now_ms)? {
@@ -2443,16 +2450,18 @@ impl Registry {
     }
 
     /// Each open agent's next queued prompt that nothing waits ahead of: an
-    /// unsent accepted run, the agent's earliest unfinished one.
+    /// unsent accepted run, the agent's earliest unfinished one, unless it
+    /// is held at a usage limit.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
             .prepare(&format!(
                 "SELECT r.record, a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
-                 WHERE {UNSENT}
+                 WHERE {UNSENT} AND NOT ({held})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
-                 ORDER BY r.rowid"
+                 ORDER BY r.rowid",
+                held = limits::HELD,
             ))
             .map_err(|e| e.to_string())?;
         let rows = query
@@ -2635,26 +2644,7 @@ impl Registry {
     /// created it named one. `None` for an automation, whose account is
     /// settled when it is saved, whoever chose it.
     pub(crate) fn agent_hold(&self, agent: &Agent) -> Result<Option<Hold>, String> {
-        if matches!(agent.origin, Origin::Automation { .. }) {
-            return Ok(None);
-        }
-        let first: Option<String> = self
-            .db
-            .query_row(
-                "SELECT request FROM agent_runs WHERE agent = ?1 ORDER BY rowid LIMIT 1",
-                [agent.id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        let Some(first) = first else {
-            return Ok(None);
-        };
-        Ok(match decode::<Submit>(&first)?.destination {
-            Destination::New(asked) if asked.account.is_none() => Some(Hold::Preferred),
-            Destination::New(_) => Some(Hold::Pinned),
-            Destination::Existing(_) => None,
-        })
+        agent_hold(&self.db, agent)
     }
 
     pub(crate) fn latest_agent_run(&self, agent: AgentId) -> Result<Run, String> {
@@ -3968,12 +3958,16 @@ impl Registry {
             // its agent goes on to its queued prompts either way.
             // So does one sent to carry on such a turn before it started:
             // it is sent again, unless its owner interrupted it meanwhile.
+            // One sent to carry on past a usage limit may have started, like
+            // any prompt whose daemon was lost.
             // One the update stopped before its provider started it goes
             // back to the queue, to be sent after the update, unless a
             // retained helper this daemon did not adopt may already have it.
             let suspension = update_suspension(&self.db, run.id)?;
             if suspension == Some(UpdateSuspension::Stopped)
-                || run.state == State::Accepted && resumes_after_update(&self.db, run.id)?
+                || run.state == State::Accepted
+                    && resumes_after_update(&self.db, run.id)?
+                    && limits::stopped(&self.db, run.id)?.is_none()
             {
                 self.advance_agent_run(
                     run.id,
@@ -4244,8 +4238,23 @@ fn apply_run_update(
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            // The turn a usage limit stopped may go on under another account.
+            if settler == Settler::Provider
+                && state == State::Failed
+                && let Some(held) = limits::hold(tx, &run, &result, now_ms)?
+            {
+                return Ok(held);
+            }
             let suspension = update_suspension(tx, id)?;
-            let carrying_on = run.state == State::Accepted && resumes_after_update(tx, id)?;
+            // A run that was to go on past a usage limit ends as that stopped
+            // it, not as an update did.
+            let limited = if run.state == State::Accepted {
+                limits::stopped(tx, id)?
+            } else {
+                None
+            };
+            let carrying_on =
+                run.state == State::Accepted && limited.is_none() && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
             let reported = matches!(settler, Settler::Provider | Settler::Lost { .. });
             // The turn a confirmed update stopped goes on after the update,
@@ -4303,6 +4312,13 @@ fn apply_run_update(
                 STOPPED_FOR_UPDATE
             };
             let (state, mut result) = match state {
+                State::Failed | State::Cancelled if limited.is_some() => (
+                    state,
+                    match limited {
+                        Some(limited) => limited.end(state, result, forgone),
+                        None => result,
+                    },
+                ),
                 // The turn a confirmed update stopped says why it stopped,
                 // and a provider lost meanwhile is no unexplained loss.
                 // One withdrawn while waiting to carry on an update's stopped
@@ -4378,6 +4394,29 @@ pub(super) fn same_dispatch_agent(current: &Agent, accepted: &Agent) -> bool {
 
 fn state_key(state: State) -> &'static str {
     state.key()
+}
+
+/// [`Registry::agent_hold`], inside the caller's transaction.
+fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
+    if matches!(agent.origin, Origin::Automation { .. }) {
+        return Ok(None);
+    }
+    let first: Option<String> = db
+        .query_row(
+            "SELECT request FROM agent_runs WHERE agent = ?1 ORDER BY rowid LIMIT 1",
+            [agent.id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    Ok(match decode::<Submit>(&first)?.destination {
+        Destination::New(asked) if asked.account.is_none() => Some(Hold::Preferred),
+        Destination::New(_) => Some(Hold::Pinned),
+        Destination::Existing(_) => None,
+    })
 }
 
 /// The open agent bound to this exact process, or launching it.

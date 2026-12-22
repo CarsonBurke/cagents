@@ -124,6 +124,12 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     // An encoded read is searched for one sentence before it is opened.
     assert!(CONTINUE_AFTER_UPDATE.contains(CARRY_ON));
     assert!(CONTINUE_ON_ACCOUNT.contains(CARRY_ON));
+    assert!(super::CONTINUE_PAST_LIMIT.contains(CARRY_ON));
+    assert!(matches!(
+        internal_prompt(&item(super::CONTINUE_PAST_LIMIT)),
+        Some(ItemContent::Delivery { summary, .. })
+            if summary == super::CONTINUED_PAST_LIMIT_NOTICE
+    ));
 }
 
 /// The prompt the daemon sends to carry on a turn an update stopped

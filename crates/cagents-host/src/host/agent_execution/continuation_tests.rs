@@ -3,14 +3,18 @@ use super::{
     super::{
         account_selection::tests::Accounts,
         mailbox::Courier,
-        tests::{fixture, isolated},
+        process,
+        tests::{fixture, isolated, settled as run_ended},
     },
     *,
 };
 use crate::{
     account::{UsageStatus, routing::AUTOMATIC_MARKER},
+    agent_execution::{
+        Authority, Control, Destination, Operation, Reply, Run, State as RunState, Submit,
+    },
     host::client::process_request,
-    model::LaunchRecipe,
+    model::{AgentId, LaunchRecipe},
     terminal_ipc::ClientRequest,
     test_timing::eventually,
 };
@@ -49,8 +53,9 @@ impl Limited {
         Self::held("1", |_, _| {})
     }
 
-    fn held(marker: &str, prepare: impl FnOnce(&Accounts, &Path)) -> Self {
-        let (host, _, path) = fixture();
+    /// A daemon with those accounts, and what a new agent there is asked.
+    fn installation() -> (SharedHost, Submit, PathBuf, Accounts) {
+        let (host, request, path) = fixture();
         let root = path.parent().unwrap().to_owned();
         std::fs::write(root.join("capture-user-frames"), "").unwrap();
         let accounts = Accounts::of(Provider::Claude);
@@ -60,8 +65,13 @@ impl Limited {
         });
         accounts.keep(&accounts.default, UsageStatus::Limited, 1.0);
         accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
-        prepare(&accounts, &root);
         host.lock().unwrap().register_client(WINDOW);
+        (host, request, root, accounts)
+    }
+
+    fn held(marker: &str, prepare: impl FnOnce(&Accounts, &Path)) -> Self {
+        let (host, _, root, accounts) = Self::installation();
+        prepare(&accounts, &root);
         let mut recipe = LaunchRecipe {
             program: root.join("bin/claude").to_str().unwrap().into(),
             arguments: Vec::new(),
@@ -649,6 +659,342 @@ impl Limited {
             self.scan();
         }
     }
+}
+
+/// An agent someone asked for, whose account runs out during its second run.
+struct LimitedAgent {
+    chat: Limited,
+    agent: AgentId,
+}
+
+impl LimitedAgent {
+    /// Its first run ends well under the reader's default account, or under
+    /// `account` where its owner named one.
+    fn new(prepare: impl FnOnce(&Accounts, &mut Submit)) -> Self {
+        let (host, mut request, root, accounts) = Limited::installation();
+        // Out only once the agent is under way there.
+        accounts.keep(&accounts.default, UsageStatus::Ok, 0.9);
+        prepare(&accounts, &mut request);
+        let courier = Some(Courier::start(&host).unwrap());
+        let run = submitted(&host, request);
+        assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+        let agent = run.agent;
+        let id = session(&host, agent);
+        let chat = {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&id).unwrap();
+            // A window shows it.
+            record.stream().subscribers.insert(WINDOW, false);
+            record.current_session()
+        };
+        accounts.keep(&accounts.default, UsageStatus::Limited, 1.0);
+        let chat = Limited {
+            host,
+            root,
+            accounts,
+            chat,
+            courier,
+        };
+        let history = chat.history(&chat.accounts.default);
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        std::fs::write(history, "{}\n").unwrap();
+        Self { chat, agent }
+    }
+
+    fn submit(&self, prompt: &str) -> RunId {
+        submitted(
+            &self.chat.host,
+            Submit {
+                name: None,
+                destination: Destination::Existing(self.agent),
+                prompt: prompt.into(),
+                idempotency_key: prompt.into(),
+            },
+        )
+        .id
+    }
+
+    /// Runs out, and holds the decision about it back.
+    fn stopped_and_undecided(&self) -> RunId {
+        self.chat.hold(true);
+        let run = self.submit("USAGE_LIMIT");
+        eventually("the run being held", || self.is_held(run));
+        run
+    }
+
+    fn is_held(&self, run: RunId) -> bool {
+        self.registry(|registry| registry.agent_run_is_held(run).unwrap())
+    }
+
+    fn registry<T>(&self, read: impl FnOnce(&crate::host::model::Registry) -> T) -> T {
+        read(&registry(&self.chat.host).unwrap().lock().unwrap())
+    }
+
+    /// Its owner learns that the limit stopped the run, which was asked
+    /// nothing more.
+    fn assert_failed_at_the_limit(&self, run: RunId) {
+        let ended = run_ended(&self.chat.host, run);
+        assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+        let said = ended.result.diagnostic.unwrap();
+        assert!(said.contains("hit your weekly limit"), "{said}");
+        assert_eq!(self.chat.prompts().len(), 2);
+    }
+}
+
+fn submitted(host: &SharedHost, request: Submit) -> Run {
+    super::super::submit(host, &Authority::default(), request)
+        .unwrap()
+        .run
+}
+
+fn session(host: &SharedHost, agent: AgentId) -> TerminalId {
+    let registry = registry(host).unwrap();
+    let agent = registry.lock().unwrap().agent(agent).unwrap();
+    agent.session.unwrap().id()
+}
+
+/// Its owner waits for one run, and that run is what goes on and ends. What
+/// was asked of the agent after it still comes after it.
+#[test]
+fn an_agents_run_goes_on_under_an_account_with_room_as_the_same_run() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_goes_on_under_an_account_with_room_as_the_same_run").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let next = agent.submit("and then this");
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.prompts().len(), 2);
+
+    agent.chat.hold(false);
+    let successor = agent.chat.assert_moved();
+    assert_eq!(session(&agent.chat.host, agent.agent), successor);
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(run_ended(&agent.chat.host, next).state, RunState::Succeeded);
+    let prompts = agent.chat.prompts();
+    let [_, _, on, then] = prompts.as_slice() else {
+        panic!("each prompt is sent once: {prompts:?}");
+    };
+    assert!(
+        on.contains("Continued on Work. Personal is out until ") && on.contains(chat::CARRY_ON),
+        "{on}"
+    );
+    assert!(then.contains("and then this"), "{then}");
+}
+
+/// Nothing holds the decision back here, so it may be made before the run's
+/// end is recorded.
+#[test]
+fn an_agents_run_goes_on_whichever_is_seen_first_its_end_or_the_limit() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_goes_on_whichever_is_seen_first_its_end_or_the_limit").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.submit("USAGE_LIMIT");
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(agent.chat.prompts().len(), 3);
+    agent.chat.assert_moved();
+}
+
+/// A move that arrives without asking for more leaves no run waiting to be
+/// sent on later.
+#[test]
+fn an_interrupt_while_an_agent_moves_ends_its_run() {
+    if isolated("host::agent_execution::continuation::tests::an_interrupt_while_an_agent_moves_ends_its_run").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("hold-initialize"), "").unwrap();
+    });
+    let run = agent.stopped_and_undecided();
+    agent.chat.hold(false);
+    let original = agent.chat.handle(agent.chat.chat.id);
+    eventually("the original ending", || {
+        agent.chat.scan_unless_moving();
+        original.is_completed()
+    });
+    interrupted(&agent.chat.host, agent.chat.chat.id);
+    std::fs::write(agent.chat.root.join("initialize-release"), "").unwrap();
+    agent.assert_failed_at_the_limit(run);
+    agent.chat.assert_moved();
+    assert_eq!(agent.chat.prompts().len(), 2);
+}
+
+/// The owner is told at once where the agent can't go on, and can decide.
+#[test]
+fn an_agents_run_fails_where_it_must_keep_its_account() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_fails_where_it_must_keep_its_account").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(accounts.default.id());
+    });
+    let run = agent.submit("USAGE_LIMIT");
+    agent.assert_failed_at_the_limit(run);
+    agent.chat.settled();
+    agent.chat.assert_stays(2);
+}
+
+#[test]
+fn an_agents_run_fails_where_every_account_is_out() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_fails_where_every_account_is_out").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.submit("USAGE_LIMIT");
+    agent.assert_failed_at_the_limit(run);
+    agent.chat.settled();
+    agent.chat.assert_stays(2);
+}
+
+#[test]
+fn an_owners_interrupt_ends_a_run_a_limit_stopped() {
+    if isolated("host::agent_execution::continuation::tests::an_owners_interrupt_ends_a_run_a_limit_stopped").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let reply = process(
+        &agent.chat.host,
+        Authority::default(),
+        Operation::Control {
+            agent: agent.agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(reply, Reply::Requests(requests) if requests.is_empty()));
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Cancelled);
+    agent.chat.hold(false);
+    agent.chat.settled();
+    agent.chat.assert_stays(2);
+}
+
+/// A person who writes to the agent decides what it does next.
+#[test]
+fn a_person_who_takes_an_agent_over_ends_its_limited_run() {
+    if isolated("host::agent_execution::continuation::tests::a_person_who_takes_an_agent_over_ends_its_limited_run").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    agent.chat.prompt(agent.chat.chat.id, "something else");
+    eventually("the message being read", || agent.chat.prompts().len() == 3);
+    agent.chat.hold(false);
+    agent.chat.scan();
+    assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
+    agent.chat.settled();
+    agent.chat.assert_stays(3);
+}
+
+/// The next daemon doesn't host the conversation, and tells the owner so
+/// rather than starting work nobody watches.
+#[test]
+fn a_run_held_when_its_daemon_ended_fails_at_the_limit() {
+    if isolated("host::agent_execution::continuation::tests::a_run_held_when_its_daemon_ended_fails_at_the_limit").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    agent.chat.courier = None;
+    crate::host::finish_chat_shutdown(&agent.chat.host).unwrap();
+    assert!(agent.is_held(run));
+
+    let (next, _, path) = fixture();
+    crate::host::model::Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    let courier = Courier::start(&next).unwrap();
+    agent.assert_failed_at_the_limit(run);
+    drop(courier);
+}
+
+/// The account can have room again before anything moved the work: more was
+/// bought, or its owner signed in to another.
+#[test]
+fn a_run_goes_on_where_it_was_once_no_limit_stops_it() {
+    if isolated("host::agent_execution::continuation::tests::a_run_goes_on_where_it_was_once_no_limit_stops_it").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let held = held_runs(&agent.chat.host).unwrap();
+    let since = held[&agent.chat.chat.id].stopped_ms;
+    let look =
+        |at| Continuations::default().settle_held(&agent.chat.host, &held, &BTreeMap::new(), at);
+    let sure = after(since, RETRY);
+    assert_eq!(look(since), Some(sure), "the limit may not have been read");
+    assert!(agent.is_held(run));
+    assert_eq!(look(sure), None);
+    assert!(!agent.is_held(run));
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
+}
+
+/// While the person moves the conversation there is no process to look at.
+/// The run waits for the one it goes on in, but not for ever.
+#[test]
+fn a_held_run_outlasts_a_manual_move_and_ends_when_it_is_too_old() {
+    if isolated("host::agent_execution::continuation::tests::a_held_run_outlasts_a_manual_move_and_ends_when_it_is_too_old").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let mut held = held_runs(&agent.chat.host).unwrap();
+    let (_, waiting) = held.pop_first().unwrap();
+    let since = waiting.stopped_ms;
+    let between = TerminalId::new();
+    held.insert(between, waiting);
+    agent
+        .chat
+        .host
+        .lock()
+        .unwrap()
+        .account_moves
+        .insert(between, TerminalId::new());
+    let look =
+        |at| Continuations::default().settle_held(&agent.chat.host, &held, &BTreeMap::new(), at);
+    assert_eq!(look(since), Some(after(since, RETRY)));
+    let last = after(since, RECENT);
+    assert_eq!(look(last), Some(last + 1));
+    assert!(agent.is_held(run));
+    assert_eq!(look(last + 1), None);
+    agent
+        .chat
+        .host
+        .lock()
+        .unwrap()
+        .account_moves
+        .remove(&between);
+    agent.assert_failed_at_the_limit(run);
+}
+
+#[test]
+fn a_run_ends_at_the_limit_where_nothing_would_decide_how_it_goes_on() {
+    if isolated("host::agent_execution::continuation::tests::a_run_ends_at_the_limit_where_nothing_would_decide_how_it_goes_on").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    // Holds back the courier this daemon does have.
+    agent.chat.hold(true);
+    without_courier(&agent.chat.host);
+    let run = agent.submit("USAGE_LIMIT");
+    agent.assert_failed_at_the_limit(run);
 }
 
 #[test]

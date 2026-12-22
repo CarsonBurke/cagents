@@ -7062,8 +7062,13 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
     request.prompt = "USAGE_LIMIT".into();
-    let accepted = submit(&host, &Authority::default(), request).unwrap();
-    settled(&host, accepted.run.id);
+    let accepted = {
+        // The courier decides that the run can't go on elsewhere.
+        let _courier = super::mailbox::Courier::start(&host).unwrap();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Failed);
+        accepted
+    };
     let session = registry(&host)
         .unwrap()
         .lock()

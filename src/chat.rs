@@ -2843,6 +2843,13 @@ pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents up
 /// without an answer, which only the conversation itself can tell.
 pub const CONTINUE_ON_ACCOUNT: &str = "cagents moved this conversation to another account because the one it was using ran out of usage, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again. If a message above has no answer yet, answer it.";
 
+/// What the daemon asks an agent whose turn a usage limit stopped, once that
+/// limit has lifted where the agent is.
+pub const CONTINUE_PAST_LIMIT: &str = "Your account ran out of usage, and that stopped your turn before it finished. There is usage again. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again.";
+
+/// The summary of the notice that stands for [`CONTINUE_PAST_LIMIT`].
+pub const CONTINUED_PAST_LIMIT_NOTICE: &str = "Carried on now that there is usage again";
+
 /// The sentence every prompt [`internal_prompt`] recognizes contains, for a
 /// search of encoded items that opens only those that may hold one.
 pub const CARRY_ON: &str =
@@ -2867,6 +2874,9 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
     if text == CONTINUE_AFTER_UPDATE {
         return Some((CONTINUED_AFTER_UPDATE_NOTICE, text));
+    }
+    if text == CONTINUE_PAST_LIMIT {
+        return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
     }
     let (notice, words) = text.split_once("\n\n")?;
     (!notice.contains('\n') && words.starts_with(CONTINUE_ON_ACCOUNT)).then_some((notice, words))

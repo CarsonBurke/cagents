@@ -39,6 +39,7 @@ struct Inner {
     workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     execution_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     mailbox: Option<super::super::agent_execution::mailbox::Handle>,
+    mailbox_failed: bool,
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     notifications: Option<super::super::notifications::Handle>,
     sandbox_approvals: Arc<super::super::sandbox_approvals::SandboxApprovals>,
@@ -68,6 +69,7 @@ impl Default for Inner {
             workspace_registry: None,
             execution_registry: None,
             mailbox: None,
+            mailbox_failed: false,
             mailbox_seal: None,
             notifications: None,
             sandbox_approvals: Arc::new(
@@ -466,6 +468,23 @@ impl ServiceHandles {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .mailbox = handle;
+    }
+
+    /// No courier could be started.
+    pub(in crate::host) fn fail_mailbox(&self) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox_failed = true;
+    }
+
+    /// Whether there is no courier because none could be started, rather than
+    /// not yet or no longer.
+    pub(in crate::host) fn mailbox_failed(&self) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox_failed
     }
 
     pub(in crate::host) fn mailbox_seal(

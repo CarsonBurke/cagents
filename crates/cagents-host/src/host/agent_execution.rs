@@ -663,9 +663,17 @@ fn accept_with_acknowledgment(
     }
     // One reading of the agent's usage limit both refuses the follow-up and
     // decides how the messages sent before it go.
+    //
+    // A run that may go on under another account takes the follow-up behind
+    // it, to be sent once it has.
+    let held = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_waits_at_limit(agent)?;
     let limit = usage_limit(host, &registry, agent)?;
-    refuse_limited(limit.as_ref())?;
-    // Earlier messages are held exactly when the follow-up is refused: a
+    refuse_limited(limit.as_ref().filter(|_| !held))?;
+    // Earlier messages wait out a limit known to end, whether or not a run
+    // does: made a run now, one would be used up if that run can't go on. A
     // limit of unknown end lets both through, in order, to test it.
     let limited = limit.is_some_and(|limit| limit.resets_at.is_some());
     // Messages sent to the agent earlier go first, so its runs keep the
@@ -853,7 +861,7 @@ fn start_with_interrupt(
     {
         announce(host, &registry);
     }
-    let (agent, run, queued, behind, dispatched_head, blocked) = {
+    let (agent, run, queued, behind, dispatched_head, blocked, held) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
         let dispatched_head = match behind {
@@ -867,6 +875,7 @@ fn start_with_interrupt(
             behind,
             dispatched_head,
             store.agent_has_unverified_run(accepted.agent.id)?,
+            store.agent_run_is_held(id)?,
         )
     };
     if !queued {
@@ -900,6 +909,11 @@ fn start_with_interrupt(
     }
     if agent.closed {
         return Err("The agent is closed".into());
+    }
+    // A usage limit stopped it, and the courier decides how it goes on. Its
+    // own prompt must not be sent twice.
+    if held {
+        return Ok((Start::Queued { behind: None }, None));
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
@@ -1223,10 +1237,10 @@ fn interrupt_ahead(
 }
 
 /// Checks that the daemon still carries on, for `accepted`, the turn a
-/// confirmed update stopped. That needs the conversation that had it, and is
-/// the daemon's to do only while nobody else decides what the agent does: not
-/// once its owner interrupted it, a person took it over, or for an
-/// automation, whose scheduler decides.
+/// confirmed update or a usage limit stopped. That needs the conversation that
+/// had it, and is the daemon's to do only while nobody else decides what the
+/// agent does: not once its owner interrupted it, a person took it over, or
+/// for an automation, whose scheduler decides.
 fn continues_after_update(
     registry: &SharedRegistry,
     accepted: &Accepted,
@@ -1653,9 +1667,18 @@ fn dispatch(
         .unwrap_or_else(|p| p.into_inner())
         .agent_run_resumes_after_update(accepted.run.id)
         .map_err(before)?;
-    if resumes {
+    // What asks the conversation to carry on, where the run does.
+    let carry_on = if resumes {
         continues_after_update(&registry, accepted)?;
-    }
+        let past_limit = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held_run_prompt(accepted.run.id)
+            .map_err(before)?;
+        Some(past_limit.unwrap_or_else(|| CONTINUE_AFTER_UPDATE.into()))
+    } else {
+        None
+    };
     let directory =
         working_directory::for_dispatch(&registry, &accepted.agent, directory).map_err(before)?;
     let context = Arc::new(chat::protocol::ExecutionContext::new(
@@ -1996,14 +2019,14 @@ fn dispatch(
     super::client::ensure_control_open(host)
         .map_err(|error| (State::Interrupted, error.message))?;
     let run = accepted.run.id;
-    // A run carrying on the turn an update stopped asks its conversation to
-    // go on: the provider already has its prompt, or its message.
-    let submission = if resumes {
+    // A run carrying on a stopped turn asks its conversation to go on: the
+    // provider already has its prompt, or its message.
+    let submission = if let Some(text) = carry_on {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
                 Command::Prompt {
-                    text: CONTINUE_AFTER_UPDATE.into(),
+                    text,
                     attachments: Vec::new(),
                     mode: PromptMode::Send,
                 },
@@ -2284,6 +2307,7 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     super::automations::wake(host);
     // A run that ended may let the prompt waiting behind it start.
     mailbox::wake(host);
+    continuation::give_up_undecided(host);
 }
 
 pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), String> {

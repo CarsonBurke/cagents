@@ -15,8 +15,13 @@
 //!   and one whose outcome is unknown is not sent again.
 //! - A conversation doesn't return to an account it left before that account
 //!   is back, so it can't go round between accounts that are used up.
-//! - Nothing here is saved. A daemon that ends during a move leaves a
-//!   conversation the person can resume, never one that starts by itself.
+//! - Of a conversation, nothing here is saved. A daemon that ends during a
+//!   move leaves one the person can resume, never one that starts by itself.
+//!
+//! An agent's run that a limit stops is [held](super::super::model::HeldRun)
+//! in the registry instead, since its owner waits for how it ends. Once the
+//! conversation can go on, the run is sent on as the same run. Where it can't,
+//! the run fails with the limit that stopped it, and its owner is told at once.
 
 use super::{
     EXECUTION_CLIENT, SharedHost, account_selection, announce, mailbox, now, registry, resume,
@@ -29,8 +34,8 @@ use crate::{
     agent::Provider,
     agent_execution::{Lineage, directory::UsageLimit},
     chat::{self, Command, runtime},
-    host::chat::Availability,
-    model::TerminalId,
+    host::{chat::Availability, model::HeldRun},
+    model::{RunId, TerminalId},
     moment::{Calendar, timestamp_ms},
     terminal_ipc::{ProtocolErrorCode, ServerResponse},
 };
@@ -61,6 +66,8 @@ const PATIENCE: Duration = Duration::from_secs(35);
 const READY: Duration = Duration::from_secs(20);
 const CONFIRM: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
+/// How soon to look again at an agent whose run hasn't settled yet.
+const SETTLING: Duration = Duration::from_secs(1);
 /// How long a close waits for the move it interrupts: what a provider may take
 /// to open the conversation, and then to be ready.
 const CLOSE_WAIT: Duration = Duration::from_secs(60);
@@ -251,17 +258,28 @@ impl Continuations {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Option<u64> {
+        let held = match held_runs(host) {
+            Ok(held) => held,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the agent runs a usage limit stopped");
+                return Some(after(now, RETRY));
+            }
+        };
         let open = self.follow(host, limits, now);
-        let mut due = None;
+        if self.moving() {
+            return None;
+        }
+        let mut due = self.settle_held(host, &held, limits, now);
         for (chat, stop) in open {
             let Some(limit) = limits.get(&chat) else {
                 continue;
             };
-            let next = match self.judge(courier, host, chat, stop, now) {
+            let run = held.get(&chat).map(|held| held.run);
+            let next = match self.judge(courier, host, chat, stop, run, now) {
                 Ok(Verdict::Leave) => Next::Settled,
                 Ok(Verdict::Wait(until)) => Next::Look(until),
                 Ok(Verdict::Move) => {
-                    if self.start(courier, host, chat, stop, limit) {
+                    if self.start(courier, host, chat, stop, run, limit) {
                         // Its end wakes the courier for the others.
                         return None;
                     }
@@ -273,9 +291,72 @@ impl Continuations {
                 }
             };
             self.settle(chat, stop.turn, next);
+            if next == Next::Settled
+                && let Some(run) = run
+            {
+                give_up(host, run);
+            }
             if let Next::Look(Some(at)) = next {
                 due = Some(due.map_or(at, |due: u64| due.min(at)));
             }
+        }
+        due
+    }
+
+    /// Decides the held runs whose conversation no limit stops any more, or
+    /// whose stop was already left as it is. Returns when to look again.
+    fn settle_held(
+        &self,
+        host: &SharedHost,
+        held: &BTreeMap<TerminalId, HeldRun>,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+        now: u64,
+    ) -> Option<u64> {
+        let mut due: Option<u64> = None;
+        for (chat, held) in held {
+            let settled = self
+                .state()
+                .stops
+                .get(chat)
+                .map(|stop| stop.next == Next::Settled);
+            let handle = host
+                .chat_presentation()
+                .handle(*chat)
+                .filter(|handle| !handle.is_completed());
+            // Too old to start by itself, or a person took the agent over.
+            let until = after(held.stopped_ms, RECENT);
+            if !held.may_go_on || now > until {
+                give_up(host, held.run);
+                continue;
+            }
+            let next = match (settled, handle) {
+                // Followed, and looked at below.
+                (Some(false), Some(_)) => u64::MAX,
+                (None, Some(handle)) => {
+                    // The run and the limit are read apart, so one just
+                    // stopped may show no limit yet.
+                    let sure = after(held.stopped_ms, RETRY);
+                    if limits.contains_key(chat) {
+                        u64::MAX
+                    } else if now < sure {
+                        sure
+                    } else if handle.takes_courier() {
+                        go_on(host, held.run, *chat, chat::CONTINUE_PAST_LIMIT);
+                        continue;
+                    } else {
+                        u64::MAX
+                    }
+                }
+                // The person is moving it, and it goes on where it arrives.
+                (_, None) if is_starting(host, *chat) => after(now, RETRY),
+                _ => {
+                    give_up(host, held.run);
+                    continue;
+                }
+            };
+            // One still undecided when it is too old ends then.
+            let next = next.min(until.saturating_add(1));
+            due = Some(due.map_or(next, |due| due.min(next)));
         }
         due
     }
@@ -353,6 +434,7 @@ impl Continuations {
         host: &SharedHost,
         chat: TerminalId,
         stop: Stop,
+        run: Option<RunId>,
         now: u64,
     ) -> Result<Verdict, String> {
         if let Next::Look(Some(at)) = stop.next
@@ -393,10 +475,21 @@ impl Continuations {
             if let Some(agent) = registry.agent_for_session(chat)?
                 && !agent.closed
                 && !registry.agent_is_interactive(agent.id)?
+                && run.is_none()
             {
                 // Its owner follows its runs, which a prompt outside them
-                // would leave behind.
-                return Ok(Verdict::Leave);
+                // would leave behind. The registry holds the run that can go
+                // on once its provider's report of the stop has settled,
+                // which may have been since `run` was read.
+                return Ok(
+                    if registry.agent_has_unsettled_work(agent.id)?
+                        || registry.agent_waits_at_limit(agent.id)?
+                    {
+                        Verdict::Wait(Some(after(now, SETTLING)))
+                    } else {
+                        Verdict::Leave
+                    },
+                );
             }
         }
         if account_selection::hold(host, &session)? == Hold::Pinned {
@@ -433,6 +526,7 @@ impl Continuations {
         host: &SharedHost,
         chat: TerminalId,
         stop: Stop,
+        run: Option<RunId>,
         limit: &UsageLimit,
     ) -> bool {
         let done = Arc::new(Done::default());
@@ -454,11 +548,19 @@ impl Continuations {
                     continuations: courier.continuations(),
                     chat,
                     stop,
+                    run,
                     limit: &limit,
                 };
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attempt.run()))
                         .unwrap_or_else(|_| Outcome::left(Next::Settled));
+                if outcome.next == Next::Settled
+                    && let Some(run) = run
+                {
+                    // Before the next look, which would send a run still held
+                    // on from wherever its conversation is by then.
+                    give_up(&host, run);
+                }
                 courier.continuations().finish(chat, stop, &outcome);
                 ended.end(outcome.successor);
                 courier.wake();
@@ -537,6 +639,8 @@ struct Attempt<'a> {
     continuations: &'a Continuations,
     chat: TerminalId,
     stop: Stop,
+    /// The held run whose turn the limit stopped, where it was an agent's.
+    run: Option<RunId>,
     limit: &'a UsageLimit,
 }
 
@@ -589,7 +693,9 @@ impl Kept {
 
 impl Attempt<'_> {
     fn ended(&self) -> bool {
+        // Whoever ends an agent's work ends the run that waits.
         self.continuations.has_ended(self.chat, &self.stop.turn)
+            || self.run.is_some_and(|run| !may_go_on(self.host, run))
     }
 
     /// What the person did about the conversation while it moves.
@@ -619,9 +725,16 @@ impl Attempt<'_> {
         let choice = match self.choose(&source, &kept, &mut refreshed) {
             Ok(Some(choice)) => choice,
             Ok(None) => {
+                // A run's owner may be waiting for it, and can do more about
+                // it than wait for an account to have room.
+                let next = if self.run.is_some() {
+                    Next::Settled
+                } else {
+                    Next::Look(Some(after(now(), RECHECK)))
+                };
                 return Outcome {
                     refreshed,
-                    ..Outcome::left(Next::Look(Some(after(now(), RECHECK))))
+                    ..Outcome::left(next)
                 };
             }
             Err(error) => {
@@ -832,7 +945,10 @@ impl Attempt<'_> {
         {
             return Err(Outcome::left(Next::Look(None)).into());
         }
-        let withdrawn = || self.ended() || self.wrote();
+        // Called under the control gate's own lock, where the registry can't be
+        // read. A held run that ended without its conversation is left alone
+        // when the time comes to send it on.
+        let withdrawn = || self.continuations.has_ended(chat, &self.stop.turn) || self.wrote();
         let recovered = super::super::chat::recover_account(
             self.host,
             EXECUTION_CLIENT,
@@ -864,6 +980,11 @@ impl Attempt<'_> {
         };
         tracing::warn!(%chat, error = %failure, "a limited conversation stopped on its way to another account; reopening it where it was");
         if self.during(|moving| moving.closed) {
+            return Err(Outcome::left(Next::Settled).into());
+        }
+        if let Some(run) = self.run {
+            // The queue behind it, or its owner's next prompt, reopens it.
+            give_up(self.host, run);
             return Err(Outcome::left(Next::Settled).into());
         }
         // The switch gave its admission up when it failed.
@@ -909,6 +1030,13 @@ impl Attempt<'_> {
             if self.ended() || self.wrote() || handle.turn_generation() != turn {
                 return Ok(false);
             }
+            if let Some(run) = self.run {
+                // The courier sends it, as it does any run in the queue.
+                return registry(self.host)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .carry_on_held_run(run, started.id, &prompt);
+            }
             super::submit_work(Some(self.host), started.id, &handle, || {
                 handle.try_courier_prompt(prompt, runtime::CourierEntry::Prompt)
             })
@@ -923,6 +1051,92 @@ impl Attempt<'_> {
             Ok(true)
         })
         .unwrap_or_else(|| Err("the daemon is closing".into()))
+    }
+}
+
+/// The runs a usage limit stopped, by the conversation each was in. Only an
+/// agent with a conversation has one held.
+fn held_runs(host: &SharedHost) -> Result<BTreeMap<TerminalId, HeldRun>, String> {
+    Ok(registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .held_agent_runs()?
+        .into_iter()
+        .filter_map(|held| Some((held.agent.session.as_ref()?.id(), held)))
+        .collect())
+}
+
+/// Whether a process for `chat` is on its way, for its own or another account.
+fn is_starting(host: &SharedHost, chat: TerminalId) -> bool {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state.chat_spawning.contains_key(&chat) || state.account_moves.contains_key(&chat)
+}
+
+/// Ends every run held at a usage limit where no courier could be started, now
+/// and from here on, since nothing would decide how one goes on.
+pub(in crate::host) fn without_courier(host: &SharedHost) {
+    host.services().fail_mailbox();
+    give_up_undecided(host);
+}
+
+pub(super) fn give_up_undecided(host: &SharedHost) {
+    if !host.services().mailbox_failed() {
+        return;
+    }
+    match held_runs(host) {
+        Ok(held) => held.values().for_each(|held| give_up(host, held.run)),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the agent runs a usage limit stopped");
+        }
+    }
+}
+
+fn may_go_on(host: &SharedHost, run: RunId) -> bool {
+    registry(host).is_ok_and(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held_run_may_go_on(run)
+            .unwrap_or(false)
+    })
+}
+
+/// Fails the held `run` with the limit that stopped it.
+fn give_up(host: &SharedHost, run: RunId) {
+    change(host, run, |registry| registry.give_up_held_run(run, now()));
+}
+
+/// Has the held `run` go on in `chat` with `prompt`.
+fn go_on(host: &SharedHost, run: RunId, chat: TerminalId, prompt: &str) {
+    change(host, run, |registry| {
+        registry.carry_on_held_run(run, chat, prompt)
+    });
+}
+
+/// Tells everyone watching the agents, the courier included, of a held run
+/// that `settle` changed.
+fn change(
+    host: &SharedHost,
+    run: RunId,
+    settle: impl FnOnce(&mut super::super::model::Registry) -> Result<bool, String>,
+) {
+    let changed = registry(host).and_then(|registry| {
+        let changed = settle(&mut registry.lock().unwrap_or_else(|p| p.into_inner()))?;
+        if changed {
+            announce(host, &registry);
+        }
+        Ok(changed)
+    });
+    match changed {
+        Ok(true) => {
+            if let Some(courier) = host.services().mailbox() {
+                courier.wake();
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%run, %error, "cannot settle an agent run a usage limit stopped");
+        }
     }
 }
 

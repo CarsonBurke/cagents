@@ -1523,7 +1523,10 @@ fn hand_message(
 }
 
 /// An agent bound to a provider, whose first run is in a turn.
-fn agent_in_a_turn(registry: &mut Registry, request: &Submit) -> (Accepted, HostedSession) {
+pub(super) fn agent_in_a_turn(
+    registry: &mut Registry,
+    request: &Submit,
+) -> (Accepted, HostedSession) {
     let accepted = registry.submit_agent(&Origin::User, request, 1).unwrap();
     let source = source();
     registry
@@ -1543,7 +1546,7 @@ fn agent_in_a_turn(registry: &mut Registry, request: &Submit) -> (Accepted, Host
     (accepted, source)
 }
 
-fn follow_up(agent: AgentId, key: &str) -> Submit {
+pub(super) fn follow_up(agent: AgentId, key: &str) -> Submit {
     Submit {
         name: None,
         destination: Destination::Existing(agent),
@@ -4135,7 +4138,7 @@ fn other_channel(
     crate::workspace_model::views::Scope::Channel(id)
 }
 
-fn fixture() -> (Registry, tempfile::TempDir, Submit) {
+pub(super) fn fixture() -> (Registry, tempfile::TempDir, Submit) {
     let parent = std::env::temp_dir().canonicalize().unwrap();
     let directory = tempfile::tempdir_in(parent).unwrap();
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
@@ -5385,7 +5388,7 @@ fn turn_an_update_stopped(
 
 /// Checks `run` went back to the head of its agent's queue, unfinished,
 /// to carry on its turn, keeping the queue behind it.
-fn assert_carries_on(registry: &Registry, run: &Run, queued: RunId) {
+pub(super) fn assert_carries_on(registry: &Registry, run: &Run, queued: RunId) {
     assert_eq!(run.state, State::Accepted, "{run:?}");
     assert_eq!(run.started_ms, Some(2));
     assert_eq!(run.provider_key.as_deref(), Some("turn"));
