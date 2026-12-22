@@ -718,13 +718,7 @@ fn lookups_skip_spent_graphql_hosts_without_using_up_the_pass() {
         state.lookup_retry().is_none(),
         "rate limits do not start an outage backoff"
     );
-    assert!(
-        state
-            .forge_error
-            .as_deref()
-            .unwrap()
-            .contains("Retrying at")
-    );
+    assert!(state.reported_error().unwrap().contains("Retrying at"));
     drop(state);
 
     // The spent quota is published once: asking again while it lasts has
@@ -791,6 +785,19 @@ fn a_branch_that_fails_does_not_hold_up_the_rest() {
     assert!(lookups.is_empty() && again.is_some());
     assert!(work.conversations().lookup_retry().is_none());
     assert!(work.conversations().forge_error.is_some());
+
+    // A quota spent and renewed meanwhile leaves the failure to report.
+    let failure = work.conversations().reported_error();
+    work.conversations().limited = Some("spent".into());
+    assert_eq!(
+        work.conversations().reported_error().as_deref(),
+        Some("spent")
+    );
+    ask(vec![(
+        Relation::Mentioned,
+        Lookup::PullRequest(key("me", 22)),
+    )]);
+    assert_eq!(work.conversations().reported_error(), failure);
 
     // GitHub answering a listing again does.
     work.listing_recovered();
@@ -1263,6 +1270,95 @@ fn what_was_worked_on_is_read_before_mentions_in_many_repositories() {
         asked(&forge),
         [(true, 5, 0), (false, 1, 0), (false, 1, 0), (false, 1, 0)]
     );
+}
+
+/// One pull request or branch can fail the request it shares, so those that
+/// failed together are asked in smaller groups until it is alone.
+#[test]
+fn what_keeps_failing_comes_to_be_asked_alone() {
+    let mut state = State::default();
+    let sizes = |state: &State, relation, count: u64| {
+        let lookups =
+            (0..count).map(|index| (relation, Lookup::PullRequest(key("me", 100 + index))));
+        state
+            .requests(lookups)
+            .into_iter()
+            .map(|request| match request.asked {
+                Asked::Numbers { numbers, .. } => numbers.len(),
+                Asked::Branches(branches) => branches.len(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sizes(&state, Relation::Pushed, 10), [10]);
+    assert_eq!(sizes(&state, Relation::Mentioned, 50), [50]);
+    for (failures, worked_on, mentioned) in [(1, 2, 12), (2, 1, 3), (3, 1, 1), (40, 1, 1)] {
+        for number in 100..150 {
+            state
+                .observed
+                .entry(key("me", number))
+                .or_default()
+                .failures = failures;
+        }
+        assert_eq!(sizes(&state, Relation::Pushed, 10)[0], worked_on);
+        assert_eq!(sizes(&state, Relation::Mentioned, 50)[0], mentioned);
+    }
+}
+
+/// A branch's answer is of the pull request too, which an earlier read may
+/// have missed, but one read since it last changed keeps its checks.
+#[test]
+fn a_branchs_answer_replaces_only_what_says_less() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let read = |updated: &str| {
+        let mut found = listed(503, "b503", "OPEN");
+        found.updated_at = updated.into();
+        found.title = "Read before".into();
+        observed_now(&found, 1, None)
+    };
+    work.conversations().observed.extend([
+        (
+            key("me", 501),
+            Observed {
+                failures: 3,
+                checked: Some(Instant::now()),
+                ..Observed::default()
+            },
+        ),
+        (
+            key("me", 502),
+            // Read once, then said to be missing, as when access lapses.
+            Observed {
+                missing: true,
+                ..read("2026-11-01T00:00:00Z")
+            },
+        ),
+        (key("me", 503), read("2026-11-01T00:00:00Z")),
+        (key("me", 504), read("2026-10-01T00:00:00Z")),
+    ]);
+    let lookups = [501, 502, 503, 504].map(|number| {
+        (
+            Relation::Pushed,
+            Lookup::Branch {
+                base: (&repo("me")).into(),
+                head: (&repo("me")).into(),
+                branch: format!("b{number}"),
+            },
+        )
+    });
+    polling::with_scope("conversation-branch-answer-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let state = work.conversations();
+    for (number, replaced) in [(501, true), (502, true), (503, false), (504, true)] {
+        let read = &state.observed[&key("me", number)];
+        assert!(!read.missing && read.failures == 0);
+        // What was replaced is still to be read with its checks.
+        assert_eq!(read.checked.is_none(), replaced, "#{number}");
+        let title = &read.pull_request.as_ref().unwrap().title;
+        assert_eq!(*title == format!("PR {number}"), replaced, "{title}");
+    }
 }
 
 /// What failed before is asked apart from the rest, so one that keeps failing
@@ -3517,9 +3613,20 @@ fn a_recovered_listing_ends_the_lookups_backoff() {
     work.conversations()
         .failed(&GitHubError::NoActiveAccount("github.com".into()));
     assert!(work.conversations().lookup_retry().is_some());
+    work.conversations().observed.insert(
+        key("me", 9),
+        Observed {
+            failures: 7,
+            checked: Some(Instant::now()),
+            ..Observed::default()
+        },
+    );
     work.listing_recovered();
     let state = work.conversations();
     assert!(state.lookup_retry().is_none());
+    // What went unanswered in the outage is asked about again at once.
+    let unanswered = &state.observed[&key("me", 9)];
+    assert_eq!((unanswered.failures, unanswered.checked), (0, None));
     assert!(state.forge_error.is_none());
 }
 

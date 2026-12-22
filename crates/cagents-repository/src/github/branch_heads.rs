@@ -171,7 +171,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
         if heads.is_empty() {
             return (Vec::new(), None);
         }
-        let shared_ctx = (!cancellation.is_cancelled())
+        // A branch named without a commit can come to head another pull
+        // request at any time, which no shared answer would show.
+        let shareable = heads.iter().all(|head| !head.head_oid.is_empty());
+        let shared_ctx = (shareable && !cancellation.is_cancelled())
             .then(|| {
                 Some((
                     polling::shared_root()?,
@@ -690,11 +693,23 @@ mod tests {
             third.iter().map(number).collect::<Vec<_>>(),
             [Some(11), Some(12), None]
         );
-        let queries = forge.queries.lock().unwrap();
+        let queries = forge.queries.lock().unwrap().clone();
         assert_eq!(queries.len(), 2);
         // Only the single uncached branch (`fresh-b`) should be queried ($b0, no $b1).
         assert!(queries[1].contains("$b0:String!"), "query: {}", queries[1]);
         assert!(!queries[1].contains("$b1:String!"), "query: {}", queries[1]);
+
+        // Named without a commit, the branch may head another pull request by
+        // now, so GitHub is asked each time.
+        for asked in 3..5 {
+            let answers = service.resolve_branch_heads(
+                &repository(),
+                &[head("cached-a", "")],
+                &CancellationToken::new(),
+            );
+            assert_eq!(number(&answers[0]), Some(11));
+            assert_eq!(forge.queries.lock().unwrap().len(), asked);
+        }
     }
 
     #[test]

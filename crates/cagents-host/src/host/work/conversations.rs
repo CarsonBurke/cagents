@@ -125,7 +125,10 @@ struct State {
     observed: BTreeMap<PullRequestKeyOrd, Observed>,
     /// Which pull request heads a branch, by (base repository, branch).
     branches: BTreeMap<(RepoKeyOrd, String), BranchLookup>,
+    /// Why GitHub last gave no answer, while some lookup still lacks one.
     forge_error: Option<String>,
+    /// The quota that ended the last pass early, while it is spent.
+    limited: Option<String>,
     /// The line totals of edited worktrees' uncommitted changes, by path,
     /// with the status they were measured at.
     measured: BTreeMap<PathBuf, Measured>,
@@ -365,22 +368,24 @@ impl State {
     }
 
     /// The requests that answer `lookups`, in the order given, each about one
-    /// repository. What failed before is asked apart from the rest: were it
-    /// what fails a request, nothing else would be answered beside it.
+    /// repository. One lookup can fail its whole request, so what failed
+    /// before is asked apart from the rest, and each time in smaller groups,
+    /// until what keeps failing is alone.
     fn requests(&self, lookups: impl IntoIterator<Item = (Relation, Lookup)>) -> Vec<Request> {
         let mut requests = Vec::<Request>::new();
         for (relation, lookup) in lookups {
-            let failed = self.lookup_failures(&lookup) > 0;
+            let failures = self.lookup_failures(&lookup);
+            let room_for = |batch: usize| (batch >> failures.saturating_mul(2).min(16)).max(1);
             match lookup {
                 Lookup::PullRequest(key) => {
                     // Only an open pull request that was worked on lists its
                     // checks.
                     let checks = relation.worked_on() && !self.finished(&key);
-                    let batch = if checks {
+                    let batch = room_for(if checks {
                         crate::github::PULL_REQUEST_CHECKS_BATCH
                     } else {
                         crate::github::PULL_REQUEST_NUMBER_BATCH
-                    };
+                    });
                     let room = requests
                         .iter_mut()
                         .find_map(|request| match &mut request.asked {
@@ -389,7 +394,7 @@ impl State {
                                 numbers,
                             } if *listed == checks
                                 && numbers.len() < batch
-                                && request.failed == failed
+                                && request.failures == failures
                                 && request.repository == key.repository =>
                             {
                                 Some(numbers)
@@ -400,7 +405,7 @@ impl State {
                         Some(numbers) => numbers.push(key.number),
                         None => requests.push(Request {
                             repository: key.repository,
-                            failed,
+                            failures,
                             asked: Asked::Numbers {
                                 checks,
                                 numbers: vec![key.number],
@@ -409,13 +414,14 @@ impl State {
                     }
                 }
                 Lookup::Branch { base, head, branch } => {
+                    let batch = room_for(crate::github::BRANCH_HEAD_BATCH);
                     let asked = (relation, (&head).into(), branch);
                     let room = requests
                         .iter_mut()
                         .find_map(|request| match &mut request.asked {
                             Asked::Branches(branches)
-                                if branches.len() < crate::github::BRANCH_HEAD_BATCH
-                                    && request.failed == failed
+                                if branches.len() < batch
+                                    && request.failures == failures
                                     && request.repository == base =>
                             {
                                 Some(branches)
@@ -426,7 +432,7 @@ impl State {
                         Some(branches) => branches.push(asked),
                         None => requests.push(Request {
                             repository: base,
-                            failed,
+                            failures,
                             asked: Asked::Branches(vec![asked]),
                         }),
                     }
@@ -444,6 +450,11 @@ impl State {
             .is_some_and(|read| read.state != crate::work::PullRequestState::Open)
     }
 
+    /// Why lists may lack something GitHub knows.
+    fn reported_error(&self) -> Option<String> {
+        self.limited.clone().or_else(|| self.forge_error.clone())
+    }
+
     /// Ends the backoff. The pass that asked says at its end which error,
     /// if any, still stands, so a list published meanwhile does not drop one
     /// that does.
@@ -452,14 +463,21 @@ impl State {
         self.failed = None;
     }
 
+    /// An outage is over: what went unanswered in it is due now.
     fn recovered(&mut self) {
         self.succeeded();
         self.branches.retain(|_, lookup| lookup.failures == 0);
+        for read in self.observed.values_mut().filter(|read| read.failures > 0) {
+            read.failures = 0;
+            read.checked = None;
+        }
         self.forge_error = None;
+        self.limited = None;
     }
 
     fn failed(&mut self, error: &GitHubError) {
         self.forge_error = Some(error.reported_detail());
+        self.limited = None;
         self.failures = self.failures.saturating_add(1);
         self.failed = Some(Instant::now());
     }
@@ -1253,13 +1271,13 @@ impl Handle {
                 watched.stop_watching(now);
             }
         }
+        let forge_error = state.reported_error();
         let State {
             watched,
             observed,
             branches,
             measured,
             heads,
-            forge_error,
             ..
         } = &mut *state;
         let watched = watched.entry(conversation).or_insert_with(Watched::new);
@@ -1627,13 +1645,13 @@ impl Handle {
     ) {
         let proof = host.proof_arc();
         let mut state = self.conversations();
+        let forge_error = state.reported_error();
         let State {
             watched,
             observed,
             branches,
             measured,
             heads,
-            forge_error,
             ..
         } = &mut *state;
         for &conversation in conversations {
@@ -2066,17 +2084,24 @@ impl Handle {
                     if relation.worked_on() && found.state.0 == "OPEN" {
                         observed.checked = None;
                     }
-                    let known = state
-                        .observed
-                        .entry(PullRequestKeyOrd {
-                            repository: base.clone(),
-                            number: found.number,
-                        })
-                        .or_insert(observed);
-                    sooner(
-                        &mut pass.next.deadline,
-                        known.refresh_at(relation.worked_on()).unwrap_or(checked),
-                    );
+                    let key = PullRequestKeyOrd {
+                        repository: base.clone(),
+                        number: found.number,
+                    };
+                    // One read before, perhaps with its checks, stands unless
+                    // it has changed since.
+                    let known = state.observed.get(&key).filter(|known| {
+                        !known.missing
+                            && known
+                                .pull_request
+                                .as_ref()
+                                .is_some_and(|read| read.updated_at >= found.updated_at)
+                    });
+                    let due = known.unwrap_or(&observed).refresh_at(relation.worked_on());
+                    sooner(&mut pass.next.deadline, due.unwrap_or(checked));
+                    if known.is_none() {
+                        state.observed.insert(key, observed);
+                    }
                     Some(found.number)
                 }
                 crate::github::BranchPullRequest::Missing => {
@@ -2206,16 +2231,14 @@ impl Pass {
         // A spent quota is said once, not each time nothing can be asked.
         let changed = {
             let mut state = work.conversations();
+            let told = state.reported_error();
+            state.limited = limited;
             // No row says that a branch went unanswered, so what failed stands
             // until each is.
-            let unanswered = state.branches.values().any(|lookup| lookup.failures > 0);
-            if limited.is_none() && unanswered {
-                false
-            } else {
-                let changed = state.forge_error != limited;
-                state.forge_error = limited;
-                changed
+            if !state.branches.values().any(|lookup| lookup.failures > 0) {
+                state.forge_error = None;
             }
+            told != state.reported_error()
         };
         if changed {
             work.0.conversations.signal.notify();
@@ -2284,8 +2307,8 @@ enum Lookup {
 /// A request that answers many lookups in one repository.
 struct Request {
     repository: RepoKeyOrd,
-    /// Whether each of its lookups failed when last asked.
-    failed: bool,
+    /// How often in a row each of its lookups has failed.
+    failures: u32,
     asked: Asked,
 }
 

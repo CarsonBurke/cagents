@@ -36,8 +36,8 @@ onwards (`gh pr merge`), so its Work list is long and mostly merged, as a
 long-running conversation's becomes.
 
 With --survey the turn answers with a table of other people's pull requests
-instead, #211 to #300: half are among the fifty newest, which the window's own
-listing holds, and half are older, which only the conversation's list names.
+instead, #211 to #300: eight are among the fifty newest, which the window's own
+listing holds, and twelve are older, which only the conversation's list names.
 
 With --author-pushed, octocat has since pushed to #47 from elsewhere: its
 head is a commit this repository has not fetched. Run it again with the flag

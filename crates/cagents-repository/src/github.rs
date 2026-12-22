@@ -2127,8 +2127,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
         variables: Vec<(&str, GraphQlValue)>,
         cancellation: &CancellationToken,
     ) -> Result<serde_json::Value, GitHubError> {
+        self.graphql_within(repository, query, variables, None, cancellation)
+    }
+
+    /// As [`Self::graphql`], taking at most `timeout` rather than the default.
+    fn graphql_within(
+        &self,
+        repository: &GitHubRepoKey,
+        query: &str,
+        variables: Vec<(&str, GraphQlValue)>,
+        timeout: Option<Duration>,
+        cancellation: &CancellationToken,
+    ) -> Result<serde_json::Value, GitHubError> {
         self.with_transport_scope(&repository.authority(), "graphql", || {
-            let command = self.graphql_command(repository, query, variables);
+            let mut command = self.graphql_command(repository, query, variables);
+            if let Some(timeout) = timeout {
+                command = command.timeout(timeout);
+            }
             let output = self.run_checked(&command, repository, cancellation)?;
             let result = attach_process(parse_graphql(&output.stdout), &output);
             if let Err(error) = &result {

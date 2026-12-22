@@ -97,7 +97,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             self.read_open_pages(repository, &open_query, open, &viewer, data, cancellation)?;
         let mut failed_check_pages = HashSet::new();
         for node in &mut open {
-            if let Err(error) = self.read_more_checks(repository, node, cancellation) {
+            if let Err(error) = self.read_more_checks(repository, node, None, cancellation) {
                 let number = node["number"].as_u64();
                 tracing::debug!(target: "cagents::github::authored", %error, ?number, "further checks could not be read");
                 failed_check_pages.extend(number);
@@ -202,12 +202,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Appends the checks past a rollup's first page to `node`, while they
-    /// belong to its head commit. A page that can't be read leaves the rest
-    /// unlisted, which the rollup's own state still accounts for.
+    /// belong to its head commit. A page that can't be read, or not by
+    /// `deadline`, leaves the rest unlisted, which the rollup's own state
+    /// still accounts for.
     pub(super) fn read_more_checks(
         &self,
         repository: &GitHubRepoKey,
         node: &mut serde_json::Value,
+        deadline: Option<Instant>,
         cancellation: &CancellationToken,
     ) -> Result<(), GitHubError> {
         const ROLLUP: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
@@ -233,7 +235,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
             else {
                 return Ok(());
             };
-            let page = self.graphql(
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return Ok(());
+            }
+            let page = self.graphql_within(
                 repository,
                 MORE_CHECKS,
                 vec![
@@ -242,6 +248,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     ("number", GraphQlValue::Int(number)),
                     ("cursor", cursor.into()),
                 ],
+                left,
                 cancellation,
             )?;
             let Some(commit) = page.pointer("/repository/pullRequest/commits/nodes/0/commit")

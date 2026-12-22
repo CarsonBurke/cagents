@@ -310,6 +310,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Vec<Numbered>, GitHubError> {
+        let deadline = Instant::now() + timeout;
         let names = (0..numbers.len())
             .map(|index| format!("p{index}"))
             .collect::<Vec<_>>();
@@ -349,7 +350,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         // count toward the rollup's own state.
                         if checks
                             && let Err(error) =
-                                self.read_more_checks(repository, &mut node, cancellation)
+                                self.read_more_checks(
+                                    repository,
+                                    &mut node,
+                                    Some(deadline),
+                                    cancellation,
+                                )
                         {
                             tracing::debug!(target: "cagents::github::numbered", %error, number, "further checks could not be read");
                         }
@@ -629,6 +635,69 @@ mod tests {
         assert!(matches!(&answers[11], Numbered::Issue(issue) if issue.number == 12));
         // Before, each was its own `gh pr view`.
         assert_eq!(forge.queries.lock().unwrap().len(), 2);
+    }
+
+    /// A long check list is read in further requests, which share the first
+    /// one's time rather than each taking its own.
+    #[test]
+    fn further_checks_are_read_within_the_batchs_time() {
+        struct Slow(Mutex<Vec<Option<Duration>>>);
+        impl ProcessExecutor for Slow {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let mut asked = self.0.lock().unwrap();
+                asked.push(command.timeout);
+                let checks = serde_json::json!({
+                    "state": "SUCCESS",
+                    "contexts": {
+                        "totalCount": 300,
+                        "pageInfo": {"hasNextPage": true, "endCursor": "next"},
+                        "nodes": [{"__typename": "CheckRun", "name": format!("job {}", asked.len()),
+                                   "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                    },
+                });
+                let data = if asked.len() == 1 {
+                    let mut pull = pull_request(1, "OPEN");
+                    pull["commits"] = serde_json::json!({"nodes": [
+                        {"commit": {"statusCheckRollup": checks}}]});
+                    serde_json::json!({"repository": {"p0": pull}})
+                } else {
+                    // Its answer takes all the time there was.
+                    std::thread::sleep(Duration::from_millis(60));
+                    serde_json::json!({"repository": {"pullRequest": {"commits": {"nodes": [
+                        {"commit": {"oid": "a", "statusCheckRollup": checks}}]}}}})
+                };
+                Ok(ProcessOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: serde_json::json!({ "data": data }).to_string().into_bytes(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let slow = Arc::new(Slow(Mutex::default()));
+        let service = GitHubService::new("gh", slow.clone());
+        let timeout = Duration::from_millis(50);
+        let (answers, failure) = service.view_numbered_with_checks(
+            &repository(),
+            &[1],
+            timeout,
+            &CancellationToken::new(),
+        );
+        assert!(failure.is_none(), "{failure:?}");
+        let Numbered::PullRequest(found) = &answers[0] else {
+            panic!("{answers:?}");
+        };
+        let asked = slow.0.lock().unwrap();
+        // At most one further page, in what was left; none once it was gone.
+        assert!(asked.len() <= 2, "{asked:?}");
+        assert!(asked[1..].iter().all(|left| left.unwrap() < timeout));
+        assert_eq!(found.status_check_count, Some(300));
+        assert_eq!(found.check_summaries().len(), asked.len());
     }
 
     #[test]
