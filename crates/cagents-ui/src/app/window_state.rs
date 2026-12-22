@@ -219,9 +219,10 @@ pub(super) struct WindowView {
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,
-    /// The pull request pane the list of work turns, if it has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) candidate_page: Option<candidate_page::Page>,
+    /// The pull request panes the list of work turns, one for each strip it
+    /// was used in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) candidate_pages: Vec<candidate_page::Page>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -2867,11 +2867,10 @@ impl Cagents {
     /// menu opens beside the pane the person was working in, not one the
     /// pointer crossed on its way there; see [`Self::placement_anchor`].
     pub(super) fn pane_insertion_indices(&self) -> (usize, usize) {
-        insertion_indices(
-            self.workspace.cards(),
-            &self.durable.cards,
-            self.placement_anchor(),
-        )
+        let anchor = self
+            .placement_anchor()
+            .map(|card| self.page_directly_after(card).unwrap_or(card));
+        insertion_indices(self.workspace.cards(), &self.durable.cards, anchor)
     }
 
     /// Where a pane opened from `opener` goes: directly after it, or as

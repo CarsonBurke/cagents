@@ -278,15 +278,37 @@ impl RepositoryRuntime {
         self.git = git;
     }
 
-    /// Reads another repository from now on, in the same pane. The caller has
-    /// closed the file it was on; where the others were left belongs to
-    /// theirs.
+    /// Closes the file on show, keeping its undo history and where it was
+    /// left for when it is opened again.
+    pub(super) fn close_file(&mut self) {
+        self.retain_viewports();
+        self.preview_scroll_seen.set(None);
+        self.preview_user_scrolled.set(false);
+        self.pending_preview_scroll = None;
+        self.diff_scroll_seen.set(None);
+        self.retain_current_file_history();
+        self.push_lsp_close();
+        self.selected = None;
+        self.committed_selection = None;
+        self.document = DocumentState::None;
+        self.document_watch = None;
+        self.document_reading = false;
+        self.document_reload_pending = false;
+        self.diffs.clear();
+        self.basis_resolution = None;
+        self.source_surface = SourceSurface::Editor;
+    }
+
+    /// Reads another repository from now on, in the same pane. The file it
+    /// is on closes, and where that and the others were left belongs to
+    /// theirs. The caller makes sure nothing in it is unsaved.
     pub fn move_to(
         &mut self,
         project: crate::model::ProjectId,
         repository: PathBuf,
         git: Arc<dyn crate::repository::PullRequestGit>,
     ) {
+        self.close_file();
         self.git = git;
         self.descriptor.project = project;
         self.descriptor.worktree.clone_from(&repository);

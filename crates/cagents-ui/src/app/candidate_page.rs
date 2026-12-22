@@ -15,8 +15,11 @@ use cosmic::app::Task;
 /// computer already has of a pull request shows at once.
 const REST: Duration = Duration::from_millis(150);
 
-/// The pull request pane that is the list's page, saved with the window so
-/// that the list turns the same one after a restart.
+/// A pull request pane the list opened as its page, saved with the window so
+/// that the list turns the same one after a restart. The list has one in each
+/// strip it was used in: a pane is filed in a channel or a worktree, which it
+/// leaves only once the daemon has moved it, and the list goes wherever it is
+/// asked for.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Page {
     pane: CardId,
@@ -82,6 +85,19 @@ impl Cagents {
             .shown_page()
             .filter(|(_, shown)| shown.card == card && shown.subject == subject)
             .map(|(pane, _)| pane);
+        // Every slot of the workspace is taken: going into the pull request
+        // opens it in the marked one, as opening it from elsewhere does.
+        if enter
+            && self.slots_shown()
+            && self.slots_full()
+            && self.list_page().is_none()
+            && let Subject::PullRequest { source, number } = &subject
+            && let Some(project) = self
+                .project_here(&source.worktree)
+                .map(|project| project.id)
+        {
+            return self.review_pull_request(project, *number, false);
+        }
         let (pane, turned) = match shown {
             Some(pane) => (pane, Task::none()),
             None => match self.turn_candidate_page(Shown { card, subject }) {
@@ -107,6 +123,7 @@ impl Cagents {
         next: Shown,
     ) -> Result<(CardId, Task<Message>), Task<Message>> {
         let project = next.card.project.clone();
+        self.forget_closed_pages();
         let Some((pane, opened)) = self.candidate_pane(&project) else {
             return Err(Task::none());
         };
@@ -119,7 +136,8 @@ impl Cagents {
                 return Err(opened);
             }
         };
-        self.candidate_page = Some(Page {
+        self.candidate_pages.retain(|page| page.pane != pane);
+        self.candidate_pages.push(Page {
             pane,
             number: match &next.subject {
                 Subject::PullRequest { number, .. } => Some(*number),
@@ -161,16 +179,38 @@ impl Cagents {
     /// The pane that is the list's page, while both are open and the list is
     /// what turned it to what it is on.
     pub(super) fn list_page(&self) -> Option<CardId> {
-        let page = self.candidate_page.as_ref()?;
+        self.page_on_screen().map(|(page, _)| page.pane)
+    }
+
+    /// Whether the list opened `card`, which stays about this computer's
+    /// pull requests after the person takes it for something else.
+    pub(super) fn opened_as_a_page(&self, card: CardId) -> bool {
+        self.candidate_pages.iter().any(|page| page.pane == card)
+    }
+
+    /// Where a pane opened from the list goes after: its page, when the two
+    /// are side by side, so that the page stays in view beside the list.
+    pub(super) fn page_directly_after(&self, list: CardId) -> Option<CardId> {
+        let page = self.list_page()?;
+        let mut order = self.workspace.order();
+        (order.find(|card| *card == list).is_some()
+            && self.utility_card(&CardKind::Work) == Some(list)
+            && order.next() == Some(page))
+        .then_some(page)
+    }
+
+    fn page_on_screen(&self) -> Option<(&Page, &PullRequestPane)> {
         self.utility_card(&CardKind::Work)?;
-        let pane = self.page_pane(page.pane)?;
-        page.holds(pane).then_some(page.pane)
+        // The one turned last, where the person has handed another back.
+        self.candidate_pages.iter().rev().find_map(|page| {
+            let pane = self.page_pane(page.pane)?;
+            page.holds(pane).then_some((page, pane))
+        })
     }
 
     fn shown_page(&self) -> Option<(CardId, &Shown)> {
-        let page = self.candidate_page.as_ref()?;
+        let (page, pane) = self.page_on_screen()?;
         let shown = page.shown.as_ref()?;
-        let pane = self.page_pane(self.list_page()?)?;
         let shows = match &shown.subject {
             Subject::PullRequest { source, number } => {
                 pane.repository == source.worktree && pane.review.answers_for(*number)
@@ -183,21 +223,27 @@ impl Cagents {
     /// The page, where the workspace has given its slot to something else:
     /// it is still open, only not on screen.
     fn page_without_a_slot(&self) -> Option<CardId> {
-        let page = self.candidate_page.as_ref()?;
-        let open = self
-            .card_state(page.pane)
-            .is_some_and(|state| state.existence.is_open());
-        match self.cards.get(&page.pane) {
-            Some(CardRuntime::PullRequests(pane))
-                if self.slots_shown()
-                    && open
-                    && self.workspace.card(page.pane).is_none()
-                    && page.holds(pane) =>
-            {
-                Some(page.pane)
-            }
-            _ => None,
+        if !self.slots_shown() {
+            return None;
         }
+        let page = self.candidate_pages.iter().rev().find(|page| {
+            self.is_open_page(page)
+                && self.workspace.card(page.pane).is_none()
+                && matches!(self.cards.get(&page.pane), Some(CardRuntime::PullRequests(pane))
+                    if page.holds(pane))
+        })?;
+        Some(page.pane)
+    }
+
+    fn is_open_page(&self, page: &Page) -> bool {
+        self.card_state(page.pane)
+            .is_some_and(|state| state.existence.is_open())
+    }
+
+    fn forget_closed_pages(&mut self) {
+        let mut pages = std::mem::take(&mut self.candidate_pages);
+        pages.retain(|page| self.is_open_page(page));
+        self.candidate_pages = pages;
     }
 
     /// The pull request pane `card` is, while the strip on screen holds it.
@@ -276,8 +322,8 @@ impl Cagents {
             .or_else(|| at().next())
     }
 
-    /// The page's pane: the one it had, or else a new one directly after the
-    /// list. None where the workspace has no slot left for it, which the
+    /// The page's pane: the one this strip has, or else a new one directly
+    /// after the list. None where the workspace has no slot left for it, which the
     /// window has said.
     fn candidate_pane(&mut self, repository: &Path) -> Option<(CardId, Task<Message>)> {
         if let Some(pane) = self.list_page() {
@@ -292,6 +338,11 @@ impl Cagents {
             return Some((pane, self.open_slot_after(pane, list)));
         }
         let (pane, opened) = self.add_pull_requests_card_beside(repository.to_path_buf(), list);
+        self.candidate_pages.push(Page {
+            pane,
+            number: None,
+            shown: None,
+        });
         let room = self.make_room_beside(list, pane);
         Some((pane, Task::batch([opened, room])))
     }

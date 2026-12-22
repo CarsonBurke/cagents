@@ -73,8 +73,9 @@ impl Cagents {
     }
 
     /// The project pull request pane `card` is about. Two computers can have
-    /// one at the same path: the list's page is about this one's, which the
-    /// list is of, and another pane about the one its channel is on.
+    /// one at the same path: a pane the list of work opened is about this
+    /// one's, which the list is of, and another about the one its channel is
+    /// on.
     pub(super) fn pull_request_project(&self, card: CardId) -> Option<ProjectId> {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
@@ -86,7 +87,7 @@ impl Cagents {
                 .filter(|project| project.repository == pane.repository)
                 .map(|project| project.id)
         };
-        let device = (self.list_page() != Some(card))
+        let device = (!self.opened_as_a_page(card))
             .then(|| self.card_elsewhere_device(card))
             .flatten();
         at().find(|project| self.project_elsewhere_device(*project) == device)

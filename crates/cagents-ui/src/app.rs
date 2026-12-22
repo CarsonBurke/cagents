@@ -559,7 +559,7 @@ pub struct Cagents {
     worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
     /// What the page beside the list of work was last turned to.
-    candidate_page: Option<candidate_page::Page>,
+    candidate_pages: Vec<candidate_page::Page>,
     agents_ui: crate::agents_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
@@ -1626,9 +1626,10 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
-            candidate_page: window_view
+            candidate_pages: window_view
                 .as_ref()
-                .and_then(|view| view.candidate_page.clone()),
+                .map(|view| view.candidate_pages.clone())
+                .unwrap_or_default(),
             agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
