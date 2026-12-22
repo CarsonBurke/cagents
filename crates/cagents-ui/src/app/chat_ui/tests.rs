@@ -27887,6 +27887,7 @@ fn a_draft_regains_the_remembered_model_when_its_account_lists_it() {
         assert_eq!(chat_runtime(&app, card).snapshot.selected_model, None);
         drop(app.remember_chat_model(provider, Some("old".into()), None));
         drop(app.update(read(system.id(), list(&["old", "new"]))));
+        app.refresh_chat_drafts();
         assert_eq!(
             chat_runtime(&app, card).snapshot.selected_model,
             None,

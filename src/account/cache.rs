@@ -265,8 +265,11 @@ impl CatalogObservation {
             incoming.merge_reasoning(self, now);
         }
         incoming.catalog.inherit_defaults(self);
+        // Muse's list keeps its file's age, so reading it again finds the
+        // same one, which isn't worth saving.
+        let changed = *self != incoming;
         *self = incoming;
-        true
+        changed
     }
 
     /// Merge newer reasoning reports into the chosen model list. A window
@@ -498,7 +501,7 @@ impl Document {
         catalog: CatalogObservation,
         now: u64,
     ) -> bool {
-        let account = CatalogObservation::record_account(
+        let mut account = CatalogObservation::record_account(
             &mut self.account_catalogs,
             key.to_owned(),
             provider,
@@ -507,11 +510,16 @@ impl Document {
             now,
         );
         // A probe that lost to a newer one says nothing about that one's CLI.
-        if account {
-            match program {
+        // One that found the same list again does.
+        let stands = self.account_catalogs.get(key).is_some_and(|listed| {
+            listed.probed == catalog.probed && listed.observed_at == catalog.observed_at
+        });
+        if stands {
+            let previous = match program {
                 Some(program) => self.programs.insert(key.to_owned(), program.to_owned()),
                 None => self.programs.remove(key),
             };
+            account |= previous.as_deref() != program;
         }
         self.record_catalog(provider, catalog, now) || account
     }
@@ -2675,6 +2683,26 @@ mod tests {
             now
         ));
         assert_eq!(lists[&Provider::Claude].models[0].id, "probed");
+    }
+
+    /// Muse's list is as old as its file, so reading the file again finds
+    /// the same list, by a CLI that may have been replaced since.
+    #[test]
+    fn reading_the_same_list_again_changes_only_the_cli_it_came_from() {
+        let mut document = Document::default();
+        let mut read = |program: &str| {
+            document.record_probed_catalog(
+                "muse:/a",
+                Provider::Muse,
+                Some(program),
+                catalog(10, "spark").into(),
+                100,
+            )
+        };
+        assert!(read("cli-1"));
+        assert!(!read("cli-1"));
+        assert!(read("cli-2"));
+        assert!(!read("cli-2"));
     }
 
     #[test]
