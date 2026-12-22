@@ -76,12 +76,19 @@ pub enum Message {
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
     },
-    /// A discard finished, and `undo` names what it kept.
+    /// A discard finished, and `undo` names what it kept, or how to find that
+    /// when its answer was lost.
     SourceControlDiscarded {
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
         report: Option<sidebar::MutationReport>,
-        undo: Option<crate::repository::SavedDiscard>,
+        undo: Result<Option<crate::repository::SavedDiscard>, source_control_binding::LostDiscard>,
+    },
+    /// What the worktree still keeps, to look for the `lost` discards in.
+    LostDiscardsRead {
+        key: ActiveWorktreeKey,
+        lost: Vec<source_control_binding::LostDiscard>,
+        result: Result<Vec<crate::repository::SavedDiscard>, String>,
     },
     /// Undoing the discard `recovery` names finished.
     SourceControlDiscardUndone {

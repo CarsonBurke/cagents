@@ -2705,6 +2705,12 @@ impl MutationKind {
 }
 
 impl MutationKind {
+    /// Whether it replaces files in the worktree, which must not be edited
+    /// meanwhile and are read again afterwards.
+    pub fn rewrites_files(self) -> bool {
+        matches!(self, Self::Discard | Self::RestoreDiscarded)
+    }
+
     /// Whether it runs the repository's hooks or waits on a remote, so that
     /// it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {

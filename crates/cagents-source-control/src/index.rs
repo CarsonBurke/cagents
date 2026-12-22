@@ -18,7 +18,7 @@ use cagents::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     path::Path,
 };
@@ -1039,6 +1039,12 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 saved.push(position);
                 continue;
             }
+            if path.as_path().file_name() == Some(OsStr::new(ATTRIBUTES)) {
+                // Git may write every other file differently than expected.
+                return Err(format!(
+                    "{path} changed while the files were being discarded; try again"
+                ));
+            }
             if let Some((_, batch)) = recovery {
                 batch
                     .forget(position)
@@ -1165,7 +1171,9 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         let Some((store, batch, paths)) = selected else {
             return Ok(Discarded::nothing_saved(MutationOutcome::NotApplied {
                 failure: MutationFailure::Rejected {
-                    reason: "the copies this discard saved are no longer kept".into(),
+                    reason: "nothing is left to put back: the files were already restored, or \
+                             their saved copies have been cleared"
+                        .into(),
                 },
             }));
         };

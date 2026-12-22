@@ -906,7 +906,8 @@ impl Application for Editor {
                     if (self.modal_open()
                         || self
                             .tab(id)
-                            .is_some_and(|tab| tab.mutation == Some(MutationKind::Discard)))
+                            .and_then(|tab| tab.mutation)
+                            .is_some_and(MutationKind::rewrites_files))
                         && !repository_action_allowed_while_modal(&action)
                     {
                         return Task::none();

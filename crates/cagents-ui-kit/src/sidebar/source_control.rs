@@ -788,6 +788,7 @@ impl MutationOperation {
             Self::MarkResolved => "Marking files resolved",
             Self::Unstage => "Unstaging",
             Self::Discard => "Discard",
+            Self::RestoreDiscarded => "Undo",
             Self::Commit => "Commit",
             Self::Push => "Push",
             Self::Abort(_) => "Abort",

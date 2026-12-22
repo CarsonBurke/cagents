@@ -1,6 +1,7 @@
 //! Source-control panel binding, snapshot loading, and repository-panel routing for [`Cagents`].
 
 use super::*;
+use crate::repository::SavedDiscard;
 use cosmic::app::Task;
 
 /// How long a commit or push runs before the panel says so in words. Most
@@ -944,6 +945,24 @@ impl Cagents {
         })
     }
 
+    /// Looks for what the lost discards of `key` saved, now that a read of the
+    /// worktree has come through to say it can be asked.
+    pub(super) fn find_lost_discards(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
+        let Some(lost) = self.lost_discards.remove(key) else {
+            return Task::none();
+        };
+        let key = key.clone();
+        cosmic::task::future(async move {
+            let result = ask_repository(
+                saved_discards(&key.canonical_path),
+                CancellationToken::default(),
+            )
+            .await
+            .and_then(RepositoryReply::into_saved_discards);
+            Message::LostDiscardsRead { key, lost, result }
+        })
+    }
+
     pub(super) fn undo_discard_task(
         &self,
         key: ActiveWorktreeKey,
@@ -1050,6 +1069,12 @@ async fn ask_repository(
     .unwrap_or_else(|error| Err(format!("Git worker failed: {error}")))
 }
 
+fn saved_discards(worktree: &Path) -> RepositoryRequest {
+    RepositoryRequest::SavedDiscards {
+        worktree: worktree.to_path_buf(),
+    }
+}
+
 /// Discards what `request` names by asking `ask`, and says what can be put
 /// back. The answer may be lost after the files are gone, so what is saved is
 /// read first: only what was not there before is this discard's.
@@ -1058,51 +1083,70 @@ async fn discard_undoably<Answer>(
     ask: impl Fn(RepositoryRequest) -> Answer,
 ) -> (
     Result<crate::repository::MutationOutcome, String>,
-    Option<crate::repository::SavedDiscard>,
+    Result<Option<SavedDiscard>, LostDiscard>,
 )
 where
     Answer: Future<Output = Result<RepositoryReply, String>>,
 {
-    let saved = async || {
-        ask(RepositoryRequest::SavedDiscards {
-            worktree: request.worktree.clone(),
-        })
+    let before = match ask(saved_discards(&request.worktree))
         .await
         .and_then(RepositoryReply::into_saved_discards)
-    };
-    let before = match saved().await {
+    {
         Ok(saved) => Some(saved),
         // The dialog promised an undo it cannot give.
         Err(error) if crate::repository::predates_request(&error) => {
-            return (Err(UPDATE_TO_DISCARD.to_owned()), None);
+            return (Err(UPDATE_TO_DISCARD.to_owned()), Ok(None));
         }
         // Then nothing saved later can be told from what already was.
         Err(_) => None,
-    };
-    let answered = ask(RepositoryRequest::DiscardUndoably(request.clone()))
-        .await
-        .and_then(RepositoryReply::into_discarded);
-    let error = match answered {
-        Ok(discarded) => {
-            let undo = discarded.saved();
-            return (Ok(discarded.outcome), undo);
-        }
-        Err(error) => error,
-    };
-    let Some(before) = before else {
-        return (Err(error), None);
     };
     let selected = request
         .tracked
         .iter()
         .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
         .chain(&request.untracked)
-        .collect::<HashSet<_>>();
-    let undo = saved().await.unwrap_or_default().into_iter().find(|saved| {
-        before.iter().all(|known| known.recovery != saved.recovery)
-            && saved.paths.iter().all(|path| selected.contains(path))
-    });
-    (Err(error), undo)
+        .cloned()
+        .collect();
+    match ask(RepositoryRequest::DiscardUndoably(request))
+        .await
+        .and_then(RepositoryReply::into_discarded)
+    {
+        Ok(discarded) => {
+            let undo = discarded.saved();
+            (Ok(discarded.outcome), Ok(undo))
+        }
+        Err(error) => {
+            let lost = before.map(|before| LostDiscard {
+                before: before.into_iter().map(|saved| saved.recovery).collect(),
+                selected,
+            });
+            (Err(error), lost.map_or(Ok(None), Err))
+        }
+    }
+}
+
+/// A discard whose answer never came: it may have run, and what it saved can
+/// be found once the worktree answers again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostDiscard {
+    /// The discards already saved when it was asked for.
+    before: HashSet<String>,
+    selected: HashSet<RepoPath>,
+}
+
+impl LostDiscard {
+    /// Which of `saved`, latest first, it is. An older one can appear in the
+    /// list only when a newer one leaves it, and after those known before.
+    pub(super) fn find(&self, saved: &[SavedDiscard]) -> Option<SavedDiscard> {
+        let known = |saved: &SavedDiscard| self.before.contains(&saved.recovery);
+        let newer = saved.iter().rposition(known).unwrap_or(saved.len());
+        saved[..newer]
+            .iter()
+            .find(|saved| {
+                !known(saved) && saved.paths.iter().all(|path| self.selected.contains(path))
+            })
+            .cloned()
+    }
 }
 
 const UPDATE_TO_DISCARD: &str =

@@ -3152,8 +3152,14 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
+                let answered = result.is_ok();
                 let loaded = handled!(self.source_control_loaded(key, request, result));
-                Task::batch([loaded, self.review_read_changes(&read)])
+                let found = if answered {
+                    self.find_lost_discards(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3161,8 +3167,14 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
+                let answered = result.is_ok();
                 let loaded = handled!(self.secondary_source_control_loaded(key, request, result));
-                Task::batch([loaded, self.review_read_changes(&read)])
+                let found = if answered {
+                    self.find_lost_discards(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -3192,10 +3204,28 @@ impl Cagents {
                 report,
                 undo,
             } => {
-                if let Some(undo) = undo {
-                    self.sidebar_state.offer_discard_undo(&key, undo);
+                match undo {
+                    Ok(Some(undo)) => self.sidebar_state.offer_discard_undo(&key, undo),
+                    Ok(None) => {}
+                    Err(lost) => self
+                        .lost_discards
+                        .entry(key.clone())
+                        .or_default()
+                        .push(lost),
                 }
                 handled!(self.index_mutation_settled(key, operation, report, false))
+            }
+            Message::LostDiscardsRead { key, lost, result } => {
+                match result {
+                    Ok(saved) => {
+                        for undo in lost.iter().filter_map(|lost| lost.find(&saved)) {
+                            self.sidebar_state.offer_discard_undo(&key, undo);
+                        }
+                    }
+                    // The next read of the worktree asks again.
+                    Err(_) => self.lost_discards.entry(key).or_default().extend(lost),
+                }
+                Task::none()
             }
             Message::SourceControlDiscardUndone {
                 key,

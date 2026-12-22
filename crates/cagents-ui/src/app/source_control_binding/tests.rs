@@ -2,6 +2,66 @@ use super::*;
 use crate::repository::{DiscardRequest, Discarded, MutationOutcome, SavedDiscard};
 use std::cell::RefCell;
 
+/// The connection that lost the answer is often still down just afterwards.
+#[test]
+fn a_lost_discard_is_looked_for_until_the_worktree_answers() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    app.active_workspace = Some(key.canonical_path.clone());
+    let operation = app
+        .begin_mutation(&key, MutationKind::Discard, None)
+        .unwrap();
+    let lost = LostDiscard {
+        before: HashSet::new(),
+        selected: [path("a.rs")].into(),
+    };
+    drop(app.update(Message::SourceControlDiscarded {
+        key: key.clone(),
+        operation,
+        report: None,
+        undo: Err(lost.clone()),
+    }));
+    let waits = |app: &Cagents| app.lost_discards.contains_key(&key);
+    let read = |app: &mut Cagents, result| {
+        drop(app.update(Message::SourceControlLoaded {
+            key: key.clone(),
+            request: app.refresh_ui.source_generation,
+            result,
+        }));
+    };
+    let answers = || {
+        Ok(source_control_ui::source_control_read(
+            key.clone(),
+            None,
+            sidebar::test_support::snapshot(),
+            None,
+            FileTree::Deferred,
+        ))
+    };
+    read(&mut app, Err("the device is unreachable".into()));
+    assert!(waits(&app));
+    read(&mut app, answers());
+    assert!(!waits(&app), "it was asked for");
+
+    let found = |app: &mut Cagents, result| {
+        drop(app.update(Message::LostDiscardsRead {
+            key: key.clone(),
+            lost: vec![lost.clone()],
+            result,
+        }));
+    };
+    found(&mut app, Err("the connection closed again".into()));
+    assert!(waits(&app));
+    assert!(app.sidebar_state.discard_undo(&key).is_none());
+    read(&mut app, answers());
+    let kept = saved("1", &["a.rs"]);
+    found(&mut app, Ok(vec![kept.clone()]));
+    assert_eq!(app.sidebar_state.discard_undo(&key), Some(&kept));
+    assert!(!waits(&app));
+}
+
 fn path(name: &str) -> RepoPath {
     RepoPath::parse(name).unwrap()
 }
@@ -17,7 +77,11 @@ fn saved(recovery: &str, names: &[&str]) -> SavedDiscard {
 /// what came of it with how many requests were sent.
 fn discard(
     answers: Vec<Result<RepositoryReply, String>>,
-) -> (Result<MutationOutcome, String>, Option<SavedDiscard>, usize) {
+) -> (
+    Result<MutationOutcome, String>,
+    Result<Option<SavedDiscard>, LostDiscard>,
+    usize,
+) {
     let answers = RefCell::new(answers.into_iter());
     let asked = RefCell::new(Vec::new());
     let request = DiscardRequest {
@@ -37,13 +101,11 @@ fn discard(
             std::future::ready(answers.borrow_mut().next().expect("another request"))
         }));
     let asked = asked.into_inner();
-    let list = RepositoryRequest::SavedDiscards {
-        worktree: "/project".into(),
-    };
     let expected = [
-        list.clone(),
+        RepositoryRequest::SavedDiscards {
+            worktree: "/project".into(),
+        },
         RepositoryRequest::DiscardUndoably(request),
-        list,
     ];
     assert_eq!(asked, expected[..asked.len()]);
     (outcome, undo, asked.len())
@@ -58,7 +120,7 @@ fn an_older_device_is_not_asked_to_discard() {
     let refusal = format!("{}: unknown variant", crate::repository::UNREADABLE_REQUEST);
     let (outcome, undo, asked) = discard(vec![Err(refusal)]);
     assert_eq!(outcome, Err(UPDATE_TO_DISCARD.to_owned()));
-    assert_eq!(undo, None);
+    assert_eq!(undo, Ok(None));
     assert_eq!(asked, 1);
 }
 
@@ -75,7 +137,7 @@ fn a_finished_discard_offers_what_it_saved() {
         })),
     ]);
     assert_eq!(outcome, Ok(applied));
-    assert_eq!(undo, Some(saved("2", &["a.rs"])));
+    assert_eq!(undo, Ok(Some(saved("2", &["a.rs"]))));
     assert_eq!(asked, 2);
 }
 
@@ -84,25 +146,25 @@ fn a_finished_discard_offers_what_it_saved() {
 fn a_lost_answer_offers_only_what_that_discard_saved() {
     let lost = || Err("the connection closed".to_owned());
     let earlier = saved("1", &["a.rs"]);
-    let run = |after: Result<RepositoryReply, String>| {
-        let (outcome, undo, _) = discard(vec![listed(&[earlier.clone()]), lost(), after]);
-        assert_eq!(outcome, Err("the connection closed".to_owned()));
-        undo
-    };
+    let (outcome, undo, _) = discard(vec![listed(&[earlier.clone()]), lost()]);
+    assert_eq!(outcome, Err("the connection closed".to_owned()));
+    let discard_lost = undo.unwrap_err();
     // It never ran.
-    assert_eq!(run(listed(&[earlier.clone()])), None);
+    assert_eq!(discard_lost.find(&[earlier.clone()]), None);
     let this = saved("2", &["a.rs", "new.rs"]);
-    assert_eq!(
-        run(listed(&[this.clone(), earlier.clone()])),
-        Some(this.clone())
-    );
+    let find = |saved: &[&SavedDiscard]| {
+        discard_lost.find(&saved.iter().copied().cloned().collect::<Vec<_>>())
+    };
+    assert_eq!(find(&[&this, &earlier]), Some(this.clone()));
     // Another window's, of other files.
     let other = saved("3", &["a.rs", "elsewhere.rs"]);
-    assert_eq!(run(listed(&[other, this.clone()])), Some(this.clone()));
-    assert_eq!(run(lost()), None);
+    assert_eq!(find(&[&other, &this]), Some(this.clone()));
+    // A full list left this one out before.
+    let oldest = saved("0", &["a.rs"]);
+    assert_eq!(find(&[&earlier, &oldest]), None);
 
     // Without knowing what was there before, none can be told to be this one's.
     let (_, undo, asked) = discard(vec![lost(), lost()]);
-    assert_eq!(undo, None);
+    assert_eq!(undo, Ok(None));
     assert_eq!(asked, 2);
 }

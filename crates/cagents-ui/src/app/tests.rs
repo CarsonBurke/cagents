@@ -14576,6 +14576,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),
         source_control_mutations: HashMap::new(),
+        lost_discards: HashMap::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),
@@ -18520,10 +18521,10 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         key: key.clone(),
         operation: op,
         report: None,
-        undo: Some(crate::repository::SavedDiscard {
+        undo: Ok(Some(crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
-        }),
+        })),
     }));
     assert!(app.sidebar_state.discard_undo(&key).is_some());
     for (outcome, offered) in [

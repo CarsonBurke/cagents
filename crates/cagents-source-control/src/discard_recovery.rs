@@ -13,11 +13,14 @@ use cagents::{
 use std::{
     collections::{BTreeSet, HashMap},
     ffi::{CString, OsStr, OsString},
-    fs::{File, Metadata},
+    fs::{File, Metadata, Permissions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::MetadataExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
     },
     path::Path,
     sync::Arc,
@@ -34,6 +37,8 @@ const PENDING: &str = "pending";
 const LEFT: &str = "left-by-git";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
+/// Prefixes the file an undo took away from a slot's path to make room.
+const ASIDE: &str = "replaced-";
 /// What a batch holds besides one entry for each path.
 const RECORDS: usize = 3;
 /// More copies than this are flushed together rather than one by one.
@@ -100,6 +105,13 @@ impl Store {
                 Err(error) => return Err(io::Error::other(error)),
             }
         };
+        if create && directory.metadata()?.mode() & 0o7777 == 0o2700 {
+            // A new folder takes the setgid bit from its parent, as in a
+            // repository shared by a group.
+            directory
+                .retained_directory()?
+                .set_permissions(Permissions::from_mode(0o700))?;
+        }
         fs_safety::verify_recovery_directory_private(&directory, &directory.metadata()?)?;
         fs_safety::DirectoryNamespace::acquire(&directory)?;
         let lock = fs_safety::open_or_create_within(&directory, OsStr::new("lock"), 0o600)
@@ -427,6 +439,13 @@ impl Batch {
     /// for Git to replace.
     pub(super) fn save(&mut self, position: usize, entry: &TrackedEntry) -> io::Result<()> {
         let slot = position.to_string();
+        if let TrackedEntry::File { parent, .. } = entry
+            && parent.metadata()?.dev() != self.directory.metadata()?.dev()
+        {
+            return Err(io::Error::other(
+                "its folder is on another filesystem, where undo could not put it back",
+            ));
+        }
         match entry {
             TrackedEntry::Absent => {
                 self.remaining.reserve(0)?;
@@ -694,6 +713,9 @@ fn changed_while_saving() -> io::Error {
 /// The [`fingerprint`] of a directory, which says nothing of what is in it.
 pub(super) const NOT_A_FILE: &str = "other";
 
+/// The [`fingerprint`] of a path with nothing there.
+const ABSENT: &str = "absent";
+
 /// The entry that says a tracked path had no file when it was discarded.
 fn absence(slot: &OsStr) -> OsString {
     let mut name = OsString::from("absent-");
@@ -706,7 +728,7 @@ fn absence(slot: &OsStr) -> OsString {
 pub(super) fn fingerprint(root: &Root, path: &Path) -> io::Result<String> {
     let metadata = match fs_safety::metadata_beneath(root, path) {
         Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => return Ok("absent".into()),
+        Err(error) if error.is_not_found() => return Ok(ABSENT.into()),
         Err(error) => return Err(io::Error::other(error)),
     };
     if metadata.is_symlink() {
@@ -742,10 +764,26 @@ pub(super) fn prune_empty_parents(checkout: &Root, path: &RepoPath) {
     }
 }
 
+/// Deletes a batch, unless it holds the only copy of a write that an undo set
+/// aside and could not return. See [`return_newer`].
 fn remove_batch(store: &Root, batch: &Root) -> io::Result<()> {
-    for name in fs_safety::directory_entries_beneath(batch, Path::new(""), MAX_FILES + RECORDS)
-        .map_err(io::Error::other)?
-    {
+    let names = fs_safety::directory_entries_beneath(batch, Path::new(""), MAX_FILES + RECORDS)
+        .map_err(io::Error::other)?;
+    let slot = |name: &OsString| {
+        let slot = name.as_bytes().strip_prefix(ASIDE.as_bytes())?;
+        Some(OsStr::from_bytes(slot).to_owned())
+    };
+    if names.iter().any(|name| slot(name).is_some()) {
+        let left = left_by_git(batch)?;
+        for name in &names {
+            if let Some(slot) = slot(name)
+                && left.get(&slot) != Some(&fingerprint(batch, Path::new(name))?)
+            {
+                return Err(newer_kept(batch, name));
+            }
+        }
+    }
+    for name in names {
         fs_safety::unlink_within(batch, &name).map_err(io::Error::other)?;
     }
     let name = batch
@@ -771,15 +809,9 @@ pub(super) fn restore_path(
     let Some(left) = left else {
         return return_file(batch, slot, checkout, path);
     };
-    let changed = || io::Error::other("the file changed after it was discarded");
-    let mut aside = OsString::from("replaced-");
+    let mut aside = OsString::from(ASIDE);
     aside.push(slot);
-    // Git still has what it wrote, so a leftover costs only space.
-    let drop_replaced = || {
-        if fingerprint(batch, Path::new(&aside)).is_ok_and(|held| held == left) {
-            let _ = fs_safety::unlink_within(batch, &aside);
-        }
-    };
+    return_newer(batch, &aside, left, checkout, path)?;
     let current = fingerprint(checkout, path.as_path())?;
     if current == fingerprint(batch, Path::new(slot))? {
         // The discard was interrupted before Git got here, or someone has put
@@ -790,62 +822,125 @@ pub(super) fn restore_path(
                 _ => {}
             }
         }
-        drop_replaced();
-        return Ok(());
-    }
-    // With nothing at the path there is nothing to lose there: the discard or
-    // an earlier undo was interrupted, or the file has been deleted since.
-    if current == "absent" {
+    } else if current == ABSENT {
+        // With nothing at the path there is nothing to lose there: the discard
+        // or an earlier undo was interrupted, or the file has been deleted
+        // since.
         return_file(batch, slot, checkout, path)?;
-        drop_replaced();
-        return Ok(());
-    }
-    if current != left {
+    } else if current == left {
+        replace(batch, slot, &aside, left, checkout, path)?;
+    } else {
         return Err(changed());
     }
-    // Take Git's file away first and look at it again, so that a write
-    // between the check and the replacement is noticed rather than lost.
-    let (parent, name) =
-        fs_safety::open_parent_beneath(checkout, path.as_path()).map_err(io::Error::other)?;
-    fs_safety::rename_new_between(&parent, &name, batch, &aside).map_err(io::Error::other)?;
-    let put_back =
-        |error: io::Error| match fs_safety::rename_new_between(batch, &aside, &parent, &name) {
-            Ok(()) => error,
-            Err(rollback) => io::Error::other(format!(
-                "{error}; the file that was there remains in {}: {rollback}",
-                batch.path().join(&aside).display()
-            )),
-        };
-    match fingerprint(batch, Path::new(&aside)) {
-        Ok(current) if current == left => {}
-        Ok(_) => return Err(put_back(changed())),
-        Err(error) => return Err(put_back(error)),
-    }
-    match fs_safety::metadata_beneath(batch, Path::new(slot)) {
-        Ok(_) => return_file(batch, slot, checkout, path).map_err(put_back)?,
-        // The file had been deleted, so taking Git's away is the undo.
-        Err(error) if error.is_not_found() => {
-            prune_empty_parents(checkout, path);
-            fs_safety::unlink_within(batch, &absence(slot)).map_err(io::Error::other)?;
-        }
-        Err(error) => return Err(put_back(io::Error::other(error))),
-    }
-    drop_replaced();
     Ok(())
 }
 
+/// Replaces what Git left at `path`, which has just been seen there, with the
+/// saved copy. The file is taken away first and looked at again, so that a
+/// write in between is noticed rather than lost.
+fn replace(
+    batch: &Root,
+    slot: &OsStr,
+    aside: &OsStr,
+    left: &str,
+    checkout: &Root,
+    path: &RepoPath,
+) -> io::Result<()> {
+    let (parent, name) =
+        fs_safety::open_parent_beneath(checkout, path.as_path()).map_err(io::Error::other)?;
+    fs_safety::rename_new_between(&parent, &name, batch, aside).map_err(io::Error::other)?;
+    let put_back = || fs_safety::rename_new_between(batch, aside, &parent, &name);
+    let taken = fingerprint(batch, Path::new(aside));
+    if !taken.as_ref().is_ok_and(|taken| taken == left) {
+        return Err(match put_back() {
+            Ok(()) => taken.err().unwrap_or_else(changed),
+            Err(_) => newer_kept(batch, aside),
+        });
+    }
+    let restored = match fs_safety::metadata_beneath(batch, Path::new(slot)) {
+        Ok(_) => return_file(batch, slot, checkout, path),
+        // The file had been deleted, so taking Git's away is the undo.
+        Err(error) if error.is_not_found() => {
+            prune_empty_parents(checkout, path);
+            fs_safety::unlink_within(batch, &absence(slot)).map_err(io::Error::other)
+        }
+        Err(error) => Err(io::Error::other(error)),
+    };
+    if let Err(error) = restored {
+        // Something else may stand at the path by now. Git has this file
+        // anyway.
+        let _ = put_back();
+        return Err(error);
+    }
+    drop_gits(batch, aside, left)
+}
+
+/// Deletes the file set aside while it is still what Git wrote, and has.
+fn drop_gits(batch: &Root, aside: &OsStr, left: &str) -> io::Result<()> {
+    if fingerprint(batch, Path::new(aside))? == left {
+        fs_safety::unlink_within(batch, aside).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// Returns a file an earlier undo took away that turned out not to be Git's,
+/// when something stood in its place by then or the undo was cut short. The
+/// saved copy waits for that, so a batch with nothing left to restore holds
+/// nobody's newer work.
+fn return_newer(
+    batch: &Root,
+    aside: &OsStr,
+    left: &str,
+    checkout: &Root,
+    path: &RepoPath,
+) -> io::Result<()> {
+    drop_gits(batch, aside, left)?;
+    if fingerprint(batch, Path::new(aside))? == ABSENT {
+        return Ok(());
+    }
+    move_into_place(batch, aside, checkout, path).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            newer_kept(batch, aside)
+        } else {
+            error
+        }
+    })
+}
+
+fn changed() -> io::Error {
+    io::Error::other("the file changed after it was discarded; move or rename it, then undo again")
+}
+
+fn newer_kept(batch: &Root, aside: &OsStr) -> io::Error {
+    io::Error::other(format!(
+        "a newer version of the file is kept in {}; move or rename what is in its place, then \
+         undo again",
+        batch.path().join(aside).display()
+    ))
+}
+
 fn return_file(batch: &Root, slot: &OsStr, checkout: &Root, path: &RepoPath) -> io::Result<()> {
+    touch(batch, slot);
+    move_into_place(batch, slot, checkout, path)
+}
+
+/// Moves a file of the batch to `path`, never over anything there.
+fn move_into_place(
+    batch: &Root,
+    entry: &OsStr,
+    checkout: &Root,
+    path: &RepoPath,
+) -> io::Result<()> {
     let destination = path.as_path();
     let relative_parent = destination.parent().expect("validated repository path");
     let parent = fs_safety::create_directories_beneath(checkout, relative_parent, 0o777)
         .map_err(io::Error::other)?;
     let name = destination.file_name().expect("validated repository path");
-    touch(batch, slot);
-    fs_safety::rename_new_between(batch, slot, &parent, name).map_err(|error| {
+    fs_safety::rename_new_between(batch, entry, &parent, name).map_err(|error| {
         if error.is_already_exists() {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "a file already exists at the original path",
+                "a file already exists at the original path; move or rename it, then undo again",
             )
         } else {
             io::Error::other(error)
@@ -1215,5 +1310,147 @@ mod tests {
         restore_path(&batch, OsStr::new("0"), Some(&left), &checkout, &path).unwrap();
         assert_eq!(fs::read(checkout.path().join("file")).unwrap(), b"work");
         assert!(!batch.path().join("replaced-0").exists());
+
+        // Git's file can also have been put back in the meantime.
+        for file in [
+            checkout.path().join("file"),
+            batch.path().join("replaced-0"),
+        ] {
+            fs::write(file, "committed").unwrap();
+        }
+        fs::write(batch.path().join("0"), "work").unwrap();
+        restore_path(&batch, OsStr::new("0"), Some(&left), &checkout, &path).unwrap();
+        assert_eq!(fs::read(checkout.path().join("file")).unwrap(), b"work");
+    }
+
+    /// A tracked `file` whose discard saved "work" and left "committed", and
+    /// the batch that holds it.
+    struct Interrupted {
+        fixture: tempfile::TempDir,
+        checkout: Root,
+        batch: Root,
+        left: String,
+        path: RepoPath,
+    }
+
+    impl Interrupted {
+        fn new() -> Self {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = |name: &str| {
+                let path = fixture.path().join(name);
+                fs::create_dir(&path).unwrap();
+                Root::open(&path).unwrap()
+            };
+            let (checkout, batch) = (root("checkout"), root("discard-1"));
+            fs::write(checkout.path().join("file"), "committed").unwrap();
+            let left = fingerprint(&checkout, Path::new("file")).unwrap();
+            fs::write(batch.path().join("0"), "work").unwrap();
+            fs::write(batch.path().join(LEFT), format!("0 {left}\n")).unwrap();
+            Self {
+                checkout,
+                batch,
+                left,
+                path: RepoPath::parse("file").unwrap(),
+                fixture,
+            }
+        }
+
+        fn undo(&self) -> io::Result<()> {
+            restore_path(
+                &self.batch,
+                OsStr::new("0"),
+                Some(&self.left),
+                &self.checkout,
+                &self.path,
+            )
+        }
+
+        fn remove(&self) -> io::Result<()> {
+            remove_batch(&Root::open(self.fixture.path()).unwrap(), &self.batch)
+        }
+
+        fn file(&self) -> std::path::PathBuf {
+            self.checkout.path().join("file")
+        }
+
+        fn aside(&self) -> std::path::PathBuf {
+            self.batch.path().join("replaced-0")
+        }
+    }
+
+    /// Someone can write to the file after undo has looked at it.
+    #[test]
+    fn undo_returns_a_newer_file_it_took_for_gits() {
+        let undo = Interrupted::new();
+        fs::write(undo.file(), "newer").unwrap();
+        let error = replace(
+            &undo.batch,
+            OsStr::new("0"),
+            OsStr::new("replaced-0"),
+            &undo.left,
+            &undo.checkout,
+            &undo.path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("move or rename it"), "{error}");
+        assert_eq!(fs::read(undo.file()).unwrap(), b"newer");
+        assert_eq!(fs::read(undo.batch.path().join("0")).unwrap(), b"work");
+        assert!(!undo.aside().exists());
+    }
+
+    /// An undo that could not return a newer file, or was cut short before it
+    /// did, leaves the only copy in the batch.
+    #[test]
+    fn a_newer_file_set_aside_goes_back_before_the_saved_copy() {
+        let undo = Interrupted::new();
+        fs::write(undo.aside(), "newer").unwrap();
+        // Something else stands in its place, even just what Git left.
+        let error = undo.undo().unwrap_err().to_string();
+        assert!(
+            error.contains(&undo.aside().display().to_string()),
+            "{error}"
+        );
+        assert_eq!(fs::read(undo.file()).unwrap(), b"committed");
+        assert!(undo.remove().is_err());
+
+        fs::remove_file(undo.file()).unwrap();
+        undo.undo().unwrap_err();
+        assert_eq!(fs::read(undo.file()).unwrap(), b"newer");
+        assert_eq!(fs::read(undo.batch.path().join("0")).unwrap(), b"work");
+
+        fs::rename(undo.file(), undo.checkout.path().join("moved")).unwrap();
+        undo.undo().unwrap();
+        assert_eq!(fs::read(undo.file()).unwrap(), b"work");
+        undo.remove().unwrap();
+        assert!(!undo.batch.path().exists());
+    }
+
+    /// Expiry, a full store and a finished undo all delete batches.
+    #[test]
+    fn a_batch_is_kept_while_it_holds_a_newer_file() {
+        let undo = Interrupted::new();
+        fs::write(undo.aside(), "newer").unwrap();
+        fs::remove_file(undo.batch.path().join("0")).unwrap();
+        undo.remove().unwrap_err();
+        assert_eq!(fs::read(undo.aside()).unwrap(), b"newer");
+        assert!(undo.batch.path().join(LEFT).exists());
+
+        // Git has this one.
+        fs::write(undo.aside(), "committed").unwrap();
+        undo.remove().unwrap();
+        assert!(!undo.batch.path().exists());
+    }
+
+    /// A folder made in a setgid one is setgid too, but still private.
+    #[test]
+    fn a_repository_shared_by_a_group_can_hold_the_store() {
+        let fixture = tempfile::tempdir().unwrap();
+        let admin = fixture.path().canonicalize().unwrap().join("admin");
+        fs::create_dir(&admin).unwrap();
+        fs::set_permissions(&admin, Permissions::from_mode(0o2770)).unwrap();
+        let admin = Root::open(&admin).unwrap();
+        let store = Store::open_in(&admin, true).unwrap().unwrap();
+        assert_eq!(store.directory.metadata().unwrap().mode() & 0o7777, 0o700);
     }
 }

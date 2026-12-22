@@ -230,6 +230,9 @@ impl RepositoryRequest {
     }
 
     /// Whether answering it may change the index, the worktree or a ref.
+    ///
+    /// [`Self::SavedDiscards`] changes nothing but counts, so that it waits
+    /// for a discard still running on the device and lists what that keeps.
     pub fn mutates(&self) -> bool {
         if let Self::Review { operation, .. } = self {
             return operation.mutates();
