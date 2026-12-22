@@ -456,7 +456,7 @@ fn the_excerpt_keeps_the_latest_conversation_without_reasoning_or_notes() {
 }
 
 #[test]
-fn what_a_run_is_deciding_travels_in_json_and_leaves_the_numbered_layout_alone() {
+fn what_runs_make_of_prompts_travels_in_json_and_leaves_the_numbered_layout_alone() {
     let prompt = |id: &str| PromptRef {
         session: TerminalId::new(),
         request_id: id.into(),
@@ -465,16 +465,18 @@ fn what_a_run_is_deciding_travels_in_json_and_leaves_the_numbered_layout_alone()
         sessions: Vec::new(),
         left: vec![prompt("left")],
         deciding: vec![prompt("deciding")],
+        retrying: vec![prompt("retrying")],
     };
     let json = serde_json::to_string(&status).unwrap();
     assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);
     let baseline = Status {
         deciding: Vec::new(),
+        retrying: Vec::new(),
         ..status.clone()
     };
-    // A daemon from before says nothing of it.
+    // A daemon from before says nothing of either.
     let older = serde_json::to_string(&baseline).unwrap();
-    assert!(!older.contains("deciding"));
+    assert!(!older.contains("deciding") && !older.contains("retrying"));
     assert_eq!(serde_json::from_str::<Status>(&older).unwrap(), baseline);
     // Followed by another value, as inside a frame, to catch a stray field.
     let bytes = postcard::to_stdvec(&(&status, 7u32)).unwrap();

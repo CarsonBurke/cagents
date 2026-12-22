@@ -7,9 +7,8 @@
 //! It never races the person: a prompt they answer first is gone when the
 //! actor checks. A prompt has no deadline; the run deciding it is watched
 //! instead, and one that stops making progress is ended and its prompts
-//! tried again, for as long as most outages last. It adds no
-//! permission policy: its answer is one the prompt offers, as the person's
-//! would be.
+//! tried again, however long an outage lasts. It adds no permission policy:
+//! its answer is one the prompt offers, as the person's would be.
 //!
 //! The runs are the automation's own, started through the broker like any
 //! other: they reuse its agent or start a new one as it says, show in its
@@ -77,7 +76,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
         watching: AtomicBool::new(true),
         wake: Wake::default(),
         work: Mutex::default(),
-        deciding: Mutex::default(),
+        progress: Mutex::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -136,9 +135,16 @@ struct Inner {
     watching: AtomicBool,
     wake: Wake,
     work: Mutex<Work>,
-    /// The prompts runs were deciding at the last look, for a reader that
-    /// must not wait behind `work`, which is held while a run starts.
-    deciding: Mutex<Vec<PromptRef>>,
+    /// How the prompts stood at the last look, for a reader that must not
+    /// wait behind `work`, which is held while a run starts.
+    progress: Mutex<Progress>,
+}
+
+/// The prompts runs are deciding, and those that wait to be tried again.
+#[derive(Debug, Clone, Default)]
+struct Progress {
+    deciding: Vec<PromptRef>,
+    retrying: Vec<PromptRef>,
 }
 
 #[derive(Default)]
@@ -301,8 +307,8 @@ impl Handle {
         self.0.work.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn deciding(&self) -> std::sync::MutexGuard<'_, Vec<PromptRef>> {
-        self.0.deciding.lock().unwrap_or_else(|p| p.into_inner())
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.0.progress.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn run(&self) {
@@ -347,8 +353,14 @@ impl Handle {
                 }
             };
             drop(host);
-            let deciding = self.work().ledger.deciding();
-            *self.deciding() = deciding;
+            let progress = {
+                let work = self.work();
+                Progress {
+                    deciding: work.ledger.deciding(),
+                    retrying: work.ledger.retrying(),
+                }
+            };
+            *self.progress() = progress;
             if !self.0.wake.wait(observed, next) {
                 return;
             }
@@ -497,7 +509,7 @@ impl Handle {
                     due.clone(),
                     now,
                 ) {
-                    Ok(Some(turn)) => work.ledger.begin(owner, turn),
+                    Ok(Some(turn)) => work.ledger.begin(owner, turn, now),
                     Ok(None) => {}
                     // An update confirmed meanwhile holds it as above.
                     Err(_) if agent_execution::mailbox::defers_for_update(host) => break,
@@ -548,11 +560,14 @@ impl Handle {
         let firing = match firing {
             Ok(firing) => firing,
             Err(error) => {
-                // Its run can't be read, so its answer never will be: give
-                // the turn up rather than wait on it forever.
+                // Its run can't be read, so its answer may never be: give the
+                // turn up rather than wait on it forever, and let another try.
                 tracing::warn!(%error, automation = %owner, "lost a run answering prompts");
                 work.ledger.end_turn(owner);
-                self.abandon(registry, work, By::turn(owner, turn, None), turn, now);
+                let mut lost = turn.clone();
+                lost.prompts
+                    .retain(|(_, key, expected)| !work.ledger.retry(key, expected, now));
+                self.abandon(registry, work, By::turn(owner, turn, None), &lost, now);
                 return Vec::new();
             }
         };
@@ -720,7 +735,7 @@ impl Handle {
         // prompts, so another run gets to try.
         let again = matches!(run.state, State::Failed | State::Interrupted);
         if run.state == State::Succeeded {
-            work.ledger.recovered(answerer.id);
+            work.ledger.recovered(answerer.id, now);
         }
         let mut answers = Vec::new();
         for (reference, key, expected) in &turn.prompts {
@@ -1070,7 +1085,8 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
     if answering.is_none() && !crate::host::workspace_reopening(host) {
         return Ok(Status::default());
     }
-    let deciding = answering.map_or_else(Vec::new, |handle| handle.deciding().clone());
+    let Progress { deciding, retrying } =
+        answering.map_or_else(Progress::default, |handle| handle.progress().clone());
     let live: Vec<(TerminalId, std::path::PathBuf)> = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1115,6 +1131,7 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
         sessions,
         left: still_shown(host, settled),
         deciding,
+        retrying,
     })
 }
 

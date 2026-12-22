@@ -45,9 +45,13 @@ pub struct Status {
     /// was last seen.
     pub left: Vec<PromptRef>,
     /// The prompts a run is deciding now. One an automation covers that is
-    /// in neither list waits for its next run.
+    /// in no list waits for its next run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deciding: Vec<PromptRef>,
+    /// The prompts whose run failed and that another will decide after a
+    /// while.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retrying: Vec<PromptRef>,
 }
 
 /// The layout the numbered protocol recorded. Postcard is positional, so a
@@ -60,6 +64,8 @@ struct BaselineStatus {
     left: Vec<PromptRef>,
     #[serde(skip)]
     deciding: Vec<PromptRef>,
+    #[serde(skip)]
+    retrying: Vec<PromptRef>,
 }
 
 impl Serialize for Status {
@@ -117,6 +123,11 @@ impl Status {
     /// The IDs of `session`'s prompts that a run is deciding now.
     pub fn deciding_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
         requests_in(&self.deciding, session)
+    }
+
+    /// The IDs of `session`'s prompts that wait to be tried again.
+    pub fn retrying_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
+        requests_in(&self.retrying, session)
     }
 }
 

@@ -154,6 +154,15 @@ fn opt_outs_decisions_and_settled_prompts_persist() {
             .0
             .is_empty()
     );
+    // Reading with a shorter memory forgets nothing for one with a longer.
+    assert_eq!(
+        registry
+            .settled_prompts(1_500 + retention, 2 * retention)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
 }
 
 #[test]

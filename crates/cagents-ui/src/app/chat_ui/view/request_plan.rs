@@ -180,6 +180,11 @@ pub(super) fn prompt_answering_view<'a>(
             "Turn off for this session",
             false,
         ),
+        PromptReview::Retrying => (
+            format!("{name} couldn't decide this yet and will try again; you can answer first"),
+            "Turn off for this session",
+            false,
+        ),
         PromptReview::Left => (
             format!("{name} left this for you"),
             "Turn off for this session",

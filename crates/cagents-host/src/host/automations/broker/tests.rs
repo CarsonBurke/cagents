@@ -894,6 +894,117 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
     assert!(handle.0.workers.lock().unwrap().is_empty());
 }
 
+/// A handle over `registry`, stored at `path`, with no scheduler running.
+fn idle_handle(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    path: &std::path::Path,
+) -> Handle {
+    Handle(Arc::new(Inner {
+        host: Arc::downgrade(host),
+        registry: registry.clone(),
+        root: path.parent().unwrap().join("prechecks"),
+        wake: Wake::default(),
+        workers: Mutex::default(),
+        launching: Mutex::default(),
+        cleanup: Mutex::new(None),
+        attention: Mutex::default(),
+        notifications: Mutex::default(),
+        slots: Mutex::default(),
+        unretired: Mutex::default(),
+    }))
+}
+
+/// A start refused for something that may pass, such as a folder that is
+/// briefly missing, pauses an automation, but one answering prompts stays on
+/// to try them again.
+#[test]
+fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
+    use crate::{
+        agent_execution::Destination,
+        automations::{Definition, PromptScope, Schedule, SchedulePattern, When},
+        host::agent_execution::tests::{fixture, isolated},
+    };
+    if isolated(
+        "host::automations::broker::tests::an_automation_answering_prompts_stays_on_when_it_cannot_start",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let registry = agent_execution::registry(&host).unwrap();
+    let handle = idle_handle(&host, &registry, &path);
+    let project = spec.target.directory.clone();
+    let away = project.with_extension("away");
+    for answers in [true, false] {
+        let automation = service::create(
+            &host,
+            Definition {
+                name: "Refused start fixture".into(),
+                prompt: "Never sent".into(),
+                agent: spec.clone(),
+                when: When::Schedule(Schedule {
+                    pattern: SchedulePattern::Hourly { minute: 0 },
+                    timezone: "UTC".into(),
+                }),
+                builtin: None,
+                visibility: None,
+                session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
+                precheck: None,
+            },
+        )
+        .unwrap();
+        let mut claim = {
+            let mut registry = registry.lock().unwrap();
+            let next = Some(crate::automations::Occurrence {
+                due_ms: 300,
+                local: "fixture".into(),
+            });
+            let enabled = registry
+                .set_automation_enabled(automation.id, automation.revision, next, true, 100)
+                .unwrap();
+            registry
+                .claim_automation(
+                    enabled.id,
+                    enabled.execution_revision,
+                    None,
+                    Trigger::Manual {
+                        request: Uuid::new_v4(),
+                    },
+                    None,
+                    true,
+                    None,
+                    200,
+                )
+                .unwrap()
+        };
+        if answers {
+            // The fixture's provider isn't one that may answer prompts, so
+            // the claimed definition is made one that does.
+            claim.definition.when = When::PermissionPrompt {
+                scope: PromptScope::Everywhere,
+            };
+        }
+        let firing = claim.firing.id;
+        std::fs::rename(&project, &away).unwrap();
+        let launched = handle.launch(&host, claim);
+        std::fs::rename(&away, &project).unwrap();
+        launched.unwrap();
+        let registry = registry.lock().unwrap();
+        let firing = registry.automation_firing(firing).unwrap();
+        assert_eq!(firing.state, FiringState::Failed, "{firing:?}");
+        assert!(firing.diagnostic.is_some());
+        let automation = registry.automation(automation.id).unwrap();
+        assert_eq!(automation.enabled, answers, "{automation:?}");
+        assert_eq!(automation.active_firing, None);
+    }
+}
+
 /// A provider that dies under a run pauses an automation until a person has
 /// looked, but one answering prompts only reads, and pausing it would leave
 /// every later prompt waiting. Its agent is closed and it stays on.
@@ -919,19 +1030,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
         unreachable!()
     };
     let registry = agent_execution::registry(&host).unwrap();
-    let handle = Handle(Arc::new(Inner {
-        host: Arc::downgrade(&host),
-        registry: registry.clone(),
-        root: path.parent().unwrap().join("prechecks"),
-        wake: Wake::default(),
-        workers: Mutex::default(),
-        launching: Mutex::default(),
-        cleanup: Mutex::new(None),
-        attention: Mutex::default(),
-        notifications: Mutex::default(),
-        slots: Mutex::default(),
-        unretired: Mutex::default(),
-    }));
+    let handle = idle_handle(&host, &registry, &path);
     for answers in [true, false] {
         let mut definition = Definition {
             name: "Lost provider fixture".into(),

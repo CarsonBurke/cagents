@@ -56,7 +56,7 @@ fn start_at(ledger: &mut Ledger, owner: Uuid, now_ms: u64) -> Turn {
         firing: Uuid::new_v4(),
         prompts,
     };
-    ledger.begin(owner, turn.clone());
+    ledger.begin(owner, turn.clone(), now_ms);
     turn
 }
 
@@ -132,23 +132,30 @@ fn a_prompt_waits_as_long_as_its_decision_takes() {
 }
 
 #[test]
-fn a_prompt_whose_runs_keep_failing_waits_longer_each_time_then_is_left() {
+fn a_prompt_whose_runs_keep_failing_waits_longer_each_time() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");
     let mut ledger = Ledger::default();
     ledger.observe(to_a([(session, prompt.clone())]), none(), 0);
     let mut now = 0;
-    for wait in RETRY_AFTER_MS {
+    // The last wait repeats: nothing says the prompt is at fault.
+    for wait in RETRY_AFTER_MS.into_iter().chain([RETRY_AFTER_MS[2]; 9]) {
         let turn = start_at(&mut ledger, A, now);
         let (_, key, expected) = &turn.prompts[0];
         ledger.end_turn(A);
         assert!(ledger.retry(key, expected, now));
         assert!(!ledger.is_active(), "it needs no close watch meanwhile");
+        assert_eq!(ledger.retrying().len(), 1);
+        assert!(ledger.deciding().is_empty());
         assert!(due_at(&ledger, A, now + wait - 1).is_empty());
         now += wait;
     }
+    // A run on another prompt works, and this one's fails again: now its own
+    // doing, it is left for the person.
+    ledger.recovered(A, now);
     let turn = start_at(&mut ledger, A, now);
     let (_, key, expected) = &turn.prompts[0];
+    assert!(ledger.retrying().is_empty(), "it is being decided");
     ledger.end_turn(A);
     assert!(!ledger.retry(key, expected, now), "tried often enough");
     assert_eq!(ledger.claim(key, expected, now), Claim::Current);
@@ -193,10 +200,50 @@ fn prompts_of_a_failed_run_are_tried_one_at_a_time_and_hold_up_no_new_one() {
     // A run that works shows the outage is over, so the rest follow at once.
     let turn = start_at(&mut ledger, A, now);
     ledger.end_turn(A);
-    ledger.recovered(A);
+    ledger.recovered(A, now);
     let (_, key, request) = &turn.prompts[0];
     assert_eq!(ledger.claim(key, request, now), Claim::Current);
     assert_eq!(ids(due_at(&ledger, A, now)), ["c"]);
+}
+
+#[test]
+fn new_prompts_and_those_of_a_failed_run_take_turns() {
+    let session = TerminalId::new();
+    let mut ledger = Ledger::default();
+    let mut waiting = vec!["a".to_owned(), "b".to_owned()];
+    let observe = |ledger: &mut Ledger, waiting: &[String], now| {
+        let shown = waiting.iter().map(|id| (session, request(id, "Push")));
+        ledger.observe(to_a(shown), none(), now);
+    };
+    observe(&mut ledger, &waiting, 0);
+    let turn = start_at(&mut ledger, A, 0);
+    ledger.end_turn(A);
+    for (_, key, request) in &turn.prompts {
+        assert!(ledger.retry(key, request, 0));
+    }
+    // However many arrive, one before every run, the two take turns.
+    let mut decided = Vec::new();
+    let mut now = RETRY_AFTER_MS[0];
+    for round in 0..5 {
+        waiting.push(format!("new{round}"));
+        observe(&mut ledger, &waiting, now + 1);
+        let turn = start_at(&mut ledger, A, now + 1);
+        now += 1_000;
+        ledger.end_turn(A);
+        ledger.recovered(A, now);
+        for (_, key, request) in &turn.prompts {
+            assert_eq!(ledger.claim(key, request, now), Claim::Current);
+            waiting.retain(|id| *id != key.1);
+        }
+        decided.push(
+            turn.prompts
+                .into_iter()
+                .map(|(_, (_, id), _)| id)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    assert_eq!(decided, ["a", "new0 new1", "b", "new2 new3", "new4"]);
 }
 
 #[test]

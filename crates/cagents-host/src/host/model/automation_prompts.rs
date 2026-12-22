@@ -286,18 +286,14 @@ impl Registry {
         retention_ms: u64,
     ) -> Result<(Vec<Settled>, bool), String> {
         let oldest = now_ms.saturating_sub(retention_ms) as i64;
-        self.db
-            .execute(
-                "DELETE FROM automation_prompt_settled WHERE at_ms <= ?1",
-                [oldest],
-            )
-            .map_err(|error| error.to_string())?;
         let rows: Vec<(String, i64, String)> = self
             .db
-            .prepare_cached("SELECT session, at_ms, record FROM automation_prompt_settled")
+            .prepare_cached(
+                "SELECT session, at_ms, record FROM automation_prompt_settled WHERE at_ms > ?1",
+            )
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .query_map([oldest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;

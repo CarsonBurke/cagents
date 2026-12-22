@@ -43,6 +43,8 @@ pub struct SessionReview {
     left: Vec<String>,
     /// The IDs of the session's prompts a run of it is deciding.
     deciding: Vec<String>,
+    /// The IDs of the session's prompts it will try again after a while.
+    retrying: Vec<String>,
     /// Why the session's own switch didn't change, shown by its prompt.
     pub error: Option<String>,
 }
@@ -54,8 +56,10 @@ pub enum PromptReview {
     Deciding,
     /// Its next run will decide the prompt, as when others arrived before it.
     Queued,
-    /// It won't answer this prompt: it left it for the person, its run
-    /// failed, or it found it waiting when it was turned on.
+    /// Its run failed before deciding the prompt, and another will try.
+    Retrying,
+    /// It won't answer this prompt: it left it for the person, its runs
+    /// kept failing, or it found it waiting when it was turned on.
     Left,
     /// Answering is turned off for the session.
     Off,
@@ -103,6 +107,8 @@ impl SessionReview {
             PromptReview::Left
         } else if self.deciding.iter().any(|deciding| deciding == request_id) {
             PromptReview::Deciding
+        } else if self.retrying.iter().any(|retrying| retrying == request_id) {
+            PromptReview::Retrying
         } else {
             PromptReview::Queued
         }
@@ -233,6 +239,7 @@ impl State {
             on: coverage.on,
             left: status.left_in(session).map(str::to_owned).collect(),
             deciding: status.deciding_in(session).map(str::to_owned).collect(),
+            retrying: status.retrying_in(session).map(str::to_owned).collect(),
             error: self.session_errors.get(&session).cloned(),
         })
     }
@@ -277,6 +284,7 @@ mod tests {
                 .collect(),
             left: Vec::new(),
             deciding: Vec::new(),
+            retrying: Vec::new(),
         }
     }
 
@@ -406,6 +414,10 @@ mod tests {
             session: other,
             request_id: "P1".into(),
         });
+        on.retrying.push(PromptRef {
+            session: other,
+            request_id: "P2".into(),
+        });
         receive(&mut state, &read, on);
         let review = state.reviews(session).unwrap();
         assert_eq!(review.prompt("P1"), PromptReview::Left);
@@ -413,6 +425,10 @@ mod tests {
         assert_eq!(
             state.reviews(other).unwrap().prompt("P1"),
             PromptReview::Deciding
+        );
+        assert_eq!(
+            state.reviews(other).unwrap().prompt("P2"),
+            PromptReview::Retrying
         );
         // Only a prompt an automation may still answer keeps the status read.
         assert!(!state.undecided([(session, ["P1"])]));

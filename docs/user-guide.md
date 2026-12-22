@@ -1023,15 +1023,17 @@ arrive at once, they wait their turn. One is left for you when the automation
 can't tell what you'd want, and when it was already waiting as you turned the
 automation on. When a run fails, or is ended because it made no progress for six
 minutes, its prompts wait a minute and are then tried one at a time in a new
-conversation; new prompts don't wait behind them. The wait grows to 25 minutes
-while runs keep failing, and a prompt is left for you after its fourth. Prompts still
-undecided when cagents restarts are decided afterwards. Each decision appears in the
-session's transcript, such as "Approved by Permission reviewer: …", and under
-**Decisions** on the automation's page, where selecting one opens its
-session. A waiting prompt says whether an automation is deciding it, will decide it or has
-left it for you, and offers **Turn off for this session**, which holds for the
-sessions that resume it; the session's permissions menu has the same switch.
-Only you can change these settings; an agent's request is refused.
+conversation, taking turns with new prompts. While runs keep failing, as in an
+outage, the wait grows to 25 minutes and stays there until one works. A prompt
+whose runs fail four times while others are decided is left for you. Prompts
+still undecided when cagents restarts are decided afterwards. Each decision
+appears in the session's transcript, such as "Approved by Permission reviewer:
+…", and under **Decisions** on the automation's page, where selecting one opens
+its session. A waiting prompt says whether an automation is deciding it, will
+decide it, will try it again or has left it for you, and offers **Turn off for
+this session**, which holds for the sessions that resume it; the session's
+permissions menu has the same switch. Only you can change these settings; an
+agent's request is refused.
 
 ```sh
 cagents automation session SESSION_ID off

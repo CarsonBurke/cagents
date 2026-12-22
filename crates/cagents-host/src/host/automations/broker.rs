@@ -548,7 +548,10 @@ impl Handle {
             Err(error) => {
                 let now = service::now()?;
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-                registry.fail_automation_start(claim.firing.id, error, now, true)?;
+                // One answering prompts tries again later instead: the cause
+                // may pass, and off it would leave every later prompt waiting.
+                let pause = !claim.definition.when.answers_prompts();
+                registry.fail_automation_start(claim.firing.id, error, now, pause)?;
                 if claim.definition.precheck.is_some() {
                     // Target/account refusal happened before Worker::launch.
                     registry.confirm_unlaunched_automation_precheck(
@@ -1086,12 +1089,15 @@ impl Handle {
                 agent_execution::dispatch_accepted_in_directory(host, accepted, directory),
                 now,
             ),
-            Err(error) => self
-                .0
-                .registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, true),
+            Err(error) => {
+                // As in `launch`, one answering prompts tries again later.
+                let pause = !automation.definition.when.answers_prompts();
+                self.0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .fail_automation_start(firing.id, error, now, pause)
+            }
         }
     }
 
