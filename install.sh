@@ -1749,7 +1749,7 @@ if [ "$PREPARED_FAST_VERIFIED" -eq 0 ]; then
             ''|*[!0-9]*) return 0 ;;
         esac
         [ "$available_kib" -ge "$needed_kib" ] \
-            || fail "cagents $VERSION needs $(((needed_kib + 1023) / 1024)) MiB free in $space_directory, which has $((available_kib / 1024)) MiB; free some space, then run the installer again"
+            || fail "cagents $VERSION needs $(((needed_kib + 1023) / 1024)) MiB free in $space_directory, which has $((available_kib / 1024)) MiB; free some space, then try again"
     }
     check_prefix_space
 
