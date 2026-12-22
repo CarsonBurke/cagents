@@ -414,8 +414,10 @@ private fun Tabs(
                     // Passed on the way to another tab: not followed for a glance.
                     Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
                 }
-                showsTerminal(session) -> Box(Modifier.fillMaxSize().clearOfSides()) {
-                    TerminalPane(vm, session, following = shown)
+                showsTerminal(session) -> CompositionLocalProvider(
+                    LocalViewModelStoreOwner provides remember(session.id) { stores.owner(session.id) },
+                ) {
+                    TerminalPane(vm, session, frame.computer, following = shown)
                 }
                 else -> Box(Modifier.fillMaxSize().clearOfSides()) { Unavailable(session, frame.computer) }
             }

@@ -3,15 +3,18 @@ package dev.cagents.mobile.android.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,14 +28,18 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -42,8 +49,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
@@ -51,14 +63,22 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.TerminalView
+import dev.cagents.mobile.client.allowTypingHint
+import dev.cagents.mobile.client.typingHint
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.TerminalKey
+import dev.cagents.mobile.protocol.TerminalPrompt
 import dev.cagents.mobile.protocol.TerminalScreen
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -68,10 +88,12 @@ import kotlinx.coroutines.flow.map
  * A terminal agent's tab: its screen as the computer last sent it, followed
  * while this is the tab showing. What it printed above that screen opens in
  * place of it, as a copy that stays put until the person goes back to the
- * latest. The phone can't type into it.
+ * latest. Beneath the live screen are the answers to what the agent asks, the
+ * keys a phone's keyboard lacks, and a field to write in; on a computer that
+ * doesn't let this phone type, what would.
  */
 @Composable
-internal fun TerminalPane(vm: MainViewModel, session: Session, following: Boolean) {
+internal fun TerminalPane(vm: MainViewModel, session: Session, computer: String, following: Boolean) {
     DisposableEffect(session.id, following) {
         if (following) vm.watchTerminal(session.id)
         onDispose { if (following) vm.unwatchTerminal(session.id) }
@@ -82,6 +104,8 @@ internal fun TerminalPane(vm: MainViewModel, session: Session, following: Boolea
     }.collectAsStateWithLifecycle(null)
     val keepsHistory by remember(vm) { vm.remote.map { it.supports(Feature.TerminalHistory) }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(vm.remote.value.supports(Feature.TerminalHistory))
+    val input by remember(vm) { vm.remote.map(TerminalAccess::of).distinctUntilChanged() }
+        .collectAsStateWithLifecycle(TerminalAccess.of(vm.remote.value))
     val live = LocalLive.current
     val reading = viewModel(key = "terminal/${session.id}") {
         TerminalReading { above, read, refused -> vm.readTerminalHistory(session.id, above, read, refused) }
@@ -91,7 +115,7 @@ internal fun TerminalPane(vm: MainViewModel, session: Session, following: Boolea
     BackHandler(enabled = following && reading.paused) { reading.latest() }
     val screen = view?.screen
     val ended = view?.ended
-    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+    Column(Modifier.fillMaxSize().imePadding().navigationBarsPadding()) {
         ended?.let { message ->
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -129,26 +153,199 @@ internal fun TerminalPane(vm: MainViewModel, session: Session, following: Boolea
         if (reading.paused) {
             Paused(reading.failure, asking = screen?.activity == Activity.Waiting && ended == null, onLatest = reading::latest)
         } else {
-            ScreenNote(screen, reading.failure)
+            ScreenNote(
+                screen,
+                readOnly = when (input) {
+                    TerminalAccess.Unknown, TerminalAccess.Allowed -> null
+                    TerminalAccess.Withheld -> allowTypingHint(computer)
+                    TerminalAccess.Missing -> typingHint(computer)
+                },
+                reading.failure,
+            )
+            // Nothing can be typed into a terminal the agent has left.
+            if (input == TerminalAccess.Allowed && ended == null && !session.exited) {
+                val typing = viewModel(key = "typing/${session.id}") { TerminalTyping(vm, session.id) }
+                LifecycleEventEffect(Lifecycle.Event.ON_STOP) { typing.keep() }
+                TerminalInput(typing, screen, connected = live && following && screen != null)
+            }
         }
     }
 }
 
-/** What the screen itself doesn't say: that it can't be typed into here, is cut short, or has been quiet for a while. Above that, any [failure] to read what is above it. */
+/** Whether this phone can type into the computer's terminals, and what stands in the way. */
+internal enum class TerminalAccess {
+    /** No computer has answered yet. */
+    Unknown,
+    Allowed,
+
+    /** The person hasn't allowed this phone to. */
+    Withheld,
+
+    /** The computer's cagents is from before phones could. */
+    Missing;
+
+    companion object {
+        fun of(remote: RemoteState): TerminalAccess = when {
+            remote.supports(Feature.TerminalInput) -> Allowed
+            remote.withholds(Feature.TerminalInput) -> Withheld
+            remote.lacks(Feature.TerminalInput) -> Missing
+            else -> Unknown
+        }
+    }
+}
+
+/** What the screen itself doesn't show: that it is [readOnly] and what would change that, cut short, or quiet for a while. Above that, any [failure] to read what is above it. */
 @Composable
-private fun ScreenNote(screen: TerminalScreen?, failure: String?) {
+private fun ScreenNote(screen: TerminalScreen?, readOnly: String?, failure: String?) {
     val now = rememberNow()
     failure?.let { ReadingFailure(it, Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) }
+    val note = listOfNotNull(
+        "Read-only.".takeIf { readOnly != null },
+        "Only part of the screen fits.".takeIf { screen?.clipped == true },
+        screen?.lastOutputAt?.let { relativeAge(it, now) }?.takeIf { it != "now" }?.let { "Last output $it ago." },
+        readOnly,
+    ).joinToString(" ")
+    if (note.isEmpty()) return
     Text(
-        listOfNotNull(
-            if (screen?.clipped == true) "Read-only, and only part of the screen fits." else "Read-only.",
-            screen?.lastOutputAt?.let { relativeAge(it, now) }?.let { if (it == "now") "Output just now." else "Last output $it ago." },
-            "Answer it in its terminal on the computer.",
-        ).joinToString(" "),
+        note,
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = if (readOnly != null) 12.dp else 4.dp),
     )
+}
+
+/** What the person can type now: the answers the agent offers, the keys, and the field. */
+@Composable
+private fun TerminalInput(typing: TerminalTyping, screen: TerminalScreen?, connected: Boolean) {
+    val focus = remember { FocusRequester() }
+    Column(Modifier.padding(bottom = 6.dp)) {
+        screen?.prompt?.takeIf { it.choices.isNotEmpty() }?.let { prompt ->
+            Choices(prompt, enabled = connected && typing.answered != prompt.id) { typing.choose(prompt.id, it) }
+        }
+        typing.refusal?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        Keys(typing, connected) { runCatching { focus.requestFocus() } }
+        Row(Modifier.padding(start = 12.dp, end = 8.dp), verticalAlignment = Alignment.Bottom) {
+            val focusManager = LocalFocusManager.current
+            TextField(
+                value = typing.input,
+                onValueChange = typing::edit,
+                readOnly = !typing.restored,
+                placeholder = {
+                    Text(
+                        when {
+                            !connected -> "Waiting for the connection…"
+                            typing.ctrl -> "Ctrl with the next key"
+                            screen?.activity == Activity.Waiting -> "Type an answer"
+                            else -> "Type in the terminal"
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                maxLines = 4,
+                shape = RoundedCornerShape(24.dp),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                    disabledIndicatorColor = Color.Transparent,
+                ),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).focusRequester(focus).escapeLeavesField(focusManager),
+            )
+            Spacer(Modifier.width(6.dp))
+            FilledIconButton(
+                onClick = typing::send,
+                enabled = connected && typing.restored && !typing.sending && typing.input.text.isNotBlank(),
+                modifier = Modifier.size(48.dp),
+            ) { Icon(Icons.AutoMirrored.Outlined.Send, "Send and press Enter") }
+        }
+    }
+}
+
+/** The answers to the question on the screen above, as it numbers and words them. */
+@Composable
+private fun Choices(prompt: TerminalPrompt, enabled: Boolean, onChoose: (Int) -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            // A long list leaves the question above it in view.
+            .heightIn(max = 232.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        prompt.choices.forEach { choice ->
+            FilledTonalButton(
+                onClick = { onChoose(choice.number) },
+                enabled = enabled,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 3.dp),
+            ) {
+                Text("${choice.number}. ${choice.label}", Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+/** The keys a phone's keyboard lacks, most used first; Ctrl holds for the next key, typed or pressed. */
+@Composable
+private fun Keys(typing: TerminalTyping, enabled: Boolean, onCtrl: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Key("Esc", "Escape", enabled) { typing.press(TerminalKey.Named.Escape) }
+        Key("↑", "Up", enabled) { typing.press(TerminalKey.Named.Up) }
+        Key("↓", "Down", enabled) { typing.press(TerminalKey.Named.Down) }
+        Key("⏎", "Enter", enabled) { typing.press(TerminalKey.Named.Enter) }
+        Key("Tab", "Tab", enabled) { typing.press(TerminalKey.Named.Tab) }
+        Key("⇧Tab", "Shift Tab", enabled) { typing.press(TerminalKey.Named.Tab, shift = true) }
+        Surface(
+            checked = typing.ctrl,
+            onCheckedChange = {
+                typing.ctrl = it
+                if (it) onCtrl()
+            },
+            enabled = enabled,
+            shape = RoundedCornerShape(10.dp),
+            color = if (typing.ctrl) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.semantics { contentDescription = "Control, held for the next key" },
+        ) { KeyLabel("Ctrl", enabled) }
+        Key("^C", "Control C", enabled) { typing.press(TerminalKey.Character('c'), ctrl = true) }
+        Key("←", "Left", enabled) { typing.press(TerminalKey.Named.Left) }
+        Key("→", "Right", enabled) { typing.press(TerminalKey.Named.Right) }
+        Key("⌫", "Backspace", enabled) { typing.press(TerminalKey.Named.Backspace) }
+        Key("PgUp", "Page up", enabled) { typing.press(TerminalKey.Named.PageUp) }
+        Key("PgDn", "Page down", enabled) { typing.press(TerminalKey.Named.PageDown) }
+    }
+}
+
+@Composable
+private fun Key(label: String, spoken: String, enabled: Boolean, onPress: () -> Unit) {
+    Surface(
+        onClick = onPress,
+        enabled = enabled,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.semantics { contentDescription = spoken },
+    ) { KeyLabel(label, enabled) }
+}
+
+/** A key's face; what it is called comes from the key. */
+@Composable
+private fun KeyLabel(label: String, enabled: Boolean) {
+    Box(Modifier.defaultMinSize(minWidth = 46.dp, minHeight = 40.dp).padding(horizontal = 10.dp).clearAndSetSemantics {}, Alignment.Center) {
+        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, modifier = Modifier.alpha(if (enabled) 1f else 0.4f))
+    }
 }
 
 /**

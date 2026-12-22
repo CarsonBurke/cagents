@@ -3,10 +3,15 @@ package dev.cagents.mobile
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.RemoteController
 import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.TerminalHistory
+import dev.cagents.mobile.protocol.TerminalKey
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -15,6 +20,7 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
@@ -165,5 +171,50 @@ class RemoteTerminalTest {
         assertEquals("b here", further.params["above"]!!.jsonPrimitive.content)
         connection.send("""{"type":"ok","id":${further.id},"history":{"columns":80,"lines":["a"]}}""")
         assertEquals(TerminalHistory(80, listOf("a")), above.await())
+    }
+
+    @Test
+    fun typesInTheOrderPressedWithoutWaitingForEachAnswer() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.watchTerminal(T)
+        connection.expectTerminal("terminal.watch", T)
+
+        val typing = listOf(
+            Call.PressTerminalKey(T, TerminalKey.Named.Down),
+            Call.PressTerminalKey(T, TerminalKey.Named.Tab, shift = true),
+            Call.PressTerminalKey(T, TerminalKey.Character('c'), ctrl = true),
+        ).map { launch { controller.typeInTerminal(it) } }
+        val pressed = List(3) { connection.expect("terminal.key") }
+        assertEquals(
+            listOf(
+                """{"session":"$T","key":"down"}""",
+                """{"session":"$T","key":"tab","shift":true}""",
+                """{"session":"$T","key":{"character":"c"},"ctrl":true}""",
+            ),
+            pressed.map { it.params.toString() },
+        )
+        pressed.forEach { connection.ok(it) }
+        typing.joinAll()
+    }
+
+    @Test
+    fun aLateAnswerIsRefusedInTheComputersWords() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        val answer = async { runCatching { controller.typeInTerminal(Call.ChooseInTerminal(T, "a1", 2)) } }
+        val request = connection.expect("terminal.choose")
+        assertEquals("""{"session":"$T","prompt":"a1","number":2}""", request.params.toString())
+        connection.error(request, "bad_request", "The terminal asks something else now.")
+        val refused = assertIs<RequestFailed>(answer.await().exceptionOrNull())
+        assertEquals("The terminal asks something else now.", refused.message)
+    }
+
+    @Test
+    fun whatIsTypedStaysOutOfLogs() {
+        assertEquals("terminal.paste($T)", Call.PasteTerminal(T, "hunter2", submit = true).toString())
+        assertEquals("terminal.key($T)", Call.PressTerminalKey(T, TerminalKey.Character('h')).toString())
     }
 }

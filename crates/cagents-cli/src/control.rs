@@ -947,10 +947,10 @@ where
             };
         }
         let served = if mobile {
-            use cagents::mobile::access::{Ability, Allowed, Claim};
+            use cagents::mobile::access::{Allowed, Claim};
             crate::mobile_bridge::serve_bridge(match phone {
                 Some(phone) => Claim::Phone(phone),
-                None if start_work => Claim::Unnamed([Ability::StartWork].into_iter().collect()),
+                None if start_work => Claim::Unnamed(Allowed::start_work()),
                 None => Claim::Unnamed(Allowed::follow()),
             })
         } else if multiplex {

@@ -62,7 +62,7 @@ fn phones_are_the_bridge_lines_however_they_are_quoted() {
             ("Pixel 9", true, Claim::Unnamed(Allowed::follow())),
             ("Phone", true, Claim::Unnamed(Allowed::follow())),
             ("open phone", false, Claim::Unnamed(Allowed::follow())),
-            ("Pixel 10", true, Claim::Unnamed(Allowed::asked())),
+            ("Pixel 10", true, Claim::Unnamed(Allowed::start_work())),
             ("Pixel 11", true, Claim::Phone("SHA256:a+b/c".into())),
         ]
     );
@@ -181,7 +181,7 @@ fn a_phone_paired_before_its_line_named_it_is_paired_again_in_place() {
     .unwrap();
     let phones = scene.keys.phones().unwrap();
     assert_eq!(phones.len(), 1);
-    assert_eq!(phones[0].claim, Claim::Unnamed(Allowed::asked()));
+    assert_eq!(phones[0].claim, Claim::Unnamed(Allowed::start_work()));
     let generation = scene.keys.prepare_notification_phone(&key).unwrap();
 
     let request = Request {

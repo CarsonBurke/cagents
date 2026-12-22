@@ -135,7 +135,7 @@ data class RemoteState(
      */
     fun lacks(feature: Feature): Boolean = welcome?.supports(feature) == false
 
-    /** Whether the computer serves [feature] but not to this phone, until it is paired again. */
+    /** Whether the computer serves [feature] but not to this phone, until the person allows it there. */
     fun withholds(feature: Feature): Boolean = welcome?.withholds(feature) == true
 }
 
@@ -458,6 +458,12 @@ class RemoteController(
         return bridge.call(Call.ReadTerminalHistory(session, above)).history
             ?: throw RequestFailed(RemoteError(ErrorCode.Internal, "The computer sent no terminal output."))
     }
+
+    /**
+     * Types into the terminal the app follows, or answers what it asks. Done
+     * once the terminal was given it; what came of it shows on its screen.
+     */
+    suspend fun typeInTerminal(input: Call.TypeInTerminal) = call(input)
 
     private fun sync(session: String, kind: SyncKind) {
         syncs?.trySend(Sync(session, kind))

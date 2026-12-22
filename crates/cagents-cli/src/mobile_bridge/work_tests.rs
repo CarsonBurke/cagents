@@ -3,7 +3,7 @@ use std::{os::unix::net::UnixStream, path::Path, sync::Arc, thread, time::Durati
 
 use cagents::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
-    model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+    model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
     terminal::ipc::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
         ServerEnvelope, ServerMessage, ServerResponse, capabilities::Capabilities, read_frame,
@@ -13,8 +13,11 @@ use cagents::{
 };
 use serde_json::json;
 
-/// A pairing that allows starting work.
-const ALL: super::super::Scope = super::super::Scope { start_work: true };
+/// A pairing that allows everything.
+const ALL: super::super::Scope = super::super::Scope {
+    start_work: true,
+    operate: true,
+};
 
 fn proof() -> HostSessionProof {
     HostSessionProof {
@@ -1228,7 +1231,7 @@ fn a_start_while_another_is_under_way_waits_its_turn() {
 }
 
 #[test]
-fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
+fn a_phone_paired_to_follow_is_refused_more_before_the_daemon_is_asked() {
     use super::super::{Bridge, Outbox, Outgoing, Scope};
     let computer = Computer::new();
     let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
@@ -1238,7 +1241,10 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
     let root = tempfile::tempdir().unwrap();
     let mut bridge = Bridge::new(
         root.path().join("daemon"),
-        Scope { start_work: false },
+        Scope {
+            start_work: false,
+            operate: false,
+        },
         control,
         outbox,
         None,
@@ -1260,6 +1266,21 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
             5,
             "run_command",
             json!({"command_id": "c", "revision": 1, "idempotency_key": "k"}),
+        ),
+        (
+            6,
+            "terminal.key",
+            json!({"session": TerminalId::new().to_string(), "key": "enter"}),
+        ),
+        (
+            7,
+            "terminal.paste",
+            json!({"session": TerminalId::new().to_string(), "text": "ls", "submit": true}),
+        ),
+        (
+            8,
+            "terminal.choose",
+            json!({"session": TerminalId::new().to_string(), "prompt": "p", "number": 1}),
         ),
     ] {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();

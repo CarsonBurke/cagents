@@ -35,12 +35,15 @@ gets an invented reply in the transcript.
 the config directory holds a turn for it, the terminal takes the turn's
 `title`, as Claude Code names it after its task, and the pane draws its tool
 calls, diffs and prose, then either a working spinner or, for a turn with a
-`permission` entry, a permission prompt. The turn holds until the process
-ends, and `sessions/PID.json` reports it busy, then waiting at the prompt, as
-Claude Code's `claude agents --json` census does; the fixture answers that
-census too, which is how cagents reads a Claude terminal's working and
-waiting state. The [website scene](fixtures.md#the-website-scene) uses this
-for its `terminals` capture.
+`permission` entry, a permission prompt. A working turn holds until the
+process ends. A permission prompt takes 1 to 3, the arrow keys with Enter, or
+Escape: the command then shows the entry's `result`, or as refused, and the
+terminal is back at its input box after the entry's `reply`. A paste of several
+lines stays one prompt. `sessions/PID.json` reports the turn busy, then
+waiting at the prompt, as Claude Code's `claude agents --json` census does; the
+fixture answers that census too, which is how cagents reads a Claude terminal's
+working and waiting state. The [website scene](fixtures.md#the-website-scene)
+uses this for its `terminals` capture.
 
 From a shell without a desktop session, such as plain SSH,
 [`scripts/native-evidence`](development.md#native-evidence) sets up this environment;

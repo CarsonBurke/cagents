@@ -12,7 +12,7 @@ mod presence;
 
 use super::*;
 use cagents::mobile::{
-    access::Allowed,
+    access::{Ability, Allowed},
     pairing::{self, Added, AuthorizedKeys, Outcome, Progress},
     phones,
 };
@@ -117,7 +117,20 @@ impl Question {
 /// [`Allowed::asked`]. A phone allowed by other words than these isn't
 /// allowed more until the person is asked again.
 const ALLOWS: &str = "It will be able to read your conversations, answer approvals, send \
-     messages and start agents in your projects, as you. You can remove it here at any time.";
+     messages, start agents in your projects and type into their terminals, as you. Typing into \
+     a terminal can run any command on this computer. You can remove it here at any time.";
+
+/// What a phone `allowed` this can't do that one paired today can, as a
+/// person would say it.
+fn missing(allowed: &Allowed) -> Vec<&'static str> {
+    [
+        (Ability::StartWork, "start agents"),
+        (Ability::TypeInTerminals, "type into terminals"),
+    ]
+    .into_iter()
+    .filter_map(|(ability, words)| (!allowed.allows(ability)).then_some(words))
+    .collect()
+}
 
 /// Of a phone in `authorized_keys` that nobody allowed, whose name is only
 /// what its line says.
@@ -1074,7 +1087,9 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                 Question::Allow => (
                     vec![
                         design::heading(match allowed {
-                            Some(_) => format!("Let {} start agents?", phone.name),
+                            Some(allowed) => {
+                                format!("Let {} {}?", phone.name, missing(allowed).join(" and "))
+                            }
                             None => format!("Allow {} to connect?", phone.name),
                         })
                         .into(),
@@ -1113,7 +1128,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
             continue;
         }
         let known = status.unknown.is_none();
-        // One paired before phones could start agents, say, or not allowed.
+        // One paired before phones could type into terminals, say, or not allowed.
         let lacks = known
             && !allowed
                 .as_ref()
@@ -1136,8 +1151,10 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .into()
             }
-            None if lacks => muted("Can't start agents"),
-            None => muted(short_fingerprint(&fingerprint)),
+            None => muted(match allowed {
+                Some(allowed) if lacks => format!("Can't {}", missing(allowed).join(" or ")),
+                _ => short_fingerprint(&fingerprint),
+            }),
         };
         let allow = (lacks && phone.missing_executable.is_none()).then(|| {
             crate::ui_controls::button::secondary("Allow…")

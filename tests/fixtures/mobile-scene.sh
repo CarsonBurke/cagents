@@ -191,7 +191,7 @@ JSON
       {"tool": "Bash", "args": "git status --short", "result": [" M src/sync.rs", "?? NOTES.md"]},
       {"text": "Two files changed. I'll commit the sync fix and drop the scratch notes."}
     ],
-    "permission": {"title": "Bash command", "command": "git clean -fd && git commit -am 'Resolve sync conflicts offline'", "description": "Remove untracked files and commit", "always": "git commands in this project"}
+    "permission": {"title": "Bash command", "command": "git clean -fd && git commit -am 'Resolve sync conflicts offline'", "description": "Remove untracked files and commit", "always": "git commands in this project", "result": "[main 4f2c1ab] Resolve sync conflicts offline", "reply": "Committed the sync fix and removed the scratch notes."}
   },
   "Tidy the changelog before the release": {
     "steps": [

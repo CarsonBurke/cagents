@@ -5,7 +5,7 @@
 #   scripts/mobile-pair-fixture start CAGENTS_BIN_DIR [--host ADDRESS]... [--port PORT]
 #                                     [--host-key ed25519|ecdsa|rsa] [--certificate]
 #                                     [--evidence-task TASK] [--without-features]
-#                                     [--without-start-work] [--limit SECONDS]
+#                                     [--follow-only] [--limit SECONDS]
 #   scripts/mobile-pair-fixture code              # prints a new pairing code, writes code.png
 #   scripts/mobile-pair-fixture requests          # the phone's request, once it has asked
 #   scripts/mobile-pair-fixture allow | decline   # answer it, as the desktop's popover does
@@ -50,9 +50,9 @@
 # Phones are paired as the desktop pairs them: the line names the phone, and
 # `cagents mobile allow` has the fixture's daemon record that it is allowed. A
 # CAGENTS_BIN_DIR from before that gets the line it wrote, with `--start-work`
-# if it knows the flag. --without-start-work plays a phone allowed before the
-# desktop asked about starting work: the bridge withholds `start_work` and
-# refuses its requests.
+# if it knows the flag. --follow-only allows it only to follow and answer
+# agents: the bridge withholds starting work and typing into terminals, and
+# refuses both.
 #
 # --host-key picks the host key's type, ed25519 by default; pairing codes
 # need ed25519, but a computer set up by hand may have any. --certificate
@@ -94,7 +94,7 @@ bridge_scope() {
 allow_phone() {
     [ "${names_phones:-false}" = true ] || return 0
     local allow=(mobile allow "$(fingerprint "$1")")
-    ! ${without_start_work:-false} || allow+=(--follow-only)
+    ! ${follow_only:-false} || allow+=(--follow-only)
     if [ -n "${evidence_task:-}" ]; then
         "${evidence_tool:?}" --task "$evidence_task" cli "${allow[@]}"
     else
@@ -171,7 +171,7 @@ start)
     certificate=false
     evidence_task=
     without_features=false
-    without_start_work=false
+    follow_only=false
     limit=7200
     while [ $# -gt 0 ]; do
         case $1 in
@@ -191,7 +191,7 @@ start)
                 ;;
             --certificate) certificate=true; shift ;;
             --without-features) without_features=true; shift ;;
-            --without-start-work) without_start_work=true; shift ;;
+            --follow-only) follow_only=true; shift ;;
             --limit)
                 [[ ${2:-} =~ ^[1-9][0-9]*$ ]] && [ "$2" -ge 60 ] && [ "$2" -le 86400 ] ||
                     die "--limit is 60 to 86400 seconds"
@@ -250,12 +250,12 @@ EOF
         printf 'hosts=(%s)\n' "$(printf '%q ' "${hosts[@]}")"
         printf 'evidence_task=%q\n' "$evidence_task"
         printf 'without_features=%q\n' "$without_features"
-        printf 'without_start_work=%q\n' "$without_start_work"
+        printf 'follow_only=%q\n' "$follow_only"
         if "$bin/cagents" daemon bridge --help 2>/dev/null | grep -q -- --phone; then
             printf 'names_phones=true\n'
         fi
         # What the forced command of an older cagents allows besides --mobile.
-        if ! $without_start_work && "$bin/cagents" daemon bridge --help 2>/dev/null | grep -q -- --start-work; then
+        if ! $follow_only && "$bin/cagents" daemon bridge --help 2>/dev/null | grep -q -- --start-work; then
             printf 'scope=%q\n' ' --start-work'
         else
             printf 'scope=\n'

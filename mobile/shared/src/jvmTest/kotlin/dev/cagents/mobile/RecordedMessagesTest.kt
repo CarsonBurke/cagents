@@ -25,7 +25,9 @@ import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Surface
+import dev.cagents.mobile.protocol.TerminalChoice
 import dev.cagents.mobile.protocol.TerminalHistory
+import dev.cagents.mobile.protocol.TerminalKey
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
@@ -187,6 +189,12 @@ class RecordedMessagesTest {
             TerminalHistory(80, listOf("Running tests", ""), above = "412-80-8-9f86d081884c7d65"),
             assertIs<ServerLine.Ok>(server("ok terminal history")).history,
         )
+        assertNull(screen.prompt)
+
+        val asking = event<Event.TerminalScreenUpdated>("event terminal_screen with a question").screen
+        assertEquals(Activity.Waiting, asking.activity)
+        assertEquals("5e0f3a9c1d7b2846", asking.prompt?.id)
+        assertEquals(listOf(TerminalChoice(1, "Yes"), TerminalChoice(2, "No")), asking.prompt?.choices)
 
         val ending = event<Event.TerminalWatchEnded>("event terminal_ended").ending
         assertEquals(terminal.id, ending.session)
@@ -506,6 +514,10 @@ class RecordedMessagesTest {
             "terminal.unwatch" to Call.UnwatchTerminal(session),
             "terminal.history" to Call.ReadTerminalHistory(session),
             "terminal.history above" to Call.ReadTerminalHistory(session, above = "412-80-8-9f86d081884c7d65"),
+            "terminal.key" to Call.PressTerminalKey(session, TerminalKey.Named.Escape),
+            "terminal.key with a modifier" to Call.PressTerminalKey(session, TerminalKey.Character('c'), ctrl = true),
+            "terminal.paste" to Call.PasteTerminal(session, "Run the tests again.\nThen commit.", submit = true),
+            "terminal.choose" to Call.ChooseInTerminal(session, "5e0f3a9c1d7b2846", 2),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),

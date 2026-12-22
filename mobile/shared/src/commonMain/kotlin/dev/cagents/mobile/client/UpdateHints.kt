@@ -15,6 +15,12 @@ fun imageHint(computer: String): String = "Images need a newer cagents on ${name
 /** For attaching a photo. */
 fun photoHint(computer: String): String = "Update cagents on ${named(computer)} to send photos."
 
+/** For typing into a terminal, which [computer]'s cagents can't take from a phone. */
+fun typingHint(computer: String): String = "To type here, update cagents on ${named(computer)}."
+
+/** For typing into a terminal, which the person hasn't allowed this phone on [computer]. */
+fun allowTypingHint(computer: String): String = "To type here, allow it on ${named(computer)}, under its phone icon."
+
 /** For an action the computer refused with `unknown_op`. */
 fun unknownOpHint(computer: String): String = "Update cagents on ${named(computer)} to do this."
 

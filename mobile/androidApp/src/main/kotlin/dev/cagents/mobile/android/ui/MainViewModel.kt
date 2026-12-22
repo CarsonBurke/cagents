@@ -454,6 +454,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Types [input] into the terminal followed, after whatever was typed
+     * before it; [done] hears why it wasn't taken, or null once it was. It
+     * is sent even if the terminal's screen goes meanwhile.
+     */
+    fun typeInTerminal(input: Call.TypeInTerminal, done: (String?) -> Unit) {
+        viewModelScope.launch { done(failureOf { controller.typeInTerminal(input) }) }
+    }
+
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
     suspend fun readConversation(session: String, checkpoint: String) =
         controller.readConversation(session, checkpoint)

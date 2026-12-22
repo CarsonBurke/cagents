@@ -298,6 +298,8 @@ fn the_phone_acknowledges_at_most_ten_frames_a_second_and_never_strands_the_last
     assert!(acknowledgement.due.try_recv().is_err());
 }
 
+/// Accepts the watch itself, whose terminal runs Claude Code doing `state`,
+/// up to its first snapshot.
 pub(in crate::mobile_bridge) fn accept_watch(
     listener: &UnixListener,
     proof: HostSessionProof,
@@ -338,6 +340,309 @@ pub(in crate::mobile_bridge) fn accept_watch(
     ));
     daemon.reply(visible.request_id, ServerResponse::Accepted);
     daemon
+}
+
+/// What a terminal waits on, as Claude Code draws it at 60 columns.
+const PERMISSION: &[&str] = &[
+    "● I'll run the tests.",
+    "",
+    "────────────────────────────────────────────────────────────",
+    " Bash command",
+    "",
+    "   cargo test",
+    "",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. Yes, and don't ask again for: cargo test in this",
+    "      project",
+    "   3. No",
+    "",
+    " Esc to cancel · Tab to amend",
+];
+
+fn rows(text: &[&str]) -> Vec<String> {
+    text.iter().map(|row| (*row).to_owned()).collect()
+}
+
+fn labels(prompt: &api::TerminalPrompt) -> Vec<(u8, &str)> {
+    prompt
+        .choices
+        .iter()
+        .map(|choice| (choice.number, choice.label.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_question_on_screen_offers_its_answers() {
+    let claude = prompt(&rows(PERMISSION), 60).unwrap();
+    assert_eq!(
+        labels(&claude),
+        [
+            (1, "Yes"),
+            (
+                2,
+                "Yes, and don't ask again for: cargo test in this project"
+            ),
+            (3, "No"),
+        ]
+    );
+
+    // Codex points with another glyph, and explains an answer under its name.
+    let codex = prompt(
+        &rows(&[
+            "  Would you like to run the following command?",
+            "",
+            "  $ cargo test",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "     It stops the turn.",
+            "",
+            "  Press enter to confirm or esc to cancel",
+        ]),
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        labels(&codex),
+        [
+            (1, "Yes, proceed (y)"),
+            (2, "No, and tell Codex what to do differently (esc)"),
+        ]
+    );
+
+    let boxed = prompt(
+        &rows(&[
+            "╭──────────────────╮",
+            "│ Which one?       │",
+            "│ ❯ 1. The first   │",
+            "│   2. The second  │",
+            "╰──────────────────╯",
+        ]),
+        80,
+    )
+    .unwrap();
+    assert_eq!(labels(&boxed), [(1, "The first"), (2, "The second")]);
+}
+
+#[test]
+fn a_list_nobody_points_into_is_not_a_question() {
+    for screen in [
+        // The agent's own words.
+        &["Next:", "1. Read the code", "2. Fix it"][..],
+        // One entry isn't a choice.
+        &["❯ 1. Yes"],
+        // Something typed at the input box after the agent's list.
+        &["1. Read the code", "2. Fix it", "", "❯ 3 looks wrong"],
+        &[],
+    ] {
+        assert_eq!(prompt(&rows(screen), 80), None, "{screen:?}");
+    }
+}
+
+#[test]
+fn another_question_with_the_same_answers_is_another_prompt() {
+    let id = |text: &[&str]| prompt(&rows(text), 60).unwrap().id;
+    let changed = |from: &str, to: &str| -> Vec<String> {
+        PERMISSION.iter().map(|row| row.replace(from, to)).collect()
+    };
+    let first = id(PERMISSION);
+    let other = changed("   cargo test", "   rm -rf target");
+    assert_ne!(prompt(&other, 60).unwrap().id, first);
+    // The pointer moved on the desktop, and what is above the question
+    // scrolled: it asks the same.
+    let mut moved = changed(" ❯ 1.", "   1.");
+    moved[11] = " ❯ 3. No".into();
+    moved[0] = "● Something else".into();
+    assert_eq!(prompt(&moved, 60).unwrap().id, first);
+}
+
+#[test]
+fn keys_name_what_a_keyboard_would_press() {
+    let key = |key, modifiers| match Input::key(key, modifiers) {
+        Ok(Input::Key(key)) => key,
+        other => panic!("{other:?}"),
+    };
+    let none = KeyModifiers::default();
+    let control = KeyModifiers {
+        control: true,
+        ..none
+    };
+    let interrupt = key(api::TerminalKey::Character('c'), control);
+    assert_eq!(interrupt.key, TerminalKey::Character('c'));
+    assert_eq!(interrupt.text.as_deref(), Some("c"));
+    assert!(interrupt.modifiers.control);
+    let capital = key(api::TerminalKey::Character('A'), none);
+    assert_eq!(capital.key, TerminalKey::Character('a'));
+    assert_eq!(capital.text.as_deref(), Some("A"));
+    assert_eq!(capital.unshifted_codepoint, Some('a'));
+    assert!(capital.modifiers.shift);
+    assert_eq!(
+        key(api::TerminalKey::Up, none),
+        named(TerminalKey::ArrowUp, none)
+    );
+    // An escape sequence can't be spelled a key at a time.
+    assert!(Input::key(api::TerminalKey::Character('\u{1b}'), none).is_err());
+    assert!(Input::paste(String::new(), true).is_err());
+    assert!(Input::paste("x".repeat(MAX_INPUT_BYTES + 1), false).is_err());
+}
+
+fn ok_id(line: api::ServerLine) -> u64 {
+    match line {
+        api::ServerLine::Ok { id, .. } => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn refusal(line: api::ServerLine) -> (Option<u64>, api::ErrorCode) {
+    match line {
+        api::ServerLine::Error { id, error } => (id, error.code),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn types_into_the_watched_terminal_and_answers_only_the_question_it_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = cagents::descriptor::bind(&socket).unwrap();
+    let session = TerminalId::new();
+    let proof = proof();
+    let (outbox, lines) = Outbox::new();
+    let watch = Watch::start(1, session, socket, proof.clone(), outbox).unwrap();
+    let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
+    lookup.reply(request, listed_terminal(session));
+    let mut daemon = accept_watch(&listener, proof, session, ActivityState::Approval);
+    daemon.send(
+        None,
+        ServerMessage::Redraw {
+            terminal_id: session,
+            generation: 1,
+        },
+    );
+    let read = daemon.receive();
+    let mut shown = frame(1, PERMISSION);
+    shown.columns = 60;
+    daemon.reply(
+        read.request_id,
+        ServerResponse::Snapshot {
+            terminal_id: session,
+            snapshot: Some(TerminalSnapshot::full(&shown)),
+        },
+    );
+    assert_eq!(ok_id(next_line(&lines)), 1);
+    let question = next_screen(&lines).prompt.expect("a question");
+    let ack = daemon.receive();
+    assert!(matches!(
+        ack.request,
+        ClientRequest::AcknowledgeRedraw { .. }
+    ));
+    daemon.reply(ack.request_id, ServerResponse::Accepted);
+
+    let mut key = |expected: TerminalKey| {
+        for action in [KeyAction::Press, KeyAction::Release] {
+            let sent = daemon.receive();
+            match sent.request {
+                ClientRequest::Key { terminal_id, input } => {
+                    assert_eq!(terminal_id, session);
+                    assert_eq!((input.action, input.key), (action, expected));
+                }
+                other => panic!("{other:?}"),
+            }
+            daemon.reply(sent.request_id, ServerResponse::Accepted);
+        }
+    };
+    // An answer to a question that isn't on screen presses nothing.
+    let choose = |prompt: &str, number| Input::Choose {
+        prompt: prompt.into(),
+        number,
+    };
+    watch.input(2, choose("0011223344556677", 1));
+    assert_eq!(
+        refusal(next_line(&lines)),
+        (Some(2), api::ErrorCode::BadRequest)
+    );
+    watch.input(3, choose(&question.id, 4));
+    assert_eq!(
+        refusal(next_line(&lines)),
+        (Some(3), api::ErrorCode::BadRequest)
+    );
+    watch.input(4, choose(&question.id, 3));
+    assert_eq!(ok_id(next_line(&lines)), 4);
+    key(TerminalKey::Character('3'));
+
+    // This terminal didn't ask for pastes to be marked, so each line of one
+    // would be entered on its own.
+    watch.input(5, Input::paste("one\ntwo".into(), true).unwrap());
+    assert_eq!(
+        refusal(next_line(&lines)),
+        (Some(5), api::ErrorCode::BadRequest)
+    );
+    watch.input(6, Input::paste("run it".into(), true).unwrap());
+    assert_eq!(ok_id(next_line(&lines)), 6);
+    let pasted = daemon.receive();
+    assert!(
+        matches!(&pasted.request, ClientRequest::Paste { terminal_id, text, .. }
+            if *terminal_id == session && text == "run it"),
+        "{:?}",
+        pasted.request
+    );
+    daemon.reply(pasted.request_id, ServerResponse::Accepted);
+    let mut key = |expected: TerminalKey| {
+        let sent = daemon.receive();
+        assert!(
+            matches!(&sent.request, ClientRequest::Key { input, .. }
+                if input.action == KeyAction::Press && input.key == expected),
+            "{:?}",
+            sent.request
+        );
+        daemon.reply(sent.request_id, ServerResponse::Accepted);
+    };
+    key(TerminalKey::Enter);
+
+    // Once the agent leaves, what it leaves behind takes nothing.
+    daemon.send(
+        None,
+        ServerMessage::Event {
+            terminal_id: session,
+            sequence: 3,
+            event: WireTerminalEvent::AgentActivityChanged { activity: None },
+        },
+    );
+    assert!(matches!(
+        next_line(&lines),
+        api::ServerLine::Event(api::Event::TerminalEnded(_))
+    ));
+    watch.input(
+        7,
+        Input::key(api::TerminalKey::Enter, KeyModifiers::default()).unwrap(),
+    );
+    assert_eq!(
+        refusal(next_line(&lines)),
+        (Some(7), api::ErrorCode::NotWatching)
+    );
+}
+
+#[test]
+fn typing_before_the_first_screen_goes_nowhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = cagents::descriptor::bind(&socket).unwrap();
+    let proof = proof();
+    let (outbox, lines) = Outbox::new();
+    let watch = Watch::start(1, TerminalId::new(), socket, proof.clone(), outbox).unwrap();
+    let (_lookup, _) = accept_directory_lookup(&listener, &proof);
+    watch.input(2, Input::paste("too soon".into(), true).unwrap());
+    drop(watch);
+    let mut refused = [refusal(next_line(&lines)), refusal(next_line(&lines))];
+    refused.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        refused,
+        [
+            (Some(1), api::ErrorCode::Unavailable),
+            (Some(2), api::ErrorCode::NotWatching),
+        ]
+    );
 }
 
 #[test]
@@ -537,6 +842,7 @@ fn stopping_during_open_answers_once_and_fences_a_late_screen() {
     let mut watch = Watch {
         session,
         _stop: stop,
+        inputs: unbounded().0,
         lookup: WatchSocket::default(),
         publisher: publisher.clone(),
         history: None,

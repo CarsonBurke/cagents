@@ -262,6 +262,56 @@ sealed class Call(val op: String) {
         }
     }
 
+
+    /**
+     * What the person types into the terminal the phone watches, under
+     * [Feature.TerminalInput]. It may be a password, so what was typed stays
+     * out of logs.
+     */
+    sealed class TypeInTerminal(op: String) : OnSession(op) {
+        override fun toString() = "$op($session)"
+    }
+
+    /** Presses [key], held with the modifiers given. */
+    class PressTerminalKey(
+        override val session: String,
+        val key: TerminalKey,
+        val ctrl: Boolean = false,
+        val alt: Boolean = false,
+        val shift: Boolean = false,
+    ) : TypeInTerminal("terminal.key") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("key", key.json)
+            if (ctrl) put("ctrl", true)
+            if (alt) put("alt", true)
+            if (shift) put("shift", true)
+        }
+    }
+
+    /** Pastes [text] as the desktop does; [submit] presses Enter after it, unless the paste is refused. */
+    class PasteTerminal(override val session: String, val text: String, val submit: Boolean = false) :
+        TypeInTerminal("terminal.paste") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("text", text)
+            if (submit) put("submit", true)
+        }
+    }
+
+    /**
+     * Answers the [TerminalPrompt] whose ID is [prompt] with its choice
+     * [number]. The computer refuses it once the terminal asks something else.
+     */
+    class ChooseInTerminal(override val session: String, val prompt: String, val number: Int) :
+        TypeInTerminal("terminal.choose") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("prompt", prompt)
+            put("number", number)
+        }
+    }
+
     data class RefreshReadCheckpoint(override val session: String) : OnSession("conversation.read_checkpoint")
     data class ReadConversation(override val session: String, val checkpoint: String) : OnSession("conversation.read") {
         override fun params(): JsonObject = buildJsonObject {
@@ -474,6 +524,31 @@ sealed class Call(val op: String) {
 
         // The first message is the person's own words; it stays out of logs.
         override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
+    }
+}
+
+/** A key on a terminal's keyboard, as `terminal.key` names it. */
+sealed interface TerminalKey {
+    val json: JsonElement
+
+    enum class Named(wire: String) : TerminalKey {
+        Enter("enter"),
+        Escape("escape"),
+        Tab("tab"),
+        Backspace("backspace"),
+        Up("up"),
+        Down("down"),
+        Left("left"),
+        Right("right"),
+        PageUp("page_up"),
+        PageDown("page_down");
+
+        override val json = JsonPrimitive(wire)
+    }
+
+    /** A key by the character it types, without Ctrl or Alt: `c` for Ctrl+C. */
+    data class Character(val character: Char) : TerminalKey {
+        override val json get() = buildJsonObject { put("character", character.toString()) }
     }
 }
 

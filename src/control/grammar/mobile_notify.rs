@@ -6,7 +6,8 @@ pub enum MobileCommand {
     /// List the phones set up on this computer and what each may do.
     Phones,
     /// Allow a phone to act for you here: read your conversations, answer
-    /// approvals, send messages and start agents in your projects.
+    /// approvals, send messages, start agents in your projects and type into
+    /// their terminals, which can run any command on this computer.
     ///
     /// Pairing from the phone menu does this for you. A phone set up by hand
     /// can't connect until you allow it. A phone you already allowed is
@@ -14,7 +15,8 @@ pub enum MobileCommand {
     Allow {
         /// Its key's SSH fingerprint, or its name once it is allowed.
         phone: String,
-        /// Let it follow and answer agents, but not start any.
+        /// Let it follow and answer agents, but not start any or type into
+        /// terminals.
         #[arg(long)]
         follow_only: bool,
     },

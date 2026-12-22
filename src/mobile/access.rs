@@ -30,15 +30,18 @@ use super::pairing::Phone;
 pub enum Ability {
     /// To start work: worktrees, channels and agents.
     StartWork,
+    /// To type into terminal agents, which can run any command as the person.
+    TypeInTerminals,
 }
 
 impl Ability {
-    pub const ALL: &[Self] = &[Self::StartWork];
+    pub const ALL: &[Self] = &[Self::StartWork, Self::TypeInTerminals];
 
     /// What it is called in the daemon's record and requests, for good.
     pub fn name(self) -> &'static str {
         match self {
             Self::StartWork => "start_work",
+            Self::TypeInTerminals => "type_in_terminals",
         }
     }
 }
@@ -56,9 +59,17 @@ impl Allowed {
         Self::default()
     }
 
+    /// What a line with `--start-work` says: all that pairing asked about
+    /// before lines named their phones.
+    pub fn start_work() -> Self {
+        [Ability::StartWork].into_iter().collect()
+    }
+
     /// All that pairing asks the person about.
     pub fn asked() -> Self {
-        [Ability::StartWork].into_iter().collect()
+        [Ability::StartWork, Ability::TypeInTerminals]
+            .into_iter()
+            .collect()
     }
 
     pub fn allows(&self, ability: Ability) -> bool {
@@ -246,7 +257,7 @@ mod tests {
             (line(CAGENTS, &other), Claim::Unnamed(Allowed::follow())),
             (
                 line(&format!("{CAGENTS} --start-work"), &other),
-                Claim::Unnamed(Allowed::asked()),
+                Claim::Unnamed(Allowed::start_work()),
             ),
             (
                 line(&named(&other), &other),
@@ -276,7 +287,7 @@ mod tests {
         let recorded = record(&[(&phone, Allowed::follow())]);
         let widened = phones(&line(&format!("{CAGENTS} --start-work"), &phone));
         assert_eq!(
-            admit(&Claim::Unnamed(Allowed::asked()), &widened, &recorded),
+            admit(&Claim::Unnamed(Allowed::start_work()), &widened, &recorded),
             Ok(Allowed::follow())
         );
         // Nor does the record allow a line more than it says.
@@ -297,13 +308,13 @@ mod tests {
         let recorded = record(&[(&mine, Allowed::asked())]);
         let start_work = format!("{CAGENTS} --start-work");
         let both = phones(&(line(&start_work, &mine) + &line(&start_work, &other)));
-        assert!(admit(&Claim::Unnamed(Allowed::asked()), &both, &recorded).is_err());
+        assert!(admit(&Claim::Unnamed(Allowed::start_work()), &both, &recorded).is_err());
         // One that differs is told apart, and one that names its phone is too.
         for elsewhere in [line(CAGENTS, &other), line(&named(&other), &other)] {
             let phones = phones(&(line(&start_work, &mine) + &elsewhere));
             assert_eq!(
-                admit(&Claim::Unnamed(Allowed::asked()), &phones, &recorded),
-                Ok(Allowed::asked())
+                admit(&Claim::Unnamed(Allowed::start_work()), &phones, &recorded),
+                Ok(Allowed::start_work())
             );
         }
         // A bridge whose line isn't there at all can't be told from any.
@@ -323,9 +334,12 @@ mod tests {
     #[test]
     fn an_ability_this_cagents_does_not_know_is_kept_and_allows_nothing() {
         let newer: Allowed = serde_json::from_str(r#"["fly","start_work"]"#).unwrap();
-        assert!(newer.is_well_formed() && newer.includes(&Allowed::asked()));
+        assert!(newer.is_well_formed() && newer.includes(&Allowed::start_work()));
         for ability in Ability::ALL {
-            assert_eq!(newer.allows(*ability), Allowed::asked().allows(*ability));
+            assert_eq!(
+                newer.allows(*ability),
+                Allowed::start_work().allows(*ability)
+            );
         }
         assert_eq!(
             serde_json::to_string(&newer).unwrap(),
@@ -333,8 +347,8 @@ mod tests {
         );
         // What it isn't said to allow, it doesn't.
         let other: Allowed = serde_json::from_str(r#"["fly"]"#).unwrap();
-        assert!(!other.allows(Ability::StartWork) && !other.includes(&Allowed::asked()));
-        assert_eq!(newer.both(&Allowed::asked()), Allowed::asked());
+        assert!(!other.allows(Ability::StartWork) && !other.includes(&Allowed::start_work()));
+        assert_eq!(newer.both(&Allowed::asked()), Allowed::start_work());
         for names in [r#"[""]"#, r#"["Start work"]"#] {
             let named: Allowed = serde_json::from_str(names).unwrap();
             assert!(!named.is_well_formed(), "{names}");

@@ -1,4 +1,9 @@
-//! A read-only phone view of a terminal agent's current screen.
+//! A phone's view of a terminal agent's current screen, and what the phone
+//! types into it.
+//!
+//! The phone watches one terminal at a time and types only into that one,
+//! and only while the agent it opened still runs there: what it leaves behind
+//! may be a shell, which the person didn't mean to type into.
 
 use std::{
     path::{Path, PathBuf},
@@ -9,14 +14,21 @@ use std::{
 
 use cagents_mobile_api as api;
 use cagents_terminal_client::HostedTerminalHandle;
-use crossbeam_channel::{Receiver, Sender, TryRecvError, after, at, bounded, never, select_biased};
+use crossbeam_channel::{
+    Receiver, Sender, TryRecvError, after, at, bounded, never, select_biased, unbounded,
+};
+use sha2::{Digest, Sha256};
 use unicode_width::UnicodeWidthStr;
 
 use cagents::{
     agent::Provider,
     control::ControlClient,
+    digest,
     model::{HostSessionProof, TerminalId},
-    terminal::{RenderSnapshot, RowSnapshot, TerminalEvent},
+    terminal::{
+        KeyAction, KeyInput, KeyModifiers, PasteOrigin, RenderSnapshot, RowSnapshot, TerminalEvent,
+        TerminalKey, TerminalSendError, ipc::MAX_INPUT_BYTES,
+    },
 };
 
 use super::{Outbox, PendingScreen, WatchSocket, terminal_history::History, translate};
@@ -35,6 +47,7 @@ pub(super) struct Watch {
     pub session: TerminalId,
     // Dropping the sender wakes the watch even when the terminal is quiet.
     _stop: Sender<()>,
+    inputs: Sender<Typed>,
     lookup: WatchSocket,
     publisher: Publisher,
     /// What the phone asked to read above the screen, once it has.
@@ -52,6 +65,9 @@ impl Watch {
         outbox: Outbox,
     ) -> std::io::Result<Self> {
         let (stop, stopped) = bounded(0);
+        // The phone's own request loop reads one line at a time, and the
+        // daemon's client holds the bound on what waits to be typed.
+        let (inputs, typed) = unbounded();
         let lookup = WatchSocket::default();
         let worker_lookup = lookup.clone();
         let publisher = Publisher {
@@ -68,7 +84,7 @@ impl Watch {
                 let provider = find_provider(&socket, &proof, session, &worker_lookup);
                 worker_lookup.stop();
                 let ending = match provider {
-                    Ok(provider) => follow(&worker, stopped, provider, socket, proof),
+                    Ok(provider) => follow(&worker, stopped, typed, provider, socket, proof),
                     Err(error) => Some(error),
                 };
                 if let Some(ending) = ending {
@@ -78,6 +94,7 @@ impl Watch {
         Ok(Self {
             session,
             _stop: stop,
+            inputs,
             lookup,
             publisher,
             history: None,
@@ -112,6 +129,16 @@ impl Watch {
         history.read(id, above, self.publisher.outbox.clone());
         Ok(())
     }
+
+    /// Types `input` for the phone's request `id`, which this answers.
+    pub fn input(&self, id: u64, input: Input) {
+        // A watch that has ended drops what it is sent, which answers it.
+        let _ = self.inputs.send(Typed {
+            id: Some(id),
+            input: Some(input),
+            outbox: self.publisher.outbox.clone(),
+        });
+    }
 }
 
 /// Why the history of a terminal the phone doesn't follow isn't read.
@@ -120,6 +147,198 @@ pub(super) fn not_followed() -> api::Error {
         open_url: None,
         code: api::ErrorCode::NotWatching,
         message: "Open the terminal before reading its earlier output.".into(),
+    }
+}
+
+/// What a phone types, checked as far as it can be without the terminal.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Input {
+    Key(KeyInput),
+    Paste {
+        text: String,
+        submit: bool,
+    },
+    /// An answer to the question the phone shows, by [`api::TerminalPrompt`].
+    Choose {
+        prompt: String,
+        number: u8,
+    },
+}
+
+impl Input {
+    pub fn key(key: api::TerminalKey, modifiers: KeyModifiers) -> Result<Self, api::Error> {
+        let key = match key {
+            api::TerminalKey::Enter => TerminalKey::Enter,
+            api::TerminalKey::Escape => TerminalKey::Escape,
+            api::TerminalKey::Tab => TerminalKey::Tab,
+            api::TerminalKey::Backspace => TerminalKey::Backspace,
+            api::TerminalKey::Delete => TerminalKey::Delete,
+            api::TerminalKey::Up => TerminalKey::ArrowUp,
+            api::TerminalKey::Down => TerminalKey::ArrowDown,
+            api::TerminalKey::Left => TerminalKey::ArrowLeft,
+            api::TerminalKey::Right => TerminalKey::ArrowRight,
+            api::TerminalKey::Home => TerminalKey::Home,
+            api::TerminalKey::End => TerminalKey::End,
+            api::TerminalKey::PageUp => TerminalKey::PageUp,
+            api::TerminalKey::PageDown => TerminalKey::PageDown,
+            api::TerminalKey::Character(typed) if typed.is_control() => {
+                return Err(super::bad_request(
+                    "Name a control character by its key and modifiers.",
+                ));
+            }
+            api::TerminalKey::Character(typed) => {
+                return Ok(Self::Key(character(typed, modifiers)));
+            }
+        };
+        Ok(Self::Key(named(key, modifiers)))
+    }
+
+    pub fn paste(text: String, submit: bool) -> Result<Self, api::Error> {
+        if text.is_empty() {
+            return Err(super::bad_request("There is nothing to paste."));
+        }
+        if text.len() > MAX_INPUT_BYTES {
+            return Err(super::bad_request(
+                &TerminalSendError::PasteTooLarge(text.len()).to_string(),
+            ));
+        }
+        Ok(Self::Paste { text, submit })
+    }
+
+    /// Hands it to `terminal`, whose agent is doing `activity` on `frame`.
+    fn send(
+        self,
+        terminal: &HostedTerminalHandle,
+        frame: &RenderSnapshot,
+        activity: api::Activity,
+    ) -> Result<(), api::Error> {
+        match self {
+            Self::Key(key) => press(terminal, key),
+            Self::Paste { text, submit } => {
+                if !frame.scroll.bracketed_paste && text.trim_end().contains(['\n', '\r']) {
+                    return Err(super::bad_request(
+                        "This program enters each line on its own. Send one line at a time.",
+                    ));
+                }
+                terminal
+                    .paste(text, PasteOrigin::Clipboard)
+                    .map_err(refused)?;
+                if submit {
+                    press(terminal, named(TerminalKey::Enter, KeyModifiers::default()))?;
+                }
+                Ok(())
+            }
+            Self::Choose {
+                prompt: asked,
+                number,
+            } => {
+                let shown = (activity == api::Activity::Waiting)
+                    .then(|| prompt(&visible(frame).0, frame.columns))
+                    .flatten()
+                    .filter(|shown| shown.id == asked)
+                    .ok_or_else(|| {
+                        super::bad_request("The terminal no longer asks this. Look at it again.")
+                    })?;
+                let digit = shown
+                    .choices
+                    .iter()
+                    .find(|choice| choice.number == number)
+                    .and_then(|choice| char::from_digit(choice.number.into(), 10))
+                    .ok_or_else(|| super::bad_request("The terminal doesn't offer that answer."))?;
+                press(terminal, character(digit, KeyModifiers::default()))
+            }
+        }
+    }
+}
+
+/// A key that types no text.
+fn named(key: TerminalKey, modifiers: KeyModifiers) -> KeyInput {
+    KeyInput {
+        action: KeyAction::Press,
+        key,
+        modifiers,
+        text: None,
+        unshifted_codepoint: None,
+    }
+}
+
+/// A character's key as a phone presses it. A capital is its letter's key with
+/// Shift, as on a keyboard.
+fn character(character: char, mut modifiers: KeyModifiers) -> KeyInput {
+    let mut lower = character.to_lowercase();
+    let plain = match (lower.next(), lower.next()) {
+        (Some(lower), None) => lower,
+        _ => character,
+    };
+    modifiers.shift |= plain != character;
+    KeyInput {
+        action: KeyAction::Press,
+        key: TerminalKey::Character(plain),
+        modifiers,
+        text: Some(character.to_string()),
+        unshifted_codepoint: Some(plain),
+    }
+}
+
+/// Presses `key` and lets it go at once. Only a program that asked to hear of
+/// releases gets the second.
+fn press(terminal: &HostedTerminalHandle, key: KeyInput) -> Result<(), api::Error> {
+    let release = KeyInput {
+        action: KeyAction::Release,
+        text: None,
+        ..key.clone()
+    };
+    terminal.key(key).map_err(refused)?;
+    let _ = terminal.key(release);
+    Ok(())
+}
+
+fn refused(error: TerminalSendError) -> api::Error {
+    match error {
+        TerminalSendError::Closed => not_watching(),
+        error => unavailable(format!("The terminal didn't take that: {error}")),
+    }
+}
+
+/// An [`Input`] on its way to the terminal. It answers its request once,
+/// refusing it if it is dropped on the way.
+struct Typed {
+    id: Option<u64>,
+    input: Option<Input>,
+    outbox: Outbox,
+}
+
+impl Typed {
+    fn deliver(
+        mut self,
+        terminal: &HostedTerminalHandle,
+        frame: &RenderSnapshot,
+        activity: api::Activity,
+    ) {
+        let (Some(id), Some(input)) = (self.id.take(), self.input.take()) else {
+            return;
+        };
+        match input.send(terminal, frame, activity) {
+            Ok(()) => self.outbox.ok(id),
+            Err(error) => self.outbox.error(Some(id), error),
+        }
+    }
+}
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.outbox.error(Some(id), not_watching());
+        }
+    }
+}
+
+/// Why something typed into a terminal the phone doesn't follow went nowhere.
+pub(super) fn not_watching() -> api::Error {
+    api::Error {
+        open_url: None,
+        code: api::ErrorCode::NotWatching,
+        message: "Open the terminal before typing into it.".into(),
     }
 }
 
@@ -234,6 +453,7 @@ fn find_provider(
 fn follow(
     publisher: &Publisher,
     stopped: Receiver<()>,
+    typed: Receiver<Typed>,
     provider: Provider,
     socket: PathBuf,
     proof: HostSessionProof,
@@ -258,6 +478,7 @@ fn follow(
     let mut last_generation = None;
     let mut acknowledgement = Acknowledgement::default();
     loop {
+        let mut input = None;
         select_biased! {
             recv(stopped) -> _ => return None,
             recv(deadline) -> _ => return Some(unavailable("The computer did not open the terminal in time.")),
@@ -267,6 +488,10 @@ fn follow(
                     return Some(unavailable("The connection to the terminal ended."));
                 }
             }
+            // The watch holds the sender for as long as it isn't stopped.
+            // What the checks below say of the terminal applies to it too:
+            // each return and `continue` drops it, which refuses it.
+            recv(typed) -> next => input = next.ok(),
         }
 
         // The renderer also wakes for semantic events. Drain those so the
@@ -309,6 +534,10 @@ fn follow(
             return Some(unavailable("The terminal is no longer running this agent."));
         };
         let activity = translate::activity(activity.state);
+        // The phone has seen this agent's screen, so what it types is for it.
+        if let Some(input) = input.filter(|_| previous.is_some()) {
+            input.deliver(&handle, &frame, activity);
+        }
         let last_output_at = handle
             .activity()
             .and_then(|output| output.last_output_at_unix_ms.try_into().ok());
@@ -402,12 +631,8 @@ pub(super) fn row_text(row: &RowSnapshot, limit: usize) -> (String, bool) {
     (line, cut)
 }
 
-fn screen(
-    session: TerminalId,
-    frame: &RenderSnapshot,
-    activity: api::Activity,
-    last_output_at: Option<u64>,
-) -> api::TerminalScreen {
+/// The rows of `frame` as plain text, and whether some didn't fit.
+fn visible(frame: &RenderSnapshot) -> (Vec<String>, bool) {
     let mut lines = Vec::with_capacity(frame.lines.len().min(MAX_ROWS));
     let mut remaining = MAX_SCREEN_BYTES;
     let mut clipped = frame.lines.len() > MAX_ROWS;
@@ -422,6 +647,19 @@ fn screen(
         }
     }
     lines.reverse();
+    (lines, clipped)
+}
+
+fn screen(
+    session: TerminalId,
+    frame: &RenderSnapshot,
+    activity: api::Activity,
+    last_output_at: Option<u64>,
+) -> api::TerminalScreen {
+    let (lines, clipped) = visible(frame);
+    let prompt = (activity == api::Activity::Waiting)
+        .then(|| prompt(&lines, frame.columns))
+        .flatten();
     api::TerminalScreen {
         session: session.to_string(),
         activity,
@@ -431,7 +669,106 @@ fn screen(
         lines,
         clipped,
         earlier: frame.scroll.scrollable(),
+        prompt,
     }
+}
+
+/// The most answers a question on screen offers: each is chosen by one digit.
+const MAX_CHOICES: usize = 9;
+
+/// The question an agent waits on, as Claude Code and Codex draw one: answers
+/// counting from 1, a pointer at one of them, maybe in a box. A list in the
+/// agent's own words has no pointer, so it isn't taken for one.
+fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
+    let mut found: Vec<String> = Vec::new();
+    let mut pointed = false;
+    // The columns left beside a label whose words may go on in the next row.
+    let mut room = None;
+    // The rows without their box and pointer, and where in them the part of
+    // the screen the list is in starts and the list ends.
+    let mut texts: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut section = 0;
+    let mut asked = 0..0;
+    for line in lines {
+        let line = line.trim_end();
+        let (content, limit) = match line.strip_suffix('│') {
+            Some(content) => (content.trim_end(), content.width()),
+            None => (line, usize::from(columns)),
+        };
+        let left = limit.saturating_sub(content.width());
+        let text = content.trim_start().trim_start_matches('│').trim_start();
+        let (pointer, text) = match text.strip_prefix(['❯', '›', '>']) {
+            Some(text) => (true, text.trim_start()),
+            None => (false, text),
+        };
+        texts.push(text);
+        if is_rule(line) {
+            section = texts.len();
+            room = None;
+            continue;
+        }
+        if let Some((number, label)) = numbered(text) {
+            if number == 1 {
+                found.clear();
+                pointed = false;
+                asked.start = section;
+            }
+            if number == found.len() + 1 {
+                pointed |= pointer;
+                found.push(label.to_owned());
+                asked.end = texts.len();
+                room = Some(left);
+                continue;
+            }
+        }
+        // A row that had room for the next word ended where it meant to, and
+        // what follows describes the entry rather than finishing its name.
+        let word = text.split_whitespace().next().map(UnicodeWidthStr::width);
+        room = match (room, word, found.last_mut()) {
+            (Some(room), Some(word), Some(label)) if room <= word + WRAP_MARGIN => {
+                label.push(' ');
+                label.push_str(text);
+                asked.end = texts.len();
+                Some(left)
+            }
+            _ => None,
+        };
+    }
+    if !pointed || !(2..=MAX_CHOICES).contains(&found.len()) {
+        return None;
+    }
+    // What it asks about is above its answers, so the same answers to another
+    // question differ here, and moving the pointer makes no difference.
+    let mut question = Sha256::new();
+    for text in &texts[asked] {
+        question.update(text);
+        question.update("\n");
+    }
+    Some(api::TerminalPrompt {
+        id: digest::hex(&question.finalize()[..8]),
+        choices: (1..)
+            .zip(found)
+            .map(|(number, label)| api::TerminalChoice { number, label })
+            .collect(),
+    })
+}
+
+/// Whether `line` only draws: the edge of a box, or a rule across the screen.
+fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && line.chars().all(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+}
+
+/// How many columns programs leave empty at the edge they wrap at, and the
+/// space before the word that didn't fit.
+const WRAP_MARGIN: usize = 4;
+
+/// `2. Label` or `2) Label`, as its number and its label.
+fn numbered(text: &str) -> Option<(usize, &str)> {
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (number, rest) = text.split_at(digits);
+    let label = rest.strip_prefix(['.', ')'])?.strip_prefix(' ')?.trim();
+    (!label.is_empty()).then_some((number.parse().ok()?, label))
 }
 
 #[cfg(test)]

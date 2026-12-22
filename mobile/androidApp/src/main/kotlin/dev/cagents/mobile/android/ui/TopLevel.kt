@@ -137,6 +137,8 @@ data class Link(
     val startWork: Boolean,
     /** Whether the computer could start work but this phone's pairing doesn't allow it; pairing again does. */
     val startWorkWithheld: Boolean,
+    /** Whether the person can type into the computer's terminals from here. */
+    val typesInTerminals: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -148,6 +150,7 @@ data class Link(
         remote.welcome?.host,
         remote.supports(Feature.StartWork) && remote.projects != null,
         remote.withholds(Feature.StartWork),
+        remote.supports(Feature.TerminalInput),
     )
 }
 

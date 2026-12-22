@@ -89,8 +89,8 @@ fun AttentionScreen(
         // it shows; but not while a conversation opened from it holds the
         // person's eye beside it, as on a tablet.
         LaunchedEffect(inbox, selected, remote.loaded) { if (selected == null) vm.attentionSeen() }
-        val acts = remember(vm, onOpen) {
-            CardActs(onOpen, onDecide = vm::decide, onAnswer = vm::answer, onClear = { vm.clear(listOf(it)) })
+        val acts = remember(vm, onOpen, remote.typesInTerminals) {
+            CardActs(onOpen, onDecide = vm::decide, onAnswer = vm::answer, onClear = { vm.clear(listOf(it)) }, remote.typesInTerminals)
         }
         deciding?.let { session ->
             // In the list's place while it shows: a decision made is a card gone.
@@ -136,6 +136,8 @@ private class CardActs(
     val onDecide: (String) -> Unit,
     val onAnswer: (AttentionEntry, QuickAnswer) -> Unit,
     val onClear: (AttentionEntry) -> Unit,
+    /** Whether the phone can type into terminals, so a terminal's question is answered by opening it. */
+    val typesInTerminals: Boolean,
 )
 
 private fun LazyListScope.section(
@@ -273,8 +275,9 @@ private fun AttentionCard(
         relativeAge(session?.activeAt, now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
-        // The phone only shows a terminal.
-        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer.".takeIf { entry.ask.needsAnswer }
+        // One the phone can type into opens on its question.
+        session?.surface == SessionSurface.Terminal && !(acts.typesInTerminals && target != null) ->
+            "Answer it in its terminal on the computer.".takeIf { entry.ask.needsAnswer }
         target != null -> null
         session != null && entry.ask.needsAnswer -> "Answer it on the computer."
         else -> null

@@ -170,7 +170,7 @@ fn a_phone_nobody_allowed_is_told_so_and_served_nothing() {
 
 #[test]
 fn a_phone_is_served_what_the_person_allowed_until_the_daemon_ends_it() {
-    let phone = Phone::connects(Claim::Unnamed(Allowed::asked()));
+    let phone = Phone::connects(Claim::Unnamed(Allowed::start_work()));
     let mut lease = connected(&phone.listener, Capabilities::supported());
     // Less than its line says.
     answer(&mut lease, Ok(access::Reply::Connected(Allowed::follow())));
@@ -178,7 +178,10 @@ fn a_phone_is_served_what_the_person_allowed_until_the_daemon_ends_it() {
     let api::ServerLine::Welcome(welcome) = phone.told() else {
         panic!("expected a welcome");
     };
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::TerminalInput]
+    );
     assert!(phone.ended.try_recv().is_err());
 
     drop(lease);
