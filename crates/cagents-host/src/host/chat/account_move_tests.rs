@@ -89,6 +89,16 @@ impl Adapter for Idle {
                     ..Step::default()
                 });
             }
+            // Closing one with a turn open waits for its end.
+            Command::Interrupt => {
+                return Ok(Step {
+                    events: vec![Event::Status {
+                        busy: false,
+                        detail: String::new(),
+                    }],
+                    ..Step::default()
+                });
+            }
             _ => return Err("No other work is issued by this fixture".into()),
         }
         Ok(Step {
@@ -500,6 +510,7 @@ fn a_move_leaves_a_conversation_whose_turn_is_running() {
     let (response, steps) = chat.run(|_| {});
     let refused = response.unwrap_err();
     assert_eq!(steps, STEPS[..1], "{refused:?}");
+    assert!(refused.message.contains("busy"), "{refused:?}");
     chat.assert_working();
 }
 
