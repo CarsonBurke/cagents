@@ -6478,6 +6478,63 @@ mv received.part received
 }
 
 #[test]
+fn a_claude_terminal_asks_for_the_subagent_cache_default_unless_settings_decide() {
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let settings = directory.path().join("settings.json");
+    let reported = directory.path().join("reported-lifetime");
+    // Both variables: the lifetime, and the mark that cagents chose it.
+    let hour = "1h 1h";
+    let neither = "unset unset";
+    for (program, chosen, expected) in [
+        ("claude", None, hour),
+        (
+            "claude",
+            Some(r#"{"subagentPromptCacheTtl":"5m"}"#),
+            neither,
+        ),
+        ("claude", Some(r#"{"subagentPromptCacheTtl":"1h"}"#), hour),
+        ("shell", None, neither),
+    ] {
+        match chosen {
+            Some(chosen) => fs::write(&settings, chosen).unwrap(),
+            None => _ = fs::remove_file(&settings),
+        }
+        let entrypoint = directory.path().join(program);
+        fs::write(
+            &entrypoint,
+            "#!/bin/sh\n\
+             printf '%s %s' \"${CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL-unset}\" \
+             \"${CAGENTS_SUBAGENT_CACHE_DEFAULT-unset}\" > lifetime.part\n\
+             /bin/mv lifetime.part reported-lifetime\n",
+        )
+        .unwrap();
+        fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = directory.path().to_str().unwrap();
+        let mut recipe = env_recipe(BTreeMap::from([
+            ("HOME".into(), home.into()),
+            ("CLAUDE_CONFIG_DIR".into(), home.into()),
+        ]));
+        recipe.program = entrypoint.to_str().unwrap().into();
+        recipe.working_directory = directory.path().into();
+        let config = TerminalConfig {
+            execution_environment: Some(crate::terminal_ipc::ChatExecutionEnvironment(
+                recipe.environment.clone(),
+            )),
+            ..TerminalConfig::default()
+        };
+        let (worker, _) = capture_worker_with(recipe, config);
+        crate::test_timing::eventually("the terminal's cache lifetime", || reported.is_file());
+        worker.run();
+        assert_eq!(
+            fs::read_to_string(&reported).unwrap(),
+            expected,
+            "{program} {chosen:?}"
+        );
+        fs::remove_file(&reported).unwrap();
+    }
+}
+
+#[test]
 fn codex_terminal_uses_private_temp_variables_and_cleans_up_on_exit() {
     use std::path::Path;
 

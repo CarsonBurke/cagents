@@ -416,8 +416,9 @@ pub fn is_session_variable(name: &str) -> bool {
 
 /// Forgets the provider session this process was started from, so that no
 /// daemon, window, terminal or conversation it starts inherits that session's
-/// identity or control channels (see [`is_session_variable`]), or its credit
-/// as co-author of commits (see [`coauthor`]).
+/// identity or control channels (see [`is_session_variable`]), its credit as
+/// co-author of commits (see [`coauthor`]), or the subagent cache lifetime
+/// cagents chose for it as the person's own choice.
 ///
 /// # Safety
 ///
@@ -454,6 +455,10 @@ pub unsafe fn detach_session_environment() {
         },
         Some(coauthor::Change::Remove) => unsafe { std::env::remove_var(coauthor::ENVIRONMENT) },
         None => {}
+    }
+    for name in claude::defaulted_subagent_cache(|name| std::env::var_os(name)) {
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(name) };
     }
 }
 
@@ -1057,6 +1062,8 @@ mod tests {
                     claude::PLUGIN_DIRS_ENV,
                     "/before:/private/terminal-conversation-reports:/after",
                 )
+                .env(claude::SUBAGENT_CACHE_ENV, "1h")
+                .env(claude::SUBAGENT_CACHE_DEFAULT_ENV, "1h")
                 .output()
                 .unwrap();
             assert!(
@@ -1080,7 +1087,13 @@ mod tests {
         for (name, _) in PARENT_SESSION {
             assert_eq!(inherited.get(name), None, "{name} reached the child");
         }
-        assert_eq!(inherited.get(claude::REPORT_PLUGIN_ENV), None);
+        for name in [
+            claude::REPORT_PLUGIN_ENV,
+            claude::SUBAGENT_CACHE_ENV,
+            claude::SUBAGENT_CACHE_DEFAULT_ENV,
+        ] {
+            assert_eq!(inherited.get(name), None, "{name} reached the child");
+        }
         for (name, value) in USER_CONFIGURATION {
             assert_eq!(inherited.get(name), Some(value), "{name} was lost");
         }

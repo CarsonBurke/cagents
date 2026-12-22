@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-/// Schema version stored in SQLite `PRAGMA user_version`.
-const SQLITE_FORMAT: i32 = 2;
+/// The version of the tables and of what a saved scan means, stored in SQLite
+/// `PRAGMA user_version`. A catalog of another version is read again.
+pub(super) const SQLITE_FORMAT: i32 = 3;
 
 pub(super) enum LoadOutcome {
     /// Loaded from an up-to-date SQLite catalog.
@@ -180,10 +181,11 @@ fn init_schema(conn: &Connection) -> io::Result<()> {
              scan BLOB NOT NULL
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS entries_mtime
-             ON entries (mtime_sec DESC, mtime_nsec DESC, path ASC);
-         PRAGMA user_version = 2;",
+             ON entries (mtime_sec DESC, mtime_nsec DESC, path ASC);",
     )
     .map_err(map_sql)?;
+    conn.pragma_update(None, "user_version", SQLITE_FORMAT)
+        .map_err(map_sql)?;
     Ok(())
 }
 

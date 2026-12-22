@@ -704,8 +704,308 @@ fn a_confirmed_project_close_waits_for_the_hold_like_any_project_close() {
         },
     ] {
         assert!(
-            matches!(model_access(&edit), Access::Held),
+            matches!(model_access(&edit), Access::Everything),
             "{edit:?} removes the project's panes, retained originals' among them"
+        );
+    }
+}
+
+/// #8777: one terminal whose own restore failed refused every conversation
+/// the update carried over. Held by itself, it refuses only what reaches it,
+/// and never with the code a window answers by waiting for Ready.
+#[test]
+fn a_single_held_terminal_refuses_only_what_reaches_it() {
+    if isolated(
+        "host::recovery_admission::tests::a_single_held_terminal_refuses_only_what_reaches_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    const REASON: &str = "Terminal startup is unconfirmed: fixture";
+    const HELD: &str = "019a0000-0000-7000-8000-00000000000a";
+    const OTHER: &str = "019a0000-0000-7000-8000-00000000000b";
+    let (host, _, registry) = fixture();
+    let root = registry.parent().unwrap().to_owned();
+    host.lock().unwrap().register_client(1);
+    let terminal = |program: &str, arguments: &[&str]| {
+        let recipe = LaunchRecipe {
+            program: program.into(),
+            arguments: arguments
+                .iter()
+                .map(|argument| (*argument).into())
+                .collect(),
+            working_directory: root.join("project"),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        TerminalSession {
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+            resume_hint: None,
+            transcript_path: None,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+        }
+    };
+    let shell = terminal("/bin/sh", &["-c", "exec sleep 1000"]);
+    let held = shell.id;
+    let spawn = |session| ClientRequest::Spawn {
+        session,
+        options: TerminalSpawnOptions::default(),
+    };
+    process_request(&host, 1, spawn(shell)).unwrap();
+    let claude_program = root.join("bin/claude").to_str().unwrap().to_owned();
+    let resume = |id: &str| terminal(&claude_program, &["--resume", id]);
+    {
+        let mut state = host.lock().unwrap();
+        // The program it runs is the fixture's; only what it names matters.
+        state.terminals.get_mut(&held).unwrap().session.launch = resume(HELD).launch;
+        state.hold_original(held, REASON.into());
+    }
+    assert_eq!(
+        host.startup_state(),
+        crate::terminal_ipc::StartupState::Ready,
+        "the other restored conversations reopen"
+    );
+
+    let input = |terminal_id| ClientRequest::Input {
+        terminal_id,
+        bytes: b"typed".to_vec(),
+    };
+    let start = |id: Option<&str>| ClientRequest::ChatStart {
+        session: claude(&root, id.map(str::to_owned)),
+        source: None,
+        terminate_source: false,
+        execution_environment: Default::default(),
+    };
+    let handed_off = |id| {
+        let mut session = claude(&root, None);
+        session.id = id;
+        session
+    };
+    let proof = host.lock().unwrap().proof().clone();
+    for request in [
+        input(held),
+        // Moving it to a chat would drop its record with the hold unresolved.
+        ClientRequest::ChatPreview {
+            session: handed_off(held),
+            source: proof.clone(),
+        },
+        ClientRequest::ChatStart {
+            session: handed_off(held),
+            source: Some(proof.clone()),
+            terminate_source: true,
+            execution_environment: Default::default(),
+        },
+        ClientRequest::ChatStartSelected {
+            session: handed_off(held),
+            source: proof.clone(),
+            token: String::new(),
+        },
+        start(Some(HELD)),
+        spawn(resume(HELD)),
+        // The provider picks one, which could be the held terminal's.
+        spawn(terminal(&claude_program, &["--continue"])),
+        ClientRequest::Shutdown,
+    ] {
+        let refusal = admit(&host, &request).expect_err(&format!("admitted {request:?}"));
+        assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(!refusal.retryable);
+        assert!(refusal.message.ends_with(REASON), "{refusal:?}");
+        // It may have no pane, so the refusal carries the way to end the hold.
+        assert!(
+            refusal
+                .message
+                .contains(&format!("`cagents terminal close {held}`")),
+            "{refusal:?}"
+        );
+    }
+    for request in [
+        input(TerminalId::new()),
+        ClientRequest::ChatPreview {
+            session: handed_off(TerminalId::new()),
+            source: proof.clone(),
+        },
+        start(None),
+        start(Some(OTHER)),
+        spawn(resume(OTHER)),
+        spawn(terminal("/bin/sh", &[])),
+        ClientRequest::ChatCapacitySet { limit: 4 },
+        ClientRequest::CloseTerminalChecked {
+            terminal_id: held,
+            allow_active: true,
+        },
+        ClientRequest::ShutdownTerminal { terminal_id: held },
+    ] {
+        admit(&host, &request).unwrap_or_else(|error| panic!("{request:?}: {error:?}"));
+    }
+
+    // A pending start or a retry names no launch the admission above can read,
+    // so the reservation every start takes refuses a second writer.
+    {
+        let mut state = host.lock().unwrap();
+        for second in [resume(HELD), terminal(&claude_program, &["--continue"])] {
+            let refusal = state.reserve_spawn_of(&second).unwrap_err();
+            assert!(refusal.message.ends_with(REASON), "{refusal:?}");
+            assert!(!state.is_live(&second.id));
+        }
+        // A picker is how an update reopens an agent it can't resume exactly.
+        let picker = agent_recovery::picker_recipe(&resume(HELD).launch).unwrap();
+        let picker = TerminalSession {
+            launch: picker,
+            ..terminal(&claude_program, &[])
+        };
+        for beside in [resume(OTHER), picker] {
+            state.reserve_spawn_of(&beside).unwrap();
+            state.cancel_spawn(beside.id);
+        }
+        // An agent typed into a held shell counts, though its launch can't be
+        // resumed exactly, and one that couldn't be identified could be any.
+        let shell = terminal("/bin/sh", &[]).launch;
+        let observed = terminal(&claude_program, &["--resume", HELD, "--fixture-option"]).launch;
+        let observed = agent_recovery::observed_hint_from_launch(&observed).unwrap();
+        assert!(agent_recovery::recipe_from_hint(&observed).is_none());
+        let resumed = std::mem::replace(
+            &mut state.terminals.get_mut(&held).unwrap().session.launch,
+            shell,
+        );
+        let latest = terminal(&claude_program, &["--continue"]);
+        for (hint, refused) in [
+            (observed.as_str(), vec![resume(HELD), latest.clone()]),
+            (r#"{"version":4}"#, vec![latest]),
+        ] {
+            state.terminals.get_mut(&held).unwrap().session.resume_hint = Some(hint.into());
+            for second in refused {
+                let refusal = state.reserve_spawn_of(&second).unwrap_err();
+                assert!(refusal.message.ends_with(REASON), "{hint}: {refusal:?}");
+            }
+        }
+        let session = &mut state.terminals.get_mut(&held).unwrap().session;
+        session.launch = resumed;
+        session.resume_hint = None;
+    }
+    // Resuming a stopped agent starts the conversation it last ran, which the
+    // request names only by its agent, so the reservation refuses that too.
+    let second = claude(&root, Some(HELD.into()));
+    let refusal = crate::host::chat::process(
+        &host,
+        1,
+        ClientRequest::ChatStart {
+            session: second.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .expect_err("a resume opened a second writer");
+    assert!(refusal.message.ends_with(REASON), "{refusal:?}");
+    {
+        let state = host.lock().unwrap();
+        assert!(!state.is_live(&second.id));
+        admit_chat(&state, &claude(&root, Some(OTHER.into()))).unwrap();
+    }
+    let channel = crate::model::ChannelId::new();
+    let pending = |session: TerminalSession| crate::workspace_model::views::Pane {
+        id: crate::model::CardId::new(),
+        title: "terminal".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: true,
+        width_fraction: 0.5,
+        scope: None,
+        kind: crate::model::CardKind::Terminal(session),
+    };
+    let panes = vec![
+        pending(resume(HELD)),
+        pending(terminal(&claude_program, &["--continue"])),
+    ];
+    for edit in [
+        ModelEdit::CreateChannel {
+            id: channel,
+            repository: root.join("project"),
+            title: "fixture".into(),
+            title_source: Default::default(),
+            checkout: None,
+        },
+        ModelEdit::SeedView {
+            scope: crate::workspace_model::views::Scope::Channel(channel),
+            panes: panes.clone(),
+            closed: Vec::new(),
+        },
+    ] {
+        process_request(&host, 1, ClientRequest::EditWorkspaceModel { edit }).unwrap();
+    }
+    for pane in panes {
+        let crate::model::CardKind::Terminal(session) = &pane.kind else {
+            unreachable!()
+        };
+        let refusal = process_request(
+            &host,
+            1,
+            ClientRequest::CompletePendingTerminal {
+                pane: pane.id,
+                terminal_id: session.id,
+                options: TerminalSpawnOptions::default(),
+            },
+        )
+        .expect_err("a saved pane opened a second writer");
+        assert!(refusal.message.ends_with(REASON), "{refusal:?}");
+        assert!(!host.lock().unwrap().is_live(&session.id));
+    }
+
+    // The request `cagents terminal close` makes, as the refusals tell people to.
+    process_request(
+        &host,
+        1,
+        ClientRequest::ShutdownTerminal { terminal_id: held },
+    )
+    .unwrap();
+    assert!(
+        !host.lifecycle().holds_originals(),
+        "its Close ends the hold"
+    );
+    admit(&host, &ClientRequest::Shutdown).unwrap();
+
+    // One whose outcome is known owes nothing once it exits by itself. One
+    // whose outcome is unknown does, until its record leaves, as when it
+    // closes with the chat it is paired with.
+    for unknown in [false, true] {
+        let exiting = terminal("/bin/sh", &["-c", "read line"]);
+        let id = exiting.id;
+        process_request(&host, 1, spawn(exiting)).unwrap();
+        let handle = {
+            let mut state = host.lock().unwrap();
+            if unknown {
+                state.await_startup_for_test(id);
+            }
+            state.hold_original(id, REASON.into());
+            state.terminals[&id].handle.clone()
+        };
+        admit(&host, &input(id)).unwrap_err();
+        handle.input(b"\n".to_vec()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !handle.is_completed() {
+            assert!(Instant::now() < deadline, "the fixture shell never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(admit(&host, &input(id)).is_err(), unknown);
+        // A stop admitted while it still owes its Close would never finish.
+        assert_eq!(host.lock().unwrap().startup_blocks_shutdown(), unknown);
+        assert_eq!(admit(&host, &ClientRequest::Shutdown).is_err(), unknown);
+        let mut state = host.lock().unwrap();
+        state.retire_terminal(id).unwrap();
+        assert!(state.original_hold(id).is_none());
+        assert!(!state.startup_blocks_shutdown());
+        drop(state);
+        assert!(
+            !host.lifecycle().holds_originals(),
+            "its record takes the hold with it"
         );
     }
 }

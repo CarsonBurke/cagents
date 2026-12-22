@@ -261,6 +261,19 @@ linked. Provider login data and project trust state are not copied. User-authore
 settings and MCP definitions can themselves include environment values or headers;
 those configuration values remain in the private local account home.
 
+Claude sessions that cagents starts keep their subagents' prompt cache for an
+hour instead of Claude Code's five minutes, so a subagent that waits on a build
+or another agent doesn't write its whole context again. Each write costs 2x the
+input price instead of 1.25x, on usage credits too. If your subagents rarely
+wait more than five minutes, or your provider refuses the hour, set
+`"subagentPromptCacheTtl": "5m"` in `~/.claude/settings.json`, which covers
+every account from the next session you start. cagents asks for the hour with
+`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, which overrides an agent definition's
+own `cacheTtl`. It leaves the variable out where your environment already sets
+it, `FORCE_PROMPT_CACHING_5M` or `ENABLE_PROMPT_CACHING_1H`, where a settings file
+chooses a lifetime or runs a policy helper, and where either points Claude Code at
+a gateway or cloud provider.
+
 Claude's default user MCP file is `~/.claude.json`. With `CLAUDE_CONFIG_DIR` set,
 it is `.claude.json` inside that directory. Only the top-level `mcpServers` map
 is deserialized into the new file. Missing configuration is fine; unreadable or
@@ -285,6 +298,7 @@ Provider references checked against the installed CLI versions:
 
 - [Claude settings and configuration locations](https://code.claude.com/docs/en/settings)
 - [Claude user-scoped MCP configuration](https://code.claude.com/docs/en/mcp)
+- [Claude prompt cache lifetimes](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself)
 - [Codex 0.157.1 keyring storage implementation](https://github.com/openai/codex/blob/rust-v0.157.1/codex-rs/login/src/auth/storage.rs)
 
 ## Antigravity's sign-in

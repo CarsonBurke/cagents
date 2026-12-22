@@ -5,9 +5,10 @@ use std::cell::Cell;
 use super::PROTOCOL_VERSION;
 
 pub use cagents_repository::peer_encoding::{
-    CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, PULL_REQUEST_READS,
+    CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, PULL_REQUEST_READS, WORK_DESCRIPTIONS,
     WORKTREE_HEAD_COMPARISON, before_conversation_issues, before_conversation_pull_request_files,
-    before_pull_request_reads, before_worktree_head_comparison, encoding_before,
+    before_pull_request_reads, before_work_descriptions, before_worktree_head_comparison,
+    encoding_before,
 };
 
 /// The first protocol with `ToolStatus::Waiting`. An older client is told such

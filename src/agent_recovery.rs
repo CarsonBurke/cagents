@@ -1616,12 +1616,16 @@ fn preserved_native_environment(
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
     use std::{borrow::Cow, ffi::OsStr, os::unix::ffi::OsStrExt};
 
-    let report_plugin = bytes.split(|byte| *byte == 0).find_map(|entry| {
-        entry
-            .strip_prefix(crate::agent::claude::REPORT_PLUGIN_ENV.as_bytes())?
-            .strip_prefix(b"=")
-            .map(OsStr::from_bytes)
-    });
+    let source = |name: &str| {
+        bytes.split(|byte| *byte == 0).find_map(|entry| {
+            entry
+                .strip_prefix(name.as_bytes())?
+                .strip_prefix(b"=")
+                .map(OsStr::from_bytes)
+        })
+    };
+    let report_plugin = source(crate::agent::claude::REPORT_PLUGIN_ENV);
+    let defaulted = crate::agent::claude::defaulted_subagent_cache(source);
     let mut environment = std::collections::BTreeMap::new();
     for entry in bytes
         .split(|byte| *byte == 0)
@@ -1635,8 +1639,11 @@ fn preserved_native_environment(
             .map_err(|_| "The source environment contains an unsupported variable name")?;
         let value = std::str::from_utf8(&entry[index + 1..])
             .map_err(|_| "The source environment contains a non-UTF-8 value")?;
-        // The commit credit is not the source's configuration: the chat's
-        // start registers it again from the setting.
+        // Neither cagents' subagent cache default nor its commit credit is the
+        // source's configuration: the chat's start decides both again.
+        if defaulted.contains(&name) {
+            continue;
+        }
         let value = if name == crate::agent::coauthor::ENVIRONMENT {
             match crate::agent::coauthor::without_hook(value) {
                 Some(value) => value,
