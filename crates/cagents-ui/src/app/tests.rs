@@ -6257,7 +6257,7 @@ fn initial_native_window_size_replaces_the_estimated_geometry() {
 }
 
 #[test]
-fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_origin() {
+fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origin() {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     app.cards.insert(card, CardRuntime::Settings);
@@ -6267,7 +6267,7 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
     let task = app.update(Message::ResetSettings);
     assert_eq!(
         focused_element(cosmic::Application::dialog(&app).unwrap(), task),
-        Some(widget::Id::new("dialog.reset-settings.cancel"))
+        Some(widget::Id::new("dialog.reset-settings.confirm"))
     );
     assert!(!app.core.keyboard_nav());
     let press = |key, backwards| {
@@ -6280,8 +6280,8 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
             .shift(backwards)
             .event()
     };
-    // Resetting can't be undone, so Enter on the opening focus cancels,
-    // and the reset is one Tab, Shift+Tab or arrow away. Either way focus
+    // Resetting is what was asked for, so Enter on the opening focus does
+    // it, and Cancel is one Tab, Shift+Tab or arrow away. Either way focus
     // wraps within the two actions rather than reaching the window.
     let cancel = widget::Id::new("dialog.reset-settings.cancel");
     let reset = widget::Id::new("dialog.reset-settings.confirm");
@@ -17745,18 +17745,18 @@ fn only_the_discard_confirmations_own_answers_survive_the_modal_guard() {
 }
 
 #[test]
-fn discard_confirmation_starts_on_cancel_and_enter_does_not_admit_a_mutation() {
+fn discard_confirmation_starts_on_discard_and_cancel_does_not_admit_a_mutation() {
     let mut app = context_inspector_test_app(false);
     let opening = app.update(Message::Sidebar(SidebarAction::RequestDiscard {
         key: discard_key(),
         request: discard_request(false),
     }));
-    let cancel = sidebar::discard_cancel_id();
     assert_eq!(
         focused_element(app.dialog().unwrap(), opening),
-        Some(cancel.clone())
+        Some(sidebar::discard_confirm_id())
     );
-    let message = dialog_ui::tests::enter_control(app.dialog().unwrap(), cancel);
+    let message =
+        dialog_ui::tests::enter_control(app.dialog().unwrap(), sidebar::discard_cancel_id());
     assert!(matches!(
         message,
         Message::Sidebar(SidebarAction::CancelDiscard)
@@ -17767,14 +17767,14 @@ fn discard_confirmation_starts_on_cancel_and_enter_does_not_admit_a_mutation() {
 }
 
 #[test]
-fn discard_reexposed_after_transient_close_still_focuses_cancel() {
+fn discard_reexposed_after_transient_close_still_focuses_discard() {
     let mut app = context_inspector_test_app(false);
     drop(app.update(Message::Sidebar(SidebarAction::RequestDiscard {
         key: discard_key(),
         request: discard_request(false),
     })));
     // The transient close owner is drawn above discard. Its actual Cancel
-    // reducer must restore the lower confirmation's safe focus target.
+    // reducer must restore the lower confirmation's own focus target.
     app.dialogs.transient_work_close = Some(window::Id::unique());
     let cancel_upper = dialog_ui::tests::enter_control(
         app.dialog().unwrap(),
@@ -17786,7 +17786,7 @@ fn discard_reexposed_after_transient_close_still_focuses_cancel() {
     let cancel = sidebar::discard_cancel_id();
     assert_eq!(
         focused_element(app.dialog().unwrap(), restoring),
-        Some(cancel.clone())
+        Some(sidebar::discard_confirm_id())
     );
     let enter = dialog_ui::tests::enter_control(app.dialog().unwrap(), cancel);
     assert!(matches!(

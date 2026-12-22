@@ -8,7 +8,7 @@ pub(in crate::host) mod runner;
 mod words;
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::Path,
 };
 

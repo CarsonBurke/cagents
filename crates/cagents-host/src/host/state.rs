@@ -2379,6 +2379,9 @@ impl HostState {
             .get()
             .forget_resident(record.execution_instance());
         self.mobile_chat_ended(id);
+        if let Some(work) = self.services.work() {
+            work.activity_changed(id);
+        }
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
             courier.wake();

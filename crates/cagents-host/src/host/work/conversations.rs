@@ -414,6 +414,33 @@ impl Observed {
     }
 }
 
+/// What GitHub last said of one pull request.
+#[derive(Debug, Default)]
+pub(super) struct Described {
+    pub(super) pull_request: Option<PullRequest>,
+    /// The branch it was opened from,
+    pub(super) branch: Option<String>,
+    /// and the repository that is in.
+    pub(super) head: Option<GitHubRepoKey>,
+    pub(super) finished_at_unix_ms: Option<u64>,
+    /// Why GitHub could not be asked just now. Without a reason, having no
+    /// `pull_request` means that GitHub shows none, which it also says of a
+    /// repository that was renamed or that this account can't see.
+    pub(super) error: Option<String>,
+}
+
+impl From<&crate::github::PullRequest> for Described {
+    fn from(found: &crate::github::PullRequest) -> Self {
+        Self {
+            pull_request: Some(found.to_work(false)),
+            branch: Some(found.head_ref_name.clone()),
+            head: found.head_repository_key(),
+            finished_at_unix_ms: finished_at(found),
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BranchLookup {
     number: Option<u64>,
@@ -1017,15 +1044,17 @@ impl Handle {
     }
 
     pub(in crate::host) fn conversation_identity_changed(&self, conversation: TerminalId) {
+        self.0.holders.wake(conversation);
         if self.0.conversations.watching.load(Ordering::Acquire) {
             self.input_changed(conversation);
         }
     }
 
-    /// A conversation started or settled a turn. One whose inspector is
-    /// still looking for its transcript looks again: Claude writes it with
-    /// the first prompt, and Codex after a resume.
+    /// A conversation started or settled a turn, so what it did is read. One
+    /// whose inspector is still looking for its transcript looks again:
+    /// Claude writes it with the first prompt, and Codex after a resume.
     pub(in crate::host) fn activity_changed(&self, conversation: TerminalId) {
+        self.0.holders.wake(conversation);
         let unlocated = self
             .0
             .conversations
@@ -1344,6 +1373,7 @@ impl Handle {
             let (scanned, again) = match &source {
                 Source::Recorded => {
                     let (scanned, read) = recorded(host, *conversation, &mut items);
+                    self.save_recorded(host, *conversation, &scanned.found);
                     let retry = match read {
                         RecordRead::Complete => None,
                         RecordRead::More => Some(TICK),
@@ -1692,6 +1722,74 @@ impl Handle {
             sooner(&mut next.deadline, due);
         }
         next
+    }
+
+    /// What GitHub says of pull request `key`, asked again once its last
+    /// answer is due as for one that is worked on, or, where it showed none,
+    /// after a minute: someone names it now. Like any lookup, it waits
+    /// out a failure's backoff and a spent quota; this then has what GitHub
+    /// last said, if it ever said anything, and why it could not be asked.
+    pub(super) fn describe<E: crate::repository::ProcessExecutor>(
+        &self,
+        gh: &GitHubService<E>,
+        key: &PullRequestKeyOrd,
+    ) -> Described {
+        let due = |state: &State| {
+            state
+                .observed
+                .get(key)
+                .and_then(|read| {
+                    if read.missing {
+                        Some(read.checked? + OPEN_FOR)
+                    } else {
+                        read.refresh_at(true)
+                    }
+                })
+                .is_none_or(|due| due <= Instant::now())
+        };
+        let ask = {
+            let state = self.conversations();
+            state.lookup_retry().is_none() && due(&state)
+        };
+        let mut pass = Pass::default();
+        if ask {
+            let lookup = Lookup::PullRequest(key.clone());
+            self.run_single(gh, &mut pass, Relation::Edited, lookup, 0);
+        }
+        let mut state = self.conversations();
+        if state.observed.len() > KEPT_OBSERVED {
+            state.prune_caches();
+        }
+        let read = state.observed.get(key).cloned().unwrap_or_default();
+        let error = match pass.limited.values().next() {
+            Some(limit) => Some(limit.to_string()),
+            None if read.failures > 0 || due(&state) => Some(
+                state
+                    .forge_error
+                    .clone()
+                    .unwrap_or_else(|| "GitHub did not answer".to_owned()),
+            ),
+            None => None,
+        };
+        let (head, branch) = read
+            .head_branch
+            .map(|head| (head.repository, head.name))
+            .unzip();
+        Described {
+            pull_request: read.pull_request,
+            branch,
+            head,
+            finished_at_unix_ms: read.finished_at_unix_ms,
+            error,
+        }
+    }
+
+    /// Everything GitHub said was read `by` longer ago.
+    #[cfg(test)]
+    pub(super) fn age_observations(&self, by: Duration) {
+        for read in self.conversations().observed.values_mut() {
+            read.checked = read.checked.and_then(|checked| checked.checked_sub(by));
+        }
     }
 
     fn run_lookups<E: crate::repository::ProcessExecutor>(
@@ -2174,7 +2272,7 @@ fn observed_now(
 }
 
 /// When `found` merged or, not merged, closed.
-fn finished_at(found: &crate::github::PullRequest) -> Option<u64> {
+pub(super) fn finished_at(found: &crate::github::PullRequest) -> Option<u64> {
     let at = found
         .merged_at
         .as_deref()
@@ -2380,7 +2478,7 @@ fn same_repository(named: &RepoKeyOrd, own: &GitHubRepoKey) -> bool {
 }
 
 /// `..` and `.` removed lexically: the directory may no longer exist.
-fn normalize(path: &Path) -> PathBuf {
+pub(super) fn normalize(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {
@@ -2848,7 +2946,7 @@ struct Measured {
 ///
 /// Returns nothing new while the conversation ID is still `known`.
 /// Waits between searches that found nothing: 5 s, doubling to 2 min.
-fn search_backoff(missed: u32) -> Duration {
+pub(super) fn search_backoff(missed: u32) -> Duration {
     (Duration::from_secs(5) * 2_u32.saturating_pow(missed.saturating_sub(1).min(5)))
         .min(Duration::from_secs(120))
 }
@@ -3024,7 +3122,7 @@ enum RecordRead {
 
 /// Whether cagents' own record of `provider`'s conversations is read for
 /// their work, rather than a transcript file of the provider's.
-fn recorded_provider(provider: Provider) -> bool {
+pub(super) fn recorded_provider(provider: Provider) -> bool {
     matches!(
         provider,
         Provider::Omp | Provider::Antigravity | Provider::Muse

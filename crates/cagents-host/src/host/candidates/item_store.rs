@@ -6,7 +6,10 @@ use uuid::Uuid;
 
 use crate::candidates::items::{Comment, Given, ItemRecord, Look, Place};
 
-use super::store::{Store, commit_change, database, encode};
+use super::{
+    run_store::UNFINISHED,
+    store::{Store, commit_change, database, encode},
+};
 
 type Result<T> = std::result::Result<T, String>;
 

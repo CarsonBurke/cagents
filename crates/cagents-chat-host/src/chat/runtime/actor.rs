@@ -298,7 +298,7 @@ impl Actor {
         let mut garbage_lines = 0usize;
         let mut garbage_total = 0u64;
         let mut last_ignored = None;
-        let mut startup_progress = self.started;
+        let mut startup_progress = None;
         let mut metadata_changed = false;
         loop {
             if !provider_exited && self.stop.load(Ordering::Acquire) {
@@ -437,7 +437,7 @@ impl Actor {
                 self.first_frame = true;
                 let step = self.adapter.receive(frame)?;
                 self.provider_step(step)?;
-                startup_progress = Instant::now();
+                startup_progress = Some(Instant::now());
             }
             // Move any unread suffix once per poll. `scanned` is already
             // relative to this suffix, including when it holds a partial line.

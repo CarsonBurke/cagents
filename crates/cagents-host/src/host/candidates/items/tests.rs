@@ -137,6 +137,7 @@ fn a_comment_follows_its_branch_into_a_pull_request_and_outlives_the_branch() {
         project: "/other/.git".into(),
         key: ItemKey::Worktree("/other/tree".into()),
         pull_request: Some("https://GitHub.com/Me/Repo/pull/7/".into()),
+        worktree: None,
     };
     let no_project = ItemRef {
         project: PathBuf::new(),

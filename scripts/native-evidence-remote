@@ -66,7 +66,8 @@ HOST may also come from CAGENTS_EVIDENCE_REMOTE, and DIR from
 CAGENTS_EVIDENCE_TASK. DIR's name, at most 18 letters, digits, dots, hyphens
 or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
 
-  pair --before SOURCE --after SOURCE --steps FILE [--integrated | --cef] [--keep-on-failure SECONDS] [START OPTIONS]
+  pair --before SOURCE --after SOURCE --steps FILE [--integrated | --cef] [--after-from TASK]
+       [--keep-on-failure SECONDS] [START OPTIONS]
                   The whole comparison in one command: for each side, build
                   it, start a session, run FILE, stop it, and bring back its
                   shots. The after side goes first, so FILE failing there ends
@@ -80,6 +81,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   and stays pinned for retries. START OPTIONS, such as --width PX, --portal gtk or
                   --codex tool-rows, --ui-scoped-fixture or --codex-executable /host/path/codex,
                   go to each side's start. Executable paths name files on HOST.
+                  --after-from takes the after side as build --from does.
                   --keep-on-failure leaves the session whose steps failed
                   open for up to SECONDS (1-1800, never past its --limit), to
                   look at with drive and shot; stop, or the next pair or build
@@ -93,7 +95,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   Follow the task's pair again, from its last lines, and exit
                   with its status; 75 if SECONDS pass while it still runs.
   cancel          End the task's running pair, its builds and its session.
-  build SIDE SOURCE [--integrated | --cef]
+  build SIDE SOURCE [--integrated | --cef | --from TASK]
                   Copy SOURCE to HOST and give HOST its executables. SOURCE is
                   a checkout directory, whose uncommitted and untracked files
                   are included, or a revision such as origin/main. A main
@@ -103,7 +105,11 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   executables go to HOST; a revision builds on HOST.
                   --integrated builds the UI with the embedded browser and its
                   CEF browser host on HOST, as it does for both sides of a
-                  pair. --cef passes --cef explicitly.
+                  pair. --cef passes --cef explicitly. --from copies the
+                  executables of TASK's after side on HOST instead, which must
+                  be a browserless build of exactly SOURCE's commit, made
+                  without compiler settings such as RUSTFLAGS, so one build
+                  serves many tasks.
   shot NAME [--lossless] [--notification]
                   Capture on HOST and bring back shots/SIDE-NAME.webp;
                   --lossless keeps every pixel, and --notification draws the
@@ -196,16 +202,17 @@ ssh_command_line="${ssh_command[*]}"
 supervisor=(/usr/bin/python3 -I "$tool_root/scripts/cargo-gate-command.py" --wrapper native-evidence-remote)
 client=(/usr/bin/python3 -I "$tool_root/scripts/offload_client.py")
 transfer_seconds=${CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS-180}
-command_seconds=${CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS-7200}
+command_seconds=${CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS:-7200}
 
 transfer() {
     "${client[@]}" local --supervise native-evidence-remote --drain-on-exit --timeout "$transfer_seconds" /dev/null "$@"
 }
 
+# SECONDS may be empty, for no limit.
 remote_command() {
     local seconds=$1
     shift
-    "${supervisor[@]}" --drain-on-exit --timeout "$seconds" /dev/null "${client[@]}" low "$@"
+    "${supervisor[@]}" --drain-on-exit ${seconds:+--timeout "$seconds"} /dev/null "${client[@]}" low "$@"
 }
 
 # Replay only transfers of the same data to the same destination, or reads
@@ -231,6 +238,9 @@ on_host() {
     local -a runner=(remote_command "$transfer_seconds")
     case $1 in
         --long) runner=(remote_command "$command_seconds"); shift ;;
+        # The gate there limits each build once it has a slot, and its wait
+        # for one is no reason to lose it.
+        --build) runner=(remote_command ""); shift ;;
         --transfer) runner=(transfer); shift ;;
     esac
     local script=$1
@@ -645,7 +655,7 @@ app_settings() {
 # revision or the integrated lane. Verify the source before taking executables
 # and check the build receipt before recording the revision locally.
 build_on_host() {
-    on_host --long "$locked_prelude
+    on_host --build "$locked_prelude
 $(compiler_settings)"'
         command=$1 side=$2 checkout=$3 expected=$4
         shift 4
@@ -692,25 +702,36 @@ record_source() {
 }
 
 cmd_build() {
-    local side=${1:-} source=${2:-} build_options=()
+    local side=${1:-} source=${2:-} build_options=() from=
     case $side in before | after) ;; *) die 'side must be before or after' 2 ;; esac
     [ -n "$source" ] || die 'build needs a checkout or revision' 2
     shift 2
     while [ "$#" -gt 0 ]; do
         case $1 in
             --integrated | --cef) build_options+=("$1"); shift ;;
+            --from) from=${2:-}; require_producer "$from"; shift 2 ;;
             *) die "unknown build option: $1" 2 ;;
         esac
     done
+    [ -z "$from" ] || [ "${#build_options[@]}" -eq 0 ] ||
+        die '--from takes browserless executables; build --integrated on its own' 2
     resolve_source "$source"
-    build_source "$side" "$source" "${build_options[@]}"
+    build_source "$side" "$source" "$from" "${build_options[@]}"
+}
+
+# The task on HOST whose build another one takes, by its name there.
+require_producer() {
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,17}$ ]] || die "name the task on $host that holds the build: ${1:-none given}" 2
+    [ "$1" != "$name" ] || die "$1 is this task; name another task that holds the build" 2
+    ! build_environment_changed || die "a build taken from $1 can't have your compiler settings; unset them, or build this side" 2
 }
 
 # Build the source already resolved by the caller. A pair resolves both sides
 # before building either, so the comparison and the builds use the same trees.
+# FROM names the task whose build of this commit the side takes, or is empty.
 build_source() {
-    local side=$1 source=$2 checkout
-    shift 2
+    local side=$1 source=$2 from=$3 checkout
+    shift 3
     local -a build_options=("$@")
     # A pair snapshots the tool once, so both sides run the same one.
     tool_commit=${pair_tool_commit:-$(snapshot "$tool_source")}
@@ -722,6 +743,17 @@ $locked_prelude"'
         # Executables the sentinel here built of a main commit, which
         # native-evidence here takes instead of building.
         [ ! -f "${CAGENTS_EVIDENCE_MAIN_BUILDS:-$HOME/.local/state/cagents-main-sentinel/builds}/$2/arguments" ] || echo prebuilt
+        # Another task whose build of this commit the caller named.
+        if [ -n "$4" ]; then
+            producer=$HOME/.local/state/cev/$4/target-after
+            held=$(sed -n 4p "$producer/evidence-source" 2>/dev/null) || held=
+            if [ "$held" = "$2" ]; then
+                digest=$(sha256sum 2>/dev/null <"$producer/evidence-arguments") || digest=none
+                echo "producer ${digest%% *} $producer/dev-runtime"
+            else
+                echo "other ${held:-nothing}"
+            fi
+        fi
         # A browserless build of this very commit the side already holds,
         # and what it was built with, which the build here checks in full.
         record=$task/target-$1/evidence-source
@@ -748,8 +780,8 @@ $locked_prelude"'
             [ "$(git -C "$tool" rev-parse HEAD)" != "$3" ]; then
             exit 11
         fi
-    ' "$side" "$source_commit" "$tool_commit") || running=$?
-    local current=
+    ' "$side" "$source_commit" "$tool_commit" "$from") || running=$?
+    local current= producer= expected=
     ! grep -qx prebuilt <<<"$answer" || build_environment_changed || prebuilt=true
     current=$(sed -n 's/^current //p' <<<"$answer")
     case $running in
@@ -760,13 +792,28 @@ $locked_prelude"'
         255) die "could not reach $host over ssh, or it lost the connection" 255 ;;
         *) exit "$running" ;;
     esac
+    # Another task's build is taken only if this one would have built the same:
+    # its commit, from the same arguments, without compiler settings. A retry
+    # uses its own copy, even once the other task has moved on.
+    if [ -n "$from" ]; then
+        expected=$(build_arguments "$source_checkout" "$source_commit" | sha256sum | cut -d' ' -f1)
+        producer=$(sed -n "s/^producer $expected //p" <<<"$answer")
+        [ -n "$producer" ] || [ "$current" = "$expected" ] || case $answer in
+            *'producer '*) die "$from on $host built $source_commit with other build arguments or compiler settings; build this side without taking its executables" ;;
+            *) die "$from on $host holds $(sed -n 's/^other //p' <<<"$answer"), not a finished after build of $source_commit" ;;
+        esac
+    fi
     sync_checkout tool "$tool_source" "$tool_commit" >/dev/null
     local upload= options=()
     # Built here and main's prebuilt executables are browserless; the
     # integrated and CEF lanes compile on HOST.
     # The host's side may already hold exactly this; its build then checks
     # that in full and compiles nothing, so neither does this one.
-    if [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ] &&
+    if [ -n "$from" ]; then
+        # Its own copy is left alone, so a retry can't lose it to a change in
+        # the other task's build midway.
+        [ "$current" = "$expected" ] || options=(--executables "$producer")
+    elif [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ] &&
         [ -n "$current" ] && [ "$current" = "$(build_record "$source_checkout" | sha256sum | cut -d' ' -f1)" ]; then
         printf 'the %s side on %s is already built from %s\n' "$side" "$host" "$source_commit"
     elif [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ]; then
@@ -918,7 +965,7 @@ pin_pair_before() {
 }
 
 cmd_pair() {
-    local before='' after='' steps='' options=() build_options=() keep=0
+    local before='' after='' steps='' options=() build_options=() keep=0 after_from=
     while [ "$#" -gt 0 ]; do
         case $1 in
             --before) before=${2:-}; shift 2 || die '--before needs a source' 2 ;;
@@ -930,6 +977,7 @@ cmd_pair() {
                 ;;
             --after) after=${2:-}; shift 2 || die '--after needs a source' 2 ;;
             --steps) steps=${2:-}; shift 2 || die '--steps needs a file' 2 ;;
+            --after-from) after_from=${2:-}; require_producer "$after_from"; shift 2 ;;
             --width | --height | --portal | --codex | --limit | --wait-lock | --instance | --startup-timeout | --daemon-trace)
                 [ "$#" -ge 2 ] || die "$1 needs a value" 2
                 options+=("$1" "$2")
@@ -949,6 +997,8 @@ cmd_pair() {
     [ -n "$before" ] && [ -n "$after" ] && [ -n "$steps" ] ||
         die 'pair needs --before, --after and --steps' 2
     [ -f "$steps" ] || die "no steps file: $steps" 2
+    [ -z "$after_from" ] || [ "${#build_options[@]}" -eq 0 ] ||
+        die '--after-from takes browserless executables; build --integrated on its own' 2
     # A steps file Bash cannot parse fails on the first side's session, so
     # check it before anything is built.
     local parsed
@@ -978,13 +1028,13 @@ cmd_pair() {
         if [ "$side" = before ]; then
             source_checkout=$before_checkout source_head=$before_head source_commit=$before_commit
             if [ "$pin" = true ]; then
-                build_source before "$before"
+                build_source before "$before" ''
             else
-                build_source before "$before" "${build_options[@]}"
+                build_source before "$before" '' "${build_options[@]}"
             fi
         else
             source_checkout=$after_checkout source_head=$after_head source_commit=$after_commit
-            build_source after "$after" "${build_options[@]}"
+            build_source after "$after" "$after_from" "${build_options[@]}"
         fi
         printf 'running %s on %s\n' "$side" "$host"
         status=0

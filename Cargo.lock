@@ -1174,6 +1174,7 @@ dependencies = [
  "hkdf",
  "jiff",
  "libc",
+ "memchr",
  "notify",
  "p256",
  "postcard",

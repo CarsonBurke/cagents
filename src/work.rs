@@ -1,5 +1,8 @@
 //! The Work board's shared-library session and settings adapters.
 
+pub mod holders;
+pub mod show;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{

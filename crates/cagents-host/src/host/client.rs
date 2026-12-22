@@ -41,6 +41,7 @@ mod dispatch;
 use dispatch::process_admitted_request;
 mod named;
 mod project_sessions;
+pub(in crate::host) use project_sessions::{close_worktree_sessions, worktree_sessions};
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
 #[cfg(feature = "development")]

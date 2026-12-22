@@ -12,8 +12,8 @@ use crate::terminal_ipc::named::{
     MobileSessions, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkHolders, WorkHoldersReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -84,6 +84,7 @@ pub(super) fn serve(
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
+        || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
     {
         match CustodyReply::new(host, client_id) {
             Ok(reply) => Some(reply),
@@ -506,6 +507,29 @@ fn dispatch(
             };
             let response = candidates.process_steward(host, request.authority, request.request)?;
             reply::<CandidateSteward>(frame, proof, CandidateStewardReply(response), Vec::new())
+        }
+        Some(WorkHolders::CAPABILITY) => {
+            let WorkHolders { scope } = payload::<WorkHolders>(frame)?;
+            let holders = work_reader(host, client_id, &scope)?
+                .held(host, &scope)
+                .map_err(|message| {
+                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                })?;
+            reply::<WorkHolders>(frame, proof, WorkHoldersReply(holders), Vec::new())
+        }
+        Some(WorkShow::CAPABILITY) => {
+            use crate::agent_execution::Origin;
+            let WorkShow { authority, asked } = payload::<WorkShow>(frame)?;
+            let mut shown = work_reader(host, client_id, &asked.scope)?
+                .show(host, &asked)
+                .map_err(|message| {
+                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                })?;
+            shown.asker = match super::super::agent_execution::caller(host, &authority) {
+                Ok((Origin::Child { parent }, _)) => Some(parent),
+                _ => None,
+            };
+            reply::<WorkShow>(frame, proof, WorkShowReply(shown), Vec::new())
         }
         Some(CandidateItems::CAPABILITY) => {
             use crate::candidates::items::ItemRequest;
@@ -946,6 +970,53 @@ fn dispatch(
                 }
             }
         }
+        Some(crate::worktree_deletion::Request::CAPABILITY) => {
+            use super::super::work::removal::deletion;
+            use crate::worktree_deletion::{Reply, Request};
+            let request = payload::<Request>(frame)?;
+            // Admitted as the Work board's plan and removal: only a person
+            // deletes a worktree.
+            let baseline = ClientRequest::Work(match &request {
+                Request::Review { .. } => crate::work::Request::RemovalPlan {
+                    scope: crate::work::Scope::All,
+                    item: String::new(),
+                    fetch: false,
+                },
+                Request::Delete(confirmed) => {
+                    crate::work::Request::Remove(Box::new(crate::work::Removal {
+                        scope: crate::work::Scope::All,
+                        item: String::new(),
+                        token: confirmed.token.clone(),
+                        keep: crate::work::Keep::Snapshot,
+                        delete_branch: confirmed.delete_branch,
+                    }))
+                }
+            });
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            let gate = control_gate(host);
+            let shared = gate.shared();
+            admit_shared_request(host, client_id, &baseline)?;
+            // Reading the content can take minutes, and the reservation a
+            // deletion installs takes the exclusive gate.
+            drop(shared);
+            let outcome = match request {
+                Request::Review { repository, path } => {
+                    deletion::review(host, client_id, &repository, &path)
+                        .map(|review| Reply::Reviewed(Box::new(review)))
+                }
+                Request::Delete(confirmed) => {
+                    let outcome = deletion::delete(host, client_id, &confirmed);
+                    // Wake retention even on partial failure after sessions closed.
+                    crate::daemon::wake();
+                    outcome
+                }
+            };
+            let outcome = outcome.map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+            })?;
+            reply::<Request>(frame, proof, outcome, Vec::new())
+        }
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             use device_service::file_upload::TerminalFilePart;
             let part = payload::<TerminalFilePart>(frame)?;
@@ -1179,6 +1250,32 @@ fn automation_response(
             false,
         )),
     }
+}
+
+/// Admits a read of what the Work board of `scope` shows as the board's own
+/// read is.
+fn work_reader(
+    host: &SharedHost,
+    client: ClientId,
+    scope: &crate::work::Scope,
+) -> Result<super::super::work::Handle, ProtocolError> {
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(
+        host,
+        client,
+        &ClientRequest::Work(crate::work::Request::Board {
+            scope: scope.clone(),
+            fresh: false,
+        }),
+    )?;
+    host.services().work().ok_or_else(|| {
+        ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "The Work board is unavailable",
+            false,
+        )
+    })
 }
 
 fn candidate_reader(
