@@ -475,9 +475,12 @@ impl<'a> Sessions<'a> {
     fn contributor(&self, share: &Share<'_>) -> Contributor {
         let Share {
             last,
-            first_at_unix_ms,
-            last_at_unix_ms,
-            by_subagent,
+            span:
+                Span {
+                    first_at_unix_ms,
+                    last_at_unix_ms,
+                    by_subagent,
+                },
         } = *share;
         let member = self.members.get(&last.lineage);
         let session = member.map_or(last.session, |member| member.session.id);
