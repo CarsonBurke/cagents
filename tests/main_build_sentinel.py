@@ -1098,6 +1098,36 @@ if Path('warning-' + lane).exists():
             self.tick()
         self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
 
+    def test_a_pass_that_becomes_overdue_during_a_lane_queues_for_the_next_one(self):
+        _, second, *_ = sentinel.TEST_LANES
+        with (self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST=second),
+              patch.object(sentinel, "TEST_PASS_YIELD_LIMIT", sentinel.MAIN_FETCH_INTERVAL)):
+            self.tick()
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+
+    def test_an_overdue_pass_interrupted_in_its_tick_keeps_the_lanes_it_finished(self):
+        interrupted = list(sentinel.TEST_LANES)[3]
+        run = subprocess.run
+
+        def stop_at_lane(args, *parameters, **options):
+            log = getattr(options.get("stdout"), "name", None)
+            if str(log).endswith(f"-test-{interrupted}.log"):
+                raise KeyboardInterrupt
+            return run(args, *parameters, **options)
+
+        with self.slow_test_lanes():
+            self.tick()
+        self.now += sentinel.TEST_PASS_YIELD_LIMIT
+        with (patch.object(sentinel.subprocess, "run", side_effect=stop_at_lane),
+              self.assertRaises(KeyboardInterrupt)):
+            self.tick()
+        self.now += 120
+        self.tick()
+        # The interrupted lane never started, so each lane ran exactly once.
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+
     def test_a_pass_deferred_onto_newer_tips_keeps_its_age_and_joins_the_queue(self):
         with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
             self.tick()

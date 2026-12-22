@@ -937,7 +937,6 @@ def test_commit(repository, directory, state, sha, background=False):
     deferrals = progress.get("deferrals", 0)
     # Kept across deferrals, even onto a newer tip, so they cannot restart it.
     since = progress.get("since", time.time())
-    yielding = background and deferrals < MAX_BUILD_DEFERRALS and not pass_overdue(progress)
     yielded_for_fetch = False
     packages = workspace_packages(checkout)
     # Keep the baseline from before any lane could create a marker another
@@ -949,8 +948,17 @@ def test_commit(repository, directory, state, sha, background=False):
     remaining = [lane for lane in TEST_LANES if lane not in lanes
                  and (lane not in TEST_LANE_MANIFESTS or (checkout / TEST_LANE_MANIFESTS[lane]).exists())]
 
+    def keep_progress(keep, deferrals):
+        state["background_tests"] = {
+            "sha": sha, "since": since, "deferrals": deferrals, "markers_before": markers_before,
+            "lanes": {lane: entry for lane, entry in lanes.items() if keep(entry["status"])},
+        }
+        save(state_path, state)
+
     def run_lane(track_checkout, lane):
         print(f"main-build-sentinel: {sha} test {lane}", flush=True)
+        # The pass can become overdue while an earlier lane runs.
+        yielding = background and deferrals < MAX_BUILD_DEFERRALS and not pass_overdue({"since": since})
         started = time.monotonic()
         command = test_command(lane, packages, track_checkout)
         path = directory / "logs" / f"{sha}-test-{lane}.log"
@@ -1005,6 +1013,11 @@ def test_commit(repository, directory, state, sha, background=False):
                 lanes[lane] = entry
                 if background and entry["status"] == DEFERRED:
                     break
+                if background:
+                    # An overdue pass runs for hours in one tick; a restart
+                    # must not cost it the lanes that finished. A lane the
+                    # restart itself stopped is not one of them.
+                    keep_progress(lambda status: status in (0, CODE_FAILURE), deferrals)
                 # Give the next tick a chance to check main once another fetch
                 # is due, unless the pass has already waited long enough.
                 if (background and index + 1 < len(remaining) and main_fetch_due(state)
@@ -1022,13 +1035,8 @@ def test_commit(repository, directory, state, sha, background=False):
     if background:
         admission_deferred = any(entry["status"] == DEFERRED for entry in lanes.values())
         if admission_deferred or yielded_for_fetch:
-            state["background_tests"] = {
-                "sha": sha, "since": since,
-                "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + int(admission_deferred)),
-                "markers_before": markers_before,
-                "lanes": {lane: entry for lane, entry in lanes.items() if entry["status"] != DEFERRED},
-            }
-            save(state_path, state)
+            keep_progress(lambda status: status != DEFERRED,
+                          min(MAX_BUILD_DEFERRALS, deferrals + int(admission_deferred)))
             verdict["deferred"] = True
             verdict["passed"] = False
             return verdict
