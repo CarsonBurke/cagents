@@ -220,7 +220,7 @@ fn abbreviated(before: &str) -> bool {
 fn says_something(sentence: &str) -> bool {
     let words = sentence
         .split_whitespace()
-        .filter(|word| word.contains(char::is_alphabetic))
+        .filter(|word| word.contains(char::is_alphabetic) || word.starts_with('#'))
         .count();
     // A script written without spaces says it in one word.
     let spaceless = sentence.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
