@@ -17017,7 +17017,7 @@ fn an_amend_stops_when_the_last_commit_changes() {
         amend: true,
     });
     for (head, changed) in [("1".repeat(40), false), ("2".repeat(40), true)] {
-        model.source_control.as_mut().unwrap().head_oid = Some(head);
+        model.source_control.as_mut().unwrap().head_oid = Some(head.into());
         let source = model.source_control.as_ref().unwrap();
         assert_eq!(state.wants_amended_message(source), None);
         assert_eq!(warned(&model, &state), changed);
