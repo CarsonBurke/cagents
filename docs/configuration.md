@@ -29,8 +29,8 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Terminal transcripts: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/transcripts/`
 - Cache, when present: `${XDG_CACHE_HOME:-$HOME/.cache}/cagents/`
 - Diagnostics and the GitHub status cache: `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
-- Daemon socket and lock: `$XDG_RUNTIME_DIR/cagents/` (shared by full and
-  browserless builds; protocol changes do not create a second owner)
+- Daemon socket and lock: `$XDG_RUNTIME_DIR/cagents/` (protocol
+  changes do not create a second owner)
 - Claims on the saved data, which keep a daemon or window from another runtime
   directory off it: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/claims/`
 - The last boot whose resume of stopped sessions has run, so that a daemon

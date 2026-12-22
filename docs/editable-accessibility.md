@@ -41,7 +41,7 @@ the runtime focus-operation/event ordering, multiline selection and the adapter'
 typed replacement/refusal. Compilation, these tests and native acceptance remain
 pending until the reserved build lane is released.
 
-Native acceptance must use the matched browserless development runner and an
+Native acceptance must use the matched development runner and an
 owned private XDG/AT-SPI session. Check Settings search, a dialog, a multiline
 form, secret permission input, ordinary typing/IME/undo and focus traversal. The
 PID-pinned `scripts/probe-editable-accessibility` inspects one uniquely named

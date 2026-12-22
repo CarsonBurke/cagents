@@ -83,7 +83,7 @@ watchdog abort, may leave only startup/readiness evidence; its exact cause is
 unknown rather than guessed from a missing exit record.
 
 Raw debug output remains local and explicit. Use
-`scripts/run-development --browserless --debug --log-file /var/tmp/cagents-ui.log`
+`scripts/run-development --debug --log-file /var/tmp/cagents-ui.log`
 or explicitly set `CAGENTS_LOCAL_DEBUG=1` when invoking a binary. This enables
 foreground standard-error tracing and raw panic reports, each with a
 backtrace, recovered panics included; set `RUST_BACKTRACE` to choose

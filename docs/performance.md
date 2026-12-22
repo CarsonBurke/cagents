@@ -41,7 +41,7 @@ sh scripts/run-redraw-latency /tmp/cagents-redraw-reference
 
 The output directory must not already exist. Relative paths are resolved from
 the directory where the script is invoked. This `latency-harness` lane builds
-the CLI, host, and browserless UI separately in **release** mode, then runs five
+the CLI, host, and UI separately in **release** mode, then runs five
 fresh UI processes with private HOME and XDG directories. Each run walks eight
 synthetic unloaded cards with a fixed seed: 32 warmups and 256 recorded
 adjacent focus changes. No user sessions or PTYs are loaded. It requires a
@@ -84,7 +84,7 @@ every `SPINNER_BACKGROUND_FRAME` (500 ms), turning the arc thirty degrees,
 `SPINNER_BACKGROUND_STEP`. Measure the UI process with one busy agent on
 screen:
 
-1. Run `scripts/run-development --browserless` without `--debug` in a nested
+1. Run `scripts/run-development` without `--debug` in a nested
    session, using the isolated environment from
    [chat-composer-fixture.md](chat-composer-fixture.md). The fixture's first
    turn stays busy, so its channel shows sidebar, tab and footer spinners
@@ -379,7 +379,7 @@ performance qualification.
 ## Pane open
 
 ```sh
-RUST_LOG=cagents::pane_open=trace scripts/run-development --browserless --debug --log-file /var/tmp/cagents-pane-open.log
+RUST_LOG=cagents::pane_open=trace scripts/run-development --debug --log-file /var/tmp/cagents-pane-open.log
 ```
 
 The `cagents::pane_open` target timestamps one pane's way onto the screen in
@@ -475,7 +475,7 @@ The worker starts incremental Ghostty compression after two seconds of quiet
 scrollback activity. It spaces pending steps by 25 ms and clears the deadline
 when the pass is complete. Hibernation still runs a full compression pass.
 
-On fw16, a browserless `dev-runtime` session loaded the same 15,996-line colorized
+On fw16, a `dev-runtime` session without the browser host loaded the same 15,996-line colorized
 Git diff into each of 20 interactive shells, then waited 12 seconds after all
 shells finished writing. The `714eb64d3` baseline and `77fc43cd7` candidate used
 the same UI and CLI executables with the same viewport and fixture. The daemon
@@ -575,8 +575,8 @@ in this reference; no before/after claim is made for those cases.
 After most messages, `Cagents::update` runs a tail of whole-workspace
 projection: sidebar channels and worktree panes, worktree protections,
 selection, source control, transcript probes and chrome. Terminal wakes that
-change no metadata, and repaint-only ticks (`ChatUi` ticks and, in the
-integrated build, browser progress ticks), now skip it. A wake whose only
+change no metadata, and repaint-only ticks (`ChatUi` ticks and
+browser progress ticks), now skip it. A wake whose only
 change is a reported terminal title (OSC 0/2) runs only chrome, which includes
 the window title. Reported titles on their own cause at most one save, and
 one publication to shared views, every three seconds. The unit tests in `crates/cagents-ui/src/app/terminal_output_tests.rs`
@@ -643,7 +643,7 @@ rebuilds every card's chrome. A visible streaming conversation's
 `ChatUi(Wake)` costs about 2 ms of update each, outside the projection, and is
 the largest remaining cost while typing.
 
-The native workload has no script. In the browserless development runner,
+The native workload has no script. In the development runner,
 inside a nested niri session with fresh private HOME and XDG directories, open
 20 terminals with Ctrl+Shift+T. Then use `cagents terminal write` to start one
 of these in every terminal:
