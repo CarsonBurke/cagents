@@ -417,6 +417,8 @@ fn amending_keeps_a_wrapped_subject_and_refuses_another_last_commit() {
         matches!(amended, CommitOutcome::Created { .. }),
         "{amended:?}"
     );
+    let kept = git_output(root, &["log", "-1", "--format=%B"]);
+    assert_eq!(String::from_utf8(kept).unwrap().trim_end(), wrapped);
 }
 
 /// A repository with a staged change and a `pre-commit` hook running
