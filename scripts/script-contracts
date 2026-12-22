@@ -253,7 +253,7 @@ JOBS = (
               syntax=(("bash", "tests/fixtures/seed-refusal-scene.sh"),)),
         Suite("conversation work fixture", "tests/conversation_work_fixture.py",
               sources=("tests/fixtures/conversation-work.py", "tests/fixtures/conversation-work/frames.jsonl",
-                       "tests/fixtures/fixture-gh.sh"),
+                       "tests/fixtures/fixture-gh.sh", "crates/cagents-repository/src/github/review_refresh.rs"),
               syntax=(("sh", "tests/fixtures/fixture-gh.sh"),)),
         Suite("Work board projects fixture", "tests/work_board_projects_fixture.py",
               sources=("tests/fixtures/work-board-projects.py", "tests/fixtures/fixture-gh.sh"),

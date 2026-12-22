@@ -175,14 +175,21 @@ Claude Code records them:
 | #47 Page the archive by number, **Edited**, worktree `pr-47-rework` | read it with `gh pr view 47`, added a worktree on a new local branch `pr-47-rework` from its head, edited and committed there without pushing | open, octocat's; its head is the worktree's parent, so the row marks commits not pushed to it |
 | #12 and #29, **Mentioned** | named by URL and by `#29` in prose | merged; closed |
 
+#41, #38 and #47, the open ones, can be reviewed: pressing one's row opens it
+in a pull request pane, with its files from the forge and its commits fetched
+by Git. The project's remote is still github.com, but its Git transfers go to
+`fixture-app.git`, a repository beside the project, through a `url.*.insteadOf`
+in the project's own configuration.
+
 Every Claude turn in the fixture replays the same frames until
 `home/.claude/fixture-frames.jsonl` is removed. Running the script again
 rewrites the seeds and frames and keeps the worktrees. Run it again with
 `--author-pushed` to have octocat push to #47 from elsewhere: its head becomes
 a commit the project has not fetched, so the #47 row also marks commits not
-pulled here, and keeps its worktree. Commit IDs differ
-between sessions, since the fixture project's first commit does, so the
-pushed range in the retry-budget output differs between Before and After.
+pulled here, and keeps its worktree. That commit is nowhere, so #47 can't be
+reviewed then. Commit IDs differ between sessions, since the fixture project's
+first commit does, so the pushed range in the retry-budget output differs
+between Before and After.
 Add `--merged N` (up to 60) for a long list: the turn also merges N more pull
 requests, #100 onwards, which the forge lists as merged, so the Work section
 folds them.
@@ -205,7 +212,7 @@ To see the list arrive late, set a [forge delay](#an-offline-github) of
 3 seconds right after preparing the fixture, before the project is opened, so
 the app knows none of its pull requests yet; the turn's replay asks GitHub
 nothing. The inspector then shows only Source control for several seconds
-before the Work list replaces it, and since every `gh` call waits, the settled
+before Work appears above it, and since every `gh` call waits, the settled
 list takes a minute or two. The steps below capture that loading frame
 (`work-loading`), the settled list (`work-populated`) and the list with
 Mentioned expanded (`work-mentioned`), then remove the delay. The inspector may

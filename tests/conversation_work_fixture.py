@@ -17,6 +17,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "tests" / "fixtures" / "conversation-work.py"
 FORGE = ROOT / "tests" / "fixtures" / "fixture-gh.sh"
+REVIEW_QUERY = ROOT / "crates" / "cagents-repository" / "src" / "github" / "review_refresh.rs"
 QUIET_GIT = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
@@ -126,6 +127,44 @@ class ConversationWork(unittest.TestCase):
         authored = self.gh("pr", "list", "--state", "all", "--author", "@me", "--json", "number")
         self.assertEqual([row["number"] for row in authored], [41, 38, 44, 35])
 
+    def fetched(self, project, number):
+        """The head Git gets for a pull request, fetched as a review does."""
+        reference = f"refs/cagents/pull/{number}/head"
+        self.git(project, "fetch", "--quiet", "--refmap=", "origin", f"+refs/pull/{number}/head:{reference}")
+        return self.git(project, "rev-parse", reference)
+
+    def review(self, number):
+        """What the forge answers the app's own query for a review."""
+        query = re.search(r'let query = "([^"]+)";', REVIEW_QUERY.read_text())[1]
+        answer = subprocess.run(["gh", "api", "graphql", "-f", f"query={query}", "-f", "owner=octo-org",
+                                 "-f", "name=fixture-app", "-F", f"number={number}"],
+                                text=True, capture_output=True, env=self.environment())
+        return answer.returncode, json.loads(answer.stdout)["data"]["repository"]["pullRequest"]
+
+    def test_the_open_pull_requests_can_be_reviewed(self):
+        self.helper()
+        project = self.fixture / "project"
+        base = self.git(project, "rev-parse", "main")
+        listed = self.gh("pr", "list", "--state", "open", "--json", "number,body,changedFiles,additions,deletions")
+        self.assertEqual([row["number"] for row in listed], [41, 38, 47])
+        for row in listed:
+            with self.subTest(number=row["number"]):
+                status, review = self.review(row["number"])
+                self.assertEqual(status, 0)
+                self.assertEqual(review["baseRefOid"], base)
+                # The commit the forge names is the one Git fetches, and the
+                # files it lists are the ones that commit changes.
+                self.assertEqual(self.fetched(project, row["number"]), review["headRefOid"])
+                files = [(node["path"], node["additions"], node["deletions"]) for node in review["files"]["nodes"]]
+                counted = [line.split("\t") for line in
+                           self.git(project, "diff", "--numstat", base, review["headRefOid"]).splitlines()]
+                self.assertEqual(files, [(path, int(added), int(removed)) for added, removed, path in counted])
+                self.assertEqual((row["changedFiles"], row["additions"], row["deletions"]),
+                                 (len(files), sum(file[1] for file in files), sum(file[2] for file in files)))
+                self.assertTrue(row["body"])
+        # The forge keeps nothing of the merged ones but their listing.
+        self.assertEqual(self.review(44), (1, None))
+
     def test_spent_graphql_quota_preserves_rest_and_expires(self):
         self.helper()
         marker = self.fixture / "home" / ".config" / "fixture-forge-graphql-reset"
@@ -207,9 +246,11 @@ class ConversationWork(unittest.TestCase):
         self.assertFalse((self.fixture / "home" / ".claude" / "fixture-frames.jsonl").exists())
         text = (home / ".claude" / "fixture-frames.jsonl").read_text()
         self.assertIn(json.dumps(str(project / ".worktrees"))[1:-1], text)
-        # The one forge answers for the device's project too.
+        # The one forge answers for the device's project too, and Git there
+        # fetches what it lists from beside that project.
         self.assertTrue((self.fixture / "home" / ".config" / "fixture-forge").exists())
-        self.assertEqual(self.git(project, "remote", "get-url", "origin"), "https://github.com/octo-org/fixture-app")
+        self.assertEqual(self.git(project, "config", "remote.origin.url"), "https://github.com/octo-org/fixture-app")
+        self.assertEqual(self.fetched(project, 41), self.git(project, "rev-parse", "fix/cache-key"))
         for name in ("../elsewhere", "..", "."):
             refused = self.helper(check=False, arguments=("--device", name))
             self.assertEqual(refused.returncode, 2, name)
@@ -227,9 +268,8 @@ class ConversationWork(unittest.TestCase):
         self.assertEqual(frames.read_text(), written)
         self.assertEqual(self.git(project, "rev-parse", "main", "fix/cache-key", "feat/retry-budget"), before)
         self.assertEqual(len(self.gh("pr", "list", "--state", "all", "--json", "number")), 7)
-        self.assertEqual(self.git(project, "remote", "get-url", "origin"),
+        self.assertEqual(self.git(project, "config", "remote.origin.url"),
                          "https://github.com/octo-org/fixture-app")
-
 
     def test_octocat_pushing_to_47_moves_its_head_somewhere_not_fetched(self):
         self.helper()

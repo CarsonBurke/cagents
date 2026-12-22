@@ -24,6 +24,10 @@ replays a conversation that
 The conversation's inspector lists these as its Work. Every Claude turn in
 the fixture replays the same frames until fixture-frames.jsonl is removed.
 
+The open pull requests can be reviewed in a pane: the forge lists their files,
+and Git fetches their commits from fixture-app.git, a repository beside the
+project that stands in for the one on github.com.
+
 With --device NAME it prepares the fixture device NAME instead: the project
 is devices/NAME/home/project, made if missing, and the frames go in that
 device's home, so a Claude chat in a window on the device has this work
@@ -36,8 +40,9 @@ onwards (`gh pr merge`), so its Work list is long and mostly merged, as a
 long-running conversation's becomes.
 
 With --author-pushed, octocat has since pushed to #47 from elsewhere: its
-head is a commit this repository has not fetched. Run it again with the flag
-while the app shows the conversation to see #47 move under the rework.
+head is a commit this repository has not fetched, nor can, so #47 can't be
+reviewed then. Run it again with the flag while the app shows the conversation
+to see #47 move under the rework.
 Nothing here reaches the network or a real provider home.
 """
 
@@ -176,6 +181,42 @@ def prepare_worktrees(project):
     }
 
 
+def serve(project, oids):
+    """Gives the project's Git a repository to fetch from and push to.
+
+    Its remote is still github.com, by which the app knows the repository; only
+    Git's own transfers go to the one on this disk."""
+    served = require_fixture_home("fixture Git remote", project.parent / "fixture-app.git")
+    if not served.exists():
+        git(project, "init", "--quiet", "--bare", "--initial-branch=main", str(served))
+    # Each branch, and what GitHub keeps for the pull request it heads.
+    heads = {"main": oids["base"]}
+    pulls = {}
+    for number, branch, oid in ((41, "fix/cache-key", oids["cache"]), (38, "feat/retry-budget", oids["retry"]),
+                                (47, "octo/numbered-pages", oids["pages"])):
+        heads[branch] = pulls[number] = oid
+    git(project, "push", "--quiet", "--force", served.as_uri(),
+        *(f"{oid}:refs/heads/{branch}" for branch, oid in heads.items()),
+        *(f"{oid}:refs/pull/{number}/head" for number, oid in pulls.items()))
+    git(project, "config", "--replace-all", f"url.{served.as_uri()}.insteadOf", REMOTE)
+
+
+def reviewed(project, base, head):
+    """A pull request's head and changed files, as its review reads them."""
+    kinds = {"A": "ADDED", "M": "MODIFIED", "D": "DELETED"}
+    changed = {path: kinds[status] for status, path in (
+        row.split("\t", 1) for row in
+        git(project, "diff", "--no-renames", "--name-status", base, head).splitlines())}
+    files = []
+    for row in git(project, "diff", "--no-renames", "--numstat", base, head).splitlines():
+        added, removed, path = row.split("\t", 2)
+        files.append({"path": path, "changeType": changed[path], "additions": int(added),
+                      "deletions": int(removed), "viewerViewedState": "UNVIEWED"})
+    return {"headRefOid": head, "fixtureReviewFiles": files, "changedFiles": len(files),
+            "additions": sum(file["additions"] for file in files),
+            "deletions": sum(file["deletions"] for file in files)}
+
+
 JOBS = {"build": 1, "lint": 2, "test": 3}
 
 
@@ -185,7 +226,7 @@ def check_run(name, status, conclusion, started, completed=None):
             "detailsUrl": f"{REMOTE}/actions/runs/7001/job/{JOBS[name]}"}
 
 
-def pull_requests(oids, author_pushed=False):
+def pull_requests(project, oids, author_pushed=False):
     """Seeds in the shape `gh pr list --json` prints; see fixture-gh.sh."""
     def pull(number, title, state, branch, author, updated, **extra):
         return {
@@ -198,13 +239,19 @@ def pull_requests(oids, author_pushed=False):
             "mergeStateStatus": "CLEAN", "reviewDecision": None, "statusCheckRollup": [], **extra}
     return [
         pull(41, "Key the response cache by locale", "OPEN", "fix/cache-key", "fixture",
-             "2026-11-17T15:20:00Z", head=oids["cache"], additions=3, deletions=2, changedFiles=1,
+             "2026-11-17T15:20:00Z", **reviewed(project, oids["base"], oids["cache"]), body=(
+                 "Don't share response cache entries across locales.\n\n"
+                 "A page rendered in one language was served to the next visitor in any other. "
+                 "The key is now the locale and the path, so every entry already cached is missed once."),
              reviewDecision="REVIEW_REQUIRED", mergeStateStatus="UNSTABLE", statusCheckRollup=[
                  check_run("build", "COMPLETED", "SUCCESS", "2026-11-17T15:20:10Z", "2026-11-17T15:22:40Z"),
                  check_run("lint", "COMPLETED", "FAILURE", "2026-11-17T15:20:10Z", "2026-11-17T15:21:05Z"),
                  check_run("test", "IN_PROGRESS", "", "2026-11-17T15:20:10Z")]),
         pull(38, "Bound the retry budget", "OPEN", "feat/retry-budget", "fixture",
-             "2026-11-17T15:10:00Z", head=oids["retry"], additions=6, deletions=1, changedFiles=1,
+             "2026-11-17T15:10:00Z", **reviewed(project, oids["base"], oids["retry"]), body=(
+                 "A failing upstream was retried five times with no limit on the time it took.\n\n"
+                 "- Three attempts instead of five.\n"
+                 "- All of them together get 20 seconds."),
              reviewDecision="APPROVED", statusCheckRollup=[
                  check_run("build", "COMPLETED", "SUCCESS", "2026-11-17T15:08:20Z", "2026-11-17T15:10:30Z"),
                  check_run("lint", "COMPLETED", "SUCCESS", "2026-11-17T15:08:20Z", "2026-11-17T15:09:10Z"),
@@ -228,7 +275,8 @@ def pull_requests(oids, author_pushed=False):
              "2026-11-17T16:30:00Z", head="47" * 20, additions=9, deletions=0, changedFiles=2,
              reviewDecision="REVIEW_REQUIRED") if author_pushed else
         pull(47, "Page the archive by number", "OPEN", "octo/numbered-pages", "octocat",
-             "2026-11-16T10:05:00Z", head=oids["pages"], additions=4, deletions=0, changedFiles=1,
+             "2026-11-16T10:05:00Z", **reviewed(project, oids["base"], oids["pages"]),
+             body="The archive is one page of every item. This shows 20 at a time, by page number.",
              reviewDecision="REVIEW_REQUIRED", statusCheckRollup=[
                  check_run("build", "COMPLETED", "SUCCESS", "2026-11-16T10:01:00Z", "2026-11-16T10:03:30Z"),
                  check_run("lint", "COMPLETED", "SUCCESS", "2026-11-16T10:01:00Z", "2026-11-16T10:02:10Z"),
@@ -370,8 +418,9 @@ def main():
     # The switch goes on before the remote appears: a failed read while the
     # remote is there makes the app wait before asking again.
     (config / "fixture-forge").touch()
-    seeds = pull_requests(oids, author_pushed) + merged_pull_requests(oids, merged)
+    seeds = pull_requests(project, oids, author_pushed) + merged_pull_requests(oids, merged)
     write(config / "fixture-forge-prs.json", json.dumps(seeds, indent=1) + "\n")
+    serve(project, oids)
     if "origin" not in git(project, "remote").split():
         git(project, "remote", "add", "origin", REMOTE)
     write(claude / "fixture-frames.jsonl", frames(project, oids, merged))
