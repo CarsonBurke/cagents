@@ -15,3 +15,13 @@ fixed or shows it can't happen, and this file goes away with the last one.
 4. The comment store lands on its own first. It counts a comment as given at a
    revision and to a session (`Comment::given`), so `item_run_comments` and
    this branch's `Given { run, .. }` have to be rebuilt on that.
+
+Two that another reader confirmed in the code:
+
+5. `runs/runner.rs` takes over `conversation.session` after an account move but
+   never `conversation.account`. `agent.spec.account` follows a move from #8918
+   on, so copy it from there.
+6. A run held for a usage limit shows as Working.
+   `Registry::agent_run_is_held` (#8921) tells it apart for OutOfUsage.
+
+#8921 conflicts with this branch in `agent_execution.rs` and `model.rs`.
