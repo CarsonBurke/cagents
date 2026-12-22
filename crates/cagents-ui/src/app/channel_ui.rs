@@ -2476,8 +2476,15 @@ impl Cagents {
             return self.open_channel_deletion_dialog(id, current, true);
         }
         if current.unsaved.is_empty() {
-            let remember = self.commit_confirmation(CONFIRMATION);
-            return Task::batch([remember, self.delete_channel(id)]);
+            let deletion = self.delete_channel(id);
+            // A tick is a choice only once a deletion goes ahead.
+            let remember = if self.channel_deletion_started(id) {
+                self.commit_confirmation(CONFIRMATION)
+            } else {
+                self.dismiss_confirmation(CONFIRMATION);
+                Task::none()
+            };
+            return Task::batch([remember, deletion]);
         }
         // Each unsaved editor is offered Save first, as closing it alone
         // would; the deletion continues once every one is resolved.
@@ -2562,7 +2569,14 @@ impl Cagents {
     }
 
     /// Why `cards` cannot be deleted with their channel yet, if anything.
-    fn channel_deletion_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
+    /// Whether channel `id`, just asked to be deleted, is going or gone rather
+    /// than refused.
+    pub(super) fn channel_deletion_started(&self, id: ChannelId) -> bool {
+        self.channel_ui.is_deleting(id)
+            || !self.durable.channels.iter().any(|channel| channel.id == id)
+    }
+
+    pub(super) fn channel_deletion_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
         if cards.iter().any(|card| self.pane_transfer_pending(*card)) {
             Some("Wait for the pane move to finish before deleting this channel.")
         } else if cards
@@ -3419,7 +3433,9 @@ impl Cagents {
         if let Some(reason) = self.workspace_write_hold_reason() {
             rows.push(design::caption(reason).into());
         }
-        rows.push(self.dont_ask_again_control(CONFIRMATION, true));
+        if self.asks(CONFIRMATION) {
+            rows.push(self.dont_ask_again_control(CONFIRMATION, true));
+        }
         let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
                 .id(cancel_id())

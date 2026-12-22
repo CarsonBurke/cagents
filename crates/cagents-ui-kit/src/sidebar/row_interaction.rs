@@ -887,6 +887,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(key),
                     modifiers,
+                    repeat,
                     ..
                 }) if state.focused && modifiers.is_empty() => match key {
                     keyboard::key::Named::ArrowUp
@@ -901,8 +902,10 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     }
                     // A pane row names a pane rather than owning it;
                     // closing panes belongs to the workspace, not here.
+                    // One press deletes once: the deletion may not be asked
+                    // about, and a held key must not run on to other rows.
                     keyboard::key::Named::Delete | keyboard::key::Named::Backspace
-                        if row.selectable() =>
+                        if row.selectable() && !*repeat =>
                     {
                         // The focused row is the target unless it belongs
                         // to the explicit selection, as in VS Code: focus

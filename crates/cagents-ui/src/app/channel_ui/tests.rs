@@ -169,6 +169,20 @@ fn dont_ask_again_is_remembered_by_deleting_and_forgotten_by_cancelling() {
     assert!(next.channel_ui.is_deleting(channel));
 }
 
+/// A deletion refused after the answer keeps the channel, so the tick made
+/// with it isn't kept either.
+#[test]
+fn a_tick_on_a_refused_deletion_is_forgotten() {
+    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    drop(app.handle_channel_ui(Action::Delete(channel)));
+    drop(app.update(Message::DontAskAgain(CONFIRMATION, true)));
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    drop(app.handle_channel_ui(Action::ConfirmDelete));
+    app.set_workspace_reopening(None);
+    assert!(app.settings.asks(CONFIRMATION));
+    assert!(!app.channel_ui.is_deleting(channel));
+}
+
 /// Not being asked doesn't hide why the last deletion failed.
 #[test]
 fn a_skipped_confirmation_still_shows_an_earlier_failure() {

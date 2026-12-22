@@ -410,7 +410,9 @@ fn discard_changes() -> Opened {
     )
 }
 
-fn confirm_git_command() -> Opened {
+fn confirm_git_command(
+    request: impl FnOnce(sidebar::ActiveWorktreeKey) -> SidebarAction,
+) -> Opened {
     // A Git confirmation is raised only for the worktree the panel
     // is bound to.
     let mut app = tests::context_inspector_test_app(false);
@@ -434,10 +436,7 @@ fn confirm_git_command() -> Opened {
         &sidebar::SidebarFocus::Repository { worktree },
     ));
     let key = app.sidebar_state.active_worktree().unwrap().clone();
-    let opening = app.update(Message::Sidebar(SidebarAction::RequestAbortOperation {
-        key,
-        kind: crate::repository::OperationKind::Merge,
-    }));
+    let opening = app.update(Message::Sidebar(request(key)));
     opened(
         app,
         opening,
@@ -580,7 +579,19 @@ fn open(question: Question) -> Opened {
         )),
         Question::ResetSettings => reset_settings(),
         Question::DiscardChanges => discard_changes(),
-        Question::ConfirmGitCommand => confirm_git_command(),
+        Question::AbortGitOperation => {
+            confirm_git_command(|key| SidebarAction::RequestAbortOperation {
+                key,
+                kind: crate::repository::OperationKind::Merge,
+            })
+        }
+        Question::StageConflictMarkers => {
+            confirm_git_command(|key| SidebarAction::RequestStageConflictMarkers {
+                key,
+                selection: Vec::new(),
+                paths: vec![crate::repository::RepoPath::from_bytes(b"conflicted.txt").unwrap()],
+            })
+        }
         Question::DeleteSidebarSelection => delete_sidebar_selection(),
         Question::DeleteSelectedWorktrees => delete_selected_worktrees(),
         Question::DismissCandidates => dismiss_candidates(),

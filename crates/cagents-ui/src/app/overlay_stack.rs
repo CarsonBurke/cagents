@@ -484,8 +484,8 @@ impl Cagents {
             ModalLayer::AutomationDraft => Some(crate::automation_ui::draft_dialog_focus_id()),
             #[cfg(target_os = "linux")]
             ModalLayer::BrowserImport => Some(widget::Id::new("dialog.browser-import.cancel")),
-            ModalLayer::ChatClose => Some(widget::Id::new("dialog.chat-close.cancel")),
-            ModalLayer::TerminalClose => Some(widget::Id::new("dialog.terminal-close.cancel")),
+            ModalLayer::ChatClose => Some(self.chat_close_focus()),
+            ModalLayer::TerminalClose => self.terminal_close_focus(),
             ModalLayer::SettingsResetConfirm => {
                 Some(dialog_ui::Question::ResetSettings.initial_focus(
                     widget::Id::new("dialog.reset-settings.cancel"),
@@ -496,12 +496,10 @@ impl Cagents {
                 dialog_ui::Question::DiscardChanges
                     .initial_focus(sidebar::discard_cancel_id(), sidebar::discard_confirm_id()),
             ),
-            ModalLayer::SidebarGitConfirmation => {
-                Some(dialog_ui::Question::ConfirmGitCommand.initial_focus(
-                    sidebar::git_confirmation_cancel_id(),
-                    sidebar::git_confirmation_confirm_id(),
-                ))
-            }
+            ModalLayer::SidebarGitConfirmation => self
+                .sidebar_state
+                .pending_git_confirmation()
+                .map(sidebar::GitConfirmation::initial_focus),
             ModalLayer::SidebarSelection => self.sidebar_selection_focus(),
             ModalLayer::CandidatesSelection => self.candidates_dismissal_focus(),
             ModalLayer::Project => Some(self.project_dialog_focus()),
@@ -592,7 +590,7 @@ impl Cagents {
                         sidebar::git_confirmation_dialog(
                             pending,
                             self.sidebar_model.source_control.as_ref(),
-                            dialog_ui::Question::ConfirmGitCommand.surface_id(),
+                            pending.question().surface_id(),
                         )
                         .map(Message::Sidebar),
                         Some(Message::Sidebar(SidebarAction::CancelGitConfirmation)),

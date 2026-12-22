@@ -1989,16 +1989,9 @@ impl Cagents {
                             ));
                         }
                     }
-                    // Delete could take no focus while the device was asked.
-                    if dialog.can_confirm() && !dialog.changed {
-                        return super::dialog_ui::Question::DeleteWorktree
-                            .focus_task_after(
-                                delete_cancel_id(),
-                                delete_cancel_id(),
-                                delete_confirm_id(),
-                            )
-                            .map(cosmic::Action::App);
-                    }
+                    // The question opened on Cancel while the device was
+                    // asked, and stays there: an Enter meant for Cancel may
+                    // already be on its way.
                 }
             }
             Action::ConfirmDelete => {
@@ -2581,11 +2574,13 @@ impl Cagents {
             )
         } else {
             let ready = !held
-                && self
-                    .project_ui
-                    .dialog
-                    .as_ref()
-                    .is_some_and(|dialog| dialog.can_confirm() && !dialog.changed);
+                && self.project_ui.dialog.as_ref().is_some_and(|dialog| {
+                    dialog.can_confirm()
+                            && !dialog.changed
+                            // Uncommitted work is news to whoever asked only
+                            // for the worktree to go, and lost for good.
+                            && self.worktree_deletion_warning(&dialog.target).is_none()
+                });
             super::dialog_ui::Question::DeleteWorktree.initial_focus_if(
                 ready,
                 delete_cancel_id(),
@@ -2916,6 +2911,18 @@ impl Cagents {
         Some(format!("The branch {branch} is kept."))
     }
 
+    /// Whether deleting any of `worktrees` loses work that isn't committed or
+    /// saved, as far as this window knows.
+    pub(super) fn worktrees_lose_work(
+        &self,
+        worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
+    ) -> bool {
+        worktrees.into_iter().any(|(project, worktree)| {
+            self.project_target(project, Some(worktree))
+                .is_some_and(|target| self.worktree_deletion_warning(&target).is_some())
+        })
+    }
+
     fn worktree_deletion_warning(&self, target: &Target) -> Option<String> {
         let dirty = self
             .deletion_target_row(target)
@@ -3014,7 +3021,9 @@ impl Cagents {
             if let Some(reason) = workspace_hold {
                 rows.push(super::notice_detail(reason));
             }
-            rows.push(self.dont_ask_again_control(REMOVAL, true));
+            if self.asks(REMOVAL) {
+                rows.push(self.dont_ask_again_control(REMOVAL, true));
+            }
             return Some(super::dialog_ui::confirmation_surface(
                 super::dialog_ui::Question::RemoveProject,
                 widget::column::with_children(rows).spacing(space::M),

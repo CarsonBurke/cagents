@@ -47,8 +47,8 @@ impl Consequence {
 /// so no question can be left off the list.
 macro_rules! questions {
     ($($(#[$doc:meta])* $question:ident,)*) => {
-        /// Every question the application asks, in a [`confirmation_surface`] or
-        /// in place in an [`inline_question`]. Each names what its committing
+        /// Every question asked in a [`confirmation_surface`], or in place in an
+        /// [`inline_question`]. Each names what its committing
         /// action costs, so where the keyboard starts is decided here, once,
         /// rather than by whichever code opens it: a question the person
         /// didn't expect can't open with Enter on its destructive button
@@ -88,9 +88,11 @@ questions! {
     ResetSettings,
     /// Discarding uncommitted changes, which Git can't bring back.
     DiscardChanges,
+    /// Abandoning a merge, rebase, cherry-pick or revert.
+    AbortGitOperation,
     /// Marking conflicted files resolved while they still hold conflict
-    /// markers, or abandoning a merge, rebase, cherry-pick or revert.
-    ConfirmGitCommand,
+    /// markers, asked once Git has refused to stage them.
+    StageConflictMarkers,
     /// Deleting a channel and its panes.
     DeleteChannel,
     /// Removing a project, its channels and their sessions.
@@ -167,7 +169,7 @@ impl Question {
             Self::TerminalPaneKept => Consequence::Report,
             Self::ResetSettings
             | Self::DiscardChanges
-            | Self::ConfirmGitCommand
+            | Self::AbortGitOperation
             | Self::DeleteSelectedWorktrees
             | Self::DeleteWorktree
             | Self::DismissCandidates
@@ -182,6 +184,7 @@ impl Question {
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
             | Self::PasteMultipleLines
+            | Self::StageConflictMarkers
             | Self::EndCloseHolders
             | Self::InstallUpdate
             | Self::UseExistingCheckout => Consequence::Unexpected,
@@ -208,7 +211,8 @@ impl Question {
             | Self::TerminalPaneKept
             | Self::ResetSettings
             | Self::DiscardChanges
-            | Self::ConfirmGitCommand
+            | Self::AbortGitOperation
+            | Self::StageConflictMarkers
             | Self::DeleteChannel
             | Self::RemoveProject
             | Self::DeleteSidebarSelection
@@ -239,8 +243,8 @@ impl Question {
     }
 
     /// [`Self::initial_focus`], or the dismissal while the committing action
-    /// can't be pressed or asks for a second look: a disabled button takes
-    /// no focus, which would leave the keyboard nowhere.
+    /// can't be pressed, asks for a second look, or would lose something the
+    /// person may not know about.
     pub fn initial_focus_if(
         self,
         ready: bool,

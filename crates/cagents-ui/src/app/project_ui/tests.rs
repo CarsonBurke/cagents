@@ -1772,6 +1772,57 @@ fn project_and_worktree_deletion_start_on_the_deletion_and_cancel_keeps_them() {
     }
 }
 
+/// Uncommitted work goes with the worktree, which whoever asked for it may
+/// not know: Enter keeps it.
+#[test]
+fn a_worktree_with_uncommitted_changes_is_asked_about_from_cancel() {
+    for dirty in [false, true] {
+        let repository = PathBuf::from("/repo/.git");
+        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+        let mut linked =
+            SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+        linked.dirty = dirty.then_some(crate::repository::DirtyState {
+            unstaged: 1,
+            ..Default::default()
+        });
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(linked.id),
+            command: ProjectCommand::Delete,
+        }));
+        assert_eq!(
+            app.project_dialog_focus(),
+            if dirty {
+                delete_cancel_id()
+            } else {
+                delete_confirm_id()
+            }
+        );
+        assert_eq!(app.worktrees_lose_work([(project, linked.id)]), dirty);
+    }
+}
+
+/// A tick counts once the removal goes ahead, not when it is cancelled.
+#[test]
+fn dont_ask_again_is_remembered_by_removing_and_forgotten_by_cancelling() {
+    for confirm in [false, true] {
+        let repository = PathBuf::from("/repo/.git");
+        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+        let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        drop(app.remove_project(project, true));
+        drop(app.update(Message::DontAskAgain(REMOVAL, true)));
+        drop(app.handle_project_action(if confirm {
+            Action::ConfirmRemove
+        } else {
+            Action::Dismiss
+        }));
+        assert_eq!(app.settings.asks(REMOVAL), !confirm);
+        assert!(!app.dialogs.dont_ask_again.contains(&REMOVAL));
+    }
+}
+
 /// Not being asked about projects removes one at once, but a worktree's files
 /// are always asked about.
 #[test]
@@ -2183,10 +2234,15 @@ fn a_device_refusal_blocks_the_deletion_dialog() {
     // A device that could not be asked is not a refusal: the deletion
     // asks again before anything closes, so confirming stays open.
     open(&mut app, 3);
-    drop(app.handle_project_action(Action::DeviceRemovalChecked {
+    let answered = app.handle_project_action(Action::DeviceRemovalChecked {
         check: 3,
         answer: DeviceRemoval::Unasked("the connection closed".into()),
-    }));
+    });
+    assert_eq!(
+        answered.units(),
+        0,
+        "the keyboard stays on Cancel, where the person may be pressing Enter"
+    );
     let dialog = app.project_ui.dialog.as_ref().unwrap();
     assert!(dialog.checking.is_none() && dialog.blocker.is_none());
     assert!(!dialog.device_refusal);

@@ -285,6 +285,26 @@ pub(in crate::app) mod tests {
         assert!(app.sidebar_selection_ui.dialog.is_some());
     }
 
+    /// A tick counts once the group goes, and not when it was held back.
+    #[test]
+    fn a_group_tick_is_remembered_only_when_the_group_goes() {
+        let kind = settings::Confirmation::DeleteSidebarSelection;
+        let (mut app, _, ids) = fixture();
+        select(&mut app, &ids[..2]);
+        drop(app.begin_sidebar_group_delete());
+        drop(app.update(Message::DontAskAgain(kind, true)));
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+        drop(app.update_sidebar_selection(Action::Confirm));
+        app.set_workspace_reopening(None);
+        assert!(app.sidebar_selection_ui.dialog.is_some(), "still asked");
+        assert!(app.settings.asks(kind));
+
+        drop(app.update(Message::DontAskAgain(kind, true)));
+        drop(app.update_sidebar_selection(Action::Confirm));
+        assert!(app.sidebar_selection_ui.dialog.is_none());
+        assert!(!app.settings.asks(kind));
+    }
+
     /// One answer covers every project in the group, whether or not removing
     /// a single project is asked about.
     #[test]
@@ -770,16 +790,6 @@ impl Dialog {
         }
     }
 
-    /// Where the question takes the keyboard: its deletion, or Cancel while
-    /// something blocks that or changed under the last answer.
-    fn focus_target(&self) -> widget::Id {
-        self.question().initial_focus_if(
-            self.blocked() == 0 && self.error.is_none(),
-            close_focus_id(),
-            focus_id(),
-        )
-    }
-
     fn blocked(&self) -> usize {
         self.targets
             .iter()
@@ -914,7 +924,9 @@ impl Cagents {
                     .sidebar_model
                     .project(channel.project_id)
                     .ok_or("The selected channel's project is no longer open.")?;
-                let blocker = if self.channel_ui.is_deleting(id) {
+                let blocker = if let Some(reason) = self.workspace_write_hold_reason() {
+                    Some(reason.into())
+                } else if self.channel_ui.is_deleting(id) {
                     Some("Channel deletion is already in progress.".into())
                 } else {
                     self.unsaved_channel_editors(&channel.cards)
@@ -924,6 +936,10 @@ impl Cagents {
                                 "Save or discard the unsaved changes in \"{}\" first.",
                                 self.unsaved_editor_name(*editor)
                             )
+                        })
+                        .or_else(|| {
+                            self.channel_deletion_blocker(&channel.cards)
+                                .map(str::to_owned)
                         })
                 };
                 Ok(Target {
@@ -943,12 +959,35 @@ impl Cagents {
         }
     }
 
-    /// Where the open group question takes the keyboard back.
+    /// Where the open group question takes the keyboard: its deletion, or
+    /// Cancel while something blocks that, changed under the last answer, or
+    /// would lose uncommitted work. Blockers clear in the background, so they
+    /// are read afresh, as the dialog reads them.
     pub(super) fn sidebar_selection_focus(&self) -> Option<widget::Id> {
-        self.sidebar_selection_ui
-            .dialog
-            .as_ref()
-            .map(Dialog::focus_target)
+        let dialog = self.sidebar_selection_ui.dialog.as_ref()?;
+        let ready = dialog.error.is_none()
+            && dialog.targets.iter().all(|target| {
+                self.selected_row_target(target.row)
+                    .is_ok_and(|current| current.blocker.is_none())
+            })
+            && !self.worktrees_lose_work(dialog.targets.iter().filter_map(
+                |target| match target.row {
+                    SelectionRow::Worktree(project, worktree) => Some((project, worktree)),
+                    _ => None,
+                },
+            ));
+        Some(
+            dialog
+                .question()
+                .initial_focus_if(ready, close_focus_id(), focus_id()),
+        )
+    }
+
+    fn focus_sidebar_selection(&self) -> Task<Message> {
+        self.sidebar_selection_focus()
+            .map_or_else(Task::none, |focus| {
+                iced::widget::operation::focus(focus).map(cosmic::Action::App)
+            })
     }
 
     /// Deletes the explicit selection. One member is simply that row, so it
@@ -983,7 +1022,6 @@ impl Cagents {
                     error: None,
                 };
                 let confirmation = dialog.question().skippable();
-                let focus = dialog.focus_target();
                 self.sidebar_selection_ui.dialog = Some(dialog);
                 if let Some(confirmation) = confirmation {
                     self.dismiss_confirmation(confirmation);
@@ -993,7 +1031,7 @@ impl Cagents {
                         return self.update_sidebar_selection(Action::Confirm);
                     }
                 }
-                iced::widget::operation::focus(focus).map(cosmic::Action::App)
+                self.focus_sidebar_selection()
             }
             Err(error) => {
                 self.status = Some(TransientNotice::warning(error));
@@ -1048,14 +1086,15 @@ impl Cagents {
             }
         }
         if dialog.error.is_some() || dialog.blocked() > 0 {
-            let focus = dialog.focus_target();
             self.sidebar_selection_ui.dialog = Some(dialog);
-            return iced::widget::operation::focus(focus).map(cosmic::Action::App);
+            // A tick is made to the question as it was, not as it is now.
+            if let Some(confirmation) = confirmation {
+                self.dismiss_confirmation(confirmation);
+            }
+            return self.focus_sidebar_selection();
         }
         let mut tasks = Vec::new();
-        if let Some(confirmation) = confirmation {
-            tasks.push(self.commit_confirmation(confirmation));
-        }
+        let mut started = false;
         for target in dialog.targets {
             tasks.push(match target.row {
                 SelectionRow::Channel(id) => self.delete_channel(id),
@@ -1066,6 +1105,21 @@ impl Cagents {
                     self.remove_project(project_id, false)
                 }
             });
+            started |= match target.row {
+                SelectionRow::Channel(id) => self.channel_deletion_started(id),
+                SelectionRow::Project(_) => {
+                    self.project_ui.removing.contains_key(&target.directory)
+                }
+                SelectionRow::Worktree(..) | SelectionRow::Card(_) => false,
+            };
+        }
+        // A tick is a choice only once something it covers goes ahead.
+        if let Some(confirmation) = confirmation {
+            if started {
+                tasks.push(self.commit_confirmation(confirmation));
+            } else {
+                self.dismiss_confirmation(confirmation);
+            }
         }
         self.sidebar_state.clear_row_selection();
         Task::batch(tasks)
@@ -1217,7 +1271,7 @@ impl Cagents {
         }
         rows.push(super::notice_detail(note));
         let question = dialog.question();
-        if let Some(confirmation) = question.skippable() {
+        if let Some(confirmation) = question.skippable().filter(|kind| self.asks(*kind)) {
             rows.push(self.dont_ask_again_control(confirmation, true));
         }
         let actions = super::dialog_ui::confirmation_actions(
