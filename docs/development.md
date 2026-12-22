@@ -3063,6 +3063,56 @@ cooldowns between requests, or apply a GraphQL reset to REST. One gh command
 may create multiple contents, and independent repositories do not share this
 slot; this is not enforcement of an account-wide GitHub quota.
 
+### Testing ready pull requests together
+
+When several pull requests are ready, test them as one instead of queueing
+every lane for each:
+
+```sh
+scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/train
+```
+
+`scripts/merge-train` merges each one's pushed head, or a local branch's, in
+the order given onto the current `origin/main`, checks the union out in
+`.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
+the changes reach. The build host may still run them one after another, in the
+slot that already holds this checkout's output. It works out the lanes as
+`scripts/land-pr` does. The union is never pushed. A change that conflicts is
+left out, naming the files and which of the others edit them, and the rest go
+on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
+the worktree alone while lanes run: a lane reads its sources when its turn
+comes, and none counts if they changed.
+
+The report lists the exact head tested for each change and the result of each
+lane it reaches. For a failed lane it names the compiler errors and failing
+tests, with the changes that edit those files. Treat that as a place to look:
+one change can break another's test, and `main` may fail the same test, which
+its [test sentinel](#watching-main-after-merges) or a rerun of that one test
+tells you. Tell the owner, leave the change out and run the train again rather
+than wait for a fix.
+
+A lane that passes on the union counts as that lane for every head in the
+report, as long as they all land. One may pass only because another is there,
+so if you drop one, check whether the rest use anything it adds. Say in the PR
+that the lane ran on the integration, then land each change by itself with
+`scripts/land-pr NUMBER --expect-head SHA`. A push after the train
+needs only what its own difference calls for: nothing for a comment or a
+script, the module's tests for a contained edit, another train for the rest.
+`main` moves as they land, so build the next train rather than adding to this
+one.
+
+`--evidence TASK` also builds the union as that task's after side. Each change
+then captures its own states from it, in its own task:
+
+```sh
+scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs \
+    pair --before origin/main --after UNION --after-from train --steps pr1234-prs.sh
+```
+
+One train runs at a time per repository, and a full one can take hours in the
+queue, so start it in the background. Its logs stay in
+`.git/merge-train/`. Offline coverage: `python3 -I -B tests/merge_train.py`.
+
 ### Landing a pull request
 
 Once CI is green and the reviewer is satisfied, land the PR with:
