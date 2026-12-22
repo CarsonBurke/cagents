@@ -12564,6 +12564,8 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
                 "Deny and remember every.example.com",
                 "Remembers to refuse network access to every.example.com",
             ),
+            // One this version doesn't know is as broad as it may be.
+            answer("decision-4", "Accept for folder", "path: /srv"),
         ],
     };
     assert_eq!(
@@ -12571,7 +12573,13 @@ fn what_an_approval_would_remember_is_named_and_written_out() {
             .iter()
             .map(|choice| choice.id.as_str())
             .collect::<Vec<_>>(),
-        ["decision-3", "decision-0", "decision-1", "decision-2"]
+        [
+            "decision-3",
+            "decision-0",
+            "decision-1",
+            "decision-2",
+            "decision-4"
+        ]
     );
     let answers = Answers::new();
     let answer_context = AnswerContext::fixture(TerminalId::new());

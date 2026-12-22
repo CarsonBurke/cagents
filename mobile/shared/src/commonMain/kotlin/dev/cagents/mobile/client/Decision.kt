@@ -37,6 +37,10 @@ private val BREADTH = listOf("session", "always", "every", "remember")
 private const val ALLOW_AND_REMEMBER = "Allow and remember"
 private const val DENY_AND_REMEMBER = "Deny and remember"
 
+/** Whether this is a decision Codex offers with terms, so it does more than answer (`decides_with_terms` in src/chat.rs). */
+private val Choice.decidesWithTerms: Boolean
+    get() = id.startsWith("decision-") && description.isNotEmpty()
+
 /** Whether the ID or the label mentions [word]: a provider can leave the meaning in either. */
 private fun Choice.mentions(word: String) = id.contains(word, ignoreCase = true) || label.contains(word, ignoreCase = true)
 
@@ -45,7 +49,7 @@ val Choice.stake: Stake
         label.startsWith(DENY_AND_REMEMBER) -> Stake.Refuse
         label.startsWith(ALLOW_AND_REMEMBER) -> Stake.Session
         REFUSALS.any { mentions(it) } -> Stake.Refuse
-        BREADTH.any { mentions(it) } -> Stake.Session
+        decidesWithTerms || BREADTH.any { mentions(it) } -> Stake.Session
         else -> Stake.Once
     }
 

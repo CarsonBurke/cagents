@@ -623,10 +623,7 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
     {
         return false;
     }
-    // Codex's decisions are numbered, and only one that does more than answer
-    // the request has terms to describe. Those a version can't read have no
-    // label of their own to know them by.
-    if action.id.starts_with("decision-") && !action.description.is_empty() {
+    if chat::decides_with_terms(action) {
         return false;
     }
     match chat::plan_approval_mode(&action.id) {

@@ -101,6 +101,13 @@ pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
 pub const ALLOW_AND_REMEMBER: &str = "Allow and remember";
 pub const DENY_AND_REMEMBER: &str = "Deny and remember";
 
+/// Whether `choice` is a decision Codex offers with terms, so it does more
+/// than answer its request. Codex's decisions are numbered, and only one with
+/// terms is described; one this version can't read has no other sign of it.
+pub fn decides_with_terms(choice: &Choice) -> bool {
+    choice.id.starts_with("decision-") && !choice.description.is_empty()
+}
+
 /// Reserved prefix for daemon-originated sandbox-escape approval request IDs.
 /// Prompt-answering automations and `cagents agent answer` never see these
 /// requests; only a person's desktop or mobile answer can admit them.
