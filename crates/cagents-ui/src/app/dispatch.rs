@@ -842,7 +842,7 @@ impl Cagents {
                         } else {
                             MutationOperation::Unstage
                         };
-                        Self::mutation_task(
+                        self.mutation_task(
                             key,
                             operation,
                             action,
@@ -1297,6 +1297,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
+                        into.usage_history = settings.usage_history.clone();
                         into.adopt_experiments(&settings);
                         into.set_candidates_enabled(settings.candidates_enabled);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
@@ -3196,6 +3197,10 @@ impl Cagents {
                 report,
                 committed,
             } => handled!(self.index_mutation_settled(key, operation, report, committed)),
+            Message::SourceControlMutationSlow { key, operation } => {
+                self.source_control_mutation_slow(&key, operation);
+                Task::none()
+            }
             Message::StageNeedsConfirmation {
                 key,
                 operation,

@@ -2220,8 +2220,13 @@ impl SidebarState {
                     publish.remote_branch.clone_from(remote_branch);
                 }
             }
+            SidebarAction::ToggleGitOutput { .. } => {
+                self.git_output_shown = !self.git_output_shown;
+            }
             SidebarAction::CancelPublish | SidebarAction::Push { .. } => self.publish = None,
             SidebarAction::ToggleCheckouts
+            | SidebarAction::CancelMutation { .. }
+            | SidebarAction::CopyGitOutput { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)

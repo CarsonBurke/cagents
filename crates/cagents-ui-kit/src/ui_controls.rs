@@ -5,6 +5,8 @@
 pub mod accessibility_probe;
 pub mod accessible_bounds;
 pub mod button;
+mod checkbox;
+pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
 pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
 mod culled_column;

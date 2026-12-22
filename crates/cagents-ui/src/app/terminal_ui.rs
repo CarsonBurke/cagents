@@ -1081,13 +1081,11 @@ pub(super) fn terminal_find_strip_view(
         widget::text(count).into(),
         // The match-case option the editor's find bar and worktree
         // search draw.
-        crate::interaction::tooltip(
-            crate::ui_controls::field::checkbox(find.case_sensitive)
-                .label("Aa")
-                .name("Match case")
-                .on_toggle(move |_| message(Action::Case(card))),
-            "Match case",
-        ),
+        crate::ui_controls::field::checkbox(find.case_sensitive)
+            .label("Aa")
+            .name("Match case")
+            .on_toggle(move |_| message(Action::Case(card)))
+            .tip("Match case"),
         crate::ui_controls::icon_button(Icon::ChevronUp, crate::interaction::find_tips::previous())
             .on_press(message(Action::Next(card, true)))
             .into(),
