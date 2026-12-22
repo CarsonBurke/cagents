@@ -343,8 +343,9 @@ fail the task as the check's do. `test:host` and `test:ui` add the opt-in
 targets their checks add, the Codex qualification and the timing workloads,
 whose tests are ignored unless asked for. Every lane's test task passes
 `--no-fail-fast`, as the main test sentinel does, so one run reports every
-failing test target in the lane rather than stopping at the first. Run `test:cli`, `test:host` or
-`test:ui` in place of the matching check, not after it: the check would compile
+failing test target in the lane rather than stopping at the first. The
+[merge train](#testing-ready-pull-requests-together) runs the whole lanes. If you
+do run one yourself, run it in place of the matching check, not after it: the check would compile
 everything again, after another wait for the build host. A narrowed test task
 still checks the lane's library, binaries and examples afterwards.
 On fw16, Clippy added about a fifth to a library's type checking and two fifths
@@ -2869,8 +2870,8 @@ inputs run the ordinary formatter instead.
 
 For UI changes, launch the real UI with
 the runner and exercise the changed path. For browser or feature-boundary
-changes, verify `check:isolation`, `test:ui`, `test:cef`, and the
-unavailable-browser fallback path. Performance
+changes, verify `check:isolation`, `check:cef`, and the unavailable-browser
+fallback path; the merge train runs their `test:ui` and `test:cef`. Performance
 workloads are described in [Performance](performance.md).
 
 ## Output agents read
@@ -3128,40 +3129,52 @@ slot; this is not enforcement of an account-wide GitHub quota.
 
 ### Testing ready pull requests together
 
-Full lanes run once for all the pull requests that are ready, not once for
-each. When a reviewer has approved one, queue the exact head they read:
+When a reviewer has approved a pull request, queue the exact commit they read:
 
 ```sh
-scripts/merge-train add 1234 --reviewed "$(git rev-parse HEAD)"
+scripts/merge-train add 1234 --reviewed FULL_SHA
 ```
 
-It follows the pull request until it lands or leaves the queue, and says why.
-Whoever follows also runs the train when nobody else does, so there is nothing
-to start or keep running. The train merges what is queued onto the current
-`origin/main`, checks that union out in `.worktrees/merge-train`, runs
-`mise run test:LANE` once for every lane the changes reach, and lands each
-change whose lanes all passed with `scripts/land-pr --expect-head`. It works
-out the lanes as `land-pr` does, and never pushes the union. It can take hours
-in the build queue, so start it in the background.
+Take the SHA from the review, not from your checkout: a push made since then
+isn't reviewed. `add` follows the pull request until it lands or leaves the
+queue, and says why. It lands it with `scripts/land-pr --expect-head` once every
+lane it reaches has passed, so one that builds no Rust lands as soon as its CI
+is green, without waiting for the build host. `add` can take hours for the rest.
+Run it in the background with the longest timeout your tool allows, and run it
+again if that ends it.
+
+Full lanes run once for all the pull requests that are ready, not once for
+each. Whoever follows also runs the train when nobody else does, so there is
+nothing to start or keep running. The train merges what is queued onto the
+current `origin/main`, checks that union out in `.worktrees/merge-train` and
+runs `mise run test:LANE` once for every lane the changes need, as `land-pr`
+works those out. Those lanes go ahead of other builds that wait for a slot, up
+to [a limit](#building-on-another-host). The union is never pushed. A lane that
+GitHub CI runs on the pull request counts from there, and runs here only if CI
+has no check for it.
 
 `--reviewed` is your claim, recorded with your worktree's name or `--by NAME`;
-it is refused when the pull request is at another commit. A change that
-reaches an interface lane also needs its before and after screenshots in the
-description, or `--nothing-visible REASON`.
+it is refused when the pull request is at another commit. A change to an
+interface, the mobile apps or the website also needs its before and after
+screenshots in the description, or `--nothing-visible REASON`.
 
 Stopping `add`, or losing the machine it runs on, loses nothing. The queue, the
-union and each finished lane are in `.git/merge-train/queue.json`; the next
-`add` that is waiting carries on from there, and running yours again rejoins.
-Only one train runs at a time. `scripts/merge-train run` runs it until the
-queue is empty, `list` shows it, and `drop PR` takes one out.
+union, each finished lane and what tracing a failure has found are in
+`.git/merge-train/queue.json`. The next `add` that is waiting carries on from
+there, and running yours again rejoins. One train runs at a time.
+`scripts/merge-train run` runs it until the queue is empty, `list` shows it, and
+`drop PR` takes one out.
 
 When a lane fails, only its failing tests run again, on the same union. One that
 passes then is reported as flaky. For the rest, the train looks for the first
 merge they fail with, starting at the change that edits the test's file, and
-the change it finds leaves the queue. A compiler error or warning is traced
-with `check:LANE`. A test that fails on `main` too is nobody's fault here. The
-others ride the next union, which skips lanes they have passed. A lane that
-ends without a verdict runs once more, then its changes leave without blame.
+the change it finds leaves the queue. A compiler error or warning is traced by
+building what the lane builds. A test that fails on `main` too is nobody's fault
+here. The others ride the next union, which skips lanes they have passed. Only
+Cargo's complete account of a failure counts. A crashed test binary, a lost
+build host or a commit that doesn't compile says nothing about a test. A lane
+that ends without a verdict runs once more, then its changes leave without
+blame.
 
 A change that left stays out until its head moves and you add the new one, or
 `--retry` queues the same head again. One that conflicts with `main` leaves
@@ -3172,6 +3185,9 @@ A lane that passes on a union counts for each head in it. One may pass only
 because another is there, so if that one then leaves, `main` can still break,
 which its [test sentinel](#watching-main-after-merges) reports. A push after
 review needs a new review and `add`; `main` moving does not.
+
+If `add` itself is broken, run the lanes with the form below and land each
+change with [`scripts/land-pr`](#landing-a-pull-request).
 
 To test a set without landing it, name pull requests or local branches:
 
@@ -3199,7 +3215,9 @@ Logs stay in `.git/merge-train/UNION/`. Offline coverage:
 
 ### Landing a pull request
 
-Once CI is green and the reviewer is satisfied, land the PR with:
+[`scripts/merge-train add`](#testing-ready-pull-requests-together) lands a
+reviewed PR through `scripts/land-pr`, which this section describes. To land one
+by hand, once CI is green, the reviewer is satisfied and its lanes have passed:
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents
