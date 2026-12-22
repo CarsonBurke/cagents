@@ -60,7 +60,8 @@ wait_taken() {
 wait_streaming() {
     local streaming=0
     for _ in $(seq 180); do
-        streaming=$(grep -rlE '"uuid": ?"streamed-' "$config/projects" 2>/dev/null | wc -l)
+        streaming=$(find "$config/projects" -name '*.jsonl' -newer "$config/fixture-stream-reply" \
+            -exec grep -lE '"uuid": ?"streamed-' {} + 2>/dev/null | wc -l) || true
         if [ "$streaming" -ge "$1" ]; then return 0; fi
         sleep 1
     done
@@ -92,7 +93,7 @@ cmd_start() {
     open "$together"
 }
 
-open() { evidence drive click --observer a11y "Open channel $1" >/dev/null; }
+open() { evidence drive click "Open channel $1" >/dev/null; }
 rest() {
     evidence drive hover 1,1 >/dev/null
     sleep "$1"
@@ -143,8 +144,8 @@ cmd_measure() {
     evidence shot streams-scrolled
     mark scrolled
     rest 6
-    evidence drive click --observer a11y 'Message composer' >/dev/null 2>&1 ||
-        evidence drive click 640,950 >/dev/null
+    # The first chat's composer.
+    evidence drive click 480,930 >/dev/null
     sleep 1
     mark type
     for n in 1 2 3 4; do
