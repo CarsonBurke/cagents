@@ -651,6 +651,7 @@ class Queue(Fixture):
         self.git("switch", "-q", "--detach", self.pull(3, "src/cli_three.rs", "cli\n"))
         self.git("push", "-q", "origin", f"{self.commit('src/four.rs', 'four')}:refs/pull/4/head")
         self.closed = {3}
+        self.onto_main("docs/main.md", "main\n")  # Or it would be the same commit.
         self.onto_main("src/cli_three.rs", "cli\n")
         self.checks[self.head(4)] = {"Rust cli": "skip"}
         self.assertEqual(self.add(4), 0, self.output)
@@ -688,6 +689,12 @@ class Queue(Fixture):
         self.assertEqual(self.add(4), train.land.REFUSED, self.output)
         self.assertIn("#4 contains commits of #3, which has to land first", self.output)
         self.assertEqual((self.add(3), self.add(4)), (0, 0), self.output)
+
+    def test_one_is_not_held_up_by_another_first_pushed_at_its_head(self):
+        self.pull(3, "docs/three.md", "three\n")
+        self.onto(4, 3, "docs/four.md", "four\n")
+        self.pushed[self.head(3)] = "pr-4"
+        self.assertEqual(self.add(3), 0, self.output)
 
     def test_two_built_on_the_same_one_do_not_wait_for_each_other(self):
         self.pull(3, "docs/three.md", "three\n")

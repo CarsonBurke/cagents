@@ -1064,6 +1064,11 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land("--dry-run"), 0, self.output)
         self.assertIsNone(self.merged())
 
+    def test_dry_run_of_a_reviewed_head_says_when_github_holds_the_answer_back(self):
+        self.runs({"Retry-After": 900}, [])
+        self.assertEqual(self.run_land("--dry-run", "--expect-head", self.remote_head()), land.TIMED_OUT, self.output)
+        self.assertIsNone(self.merged())
+
     def test_dry_run_of_an_update_github_needs_reports_the_push(self):
         self.advance_main("unrelated.txt", "x\n")
         self.pr(mergeable_state="dirty")
