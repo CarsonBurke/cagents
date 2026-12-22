@@ -3150,8 +3150,9 @@ current `origin/main`, checks that union out in `.worktrees/merge-train` and
 runs `mise run test:LANE` once for every lane the changes need, as `land-pr`
 works those out. Those lanes go ahead of other builds that wait for a slot, up
 to [a limit](#building-on-another-host). The union is never pushed. A lane that
-GitHub CI runs on the pull request counts from there, and runs here only if CI
-has no check for it.
+GitHub CI runs on the pull request counts from there once its tests have run,
+and runs here only if CI skipped it or has no check for it. A change that waits
+only for its CI waits for no union.
 
 `--reviewed` is your claim, recorded with your worktree's name or `--by NAME`;
 it is refused when the pull request is at another commit. A change to an
@@ -3186,7 +3187,8 @@ because another is there, so if that one then leaves, `main` can still break,
 which its [test sentinel](#watching-main-after-merges) reports. A push after
 review needs a new review and `add`; `main` moving does not.
 
-If `add` itself is broken, run the lanes with the form below and land each
+If `add` itself is broken, or a fix for a `main` that doesn't compile can't pass
+because a test fails there too, run the lanes with the form below and land the
 change with [`scripts/land-pr`](#landing-a-pull-request).
 
 To test a set without landing it, name pull requests or local branches:

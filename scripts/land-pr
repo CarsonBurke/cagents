@@ -121,10 +121,10 @@ def sleep(seconds):
     time.sleep(seconds)
 
 
-def git(root, *args, check=True, text=True, input=None):
+def git(root, *args, check=True, text=True, input=None, timeout=None):
     env = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
     result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=text, env=env,
-                            input=input)
+                            input=input, timeout=timeout)
     if check and result.returncode:
         error = result.stderr if text else result.stderr.decode(errors="replace")
         raise Stop(1, f"git {' '.join(args)} failed: {error.strip()}")

@@ -292,7 +292,8 @@ class MergeTrain(Fixture):
 
 # Judges each lane by the text of the tree it runs on, as a build would. In
 # the `ui` lane, `BREAK x` fails the test x and `TARGET` adds a harness whose
-# test fails; NOCOMPILE, or NEEDS without PROVIDES, is refused by the compiler.
+# test fails; NOCOMPILE, or NEEDS without PROVIDES, is refused by the compiler;
+# WARN only fails the lane once its tests have run.
 # Files in the fixture stand for what a tree can't: `flaky` fails a test in a
 # lane's own run only, after which `crash` kills a harness and `cut` the run,
 # and each line of `mute` ends one lane without a word.
@@ -310,7 +311,10 @@ report() {
     printf '\nfailures:\n'; printf '    %s\n' "${@:2}"
     printf '\nerror: test failed, to rerun pass `-p app %s`\n' "$1"; failed=$((failed + 1))
 }
-finish() { [ "$failed" != 0 ] || exit 0; printf 'error: %s target failed:\n' "$failed"; exit 101; }
+finish() {
+    ! says WARN || printf "cargo-lane: 1 warning from the workspace's crates; main's build check fails on them\n"
+    [ "$failed" != 0 ] || { ! says WARN; exit; }
+    printf 'error: %s target failed:\n' "$failed"; exit 101; }
 if [ "$1" = exec ]; then
     tests=(); for word; do [ -z "$exact" ] || tests+=("$word"); [ "$word" != --exact ] || exact=1; done
     echo "rerun $(git rev-parse HEAD) $*" >>"$FIXTURE_ROOT/commands"
@@ -333,7 +337,7 @@ if [ -s "$FIXTURE_ROOT/mute" ]; then sed -i 1d "$FIXTURE_ROOT/mute"; exit 75; fi
 [ "$lane" = ui ] || exit 0
 [ ! -e "$FIXTURE_ROOT/hang" ] || exec sleep 60
 compile
-[ "$what" = test:ui ] || exit 0
+[ "$what" = test:ui ] || finish
 lib=($(grep -rhosE 'BREAK [a-z]+' src | sort -u | sed 's/BREAK /a::tests::/'))
 [ ! -e "$FIXTURE_ROOT/flaky" ] || lib+=(a::tests::sometimes)
 report --lib "${lib[@]}"
@@ -374,7 +378,7 @@ class Queue(Fixture):
         self.commit("mise.toml", '[tasks."test:ui"]\nrun = ["... --all-targets --features app/fixture ;; esac"]\n')
         self.git("push", "-q", "origin", "main")
         self.main = self.git("rev-parse", "main")
-        self.bodies, self.checks = {}, {}
+        self.bodies, self.checks, self.runs, self.jobs = {}, {}, {}, []
 
         def lanes(root, base, head):
             return {"ui" if path.startswith("src/a") else "cli" if path.startswith("src/cli") else "host"
@@ -401,9 +405,23 @@ class Queue(Fixture):
     def api(self, path):
         if "/pulls/" in path:
             return self.pr(int(path.split("/")[-1]))
-        checks = self.checks.get(path.split("/")[4], {})
-        listed = [{"id": number, "name": name, "status": "completed" if conclusion else "in_progress",
-                   "conclusion": conclusion} for number, (name, conclusion) in enumerate(checks.items())]
+        if "/actions/jobs/" in path:
+            return {"steps": [{"name": name, "conclusion": conclusion} for name, conclusion in
+                              zip(("Set up job", *train.CI_STEPS), ("success", *self.jobs[int(path.split("/")[-1])]))]}
+        if "/actions/runs?" in path:
+            head = path.split("head_sha=")[1].split("&")[0]
+            return {"workflow_runs": [{"conclusion": end} for end in self.runs.get(head, ["success"])]}
+        # Each check ends as its job did: `skip` is a lane its plan left out.
+        ends = {"pass": ("success", "success", "success"), "skip": ("success", "skipped", "skipped"),
+                "build": ("failure", "failure", "skipped"), "test": ("failure", "success", "failure"),
+                "setup": ("failure", "skipped", "skipped"), "late": ("timed_out", "success", "cancelled"),
+                "running": (None, None, None)}
+        listed = []
+        for name, end in self.checks.get(path.split("/")[4], {}).items():
+            conclusion, *steps = ends[end]
+            self.jobs.append(steps)
+            listed.append({"id": len(self.jobs) - 1, "name": name, "conclusion": conclusion,
+                           "status": "completed" if conclusion else "in_progress"})
         return {"total_count": len(listed), "check_runs": listed}
 
     def head(self, number):
@@ -505,6 +523,51 @@ class Queue(Fixture):
         self.assertEqual(self.landed(), [3])
         self.assertLeft(4, train.LEFT_QUEUE, "dropped")
 
+    def test_a_change_stays_claimed_until_how_its_landing_ended_is_recorded(self):
+        self.pull(3, "docs/three.md", "three\n")
+        self.queue(3)
+        (self.root / "refuse-3").write_text("1\nland-pr: HTTP 502\n")
+        real, tried = train.is_merged, []
+
+        def is_merged(root, number, head):
+            # Its land-pr has ended, and GitHub is slow to say what became of it.
+            if not tried:
+                tried.append(True)
+                self.assertTrue(train.land_one(root, self.directory, number, head))
+                self.assertEqual(len(self.lines("landings")), 1)
+                with self.assertRaisesRegex(train.Stop, "landing now"):
+                    train.queue_main(root, ["drop", "3"])
+            return real(root, number, head)
+
+        self.patch(train, "is_merged", is_merged)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual((tried, self.landed()), ([True], [3]))
+
+    def test_only_who_claimed_a_change_gives_the_claim_up(self):
+        self.pull(3, "docs/three.md", "three\n")
+        self.queue(3)
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        claim = [[other.pid, train.started_at(other.pid)]]
+
+        def taken(root, directory, entry):
+            with train.recorded(directory) as state:
+                train.queued(state, 3)["landing"] = claim
+            return False
+
+        with patch.object(train, "attempt_landing", taken):
+            train.land_one(self.repo, self.directory, 3, self.head(3))
+        self.assertEqual(train.look(self.directory)["queue"][0]["landing"], claim)
+
+    def test_a_merged_change_that_conflicts_by_now_has_landed(self):
+        self.pull(3, "src/a.rs", "another\n")
+        self.queue(3)
+        self.onto_main("src/a.rs", "main\n")
+        (self.root / "merged-3").touch()
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual((self.left(3)["status"], self.left(3)["reason"]), (0, train.MERGED))
+
     def test_only_the_reviewed_pushed_head_rides(self):
         self.assertEqual(self.run_train("add", "1", "--reviewed", self.two), 2, self.output)
         self.assertIn("not the reviewed", self.output)
@@ -543,25 +606,69 @@ class Queue(Fixture):
             self.assertEqual(self.add(3), 0, self.output)
         self.assertEqual((self.landed(), self.commands()), ([3], []))
 
-    def test_ci_s_lanes_count_once_they_pass_and_run_here_only_if_ci_never_does(self):
-        for number in (3, 4, 5):
-            self.pull(number, f"src/cli_{number}.rs", "cli\n")
-        self.checks[self.head(3)] = {"Rust plan": "success", "Rust cli": "success", "Rust lanes": "success"}
-        self.checks[self.head(4)] = {"Rust plan": "success", "Rust cli": "failure", "Rust lanes": "failure"}
-        self.assertEqual(self.add(3), 0, self.output)
-        self.assertEqual(self.add(4), train.FAILED, self.output)
-        self.assertLeft(4, train.FAILED, "CI's check Rust cli did not pass")
-        self.assertEqual(self.commands(), [])
-        self.assertEqual(self.add(5), 0, self.output)
-        self.assertEqual(self.commands(), ["test:cli"])
+    def test_ci_counts_for_a_lane_only_when_it_ran_its_tests(self):
+        for number, end in enumerate(("pass", "skip", None, "test", "build", "setup", "late"), 3):
+            with self.subTest(end):
+                self.pull(number, f"src/cli_{number}.rs", "cli\n")
+                self.checks[self.head(number)] = {"Rust cli": end} if end else {"Contracts": "pass"}
+                (self.root / "commands").unlink(missing_ok=True)
+                status = self.add(number)
+                self.assertEqual(self.commands(), ["test:cli"] if end in ("skip", None) else [])
+                if end in ("pass", "skip", None):
+                    self.assertEqual(status, 0, self.output)
+                elif end in ("test", "build"):
+                    self.assertLeft(number, train.FAILED, "CI's check Rust cli failed")
+                else:
+                    self.assertLeft(number, train.LEFT_QUEUE, "CI's check Rust cli ended without judging it")
 
-        self.pull(6, "src/cli_6.rs", "cli\n")
-        self.checks[self.head(6)] = {"Rust plan": None}
-        self.queue(6)
-        self.assertTrue(train.land_one(self.repo, self.directory, 6, self.head(6)))
-        train.assemble(self.repo, self.directory)
-        self.assertIsNone(train.look(self.directory)["union"])
-        self.assertNotIn(6, self.landed())
+    def test_a_lane_ci_has_yet_to_run_is_waited_for_and_not_run_here(self):
+        cases = (({"Rust cli": "running"}, ["success"]), ({}, [None]), ({}, []))
+        for number, (checks, runs) in enumerate(cases, 3):
+            with self.subTest(checks=checks, runs=runs):
+                self.pull(number, f"src/cli_{number}.rs", "cli\n")
+                self.checks[self.head(number)], self.runs[self.head(number)] = checks, runs
+                self.queue(number)
+                self.assertTrue(train.land_one(self.repo, self.directory, number, self.head(number)))
+                train.assemble(self.repo, self.directory)
+                self.assertIsNone(train.look(self.directory)["union"])
+        self.assertEqual(self.landed(), [])
+
+    def test_a_change_waiting_only_for_ci_does_not_run_others_lanes(self):
+        landing, looks = train.attempt_landing, []
+
+        def slow_ci(root, directory, entry):
+            if not looks:
+                self.queue(late)  # Joins once a union has passed what the first needs,
+                if entry["number"] == 3:
+                    train.assemble(root, directory)  # or was left by a train that was killed.
+            looks.append(entry["number"])
+            return len(looks) < 4 or landing(root, directory, entry)
+
+        self.pull(3, "docs/three.md", "three\n")
+        self.pull(4, "src/late.rs", "late\n")
+        for number, late, ran in ((3, 2, []), (1, 4, ["test:ui"])):
+            with self.subTest(number), patch.object(train, "attempt_landing", slow_ci):
+                self.assertEqual(self.add(number), 0, self.output)
+                self.assertEqual((self.landed()[-1], self.commands()), (number, ran))
+            looks.clear()
+            self.assertEqual(self.run_train("drop", str(late)), 0, self.output)
+
+    def test_a_change_nobody_can_read_does_not_stop_the_rest(self):
+        self.pull(3, "docs/three.md", "three\n")
+        self.queue(3, 2)
+        real = train.fetch_change
+
+        def fetch_change(root, directory, number=None):
+            if number == 3:
+                raise train.Stop(2, "3 shares no history with main")
+            return real(root, directory, number)
+
+        self.patch(train, "fetch_change", fetch_change)
+        self.assertEqual(self.add(1), 0, self.output)
+        self.assertEqual(sorted(self.landed()), [1, 2])
+        self.patch(train, "ATTEMPTS", 2)
+        self.assertEqual(self.run_train("run"), 2, self.output)
+        self.assertIsNotNone(train.queued(train.look(self.directory), 3))
 
     # ---- What land-pr answers
 
@@ -646,6 +753,16 @@ class Queue(Fixture):
         self.assertEqual(self.landed(), [1])
         self.assertEqual(self.commands(), ["test:ui", "build:ui", "build:ui", "test:ui"])
 
+    def test_tests_that_ran_beside_a_warning_still_count(self):
+        self.pull(3, "src/a_warns.rs", "WARN\n")
+        self.pull(4, "src/a_fine.rs", "four\n")
+        self.pull(5, "src/a_break.rs", "BREAK far\n")
+        (self.root / "flaky").touch()
+        self.ride(3, 4, 5)
+        self.assertLeft(5, train.FAILED, "a::tests::far fails with it and not without it")
+        self.assertLeft(3, train.FAILED, "ui: it doesn't compile without warnings with it and not without it")
+        self.assertEqual(self.landed(), [4])
+
     def test_a_lane_main_cannot_compile_passes_nobody(self):
         self.onto_main("src/b.rs", "NOCOMPILE\n")
         self.ride(1)
@@ -686,12 +803,15 @@ class Queue(Fixture):
         ended = failed + "error: 1 target failed:\n    `-p app --test it`\n"
         crash = "  process didn't exit successfully: `it` (signal: 6, SIGABRT: process abort signal)\n"
         warning = "warning: unused import\n --> src/lib.rs:1:1\n"
+        warned = warning + "cargo-lane: 1 warning from the workspace's crates (src/lib.rs:1); main's build check fails\n"
+        refused = "error[E0061]: wrong arguments\n --> src/lib.rs:1:1\n"
+        killed = warned + "error: could not compile `app` (lib)\n\nCaused by:\n  (signal: 9, SIGKILL: kill)\n"
         nothing = (train.UNKNOWN, [], [])
         for expected, status, log in (
                 ((train.BROKE, ["a::b"], [("--test", "it")]), 101, ended), (nothing, 255, ended),
                 (nothing, 101, failed), (nothing, 101, ended + crash), (nothing, 101, "error: no space left\n"),
-                ((train.REFUSED, [], []), 1, warning), (nothing, 1, warning.replace("src/", "vendor/x/src/", 1)),
-                ((train.PASSED, [], []), 0, warning)):
+                ((train.REFUSED, [], []), 101, refused), (nothing, 1, refused), (nothing, 101, killed),
+                ((train.WARNS, [], []), 1, warned), (nothing, 1, warning), ((train.PASSED, [], []), 0, warning)):
             with self.subTest(status=status, log=log):
                 self.assertEqual(train.verdict(status, log), expected)
 
