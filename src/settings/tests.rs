@@ -99,6 +99,40 @@ fn account_usage_display_defaults_to_left_and_round_trips_both_choices() {
     }
 }
 
+/// Only a property someone turned on or off is in the file, and turning it
+/// back takes it out again, whatever else another window saved.
+#[test]
+fn the_candidates_display_keeps_only_what_differs() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let base = AppSettings::default();
+    save(&path, &base).unwrap();
+    let mut chosen = base.clone();
+    chosen.candidates_display.sort = CandidateSort::Size;
+    chosen
+        .candidates_display
+        .show(CandidateProperty::Number, true);
+    chosen
+        .candidates_display
+        .show(CandidateProperty::Lines, false);
+    save_merged(&path, &base, &chosen).unwrap();
+    assert_eq!(
+        load(&path).unwrap().candidates_display,
+        chosen.candidates_display
+    );
+
+    let mut back = chosen.clone();
+    back.candidates_display.show(CandidateProperty::Lines, true);
+    save_merged(&path, &chosen, &back).unwrap();
+    let restored = load(&path).unwrap().candidates_display;
+    assert_eq!(restored.sort, CandidateSort::Size);
+    assert_eq!(
+        restored.properties,
+        BTreeMap::from([(CandidateProperty::Number, true)])
+    );
+    assert!(restored.shows(CandidateProperty::Lines));
+}
+
 #[test]
 fn account_usage_display_survives_another_windows_unrelated_save() {
     let directory = tempfile::tempdir().unwrap();

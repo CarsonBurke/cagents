@@ -31,7 +31,7 @@ use cosmic::{Element, iced, widget};
 pub use page::{COMPOSER_ID, Destination, Draft, Outgoing, Page, PageTab, TIMELINE_PAGE};
 pub use selection::Selection;
 
-use rows::{Counts, Figures, Filter, Fold, Line, Listing, Row, Standing};
+use rows::{Counts, Figures, Filter, Fold, GroupKey, Line, Listing, Row, Standing};
 
 use crate::{
     agent::{ActivityState, Provider},
@@ -39,7 +39,9 @@ use crate::{
     design,
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
-    settings::PullRequestFilter,
+    settings::{
+        CandidateGroup, CandidateProperty, CandidateSort, CandidatesDisplay, PullRequestFilter,
+    },
     sidebar::SidebarProject,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, ConversationPullRequests, TranscriptCoverage},
@@ -51,6 +53,7 @@ pub const FILTER_ID: &str = "candidates.filter";
 /// The scrolled list of candidates, which the keyboard walks.
 pub const LIST_ID: &str = "candidates.list";
 const PROJECT_CONTROL_ID: &str = "candidates.project";
+const DISPLAY_CONTROL_ID: &str = "candidates.display";
 /// The most filed candidates the list reads, a page at a time.
 pub const MAX_LISTED: usize = 1_000;
 /// How often what was filed is checked while it, or a view linking to it, is
@@ -263,6 +266,12 @@ pub enum Action {
     PullRequests(PullRequestFilter),
     /// Shows only the work an agent is on, or all of it again.
     WorkedOn(bool),
+    DisplayMenu(bool),
+    /// Says this of each piece of work, or no longer.
+    Show(CandidateProperty, bool),
+    /// Sorts the list by this, or the other way around when it already is.
+    Sort(CandidateSort),
+    Group(CandidateGroup),
     /// Lets go of every choice that narrows the list, but not of what is
     /// typed.
     ShowAll,
@@ -304,8 +313,8 @@ pub enum Action {
     CheckTo(CardRef),
     /// The button that pressed the mark was let go.
     CheckEnd,
-    /// A project's own mark: the same for every row listed under it.
-    CheckProject(PathBuf),
+    /// A group's own mark: the same for every row listed under it.
+    CheckGroup(GroupKey),
     /// Selects every row listed.
     SelectAll,
     ClearSelection,
@@ -338,8 +347,10 @@ impl Action {
     /// Whether this only closes an open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(self, Self::ProjectMenu(false) | Self::Dismiss(_))
-            || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
+        matches!(
+            self,
+            Self::ProjectMenu(false) | Self::DisplayMenu(false) | Self::Dismiss(_)
+        ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
 
     /// Whether this is a reply from work the application carried out, which
@@ -386,6 +397,8 @@ pub enum Effect {
     Work(Box<work_ui::Action>),
     /// Remember the pull request filter, which the Worktrees view shares.
     SavePullRequestFilter(PullRequestFilter),
+    /// Remember what the list shows and its order.
+    SaveDisplay(CandidatesDisplay),
     /// Read the daemon's revision of the candidates and, unless it is the
     /// one given, every candidate, a page at a time, and the live sessions,
     /// then answer [`Action::Listed`] with this ticket.
@@ -444,6 +457,7 @@ pub struct State {
     /// All the work there is to go through, listed or not.
     rows: Vec<Row>,
     filter: Filter,
+    display: CandidatesDisplay,
     /// The conversation whose work alone is shown, if any.
     chat: Option<Chat>,
     /// The rows the filter lets through, in order.
@@ -504,6 +518,7 @@ impl State {
                 pull_requests: self.filter.pull_requests,
                 ..Filter::default()
             },
+            display: std::mem::take(&mut self.display),
             local: self.local,
             theme: self.theme,
             list,
@@ -555,6 +570,19 @@ impl State {
         if self.filter.pull_requests != filter {
             self.filter.pull_requests = filter;
             self.relist();
+        }
+    }
+
+    /// Takes what the list shows and its order, sorting it again only when
+    /// that changed.
+    pub fn set_display(&mut self, display: &CandidatesDisplay) {
+        if self.display == *display {
+            return;
+        }
+        let ordered = self.display.orders_as(display);
+        self.display.clone_from(display);
+        if !ordered {
+            self.arrange(None);
         }
     }
 
@@ -717,6 +745,13 @@ impl State {
                 self.relist();
                 Vec::new()
             }
+            Action::DisplayMenu(open) => self.toggle(DISPLAY_CONTROL_ID, open),
+            Action::Show(property, shown) => self.arranged(|display| display.show(property, shown)),
+            Action::Sort(sort) => self.arranged(|display| {
+                display.reversed = display.sort == sort && !display.reversed;
+                display.sort = sort;
+            }),
+            Action::Group(group) => self.arranged(|display| display.group = group),
             Action::ShowAll => {
                 let saved = self.widen(self.filter.typed());
                 self.chat = None;
@@ -800,7 +835,7 @@ impl State {
             Action::OpenCurrent => match self.current() {
                 Some((_, Line::Row(row))) => self.open(self.rows[row].card.clone()),
                 Some((_, Line::Fold(fold))) => self.update(Action::Fold(fold, !self.unfolds(fold))),
-                Some((_, Line::Project(_))) | None => Vec::new(),
+                Some((_, Line::Group(_))) | None => Vec::new(),
             },
             Action::ToggleCurrent => match self.current() {
                 Some((line, Line::Row(row))) => {
@@ -810,7 +845,7 @@ impl State {
                     self.go_to(line)
                 }
                 Some((_, Line::Fold(fold))) => self.update(Action::Fold(fold, !self.unfolds(fold))),
-                Some((_, Line::Project(_))) | None => Vec::new(),
+                Some((_, Line::Group(_))) | None => Vec::new(),
             },
             Action::Click(card) => {
                 if self.modifiers.shift() || self.modifiers.control() || self.modifiers.logo() {
@@ -840,12 +875,12 @@ impl State {
                 self.selection.end_sweep();
                 Vec::new()
             }
-            Action::CheckProject(project) => {
+            Action::CheckGroup(key) => {
                 let listed = self
                     .listing
                     .groups
                     .iter()
-                    .filter(|group| group.project == project)
+                    .filter(|group| group.key == key)
                     .flat_map(|group| &group.rows)
                     .map(|row| &self.rows[*row])
                     .filter(|row| row.selectable());
@@ -951,6 +986,14 @@ impl State {
             }
             Action::Work(action) => vec![Effect::Work(action)],
         }
+    }
+
+    /// Changes what the list shows or its order, and remembers it.
+    fn arranged(&mut self, change: impl FnOnce(&mut CandidatesDisplay)) -> Vec<Effect> {
+        let mut display = self.display.clone();
+        change(&mut display);
+        self.set_display(&display);
+        vec![Effect::SaveDisplay(display)]
     }
 
     /// Lists everything `filter` lets through from here on, answering the
@@ -1175,7 +1218,15 @@ impl State {
         self.listing = self
             .board
             .as_ref()
-            .map(|board| Listing::of(&self.rows, board, &self.filter, standing.as_ref()))
+            .map(|board| {
+                Listing::of(
+                    &self.rows,
+                    board,
+                    &self.filter,
+                    &self.display,
+                    standing.as_ref(),
+                )
+            })
             .unwrap_or_default();
         self.counts = Counts::of(&self.rows, &self.filter);
         self.figures = Figures::of(&self.rows, &self.listing);
@@ -1206,7 +1257,7 @@ impl State {
             .lines
             .iter()
             .map(|line| match line {
-                Line::Project(group) => heading_key(&self.listing.groups[*group].project),
+                Line::Group(group) => heading_key(&self.listing.groups[*group].key),
                 Line::Row(row) => self.rows[*row].widget_key(),
                 Line::Fold(fold) => fold_key(*fold),
             })
@@ -1218,17 +1269,17 @@ impl State {
                 Line::Row(row) if self.rows[*row].selectable() => {
                     Some(self.rows[*row].card.clone())
                 }
-                Line::Row(_) | Line::Project(_) | Line::Fold(_) => None,
+                Line::Row(_) | Line::Group(_) | Line::Fold(_) => None,
             })
             .collect();
     }
 
-    /// The lines the keyboard stops on: all but the projects' names.
+    /// The lines the keyboard stops on: all but the groups' names.
     fn stops(&self) -> impl Iterator<Item = usize> + '_ {
         self.lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| !matches!(line, Line::Project(_)))
+            .filter(|(_, line)| !matches!(line, Line::Group(_)))
             .map(|(index, _)| index)
     }
 
@@ -1255,7 +1306,7 @@ impl State {
         match self.lines[line] {
             Line::Row(row) => Some(Cursor::Card(self.rows[row].card.clone())),
             Line::Fold(fold) => Some(Cursor::Fold(fold)),
-            Line::Project(_) => None,
+            Line::Group(_) => None,
         }
     }
 
@@ -1641,11 +1692,11 @@ fn fold_key(fold: Fold) -> u64 {
     }
 }
 
-/// The identity of a project's name among the list's widgets.
-fn heading_key(project: &Path) -> u64 {
+/// The identity of a group's name among the list's widgets.
+fn heading_key(group: &GroupKey) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    project.hash(&mut hasher);
+    group.hash(&mut hasher);
     hasher.finish()
 }
 

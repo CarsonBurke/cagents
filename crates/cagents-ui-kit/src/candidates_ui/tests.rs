@@ -115,10 +115,14 @@ fn shown(state: &State) -> Vec<String> {
         .lines
         .iter()
         .map(|line| match line {
-            Line::Project(group) => {
-                let project = &state.listing.groups[*group].project;
-                format!("# {}", state.facts.project_name(project))
-            }
+            Line::Group(group) => match &state.listing.groups[*group].key {
+                GroupKey::Project(project) => format!("# {}", state.facts.project_name(project)),
+                GroupKey::Kind { pull_request: true } => "# Pull requests".to_owned(),
+                GroupKey::Kind {
+                    pull_request: false,
+                } => "# Local".to_owned(),
+                GroupKey::All => "# All".to_owned(),
+            },
             Line::Row(row) => state.rows[*row].title.clone(),
             Line::Fold(Fold::Merged) => format!("{} merged", state.listing.merged.len()),
             Line::Fold(Fold::Old) => format!("{} older", state.listing.old.len()),
@@ -982,6 +986,94 @@ fn the_pull_request_filter_is_shared_and_remembered() {
     assert_eq!(shown(&state), ["First"]);
 }
 
+/// What the Display menu changes is remembered, and only a change of order
+/// moves the rows. The menu stays open for the next switch.
+#[test]
+fn the_display_menu_sorts_groups_and_remembers() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::DisplayMenu(true));
+    let saved = |effects: Vec<Effect>| match <[Effect; 1]>::try_from(effects) {
+        Ok([Effect::SaveDisplay(display)]) => display,
+        effects => panic!("{effects:?}"),
+    };
+    let display = saved(state.update(Action::Group(CandidateGroup::None)));
+    assert_eq!(display.group, CandidateGroup::None);
+    assert_eq!(shown(&state), ["First", "Second", "Third", "1 older"]);
+
+    // The sort in use turns around when pressed again, and another starts
+    // the way it reads.
+    let display = saved(state.update(Action::Sort(CandidateSort::Changed)));
+    assert!(display.reversed);
+    assert_eq!(shown(&state), ["Third", "Second", "First", "1 older"]);
+    let display = saved(state.update(Action::Sort(CandidateSort::Size)));
+    assert!(!display.reversed);
+
+    let display = saved(state.update(Action::Show(CandidateProperty::Lines, false)));
+    assert!(!display.shows(CandidateProperty::Lines));
+    let display = saved(state.update(Action::Show(CandidateProperty::Lines, true)));
+    assert!(display.properties.is_empty(), "as it is from the start");
+    assert_eq!(state.menu, Some(DISPLAY_CONTROL_ID));
+
+    // A fresh list takes what was remembered.
+    let mut again = viewing(two_projects(), Vec::new());
+    again.set_display(&CandidatesDisplay {
+        reversed: true,
+        ..CandidatesDisplay::default()
+    });
+    assert_eq!(
+        shown(&again),
+        ["# atlas", "Second", "First", "# comet", "Third", "1 older"]
+    );
+}
+
+/// A row says what its properties show, to a screen reader as well.
+#[test]
+fn a_row_says_the_properties_that_are_on() {
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    item.sessions = vec![work::Session {
+        id: TerminalId::new(),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+    }];
+    item.pull_request = Some(work::PullRequest {
+        review: Some(work::Review::Approved),
+        size: Some(Size {
+            additions: 40,
+            deletions: 2,
+            files: 3,
+        }),
+        read: Some(work::Read {
+            at_unix_ms: NOW,
+            reader: 1,
+        }),
+        created_at: Some("2026-11-30T00:00:00Z".to_owned()),
+        ..pull_request(48, "Keep labels upright")
+    });
+    let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
+    let name = |state: &State| {
+        accessible_nodes(state)
+            .iter()
+            .find(|node| node.node().role() == Role::ListBoxOption)
+            .and_then(|node| node.node().label().map(str::to_owned))
+            .expect("the row")
+    };
+    let extras = ["feat/labels · Claude", "Approved", "Started "];
+    let plain = name(&state);
+    assert!(plain.contains("3 files"), "{plain}");
+    for extra in extras {
+        assert!(!plain.contains(extra), "{plain}");
+    }
+    for property in CandidateProperty::ALL {
+        state.update(Action::Show(property, !property.default_shown()));
+    }
+    let other = name(&state);
+    assert!(!other.contains("3 files"), "{other}");
+    for extra in extras {
+        assert!(other.contains(extra), "{other}");
+    }
+}
+
 #[test]
 fn a_worktree_links_to_its_open_candidate_over_a_closed_one() {
     let mut old = candidate(1, "Old", 100);
@@ -1276,7 +1368,7 @@ fn the_keyboard_selects_rows_ranges_and_everything_listed_and_escape_clears() {
 fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
     let mut state = viewing(two_projects(), Vec::new());
     let mark = |state: &mut State, project: &str| {
-        state.update(Action::CheckProject(project.into()));
+        state.update(Action::CheckGroup(GroupKey::Project(project.into())));
     };
     state.update(Action::Step(1));
     state.update(Action::ToggleCurrent);
@@ -1553,6 +1645,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     for expected in [
         "Filter 4 candidates",
         "Choose project",
+        "Display",
         "Board",
         "Worktrees",
         "Candidates",

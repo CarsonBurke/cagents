@@ -16,6 +16,7 @@ use cosmic::{
     widget,
 };
 
+use super::Icon;
 use crate::{
     design::{self, space},
     interaction::tooltip,
@@ -26,6 +27,8 @@ pub struct Segment<'a, Message> {
     pub label: Cow<'a, str>,
     /// Optional count pill beside the label (e.g. provider account counts).
     pub count: Option<Cow<'a, str>>,
+    /// A glyph after the label, such as which way a sort runs.
+    pub trailing: Option<Icon>,
     /// Accessible name when different from `label`.
     pub name: Option<Cow<'a, str>>,
     /// Optional hover tooltip text.
@@ -43,6 +46,7 @@ impl<'a, Message> Segment<'a, Message> {
         Self {
             label: label.into(),
             count: None,
+            trailing: None,
             name: None,
             tooltip: None,
             description: None,
@@ -59,6 +63,11 @@ impl<'a, Message> Segment<'a, Message> {
 
     pub fn count_maybe(mut self, count: Option<Cow<'a, str>>) -> Self {
         self.count = count;
+        self
+    }
+
+    pub fn trailing(mut self, icon: Icon) -> Self {
+        self.trailing = Some(icon);
         self
     }
 
@@ -267,6 +276,7 @@ fn build_segment<'a, Message: Clone + 'a>(
     let Segment {
         label,
         count,
+        trailing,
         name,
         tooltip: tip,
         description,
@@ -303,17 +313,13 @@ fn build_segment<'a, Message: Clone + 'a>(
         None => None,
     };
 
-    let inner: Element<'a, Message> = if let Some(count) = count {
-        widget::row::with_children(vec![
-            text_widget.into(),
-            super::filter_count_badge(count, selected),
-        ])
+    let mut inner = vec![text_widget.into()];
+    inner.extend(count.map(|count| super::filter_count_badge(count, selected)));
+    inner
+        .extend(trailing.map(|icon| super::passive_icon(icon.handle(), design::COMPACT_ICON_SIZE)));
+    let inner = widget::row::with_children(inner)
         .spacing(space::XS + space::XXS)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        text_widget.into()
-    };
+        .align_y(Alignment::Center);
 
     let width = if fill_width {
         if proportional {

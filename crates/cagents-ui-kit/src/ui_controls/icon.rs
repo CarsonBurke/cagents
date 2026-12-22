@@ -154,6 +154,7 @@ icons! {
     Settings => "settings",
     Sidebar => "sidebar",
     SplitPanel => "split-panel",
+    Sliders => "sliders",
     Stop => "stop",
     Terminal => "terminal",
     TextFile => "text-file",

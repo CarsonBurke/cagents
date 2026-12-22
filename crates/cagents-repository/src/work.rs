@@ -759,9 +759,19 @@ impl PullRequest {
 
     /// When GitHub last saw it change: a push, a comment, a review or an edit.
     pub fn updated_at_unix_ms(&self) -> Option<u64> {
-        let seconds = crate::timestamp::parse_rfc3339(&self.updated_at)?;
-        u64::try_from(seconds).ok()?.checked_mul(1000)
+        unix_ms(&self.updated_at)
     }
+
+    /// When it was opened, where GitHub was asked for that.
+    pub fn created_at_unix_ms(&self) -> Option<u64> {
+        unix_ms(self.created_at.as_deref()?)
+    }
+}
+
+/// GitHub's way of writing a time, in Unix milliseconds.
+fn unix_ms(time: &str) -> Option<u64> {
+    let seconds = crate::timestamp::parse_rfc3339(time)?;
+    u64::try_from(seconds).ok()?.checked_mul(1000)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -657,6 +657,120 @@ impl PullRequestFilter {
     }
 }
 
+/// A fact about a piece of work that a row of the Candidates list can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateProperty {
+    Date,
+    Lines,
+    Files,
+    Checks,
+    Agent,
+    Number,
+    Branch,
+    Review,
+    Author,
+    Created,
+}
+
+impl CandidateProperty {
+    /// Those shown from the start, then the others.
+    pub const ALL: [Self; 10] = [
+        Self::Date,
+        Self::Lines,
+        Self::Files,
+        Self::Checks,
+        Self::Agent,
+        Self::Number,
+        Self::Branch,
+        Self::Review,
+        Self::Author,
+        Self::Created,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Date => "Date",
+            Self::Lines => "Lines",
+            Self::Files => "Files",
+            Self::Checks => "Checks",
+            Self::Agent => "Agent",
+            Self::Number => "Number",
+            Self::Branch => "Branch",
+            Self::Review => "Review",
+            Self::Author => "Author",
+            Self::Created => "Created",
+        }
+    }
+
+    pub const fn default_shown(self) -> bool {
+        match self {
+            Self::Date | Self::Lines | Self::Files | Self::Checks | Self::Agent => true,
+            Self::Number | Self::Branch | Self::Review | Self::Author | Self::Created => false,
+        }
+    }
+}
+
+/// What the Candidates list is sorted by: the last changed, the newest or the
+/// largest first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSort {
+    #[default]
+    Changed,
+    Created,
+    Size,
+}
+
+/// What the rows of the Candidates list are kept together by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateGroup {
+    #[default]
+    Project,
+    /// Pull requests, then what is only here.
+    Kind,
+    None,
+}
+
+/// What the Candidates list says of each piece of work, and in what order it
+/// lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CandidatesDisplay {
+    pub sort: CandidateSort,
+    /// Turns the order of `sort` around.
+    pub reversed: bool,
+    pub group: CandidateGroup,
+    /// The properties someone turned on or off. The others are as
+    /// [`CandidateProperty::default_shown`] has them, so that one added later
+    /// arrives as it was meant to.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<CandidateProperty, bool>,
+}
+
+impl CandidatesDisplay {
+    pub fn shows(&self, property: CandidateProperty) -> bool {
+        self.properties
+            .get(&property)
+            .copied()
+            .unwrap_or_else(|| property.default_shown())
+    }
+
+    pub fn show(&mut self, property: CandidateProperty, shown: bool) {
+        if shown == property.default_shown() {
+            self.properties.remove(&property);
+        } else {
+            self.properties.insert(property, shown);
+        }
+    }
+
+    /// Whether both list the same work in the same order.
+    pub fn orders_as(&self, other: &Self) -> bool {
+        (self.sort, self.reversed, self.group) == (other.sort, other.reversed, other.group)
+    }
+}
+
 /// How a project's checkouts appear beside its channels: the repository's
 /// root checkout and its linked worktrees. Hidden draws none of them; each
 /// pane open in one gets a row of its own instead.
@@ -1179,6 +1293,9 @@ pub struct AppSettings {
     /// has a pull request.
     #[serde(default)]
     pub work_pull_request_filter: PullRequestFilter,
+    /// What the Candidates list says of each piece of work, and its order.
+    #[serde(default)]
+    pub candidates_display: CandidatesDisplay,
     /// Whether the window offers candidates, the work agents file for review
     /// with `cagents candidates create`: the Work pane's Candidates view, the
     /// header's button, the links to them and their shortcut. While off, the
@@ -1395,6 +1512,7 @@ impl Default for AppSettings {
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
             work_pull_request_filter: PullRequestFilter::Any,
+            candidates_display: CandidatesDisplay::default(),
             candidates_enabled: default_candidates_enabled(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,

@@ -7,16 +7,17 @@
 //! person asks for another view of them, so drawing one only looks things up.
 
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use crate::{
     candidates::{Candidate, State as CandidateState},
-    settings::PullRequestFilter,
+    settings::{CandidateGroup, CandidateSort, CandidatesDisplay, PullRequestFilter},
     work::{
         Board, Column, ConversationPullRequest, ConversationPullRequests, DAY_MS, Item, ItemKey,
-        PullRequestState, Size,
+        PullRequest, PullRequestState, Size,
     },
     work_ui::CardRef,
 };
@@ -42,6 +43,9 @@ pub struct Row {
     pub namesake: bool,
     /// Whether it has an open pull request, rather than being only here.
     pub pull_request: bool,
+    /// The number of its pull request, unless that closed and work went on
+    /// since.
+    pub number: Option<u64>,
     /// Whether its pull request was merged. Only a conversation's work lists
     /// such, and folds it away.
     pub merged: bool,
@@ -54,6 +58,8 @@ pub struct Row {
     pub worked_on: bool,
     /// When it last changed, or zero when nothing says.
     pub touched_ms: u64,
+    /// When it was started, or zero when nothing says.
+    pub created_ms: u64,
     /// How much there is to read. Work that is not committed yet has only
     /// its files counted.
     pub size: Size,
@@ -279,12 +285,16 @@ fn of_listed(index: usize, listed: &ConversationPullRequest, project: Option<&Pa
         title,
         namesake: false,
         pull_request: state == Some(PullRequestState::Open),
+        number: Some(number),
         merged: state == Some(PullRequestState::Merged),
         old: false,
         shown: true,
         worked_on: false,
         touched_ms: pull_request
-            .and_then(crate::work::PullRequest::updated_at_unix_ms)
+            .and_then(PullRequest::updated_at_unix_ms)
+            .unwrap_or_default(),
+        created_ms: pull_request
+            .and_then(PullRequest::created_at_unix_ms)
             .unwrap_or_default(),
         size: Size {
             additions: diff.additions,
@@ -382,11 +392,28 @@ fn of_item(
         title,
         namesake: false,
         pull_request,
+        number: item
+            .pull_request
+            .as_ref()
+            .filter(|known| pull_request || known.contains_local_head)
+            .map(|known| known.number),
         merged: false,
         old: item.column == Column::Stale,
         shown: true,
         worked_on: item.has_live_agent(),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
+        created_ms: item
+            .worktree
+            .as_ref()
+            .and_then(|worktree| worktree.created_at_unix_ms)
+            .into_iter()
+            .chain(
+                item.pull_request
+                    .as_ref()
+                    .and_then(PullRequest::created_at_unix_ms),
+            )
+            .min()
+            .unwrap_or_default(),
         size,
         search,
     }
@@ -408,11 +435,13 @@ fn of_candidate(
         title: candidate.title.clone(),
         namesake: false,
         pull_request: false,
+        number: None,
         merged: false,
         old: candidate.updated_ms < old_before,
         shown: true,
         worked_on: false,
         touched_ms: candidate.updated_ms,
+        created_ms: candidate.created_ms,
         size: Size::default(),
         search: [
             candidate.title.as_str(),
@@ -541,10 +570,33 @@ impl Filter {
     }
 }
 
-/// The rows of one project, in order.
+/// What the rows of a group have in common.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GroupKey {
+    /// Their project, by its repository.
+    Project(PathBuf),
+    /// That they have an open pull request, or that they don't.
+    Kind { pull_request: bool },
+    /// Nothing: they are all there is.
+    All,
+}
+
+impl GroupKey {
+    fn of(row: &Row, by: CandidateGroup) -> Self {
+        match by {
+            CandidateGroup::Project => Self::Project(row.card.project.clone()),
+            CandidateGroup::Kind => Self::Kind {
+                pull_request: row.pull_request,
+            },
+            CandidateGroup::None => Self::All,
+        }
+    }
+}
+
+/// Rows listed together, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
-    pub project: PathBuf,
+    pub key: GroupKey,
     /// By position among the rows.
     pub rows: Vec<usize>,
 }
@@ -552,7 +604,7 @@ pub struct Group {
 /// The rows the filter lets through, in the order they are listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
-    /// Those someone touched lately, by project.
+    /// Those someone touched lately.
     pub groups: Vec<Group>,
     /// Those merged, and those untouched for long, which each fold away
     /// behind one line at the end.
@@ -568,14 +620,21 @@ pub struct Standing {
 }
 
 impl Listing {
-    /// Lists `rows`: by project in the projects' own order, the last touched
-    /// first, and those untouched for long behind all of them.
+    /// Lists `rows` in the groups and the order `display` asks for, the
+    /// projects in their own order, and those untouched for long behind all
+    /// of them.
     ///
     /// With `standing`, the rows listed before hold their places, whether or
-    /// not they still match, and new ones go to the end of their project:
-    /// what the person is about to press never moves under them. Old work
-    /// someone returns to is new again.
-    pub fn of(rows: &[Row], board: &Board, filter: &Filter, standing: Option<&Standing>) -> Self {
+    /// not they still match, and new ones go to the end of their group: what
+    /// the person is about to press never moves under them. Old work someone
+    /// returns to is new again.
+    pub fn of(
+        rows: &[Row],
+        board: &Board,
+        filter: &Filter,
+        display: &CandidatesDisplay,
+        standing: Option<&Standing>,
+    ) -> Self {
         let places: HashMap<&CardRef, usize> = standing
             .into_iter()
             .flat_map(|standing| &standing.recent)
@@ -605,31 +664,33 @@ impl Listing {
             .enumerate()
             .map(|(rank, project)| (project.repository.as_path(), rank))
             .collect();
-        let rank = |row: &Row| {
-            ranks
+        let rank = |row: &Row| match display.group {
+            CandidateGroup::Project => ranks
                 .get(row.card.project.as_path())
                 .copied()
-                .unwrap_or(usize::MAX)
+                .unwrap_or(usize::MAX),
+            CandidateGroup::Kind => usize::from(!row.pull_request),
+            CandidateGroup::None => 0,
         };
-        let latest = |index: &usize| {
-            let row = &rows[*index];
-            (std::cmp::Reverse(row.touched_ms), row.title.as_str())
+        // Projects that aren't open rank alike, and are told apart by name.
+        let group = |a: &Row, b: &Row| {
+            rank(a).cmp(&rank(b)).then_with(|| match display.group {
+                CandidateGroup::Project => a.card.project.cmp(&b.card.project),
+                CandidateGroup::Kind | CandidateGroup::None => Ordering::Equal,
+            })
         };
+        let order = |a: &usize, b: &usize| order(&rows[*a], &rows[*b], display);
         recent.sort_by(|(a, a_place), (b, b_place)| {
-            let (row_a, row_b) = (&rows[*a], &rows[*b]);
-            (rank(row_a), &row_a.card.project, a_place, latest(a)).cmp(&(
-                rank(row_b),
-                &row_b.card.project,
-                b_place,
-                latest(b),
-            ))
+            group(&rows[*a], &rows[*b])
+                .then_with(|| a_place.cmp(b_place))
+                .then_with(|| order(a, b))
         });
-        merged.sort_by(|a, b| latest(a).cmp(&latest(b)));
-        old.sort_by(|a, b| latest(a).cmp(&latest(b)));
+        merged.sort_by(order);
+        old.sort_by(order);
         let groups = recent
-            .chunk_by(|(a, _), (b, _)| rows[*a].card.project == rows[*b].card.project)
+            .chunk_by(|(a, _), (b, _)| group(&rows[*a], &rows[*b]).is_eq())
             .map(|group| Group {
-                project: rows[group[0].0].card.project.clone(),
+                key: GroupKey::of(&rows[group[0].0], display.group),
                 rows: group.iter().map(|(index, _)| *index).collect(),
             })
             .collect();
@@ -654,7 +715,7 @@ impl Listing {
     pub fn several_projects(&self, rows: &[Row]) -> bool {
         let mut projects = self.all().map(|row| &rows[row].card.project);
         let first = projects.next();
-        self.groups.len() > 1 || projects.any(|project| Some(project) != first)
+        projects.any(|project| Some(project) != first)
     }
 
     /// The rows not folded away, in order.
@@ -678,6 +739,24 @@ impl Listing {
     }
 }
 
+/// The order of two rows of a group. What nothing is known of comes last
+/// whichever way the list is turned.
+fn order(a: &Row, b: &Row, display: &CandidatesDisplay) -> Ordering {
+    let weight = |row: &Row| {
+        let weight = match display.sort {
+            CandidateSort::Changed => row.touched_ms,
+            CandidateSort::Created => row.created_ms,
+            CandidateSort::Size => row.size.additions + row.size.deletions,
+        };
+        (weight > 0).then_some(weight)
+    };
+    match (weight(a), weight(b)) {
+        (Some(a), Some(b)) if display.reversed => a.cmp(&b),
+        (a, b) => b.cmp(&a),
+    }
+    .then_with(|| a.title.cmp(&b.title))
+}
+
 /// Rows that wait behind one line at the end of the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fold {
@@ -688,22 +767,22 @@ pub enum Fold {
 /// One line of the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Line {
-    /// The name of a project, over its rows, by position among the groups.
-    Project(usize),
+    /// The name of a group, over its rows, by position among the groups.
+    Group(usize),
     Row(usize),
     /// How many rows of a kind there are, folding them away or listing them
     /// below.
     Fold(Fold),
 }
 
-/// The list's lines from top to bottom. A project is named only among
+/// The list's lines from top to bottom. A group is named only among
 /// others, and folded rows follow their line where `unfolds` says so.
 pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
     let mut lines = Vec::new();
     let named = listing.groups.len() > 1;
     for (index, group) in listing.groups.iter().enumerate() {
         if named {
-            lines.push(Line::Project(index));
+            lines.push(Line::Group(index));
         }
         lines.extend(group.rows.iter().copied().map(Line::Row));
     }
@@ -756,12 +835,15 @@ pub struct Figures {
     pub added: u8,
     pub removed: u8,
     pub files: u8,
+    pub number: u8,
 }
 
 impl Figures {
     pub fn of(rows: &[Row], listing: &Listing) -> Self {
         let mut most = Size::default();
+        let mut number = 0;
         for index in listing.all() {
+            number = number.max(rows[index].number.unwrap_or_default());
             let size = &rows[index].size;
             most.additions = most.additions.max(size.additions);
             most.deletions = most.deletions.max(size.deletions);
@@ -771,6 +853,7 @@ impl Figures {
             added: figures(most.additions),
             removed: figures(most.deletions),
             files: figures(most.files),
+            number: figures(number),
         }
     }
 }
@@ -796,6 +879,12 @@ pub(super) mod tests {
 
     pub const NOW: u64 = 1_800_000_000_000;
     const HOUR: u64 = 60 * 60 * 1000;
+    const DISPLAY: CandidatesDisplay = CandidatesDisplay {
+        sort: CandidateSort::Changed,
+        reversed: false,
+        group: CandidateGroup::Project,
+        properties: std::collections::BTreeMap::new(),
+    };
 
     fn project(name: &str) -> Project {
         Project {
@@ -1004,6 +1093,58 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_list_is_sorted_and_grouped_as_asked_with_the_unknown_last() {
+        let sized = |name: &str, project: &str, hours: u64, lines: Option<u64>| {
+            let mut item = branch(project, name, name, hours);
+            item.size = lines.map(|additions| Size {
+                additions,
+                deletions: 1,
+                files: 1,
+            });
+            item
+        };
+        let mut opened = sized("Opened", "atlas", 3, Some(5));
+        opened.pull_request = Some(PullRequest {
+            created_at: Some("2026-11-30T00:00:00Z".to_owned()),
+            ..pull_request(7, "Opened")
+        });
+        let mut started = sized("Large", "comet", 2, Some(900));
+        started.worktree.as_mut().unwrap().created_at_unix_ms = Some(NOW - 2 * HOUR);
+        let board = board(
+            &["atlas", "comet"],
+            vec![opened, started, sized("Unmeasured", "atlas", 1, None)],
+        );
+        let rows = rows(&board, &[], &[]);
+        let groups = |sort, reversed, group| {
+            let display = CandidatesDisplay {
+                sort,
+                reversed,
+                group,
+                ..DISPLAY
+            };
+            let listing = Listing::of(&rows, &board, &Filter::default(), &display, None);
+            listed(&rows, &listing).0
+        };
+        let none = CandidateGroup::None;
+        assert_eq!(
+            groups(CandidateSort::Size, false, none),
+            [["Large", "Opened", "Unmeasured"]]
+        );
+        assert_eq!(
+            groups(CandidateSort::Size, true, none),
+            [["Opened", "Large", "Unmeasured"]]
+        );
+        assert_eq!(
+            groups(CandidateSort::Created, false, none),
+            [["Large", "Opened", "Unmeasured"]]
+        );
+        assert_eq!(
+            groups(CandidateSort::Changed, false, CandidateGroup::Kind),
+            [vec!["Opened"], vec!["Unmeasured", "Large"]]
+        );
+    }
+
+    #[test]
     fn what_was_filed_joins_its_card_and_names_it_until_a_pull_request_does() {
         let mut opened = branch("atlas", "feat/opened", "wip", 1);
         opened.pull_request = Some(pull_request(7, "Opened with its own title"));
@@ -1125,7 +1266,7 @@ pub(super) mod tests {
             ],
         );
         let rows = rows(&board, &[], &[]);
-        let listing = Listing::of(&rows, &board, &Filter::default(), None);
+        let listing = Listing::of(&rows, &board, &Filter::default(), &DISPLAY, None);
         assert_eq!(
             listed(&rows, &listing),
             (
@@ -1138,7 +1279,7 @@ pub(super) mod tests {
         );
         let folded = lines(&listing, |_| false);
         assert_eq!(folded.len(), 7);
-        assert_eq!(folded[0], Line::Project(0));
+        assert_eq!(folded[0], Line::Group(0));
         assert_eq!(folded[6], Line::Fold(Fold::Old));
         assert_eq!(lines(&listing, |_| true).len(), 8);
 
@@ -1146,7 +1287,7 @@ pub(super) mod tests {
             project: Some("/atlas/.git".into()),
             ..Filter::default()
         };
-        let listing = Listing::of(&rows, &board, &one, None);
+        let listing = Listing::of(&rows, &board, &one, &DISPLAY, None);
         assert_eq!(
             lines(&listing, |_| false).first(),
             Some(&Line::Row(3)),
@@ -1183,8 +1324,9 @@ pub(super) mod tests {
             vec![branch("atlas", "a", "First", 1), old],
         );
         let rows = rows(&board, &[], &[]);
-        let several =
-            |filter: &Filter| Listing::of(&rows, &board, filter, None).several_projects(&rows);
+        let several = |filter: &Filter| {
+            Listing::of(&rows, &board, filter, &DISPLAY, None).several_projects(&rows)
+        };
         assert!(several(&Filter::default()));
         assert!(!several(&Filter {
             project: Some("/comet/.git".into()),
@@ -1207,7 +1349,7 @@ pub(super) mod tests {
             ..Filter::default()
         };
         let was = rows(&before, &[], &[]);
-        let listing = Listing::of(&was, &before, &filter, None);
+        let listing = Listing::of(&was, &before, &filter, &DISPLAY, None);
         assert_eq!(
             listed(&was, &listing).0,
             [["First".to_owned(), "Third".to_owned()]]
@@ -1228,7 +1370,7 @@ pub(super) mod tests {
             ],
         );
         let now = rows(&after, &[], &[]);
-        let held = Listing::of(&now, &after, &filter, Some(&standing));
+        let held = Listing::of(&now, &after, &filter, &DISPLAY, Some(&standing));
         assert_eq!(
             listed(&now, &held).0,
             [[
@@ -1237,7 +1379,7 @@ pub(super) mod tests {
                 "Within an hour".to_owned()
             ]]
         );
-        let afresh = Listing::of(&now, &after, &filter, None);
+        let afresh = Listing::of(&now, &after, &filter, &DISPLAY, None);
         assert_eq!(
             listed(&now, &afresh).0,
             [["Third".to_owned(), "Within an hour".to_owned()]]
@@ -1253,7 +1395,8 @@ pub(super) mod tests {
             vec![branch("atlas", "a", "First", 1), old.clone()],
         );
         let was = rows(&before, &[], &[]);
-        let standing = Listing::of(&was, &before, &Filter::default(), None).standing(&was);
+        let standing =
+            Listing::of(&was, &before, &Filter::default(), &DISPLAY, None).standing(&was);
         old.column = Column::Active;
         old.last_activity = Some(Activity {
             at_unix_ms: NOW,
@@ -1261,7 +1404,7 @@ pub(super) mod tests {
         });
         let after = board(&["atlas"], vec![old, branch("atlas", "a", "First", 1)]);
         let now = rows(&after, &[], &[]);
-        let listing = Listing::of(&now, &after, &Filter::default(), Some(&standing));
+        let listing = Listing::of(&now, &after, &Filter::default(), &DISPLAY, Some(&standing));
         assert_eq!(
             listed(&now, &listing),
             (
@@ -1286,7 +1429,7 @@ pub(super) mod tests {
         let board = board(&["atlas"], vec![worked_on, reviewed]);
         let rows = rows(&board, &[], &[]);
         let found = |filter: &Filter| {
-            Listing::of(&rows, &board, filter, None)
+            Listing::of(&rows, &board, filter, &DISPLAY, None)
                 .recent()
                 .map(|index| rows[index].title.as_str())
                 .collect::<Vec<_>>()
@@ -1396,11 +1539,14 @@ pub(super) mod tests {
         assert!(named("Close the seam").selectable());
 
         // Its project isn't on the board, but is listed after those that are.
-        let listing = Listing::of(&rows, &board, &Filter::default(), None);
+        let listing = Listing::of(&rows, &board, &Filter::default(), &DISPLAY, None);
         let projects: Vec<_> = listing
             .groups
             .iter()
-            .map(|group| group.project.to_str().unwrap())
+            .map(|group| match &group.key {
+                GroupKey::Project(project) => project.to_str().unwrap(),
+                key => panic!("{key:?}"),
+            })
             .collect();
         assert_eq!(projects, ["/atlas/.git", "someone/elsewhere"]);
         assert_eq!(listing.merged.len(), 1);
@@ -1434,14 +1580,15 @@ pub(super) mod tests {
                 query: query.to_owned(),
                 ..Filter::default()
             };
-            Figures::of(&rows, &Listing::of(&rows, &board, &filter, None))
+            Figures::of(&rows, &Listing::of(&rows, &board, &filter, &DISPLAY, None))
         };
         assert_eq!(
             figures(""),
             Figures {
                 added: 4,
                 removed: 2,
-                files: 2
+                files: 2,
+                number: 0
             }
         );
         assert_eq!(
@@ -1449,7 +1596,8 @@ pub(super) mod tests {
             Figures {
                 added: 1,
                 removed: 2,
-                files: 1
+                files: 1,
+                number: 0
             }
         );
     }

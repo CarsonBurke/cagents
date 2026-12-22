@@ -16,24 +16,25 @@ use cosmic::{
 };
 
 use super::{
-    Action, Chat, Cursor, FILTER_ID, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author, candidates,
-    files, fold_id, row_id,
-    rows::{self, Fold, Group, Line, Row},
+    Action, Chat, Cursor, DISPLAY_CONTROL_ID, FILTER_ID, LIST_ID, PROJECT_CONTROL_ID, Seen, State,
+    author, candidates, files, fold_id, row_id,
+    rows::{self, Fold, Group, GroupKey, Line, Row},
 };
 use crate::{
     agent::Provider,
     candidates::{Candidate, State as CandidateState},
     design::{self, space},
     interaction::{RichTip, tooltip},
-    settings::PullRequestFilter,
+    settings::{CandidateGroup, CandidateProperty, CandidateSort, PullRequestFilter},
     sidebar::{AttentionState, WorktreePullRequestState},
     ui_controls::{
         self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
-        MarkSweep, hover_reveal, icon_button,
+        MarkSweep, field, hover_reveal, icon_button,
         listbox::{listbox, option_id, option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
+        segmented::{Segment, segmented_compact},
     },
-    work::{CheckState, Item, PullRequest, WorkSession as _},
+    work::{CheckState, Item, PullRequest, Review, WorkSession as _},
     work_ui::{self, Layout, Toned, sized_glyph},
 };
 
@@ -44,6 +45,9 @@ const CHIP_MIN_WIDTH: f32 = 132.0;
 /// How much of a conversation's name the filter field shows.
 const CHIP_NAME_CHARACTERS: usize = 28;
 const MENU_WIDTH: f32 = 280.0;
+const DISPLAY_MENU_WIDTH: f32 = 306.0;
+/// How far apart the Display menu's switches are.
+const SWITCH_HEIGHT: f32 = 28.0;
 
 /// How tall a row is: what the work does, over a line about it.
 const ROW_HEIGHT: f32 = 48.0;
@@ -112,6 +116,7 @@ impl<'a> View<'a> {
             toolbar = toolbar.push(picker);
         }
         let toolbar = toolbar
+            .push(self.display_control())
             .push(
                 work_ui::layout_switch(Layout::Candidates, true)
                     .map(|action| Action::Work(Box::new(action))),
@@ -318,6 +323,113 @@ impl<'a> View<'a> {
         )
     }
 
+    /// Opens what each row says, and what the list is sorted and grouped by.
+    fn display_control(&self) -> Element<'a, Action> {
+        let open = self.state.menu == Some(DISPLAY_CONTROL_ID) && !self.modal_open;
+        popover(
+            icon_button(Icon::Sliders, "Display")
+                .id(widget::Id::new(DISPLAY_CONTROL_ID))
+                .pressed(open)
+                .on_press_maybe(self.gated(Action::DisplayMenu(!open))),
+            open.then(|| self.display_menu()),
+            widget::popover::Position::Bottom,
+            Close::new(
+                Action::DisplayMenu(false),
+                widget::Id::new(DISPLAY_CONTROL_ID),
+                Action::Dismiss,
+            ),
+        )
+    }
+
+    /// The menu stays open while its switches are pressed, and the rows
+    /// change behind it.
+    fn display_menu(&self) -> Element<'a, Action> {
+        let display = &self.state.display;
+        let (started, offered): (Vec<_>, Vec<_>) = CandidateProperty::ALL
+            .into_iter()
+            .partition(|property| property.default_shown());
+        let switches = |properties: Vec<CandidateProperty>| -> Element<'a, Action> {
+            let switches = properties.into_iter().map(|property| {
+                widget::container(
+                    field::checkbox(display.shows(property))
+                        .label(property.label())
+                        .width(Length::Fill)
+                        .on_toggle(move |shown| Action::Show(property, shown)),
+                )
+                .center_y(SWITCH_HEIGHT)
+                .into()
+            });
+            widget::column::with_children(switches.collect::<Vec<Element<'a, Action>>>())
+                .width(Length::Fill)
+                .into()
+        };
+        let choice = |name: &'static str, segments: Vec<Segment<'a, Action>>| {
+            widget::row::with_children(vec![
+                design::body(name).width(Length::Fill).into(),
+                segmented_compact(segments),
+            ])
+            .align_y(Alignment::Center)
+        };
+        let sorts = [
+            (
+                CandidateSort::Changed,
+                "Changed",
+                "Last changed first",
+                "Last changed last",
+            ),
+            (
+                CandidateSort::Created,
+                "Created",
+                "Newest first",
+                "Oldest first",
+            ),
+            (
+                CandidateSort::Size,
+                "Size",
+                "Largest first",
+                "Smallest first",
+            ),
+        ]
+        .map(|(sort, name, forward, back)| {
+            let chosen = display.sort == sort;
+            let (order, arrow) = if chosen && display.reversed {
+                (back, Icon::ChevronUp)
+            } else {
+                (forward, Icon::ChevronDown)
+            };
+            let segment = Segment::new(name, chosen)
+                .name(format!("{name}, {}", order.to_lowercase()))
+                .tooltip(order)
+                .on_press(Action::Sort(sort));
+            if chosen {
+                segment.trailing(arrow)
+            } else {
+                segment
+            }
+        });
+        let groups = [
+            (CandidateGroup::Project, "Project"),
+            (CandidateGroup::Kind, "Kind"),
+            (CandidateGroup::None, "None"),
+        ]
+        .map(|(group, name)| {
+            Segment::new(name, display.group == group).on_press(Action::Group(group))
+        });
+        widget::container(
+            widget::column::with_children(vec![
+                widget::row::with_children(vec![switches(started), switches(offered)])
+                    .spacing(space::S)
+                    .into(),
+                choice("Sort", sorts.into()).into(),
+                choice("Group", groups.into()).into(),
+            ])
+            .spacing(space::S),
+        )
+        .padding(space::S)
+        .width(DISPLAY_MENU_WIDTH)
+        .into()
+    }
+
     /// Kinds of work to narrow the list to, each with how much there is.
     fn kinds(&self) -> Element<'a, Action> {
         let state = self.state;
@@ -454,12 +566,12 @@ impl<'a> View<'a> {
         let calendar = Calendar::at_unix_ms(state.now_ms.max(1));
         // The rows are the options of a list box, which the keyboard moves
         // focus through. Only those near view are built, so each says where
-        // it is among them all, not counting the projects' names.
+        // it is among them all, not counting the groups' names.
         let headings: Vec<usize> = state
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| matches!(line, Line::Project(_)))
+            .filter(|(_, line)| matches!(line, Line::Group(_)))
             .map(|(index, _)| index)
             .collect();
         let count = state.lines.len() - headings.len();
@@ -469,7 +581,7 @@ impl<'a> View<'a> {
             ui_controls::culled_column(state.keys.clone(), move |index| {
                 let place = index - headings.partition_point(|heading| *heading < index);
                 match state.lines[index] {
-                    Line::Project(group) => view.heading(&state.listing.groups[group]),
+                    Line::Group(group) => view.heading(&state.listing.groups[group]),
                     Line::Row(row) => view.row(&state.rows[row], place, count, &calendar, &marks),
                     Line::Fold(fold) => view.fold(fold, place, count),
                 }
@@ -574,10 +686,27 @@ impl<'a> View<'a> {
         )
     }
 
-    /// A project's name over its rows, whose picture selects them all.
+    /// A group's name over its rows, whose mark selects them all.
     fn heading(&self, group: &'a Group) -> Element<'a, Action> {
         let state = self.state;
-        let name = state.facts.project_name(&group.project);
+        let (mark, name): (Element<'a, Action>, Cow<'a, str>) = match &group.key {
+            GroupKey::Project(project) => (
+                ui_controls::passive_icon(self.picture(project), design::LEADING_ICON_SIZE),
+                state.facts.project_name(project),
+            ),
+            GroupKey::Kind { pull_request: true } => (
+                sized_glyph(
+                    Icon::PullRequest,
+                    design::success_color,
+                    design::LEADING_ICON_SIZE,
+                ),
+                "Pull requests".into(),
+            ),
+            GroupKey::Kind {
+                pull_request: false,
+            } => (branch_glyph(), "Local".into()),
+            GroupKey::All => (branch_glyph(), "Everything".into()),
+        };
         let total = group.rows.len();
         let selectable = || {
             group
@@ -606,14 +735,14 @@ impl<'a> View<'a> {
         };
         widget::row::with_children(vec![
             row_mark(
-                ui_controls::passive_icon(self.picture(&group.project), design::LEADING_ICON_SIZE),
+                mark,
                 Checked::of(picked, every),
                 format!("Select all of {name}"),
             )
             .width(MARK_WIDTH)
             .on_press_maybe(
                 (every > 0)
-                    .then(|| Action::CheckProject(group.project.clone()))
+                    .then(|| Action::CheckGroup(group.key.clone()))
                     .and_then(|action| self.gated(action)),
             )
             .into(),
@@ -711,20 +840,41 @@ impl<'a> View<'a> {
             .width(Length::Fill)
             .into(),
         ];
-        let touched = entry.touched(calendar);
-        let name = self.name(&entry, words.as_ref(), touched.as_ref());
-        title.extend(touched.map(|touched| {
-            tooltip(
-                design::caption(touched.short)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .wrapping(iced::widget::text::Wrapping::None),
-                RichTip::new(touched.said).note(touched.full),
-            )
-        }));
+        let shows = |property| state.display.shows(property);
+        let started = entry
+            .started(calendar)
+            .filter(|_| shows(CandidateProperty::Created));
+        let touched = entry
+            .touched(calendar)
+            .filter(|_| shows(CandidateProperty::Date));
+        let name = self.name(&entry, words.as_ref(), started.as_ref(), touched.as_ref());
+        let quiet = |text: String| {
+            design::caption(text)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+        };
+        let both = started.is_some() && touched.is_some();
+        let mut dates: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+        for moment in started.into_iter().chain(touched) {
+            if both && !dates.is_empty() {
+                dates.push(quiet("→".to_owned()).into());
+            }
+            dates.push(tooltip(
+                quiet(moment.short),
+                RichTip::new(moment.said).note(moment.full),
+            ));
+        }
+        if !dates.is_empty() {
+            title.push(
+                widget::row::with_children(dates)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
+        }
 
-        let mut about = Vec::with_capacity(6);
-        let folded = row.old || row.merged;
-        if folded && state.several_projects && state.facts.avatars.contains_key(&row.card.project) {
+        let mut about = Vec::with_capacity(8);
+        if self.names_project(row) && state.facts.avatars.contains_key(&row.card.project) {
             about.push(tooltip(
                 ui_controls::passive_icon(
                     self.picture(&row.card.project),
@@ -738,7 +888,23 @@ impl<'a> View<'a> {
             None => widget::Space::new().width(Length::Fill).into(),
         });
         about.extend(self.size(row));
-        about.push(entry.status());
+        if shows(CandidateProperty::Checks) {
+            about.push(entry.status());
+        }
+        if shows(CandidateProperty::Review) {
+            about.push(entry.review());
+        }
+        if shows(CandidateProperty::Number) && state.figures.number > 0 {
+            about.push(
+                widget::container(quiet(
+                    row.number
+                        .map(|number| format!("#{number}"))
+                        .unwrap_or_default(),
+                ))
+                .width((f32::from(state.figures.number) + 1.0) * FIGURE_WIDTH)
+                .into(),
+            );
+        }
 
         let hover = hover_reveal::Region::new();
         let button = widget::button::custom(widget::row::with_children(vec![
@@ -790,6 +956,13 @@ impl<'a> View<'a> {
         )
     }
 
+    /// Whether a row says which project it is of, being apart from its
+    /// project's others.
+    fn names_project(&self, row: &Row) -> bool {
+        self.state.several_projects
+            && (row.old || row.merged || self.state.display.group != CandidateGroup::Project)
+    }
+
     /// Everything a row says, looked up.
     fn entry(&self, row: &'a Row) -> Entry<'a> {
         let state = self.state;
@@ -826,15 +999,16 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut lead = Vec::new();
-        let folded = row.old || row.merged;
-        if folded && state.several_projects && !state.facts.avatars.contains_key(&row.card.project)
-        {
+        if self.names_project(row) && !state.facts.avatars.contains_key(&row.card.project) {
             lead.push(state.facts.project_name(&row.card.project).into_owned());
         }
-        if row.namesake
+        if (row.namesake || state.display.shows(CandidateProperty::Branch))
             && let Some(item) = entry.item
         {
             lead.push(work_ui::name(item).to_owned());
+        }
+        if state.display.shows(CandidateProperty::Author) {
+            lead.extend(self.maker(entry).map(|maker| maker.label().to_owned()));
         }
         let waiting = entry
             .agent()
@@ -895,9 +1069,16 @@ impl<'a> View<'a> {
                 .into()
             })
         };
-        let added = lines('+', size.additions, figures.added, design::added_text);
-        let removed = lines('−', size.deletions, figures.removed, design::removed_text);
-        let changed = (figures.files > 0).then(|| {
+        let shows = |property| self.state.display.shows(property);
+        let (added, removed) = if shows(CandidateProperty::Lines) {
+            (
+                lines('+', size.additions, figures.added, design::added_text),
+                lines('−', size.deletions, figures.removed, design::removed_text),
+            )
+        } else {
+            (None, None)
+        };
+        let changed = (figures.files > 0 && shows(CandidateProperty::Files)).then(|| {
             let mut count = Vec::new();
             if size.files > 0 {
                 count.push(ui_controls::passive_icon(
@@ -924,16 +1105,26 @@ impl<'a> View<'a> {
         [added, removed, changed].into_iter().flatten().collect()
     }
 
+    /// The agent a row's work is from: the one there now, else whoever filed
+    /// it, while they are still around.
+    fn maker(&self, entry: &Entry<'a>) -> Option<Provider> {
+        match entry.agent() {
+            Some(session) => session.provider,
+            None => author(entry.filed?, &self.state.sessions)?.provider,
+        }
+    }
+
     /// Who is on a row's work: turning while they are at it, asking for the
-    /// person when they wait, and faint when they are done.
+    /// person when they wait, and faint when they are done, where the list
+    /// shows whose work it is.
     fn agent(&self, entry: &Entry<'a>) -> Element<'a, Action> {
+        let done = || {
+            self.maker(entry)
+                .filter(|_| self.state.display.shows(CandidateProperty::Agent))
+                .map_or_else(|| widget::Space::new().into(), resting)
+        };
         let Some((item, session)) = entry.item.zip(entry.agent()) else {
-            // Whoever filed it, while they are still around.
-            return entry
-                .filed
-                .and_then(|candidate| author(candidate, &self.state.sessions))
-                .and_then(|session| session.provider)
-                .map_or_else(|| widget::Space::new().into(), resting);
+            return done();
         };
         let mark = match AttentionState::of_activity(session.state) {
             Some(AttentionState::Working) => match session.provider {
@@ -947,9 +1138,7 @@ impl<'a> View<'a> {
                 None => ui_controls::activity_spinner(20.0, design::activity_color),
             },
             Some(state) => crate::sidebar::attention_mark(state, design::LEADING_ICON_SIZE),
-            None => session
-                .provider
-                .map_or_else(|| widget::Space::new().into(), resting),
+            None => done(),
         };
         tooltip(mark, self.work.sessions_tip(item))
     }
@@ -960,7 +1149,8 @@ impl<'a> View<'a> {
         &self,
         entry: &Entry<'a>,
         words: Option<&Words<'a>>,
-        touched: Option<&Touched>,
+        started: Option<&Moment>,
+        touched: Option<&Moment>,
     ) -> String {
         let state = self.state;
         let row = entry.row;
@@ -987,10 +1177,22 @@ impl<'a> View<'a> {
             name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));
             name.extend((!words.text.is_empty()).then(|| words.text.to_string()));
         }
-        if row.size.files > 0 {
+        if state.display.shows(CandidateProperty::Review) {
+            let review = entry.standing_review();
+            name.extend(review.map(|review| ui_controls::review_label(review).to_owned()));
+        }
+        if state.display.shows(CandidateProperty::Number) {
+            name.extend(row.number.map(|number| format!("#{number}")));
+        }
+        if row.size.files > 0 && state.display.shows(CandidateProperty::Files) {
             name.push(files(row.size.files));
         }
-        name.extend(touched.map(|touched| touched.said.clone()));
+        name.extend(
+            started
+                .into_iter()
+                .chain(touched)
+                .map(|moment| moment.said.clone()),
+        );
         name.join(", ")
     }
 
@@ -1123,8 +1325,32 @@ impl<'a> Entry<'a> {
                 known.holds.shown(Some(known.state)),
                 design::LEADING_ICON_SIZE,
             ),
-            None => sized_glyph(Icon::Branch, design::muted_color, design::LEADING_ICON_SIZE),
+            None => branch_glyph(),
         }
+    }
+
+    /// What its reviewers said, while GitHub's word on them holds.
+    fn standing_review(&self) -> Option<Review> {
+        self.pull_request
+            .as_ref()
+            .filter(|known| known.confirmed)?
+            .pull_request
+            .review
+    }
+
+    fn review(&self) -> Element<'a, Action> {
+        widget::container(match self.standing_review() {
+            Some(review) => {
+                let (icon, tone) = ui_controls::review_look(review);
+                tooltip(
+                    sized_glyph(icon, tone, design::COMPACT_ICON_SIZE),
+                    ui_controls::review_label(review),
+                )
+            }
+            None => widget::Space::new().into(),
+        })
+        .center_x(f32::from(design::LEADING_ICON_SIZE))
+        .into()
     }
 
     /// Its checks, while GitHub's word on them holds.
@@ -1208,7 +1434,7 @@ impl<'a> Entry<'a> {
     }
 
     /// When it last changed, and what that was.
-    fn touched(&self, calendar: &Calendar) -> Option<Touched> {
+    fn touched(&self, calendar: &Calendar) -> Option<Moment> {
         let at = ui_controls::recorded_ms(self.row.touched_ms)?;
         let what = match self.item {
             Some(item) => item
@@ -1219,20 +1445,37 @@ impl<'a> Entry<'a> {
                 }),
             None => "Updated",
         };
-        Some(Touched {
-            short: calendar.compact(at).text,
-            said: format!("{what} {}", calendar.recent(at).in_sentence()),
-            full: calendar.full(at),
-        })
+        Some(Moment::of(what, at, calendar))
+    }
+
+    /// When it was started, as far as anyone recorded.
+    fn started(&self, calendar: &Calendar) -> Option<Moment> {
+        let at = ui_controls::recorded_ms(self.row.created_ms)?;
+        Some(Moment::of("Started", at, calendar))
     }
 }
 
-/// When a row's work last changed: as its column has it, as a sentence has
-/// it, and in full.
-struct Touched {
+/// When something happened to a row's work: as its column has it, as a
+/// sentence has it, and in full.
+struct Moment {
     short: String,
     said: String,
     full: String,
+}
+
+impl Moment {
+    fn of(what: &str, at: jiff::Timestamp, calendar: &Calendar) -> Self {
+        Self {
+            short: calendar.compact(at).text,
+            said: format!("{what} {}", calendar.recent(at).in_sentence()),
+            full: calendar.full(at),
+        }
+    }
+}
+
+/// The mark of work that is only here.
+fn branch_glyph<'a>() -> Element<'a, Action> {
+    sized_glyph(Icon::Branch, design::muted_color, design::LEADING_ICON_SIZE)
 }
 
 /// What a row's second line says: which work it is, where its title doesn't

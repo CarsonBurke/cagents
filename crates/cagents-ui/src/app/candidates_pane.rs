@@ -243,6 +243,8 @@ impl Cagents {
         let filter = self.settings.work_pull_request_filter;
         self.candidates_ui.set_pull_request_filter(filter);
         self.worktrees_ui.set_pull_request_filter(filter);
+        self.candidates_ui
+            .set_display(&self.settings.candidates_display);
         if !(self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
             || !self.candidates_enabled()
         {
@@ -387,6 +389,13 @@ impl Cagents {
             }
             Effect::Work(action) => self.update_work_ui(*action),
             Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
+            Effect::SaveDisplay(display) => {
+                if self.settings.candidates_display == display {
+                    return Task::none();
+                }
+                self.settings.candidates_display = display;
+                self.save_settings_task(false)
+            }
             Effect::List(ticket, known) => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
                 move |client, authority| list(client, authority, known),

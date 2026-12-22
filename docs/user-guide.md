@@ -706,6 +706,10 @@ project, branch, pull request number, Linear ticket or the agents working
 there. The buttons beneath it keep only what an agent is on, what has no pull
 request yet, or pull requests.
 
+The **Display** button chooses what each row says, such as its number, branch,
+review, author or when it was started, and how the list is sorted and grouped.
+Pressing the sort in use turns it around. The window remembers the choices.
+
 To go through one conversation's work, press **Open in Candidates** on the
 Work header of its inspector. The filter field names the conversation, and the
 list follows it: work it starts later joins, and what it merged folds into one
