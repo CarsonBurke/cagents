@@ -2,8 +2,8 @@
 //! keyboard is on.
 //!
 //! It outlives every filter: someone can pick a few rows, look for others
-//! and pick those too, and what is picked says how many there are while
-//! some of them aren't on screen. Only work that leaves the list for good,
+//! and pick those too. What is picked says how many of it aren't listed, and
+//! an action leaves those alone. Only work that leaves the list for good,
 //! such as a branch that landed, leaves the selection by itself.
 
 use std::collections::HashSet;
