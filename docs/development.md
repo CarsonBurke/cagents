@@ -2637,9 +2637,11 @@ it to a branch under `merge-train/` and name it when starting the workflow:
 gh workflow run rust.yml -R CarsonBurke/cagents --ref merge-train/NAME -f lanes=cli,editor -f sha=SHA
 ```
 
-The run is refused unless that branch is at exactly SHA, and the branch must
-contain the workflow. The job of a lane you didn't name passes without running
-anything, so take each lane's result from its own `verdict.json`.
+Such a run doesn't take one of the pull requests' five places for a lane, so it
+waits only for a runner. It is refused unless that branch is at exactly SHA, and
+the branch must contain the workflow. The job of a lane you didn't name passes
+without running anything, so take each lane's result from its own
+`verdict.json`.
 
 #### Script contracts
 
