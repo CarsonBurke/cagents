@@ -2,7 +2,7 @@
 
 mod admission;
 
-pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
+pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL, Selection};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
 
 use super::{Registry, repository_key};

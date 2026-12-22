@@ -262,6 +262,13 @@ pub enum AcceptanceError {
     /// Nothing was accepted; the same request succeeds once a slot frees.
     #[error("{0}")]
     LimitReached(concurrency::LimitReached),
+    /// Only for a caller that would rather wait than start without any.
+    #[error("No account has any allowance left")]
+    NoAllowance {
+        /// The account that ran out. Absent when none has any left.
+        account: Option<crate::account::AccountId>,
+        until_unix_ms: Option<u64>,
+    },
 }
 
 /// The refusal's own sentence, for a caller that reports only text.

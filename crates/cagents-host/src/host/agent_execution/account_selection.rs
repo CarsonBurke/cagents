@@ -733,6 +733,26 @@ impl AccountSelection {
         })
     }
 
+    /// Whether `selected` has nothing left for a launch the person chose no
+    /// account for.
+    pub(in crate::host) fn spent(&self, spec: &Spec, selected: &Account) -> Option<Spent> {
+        if spec.account.is_some() {
+            return None;
+        }
+        let Some(AdmissionBlock::Exhausted { reset_ms }) = self.block(spec, selected) else {
+            return None;
+        };
+        let is_default = !self.registry.automatic(spec.provider)
+            || self
+                .registry
+                .project_choice(&spec.target.repository, spec.provider)
+                .is_some();
+        Some(Spent {
+            account: is_default.then(|| selected.id()),
+            until_unix_ms: reset_ms,
+        })
+    }
+
     pub(in crate::host) fn block(&self, spec: &Spec, account: &Account) -> Option<AdmissionBlock> {
         self.block_for(
             account,
@@ -755,6 +775,14 @@ impl AccountSelection {
         let entry = readings.get(&key)?;
         routing::admission_block(account, entry, self.now, model, reasoning_effort)
     }
+}
+
+/// Why a launch has no allowance.
+pub(in crate::host) struct Spent {
+    /// The account that is used by default. Absent when any can be, and none
+    /// has something left.
+    pub(in crate::host) account: Option<AccountId>,
+    pub(in crate::host) until_unix_ms: Option<u64>,
 }
 
 /// Only the provider reads. The caller rechecks admission and reloads the

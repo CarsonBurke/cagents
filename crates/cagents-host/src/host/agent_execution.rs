@@ -462,13 +462,36 @@ fn previous_spawn(
         .previous_agent_acceptance(origin, request)?)
 }
 
-/// The supplied callback can release control admission for the provider read.
-/// It must return with admission held again before the request can commit.
+/// What the daemon asks of an agent it starts by itself, some time after the
+/// person asked for it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Launching<'a> {
+    /// What its new channel is called, rather than after its prompt.
+    pub(super) title: Option<&'a str>,
+    /// Refuse to start it, with [`AcceptanceError::NoAllowance`], on an
+    /// account nobody chose for it that has nothing left.
+    pub(super) needs_allowance: bool,
+}
+
 pub(super) fn spawn<E: From<AcceptanceError>>(
     host: &SharedHost,
     authority: &Authority,
     request: &Submit,
     spec: &Spec,
+    refresh_usage: impl FnOnce(account_selection::RoutingRefresh) -> Result<(), E>,
+) -> Result<Accepted, E> {
+    let launching = Launching::default();
+    spawn_as(host, authority, request, spec, launching, refresh_usage)
+}
+
+/// The supplied callback can release control admission for the provider read.
+/// It must return with admission held again before the request can commit.
+pub(super) fn spawn_as<E: From<AcceptanceError>>(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+    spec: &Spec,
+    launching: Launching<'_>,
     refresh_usage: impl FnOnce(account_selection::RoutingRefresh) -> Result<(), E>,
 ) -> Result<Accepted, E> {
     let invalid = |message| E::from(AcceptanceError::Invalid(message));
@@ -491,7 +514,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
     let routed = accounts.select_scored(&selected).map_err(invalid)?;
-    let (routed, routing) = if let Some(refresh) =
+    let (routed, spent, routing) = if let Some(refresh) =
         accounts.prepare_routing_refresh(host, &selected, &routed.account)
     {
         // Other launches may route while the provider is read.
@@ -525,14 +548,21 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         }
         let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
         let mut routing = account_selection::Routing::lock(&reservations);
-        let routed = installation
-            .with_load(host, &mut routing)
-            .select_scored(&selected)
-            .map_err(invalid)?;
-        (routed, routing)
+        let installation = installation.with_load(host, &mut routing);
+        let routed = installation.select_scored(&selected).map_err(invalid)?;
+        let spent = installation.spent(&selected, &routed.account);
+        (routed, spent, routing)
     } else {
-        (routed, routing)
+        let spent = accounts.spent(&selected, &routed.account);
+        (routed, spent, routing)
     };
+    if let Some(spent) = spent.filter(|_| launching.needs_allowance) {
+        return Err(AcceptanceError::NoAllowance {
+            account: spent.account,
+            until_unix_ms: spent.until_unix_ms,
+        }
+        .into());
+    }
     let account = routed.account;
     let reservation = routing.reserve(
         &account,
@@ -547,8 +577,11 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         .submit_agent_with_spec(
             &owner,
             request,
-            Some(&selected),
-            Some(recorded),
+            Selection {
+                spec: Some(&selected),
+                directory: Some(recorded),
+                title: launching.title,
+            },
             None,
             now(),
         )?;
@@ -694,8 +727,7 @@ fn accept_with_acknowledgment(
             store.submit_agent_with_spec(
                 &origin,
                 &request,
-                None,
-                None,
+                Selection::default(),
                 acknowledge_interrupted,
                 now(),
             )

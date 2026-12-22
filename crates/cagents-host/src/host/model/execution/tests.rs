@@ -1,5 +1,5 @@
 use super::super::MessageHandoff;
-use super::admission::MAX_QUEUED;
+use super::admission::{MAX_QUEUED, Selection};
 use super::*;
 use crate::{
     agent::Provider,
@@ -4082,8 +4082,12 @@ fn a_new_agents_directory_is_recorded_as_it_is_accepted() {
     let identity = crate::agent_execution::DirectoryIdentity::from_metadata(
         &std::fs::metadata(directory.path()).unwrap(),
     );
+    let checked_in = |directory| Selection {
+        directory: Some(directory),
+        ..Selection::default()
+    };
     let accepted = registry
-        .submit_agent_with_spec(&Origin::User, &request, None, Some(identity), None, 1)
+        .submit_agent_with_spec(&Origin::User, &request, checked_in(identity), None, 1)
         .unwrap();
     assert_eq!(
         registry.agent_directory(accepted.agent.id).unwrap(),
@@ -4095,7 +4099,7 @@ fn a_new_agents_directory_is_recorded_as_it_is_accepted() {
         ..identity
     };
     let repeated = registry
-        .submit_agent_with_spec(&Origin::User, &request, None, Some(other), None, 2)
+        .submit_agent_with_spec(&Origin::User, &request, checked_in(other), None, 2)
         .unwrap();
     assert!(!repeated.created);
     assert_eq!(
@@ -5947,7 +5951,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
-        registry.submit_agent_with_spec(origin, &request, None, None, Some(acknowledges), 16)
+        registry.submit_agent_with_spec(origin, &request, Selection::default(), Some(acknowledges), 16)
     };
     let foreign = capacity_child_origin(&mut registry);
     assert!(
@@ -6053,7 +6057,7 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
 
     let follow_up = follow_up(first.agent.id, "continue");
     let continue_run = |registry: &mut Registry, request: &Submit, interrupted| {
-        registry.submit_agent_with_spec(&Origin::User, request, None, None, Some(interrupted), 13)
+        registry.submit_agent_with_spec(&Origin::User, request, Selection::default(), Some(interrupted), 13)
     };
     let second = continue_run(&mut registry, &follow_up, first.run.id).unwrap();
     assert!(registry.claim_agent_dispatch(&second, 14).unwrap());

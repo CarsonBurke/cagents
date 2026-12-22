@@ -23,10 +23,17 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+/// What the daemon settled for a new agent beside its request.
 #[derive(Default)]
-struct Selection<'a> {
-    spec: Option<&'a Spec>,
-    directory: Option<DirectoryIdentity>,
+pub(crate) struct Selection<'a> {
+    /// The requested launch with its account and paths resolved.
+    pub(crate) spec: Option<&'a Spec>,
+    /// Identifies the working directory the caller opened and checked. It is
+    /// recorded with the agent, so no start can find the agent accepted
+    /// without the directory it was accepted in.
+    pub(crate) directory: Option<DirectoryIdentity>,
+    /// What a new channel for it is called, rather than after its prompt.
+    pub(crate) title: Option<&'a str>,
 }
 
 impl Registry {
@@ -38,18 +45,14 @@ impl Registry {
         request: &Submit,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        self.submit_agent_with_spec(origin, request, None, None, None, now_ms)
+        self.submit_agent_with_spec(origin, request, Selection::default(), None, now_ms)
     }
 
-    /// `directory` identifies the working directory the caller opened and
-    /// checked for a new agent. It is recorded with the agent, so no start
-    /// can find the agent accepted without the directory it was accepted in.
     pub(crate) fn submit_agent_with_spec(
         &mut self,
         origin: &Origin,
         request: &Submit,
-        selected: Option<&Spec>,
-        directory: Option<DirectoryIdentity>,
+        selection: Selection<'_>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
@@ -62,10 +65,7 @@ impl Registry {
             &tx,
             origin,
             request,
-            Selection {
-                spec: selected,
-                directory,
-            },
+            selection,
             acknowledge_interrupted,
             now_ms,
             limits,
@@ -115,6 +115,7 @@ impl Registry {
         let selection = Selection {
             spec: selected,
             directory,
+            title: None,
         };
         let mut execution = execution.clone();
         // The caller's command key lives in command_run_receipts. An older
@@ -249,6 +250,7 @@ impl Registry {
                         None => prompt_channel(
                             tx,
                             &agent.spec.target.repository,
+                            None,
                             &request.prompt,
                             &agent.spec,
                             creator,
@@ -314,7 +316,7 @@ impl Registry {
                     Origin::Child { parent } => Some(*parent),
                     _ => None,
                 };
-                let placement = place_new_agent(tx, spec, &request.prompt, creator)?;
+                let placement = place_new_agent(tx, spec, selection.title, &request.prompt, creator)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());
@@ -535,6 +537,15 @@ pub(in crate::host::model) fn limit_reached(
     limits: Limits,
 ) -> Result<bool, String> {
     Ok(concurrency_refusal(db, &encode(origin)?, caller_run_limits(origin, limits))?.is_some())
+}
+
+impl Registry {
+    /// Why the person could start no more agents now, if that is so. The
+    /// daemon asks before it starts another for them.
+    pub(crate) fn person_at_limit(&self) -> Result<Option<LimitReached>, String> {
+        let limits = caller_run_limits(&Origin::User, self.concurrency());
+        concurrency_refusal(&self.db, &encode(&Origin::User)?, limits)
+    }
 }
 
 fn caller_run_limits(origin: &Origin, mut limits: Limits) -> Limits {
@@ -843,7 +854,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
     if let Some(channel) = preferred {
         destination.target.placement = Some(Placement::Channel(channel));
     }
-    agent.placement = place_new_agent(tx, &destination, prompt, None)?;
+    agent.placement = place_new_agent(tx, &destination, None, prompt, None)?;
     tx.execute(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
@@ -857,6 +868,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
 fn place_new_agent(
     tx: &Transaction<'_>,
     spec: &Spec,
+    title: Option<&str>,
     prompt: &str,
     creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<Placement, String> {
@@ -872,14 +884,16 @@ fn place_new_agent(
         require_placement(tx, &placement, repository)?;
         Ok(placement)
     } else {
-        prompt_channel(tx, repository, prompt, spec, creator).map(Placement::Channel)
+        prompt_channel(tx, repository, title, prompt, spec, creator).map(Placement::Channel)
     }
 }
 
-/// A new channel for an agent placed nowhere, named from its prompt.
+/// A new channel for an agent placed nowhere, called `title` or else named
+/// from its prompt.
 fn prompt_channel(
     tx: &Transaction<'_>,
     repository: &std::path::Path,
+    title: Option<&str>,
     prompt: &str,
     spec: &crate::agent_execution::Spec,
     creator: Option<crate::agent_execution::Lineage>,
@@ -892,7 +906,9 @@ fn prompt_channel(
         params![
             channel.to_string(),
             repository_key(repository)?,
-            crate::workspace_model::channel_title_from_prompt(prompt)
+            title
+                .map(str::to_owned)
+                .or_else(|| crate::workspace_model::channel_title_from_prompt(prompt))
                 .unwrap_or_else(|| format!("{} agent", spec.provider.label())),
             ordinal,
             creator.map(|lineage| lineage.to_string()),
