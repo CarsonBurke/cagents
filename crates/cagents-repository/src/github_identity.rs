@@ -186,6 +186,13 @@ impl PullRequestKey {
         }
     }
 
+    /// The same text for every spelling of the same pull request, such as
+    /// `github.com/owner/repository#7`: GitHub ignores the case of owner and
+    /// repository names.
+    pub fn canonical(&self) -> String {
+        format!("{}#{}", self.repository.gh_selector(), self.number).to_ascii_lowercase()
+    }
+
     pub fn validate(&self) -> Result<(), GitHubValidationError> {
         self.repository.validate()?;
         if self.number == 0 {
@@ -255,6 +262,27 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn spellings_of_one_pull_request_share_a_canonical_text() {
+        let canonical = |url: &str| PullRequestKey::from_url(url).unwrap().canonical();
+        let named = canonical("https://github.com/Owner/Repository/pull/7");
+        assert_eq!(named, "github.com/owner/repository#7");
+        for same in [
+            "https://GitHub.com/owner/repository/pull/7/",
+            "https://github.com/OWNER/repository.git/pull/07",
+        ] {
+            assert_eq!(canonical(same), named);
+        }
+        for other in [
+            "https://github.com/owner/repository/pull/77",
+            "https://github.com/owner/repository%237/pull/7",
+            "https://github.com/other/repository/pull/7",
+            "https://github.com:8443/owner/repository/pull/7",
+        ] {
+            assert_ne!(canonical(other), named);
+        }
     }
 
     #[test]
