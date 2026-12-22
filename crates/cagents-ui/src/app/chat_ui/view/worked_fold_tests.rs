@@ -82,6 +82,20 @@ fn asked(id: &str, words: &str, at: u64) -> chat::Item {
     text(id, chat::Role::User, words, at)
 }
 
+/// A message the reader sent into work already under way.
+fn steers(id: &str, words: &str, at: u64) -> chat::Item {
+    stamped(
+        id,
+        chat::Role::User,
+        ItemContent::Text {
+            text: words.into(),
+            thinking: false,
+            phase: chat::Phase::Steer,
+        },
+        at,
+    )
+}
+
 fn says(id: &str, words: &str, at: u64) -> chat::Item {
     text(id, chat::Role::Assistant, words, at)
 }
@@ -536,7 +550,7 @@ fn a_message_sent_while_the_agent_works_does_not_fold_its_work() {
     items.truncate(6);
     items[1] = narrates("n1", "Looking at how the test schedules its timers.", 1_000);
     items[4] = narrates("n2", "The timer races the reader.", 10_000);
-    items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(steers("p2", "Use a barrier rather than a retry", 21_000));
     items.push(command("c4", chat::ToolStatus::Succeeded, 22_000));
     let (runtime, _handle) = working(&items);
     assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
@@ -551,12 +565,69 @@ fn a_message_sent_after_narration_does_not_fold_the_work_still_going() {
     // the last of them when the reader steered.
     let mut items = exchange();
     items.truncate(6);
-    items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(steers("p2", "Use a barrier rather than a retry", 21_000));
     items.push(command("c4", chat::ToolStatus::Succeeded, 22_000));
     let (runtime, _handle) = working(&items);
     assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
     let (runtime, _handle) = prepared_runtime_for_test(&items);
     assert_eq!(rows(&runtime), ["p1", "worked", "n2", "c3", "p2", "c4"]);
+}
+
+#[test]
+fn a_message_that_began_a_turn_beside_a_steer_folds_the_work_before_them() {
+    // The reader steered, then, once the work had ended, asked for more:
+    // together they open a group, and the agent works on the request.
+    let mut items = exchange();
+    items.truncate(6);
+    items.push(steers("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(asked("p3", "Then update the changelog", 22_000));
+    items.push(command("c4", chat::ToolStatus::Running, 23_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn unanswered_work_stays_open_while_the_agent_works_on_the_message_after_it() {
+    // Nothing marks the message as a steer, as when a daemon restarted
+    // since, yet the agent had not answered: it may still be at that work.
+    let mut items = exchange();
+    items.truncate(4);
+    items[1] = narrates("n1", "Looking at how the test schedules its timers.", 1_000);
+    items.push(asked("p2", "Use a barrier rather than a retry", 21_000));
+    items.push(command("c4", chat::ToolStatus::Running, 22_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn stopped_work_folds_while_the_agent_works_on_the_message_after_it() {
+    let mut items = stopped(false);
+    items.truncate(7);
+    items.push(command("c4", chat::ToolStatus::Running, 31_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn a_message_of_images_alone_begins_a_turn() {
+    // Only a message's words carry its place, so images read as a request.
+    let mut items = exchange();
+    items.truncate(6);
+    items.push(stamped(
+        "p2",
+        chat::Role::User,
+        ItemContent::Image {
+            path: "/tmp/screenshot.png".into(),
+            description: String::new(),
+            reference: None,
+        },
+        21_000,
+    ));
+    items.push(command("c4", chat::ToolStatus::Running, 22_000));
+    let (runtime, _handle) = working(&items);
+    assert!(runtime.turns[0].fold.is_some());
 }
 
 #[test]
@@ -619,19 +690,67 @@ fn an_answered_exchange_folds_as_soon_as_the_reader_moves_on() {
 fn a_message_sent_while_the_agent_thinks_on_after_its_answer_does_not_fold_it() {
     let mut items = exchange();
     items.push(thinks("t1", "The changelog should mention it too.", 66_000));
-    items.push(asked("p2", "Also bump the version", 70_000));
+    items.push(steers("p2", "Also bump the version", 70_000));
     let (runtime, _handle) = working(&items);
     assert!(runtime.turns.iter().all(|turn| turn.fold.is_none()));
 }
 
 #[test]
-fn a_notice_after_the_answer_does_not_hold_the_exchange_open() {
+fn a_message_that_began_a_turn_folds_the_work_before_it_while_the_agent_works() {
+    // The last turn ended with a command after the agent's last words and
+    // the reader moved on; the agent working on the new message does not
+    // make the finished exchange's work its own.
     let mut items = exchange();
-    items.push(text("s1", chat::Role::System, "Context compacted", 66_000));
+    items.push(command("c4", chat::ToolStatus::Succeeded, 66_000));
     items.push(asked("p2", "Thanks, now update the changelog", 70_000));
-    items.push(command("c4", chat::ToolStatus::Running, 71_000));
+    items.push(command("c5", chat::ToolStatus::Running, 71_000));
     let (runtime, _handle) = working(&items);
     assert!(runtime.turns[0].fold.is_some());
+}
+
+#[test]
+fn work_steered_twice_stays_open_until_the_agent_is_done() {
+    // A steer into a turn that has since ended leaves the work before it
+    // free to fold; steers into the turn under way keep everything since
+    // that turn began open, not only the work the newest one followed.
+    let mut items = exchange();
+    items.extend([
+        steers("s1", "Mention the flaky test in the changelog", 66_000),
+        says("a2", "Mentioned.", 67_000),
+        asked("p2", "Now cut the release", 80_000),
+        narrates("n3", "Checking the version first.", 81_000),
+        command("c4", chat::ToolStatus::Succeeded, 82_000),
+        command("c5", chat::ToolStatus::Succeeded, 83_000),
+        narrates("n4", "Tagging the release.", 84_000),
+        steers("s2", "Sign the tag", 85_000),
+        command("c6", chat::ToolStatus::Succeeded, 86_000),
+        narrates("n5", "Signing it.", 87_000),
+        steers("s3", "And push it", 88_000),
+        command("c7", chat::ToolStatus::Running, 89_000),
+    ]);
+    let folded = |runtime: &Runtime, id: &str| {
+        let at = runtime
+            .snapshot
+            .items
+            .iter()
+            .position(|item| item.id == id)
+            .unwrap();
+        runtime
+            .turns
+            .iter()
+            .find(|turn| turn.prompt.contains(&at))
+            .unwrap()
+            .fold
+            .is_some()
+    };
+    let (runtime, _handle) = working(&items);
+    assert!(folded(&runtime, "p1"), "its turn ended before p2 began one");
+    assert!(!folded(&runtime, "p2"), "p2 began the turn under way");
+    assert!(!folded(&runtime, "s2"), "s2 steered the turn under way");
+    // Once the agent is done, each exchange folds as any other.
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert!(folded(&runtime, "p1"));
+    assert!(folded(&runtime, "p2"));
 }
 
 #[test]

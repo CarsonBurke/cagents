@@ -2532,7 +2532,7 @@ pub enum Role {
     Assistant,
     System,
 }
-/// Where an assistant message sits within its turn.
+/// Where a message sits within its turn.
 ///
 /// Providers narrate continuously while they work and only a small fraction of
 /// what they emit is the answer to the question. Measured over this
@@ -2540,13 +2540,47 @@ pub enum Role {
 /// against 13 750 final answers. A transcript that renders both identically
 /// buries the answer in the narration, so the distinction has to reach the
 /// view rather than being flattened away in the adapter.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A reader's message is `Final` unless it reached a turn already at work,
+/// when it is `Steer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum Phase {
-    /// The answer a turn was asked for.
+    /// The answer a turn was asked for, or the reader's message that began
+    /// one.
     #[default]
     Final,
     /// Progress narration emitted while the turn is still working.
     Commentary,
+    /// A reader's message that reached a turn the agent was already working
+    /// on: it steered that work rather than following it. What the agent
+    /// said before it is not its answer, as nothing had finished.
+    ///
+    /// Only a reader's message is marked so, and only where the daemon saw
+    /// the turn at work when the message arrived or the provider's history
+    /// records the turn it joined.
+    Steer,
+}
+
+/// Encoded as the derived implementation would, except that a client from
+/// before [`Phase::Steer`] existed is sent it as `Final`, as every reader
+/// message was before.
+impl Serialize for Phase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let phase = match self {
+            Self::Steer
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::READER_STEERS) =>
+            {
+                Self::Final
+            }
+            phase => *phase,
+        };
+        let name = match phase {
+            Self::Final => "Final",
+            Self::Commentary => "Commentary",
+            Self::Steer => "Steer",
+        };
+        serializer.serialize_unit_variant("Phase", phase as u32, name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -3017,6 +3051,55 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether this is a reader's message that reached a turn the agent was
+    /// already working on ([`Phase::Steer`]), rather than one that began a
+    /// turn. Unknown for a message from a daemon before protocol
+    /// [`READER_STEERS`](crate::terminal_ipc::READER_STEERS), or one whose
+    /// provider history does not record the turn it joined: such a message
+    /// reads as having begun a turn.
+    pub fn steered(&self) -> bool {
+        self.role == Role::User
+            && matches!(
+                self.content,
+                ItemContent::Text {
+                    thinking: false,
+                    phase: Phase::Steer,
+                    ..
+                }
+            )
+    }
+
+    /// Whether this is a message the reader wrote, or an image they sent
+    /// with one, as against a delivery, a notice, or what the agent said or
+    /// did. Only its words can be placed as a steer: an image carries no
+    /// [`Phase`], so a message of images alone always reads as having begun
+    /// a turn.
+    pub fn reader_message(&self) -> bool {
+        self.role == Role::User
+            && matches!(
+                self.content,
+                ItemContent::Text {
+                    thinking: false,
+                    ..
+                } | ItemContent::Image { .. }
+            )
+    }
+
+    /// Places a reader's message as a steer ([`Phase::Steer`]) or as one that
+    /// began a turn. Anything else is left as it is.
+    #[cfg(feature = "host")]
+    pub fn set_steered(&mut self, steered: bool) {
+        if self.role == Role::User
+            && let ItemContent::Text {
+                thinking: false,
+                phase,
+                ..
+            } = &mut self.content
+        {
+            *phase = if steered { Phase::Steer } else { Phase::Final };
+        }
+    }
+
     /// Whether this is a later part of an item too long for one, which is still
     /// a single thing the provider did or said.
     #[cfg(feature = "host")]

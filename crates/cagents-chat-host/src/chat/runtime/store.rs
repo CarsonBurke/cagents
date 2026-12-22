@@ -952,13 +952,15 @@ impl Store {
         self.release_wal();
         let _ = self.db.execute_batch("PRAGMA shrink_memory");
     }
+    /// Whether the transcript holds the item `id`; on a failed read, that it
+    /// does not.
+    pub(super) fn holds(&self, id: &str) -> bool {
+        self.exists(id).unwrap_or(false)
+    }
     fn exists(&self, id: &str) -> Result<bool, StoreError> {
         self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
-                [id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)")?
+            .query_row([id], |row| row.get(0))
             .map_err(StoreError::from)
     }
     /// Every unbounded field becomes a byte-addressed chunk, so the serialized item
@@ -1077,6 +1079,11 @@ impl Store {
         let mut preserve_input = false;
         if let Some((_, metadata, _)) = &previous {
             let old: Item = postcard::from_bytes(metadata)?;
+            // A reader's message the provider repeats keeps the place in its
+            // turn it had when it first arrived.
+            if !older && old.reader_message() && item.reader_message() {
+                item.set_steered(old.steered());
+            }
             item.started_at = old.started_at.or(old.at).or(item.started_at);
             if older {
                 item.at = item.at.or(old.at);
@@ -1267,6 +1274,34 @@ impl Store {
             self.window_rank.inserted(write.ordinal);
             self.provider_rank.inserted(write.ordinal);
         }
+    }
+
+    /// Whether the agent said or did anything after the reader's newest
+    /// message, as in a turn found already running that the message began.
+    /// Another agent's delivery does not settle it. Most arrive during a turn
+    /// the reader began, and stopping at one would let work they then steer
+    /// fold. Where one did begin the turn, a message sent before the agent
+    /// does anything there reads as a steer.
+    /// The transcript read newest first stops at the first row that settles
+    /// it, so this costs the rows since the agent last spoke or acted.
+    pub(super) fn worked_since_reader(&self) -> bool {
+        let read = || -> Result<bool, StoreError> {
+            let mut statement = self
+                .db
+                .prepare_cached("SELECT metadata FROM items ORDER BY ordinal DESC")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let item: Item = postcard::from_bytes(&row.get::<_, Vec<u8>>(0)?)?;
+                if item.reader_message() {
+                    return Ok(false);
+                }
+                if item.role == Role::Assistant {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        read().unwrap_or(false)
     }
 
     fn ordinal(&self, id: &str) -> Result<Option<i64>, StoreError> {

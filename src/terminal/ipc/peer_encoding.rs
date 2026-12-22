@@ -129,6 +129,11 @@ pub const MERGED_WORKTREE_NOTICES: u16 = 315;
 /// Clients before it receive `TerminalCloseResult::Unknown(reason)` instead.
 pub const UNCONFIRMED_TERMINAL_CLEANUP: u16 = 317;
 
+/// The first protocol whose transcripts mark a reader's message that reached
+/// a turn already at work (`Phase::Steer`). A client before it is sent such a
+/// message as `Phase::Final`, as every reader message was before.
+pub const READER_STEERS: u16 = 319;
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;
@@ -886,6 +891,38 @@ mod tests {
         // The scope ends with the encoding it was entered for.
         assert!(!encoding_before(PROTOCOL_VERSION + 1));
         assert_eq!(encode(ToolStatus::Waiting), waiting);
+    }
+
+    /// A steered reader message reaches a client that knows steers, and an
+    /// older one as the message it read every reader message as.
+    #[test]
+    fn a_steer_reaches_an_older_client_as_a_final_message() {
+        use crate::chat::Phase;
+        let encode = |phase: Phase| postcard::to_stdvec(&phase).unwrap();
+        // Encoded as derived: by declaration position, and by name in JSON.
+        for (index, phase) in [Phase::Final, Phase::Commentary, Phase::Steer]
+            .into_iter()
+            .enumerate()
+        {
+            let encoded = encode(phase);
+            assert_eq!(encoded, [index as u8]);
+            assert_eq!(postcard::from_bytes::<Phase>(&encoded).unwrap(), phase);
+            let json = serde_json::to_string(&phase).unwrap();
+            assert_eq!(json, format!("\"{phase:?}\""));
+            assert_eq!(serde_json::from_str::<Phase>(&json).unwrap(), phase);
+        }
+        assert_eq!(
+            encoding_for(READER_STEERS - 1, || encode(Phase::Steer)),
+            encode(Phase::Final)
+        );
+        assert_eq!(
+            encoding_for(READER_STEERS - 1, || encode(Phase::Commentary)),
+            encode(Phase::Commentary)
+        );
+        assert_eq!(
+            encoding_for(READER_STEERS, || encode(Phase::Steer)),
+            encode(Phase::Steer)
+        );
     }
 
     /// What a waiting agent waits for reaches a client that knows the kinds,

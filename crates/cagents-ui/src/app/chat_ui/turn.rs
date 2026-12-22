@@ -1293,12 +1293,13 @@ pub(super) fn group<'c, T: Borrow<Item>>(
 /// much as the fold's would. Work still under way never folds, nor work
 /// waiting on the background, nor work holding the row of a helper still at
 /// it, which is where the reader sees how that helper stands; nor, while the
-/// agent works, work its newest message followed that had no answer yet or
-/// went on after the agent's last words: a message sent then steers the work
-/// in progress rather than leaving it behind. What other agents send, such
-/// as a helper's report, opens a group but not an exchange: the agent goes
-/// on with the work it is part of, which folds with it up to the answer;
-/// what came after the answer stays in view.
+/// agent works, work that the messages since were all steers into: the
+/// reader steered the work in progress rather than leaving it behind, and
+/// the agent is still at it; nor, while it works, the newest exchange before
+/// it has answered. What other agents send, such as a helper's
+/// report, opens a group but not an exchange: the agent goes on with the
+/// work it is part of, which folds with it up to the answer; what came after
+/// the answer stays in view.
 fn fold_exchanges<'c, T: Borrow<Item>>(
     turns: &mut [Turn],
     items: &[T],
@@ -1315,8 +1316,19 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         })
         .map(|(at, _)| at)
         .collect();
-    let newest = presented.working().then(|| heads.last().copied()).flatten();
-    for pair in heads.windows(2) {
+    // While the agent works, the turn under way began at the newest message
+    // that was not a steer; the exchanges since lead into the work it is
+    // doing.
+    let under_way = presented.working().then(|| {
+        heads
+            .iter()
+            .rposition(|&at| !steers(&turns[at], items))
+            .unwrap_or(0)
+    });
+    for (opened, pair) in heads.windows(2).enumerate() {
+        if under_way.is_some_and(|begun| opened >= begun) {
+            continue;
+        }
         let exchange = &turns[pair[0]..pair[1]];
         if exchange.iter().any(|turn| {
             turn.running
@@ -1336,21 +1348,12 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         let answer = shown
             .and_then(|shown| exchange[answering].prose.get(shown))
             .filter(|placed| placed.slot == Slot::Prose);
-        // While the agent works, the work the newest message followed may be
-        // what it steered rather than left behind: unanswered, or still going
-        // after the agent's last words. It stays open until the agent is done.
-        // A notice after the answer, such as a compaction, is not more work;
-        // a thought or a word of narration before the next step is.
-        let worked_on = || {
-            exchange[answering + 1..].iter().any(|turn| {
-                !turn.steps.is_empty()
-                    || turn
-                        .prose
-                        .iter()
-                        .any(|placed| items[placed.index].borrow().role != Role::System)
-            })
-        };
-        if Some(pair[1]) == newest && (answer.is_none() || worked_on()) {
+        // Nor, while the agent works, does the newest exchange fold with no
+        // answer yet: the message after it may have reached that work, as
+        // one sent from a client that could not say so or before the daemon
+        // restarted would, unmarked. One the harness said had ended, as with
+        // a stop, is over.
+        if shown.is_none() && under_way.is_some() && opened + 2 == heads.len() {
             continue;
         }
         let folded = &exchange[..=answering];
@@ -1461,6 +1464,20 @@ fn card_setback<'c>(item: &Item, presented: &impl Presented<'c>) -> Option<ToolS
             .filter(|&phase| phase == chat::SubagentPhase::Failed)
             .map(|_| ToolStatus::Failed),
     }
+}
+
+/// Whether the reader's messages that open `turn` all reached work already
+/// under way, as the daemon placed each when it arrived, rather than one of
+/// them beginning a turn. Only a message's words are placed, so a group of
+/// images alone is taken to begin one.
+fn steers<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
+    let mut words = turn
+        .prompt
+        .iter()
+        .map(|&index| items[index].borrow())
+        .filter(|item| item.reader_message() && matches!(item.content, ItemContent::Text { .. }))
+        .peekable();
+    words.peek().is_some() && words.all(Item::steered)
 }
 
 /// Which of an exchange's groups holds the agent's answer, and where among

@@ -5372,6 +5372,48 @@ fn a_subagent_listing_pages_past_32_children_and_keeps_the_newest_live() {
     assert!(listing(&last).is_none());
 }
 
+/// Codex keeps a message steered into a turn among that turn's items, so a
+/// reopened conversation still knows it reached work under way, as a live
+/// one did.
+#[test]
+fn a_history_page_marks_a_message_steered_into_its_turn() {
+    let mut adapter = adapter();
+    let user =
+        |id: &str| json!({"type":"userMessage","id":id,"content":[{"type":"text","text":id}]});
+    let answer = |id: &str| json!({"type":"agentMessage","id":id,"text":id});
+    let mut opened = Step::default();
+    adapter
+        .page(
+            // Newest first.
+            &json!({"data":[
+                {"id":"later","status":"completed","itemsView":"full",
+                    "items":[user("follow-up"), answer("reply")]},
+                {"id":"earlier","status":"completed","itemsView":"full",
+                    "items":[user("prompt"), answer("narration"), user("steer"), answer("answer")]},
+            ],"nextCursor":null}),
+            &mut opened,
+            false,
+        )
+        .unwrap();
+    let Some(Event::LatestHistory { items, .. }) = opened.events.first() else {
+        panic!("the page is the latest history: {:?}", opened.events);
+    };
+    let steered = items
+        .iter()
+        .filter(|item| item.role == Role::User)
+        .map(|item| {
+            (
+                item.id.split('/').nth(1).unwrap_or_default(),
+                item.steered(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        steered,
+        [("prompt", false), ("steer", true), ("follow-up", false)]
+    );
+}
+
 #[test]
 fn a_reopened_conversation_lists_its_many_settled_subagents_without_working_ones() {
     let mut parent = adapter();
@@ -11695,4 +11737,47 @@ fn live_file_change_bounds_oversized_patches_with_flag_instead_of_rejecting_item
     assert_eq!(changes[1].path, "/repo/huge.rs");
     assert!(changes[1].diff.is_empty());
     assert!(changes[1].patch_too_large);
+}
+
+/// Codex starts a turn before reporting the message that began it, and can
+/// report a hook's prompt ahead of that message. A message it reports once
+/// the agent is at work steers the turn; the next turn's message does not.
+#[test]
+fn codex_places_a_message_reported_into_work_under_way_as_a_steer() {
+    let mut adapter = adapter();
+    let mut turn = crate::chat::turn_work::TurnWork::default();
+    let started = |id: &str| {
+        json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":id,"status":"inProgress","items":[]}}})
+    };
+    let completed = |turn: &str, item: Value| json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":turn,"item":item}});
+    let user =
+        |id: &str| json!({"type":"userMessage","id":id,"content":[{"type":"text","text":id}]});
+    let frames = [
+        started("first"),
+        completed(
+            "first",
+            json!({"id":"hook","type":"hookPrompt","fragments":[{"hookRunId":"run","text":"Mind the style guide."}]}),
+        ),
+        completed("first", user("prompt")),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact",
+            "turnId":"first","itemId":"narration","delta":"Looking."}}),
+        completed("first", user("steer")),
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"first","status":"completed","items":[]}}}),
+        started("second"),
+        completed("second", user("next")),
+    ];
+    let placed: Vec<_> = frames
+        .into_iter()
+        .flat_map(|frame| turn.place_step(&mut adapter.receive(frame).unwrap()))
+        .collect();
+    assert_eq!(
+        placed,
+        [
+            ("prompt".to_owned(), false),
+            ("steer".to_owned(), true),
+            ("next".to_owned(), false),
+        ]
+    );
 }

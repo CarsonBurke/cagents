@@ -1564,6 +1564,12 @@ impl Claude {
                             && let Some(items) = submission.deferred
                         {
                             if matches!(state, "started" | "completed") {
+                                // Claude Code may take a message queued for
+                                // after the turn into the same run.
+                                if submission.mode == PromptMode::Queue {
+                                    step.follow_ups
+                                        .extend(items.iter().map(|item| item.id.clone()));
+                                }
                                 step.events.extend(items.into_iter().map(Event::Item));
                             } else if submission.courier {
                                 // Never shown, so nothing is taken back; the

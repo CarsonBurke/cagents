@@ -89,6 +89,7 @@ pub use retained_actor::{
     start_final_snapshot_storage,
 };
 mod store;
+use super::turn_work::TurnWork;
 pub use store::Unread;
 mod websocket;
 pub use store::Store;
@@ -1112,6 +1113,8 @@ struct Actor {
     /// last published.
     courier_steers: bool,
     attention: TurnAttention,
+    /// The parent turn as far as placing a reader's message in it goes.
+    turn_work: TurnWork,
     execution: execution::Tracker,
     attention_baselined: bool,
     waiting_fingerprint: Option<String>,

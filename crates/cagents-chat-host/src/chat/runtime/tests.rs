@@ -809,6 +809,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -834,6 +835,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -2626,6 +2628,147 @@ fn snapshot_plan_turn_records_the_turn_that_changed_the_plan() {
     );
     assert!(state.plan.is_empty());
     assert_eq!(state.plan_turn, None);
+}
+
+/// A reader's message that reaches a turn the agent is already working on is
+/// a steer; one that begins a turn, whichever side of the turn's start the
+/// provider reports it on, is not. Driven as the actor drives it: placed in
+/// the turn, then kept by the store, whose rows are what surfaces read.
+#[test]
+fn a_reader_message_reaching_work_under_way_is_a_steer() {
+    struct Transcript {
+        turn: TurnWork,
+        store: Store,
+    }
+    impl Transcript {
+        fn apply(&mut self, mut event: Event) {
+            let store = &self.store;
+            self.turn.place(
+                &mut event,
+                |_| false,
+                |id| store.holds(id),
+                || store.worked_since_reader(),
+            );
+            self.store.apply(event).unwrap();
+        }
+        fn placed(&mut self) -> Vec<(String, bool)> {
+            self.store
+                .items_for_test()
+                .iter()
+                .filter(|item| item.role == Role::User)
+                .map(|item| (item.id.clone(), item.steered()))
+                .collect()
+        }
+    }
+    let mut transcript = Transcript {
+        turn: TurnWork::default(),
+        store: Store::new().unwrap(),
+    };
+    let text = |id: &str, role| {
+        Event::Item(Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        })
+    };
+    let streamed = |id: &str| Event::TextDelta {
+        id: id.into(),
+        role: Role::Assistant,
+        thinking: false,
+        delta: id.into(),
+    };
+    // Claude and ACP report the message that begins a turn before the turn.
+    transcript.apply(text("prompt", Role::User));
+    transcript.apply(Event::TurnStarted);
+    // A message sent before the agent says anything has nothing to steer.
+    transcript.apply(text("early", Role::User));
+    transcript.apply(streamed("narration"));
+    transcript.apply(text("steer", Role::User));
+    // The provider repeating a message keeps the place it first had, even
+    // once the turn it steered has ended.
+    transcript.apply(Event::TurnSettled);
+    transcript.apply(text("steer", Role::User));
+    // What the harness does ahead of a turn's own message, such as adding a
+    // hook's context, is not work that message steers.
+    transcript.apply(Event::TurnStarted);
+    transcript.apply(Event::Item(Item {
+        role: Role::Assistant,
+        content: ItemContent::Tool {
+            name: crate::chat::protocol::HOOK_CONTEXT.into(),
+            input: String::new(),
+            output: "Mind the style guide.".into(),
+            status: ToolStatus::Succeeded,
+        },
+        ..crate::chat::stopped_notice("hook".into())
+    }));
+    transcript.apply(text("next", Role::User));
+    // A delivery is not the reader's message.
+    transcript.apply(Event::Item(Item {
+        role: Role::User,
+        content: ItemContent::Delivery {
+            kind: crate::chat::DeliveryKind::Message,
+            from: "agent".into(),
+            sender: String::new(),
+            summary: String::new(),
+            body: "Report".into(),
+        },
+        ..crate::chat::stopped_notice("delivery".into())
+    }));
+    transcript.apply(Event::TurnFinished {
+        key: None,
+        outcome: crate::notifications::Kind::Succeeded,
+    });
+    // Codex reports the message that begins a turn after the turn.
+    transcript.apply(Event::TurnStarted);
+    transcript.apply(text("follow-up", Role::User));
+    transcript.apply(text("reply", Role::Assistant));
+    // The provider at rest has no turn under way, even unsettled.
+    transcript.apply(Event::Status {
+        busy: false,
+        detail: "Ready".into(),
+    });
+    transcript.apply(text("after", Role::User));
+
+    // A turn found already running has been at work if the agent said or
+    // did something after the message that began it.
+    transcript.apply(Event::TurnAdopted);
+    transcript.apply(text("adopted early", Role::User));
+    transcript.apply(text("adopted work", Role::Assistant));
+    transcript.apply(Event::TurnSettled);
+    transcript.apply(Event::TurnAdopted);
+    transcript.apply(text("adopted steer", Role::User));
+    let expect = |placements: &[(&str, bool)]| -> Vec<(String, bool)> {
+        placements
+            .iter()
+            .map(|&(id, steered)| (id.to_owned(), steered))
+            .collect()
+    };
+    assert_eq!(
+        transcript.placed(),
+        expect(&[
+            ("prompt", false),
+            ("early", false),
+            ("steer", true),
+            ("next", false),
+            ("delivery", false),
+            ("follow-up", false),
+            ("after", false),
+            ("adopted early", false),
+            ("adopted steer", true),
+        ])
+    );
+    // A cleared conversation has no turn at work.
+    transcript.apply(Event::Reset {
+        reason: "reset".into(),
+    });
+    transcript.apply(text("fresh", Role::User));
+    assert_eq!(transcript.placed(), expect(&[("fresh", false)]));
 }
 
 #[test]
@@ -4495,6 +4638,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            follow_ups: Vec::new(),
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4513,6 +4657,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            follow_ups: Vec::new(),
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4528,6 +4673,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            follow_ups: Vec::new(),
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -5383,6 +5529,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5401,6 +5548,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5563,6 +5711,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5586,6 +5735,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5702,6 +5852,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5721,6 +5872,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -5893,6 +6045,7 @@ impl Adapter for WebSocketFixture {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                follow_ups: Vec::new(),
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -7279,6 +7432,149 @@ fn an_antigravity_steer_waits_in_the_queue_until_the_agent_reads_it() {
             .filter(|item| user_says(item, STEER))
             .count(),
         1
+    );
+    assert_eq!(
+        reader_placements(&done),
+        [
+            ("Run the tests in the foreground.".to_owned(), false),
+            (STEER.to_owned(), true)
+        ]
+    );
+    handle.close().unwrap();
+    assert!(handle.failure().is_none());
+}
+
+/// The reader's messages in `snapshot`, each with whether it steered.
+fn reader_placements(snapshot: &Snapshot) -> Vec<(String, bool)> {
+    snapshot
+        .items
+        .iter()
+        .filter(|item| item.reader_message())
+        .filter_map(|item| match &item.content {
+            ItemContent::Text { text, .. } => Some((text.clone(), item.steered())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A message queued behind an Antigravity turn begins the turn the actor
+/// starts with it once that turn ends; one sent into that queued turn, once
+/// the agent is at work on it, steers it.
+#[test]
+fn a_steer_into_an_acp_queued_turn_is_placed_in_the_turn_the_queue_began() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    prepare_python_provider_fixture(directory.path());
+    let agent = directory.path().join("fake-acp-agent");
+    std::fs::write(
+        &agent,
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = directory.path().join("state");
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: agent.to_string_lossy().into_owned(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                (
+                    "HOME".into(),
+                    directory.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_ACP_STATE".into(),
+                    state.to_string_lossy().into_owned(),
+                ),
+                // Released by the test, not by time.
+                ("FAKE_ACP_FOREGROUND_SECONDS".into(), "60".into()),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let send = |text: &str, mode| {
+        handle
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap()
+    };
+    const PROMPT: &str = "Run the tests in the foreground.";
+    const QUEUED: &str = "Run the tests in the foreground once more.";
+    const STEER: &str = "Run only the unit tests.";
+    let running = |snapshot: &Snapshot| {
+        snapshot
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(&item.content, ItemContent::Command {
+                    command,
+                    status: crate::chat::ToolStatus::Running,
+                    ..
+                } if command == "cargo test --quiet")
+            })
+            .count()
+    };
+    let release = || std::fs::write(state.join("release-foreground"), b"").unwrap();
+
+    send(PROMPT, super::super::PromptMode::Send);
+    until(&handle, |snapshot| running(snapshot) == 1);
+    send(QUEUED, super::super::PromptMode::Queue);
+    until(&handle, |snapshot| {
+        snapshot.queued_messages.iter().any(|queued| {
+            queued.text == QUEUED && queued.delivery == crate::chat::QueueDelivery::NextTurn
+        })
+    });
+    // The first turn ends, and the actor starts the queued one.
+    release();
+    until(&handle, |snapshot| {
+        snapshot.queued_messages.is_empty()
+            && running(snapshot) == 1
+            && snapshot
+                .items
+                .iter()
+                .filter(|item| matches!(&item.content, ItemContent::Command { .. }))
+                .count()
+                == 2
+    });
+    send(STEER, super::super::PromptMode::Steer);
+    until(&handle, |snapshot| {
+        snapshot
+            .queued_messages
+            .iter()
+            .any(|queued| queued.text == STEER)
+    });
+    release();
+    let done = until(&handle, |snapshot| {
+        !snapshot.busy
+            && snapshot.queued_messages.is_empty()
+            && snapshot.items.iter().any(|item| {
+                matches!(&item.content, ItemContent::Text { text, thinking: false, .. }
+                    if text == &format!("Fake answer to: {STEER}"))
+            })
+    });
+    assert_eq!(
+        reader_placements(&done),
+        [
+            (PROMPT.to_owned(), false),
+            (QUEUED.to_owned(), false),
+            (STEER.to_owned(), true)
+        ],
+        "{:?}",
+        done.items
     );
     handle.close().unwrap();
     assert!(handle.failure().is_none());

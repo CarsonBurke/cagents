@@ -468,6 +468,7 @@ impl LocalHandle {
                     courier_available: false,
                     courier_steers: false,
                     attention: TurnAttention::default(),
+                    turn_work: TurnWork::default(),
                     execution: execution::Tracker::default(),
                     attention_baselined: false,
                     waiting_fingerprint: None,

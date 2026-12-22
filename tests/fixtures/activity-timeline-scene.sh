@@ -45,6 +45,15 @@
 #   activity-dark-finished-focus    once the turn is answered
 #
 # and prints what the keyboard was on in each.
+#
+# With ACTIVITY_SCENE=steered it instead runs a shorter turn in the dark
+# theme, which the reader steers from the composer (Ctrl+Enter) right after
+# a word of narration, and shoots:
+#
+#   activity-dark-steered-live     the steered turn holding on a running
+#                                  command: the work before the steer, which
+#                                  the agent is still at, stays in view
+#   activity-dark-steered-finished the same turn answered, at its end
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -184,13 +193,27 @@ relaunch() {
 }
 relaunched=
 
+scene=${ACTIVITY_SCENE:-timeline}
+case $scene in
+    timeline) frames_variant=() ;;
+    steered) frames_variant=(--steered) ;;
+    *)
+        printf 'activity-timeline-scene: ACTIVITY_SCENE must be timeline or steered, not %s\n' "$scene" >&2
+        exit 2
+        ;;
+esac
+
 [ -z "${READ_PREVIEW:-}" ] || [ -z "${FOCUS_PREVIEW:-}" ] || {
     printf '%s\n' 'activity-timeline-scene: READ_PREVIEW runs alone' >&2
     exit 2
 }
+[ "$scene" = timeline ] || [ -z "${READ_PREVIEW:-}${FOCUS_PREVIEW:-}" ] || {
+    printf '%s\n' 'activity-timeline-scene: READ_PREVIEW and FOCUS_PREVIEW need the timeline scene' >&2
+    exit 2
+}
 relaunch dark
-rm -f "$config/fixture-release.activity-hold" "$config/fixture-release.activity-answer"
-/usr/bin/python3 "$here/activity-timeline-scene/frames.py" ${FOCUS_PREVIEW:+--hold-answer} \
+rm -f "$config"/fixture-release.activity-*
+/usr/bin/python3 "$here/activity-timeline-scene/frames.py" "${frames_variant[@]}" ${FOCUS_PREVIEW:+--hold-answer} \
     "$config/fixture-frames.jsonl.next" "$fixture/home/project"
 mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
 evidence cli project open "$fixture/home/project" >/dev/null
@@ -201,6 +224,38 @@ agent=$(evidence cli --json agent spawn --provider claude --model haiku --surfac
     --prompt 'Make charts available across all reports posted to Discord.' |
     /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["agent"]["id"])')
 open_channel
+
+if [ "$scene" = steered ]; then
+    # The turn pauses after its second word of narration (step 05), with no
+    # step running; the reader steers it there.
+    wait_recorded 'activity-steered-05-' 120
+    sleep 2
+    # The composer's placeholder; reading it can drop the first letter, or
+    # join it to the Add button before it, so click well inside the words.
+    at=$(find_text 'teer this turn')
+    [ -n "$at" ] || { printf '%s\n' 'activity-timeline-scene: no steering composer' >&2; exit 1; }
+    evidence drive click "$((${at%,*} + 60)),${at#*,}" >/dev/null
+    evidence drive type 'Use the fonts the worker image already installs rather than bundling one.' >/dev/null
+    evidence drive key ctrl+Return >/dev/null
+    sleep 2
+    # Sent, the words are in the transcript and the composer is empty again.
+    if [ -z "$(find_text 'worker image already')" ] || [ -z "$(find_text 'teer this turn')" ]; then
+        printf '%s\n' 'activity-timeline-scene: the steer was not sent' >&2
+        exit 1
+    fi
+    touch "$config/fixture-release.activity-steer"
+    # It takes the steer at its next step and goes on to hold on a running
+    # `cargo check` (step 09).
+    wait_recorded 'activity-steered-09-' 120
+    sleep 3
+    shot steered-live
+    touch "$config/fixture-release.activity-hold"
+    wait_recorded 'activity-steered-answer-' 120
+    sleep 3
+    shot steered-finished
+    rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold" "$config/fixture-release.activity-steer"
+    exit 0
+fi
 
 # The turn holds on `cargo check` (step 32), the newest of five rows in its
 # group, until released.

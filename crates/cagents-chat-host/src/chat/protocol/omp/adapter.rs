@@ -264,6 +264,14 @@ impl Adapter for Omp {
                     self.track_interactive_prompt(&request);
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
                 }
+                if mode == PromptMode::Queue {
+                    // Bounded by what a reader queues; the oldest goes first
+                    // should OMP never report one.
+                    if self.follow_ups.len() == MAX_FOLLOW_UPS {
+                        self.follow_ups.pop_front();
+                    }
+                    self.follow_ups.push_back(request["message"].as_str().unwrap_or_default().to_owned());
+                }
                 step.writes.push(request);
             }
             Command::Interrupt => {
@@ -684,6 +692,7 @@ impl Adapter for Omp {
                             self.branch_request = None;
                             self.configured_reasoning = None;
                             self.usage = chat::Usage::default();
+                            self.follow_ups.clear();
                             step.events.push(Event::Reset {
                                 reason: "OMP changed the current conversation.".into(),
                             });
@@ -1074,11 +1083,23 @@ impl Adapter for Omp {
                 {
                     saved.live_item(message, &key);
                 }
-                step.events.extend(
-                    self.message_items(message, &key)
-                        .into_iter()
-                        .map(Event::Item),
-                );
+                let items = self.message_items(message, &key);
+                // A queued message OMP takes in begins an exchange of its own.
+                if text(message, "role") == "user" {
+                    let said = content_text(&message["content"]);
+                    if let Some(at) = self.follow_ups.iter().position(|queued| *queued == said) {
+                        // OMP takes its follow-ups in the order they were
+                        // queued, so none queued before this one is still
+                        // to come: a stop or a new conversation dropped it.
+                        self.follow_ups.drain(..at);
+                        if kind == "message_end" {
+                            self.follow_ups.pop_front();
+                        }
+                        step.follow_ups
+                            .extend(items.iter().map(|item| item.id.clone()));
+                    }
+                }
+                step.events.extend(items.into_iter().map(Event::Item));
             }
             "message_update" => {
                 let event = &frame["assistantMessageEvent"];

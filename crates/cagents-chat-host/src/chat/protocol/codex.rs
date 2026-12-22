@@ -2512,7 +2512,9 @@ fn parse_item_with_windows(
         // way and the status says how far it got, so an item a turn left
         // unfinished, or one replayed from a turn still running, never reads
         // as still compacting once it is not.
-        "contextCompaction" => tool_call("Compact context".into(), String::new(), String::new()),
+        "contextCompaction" => {
+            tool_call(super::COMPACT_CONTEXT.into(), String::new(), String::new())
+        }
         // Context the hooks added for the model, in their own words, as a
         // step among the turn's work rather than as the agent's prose or a
         // notice; the run IDs the fragments are keyed by are Codex's

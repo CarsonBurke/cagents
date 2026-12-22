@@ -9,12 +9,18 @@ pass), so the running turn can be captured.
 
     frames.py FRAMES PROJECT
     frames.py --follow-up FRAMES PROJECT
+    frames.py --steered FRAMES PROJECT
 
 With --follow-up it writes the short turn that answers the reader's next
 message instead, so the first exchange has a later one beneath it. With
---hold-answer the turn also waits, once its last step has finished, for
-`fixture-release.activity-answer` before it answers, so a scene can show
-the live group after a newer step has joined it.
+--steered it writes a shorter turn that pauses right after a word of
+narration, until `fixture-release.activity-steer` exists, so the scene can
+steer it there, and then holds on a running `cargo check` as the long turn
+does.
+
+With --hold-answer the turn also waits, once its last step has finished, for
+`fixture-release.activity-answer` before it answers, so a scene can show the
+live group after a newer step has joined it.
 
 PROJECT is the conversation's directory, written into the commands the way
 an agent writes them. Nothing is run; every result is canned text.
@@ -30,6 +36,8 @@ import json
 #   ("grep", pattern, path, result)
 #   ("agent", description, report)
 #   ("hold",)                  the live pause
+#   ("pause", name)            a pause, with no step running, until
+#                              fixture-release.NAME exists
 STEPS = [
     ("think", "**Mapping the report code**\nI'm working out how to make charts available across all reports in a generic way. On Discord, PNG attachments are the only option."),
     ("bash", "cd {p} && sed -n 170,262p crates/shared-models/src/report.rs", "pub struct Report {\n    pub title: String,\n    pub sections: Vec<Section>,\n}", False),
@@ -82,6 +90,28 @@ FOLLOW_UP = [
 
 FOLLOW_UP_ANSWER = "Opened pull request #42 from `report-charts`."
 
+# The scene steers this turn at its pause, asking for the system's font
+# rather than a bundled one; the work after the pause follows that.
+STEERED = [
+    ("think", "**Finding where reports post**\nI'm looking for the one place every report goes through on its way to Discord, so a chart can be attached there."),
+    ("bash", "cd {p} && rg -n 'post_report' crates --type rust", "crates/bot/src/reports.rs:88: pub async fn post_report(", False),
+    ("say", "Reports all post through `post_report`; next I'm checking which renderer can draw charts without system dependencies."),
+    ("bash", "cd {p} && cargo tree -p resvg --depth 1", "resvg v0.50.0\n├── tiny-skia v0.12.0\n└── usvg v0.50.0", False),
+    ("bash", "cd {p} && rg -n 'fonts' Dockerfile.worker", "14:RUN apt-get install -y fonts-noto-core", False),
+    ("say", "resvg draws without system libraries, so I'm going to bundle a trimmed Noto Sans for the chart text."),
+    ("pause", "activity-steer"),
+    ("bash", "cd {p} && fc-match sans-serif", "NotoSans-Regular.ttf: \"Noto Sans\" \"Regular\"", False),
+    ("think", "**Using the system font**\nThe worker image already installs Noto, so the renderer can load it from the system and nothing needs bundling."),
+    ("hold",),
+    ("bash", "cd {p}/.claude/worktrees/report-charts && cargo test -p report-charts", "running 6 tests\ntest result: ok. 6 passed", False),
+]
+
+STEERED_ANSWER = """Charts now render through a shared `report-charts` crate, with the worker's own Noto Sans as you asked:
+
+- `post_report` attaches a PNG rendered with resvg.
+- Nothing is bundled: the renderer loads the font the worker image installs.
+- Six tests cover the renderer."""
+
 
 def frame(**fields):
     return json.dumps(fields, separators=(",", ":"))
@@ -89,7 +119,9 @@ def frame(**fields):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--follow-up", action="store_true")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--follow-up", action="store_true")
+    variant.add_argument("--steered", action="store_true")
     parser.add_argument("--hold-answer", action="store_true")
     parser.add_argument("frames")
     parser.add_argument("project")
@@ -108,11 +140,15 @@ def main():
                                "type": "tool_result", "tool_use_id": call,
                                "is_error": failed, "content": text}]}))
 
-    steps, answer, outcome = ((FOLLOW_UP, FOLLOW_UP_ANSWER, "Opened pull request #42.")
-                              if arguments.follow_up else
-                              (STEPS, ANSWER, "Charts render in every report."))
-    # The follow-up's records start activity-reply-, so a scene can wait for them.
-    turn = "reply-" if arguments.follow_up else ""
+    if arguments.follow_up:
+        steps, answer, outcome = FOLLOW_UP, FOLLOW_UP_ANSWER, "Opened pull request #42."
+    elif arguments.steered:
+        steps, answer, outcome = STEERED, STEERED_ANSWER, "Charts render with the system font."
+    else:
+        steps, answer, outcome = STEPS, ANSWER, "Charts render in every report."
+    # The follow-up's records start activity-reply-, and the steered turn's
+    # activity-steered-, so a scene can wait for them.
+    turn = "reply-" if arguments.follow_up else "steered-" if arguments.steered else ""
     for index, step in enumerate(steps):
         kind = step[0]
         uid = f"{turn}{index:02d}"
@@ -150,6 +186,8 @@ def main():
                 "command": f"cd {project}/.claude/worktrees/report-charts && cargo check -p report-charts"}}])
             lines.append(frame(_await="activity-hold"))
             result(uid, call, "Finished `dev` profile in 41.2s")
+        elif kind == "pause":
+            lines.append(frame(_await=step[1]))
         # A moment between steps, so each one has a time of its own.
         lines.append(frame(_sleep=0.2))
     if arguments.hold_answer:
