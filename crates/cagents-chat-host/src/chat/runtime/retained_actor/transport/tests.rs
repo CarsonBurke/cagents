@@ -2053,14 +2053,41 @@ fn close_only_discards_only_an_unowned_historical_terminal_view() {
     }
 }
 #[test]
-fn resident_naming_and_notification_projections_do_not_need_a_helper_socket() {
+fn resident_naming_does_not_need_a_helper_socket() {
     let actor = RemoteActor::fixture();
     assert_eq!(actor.conversation_title().unwrap(), (None, None));
-    assert_eq!(
-        actor.notification_content(crate::notifications::Kind::Waiting),
-        Default::default()
-    );
     assert!(!actor.0.socket.exists());
+}
+/// The daemon asks for this state after every update of a conversation, so
+/// wording notices for it would read the response's Markdown each time.
+#[test]
+fn a_state_reply_words_no_notice() {
+    use crate::notifications::Kind;
+
+    let fixture = resident_fixture();
+    {
+        let mut state = fixture.server.actor.0.state.lock().unwrap();
+        state
+            .notification_preview
+            .observe(&chat::Event::Item(chat::Item {
+                id: "answer".into(),
+                role: chat::Role::Assistant,
+                at: None,
+                started_at: None,
+                content: chat::ItemContent::Text {
+                    text: "The **answer**".into(),
+                    thinking: false,
+                    phase: chat::Phase::default(),
+                },
+            }));
+        assert_eq!(
+            chat::notification::notification_content(&state, Kind::Succeeded).preview,
+            "The answer"
+        );
+    }
+    let reply = serde_json::to_value(fixture.server.resident().unwrap()).unwrap();
+    // Present, because released daemons require the field.
+    assert_eq!(reply["notification_content"], json!([]));
 }
 #[test]
 fn a_delayed_waiting_sample_cannot_undo_an_exact_resolution() {
