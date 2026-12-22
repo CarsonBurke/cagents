@@ -116,7 +116,7 @@ fn assert_only_the_agent_is_held(
     registry: &super::super::agent_execution::SharedRegistry,
     root: &Path,
     id: TerminalId,
-    agent: crate::agent_execution::AgentId,
+    agent: crate::model::AgentId,
     run: crate::model::RunId,
 ) {
     use crate::terminal_ipc::StartupState;
@@ -177,6 +177,27 @@ fn assert_only_the_agent_is_held(
         },
     )
     .unwrap();
+
+    // Opening its conversation is a way out, so only what needs the console
+    // it lacks is refused.
+    let conversation = {
+        let state = host.lock().unwrap();
+        let held = state.held_agent(id).unwrap();
+        held.sources.last().unwrap().clone()
+    };
+    super::super::recovery_admission::admit(
+        host,
+        &ClientRequest::ChatAttach {
+            session: conversation,
+        },
+    )
+    .unwrap();
+    let typed = ClientRequest::Input {
+        terminal_id: id,
+        bytes: b"typed".to_vec(),
+    };
+    let refused = super::super::recovery_admission::admit(host, &typed).unwrap_err();
+    assert!(refused.message.contains("console could not reconnect"));
 
     // The console and its conversation share this ID, which its relaunch owns.
     let refused = request(host, 7, spawn(id)).unwrap_err();
