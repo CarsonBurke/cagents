@@ -818,6 +818,13 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
         assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
         assert!(!refusal.retryable);
         assert!(refusal.message.ends_with(REASON), "{refusal:?}");
+        // It may have no pane, so the refusal carries the way to end the hold.
+        assert!(
+            refusal
+                .message
+                .contains(&format!("`cagents terminal close {held}`")),
+            "{refusal:?}"
+        );
     }
     for request in [
         input(TerminalId::new()),
@@ -834,6 +841,7 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
             terminal_id: held,
             allow_active: true,
         },
+        ClientRequest::ShutdownTerminal { terminal_id: held },
     ] {
         admit(&host, &request).unwrap_or_else(|error| panic!("{request:?}: {error:?}"));
     }
@@ -931,13 +939,11 @@ fn a_single_held_terminal_refuses_only_what_reaches_it() {
         assert!(!host.lock().unwrap().is_live(&session.id));
     }
 
+    // The request `cagents terminal close` makes, as the refusals tell people to.
     process_request(
         &host,
         1,
-        ClientRequest::CloseTerminalChecked {
-            terminal_id: held,
-            allow_active: true,
-        },
+        ClientRequest::ShutdownTerminal { terminal_id: held },
     )
     .unwrap();
     assert!(

@@ -157,7 +157,11 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // Closing an original the reader is still attached to, as when the
         // hold is raised while it runs, is the Close the refusal offers.
         R::ChatClose { chat_id } => Access::Close(Some(*chat_id)),
-        R::CloseTerminalChecked { terminal_id, .. } => Access::Close(Some(*terminal_id)),
+        // `cagents terminal close` sends the second, which makes the same
+        // checked close. An orphan has no pane to close it from instead.
+        R::CloseTerminalChecked { terminal_id, .. } | R::ShutdownTerminal { terminal_id } => {
+            Access::Close(Some(*terminal_id))
+        }
         R::CloseTerminalSource { session, .. }
         | R::AbandonExitedTerminal { session, .. } => Access::Close(Some(session.id)),
         R::ChatCloseRetained { session } | R::BeginChatClose { session, .. } => Access::Close(Some(session.id)),
@@ -208,7 +212,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::Resume { terminal_id, .. }
         | R::SetTheme { terminal_id, .. }
         | R::ClearTerminalScrollback { terminal_id }
-        | R::ShutdownTerminal { terminal_id }
         | R::RefreshAgentActivity { terminal_id } => Access::Target(*terminal_id),
         R::ReleaseCompletedTerminal { session, .. } => Access::Target(session.id),
         R::Agent { operation, .. } => agent_access(operation),
@@ -564,7 +567,7 @@ fn admit_access(
 /// Refuses what reaches an original held by itself once startup is otherwise
 /// finished. Everything else restored, so nothing beside it waits.
 fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), ProtocolError> {
-    let by_id = |id: TerminalId| state.original_hold(id);
+    let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
     let by_chat = |session: &Session| {
         by_id(session.id)
             .or_else(|| by_id(session.terminal.as_ref()?.id))
@@ -575,11 +578,10 @@ fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), Proto
     };
     let held = match access {
         Access::Open | Access::Close(_) | Access::Held => None,
-        Access::Everything => state.held_originals().next().map(|(_, reason)| reason),
+        Access::Everything => state.held_originals().next(),
         Access::Shutdown => state
             .held_originals()
             .next()
-            .map(|(_, reason)| reason)
             .filter(|_| state.recovery_owns_work()),
         Access::Target(id) | Access::PrepareResume(id) => by_id(*id),
         Access::RecoverAccount {
@@ -591,15 +593,18 @@ fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), Proto
             by_id(session.id).or_else(|| held_selection(state, &session.launch))
         }
     };
-    held.map_or(Ok(()), |reason| Err(refusal_beside_held(reason)))
+    held.map_or(Ok(()), |held| Err(refusal_beside_held(held)))
 }
 
 /// Not `StartupRecoveryHeld`: a window answers that by waiting for Ready,
-/// which this daemon already reports, and trying again.
-fn refusal_beside_held(reason: &str) -> ProtocolError {
+/// which this daemon already reports, and trying again. It gives the command
+/// that ends the hold, since an orphan has no pane to close.
+fn refusal_beside_held((id, reason): (TerminalId, &str)) -> ProtocolError {
     ProtocolError::new(
         ProtocolErrorCode::TerminalUnavailable,
-        format!("A terminal could not be fully restored. Close it, then try again: {reason}"),
+        format!(
+            "A terminal could not be fully restored. Close its pane, or run `cagents terminal close {id}`, then try again: {reason}"
+        ),
         false,
     )
 }
@@ -608,19 +613,22 @@ fn refusal_beside_held(reason: &str) -> ProtocolError {
 pub(super) fn admit_original(state: &HostState, id: TerminalId) -> Result<(), ProtocolError> {
     state
         .original_hold(id)
-        .map_or(Ok(()), |reason| Err(refusal_beside_held(reason)))
+        .map_or(Ok(()), |reason| Err(refusal_beside_held((id, reason))))
 }
 
 /// Refuses to run `launch` when it would open the conversation of an original
 /// held by itself. Checked where a terminal's start is reserved, so it covers
 /// every route to one, including those whose request does not carry the launch.
 pub(super) fn admit_launch(state: &HostState, launch: &LaunchRecipe) -> Result<(), ProtocolError> {
-    held_selection(state, launch).map_or(Ok(()), |reason| Err(refusal_beside_held(reason)))
+    held_selection(state, launch).map_or(Ok(()), |held| Err(refusal_beside_held(held)))
 }
 
-/// Why an original held by itself is held, if `launch` would open, or could
-/// pick, its conversation.
-fn held_selection<'a>(state: &'a HostState, launch: &LaunchRecipe) -> Option<&'a str> {
+/// The original held by itself whose conversation `launch` would open, or
+/// could pick, and why it is held.
+fn held_selection<'a>(
+    state: &'a HostState,
+    launch: &LaunchRecipe,
+) -> Option<(TerminalId, &'a str)> {
     // A picker opens nothing until a person chooses, as they could by hand in
     // any shell, and it is how an update reopens an agent it can't resume.
     if agent_recovery::is_picker_recipe(launch) {
@@ -638,20 +646,20 @@ fn held_selection<'a>(state: &'a HostState, launch: &LaunchRecipe) -> Option<&'a
     }
 }
 
-/// Why the original running the provider conversation `id` is held by itself.
+/// The original held by itself that runs the provider conversation `id`.
 /// Without an ID the provider picks one, which could be any original's.
 fn held_conversation<'a>(
     state: &'a HostState,
     provider: Provider,
     id: Option<&str>,
-) -> Option<&'a str> {
+) -> Option<(TerminalId, &'a str)> {
     state.held_originals().find_map(|(terminal, reason)| {
         let session = &state.terminals.get(&terminal)?.session;
         match id {
             Some(id) => runs_conversation(session, provider, id),
             None => could_run(session, provider),
         }
-        .then_some(reason)
+        .then_some((terminal, reason))
     })
 }
 
