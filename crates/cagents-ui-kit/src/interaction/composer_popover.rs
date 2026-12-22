@@ -42,6 +42,10 @@ struct Geometry {
     /// Whether a surface that took the keyboard over it, such as the command
     /// palette, asked the open popup to close.
     raised: Raised,
+    /// The presses the popup closed for from over the window that the
+    /// composer beneath is still to see: a pane is not passed a press that a
+    /// widget before it, such as the sidebar, took.
+    answered: usize,
 }
 
 struct ComposerPopover<'a, Message> {
@@ -81,7 +85,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for ComposerPopo
             tree.diff_children(&mut [&mut self.anchor, popup]);
         } else {
             tree.diff_children(&mut [&mut self.anchor]);
-            tree.state.downcast_mut::<Geometry>().popup = None;
+            let geometry = tree.state.downcast_mut::<Geometry>();
+            geometry.popup = None;
+            geometry.answered = 0;
         }
     }
     fn size(&self) -> Size<Length> {
@@ -155,7 +161,12 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for ComposerPopo
                 .as_ref()
                 .is_some_and(|popup| cursor.is_over(popup.bounds()))
         {
-            shell.publish(self.on_close.clone());
+            let answered = &mut tree.state.downcast_mut::<Geometry>().answered;
+            if *answered > 0 {
+                *answered -= 1;
+            } else {
+                shell.publish(self.on_close.clone());
+            }
             shell.capture_event();
             return;
         }
@@ -232,6 +243,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for ComposerPopo
             tree: &mut popup_tree[0],
             geometry: tree.state.downcast_mut::<Geometry>(),
             anchor: layout.bounds().position() + translation,
+            on_close: &self.on_close,
         }));
         Some(match anchor {
             Some(anchor) => overlay::Group::with_children(vec![anchor, popup]).overlay(),
@@ -277,6 +289,7 @@ struct Popup<'a, 'b, Message> {
     tree: &'a mut Tree,
     geometry: &'a mut Geometry,
     anchor: Point,
+    on_close: &'a Message,
 }
 
 impl<Message: Clone + 'static> overlay::Overlay<Message, Theme, Renderer>
@@ -319,6 +332,10 @@ impl<Message: Clone + 'static> overlay::Overlay<Message, Theme, Renderer>
             shell,
             &layout.bounds(),
         );
+        if press_position(event, cursor).is_some_and(|at| !layout.bounds().contains(at)) {
+            shell.publish(self.on_close.clone());
+            self.geometry.answered += 1;
+        }
     }
     fn mouse_interaction(
         &self,

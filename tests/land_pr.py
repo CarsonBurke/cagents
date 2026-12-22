@@ -51,12 +51,34 @@ if args[:3] == ["api", "-X", "PUT"]:
         print("gh: Head branch was modified. Review and try the merge again. (HTTP 409)", file=sys.stderr)
         sys.exit(1)
     print(json.dumps({"sha": "f" * 40, "merged": True}))
+elif args[:3] == ["api", "-X", "PATCH"]:
+    if (root / "edit-error").exists():
+        print((root / "edit-error").read_text(), file=sys.stderr)
+        sys.exit(1)
+    fields = dict(value.split("=", 1) for value in args[5::2])
+    (root / "pr.json").write_text(json.dumps({**pr, **fields}))
+elif "/issues/" in args[1]:
+    issues = json.loads((root / "issues.json").read_text()) if (root / "issues.json").exists() else {}
+    issue = issues.get(args[1].rsplit("/", 1)[1])
+    if issue is None:
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(issue))
 elif args[1].endswith("/commits?per_page=100&page=1"):
     log = origin("log", "--reverse", "--format=%P%x00%B%x01", "refs/heads/main.." + head)
     commits = [entry.lstrip("\n").split("\0", 1) for entry in log.split("\1") if entry.strip()]
     print(json.dumps([{"commit": {"message": message.rstrip("\n")},
                        "parents": [{"sha": sha} for sha in parents.split()]}
                       for parents, message in commits]))
+elif "/actions/runs?" in args[1]:
+    queued = root / "runs.json"  # One answer per read, then the last one.
+    answers = json.loads(queued.read_text()) if queued.exists() else [[]]
+    answer = answers.pop(0) if len(answers) > 1 else answers[0]
+    queued.write_text(json.dumps(answers))
+    if answer == "refused" or f"head_sha={head}&event=pull_request&" not in args[1]:
+        print("gh: refused (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"workflow_runs": answer}))
 elif "/commits?" in args[1]:
     print("[]")
 else:
@@ -185,6 +207,16 @@ class LandTests(unittest.TestCase):
     def status(self, *answers):
         (self.root / "status.json").write_text(json.dumps(list(answers)))
 
+    def issues(self, **issues):
+        """GitHub's issues: issues(i12="its title")."""
+        (self.root / "issues.json").write_text(json.dumps({
+            number[1:]: {"number": int(number[1:]), "title": title} if isinstance(title, str) else title
+            for number, title in issues.items()}))
+
+    def gh_calls(self, text):
+        return [call for line in (self.root / "gh-calls").read_text().splitlines()
+                if text in " ".join(call := json.loads(line))]
+
     def write_protocol(self, where, protocol, proven, recordings):
         (where / "src/terminal/ipc").mkdir(parents=True, exist_ok=True)
         (where / "src/terminal/ipc.rs").write_text(
@@ -248,6 +280,48 @@ class LandTests(unittest.TestCase):
         self.assertEqual(merged["commit_message"], "* feat: add a feature\n\nWhy it matters.")
         self.assertEqual(self.remote_head(), head)
         self.assertIn("landed #7", self.output)
+
+    def runs(self, *answers):
+        """What each read of the head's workflow runs returns, the last repeated."""
+        (self.root / "runs.json").write_text(json.dumps(list(answers)))
+
+    @staticmethod
+    def workflow_run(name, status="completed", conclusion="success", number=1, branch="feature"):
+        return {"workflow_id": sum(map(ord, name)), "name": name, "run_number": number, "status": status,
+                "conclusion": conclusion, "head_branch": branch}
+
+    def test_a_workflow_with_no_check_yet_is_waited_for(self):
+        # Its run stays pending while the push it supersedes is still ending,
+        # and until it starts a job GitHub lists no check for it.
+        scripts = self.workflow_run("Script contracts")
+        self.runs([scripts, self.workflow_run("Rust", "pending", None)], "refused",
+                  [scripts, self.workflow_run("Rust", "in_progress", None)],
+                  [scripts, self.workflow_run("Rust", "completed", None)], [scripts, self.workflow_run("Rust")])
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(len(self.sleeps), 4)
+        self.assertIn("waiting for Rust", self.output)
+        self.assertIsNotNone(self.merged())
+
+    def test_a_workflow_that_ended_without_passing_or_a_check_is_refused(self):
+        for conclusion in ("failure", "cancelled", "startup_failure", "timed_out"):
+            with self.subTest(conclusion=conclusion):
+                self.runs([self.workflow_run("Script contracts"), self.workflow_run("Rust", conclusion=conclusion)])
+                self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
+                self.assertIn("Rust", self.output)
+                self.assertIsNone(self.merged())
+
+    def test_a_later_run_of_a_workflow_on_the_head_supersedes_an_earlier_one(self):
+        self.runs([self.workflow_run("Rust", number=2), self.workflow_run("Rust", conclusion="cancelled")])
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_another_branch_at_the_head_hides_no_run(self):
+        self.runs([self.workflow_run("Rust", conclusion="failure"), self.workflow_run("Rust", number=2, branch="other")])
+        self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
+
+    def test_a_dry_run_says_which_workflow_is_still_to_finish(self):
+        self.runs([self.workflow_run("Rust", "queued", None)])
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("waiting for Rust", self.output)
 
     def evidence_task(self, name, sides, host="buildhost", built=None):
         """sides: each side's checkout HEAD; built: the commit a side was
@@ -1116,7 +1190,7 @@ class LandTests(unittest.TestCase):
         self.cargo_feature("crates/os/src/lib.rs")
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("main's tests fail in the host lane at cccccccccccc (#3839)", self.output)
-        self.assertIn('"Fixes #3839"', self.output)
+        self.assertIn('"Repairs #3839"', self.output)
         self.assertIn("--allow-red-main", self.output)
         self.assertIsNone(self.merged())
         self.assertEqual(self.sentinel_reads(), [["-R", "o/r"]])
@@ -1136,12 +1210,14 @@ class LandTests(unittest.TestCase):
         self.assertIsNotNone(self.merged())
         self.assertEqual(self.sentinel_reads(), [])
 
-    def test_a_pr_that_links_the_sentinel_issue_as_fixed_lands(self):
+    def test_a_pr_that_says_it_repairs_the_sentinel_issue_lands(self):
         self.sentinel()
         self.cargo_feature("crates/host/src/lib.rs")
-        self.pr(body="Restores the host lane.\n\nFixes #3839")
-        self.assertEqual(self.run_land(), 0, self.output)
-        self.assertIn("which #7 links as fixed", self.output)
+        for word in ("Fixes", "Repairs"):
+            with self.subTest(word=word):
+                self.pr(body=f"Restores the host lane.\n\n{word} #3839")
+                self.assertEqual(self.run_land(), 0, self.output)
+                self.assertIn("which #7 says it repairs", self.output)
 
     def test_a_commit_that_closes_the_sentinel_issue_lands(self):
         self.sentinel()
@@ -1149,13 +1225,14 @@ class LandTests(unittest.TestCase):
                            message="fix: restore the host lane\n\nResolves o/r#3839")
         self.assertEqual(self.run_land(), 0, self.output)
 
-    def test_only_a_closing_link_to_that_issue_exempts(self):
+    def test_only_saying_it_repairs_that_issue_exempts(self):
         for text, fixes in [("Fixes #3839", True), ("closed: #3839.", True),
                             ("fixes https://github.com/o/r/issues/3839", True),
+                            ("Repairs #3839", True), ("repair o/r#3839", True),
                             ("Refs #3839", False), ("Fixes #38390", False), ("Fixes x/y#3839", False),
                             ("prefixes #3839", False)]:
             with self.subTest(text=text):
-                self.assertEqual(land.links_fix(text, "o/r", 3839), fixes)
+                self.assertEqual(land.landing_checks.links_fix(text, "o/r", 3839), fixes)
 
     def test_a_pr_into_only_green_lanes_lands(self):
         self.sentinel(red=("host",))
@@ -1279,14 +1356,90 @@ class LandTests(unittest.TestCase):
         self.cargo_feature("crates/host/src/lib.rs")
         self.pr(body="Fixes #3839")
         self.assertEqual(self.run_land(), 0, self.output)
-        self.assertTrue(self.merged()["commit_message"].endswith("\n\nFixes #3839"), self.merged())
+        self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839"), self.merged())
 
     def test_a_link_in_a_commit_needs_no_second_one(self):
         self.sentinel()
+        self.issues(i3839=land.sentinel.TEST_TITLE)
         self.cargo_feature("crates/host/src/lib.rs", message="fix: the host lane\n\nFixes #3839")
         self.pr(body="Fixes #3839")
         self.assertEqual(self.run_land(), 0, self.output)
-        self.assertEqual(self.merged()["commit_message"].count("Fixes #3839"), 1)
+        self.assertEqual(self.merged()["commit_message"].count("#3839"), 1)
+
+    def test_landing_a_fix_leaves_the_sentinels_issue_for_its_pass_to_close(self):
+        for title in ("Main test sentinel: test failure", "Main Rust build sentinel: compilation failure",
+                      "Main Rust build sentinel: watcher error"):
+            with self.subTest(title=title):
+                self.issues(i12="A crash", i3839=title)
+                self.commit("fix: the lane\n\nIt closes: o/r#3839 and fixed #12.")
+                self.git(self.repo, "push", "-q", "origin", "feature")
+                self.pr(title="Fix #3839: the lane",
+                        body="FIXES #3839\r\n\r\nCloses #12. `Fixes #3839` is quoted.")
+                self.assertEqual(self.run_land(), 0, self.output)
+                merged = self.merged()
+                self.assertEqual(merged["commit_title"], "Repair #3839: the lane (#7)")
+                self.assertIn("It repairs: o/r#3839 and fixed #12.", merged["commit_message"])
+                self.assertEqual(json.loads((self.root / "pr.json").read_text())["body"],
+                                 "Repairs #3839\r\n\r\nCloses #12. `Fixes #3839` is quoted.")
+                self.assertIn("#3839 stays open until main's sentinel passes", self.output)
+                # GitHub has dropped the old link before anything merges.
+                self.assertEqual(self.sleeps.pop(), land.LINK_SETTLE)
+
+    def test_a_link_only_in_a_commit_is_reworded_whatever_another_commit_leaves_open(self):
+        self.issues(i3839=land.sentinel.TEST_TITLE)
+        self.commit("fix: start\n\n```\nunfinished")
+        self.commit("fix: the lane\n\nFixes #3839")
+        self.commit("fix: more\n\n```\nunfinished")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("\nRepairs #3839", self.merged()["commit_message"])
+        self.assertNotIn("Fixes", self.merged()["commit_message"])
+
+    def test_a_description_edited_while_ci_runs_is_reworded_before_the_merge(self):
+        self.issues(i3839=land.sentinel.TEST_TITLE)
+        self.pr(body="Fixes #3839")
+        self.status({"ci": "PENDING"}, {"ci": "SUCCESS"})
+        with patch.object(land, "sleep", lambda _: self.pr(body="Shots added.\n\nFixes #3839")
+                          if not self.gh_calls("PATCH") else None):
+            self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(json.loads((self.root / "pr.json").read_text())["body"], "Shots added.\n\nRepairs #3839")
+
+    def test_an_issue_that_is_not_the_sentinels_closes_as_written(self):
+        self.issues(i12="Main test sentinel: test failure (follow-up)",
+                    i13={"number": 13, "title": land.sentinel.TITLE, "pull_request": {}})
+        body = "Fixes #12, fixes #13, fixes #404"
+        self.pr(body=body)
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(json.loads((self.root / "pr.json").read_text())["body"], body)
+        self.assertEqual(self.gh_calls("PATCH"), [])
+        self.assertEqual(len(self.gh_calls("/issues/")), 3)
+
+    def test_a_pr_that_closes_nothing_reads_no_issue(self):
+        self.pr(body="Refs #12. Repairs #3839. `Fixes #5`")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.gh_calls("/issues/"), [])
+
+    def test_a_dry_run_leaves_the_description_and_shows_the_reworded_message(self):
+        self.issues(i3839=land.sentinel.TITLE)
+        self.commit("fix: the lane\n\nFixes #3839")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.pr(body="Fixes #3839")
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("\nRepairs #3839", self.output)
+        self.assertEqual(self.gh_calls("PATCH"), [])
+
+    def test_a_description_that_cannot_be_reworded_does_not_land(self):
+        self.issues(i3839=land.sentinel.TITLE)
+        self.pr(body="Fixes #3839")
+        (self.root / "edit-error").write_text("gh: Server Error (HTTP 502)")
+        self.assertEqual(self.run_land(), 1, self.output)
+        self.assertIsNone(self.merged())
+
+    def test_backticks_quoted_in_prose_do_not_hide_a_closing_link(self):
+        closed = land.landing_checks.closed_issues
+        self.assertEqual(closed("Code fences (```) stay open.\n\nFixes #12", "o/r"), [12])
+        self.assertEqual(closed("```sh\nFixes #12\n```\nFixes #13\n~~~\nFixes #14", "o/r"), [13])
+        self.assertEqual(closed("Fixes #12, closes GH-13 and #14; fixes #12", "o/r"), [12, 13])
 
     def test_every_read_outside_a_crate_reaches_the_lanes_that_build_its_reader(self):
         # The repository's own include!s, literal manifest-directory paths and

@@ -30,7 +30,7 @@ class SharedUnits(unittest.TestCase):
         self.rustc = self.root / "rustc"
         self.rustc.write_text(textwrap.dedent(f"""\
             #!{sys.executable}
-            import json, os, sys
+            import json, os, sys, time
             from pathlib import Path
             args = sys.argv[1:]
             def option(name):
@@ -38,6 +38,7 @@ class SharedUnits(unittest.TestCase):
                              for i, a in enumerate(args) if a == name or a.startswith(name + "=")), None)
             with open({str(self.runs)!r}, "a") as runs:
                 runs.write(option("--crate-name") + "\\n")
+            time.sleep(float(os.environ.get("FIXTURE_SECONDS", 0)))
             remap = option("--remap-path-prefix")
             text = "".join(Path(name).read_text() for name in ("lib.rs", "module.rs"))
             here = os.getcwd()
@@ -141,6 +142,30 @@ class SharedUnits(unittest.TestCase):
             # Cargo compares these with the environment it set.
             self.assertIn(f"CAGENTS_CHECKOUT_ROOT={slot}/src\n", self.output(slot, "kit-0123.d"))
             self.assertIn(f"{slot}/src/target/debug/deps/kit-0123.d: lib.rs", self.output(slot, "kit-0123.d"))
+
+    def test_a_long_compile_is_recorded_by_what_it_was_of(self):
+        slots = [self.slot(f"slot-{index}") for index in range(3)]
+        (slots[2] / "src/module.rs").write_text("pub fn changed() {}")
+        self.assert_compiles(slots[0])
+        # These say why the store didn't save the compile, and that the
+        # second slot repeated the first one's work.
+        long = {"FIXTURE_SECONDS": "1.1", "FIXTURE_LEAK": "1", "CAGENTS_BUILD_LANE": "ui",
+                "CARGO_PKG_NAME": "cagents-kit"}
+        self.assert_compiles(slots[0], **long, TRACKED="set")
+        self.assert_compiles(slots[1], **long, TRACKED="set")
+        self.assert_compiles(slots[2], **long, TRACKED="set")
+        self.assert_compiles(slots[2], FIXTURE_SECONDS="1.1", kind="bin")
+        rows = [json.loads(line) for line in (self.root / "compiles.jsonl").read_text().splitlines()]
+        self.assertEqual([(row["slot"], row["lane"], row["package"], row["mode"], row["emit"], row["store"])
+                          for row in rows],
+                         [(f"slot-{index}", "ui", "cagents-kit", "lib", "link", "libkit-0123.rmeta names the slot")
+                          for index in range(3)]
+                         + [("slot-2", None, "kit", "bin", "link", "linked executable")])
+        self.assertEqual(rows[0]["source"], rows[1]["source"])
+        self.assertEqual(len({row["source"] for row in rows}), 3)
+        for row in rows:
+            self.assertGreaterEqual(row["ms"], 1100)
+            self.assertLess(row["cpu_ms"], row["ms"])
 
     def test_anything_the_compile_read_makes_it_compile_again(self):
         self.assert_compiles(self.slot("slot-0"))

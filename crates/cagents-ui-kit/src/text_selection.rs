@@ -1530,6 +1530,19 @@ pub mod markdown_blocks {
         }))
         .into()
     }
+
+    /// The box of a task that is done or not, set in the text's own scale.
+    pub fn task<'a, Message: Clone + 'a>(
+        settings: markdown::Settings,
+        done: bool,
+    ) -> Element<'a, Message> {
+        let scale = settings.text_size.0 / crate::design::TEXT_PROSE;
+        crate::ui_controls::field::checkbox(done)
+            .read_only()
+            .name("Task")
+            .size(f32::from(crate::design::ROW_ICON_SIZE) * scale)
+            .into()
+    }
 }
 
 #[cfg(test)]

@@ -1256,6 +1256,11 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
             json!({"project": computer.project_id(), "channel": ChannelId::new().to_string()}),
         ),
         (4, "session.start", start_params(ChannelId::new(), "claude")),
+        (
+            5,
+            "run_command",
+            json!({"command_id": "c", "revision": 1, "idempotency_key": "k"}),
+        ),
     ] {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);

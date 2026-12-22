@@ -43,6 +43,17 @@ class BuildThroughput(unittest.TestCase):
                             "unit_store": {"hit": 4, "miss": 2, "kept": 1, "refused": 1, "ms": 30}}},
             ])
 
+            def compiled(time, slot, source, **more):
+                return {"time": time, "slot": slot, "lane": "ui", "package": "p", "crate": "p", "mode": "test",
+                        "tool": "rustc", "emit": "link", "cpu_ms": 10000, "status": 0, "source": source,
+                        "store": "linked executable"} | more
+            log(root / "compiles.jsonl.old", [compiled(50, "slot-1", "a"), compiled(110, "slot-0", "a")])
+            log(root / "compiles.jsonl", [
+                compiled(120, "slot-1", "a"), compiled(130, "slot-1", "a", lane="host"),
+                compiled(140, "slot-1", "b", status=1), compiled(150, "slot-2", "b", store="kept"),
+                compiled(160, "slot-2", None, store="libp.rlib names the slot"),
+            ])
+
             command = Path(timing.__file__).with_name("build-throughput")
             result = subprocess.check_output(
                 [sys.executable, str(command), str(root), "--since", "1970-01-01T00:01:40Z",
@@ -59,9 +70,46 @@ class BuildThroughput(unittest.TestCase):
             self.assertEqual(moved["exact_foreign_routes_confirmed_fresh_by_probe"], 1)
             self.assertEqual(report["unit_store"], {"hit": 6, "miss": 2, "kept": 1, "refused": 1, "ms": 50,
                                                     "hit_share": 0.75})
+            compiles = report["compiles"]
+            self.assertEqual(compiles["total"], {"units": 6, "cpu_s": 60, "again_here_cpu_s": 10,
+                                                 "again_elsewhere_cpu_s": 10})
+            self.assertEqual(compiles["by_lane"]["host"]["again_here_cpu_s"], 10)
+            self.assertEqual(compiles["unshared_cpu_s"], {"linked executable": 40, "names the slot": 10})
+            self.assertEqual(list(compiles["costliest"]), ["p p test rustc link"])
 
 
 class LeaseTiming(unittest.TestCase):
+    def test_the_phases_of_a_holds_builds_add_up(self):
+        for started, finished, lane in ((1, 3, "host"), (None, 4, "cli"), (7, 12, "host")):
+            timing.record(self.journal, "sync_ms", 5)
+            timing.record(self.journal, "lane", lane)
+            if started:
+                timing.record(self.journal, "run_started_ns", started * 10**9)
+            timing.record(self.journal, "run_finished_ns", finished * 10**9)
+        self.assertEqual(timing.summarize(self.journal),
+                         {"version": 1, "sync_ms": 15, "run_ms": 7000, "lanes": ["cli", "host"]})
+        # Tests that were cancelled don't count until the next command ends.
+        for event, value in (("lane", "ui"), ("run_started_ns", 20 * 10**9), ("lane", "ui"),
+                             ("run_finished_ns", 90 * 10**9)):
+            timing.record(self.journal, event, value)
+        self.assertEqual(timing.summarize(self.journal)["run_ms"], 7000)
+
+    def test_a_full_record_takes_the_place_of_the_one_before_it(self):
+        with patch.object(timing, "COMPILES_BYTES", 40):
+            for unit in range(4):
+                timing.record_compile(self.slot / "slot-0", {"unit": unit, "text": "x" * 10})
+        self.assertEqual((self.slot / "compiles.jsonl.old").read_text().count("\n"), 2)
+        self.assertFalse((self.slot / "compiles.jsonl").exists())
+
+    def test_a_commands_lane_is_what_the_gate_takes_it_for(self):
+        for command, lane in (("test --locked --package cagents --features cagents/ui", "ui"),
+                              ("clippy -p cagents-ui-kit", "ui"), ("check --all-features", "ui"),
+                              ("build --features=cagents/host --bin cagentsd", "host"),
+                              ("clippy --package cagents-browser --features cef", "cef"),
+                              ("test -pcagents-chat-host", "host"), ("test --package cagents-cli", "cli"),
+                              ("test --package cagents -- --features ui", "cli")):
+            self.assertEqual(timing.lane(command.split()), lane, command)
+
     def test_store_outcomes_are_counted_with_their_time(self):
         for outcome, elapsed in (("hit", 5), ("hit", 7), ("miss", 1), ("unheard-of", 1)):
             timing.record(self.journal, "unit_store", outcome, elapsed)

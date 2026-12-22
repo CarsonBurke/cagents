@@ -37,7 +37,7 @@ use crate::{
         line_change_counts,
     },
     sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
-    ui_controls::{Holds, Icon, icon_button},
+    ui_controls::{CheckState, Holds, Icon, field, icon_button},
 };
 
 type ActionTask = iced::Task<Action>;
@@ -157,7 +157,8 @@ pub enum ViewedSync {
     Unknown,
     /// GitHub agrees with the mark shown.
     Settled,
-    /// A mutation is in flight; the mark shown is the optimistic one.
+    /// A mutation is in flight. The mark shown is the one last asked for,
+    /// which is sent once GitHub answers if it isn't what is on its way.
     Pending,
     /// The mutation's outcome could not be read. The mark shown is what was
     /// asked for; the next refresh reconciles it.
@@ -1875,6 +1876,7 @@ impl State {
                     shortfall.record(outcome);
                 }
                 let total = results.len();
+                let mut changed = None::<(bool, Vec<usize>)>;
                 for (path, viewed, outcome) in results {
                     let Some(index) = self.file_index(&path) else {
                         continue;
@@ -1884,6 +1886,16 @@ impl State {
                     }
                     self.pages.revalidate.remove(&path);
                     let file = &mut self.files[index];
+                    if file.viewed != viewed {
+                        // The user pressed it again since. A mark GitHub
+                        // didn't take leaves it as they want it now.
+                        file.sync = ViewedSync::Settled;
+                        if !matches!(outcome, ViewedOutcome::NotApplied(_)) {
+                            let wanted = std::mem::replace(&mut file.viewed, viewed);
+                            changed.get_or_insert((wanted, Vec::new())).1.push(index);
+                        }
+                        continue;
+                    }
                     match outcome {
                         ViewedOutcome::Applied => {
                             file.sync = ViewedSync::Settled;
@@ -1912,7 +1924,10 @@ impl State {
                     self.notice = Some(shortfall.summary(total));
                 }
                 self.cache_dirty = true;
-                ActionTask::none()
+                match changed {
+                    Some((viewed, files)) => self.set_viewed(files, viewed),
+                    None => ActionTask::none(),
+                }
             }
             Action::ViewedBatchSummary {
                 generation,
@@ -2915,6 +2930,8 @@ impl State {
 
     /// Optimistic marks settle one bounded aliased mutation chunk at a time.
     /// Each chunk checks the captured authority and yields progress to the UI.
+    /// A file whose last mark is still on its way only changes its mark here,
+    /// and [`Action::ViewedApplied`] sends it, so two never race.
     /// GitHub cannot make that read and the following mutation atomic.
     fn set_viewed(&mut self, indices: Vec<usize>, viewed: bool) -> ActionTask {
         if indices
@@ -2935,12 +2952,14 @@ impl State {
         let mut paths = Vec::new();
         for index in indices {
             let file = &mut self.files[index];
-            if matches!(file.sync, ViewedSync::Pending | ViewedSync::Unknown)
-                || file.viewed == viewed
-            {
+            if file.viewed == viewed {
                 continue;
             }
             file.viewed = viewed;
+            self.cache_dirty = true;
+            if file.sync == ViewedSync::Pending {
+                continue;
+            }
             file.sync = ViewedSync::Pending;
             self.pages.revalidate.remove(&file.entry.path);
             paths.push(file.entry.path.clone());
@@ -2948,7 +2967,6 @@ impl State {
         if paths.is_empty() {
             return ActionTask::none();
         }
-        self.cache_dirty = true;
         let repository = target.repository.clone();
         let pull_request_id = context.pull_request_id.clone();
         let authority = discussion::Authority {
@@ -3568,18 +3586,21 @@ impl State {
                 .into(),
             );
         }
+        let loaded = file.sync != ViewedSync::Unknown;
         trailing.push(viewed_control(
-            Mark::from_file(file),
-            if file.sync == ViewedSync::Unknown {
-                "Viewed state not loaded"
-            } else {
-                "Mark viewed"
+            &row.path,
+            loaded.then(|| file.viewed.into()),
+            match (loaded, file.viewed) {
+                (false, _) => "Viewed state not loaded",
+                (true, false) => "Mark viewed",
+                (true, true) => "Mark not viewed",
             },
-            "Mark not viewed",
             // The shortcut marks the file the review shows.
             toggle_viewed.filter(|_| selected),
-            self.context.is_some() && file.sync != ViewedSync::Pending && !modal_open,
-            self.fenced(Action::ToggleViewed(row.path.clone())),
+            // A mark on its way to GitHub already shows where it is going, so
+            // it isn't dimmed until it is there.
+            (self.context.is_some() && !modal_open)
+                .then(|| self.fenced(Action::ToggleViewed(row.path.clone()))),
         ));
         let name = crate::ui_controls::file_label(&*row.label).width(Length::Fill);
         let name: Element<'a, Action> = if file.viewed {
@@ -3627,11 +3648,8 @@ impl State {
         unknown: usize,
         modal_open: bool,
     ) -> Element<'a, Action> {
-        let mark = if unknown > 0 {
-            Mark::Mixed
-        } else {
-            Mark::from_tally(viewed, total)
-        };
+        let state = (unknown == 0).then(|| CheckState::of(viewed, total));
+        let all_viewed = state == Some(CheckState::Checked);
         let collapsed = self.collapsed_directories.contains(&row.path);
         let content = widget::row::with_children(vec![
             widget::Space::new()
@@ -3665,18 +3683,25 @@ impl State {
         widget::row::with_children(vec![
             folder.into(),
             viewed_control(
-                mark,
-                "Mark folder viewed",
-                "Mark folder not viewed",
+                &row.path,
+                state,
+                if all_viewed {
+                    "Mark folder not viewed"
+                } else {
+                    "Mark folder viewed"
+                },
                 None,
-                self.context.is_some() && !modal_open && total > 0 && unknown == 0,
-                self.fenced(Action::SetDirectoryViewed {
-                    directory: row.path.clone(),
-                    viewed: mark != Mark::Checked,
+                (self.context.is_some() && !modal_open && total > 0 && unknown == 0).then(|| {
+                    self.fenced(Action::SetDirectoryViewed {
+                        directory: row.path.clone(),
+                        viewed: !all_viewed,
+                    })
                 }),
             ),
         ])
         .align_y(Alignment::Center)
+        // The end a file's row keeps, so their marks share one column.
+        .padding(Padding::ZERO.right(space::XS))
         .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
         .into()
     }
@@ -4356,59 +4381,21 @@ fn browser_row<'a>(
     )
 }
 
-/// The three states a viewed mark draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mark {
-    Unchecked,
-    Mixed,
-    Checked,
-}
-
-impl Mark {
-    fn from_file(file: &ReviewFile) -> Self {
-        if file.sync == ViewedSync::Unknown {
-            return Self::Mixed;
-        }
-        if file.viewed {
-            Self::Checked
-        } else {
-            Self::Unchecked
-        }
-    }
-
-    fn from_tally(viewed: usize, total: usize) -> Self {
-        if total == 0 || viewed == 0 {
-            Self::Unchecked
-        } else if viewed == total {
-            Self::Checked
-        } else {
-            Self::Mixed
-        }
-    }
-}
-
+/// The box that says whether a file, or how much of a folder, was viewed, with
+/// what a press does in its tooltip. `None` while that isn't loaded.
 fn viewed_control<'a>(
-    mark: Mark,
-    label_when_unchecked: &'static str,
-    label_when_checked: &'static str,
+    path: &RepoPath,
+    viewed: Option<CheckState>,
+    tip: &'static str,
     chord: Option<&str>,
-    enabled: bool,
-    action: Action,
+    action: Option<Action>,
 ) -> Element<'a, Action> {
-    let (icon, label) = match mark {
-        Mark::Unchecked => (Icon::Checkbox, label_when_unchecked),
-        Mark::Mixed => (Icon::CheckboxMixed, label_when_unchecked),
-        Mark::Checked => (Icon::CheckboxChecked, label_when_checked),
-    };
-    let control = icon_button(icon, label)
-        .chord(chord.map(str::to_owned))
-        .on_press_maybe(enabled.then_some(action));
-    match mark {
-        Mark::Unchecked => control.into(),
-        Mark::Mixed | Mark::Checked => control
-            .tone(design::Tone::Themed(design::accent_color))
-            .into(),
-    }
+    let mark = field::checkbox(viewed.unwrap_or(CheckState::Mixed))
+        .name(format!("{} viewed", path.display()))
+        .on_press_maybe(action);
+    // The accent is for what someone marked.
+    let mark = if viewed.is_some() { mark } else { mark.quiet() };
+    mark.tip(crate::interaction::TipBody::from(tip).shortcut(chord.map(str::to_owned)))
 }
 
 /// A one-letter change status, as review tools conventionally show it.

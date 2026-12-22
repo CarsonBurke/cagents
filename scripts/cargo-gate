@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=79
+gate_version=83
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -139,6 +139,10 @@ Environment:
                          can use spare workspaces while disk allows.
                          Cargo jobs per build (default: its jobserver limit).
                          Free space below which it builds nothing (40 GiB).
+  CAGENTS_BUILD_REMOTE_WORKSPACES
+                         Checkouts whose build output that host keeps while
+                         its disk is not short (default 24), however few
+                         build at once
   CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB
                          Most incremental compilation state each slot there
                          keeps, its builds' latest first (default 20; a
