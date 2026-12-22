@@ -958,6 +958,59 @@ const GIT_FAILED: &str = "Git stopped unexpectedly";
 mod tests {
     use super::*;
 
+    /// Asking about selected rows opens a chat in their project with a draft
+    /// about them, and sends nothing.
+    #[test]
+    fn asking_an_agent_opens_a_draft_in_the_project_of_the_rows() {
+        use crate::app::{
+            CardRuntime,
+            sidebar::{ProjectKind, SidebarProject},
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        let item = ItemRef {
+            project: folder.path().to_owned(),
+            key: crate::work::ItemKey::Branch("fix/seam".into()),
+            pull_request: Some("https://github.com/me/app/pull/7".into()),
+            worktree: None,
+        };
+        let asked = vec![(item, ItemRecord::default())];
+        let before = app.workspace.order().count();
+
+        drop(app.open_asked(asked.clone()));
+        assert_eq!(app.workspace.order().count(), before);
+        assert!(app.status.is_some(), "its project was closed");
+
+        app.sidebar_model.projects.push(
+            SidebarProject::new(
+                crate::model::ProjectId::new(),
+                crate::model::RepositoryId::new(),
+                "app".into(),
+                folder.path().to_owned(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        );
+        drop(app.open_asked(asked));
+        let card = app.workspace.focused().unwrap();
+        let Some(CardRuntime::Chat(chat)) = app.cards.get(&card) else {
+            panic!("a chat");
+        };
+        assert!(chat.is_draft());
+        assert_eq!(chat.session.cwd, folder.path());
+        assert_eq!(
+            chat.composer.text().trim_end(),
+            "- https://github.com/me/app/pull/7"
+        );
+        assert!(
+            app.durable.chat_draft_comments.is_empty(),
+            "nothing is quoted"
+        );
+    }
+
     /// Work filed for review has a page to read, which its row opens and
     /// leaving gives the keyboard back to.
     #[test]

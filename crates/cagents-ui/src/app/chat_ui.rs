@@ -197,12 +197,12 @@ pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
 pub(in crate::app) use pending_admission::same_conversation;
 mod permissions;
 mod preparation;
-mod quoted_comments;
 mod prompt;
 mod prose;
 #[cfg(test)]
 mod prose_document_cost;
 mod pull_request_card;
+mod quoted_comments;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod reattach;
 pub(super) use closed_draft::closed_draft_source_matches;

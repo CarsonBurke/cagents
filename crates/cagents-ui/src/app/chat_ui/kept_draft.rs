@@ -1612,6 +1612,47 @@ mod tests {
         assert_eq!(restored.durable.chat_draft_deliveries[&card].anchor, "u-1");
     }
 
+    /// What an unsent draft quotes goes with it: through a restart, and into
+    /// the pane it is reopened in after it was closed.
+    #[test]
+    fn a_draft_keeps_the_comments_it_quotes() {
+        use crate::candidates::{items::GivenComment, quoted};
+        let directory = tempfile::tempdir().unwrap();
+        let quoted = vec![quoted::QuotedItem {
+            line: "- https://github.com/me/app/pull/7".into(),
+            comments: vec![quoted::QuotedComment {
+                comment: GivenComment {
+                    id: uuid::Uuid::from_u128(1),
+                    revision: 0,
+                },
+                text: "  Comment:\n  > Sort these".into(),
+            }],
+        }];
+        let text = "- https://github.com/me/app/pull/7\n  Comment:\n  > Sort these\n\n";
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.open_quoting_chat(directory.path().to_owned(), text, quoted.clone()));
+        let card = app.workspace.focused().unwrap();
+
+        let saved = app.persistent_workspace();
+        let mut app = restart_with_saved_draft(&saved, directory.path());
+        assert_eq!(app.durable.chat_draft_comments[&card], quoted);
+        assert_eq!(app.chat_ui.drafts[&card], saved.chat_drafts[&card]);
+
+        drop(app.update(Message::CloseCard(card)));
+        finish_close(&mut app, card);
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_draft_comments[&card], quoted, "closed, not lost");
+        app.recently_closed.clear();
+        drop(app.reopen_closed_pane(card));
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, card);
+        let saved = app.persistent_workspace();
+        assert_eq!(
+            saved.chat_draft_comments,
+            std::collections::HashMap::from([(reopened, quoted)])
+        );
+    }
+
     fn restart_with_saved_draft(saved: &WorkspaceState, directory: &Path) -> Cagents {
         use crate::persistence::{SnapshotBase, StateStore};
         let path = directory.join("window.sqlite3");
