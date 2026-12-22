@@ -108,7 +108,8 @@ SCENES = (
     "plan-card-scene.sh", "plan-reopen-scene.sh",
     "reasoning-row-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
-    "spawn-placement-scene.sh", "stranded-agent-scene.sh", "transcript-rhythm-scene.sh",
+    "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
+    "transcript-rhythm-scene.sh",
     "unnamed-agent-thread-scene.sh",
     "update-resume-scene.sh", "waiting-agent-scene.sh", "worked-fold-scene.sh",
 )
@@ -132,6 +133,8 @@ NOT_APPLICABLE = {
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
     "activity-timeline-scene/frames.py": "writes only the frames path the guarded scene gives it",
+    "streaming-chats-scene/frames.py": "writes only the frames path the guarded scene gives it",
+    "streaming-chats-scene/summary.py": "read-only log summarizer; no provider or app state",
     "worked-fold-scene/frames.py": "writes only the frames path the guarded scene gives it",
     "codex-transcript-benchmark.py": "creates JSONL assets in an explicit output directory",
     "check-claude-resume-history.py": "unittest harness creates invented fixture roots",
