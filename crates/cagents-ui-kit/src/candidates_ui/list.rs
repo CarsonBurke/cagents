@@ -906,7 +906,7 @@ impl<'a> View<'a> {
         } else {
             tooltip(
                 count(format!("{all}, {hidden} hidden")),
-                "Only the selected rows you can see are acted on",
+                "Only the selected rows in the list are acted on",
             )
         }];
         if !state.selection.covers(&state.shown) {

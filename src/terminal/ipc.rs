@@ -607,11 +607,13 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 319 appends `chat::Phase::Steer`, which marks a reader's message
 /// that reached a turn already at work rather than beginning one; see
 /// `READER_STEERS`.
-/// Version 320 appends `subject`, `summary` and `size` to `work::Item`, and
+/// Version 320 appended what version 321 does and a `record` to
+/// `work::Item`, which nothing ever filled. No release carried it.
+/// Version 321 appends `subject`, `summary` and `size` to `work::Item`, and
 /// `size`, `created_at` and `mergeable` to `work::PullRequest`, so a list of
 /// work can say what each card is and how much it changes; see
 /// `WORK_DESCRIPTIONS`.
-pub const PROTOCOL_VERSION: u16 = 320;
+pub const PROTOCOL_VERSION: u16 = 321;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its

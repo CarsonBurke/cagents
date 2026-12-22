@@ -1327,7 +1327,7 @@ impl State {
     }
 
     /// The selected work an action takes: what is listed, in the list's
-    /// order. Nobody acts on work they can't see is included.
+    /// order, and never what the filters hide.
     pub fn selected(&self) -> Vec<CardRef> {
         self.selected_rows()
             .into_iter()
