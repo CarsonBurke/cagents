@@ -10822,7 +10822,7 @@ fn answers_that_remember_different_things_never_read_the_same() {
     assert!(numbered[1].ends_with(" (2)"), "{numbered:?}");
     // A name that would break out of its line or turn it around is left to
     // the terms.
-    for word in ["push\nDeny", "push\u{202e}", "push\u{2028}"] {
+    for word in ["push\nDeny", "push\u{202e}", "push\u{2028}", "pu\u{200b}sh"] {
         assert_eq!(labels(&[command(&["git", word])]), ["Allow and remember"]);
     }
 }
