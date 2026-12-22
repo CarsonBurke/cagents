@@ -295,7 +295,7 @@ pub enum Effect {
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
-    /// Remember the pull request filter, which the Candidates view shares.
+    /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
 }
@@ -404,8 +404,7 @@ impl State {
         self.filter.fold();
     }
 
-    /// Whether the window offers candidates, which the view switches to and
-    /// says its filter is shared with.
+    /// Whether the window offers candidates, which the view switches to.
     pub fn offer_candidates(&mut self, offered: bool) {
         self.hides_candidates = !offered;
     }
@@ -875,12 +874,6 @@ impl<'a> View<'a> {
         .padding([space::XS, space::S])
         .on_press_maybe(self.gated(Action::PullRequestMenu(!open)));
         let content = (open && !self.modal_open).then(|| {
-            // The Candidates view shares the choice, while it is offered.
-            let note = if self.state.hides_candidates {
-                ""
-            } else {
-                "Candidates are filtered the same way"
-            };
             pointer_moves_focus(
                 widget::column::with_children(
                     PullRequestFilter::ALL
@@ -894,7 +887,7 @@ impl<'a> View<'a> {
                                 }
                                 .handle(),
                                 filter.label(),
-                                note,
+                                "",
                                 current == filter,
                                 Action::PullRequests(filter),
                             )

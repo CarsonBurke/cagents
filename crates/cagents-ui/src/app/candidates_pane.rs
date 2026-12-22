@@ -189,9 +189,10 @@ impl Cagents {
     /// Takes the window's projects and settings again, as the Worktrees view
     /// does, while a Work pane shows the candidates.
     pub(super) fn refresh_candidates_pane(&mut self) {
-        let filter = self.settings.work_pull_request_filter;
-        self.candidates_ui.set_pull_request_filter(filter);
-        self.worktrees_ui.set_pull_request_filter(filter);
+        self.candidates_ui
+            .set_pull_request_filter(self.settings.candidates_pull_request_filter);
+        self.worktrees_ui
+            .set_pull_request_filter(self.settings.work_pull_request_filter);
         if !(self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
             || !self.candidates_enabled()
         {
@@ -317,7 +318,7 @@ impl Cagents {
             }
             Effect::Show(card) => self.open_candidate(card),
             Effect::Work(action) => self.update_work_ui(*action),
-            Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
+            Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
             Effect::List(ticket, known) => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
                 move |client, authority| list(client, authority, known),
@@ -392,19 +393,15 @@ impl Cagents {
         }
     }
 
-    /// Remembers the pull request filter the Candidates and Worktrees views
-    /// share.
-    pub(super) fn save_pull_request_filter(
+    /// Remembers which work the view lists by its pull request.
+    fn save_candidates_filter(
         &mut self,
         filter: crate::settings::PullRequestFilter,
     ) -> Task<Message> {
-        self.candidates_ui.set_pull_request_filter(filter);
-        self.worktrees_ui.set_pull_request_filter(filter);
-        self.refresh_worktrees_pane();
-        if self.settings.work_pull_request_filter == filter {
+        if self.settings.candidates_pull_request_filter == filter {
             return Task::none();
         }
-        self.settings.work_pull_request_filter = filter;
+        self.settings.candidates_pull_request_filter = filter;
         self.save_settings_task(false)
     }
 
@@ -970,6 +967,39 @@ mod tests {
         assert_eq!(app.candidates_ui.page().map(|page| page.id()), Some(id));
         drop(app.update_candidates_ui(Action::Back));
         assert!(app.candidates_ui.page().is_none());
+    }
+
+    /// The list opens on pull requests. Another choice stays when the pane is
+    /// opened again, and is not the Worktrees view's.
+    #[test]
+    fn the_list_opens_on_pull_requests_and_keeps_another_choice() {
+        use crate::settings::PullRequestFilter;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        assert_eq!(
+            app.candidates_ui.pull_request_filter(),
+            PullRequestFilter::With
+        );
+        assert_eq!(
+            app.worktrees_ui.pull_request_filter(),
+            PullRequestFilter::Any
+        );
+
+        drop(app.update_candidates_ui(Action::PullRequests(PullRequestFilter::Without)));
+        app.refresh_candidates_pane();
+        assert_eq!(
+            app.candidates_ui.pull_request_filter(),
+            PullRequestFilter::Without
+        );
+        assert_eq!(
+            app.settings.candidates_pull_request_filter,
+            PullRequestFilter::Without
+        );
+        assert_eq!(
+            app.worktrees_ui.pull_request_filter(),
+            PullRequestFilter::Any
+        );
     }
 
     #[test]

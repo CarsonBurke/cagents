@@ -353,7 +353,7 @@ pub enum Effect {
     Show(CardRef),
     /// Hand the Work board what one of its parts here was asked to do.
     Work(Box<work_ui::Action>),
-    /// Remember the pull request filter, which the Worktrees view shares.
+    /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     /// Read the daemon's revision of the candidates and, unless it is the
     /// one given, every candidate, a page at a time, and the live sessions,
@@ -527,6 +527,10 @@ impl State {
         }
     }
 
+    pub fn pull_request_filter(&self) -> PullRequestFilter {
+        self.filter.pull_requests
+    }
+
     /// Whether Git reads run on this computer, where the candidates are.
     pub fn set_local(&mut self, local: bool) {
         self.local = local;
@@ -696,7 +700,6 @@ impl State {
                 Vec::new()
             }
             Action::ShowAll => {
-                // The Worktrees view shares this one.
                 let saved = (self.filter.pull_requests != PullRequestFilter::Any)
                     .then_some(Effect::SavePullRequestFilter(PullRequestFilter::Any));
                 self.filter = self.filter.typed();

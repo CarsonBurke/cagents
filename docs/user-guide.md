@@ -680,10 +680,13 @@ out first.
 ### Candidates
 
 The Work pane's fourth view is one list of the work there is to go through:
-your open pull requests, and every branch with commits of its own or
-uncommitted changes, in every open project. The **Candidates** button at the
-top right of the tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the
-command palette's **Open candidates** open the pane on it.
+your open pull requests, drafts too, and every branch with commits of its own
+or uncommitted changes, in every open project. It opens on the pull requests.
+The two buttons at the right above the list, each with a count, show branches
+that have none yet or pull requests; press the one that is on for both. Your
+choice is remembered. The **Candidates** button at the top right of the tab
+bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's **Open
+candidates** open the pane on it.
 
 Each row names the work as its card on the board does and says when it last
 changed. Beneath are the first sentence of its description, the lines it adds
@@ -703,8 +706,7 @@ view.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
-there. The buttons beneath it keep only what an agent is on, what has no pull
-request yet, or pull requests.
+there. **Working** keeps only what an agent is on.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on. A

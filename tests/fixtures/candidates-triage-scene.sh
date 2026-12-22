@@ -48,7 +48,7 @@ cmd_live() {
 
 cmd_open() {
     evidence drive key ctrl+shift+k >/dev/null
-    evidence drive wait 'Cache tile lookups by zoom level' --timeout 60 >/dev/null
+    evidence drive wait 'Serve vector tiles beside raster ones' --timeout 60 >/dev/null
     # The first scan reads every checkout and asks the forge.
     sleep 8
 }

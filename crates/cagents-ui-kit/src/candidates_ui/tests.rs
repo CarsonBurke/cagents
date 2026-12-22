@@ -407,8 +407,8 @@ fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
         assert_eq!(shown(&state).len(), 6, "{words}");
     }
 
-    // The keyboard goes on in the list, and the choice the Worktrees view
-    // shares is let go of there too.
+    // The keyboard goes on in the list, and the choice let go of is
+    // remembered.
     let mut state = viewing(two_projects(), Vec::new());
     state.update(with());
     state.update(Action::Query("third".into()));
@@ -838,7 +838,7 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
 }
 
 #[test]
-fn the_pull_request_filter_is_shared_and_remembered() {
+fn the_pull_request_filter_is_remembered() {
     let mut opened = branch("atlas", "b", "wip", 2);
     opened.pull_request = Some(pull_request(48, "Keep labels upright"));
     let board = board(&["atlas"], vec![branch("atlas", "a", "First", 1), opened]);
