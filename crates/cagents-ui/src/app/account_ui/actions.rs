@@ -4013,14 +4013,21 @@ impl Cagents {
         self.account_ui.new_work_account(provider, now_ms())
     }
 
-    /// Whether a new conversation of `provider` has another account the
-    /// daemon could route it to while its own is out. OMP keeps its own
-    /// logins.
-    pub(in crate::app) fn routes_new_chats(&self, provider: Provider) -> bool {
+    /// Whether a new conversation of `provider` launched as `recipe` has
+    /// another account the daemon could route it to while the one it shows is
+    /// out. OMP keeps its own logins.
+    pub(in crate::app) fn routes_new_chat(
+        &self,
+        provider: Provider,
+        recipe: &LaunchRecipe,
+    ) -> bool {
         provider != Provider::Omp
-            && self
-                .account_ui
-                .another_account(&self.account_ui.chosen_account(provider))
+            && self.account_ui.another_account(
+                &self
+                    .chat_account(provider, recipe)
+                    .and_then(|shown| self.known_account(&shown))
+                    .unwrap_or_else(|| self.account_ui.chosen_account(provider)),
+            )
     }
 
     /// Whether no account of `provider` was chosen for the project that
