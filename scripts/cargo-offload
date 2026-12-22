@@ -120,6 +120,10 @@ RUN_MARKER = "cargo-offload-run "
 PLACE_KEPT = 15 * 60
 CALLER_SILENCE = 180
 CALLER_SIGN = 30
+# How much earlier than it came, in seconds, a merge train's build counts as
+# being in line: it tests several finished pull requests at once. A build that
+# has waited longer than this is passed by none.
+TRAIN_LEAD = 60 * 60
 RUN_READY = b"cargo-offload-ready\n"
 # What `--hold` gives the command it runs: the build host, the slot it holds
 # there and the checkout it holds it for, and a lock it keeps while it does.
@@ -924,7 +928,7 @@ sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
-EXPIRED, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {PLACE_KEPT}, {CALLER_SILENCE}
+EXPIRED, TRAIN_LEAD, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {TRAIN_LEAD}, {PLACE_KEPT}, {CALLER_SILENCE}
 ''' + r'''
 import base64, contextlib, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
@@ -1235,12 +1239,14 @@ class Place:
 
     A file is complete once it appears, and its name is never used again, so
     who waits for a locked one waits for that very build. That is always an
-    earlier one: no two wait for each other."""
+    earlier one: no two wait for each other. One that gets in line `lead`
+    seconds before it came passes those that came within them, and only those."""
 
-    def __init__(self, base, checkout):
+    def __init__(self, base, checkout, lead=0):
         self.directory = os.path.join(base, "waiting")
         # Nothing can come back to the place of a build without a checkout.
         self.checkout = checkout and hashlib.sha256(checkout.encode()).hexdigest()[:24]
+        self.lead = lead
         self.since = self.path = self.file = None
         self.returned = False
 
@@ -1275,12 +1281,13 @@ class Place:
                         os.unlink(path)
                     elif self.checkout and os.path.basename(path).startswith(f"{self.checkout}-"):
                         left.append((since, path))
-            if self.since is None and left:
-                self.since, path = min(left)
-                self.returned = True
-                os.unlink(path)
             if self.since is None:
-                self.since = time.time_ns()
+                self.since = time.time_ns() - self.lead * 10**9
+                if left:
+                    since, path = min(left)
+                    self.since = min(self.since, since)
+                    self.returned = True
+                    os.unlink(path)
             self.file = self.write()
 
     def step_out(self):
@@ -2241,7 +2248,9 @@ if command == "lease":
     leases = []
     waiting_for = None
     # Whose place in line this is; empty for one that must not keep any.
-    place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "")
+    # A merge train's build goes ahead of those that came shortly before it.
+    train = sys.argv[14:15] == ["train"]
+    place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "", TRAIN_LEAD if train else 0)
     # How long it may have the slot, however its caller does.
     limit = float(sys.argv[13]) if len(sys.argv) > 13 else None
     proof_gate = threading.Lock()
@@ -2516,7 +2525,7 @@ if command == "lease":
                  "previous": previous, "key": key, "waited": round(own_waited or 0, 1),
                  "distance": near, "queue_ms": granted["queue_ms"],
                  "kind": kind, "warm_route": warm_route,
-                 "returned": place.returned})
+                 "returned": place.returned, "train": train})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
@@ -3272,6 +3281,8 @@ class Offload:
         self.marker = None
         # Where this checkout keeps its sources' digests; see sync_sources.
         self.git_directory = None
+        # The Git directory it shares with the repository's other checkouts.
+        self.common_directory = None
         # The checkout's sources' groups the lease is given; see source_tree.
         self.tree = None
 
@@ -3406,13 +3417,13 @@ class Offload:
                 raise ValueError("invalid Cargo directories")
         except (ValueError, KeyError, TypeError):
             raise Refusal(f"{cargo} metadata did not describe this workspace") from None
-        top, common, self.git_directory = lines
+        top, self.common_directory, self.git_directory = lines
         top = os.path.realpath(top)
         cwd = os.path.realpath(os.getcwd())
         if os.path.commonpath([top, workspace, cwd]) != top:
             raise Refusal("the workspace is outside its Git checkout, which is what "
                           f"{self.host} builds")
-        repository = Path(common).parent.name or Path(top).name
+        repository = Path(self.common_directory).parent.name or Path(top).name
         return top, workspace, cwd, metadata, f"~/.cache/cagents-offload/{repository}"
 
     def run(self):
@@ -3706,7 +3717,7 @@ class Offload:
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
                         self.compile_identity(directory), self.source_tree(top), self.place(top),
-                        self.command_timeout),
+                        self.command_timeout, "train" if self.in_train(top) else ""),
             timeout=None, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
@@ -3797,6 +3808,24 @@ class Offload:
         if self.environment.get("CAGENTS_BUILD_YIELD") == "1":
             return ""
         return f"{os.uname().nodename}:{top}"
+
+    def in_train(self, top):
+        """Whether scripts/merge-train runs this build. It tells by what the
+        train itself does, which holds this lock while it tests the union in
+        a worktree of its own, rather than by a setting any build could have."""
+        if self.common_directory is None:
+            return False
+        repository = Path(self.common_directory).parent
+        if os.path.realpath(repository / ".worktrees/merge-train") != top:
+            return False
+        try:
+            with open(Path(self.common_directory, "merge-train/lock")) as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            pass
+        return False
 
     @staticmethod
     def show_signs(lease):

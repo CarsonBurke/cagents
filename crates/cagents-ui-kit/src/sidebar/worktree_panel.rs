@@ -3331,9 +3331,7 @@ fn changes_footer<'a>(
     let amend = (source.head_oid.is_some() && source.operation.is_none()).then(|| {
         crate::ui_controls::field::checkbox(draft.amend)
             .label("Amend")
-            .size(14)
-            .text_size(design::TEXT_CAPTION)
-            .spacing(6)
+            .caption()
             .on_toggle_maybe((!modal_open && !source.busy()).then(|| {
                 let key = key.clone();
                 move |amend| SidebarAction::AmendChanged {
