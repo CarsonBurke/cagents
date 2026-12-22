@@ -138,6 +138,41 @@ fn a_prompt_whose_run_hung_is_tried_once_more() {
 }
 
 #[test]
+fn a_prompt_whose_run_an_update_stopped_is_not_held_against_it() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let mut ledger = Ledger::default();
+    ledger.observe(to_a([(session, prompt)]), none(), 0);
+    let turn = start(&mut ledger, A);
+    let (_, key, expected) = &turn.prompts[0];
+    ledger.end_turn(A);
+    assert!(ledger.give_back(key, expected));
+    assert_eq!(due_for(&ledger, A).len(), 1);
+    // A hang afterwards still gets its second try.
+    start(&mut ledger, A);
+    ledger.end_turn(A);
+    assert!(ledger.retry(key, expected));
+    // One answered meanwhile isn't given back.
+    start(&mut ledger, A);
+    ledger.observe(nothing(), none(), 1_000);
+    ledger.end_turn(A);
+    assert!(!ledger.give_back(key, expected));
+    assert_eq!(ledger.claim(key, expected, 1_000), Claim::Gone);
+}
+
+#[test]
+fn a_prompt_left_long_before_a_restart_stays_the_persons_while_it_waits() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let mut ledger = Ledger::default();
+    ledger.restore([((session, "r1".into()), prompt.clone(), 0)]);
+    let now = 3 * SETTLED_RETENTION_MS;
+    let kept = ledger.observe(to_a([(session, prompt)]), none(), now);
+    assert_eq!(kept.len(), 1, "kept fresh in the store again");
+    assert!(due_for(&ledger, A).is_empty());
+}
+
+#[test]
 fn a_prompt_left_for_the_person_stays_theirs_when_it_reappears() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");

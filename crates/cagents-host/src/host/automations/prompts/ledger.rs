@@ -218,6 +218,17 @@ impl Ledger {
         self.turns.remove(&owner)
     }
 
+    /// Gives a prompt of a turn an update stopped back to its automation,
+    /// which is no fault of the prompt's. False when it no longer waits on
+    /// that turn.
+    pub(super) fn give_back(&mut self, key: &Key, request: &chat::Request) -> bool {
+        if !self.is_current(key, request) {
+            return false;
+        }
+        self.prompts.get_mut(key).expect("current").reviewing = false;
+        true
+    }
+
     /// Gives a prompt of a turn that hung back to its automation for its next
     /// turn, once. False when it no longer waits on that turn, or was given
     /// back before.

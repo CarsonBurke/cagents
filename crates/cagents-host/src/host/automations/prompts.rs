@@ -7,8 +7,9 @@
 //! It never races the person: a prompt they answer first is gone when the
 //! actor checks. A prompt has no deadline; the run deciding it is watched
 //! instead, and one that stops making progress is ended and its prompts
-//! tried once more before they are left for the person. It adds no permission policy: its answer is one the prompt offers,
-//! as the person's would be.
+//! tried once more before they are left for the person. It adds no
+//! permission policy: its answer is one the prompt offers, as the person's
+//! would be.
 //!
 //! The runs are the automation's own, started through the broker like any
 //! other: they reuse its agent or start a new one as it says, show in its
@@ -59,7 +60,12 @@ const ANSWER_DELIVERY_MS: u64 = 5_000;
 const STALLED_AFTER: Duration = Duration::from_secs(6 * 60);
 /// How often a run is checked for progress.
 const PROGRESS_SAMPLE: Duration = Duration::from_secs(30);
+/// How old a settled prompt may be and still be taken in when the daemon
+/// starts. Longer than [`SETTLED_RETENTION_MS`], since nothing kept the ones
+/// still waiting fresh while the daemon was down.
+const RESTORED_RETENTION_MS: u64 = 30 * SETTLED_RETENTION_MS;
 const STALLED: &str = "The automation's run stopped responding";
+const LOST: &str = "The automation's run could not be read";
 const TAKEN_OVER: &str = "You took over the automation's session";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
@@ -267,7 +273,7 @@ impl Handle {
             agent_execution::registry(&host)?
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .settled_prompts(now, SETTLED_RETENTION_MS)
+                .settled_prompts(now, RESTORED_RETENTION_MS)
         });
         match restored {
             Ok((settled, complete)) => {
@@ -421,6 +427,9 @@ impl Handle {
         }
         let observed = work.ledger.observe(pending, withheld, now);
         keep_settled(&registry, &observed, now);
+        // A confirmed update holds new runs and ends those in flight; the
+        // prompts wait for it.
+        let held = agent_execution::mailbox::defers_for_update(host);
         let mut answers = Vec::new();
         for (owner, turn) in work.ledger.turns() {
             let Some(answerer) = answerers.iter().find(|answerer| answerer.id == owner) else {
@@ -432,21 +441,23 @@ impl Handle {
                 &mut work,
                 answerer,
                 &turn,
+                held,
                 now,
             ));
         }
         if !answers.is_empty() {
             return Ok(Tick::Deliver(registry, answers));
         }
-        let stalled = stalled(host, &registry, &mut work, &answerers);
-        if !stalled.is_empty() {
-            return Ok(Tick::End(registry, stalled));
+        if held {
+            // What an update stopped hasn't hung.
+            work.watches.clear();
+        } else {
+            let stalled = stalled(host, &registry, &mut work, &answerers);
+            if !stalled.is_empty() {
+                return Ok(Tick::End(registry, stalled));
+            }
         }
-        // A confirmed update holds new runs; the prompts wait for it.
-        if let Some(broker) = broker
-            .as_ref()
-            .filter(|_| !agent_execution::mailbox::defers_for_update(host))
-        {
+        if let Some(broker) = broker.as_ref().filter(|_| !held) {
             for (owner, due) in work.ledger.due() {
                 let Some(answerer) = answerers.iter().find(|answerer| answerer.id == owner) else {
                     continue;
@@ -494,6 +505,7 @@ impl Handle {
 
     /// Follows a turn's run: takes its answers once it ends, and stops it
     /// once nothing it decides can be answered any more.
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &self,
         registry: &agent_execution::SharedRegistry,
@@ -501,6 +513,7 @@ impl Handle {
         work: &mut Work,
         answerer: &Answerer,
         turn: &Turn,
+        held: bool,
         now: u64,
     ) -> Vec<PendingAnswer> {
         let owner = answerer.id;
@@ -527,6 +540,19 @@ impl Handle {
                 .ok()
         });
         match run {
+            Some(run) if held && run.state.is_terminal() && run.state != State::Succeeded => {
+                // The update stopped it, so its prompts go to the next run.
+                work.ledger.end_turn(owner);
+                let by = By::turn(owner, turn, firing.agent);
+                for (_, key, expected) in &turn.prompts {
+                    if !work.ledger.give_back(key, expected)
+                        && work.ledger.claim(key, expected, now) == Claim::Gone
+                    {
+                        record(registry, &superseded(key, expected, by, now));
+                    }
+                }
+                Vec::new()
+            }
             Some(run) if run.state.is_terminal() => {
                 work.ledger.end_turn(owner);
                 self.finish(registry, work, answerer, turn, &firing, &run, now)
@@ -837,8 +863,13 @@ impl Handle {
         now: u64,
     ) {
         for (_, key, expected) in &turn.prompts {
-            if work.ledger.claim(key, expected, now) == Claim::Gone {
-                record(registry, &superseded(key, expected, by, now));
+            match work.ledger.claim(key, expected, now) {
+                Claim::Current => {
+                    keep_settled(registry, &[(key.clone(), expected.clone())], now);
+                    record(registry, &failed(key, expected, LOST, by, now));
+                }
+                Claim::Settled => {}
+                Claim::Gone => record(registry, &superseded(key, expected, by, now)),
             }
         }
     }
@@ -859,21 +890,30 @@ impl Handle {
             agent,
         } = stalled;
         tracing::warn!(automation = %owner, %agent, "a run answering prompts stopped responding; ending it");
-        // One the person took over is theirs, whatever it is doing.
-        let taken_over = {
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            registry.automation_chat_detached(agent)? || registry.agent_is_interactive(agent)?
-        };
-        let close = || {
+        let end = || {
+            // One the person took over is theirs, whatever it is doing.
+            let taken_over = {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                registry.automation_chat_detached(agent)? || registry.agent_is_interactive(agent)?
+            };
+            if taken_over {
+                return Err(TAKEN_OVER.to_owned());
+            }
             agent_execution::close_owned(host, &Origin::Automation { id: owner }, agent, None)
                 .map(drop)
         };
-        let (closed, reason) = if taken_over {
-            (Err(TAKEN_OVER.to_owned()), TAKEN_OVER)
-        } else {
-            // One that failed partway, as on a busy store, is finished by
-            // the next.
-            (close().or_else(|_| close()), STALLED)
+        // One that failed partway, as on a busy store, is finished by the
+        // next.
+        let closed = end().or_else(|error| {
+            if error == TAKEN_OVER {
+                Err(error)
+            } else {
+                end()
+            }
+        });
+        let reason = match &closed {
+            Err(error) if error == TAKEN_OVER => TAKEN_OVER,
+            _ => STALLED,
         };
         let now = now()?;
         let mut work = self.work();
