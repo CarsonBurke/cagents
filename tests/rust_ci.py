@@ -242,16 +242,21 @@ class Verdicts(unittest.TestCase):
     def test_a_lane_that_was_not_judged_has_no_result(self):
         self.assertEqual(ci.verdict(SHA, "cli", self.out / "missing")["step"], "setup")
         killed = BROKEN + "  process didn't exit successfully: `clippy-driver` (signal: 9, SIGKILL: kill)\n"
-        linker = "error: linking with `cc` failed: signal: 9 (SIGKILL)\n"
+        driver = "error: linking with `cc` failed: signal: 9 (SIGKILL)\n"
+        linker = "  = note: collect2: fatal error: ld terminated with signal 9 [Killed]\n"
         disk = "error: failed to write target/debug/a.rlib: No space left on device (os error 28)\n"
         for steps, step in (((None, None), "setup"), ((None, None, "   Compiling cagents"), "build"), ((2, None), "build"),
-                            ((101, None, killed), "build"), ((101, None, linker), "build"), ((101, None, disk), "build"),
+                            ((101, None, killed), "build"), ((101, None, driver), "build"), ((101, None, linker), "build"),
+                            ((101, None, disk), "build"),
                             ((0, None), "tests"), ((0, 2, WARNED, CLOSING), "tests"), ((0, 1, WARNED), "tests")):
             with self.subTest(steps=steps):
                 self.assertEqual(self.judged(*steps), ("none", step))
 
     def test_a_lane_that_does_not_compile_names_the_errors(self):
         self.assertEqual(self.judged(101, None, BROKEN), ("failed", "build"))
+        for quoted in ("No space left on device", "signal: 9"):
+            for sign in "|~+-":
+                self.assertEqual(self.judged(101, None, BROKEN + f'7 {sign}     fail("{quoted}");\n'), ("failed", "build"))
         self.assertEqual(self.verdict(101, None, BROKEN)["diagnostics"],
                          [{"level": "error", "message": "mismatched types", "path": "src/a.rs", "line": 7}])
 
@@ -293,6 +298,8 @@ class Workflow(unittest.TestCase):
     def test_it_runs_for_pull_requests_and_dispatches_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
         self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["pull_request", "workflow_dispatch"])
+        # A filter would leave some heads without a run, which land-pr refuses.
+        self.assertRegex(triggers, r"(?m)^  pull_request:\n(?:  #.*\n)*  workflow_dispatch:\n")
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)
@@ -312,7 +319,7 @@ class Workflow(unittest.TestCase):
     def test_every_covered_lane_has_a_job(self):
         self.assertEqual(re.findall(r"^  (\w+):\n    name:", WORKFLOW, re.MULTILINE), ["lane"])
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n"
-                      f"        lane: [{', '.join(ci.LANES)}]\n    #", WORKFLOW)
+                      f"        lane: [{', '.join(ci.LANES)}]\n    steps:\n", WORKFLOW)
         self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
 
     def test_a_failed_step_fails_its_lane(self):
@@ -366,18 +373,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n", WORKFLOW)
         self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", WORKFLOW)
 
-    def test_a_lanes_jobs_share_five_places_and_only_queue_for_them(self):
-        group = WORKFLOW[WORKFLOW.index("    concurrency:\n      group: >-\n"):WORKFLOW.index("    steps:\n")]
-        self.assertTrue(group.endswith("      queue: max\n"), group)
-        self.assertNotIn("cancel-in-progress", group)
-        # A dispatched run, tried first, has a place of its own.
-        self.assertIn("        rust-${{ matrix.lane }}-${{\n"
-                      "        github.event_name == 'workflow_dispatch' && github.run_id ||\n"
-                      "        (endsWith(", group)
-        places = dict.fromkeys("0123456789", "e")
-        for digits, place in re.findall(r"\(((?:endsWith\(github\.run_number, '\d'\)(?: \|\| )?)+)\) && '(\w)'", group):
-            places.update(dict.fromkeys(re.findall(r"'(\d)'", digits), place))
-        self.assertEqual("".join(places.values()), "abcde" * 2)
+    def test_a_job_waits_only_for_a_runner(self):
+        # A group for the jobs would have them wait for one another first.
+        self.assertEqual(re.findall(r"^( *)concurrency:", WORKFLOW, re.MULTILINE), [""])
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
   sha, lane      the commit checked out, and the lane
   result         `passed`, `failed` or `none`. `none` means the lane was not
                  judged, as when setup failed, the job was cancelled, or the
-                 machine killed the compiler or ran out of disk: run it again,
-                 and blame no change
+                 machine killed the compiler or linker or filled its disk
+                 while building: run it again, and blame no change
   step           the step that decided it: null, `setup`, `build`, `tests`,
                  or `lint` when only warnings failed the lane
   diagnostics    [{level, message, path, line}] from the compiler
@@ -70,7 +70,9 @@ def git(root, *arguments):
 
 
 def changed_lanes(root):
-    """The covered lanes a pull request's merge result changes, against main."""
+    """The covered lanes a pull request's merge result changes, against main.
+    scripts/land-pr refuses a head one of these never ran on, so its
+    `lanes_needed` has to follow the same rule."""
     import script_loader
     land = script_loader.load_sibling(__file__, "land_pr", "land-pr", register=False)
     changed = git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD").split("\0")
@@ -148,8 +150,9 @@ CARGO_FAILED = 101
 # How cargo-lane ends when only the workspace's own warnings failed the lane.
 WARNED = re.compile(r"^cargo-lane: \d+ warnings? from the workspace's crates", re.MULTILINE)
 # Cargo reports these, the machine's failures, like code that does not compile:
-# a compiler or linker killed for its memory, and a full disk.
-EXHAUSTED = re.compile(r"signal: 9\b|No space left on device")
+# a compiler or linker killed for its memory, and a full disk. A line of source
+# the compiler quotes or suggests, after its number and a sign, may say the same.
+EXHAUSTED = re.compile(r"^(?!\s*\d*\s*[|~+-]).*(?:signal:? 9\b|No space left on device)", re.MULTILINE)
 
 
 def read(path):

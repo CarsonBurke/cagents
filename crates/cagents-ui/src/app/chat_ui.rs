@@ -50,7 +50,7 @@ pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace
 /// Why a Codex CLI running on its own in a terminal can't switch to chat, and
 /// what the person can do instead. The daemon gives the same reason when
 /// such a switch reaches it.
-pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex, close this tab, and open the conversation from Resume conversation.";
+pub(super) const CODEX_TERMINAL_KEEPS_CONVERSATION: &str = "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
 const WORKSPACE_HOLDS_START: &str =
@@ -4567,6 +4567,12 @@ pub(super) struct Runtime {
     window_held: bool,
     /// The reader left the live end before current layout or command admission.
     deferred_hold: bool,
+    /// Since when, as a [`warm::stamp`], the agent has been held up until the
+    /// person answers it. The conversation is then likely to be opened next,
+    /// so its connection holds the body while it is hidden, read once the
+    /// agent stopped, and the request shows as soon as it is opened. `None`
+    /// also for one [`warm::WAITING`] others have been waiting less long than.
+    awaits_answer: Option<u64>,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,

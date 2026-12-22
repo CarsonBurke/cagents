@@ -23,7 +23,9 @@ the squash message and the PR's description. CI is read through
 scripts/gh-pr-status, whose shared cache allows one GitHub read per PR every
 two minutes; the sentinel, through scripts/gh-test-sentinel, the same way. Once
 every check it lists has passed, the head's workflow runs are read too, since
-one that hasn't started a job lists no check.
+one that hasn't started a job lists no check. A PR is refused when merging it
+into main now would change what a Rust lane CI covers builds, and CI has not run
+that lane on its head, as when it was last pushed before CI covered it.
 
 Once it lands, the build host's side of this machine's native-evidence tasks
 for the PR is cleaned, as `scripts/native-evidence --remote HOST --task DIR
@@ -67,11 +69,17 @@ def script_module(name, file):
 
 older_clients = script_module("check_older_clients", "check-older-clients")
 sentinel = script_module("main_build_sentinel", "main-build-sentinel")
+pr_status = script_module("gh_pr_status", "gh-pr-status")
 # Each test lane's package and feature selection, as main's test sentinel runs it.
 SENTINEL_LANES = sentinel.TEST_LANES
 # The issues the sentinel keeps, opening and closing each as main breaks and recovers.
 SENTINEL_TITLES = {sentinel.TITLE, sentinel.TEST_TITLE, sentinel.WATCHER_TITLE}
 TEST_LANES = set(SENTINEL_LANES)
+# The workflow with one job, `Rust LANE`, for each lane its matrix covers. A
+# job whose lane has nothing to test passes with these steps skipped.
+RUST_WORKFLOW = ".github/workflows/rust.yml"
+RUST_LANES = re.compile(r"^        lane: \[(.+)\]$", re.MULTILINE)
+RUST_STEPS = {"Build and lint", "Test"}
 BASE = "main"
 REFRESH = 120  # gh-pr-status shares one read per PR in this interval.
 MINIMUM_WAIT = 15
@@ -968,9 +976,12 @@ def merged_tree(root, head):
     return result.stdout.split()[0], []
 
 
+def fetch_main(root):
+    git(root, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
+
+
 def check_merged_protocol(root, number, target):
-    git(root, "fetch", "--quiet", "--no-tags", "origin",
-        f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
+    fetch_main(root)
     tree, _ = merged_tree(root, target)
     if tree is None:
         return "conflict"
@@ -1091,17 +1102,38 @@ def read_status(root, repository, number):
     return report
 
 
-def assess_runs(repository, head):
+class Unread(Exception):
+    """GitHub did not answer a read; it may be asked again from `retry_at`."""
+
+    def __init__(self, detail, retry_at=0):
+        super().__init__(detail)
+        self.retry_at = retry_at
+
+
+def read_actions(repository, path, key):
+    """The list a read of GitHub Actions holds under KEY."""
+    path = f"repos/{repository}/actions/{path}"
+    try:
+        result = gh("api", "--include", path)
+        headers, body = pr_status.response(result.stdout.encode())
+        if result.returncode:
+            held = pr_status.cooldown(headers, body, int(time.time()))
+            raise Unread(result.stderr.strip(), max(held["secondary"], *held["primary"].values(), 0))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Unread(f"{path}: {error}") from error
+    if not isinstance(body.get(key), list):
+        raise Unread(f"{path} answered without its {key}: {body.get('message')}")
+    return body[key]
+
+
+def assess_runs(root, repository, number, branch, head):
     """`assess`'s verdict on HEAD's workflow runs, once its checks have passed.
 
     A run waiting for an older one to end, or for its first runner, has no
     check yet, so checks alone cannot tell it from a workflow that never ran.
     A later run of the same workflow on this head and branch supersedes an
     earlier one; another branch at this head has runs of its own."""
-    try:
-        runs = api(f"repos/{repository}/actions/runs?head_sha={head}&event=pull_request&per_page=100")["workflow_runs"]
-    except (Stop, ValueError, KeyError, subprocess.SubprocessError) as error:
-        return "wait", f"checks passed, but the workflow runs could not be read: {error}"
+    runs = read_actions(repository, f"runs?head_sha={head}&event=pull_request&per_page=100", "workflow_runs")
     latest = {}
     for run in sorted(runs, key=lambda run: run["run_number"]):
         latest[run["workflow_id"], run["head_branch"]] = run
@@ -1112,29 +1144,86 @@ def assess_runs(repository, head):
         return "failed", ", ".join(broken)
     if waiting:
         return "wait", f"waiting for {', '.join(waiting)}"
+    needed = lanes_needed(root, head)
+    if needed:
+        needed -= lanes_run(repository, [run for (_, at), run in latest.items() if at == branch])
+    if needed:
+        plural = "s" if len(needed) > 1 else ""
+        return "unrun", (f"CI has not run the {lane_list(sorted(needed))} lane{plural} this change needs. "
+                         f"Closing and reopening the pull request starts {'them' if plural else 'it'} at the same head; "
+                         "land again once the run is listed, a few seconds later: "
+                         f"gh pr close {number} -R {repository} && gh pr reopen {number} -R {repository}")
     return "green", "checks passed"
 
 
-def wait_for_ci(root, repository, number, head, since, deadline, superseded):
+def lanes_needed(root, head):
+    """The Rust lanes CI covers that HEAD's merge with the current main changes.
+
+    The workflow plans by the same rule on the merge it was given, so a head it
+    last saw before main moved, was retargeted or covered another lane may need
+    one it did not run; a new run plans on the merge judged here."""
+    fetch_main(root)  # It may have moved while CI ran.
+    tree, _ = merged_tree(root, head)
+    if tree is None:
+        return set()  # In conflict with main, which landing looks at next.
+    workflow = git(root, "show", f"{tree}:{RUST_WORKFLOW}", check=False)
+    if workflow.returncode:
+        return set()  # The merge has no such workflow to run them.
+    covered = RUST_LANES.findall(workflow.stdout)
+    if len(covered) != 1:
+        raise Stop(1, f"cannot tell from {RUST_WORKFLOW} which lanes CI covers")
+    main = f"refs/remotes/origin/{BASE}"
+    covered = {lane.strip() for lane in covered[0].split(",")}
+    if git(root, "diff", "--name-only", main, tree, "--", RUST_WORKFLOW).stdout:
+        return covered
+    return covered & touched_lanes(root, main, tree)
+
+
+def lanes_run(repository, runs):
+    """The lanes RUNS built and tested, rather than found nothing to do for."""
+    ran = set()
+    for run in runs:
+        if run["path"].partition("@")[0] != RUST_WORKFLOW:
+            continue
+        for job in read_actions(repository, f"runs/{run['id']}/jobs?per_page=100", "jobs"):
+            passed_steps = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
+            if passed_steps >= RUST_STEPS:
+                ran.add(job["name"].removeprefix("Rust "))
+    return ran
+
+
+def assess_head(root, repository, number, branch, head, since, superseded=()):
+    """What to do about HEAD now, why, and when to read GitHub again: no
+    sooner where it is `held`, by GitHub's own word."""
+    report = read_status(root, repository, number)
+    data = report.get("data") or {}
+    verdict, detail = assess(report, head, since, superseded)
+    # Read again when the shared cache can refresh, never sooner.
+    due = max(data.get("retry_at") or 0, (data.get("fetched_at") or time.time()) + REFRESH)
+    if verdict == "green":
+        try:
+            verdict, detail = assess_runs(root, repository, number, branch, head)
+        except Unread as error:
+            verdict, detail = "wait", f"checks passed, but the workflow runs could not be read: {error}"
+            if error.retry_at:
+                verdict, due = "held", max(due, error.retry_at)
+    return verdict, detail, due
+
+
+def wait_for_ci(root, repository, number, branch, head, since, deadline, superseded):
     last = None
     while True:
-        report = read_status(root, repository, number)
-        verdict, detail = assess(report, head, since, superseded)
-        if verdict == "green":
-            verdict, detail = assess_runs(repository, head)
+        verdict, detail, due = assess_head(root, repository, number, branch, head, since, superseded)
         if (verdict, detail) != last:
             say(f"#{number} at {head[:12]}: {detail}")
             last = (verdict, detail)
-        if verdict != "wait":
+        if verdict not in ("wait", "held"):
             return verdict, detail
-        data = report.get("data") or {}
         now = time.time()
-        if now >= deadline:
+        # A last look at the deadline is worth having, unless GitHub said to wait longer.
+        if now >= deadline or verdict == "held" and due > deadline:
             raise Stop(TIMED_OUT, f"CI on {head[:12]} did not finish in time ({detail}); run again to keep waiting")
-        # Read again when the shared cache can refresh, never sooner.
-        refresh = (data.get("fetched_at") or now) + REFRESH
-        due = max(data.get("retry_at") or 0, refresh, now + MINIMUM_WAIT)
-        sleep(min(due, deadline) - now + 1)
+        sleep(min(max(due, now + MINIMUM_WAIT), deadline) - now + 1)
 
 
 # ---- Landing ----------------------------------------------------------------
@@ -1241,7 +1330,7 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
         raise
 
 
-DRY_RUN_STATUS = {"failed": CI_FAILED, "moved": HEAD_MOVED, "closed": REFUSED, "conflict": CONFLICT}
+DRY_RUN_STATUS = {"failed": CI_FAILED, "moved": HEAD_MOVED, "closed": REFUSED, "unrun": REFUSED, "conflict": CONFLICT}
 
 
 def land(root, repository, number, update=False, dry_run=False, timeout=60, allow_restore=False,
@@ -1283,9 +1372,7 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                 else:
                     if check_merged_protocol(root, number, target) == "conflict":
                         continue
-                    verdict, detail = assess(read_status(root, repository, number), head, since)
-                    if verdict == "green":
-                        verdict, detail = assess_runs(repository, head)
+                    verdict, detail, _ = assess_head(root, repository, number, branch, head, since)
                     detail = f"CI on {head[:12]}: " + (f"moved to {detail[:12]}" if verdict == "moved" else detail)
                 say(f"dry run: {detail}; would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
@@ -1293,7 +1380,7 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                 if verdict in ("wait", "held") and expect_head is not None:
                     return TIMED_OUT
                 return DRY_RUN_STATUS.get(verdict, 0)
-            verdict, detail = wait_for_ci(root, repository, number, target, since, deadline, superseded)
+            verdict, detail = wait_for_ci(root, repository, number, branch, target, since, deadline, superseded)
             if verdict == "green":
                 if check_merged_protocol(root, number, target) == "conflict":
                     continue
@@ -1316,6 +1403,8 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                 raise Stop(CI_FAILED, f"CI failed on {target[:12]}: {detail}")
             if verdict == "moved":
                 raise Stop(HEAD_MOVED, f"#{number} moved to {detail[:12]} while waiting; review it and run again")
+            if verdict == "unrun":
+                raise Stop(REFUSED, f"#{number} at {target[:12]}: {detail}")
             if verdict == "closed":
                 raise Stop(REFUSED, f"#{number} is {detail}")
             # GitHub sees a conflict: main may have moved. Look again once it can have settled.

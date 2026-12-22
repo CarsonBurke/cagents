@@ -611,7 +611,10 @@ impl Cagents {
         runtime.error = None;
         runtime.warm = None;
         runtime.release_transcript_caches();
+        runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
         runtime.show(visible);
+        // It may have asked since it was attached.
+        runtime.follow_waiting(activity.state);
         runtime.refresh();
         let reconnected_requests = runtime.snapshot.requests.clone();
         let reconnected_hydrated = runtime.is_hydrated_live();

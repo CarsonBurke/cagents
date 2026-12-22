@@ -4207,19 +4207,27 @@ impl Cagents {
         provider: Provider,
         directory: &Path,
     ) -> Account {
-        let Some((_, _, repository)) = self.project_for_directory(directory) else {
-            return self.default_account(provider);
-        };
-        let preferred = self.account_ui.registry.project_default_account(
-            repository,
-            provider,
-            self.account_ui.homes.as_ref(),
-        );
+        match self.project_for_directory(directory) {
+            Some((_, _, repository)) => self.default_account_for_repository(provider, repository),
+            None => self.default_account(provider),
+        }
+    }
+
+    /// The account `provider` starts new work on in the project at
+    /// `repository`.
+    pub(in crate::app) fn default_account_for_repository(
+        &self,
+        provider: Provider,
+        repository: &Path,
+    ) -> Account {
+        let registry = &self.account_ui.registry;
+        let preferred =
+            registry.project_default_account(repository, provider, self.account_ui.homes.as_ref());
         let preferred = self
             .account_ui
             .account(&preferred.id())
             .map_or(preferred.clone(), |state| state.account.clone());
-        if self.automatic_accounts_for_directory(provider, directory) {
+        if registry.automatic(provider) && registry.project_choice(repository, provider).is_none() {
             self.automatic_account(&preferred).unwrap_or(preferred)
         } else {
             preferred

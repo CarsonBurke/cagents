@@ -1157,7 +1157,9 @@ impl Cagents {
                 beside
                     .and_then(|(source, _)| self.card_state(source))
                     .map_or(self.settings.default_column_fraction, |source| {
-                        if matches!(source.kind, CardKind::Chat(_)) {
+                        // A started conversation placed at a terminal is the
+                        // one it ran, and takes its place.
+                        if matches!(source.kind, CardKind::Chat(_)) || !session.is_unstarted() {
                             source.width_fraction
                         } else {
                             self.settings.default_column_fraction
@@ -1411,8 +1413,9 @@ impl Cagents {
         Task::batch([self.load_draft_details(target), moved])
     }
 
-    /// Keep the warm hidden chats within [`warm`]'s budget, releasing the
-    /// least recently hidden. Cheap unless a chat went warm since last time.
+    /// Keep the warm hidden chats, and those held until the person answers
+    /// them, within [`warm`]'s budget, releasing the oldest. Cheap unless
+    /// there is another since last time.
     pub(in crate::app) fn trim_warm_chats(&mut self) {
         if !warm::take_dirty() {
             return;
@@ -1433,6 +1436,19 @@ impl Cagents {
             .collect();
         for index in warm::over_budget(&warm) {
             runtimes[index].cool();
+        }
+        // One that just cooled may still be held for its answer.
+        let mut waiting: Vec<_> = self
+            .cards
+            .values_mut()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some((runtime.waiting_stamp()?, runtime)),
+                _ => None,
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+        for (_, runtime) in waiting.into_iter().skip(warm::WAITING) {
+            runtime.stop_waiting();
         }
     }
 
@@ -2788,9 +2804,10 @@ impl Cagents {
                     Ok(session) => session,
                     Err(reason) => return Some(Cow::Owned(reason)),
                 };
-                // A stopped Codex terminal reattaches the listener it owns or
-                // opens a new conversation beside it; neither needs a view of
-                // a served thread.
+                // A stopped Codex terminal reattaches the listener it owns,
+                // continues its conversation in a new chat or, where it names
+                // none, opens an empty one beside it; none of these needs a
+                // view of a served thread.
                 if session.launch.provider == Provider::Codex
                     && terminal.continuity.live_proof().is_some()
                     && !codex_cli_view(terminal, &session)
@@ -3673,8 +3690,11 @@ impl Cagents {
                             // Background restorations must not queue full bodies
                             // in Ready messages while the UI processes other panes.
                             // Ready rechecks actual visibility before rendering.
+                            // One waiting on the person keeps its body, as it
+                            // is likely to be opened next.
                             if !initially_visible {
-                                let _ = handle.set_visible(false);
+                                let awaits = handle.activity().waits_on_user();
+                                let _ = handle.set_interest(false, awaits);
                             }
                             Arc::new(handle)
                         })
