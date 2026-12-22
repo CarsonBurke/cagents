@@ -283,12 +283,88 @@ fn a_conversations_merged_work_shows_when_there_is_nothing_else() {
     state.update(Action::ShowRest { typing: true });
     assert_eq!(state.chat(), None);
 
+    // More of its work joins what the person is reading.
+    let mut state = from_chat(conversation(
+        vec![opened("something", merged(41, "Turn the map"))],
+        Vec::new(),
+    ));
+    let second = branch("atlas", "b", "Second", 2);
+    state.show_chat(
+        None,
+        Some(&Arc::new(conversation(
+            vec![opened("something", merged(41, "Turn the map"))],
+            vec![edited(&second, None)],
+        ))),
+    );
+    assert_eq!(shown(&state), ["Second", "1 merged", "Turn the map"]);
+
     let nothing = from_chat(conversation(Vec::new(), Vec::new()));
     assert!(
         accessible_nodes(&nothing)
             .iter()
             .any(|node| node.node().label() == Some("This chat has no work yet"))
     );
+}
+
+/// A row opens the pull request it is listed as, whatever became of that. A
+/// branch with commits made since one was closed is work of its own.
+#[test]
+fn a_closed_pull_request_opens_from_the_row_that_shows_it() {
+    let mut closed = branch("atlas", "a", "First", 1);
+    closed.pull_request = Some(work::PullRequest {
+        state: work::PullRequestState::Closed,
+        ..pull_request(12, "Turn the map")
+    });
+    let mut went_on = branch("atlas", "b", "Second", 2);
+    went_on.pull_request = Some(work::PullRequest {
+        contains_local_head: false,
+        ..closed.pull_request.clone().unwrap()
+    });
+    let did = conversation(
+        Vec::new(),
+        vec![edited(&closed, None), edited(&went_on, None)],
+    );
+    let mut state = viewing(
+        board(&["atlas"], vec![closed.clone(), went_on.clone()]),
+        Vec::new(),
+    );
+    state.show_only(Only::Conversation(session(9)));
+    state.show_chat(None, Some(&Arc::new(did)));
+    let effects = state.update(Action::Click(CardRef::of(&closed)));
+    assert!(
+        matches!(
+            &effects[..],
+            [
+                Effect::LeaveKeyboardOn(_),
+                Effect::OpenPullRequest { number: 12, .. }
+            ]
+        ),
+        "{effects:?}"
+    );
+    let went_on = CardRef::of(&went_on);
+    let effects = state.update(Action::Click(went_on.clone()));
+    assert!(
+        matches!(&effects[..], [Effect::LeaveKeyboardOn(_), Effect::Show(card)] if *card == went_on),
+        "{effects:?}"
+    );
+}
+
+/// A pull request GitHub hasn't been asked about is still one.
+#[test]
+fn a_pull_request_not_read_yet_is_no_branch_only_here() {
+    let state = from_chat(conversation(
+        vec![crate::work::ConversationPullRequest {
+            pull_request: None,
+            ..opened("something", pull_request(9, "Unread"))
+        }],
+        Vec::new(),
+    ));
+    let names: Vec<_> = accessible_nodes(&state)
+        .iter()
+        .filter(|node| node.node().role() == Role::ListBoxOption)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    assert_eq!(names, ["Open Pull request #9, pull request #9"]);
 }
 
 /// Opened for a project, the list lets go of a conversation's work and of the
@@ -718,7 +794,8 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     assert!(
         passing.starts_with(
             "Open Keep labels upright, open pull request #48, \
-             Labels stay upright while the map turns., 3 files, "
+             Labels stay upright while the map turns., Checks: 3 passed, \
+             3 files, 40 lines added, 2 lines removed, "
         ),
         "{passing}"
     );
@@ -729,13 +806,16 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         pull_request.checks.as_mut().unwrap().failed = 2;
     });
     let failing = name(&item);
-    assert!(failing.contains("#48, 2 checks fail, 3 files"), "{failing}");
+    assert!(
+        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
+        "{failing}"
+    );
     set(&mut item, |pull_request| {
         pull_request.mergeable = Some(false);
     });
     let conflicting = name(&item);
     assert!(
-        conflicting.contains("#48, Has merge conflicts, 3 files"),
+        conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
         "{conflicting}"
     );
     item.sessions = vec![work::Session {
@@ -746,7 +826,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     }];
     let asking = name(&item);
     assert!(
-        asking.contains("#48, Waiting for your answer, 3 files"),
+        asking.contains("#48, Waiting for your answer, Has merge conflicts, Checks: "),
         "{asking}"
     );
 
@@ -1064,11 +1144,15 @@ fn a_row_says_the_properties_that_are_on() {
     for extra in extras {
         assert!(!plain.contains(extra), "{plain}");
     }
+    // Which pull request it is, once, whether or not its number has a column.
+    assert_eq!(plain.matches("#48").count(), 1, "{plain}");
     for property in CandidateProperty::ALL {
         state.update(Action::Show(property, !property.default_shown()));
     }
     let other = name(&state);
     assert!(!other.contains("3 files"), "{other}");
+    assert!(!other.contains("lines added"), "{other}");
+    assert_eq!(other.matches("#48").count(), 1, "{other}");
     for extra in extras {
         assert!(other.contains(extra), "{other}");
     }
@@ -1384,9 +1468,10 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
 fn a_click_opens_and_ctrl_or_shift_clicks_select() {
     let mut state = inbox();
     state.set_modifiers(Modifiers::CTRL);
+    let effects = state.update(Action::Click(filed(2)));
     assert!(
-        state.update(Action::Click(filed(2))).is_empty(),
-        "a Ctrl-click never opens"
+        matches!(&effects[..], [Effect::LeaveKeyboardOn(row)] if *row == row_id(&filed(2))),
+        "a Ctrl-click never opens: {effects:?}"
     );
     state.set_modifiers(Modifiers::SHIFT);
     state.update(Action::Click(filed(4)));
@@ -1397,7 +1482,11 @@ fn a_click_opens_and_ctrl_or_shift_clicks_select() {
     state.set_modifiers(Modifiers::empty());
     let effects = state.update(Action::Click(filed(5)));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == filed(5)),
+        matches!(
+            &effects[..],
+            [Effect::LeaveKeyboardOn(row), Effect::Show(card)]
+                if *row == row_id(&filed(5)) && *card == filed(5)
+        ),
         "{effects:?}"
     );
     assert_eq!(
@@ -1501,7 +1590,11 @@ fn dragging_down_the_marks_selects_the_rows_passed() {
     state.update(Action::CheckTo(card("atlas", "b")));
     assert_eq!(picked(&state), ["First", "Second"]);
     assert_eq!(current(&state).as_deref(), Some("Second"));
-    state.update(Action::CheckEnd);
+    let effects = state.update(Action::CheckEnd);
+    assert!(
+        matches!(&effects[..], [Effect::LeaveKeyboardOn(row)] if *row == row_id(&card("atlas", "b"))),
+        "{effects:?}"
+    );
     state.update(Action::CheckTo(card("comet", "c")));
     assert_eq!(picked(&state), ["First", "Second"], "the drag was over");
 
@@ -1510,6 +1603,69 @@ fn dragging_down_the_marks_selects_the_rows_passed() {
     state.update(Action::Check(card("comet", "c")));
     state.update(Action::CheckTo(card("atlas", "b")));
     assert_eq!(picked(&state), ["First", "Second", "Third"]);
+}
+
+/// Shift with the arrows selects from the row it began on to the one it
+/// reaches, so going back lets rows go, but not those selected before.
+#[test]
+fn shift_and_the_arrows_select_up_to_the_row_reached() {
+    let (none, shift) = (Modifiers::empty(), Modifiers::SHIFT);
+    let mut state = viewing(two_projects(), Vec::new());
+    press(&mut state, "End", none);
+    press(&mut state, "Up", none);
+    press(&mut state, " ", none);
+    assert_eq!(picked(&state), ["Third"]);
+    press(&mut state, "Home", none);
+    press(&mut state, "Down", shift);
+    press(&mut state, "Down", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    press(&mut state, "Up", shift);
+    press(&mut state, "Up", shift);
+    assert_eq!(picked(&state), ["First", "Third"]);
+    // On to the line that folds the old rows away, and back.
+    press(&mut state, "End", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    press(&mut state, "Home", shift);
+    assert_eq!(picked(&state), ["First", "Third"]);
+
+    // Any other key settles it: the next begins where the keyboard is.
+    press(&mut state, "Down", shift);
+    press(&mut state, "Down", none);
+    press(&mut state, "Up", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    press(&mut state, "Down", shift);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+}
+
+/// Before the list is drawn, no key acts on rows nobody sees.
+#[test]
+fn keys_wait_for_the_list() {
+    let mut state = State::default();
+    state.show_board(Some(&Arc::new(two_projects())));
+    for key in ["Down", " ", "Enter"] {
+        assert!(state.key(&pressing(key, Modifiers::empty())).is_none());
+    }
+    assert!(state.key(&pressing("a", Modifiers::CTRL)).is_none());
+    assert!(state.update(Action::OpenCurrent).is_empty());
+    assert!(state.update(Action::Step(1)).is_empty());
+    read(&mut state, Ok(Vec::new()));
+    assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
+}
+
+/// Reading down the list with the wheel keeps the rows where they are, as
+/// anything else done there does.
+#[test]
+fn scrolling_holds_the_rows() {
+    let mut state = viewing(two_projects(), Vec::new());
+    let long_ago = Instant::now().checked_sub(SETTLED * 2);
+    state.touched = long_ago;
+    assert!(!state.holds(Instant::now()));
+    state.update(Action::Tick);
+    assert!(!state.holds(Instant::now()), "nobody did anything");
+    state.scrolled.set(true);
+    state.update(Action::Tick);
+    assert!(state.holds(Instant::now()));
+    assert!(!state.scrolled.get());
 }
 
 #[test]

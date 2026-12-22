@@ -25,16 +25,18 @@ use crate::{
     candidates::{Candidate, State as CandidateState},
     design::{self, space},
     interaction::{RichTip, tooltip},
-    settings::{CandidateGroup, CandidateProperty, CandidateSort, PullRequestFilter},
+    settings::{
+        CandidateGroup, CandidateProperty, CandidateSort, CandidatesDisplay, PullRequestFilter,
+    },
     sidebar::{AttentionState, WorktreePullRequestState},
     ui_controls::{
         self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
         MarkSweep, field, hover_reveal, icon_button,
-        listbox::{listbox, option_id, option_of},
+        listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
         segmented::{Segment, segmented_compact},
     },
-    work::{CheckState, Item, PullRequest, Review, WorkSession as _},
+    work::{CheckState, Item, PullRequest, PullRequestState, Review, Size, WorkSession as _},
     work_ui::{self, Layout, Toned, sized_glyph},
 };
 
@@ -171,6 +173,8 @@ impl<'a> View<'a> {
                 } => Some(Action::ClearFilter),
                 Event::KeyPressed {
                     key: Key::Named(Named::Backspace),
+                    // Held down to empty the field, it stops there.
+                    repeat: false,
                     ..
                 } if leaves_chat => Some(Action::ShowRest { typing: true }),
                 _ => None,
@@ -575,36 +579,47 @@ impl<'a> View<'a> {
             .map(|(index, _)| index)
             .collect();
         let count = state.lines.len() - headings.len();
+        // Tab stops on the line the keys act on, and it stays built.
+        let stop = state.current().map(|(line, _)| line);
         let sweep = MarkSweep::new();
         let marks = sweep.clone();
         let list = listbox(
             ui_controls::culled_column(state.keys.clone(), move |index| {
                 let place = index - headings.partition_point(|heading| *heading < index);
+                let option = Place {
+                    index: place,
+                    count,
+                    stop: stop == Some(index),
+                };
                 match state.lines[index] {
                     Line::Group(group) => view.heading(&state.listing.groups[group]),
-                    Line::Row(row) => view.row(&state.rows[row], place, count, &calendar, &marks),
-                    Line::Fold(fold) => view.fold(fold, place, count),
+                    Line::Row(row) => view.row(&state.rows[row], option, &calendar, &marks),
+                    Line::Fold(fold) => view.fold(fold, option),
                 }
             })
             .spacing(design::BORDER_WIDTH)
             .estimate(ROW_HEIGHT)
-            .keep_built(state.cursor_line().map(|line| state.keys[line])),
+            .keep_built(stop.map(|line| state.keys[line])),
             option_id(LIST_ID),
             "Candidates",
         );
         let list = mark_sweep(list, &sweep).on_end(Action::CheckEnd);
         // A row the keyboard moves to scrolls into view as it takes focus.
         crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
-            ui_controls::keep_in_place(
-                widget::scrollable(widget::container(list).padding(design::with_vertical_rail(
-                    Padding::from([0.0, space::S]).bottom(space::L),
-                )))
-                .id(widget::Id::new(LIST_ID))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill),
+            crate::interaction::track_scroll_y_changes_with_user_scroll(
+                ui_controls::keep_in_place(
+                    widget::scrollable(widget::container(list).padding(
+                        design::with_vertical_rail(Padding::from([0.0, space::S]).bottom(space::L)),
+                    ))
+                    .id(widget::Id::new(LIST_ID))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                ),
+                &state.scroll_y,
+                &state.scrolled,
             ),
             design::base,
         ))
@@ -760,7 +775,7 @@ impl<'a> View<'a> {
 
     /// How much work was merged, or nobody touched for long, listing it below
     /// or folding it away.
-    fn fold(&self, fold: Fold, place: usize, count: usize) -> Element<'a, Action> {
+    fn fold(&self, fold: Fold, place: Place) -> Element<'a, Action> {
         let unfolded = self.state.unfolds(fold);
         let number = self.state.listing.folded(fold).len();
         let (glyph, words) = match fold {
@@ -810,7 +825,7 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .height(OLD_HEIGHT)
         .on_press_maybe(self.gated(Action::Fold(fold, !unfolded)));
-        option_of(button, false, place, count)
+        place.option(button, false)
     }
 
     /// A row: its mark, what the work does and when it last changed, the
@@ -819,8 +834,7 @@ impl<'a> View<'a> {
     fn row(
         &self,
         row: &'a Row,
-        place: usize,
-        count: usize,
+        place: Place,
         calendar: &Calendar,
         sweep: &MarkSweep,
     ) -> Element<'a, Action> {
@@ -948,11 +962,9 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .height(ROW_HEIGHT)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
-        option_of(
+        place.option(
             owned(row.card.clone(), hover_reveal::region(button, &hover)),
             selected,
-            place,
-            count,
         )
     }
 
@@ -966,22 +978,23 @@ impl<'a> View<'a> {
     /// Everything a row says, looked up.
     fn entry(&self, row: &'a Row) -> Entry<'a> {
         let state = self.state;
-        let item = row
-            .item
-            .and_then(|item| state.board.as_ref()?.items.get(item));
+        let item = state.item(row);
         let filed = row.filed.and_then(|filed| state.candidates.get(filed));
         let pull_request = item
-            .and_then(|item| Some((item, item.pull_request.as_ref()?)))
-            // One closed says nothing of commits made since.
-            .filter(|(_, pull_request)| row.pull_request || pull_request.contains_local_head)
+            .and_then(|item| Some((item, row.stands_for(item)?)))
             .map(|(item, pull_request)| {
                 let (holds, evidence) = self.work.card_holds(&row.card, item);
-                Known::new(row, pull_request, holds, evidence)
+                Known::new(pull_request.number, Some(pull_request), holds, evidence)
             })
             .or_else(|| {
                 let listed = state.listed(row)?;
                 let holds = self.work.holds_since(listed.observed_at_unix_ms);
-                Some(Known::new(row, listed.pull_request.as_ref()?, holds, holds))
+                Some(Known::new(
+                    listed.number,
+                    listed.pull_request.as_ref(),
+                    holds,
+                    holds,
+                ))
             });
         Entry {
             row,
@@ -1159,11 +1172,7 @@ impl<'a> View<'a> {
             name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         match &entry.pull_request {
-            Some(known) => name.push(format!(
-                "{} #{}",
-                work_ui::pull_request_words_in_sentence(known.state, known.holds),
-                known.pull_request.number
-            )),
+            Some(known) => name.push(known.said()),
             None => name.push("local".to_owned()),
         }
         if row.worked_on
@@ -1177,16 +1186,20 @@ impl<'a> View<'a> {
             name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));
             name.extend((!words.text.is_empty()).then(|| words.text.to_string()));
         }
+        // What its status mark says, but for what the line about it does.
+        if state.display.shows(CandidateProperty::Checks) {
+            name.extend(
+                entry
+                    .said()
+                    .into_iter()
+                    .filter(|said| words.is_none_or(|words| words.text != *said)),
+            );
+        }
         if state.display.shows(CandidateProperty::Review) {
             let review = entry.standing_review();
             name.extend(review.map(|review| ui_controls::review_label(review).to_owned()));
         }
-        if state.display.shows(CandidateProperty::Number) {
-            name.extend(row.number.map(|number| format!("#{number}")));
-        }
-        if row.size.files > 0 && state.display.shows(CandidateProperty::Files) {
-            name.push(files(row.size.files));
-        }
+        name.extend(size_words(&row.size, &state.display));
         name.extend(
             started
                 .into_iter()
@@ -1273,8 +1286,10 @@ impl<'a> View<'a> {
 
 /// A pull request, and how far what GitHub last said of it still holds.
 struct Known<'a> {
-    pull_request: &'a PullRequest,
-    state: WorktreePullRequestState,
+    number: u64,
+    /// What GitHub said, once anyone has asked.
+    pull_request: Option<&'a PullRequest>,
+    state: Option<WorktreePullRequestState>,
     holds: Holds,
     /// Whether it is open, and its checks and whether it merges are known as
     /// of now.
@@ -1282,14 +1297,32 @@ struct Known<'a> {
 }
 
 impl<'a> Known<'a> {
-    fn new(row: &Row, pull_request: &'a PullRequest, holds: Holds, evidence: Holds) -> Self {
-        let state = WorktreePullRequestState::from_work(pull_request);
+    fn new(
+        number: u64,
+        pull_request: Option<&'a PullRequest>,
+        holds: Holds,
+        evidence: Holds,
+    ) -> Self {
+        let state = pull_request.map(WorktreePullRequestState::from_work);
+        let open =
+            pull_request.is_some_and(|pull_request| pull_request.state == PullRequestState::Open);
         Self {
+            number,
             pull_request,
             state,
             holds,
-            confirmed: row.pull_request && holds.shows(state) && evidence.shows(state),
+            confirmed: open
+                && state.is_some_and(|state| holds.shows(state) && evidence.shows(state)),
         }
+    }
+
+    /// Which it is and what state it is in, as a sentence has it.
+    fn said(&self) -> String {
+        let words = match self.state {
+            Some(state) => Cow::Owned(work_ui::pull_request_words_in_sentence(state, self.holds)),
+            None => Cow::Borrowed("pull request"),
+        };
+        format!("{words} #{}", self.number)
     }
 }
 
@@ -1322,7 +1355,7 @@ impl<'a> Entry<'a> {
     fn glyph(&self) -> Element<'a, Action> {
         match &self.pull_request {
             Some(known) => ui_controls::pull_request_state_glyph(
-                known.holds.shown(Some(known.state)),
+                known.state.and_then(|state| known.holds.shown(Some(state))),
                 design::LEADING_ICON_SIZE,
             ),
             None => branch_glyph(),
@@ -1358,7 +1391,7 @@ impl<'a> Entry<'a> {
         self.pull_request
             .as_ref()
             .filter(|known| known.confirmed)?
-            .pull_request
+            .pull_request?
             .checks
     }
 
@@ -1375,7 +1408,9 @@ impl<'a> Entry<'a> {
         if self
             .pull_request
             .as_ref()
-            .is_some_and(|known| known.confirmed && known.pull_request.mergeable == Some(false))
+            .filter(|known| known.confirmed)
+            .and_then(|known| known.pull_request)
+            .is_some_and(|pull_request| pull_request.mergeable == Some(false))
         {
             blocked.push("Has merge conflicts".to_owned());
         }
@@ -1396,21 +1431,39 @@ impl<'a> Entry<'a> {
         trouble
     }
 
+    fn checks_summary(&self) -> Option<ChecksSummary> {
+        self.checks().and_then(ChecksSummary::of_counts)
+    }
+
+    /// How many files have changes nobody committed.
+    fn uncommitted(&self) -> Option<u32> {
+        self.item
+            .and_then(|item| item.dirty.as_ref())
+            .map(|dirty| dirty.paths)
+            .filter(|paths| *paths > 0)
+    }
+
+    /// All its status mark stands for: what keeps the work from landing, how
+    /// its checks went, and changes nobody committed.
+    fn said(&self) -> Vec<String> {
+        let mut said = self.blocked();
+        said.extend(self.checks_summary().map(|checks| checks.name()));
+        said.extend(
+            self.uncommitted()
+                .map(|paths| ui_controls::uncommitted_label(u64::from(paths), "")),
+        );
+        said
+    }
+
     /// The one mark that most needs a look, saying all there is on hover:
     /// what keeps the work from landing, checks still running, changes nobody
     /// committed, or that its checks passed.
     fn status(&self) -> Element<'a, Action> {
-        let mut said = self.blocked();
-        let checks = self.checks().and_then(ChecksSummary::of_counts);
-        let uncommitted = self
-            .item
-            .and_then(|item| item.dirty.as_ref())
-            .map(|dirty| dirty.paths)
-            .filter(|paths| *paths > 0);
-        let look = if !said.is_empty() {
+        let look = if !self.blocked().is_empty() {
             Some((Icon::Warning, design::destructive_color as Toned))
         } else {
-            match (&checks, uncommitted) {
+            let uncommitted = self.uncommitted();
+            match (&self.checks_summary(), uncommitted) {
                 (Some(checks), Some(_))
                     if !matches!(checks.worst, CheckState::Failed | CheckState::Pending) =>
                 {
@@ -1421,12 +1474,10 @@ impl<'a> Entry<'a> {
             }
             .or(uncommitted.map(|_| (Icon::Changes, design::muted_icon_color as Toned)))
         };
-        said.extend(checks.map(|checks| checks.name()));
-        said.extend(uncommitted.map(|paths| ui_controls::uncommitted_label(u64::from(paths), "")));
         let slot = widget::container(match look {
             Some((icon, tone)) => tooltip(
                 sized_glyph(icon, tone, design::COMPACT_ICON_SIZE),
-                said.join("\n"),
+                self.said().join("\n"),
             ),
             None => widget::Space::new().into(),
         });
@@ -1453,6 +1504,42 @@ impl<'a> Entry<'a> {
         let at = ui_controls::recorded_ms(self.row.created_ms)?;
         Some(Moment::of("Started", at, calendar))
     }
+}
+
+/// Where a line is among those the keyboard stops on, and whether it is the
+/// one Tab reaches.
+#[derive(Clone, Copy)]
+struct Place {
+    index: usize,
+    count: usize,
+    stop: bool,
+}
+
+impl Place {
+    fn option<'a>(
+        self,
+        content: impl Into<Element<'a, Action>>,
+        selected: bool,
+    ) -> Element<'a, Action> {
+        walked_option_of(content, selected, self.stop, self.index, self.count)
+    }
+}
+
+/// How much there is to read, in words: what the columns' figures show.
+fn size_words(size: &Size, display: &CandidatesDisplay) -> Vec<String> {
+    let lines = |count: u64, how: &str| {
+        (count > 0 && display.shows(CandidateProperty::Lines)).then(|| match count {
+            1 => format!("1 line {how}"),
+            count => format!("{count} lines {how}"),
+        })
+    };
+    let changed =
+        (size.files > 0 && display.shows(CandidateProperty::Files)).then(|| files(size.files));
+    changed
+        .into_iter()
+        .chain(lines(size.additions, "added"))
+        .chain(lines(size.deletions, "removed"))
+        .collect()
 }
 
 /// When something happened to a row's work: as its column has it, as a

@@ -41,7 +41,8 @@ pub struct Row {
     /// Whether other work in its project goes by the same words, so that
     /// only its branch tells it apart.
     pub namesake: bool,
-    /// Whether it has an open pull request, rather than being only here.
+    /// Whether it has an open pull request, rather than being only here. One
+    /// only a conversation names counts until it is known to be merged.
     pub pull_request: bool,
     /// The number of its pull request, unless that closed and work went on
     /// since.
@@ -76,6 +77,14 @@ impl Row {
     /// rather than only a pull request to open.
     pub fn selectable(&self) -> bool {
         self.listed.is_none()
+    }
+
+    /// The pull request that `item`, its card, is listed as. One closed says
+    /// nothing of commits made since.
+    pub fn stands_for<'a>(&self, item: &'a Item) -> Option<&'a PullRequest> {
+        item.pull_request.as_ref().filter(|pull_request| {
+            self.pull_request || self.merged || pull_request.contains_local_head
+        })
     }
 }
 
@@ -284,7 +293,7 @@ fn of_listed(index: usize, listed: &ConversationPullRequest, project: Option<&Pa
         listed: Some(index),
         title,
         namesake: false,
-        pull_request: state == Some(PullRequestState::Open),
+        pull_request: state != Some(PullRequestState::Merged),
         number: Some(number),
         merged: state == Some(PullRequestState::Merged),
         old: false,
@@ -616,7 +625,7 @@ pub struct Listing {
 #[derive(Debug, Clone, Default)]
 pub struct Standing {
     recent: Vec<CardRef>,
-    folded: HashSet<CardRef>,
+    folded: HashMap<CardRef, usize>,
 }
 
 impl Listing {
@@ -650,7 +659,9 @@ impl Listing {
             if let Some(place) = places.get(&row.card) {
                 recent.push((index, *place));
             } else if row.merged || row.old {
-                if matches || standing.is_some_and(|standing| standing.folded.contains(&row.card)) {
+                if matches
+                    || standing.is_some_and(|standing| standing.folded.contains_key(&row.card))
+                {
                     if row.merged { &mut merged } else { &mut old }.push(index);
                 }
             } else if matches {
@@ -685,8 +696,15 @@ impl Listing {
                 .then_with(|| a_place.cmp(b_place))
                 .then_with(|| order(a, b))
         });
-        merged.sort_by(order);
-        old.sort_by(order);
+        for folded in [&mut merged, &mut old] {
+            let place = |index: &usize| {
+                standing
+                    .and_then(|standing| standing.folded.get(&rows[*index].card))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            };
+            folded.sort_by(|a, b| place(a).cmp(&place(b)).then_with(|| order(a, b)));
+        }
         let groups = recent
             .chunk_by(|(a, _), (b, _)| group(&rows[*a], &rows[*b]).is_eq())
             .map(|group| Group {
@@ -706,7 +724,13 @@ impl Listing {
         let card = |index: &usize| rows[*index].card.clone();
         Standing {
             recent: self.recent().map(|index| card(&index)).collect(),
-            folded: self.merged.iter().chain(&self.old).map(card).collect(),
+            folded: self
+                .merged
+                .iter()
+                .chain(&self.old)
+                .enumerate()
+                .map(|(place, index)| (card(index), place))
+                .collect(),
         }
     }
 
@@ -873,7 +897,7 @@ pub(super) mod tests {
         model::TerminalId,
         work::{
             Activity, ActivitySource, Comparison, ConversationWorktree, Dirty, Forge, Head,
-            Project, PullRequest, Relation, Session, TranscriptCoverage, Worktree,
+            Project, Relation, Session, TranscriptCoverage, Worktree,
         },
     };
 
@@ -1491,6 +1515,10 @@ pub(super) mod tests {
                 ),
                 opened("elsewhere", pull_request(7, "In another repository")),
                 ConversationPullRequest {
+                    pull_request: None,
+                    ..opened("something", pull_request(9, "Unread"))
+                },
+                ConversationPullRequest {
                     relation: Relation::Mentioned,
                     ..opened("something", pull_request(3, "Only named"))
                 },
@@ -1522,6 +1550,7 @@ pub(super) mod tests {
                 "In another repository",
                 "Keep labels upright",
                 "Only started",
+                "Pull request #9",
                 "Turn the map",
             ]
         );
@@ -1533,6 +1562,9 @@ pub(super) mod tests {
             Path::new("/atlas/.git"),
             "a merged pull request is listed with its project's others"
         );
+        // GitHub hasn't said what it is, but it is no branch only here.
+        let unread = named("Pull request #9");
+        assert!(unread.pull_request && !unread.merged);
         let elsewhere = named("In another repository");
         assert_eq!(elsewhere.card.project, Path::new("someone/elsewhere"));
         assert!(elsewhere.pull_request && !elsewhere.selectable());
@@ -1553,7 +1585,7 @@ pub(super) mod tests {
         assert!(listing.old.is_empty());
         assert_eq!(
             Counts::of(&rows, &Filter::default()).all,
-            4,
+            5,
             "merged work isn't among what is left to do"
         );
     }
