@@ -2962,7 +2962,8 @@ fn stake(choice: &chat::Choice) -> Stake {
     }
     if REFUSALS.iter().any(|word| mentions(choice, word)) {
         Stake::Refuse
-    } else if BREADTH.iter().any(|word| mentions(choice, word)) {
+    } else if chat::decides_with_terms(choice) || BREADTH.iter().any(|word| mentions(choice, word))
+    {
         Stake::Session
     } else {
         Stake::Once

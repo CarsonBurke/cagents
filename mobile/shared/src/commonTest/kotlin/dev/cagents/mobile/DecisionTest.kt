@@ -116,6 +116,22 @@ class DecisionTest {
     }
 
     @Test
+    fun aDecisionWithTermsThisVersionCannotReadIsNeverTheMainAnswer() {
+        val decision = Decision(
+            claudeBash.copy(
+                actions = listOf(
+                    choice("decision-0", "Accept for folder", "path: /srv"),
+                    choice("decision-1", "Allow once"),
+                    choice("decision-2", "Deny"),
+                ),
+            ),
+        )
+        assertEquals("decision-1", decision.primary?.id)
+        assertEquals(listOf("decision-0"), decision.alternatives.map { it.id })
+        assertEquals(listOf("decision-0"), decision.described.map { it.id })
+    }
+
+    @Test
     fun aCodexCommandIsReadAsCodexSendsItWhateverItHolds() {
         val decision = Decision(
             PendingRequest(
