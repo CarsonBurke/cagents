@@ -15,6 +15,10 @@ use crate::terminal_ipc::{
 
 use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
 
+/// Longer than the daemon spends asking the accounts' CLIs, so its answer
+/// about the ones that did list their models arrives.
+const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -49,6 +53,26 @@ impl ControlClient {
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Reads the models each of `accounts` can choose from now; see
+    /// [`crate::terminal_ipc::named::AccountModels`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn account_models(
+        &mut self,
+        accounts: Vec<crate::account::AccountId>,
+    ) -> Result<Option<crate::terminal_ipc::named::ListedModels>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::AccountModels { accounts },
+            Instant::now() + ACCOUNT_MODELS_TIMEOUT,
+        )?
+        .map(|listed| {
+            serde_json::from_str(&listed).map_err(|_| ControlError::UnexpectedMessage {
+                expected: "account models",
+                actual: "a list this version cannot read",
+            })
+        })
+        .transpose()
     }
 
     /// Removes the name an agent gave a pane or channel, as the person; see
@@ -558,6 +582,12 @@ mod tests {
                 })
                 .unwrap()
                 .is_none()
+        );
+        assert_eq!(
+            client
+                .account_models(vec!["codex/system".parse().unwrap()])
+                .unwrap(),
+            None
         );
         drop(client);
         peer.join().unwrap();

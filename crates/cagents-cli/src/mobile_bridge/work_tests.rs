@@ -1,13 +1,21 @@
 use super::*;
-use std::{os::unix::net::UnixStream, path::Path, sync::Arc, thread, time::Duration};
+use std::{
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use cagents::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, capabilities::Capabilities, read_frame,
-        write_frame,
+        ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
+        capabilities::Capabilities,
+        named::{AccountModels, Frame, ListedModels, NamedEnvelope, Operation as _},
+        read_frame, write_frame,
     },
     workspace_model::{CheckoutFixture, ModelChannel},
 };
@@ -79,6 +87,9 @@ struct Computer {
     settings: AppSettings,
     /// What the daemon's Accounts says.
     accounts: serde_json::Value,
+    /// What its accounts list when asked, and which were.
+    models: ListedModels,
+    models_asked: Arc<Mutex<Vec<AccountId>>>,
     start: Start,
     make_worktree: MakeWorktree,
     /// A channel creation the daemon keeps out of the model, as it does
@@ -124,6 +135,8 @@ impl Computer {
                 "registry": cagents::account::registry::Registry::default(),
                 "homes": null,
             }),
+            models: ListedModels::new(),
+            models_asked: Arc::default(),
             start: Start::Accept,
             make_worktree: MakeWorktree::Make,
             deleted: None,
@@ -178,6 +191,8 @@ impl Computer {
     fn daemon(&self, stream: UnixStream) -> thread::JoinHandle<Vec<ClientRequest>> {
         let mut model = self.model.clone();
         let accounts = self.accounts.clone();
+        let models = self.models.clone();
+        let models_asked = Arc::clone(&self.models_asked);
         let start = self.start;
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
@@ -201,7 +216,26 @@ impl Computer {
             );
             write_frame(&mut writer, &Capabilities::supported().with_frame(welcome)).unwrap();
             let mut asked = Vec::new();
-            while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut reader) {
+            while let Ok(Some(frame)) =
+                FrameCodec::new(MAX_FRAME_BYTES).read_decoding(&mut reader, Frame::decode)
+            {
+                let request: ClientEnvelope = match frame {
+                    Frame::Baseline(request) => request,
+                    Frame::Named(named) => {
+                        let AccountModels { accounts } = named.decode_payload().unwrap();
+                        models_asked.lock().unwrap().extend(accounts);
+                        let listed = NamedEnvelope::new(
+                            PROTOCOL_VERSION,
+                            named.request_id,
+                            proof(),
+                            AccountModels::CAPABILITY,
+                            serde_json::to_string(&models).unwrap(),
+                        )
+                        .unwrap();
+                        write_frame(&mut writer, &listed.wire()).unwrap();
+                        continue;
+                    }
+                };
                 asked.push(request.request.clone());
                 let message = match request.request {
                     ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
@@ -1195,6 +1229,49 @@ fn a_channel_repeated_after_its_worktree_went_is_still_made_but_not_elsewhere() 
     assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
 }
 
+/// Reading the providers' current models can take most of a minute, so it
+/// never keeps the phone from what the computer already knows, or waits for
+/// that.
+#[test]
+fn reading_current_models_and_known_ones_do_not_wait_for_each_other() {
+    use super::super::{Bridge, MAX_FRESH_READS, MAX_OPTIONS_READS, Outbox, Outgoing};
+    let computer = Computer::new();
+    let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
+    let main = computer.daemon(daemon_end);
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    let (outbox, lines) = Outbox::new();
+    let root = tempfile::tempdir().unwrap();
+    let mut bridge = Bridge::new(root.path().join("daemon"), ALL, control, outbox, None);
+    let refused_as_busy = |bridge: &mut Bridge, fresh: bool| {
+        let line = json!({
+            "type": "request",
+            "id": 9,
+            "op": "work.options",
+            "params": {"project": computer.project_id(), "fresh": fresh},
+        })
+        .to_string();
+        assert_eq!(bridge.handle(line.as_bytes()), None);
+        // Nothing listens at the socket, so one that isn't busy fails too.
+        let Outgoing::Line(api::ServerLine::Error { error, .. }) = lines
+            .outgoing
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+        else {
+            panic!("expected an error for the phone");
+        };
+        error.message.contains("The computer is still ")
+    };
+    let slow = vec![bridge.fresh_slots.clone(); MAX_FRESH_READS];
+    assert!(refused_as_busy(&mut bridge, true));
+    assert!(!refused_as_busy(&mut bridge, false));
+    drop(slow);
+    let _quick = vec![bridge.options_slots.clone(); MAX_OPTIONS_READS];
+    assert!(refused_as_busy(&mut bridge, false));
+    assert!(!refused_as_busy(&mut bridge, true));
+    drop(bridge);
+    assert!(main.join().unwrap().is_empty());
+}
+
 #[test]
 fn a_start_while_another_is_under_way_waits_its_turn() {
     use super::super::{Bridge, Outbox, Outgoing};
@@ -1366,6 +1443,50 @@ fn options_offer_the_models_of_the_account_a_start_runs_as() {
         panic!("options");
     };
     assert_eq!(options.providers[0].model.as_deref(), Some("opus"));
+}
+
+/// Asked for the current models, the computer reads those of every account the
+/// agent may run as, and offers what they list now. Asked again without, or by
+/// a daemon that can't read them, it offers what it last knew.
+#[test]
+fn fresh_options_read_the_accounts_models_first() {
+    let mut computer = Computer::new();
+    let home = tempfile::tempdir().unwrap();
+    computer.accounts = claude_accounts(
+        &cagents::account::registry::Registry::default(),
+        home.path(),
+        json!([{"id": "sonnet", "label": "Sonnet", "reasoning": []}]),
+    );
+    let system = |provider| cagents::account::Account::system(provider).id();
+    let claude = system(Provider::Claude);
+    let model = |computer: &Computer, params| {
+        let (done, _) = computer.ask("work.options", params);
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        options.providers[0].model.clone()
+    };
+    let project = computer.project_id();
+    let fresh = json!({"project": project, "fresh": true});
+    assert_eq!(model(&computer, fresh.clone()), None);
+    assert_eq!(
+        *computer.models_asked.lock().unwrap(),
+        [claude.clone(), system(Provider::Codex)]
+    );
+    computer.models = [(
+        claude,
+        serde_json::from_value(json!({
+            "models": [{"id": "opus", "label": "Opus", "reasoning": ["high"]}],
+            "observed_at": 2,
+            "probed": true,
+        }))
+        .unwrap(),
+    )]
+    .into();
+    assert_eq!(model(&computer, fresh).as_deref(), Some("opus"));
+    computer.models_asked.lock().unwrap().clear();
+    assert_eq!(model(&computer, json!({"project": project})), None);
+    assert!(computer.models_asked.lock().unwrap().is_empty());
 }
 
 #[test]

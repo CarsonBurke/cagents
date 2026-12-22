@@ -295,7 +295,7 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
-| `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
+| `work.options` | `project`, `worktree`, `fresh` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
@@ -888,6 +888,16 @@ picks the account as the agent starts, they are the modes every account it
 could pick allows. Ask for it each
 time the person starts something, since what is installed, turned off or
 allowed can change.
+
+The model and reasoning it preselects come from the models the computer last
+read from each account. With `fresh: true`, the computer first reads again those that
+are more than five minutes old or came from a provider CLI replaced since,
+which starts that CLI but sends it no message and asks nothing about usage.
+That can take from a second to most of a minute, so ask without `fresh`,
+show the answer, and ask again with it. Two such requests run at a time,
+apart from the others; one more is refused as `unavailable`. An account whose models can't be
+read then keeps those last read. A computer whose cagents predates `fresh`
+ignores it.
 
 `worktree.create` makes a worktree on a new `branch`, as the desktop's New
 worktree does, in the project's managed worktree folder (`.worktrees` in its

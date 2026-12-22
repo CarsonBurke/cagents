@@ -45,6 +45,27 @@ impl Operation for RoutingUsage {
     type Reply = String;
 }
 
+/// The models each of these accounts can choose from now, by its ID in the
+/// daemon's registry. The daemon answers from its cache while a list is
+/// current and otherwise asks the account's CLI for it, never about usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountModels {
+    pub accounts: Vec<crate::account::AccountId>,
+}
+
+/// What [`AccountModels`] found, without the accounts whose models could not
+/// be read in time.
+pub type ListedModels = std::collections::BTreeMap<
+    crate::account::AccountId,
+    crate::account::observations::CatalogObservation,
+>;
+
+impl Operation for AccountModels {
+    const CAPABILITY: Capability = Capability::DeviceAccountModels;
+    // `ListedModels` as JSON, whose optional fields postcard cannot leave out.
+    type Reply = String;
+}
+
 /// Chooses the account a native chat about to start runs on, by the capacity
 /// of each of the provider's accounts given everything the daemon hosts, and
 /// reserves it for `chat` until that conversation is hosted. Launches made
@@ -1036,6 +1057,44 @@ mod tests {
                 assert_eq!(decoded.decode_payload::<String>().unwrap(), outcome);
             }
         }
+    }
+
+    #[test]
+    fn account_models_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/device.accounts.models.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AccountModels::CAPABILITY;
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        let asked = AccountModels {
+            accounts: vec!["codex/system".parse().unwrap()],
+        };
+        let listed = serde_json::to_string(&ListedModels::default()).unwrap();
+        let request = NamedEnvelope::new(319, 46, proof.clone(), feature, &asked).unwrap();
+        assert_eq!(request.decode_payload::<AccountModels>().unwrap(), asked);
+        let response = NamedEnvelope::new(319, 46, proof, feature, &listed).unwrap();
+        assert_eq!(response.decode_payload::<String>().unwrap(), listed);
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]

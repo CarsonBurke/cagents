@@ -100,3 +100,4 @@
 {"direction":"client","message":{"id":67,"op":"terminal.history","params":{"session":"8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"},"type":"request"},"name":"terminal.history"}
 {"direction":"client","message":{"id":68,"op":"terminal.history","params":{"above":"412-80-8-9f86d081884c7d65","session":"8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"},"type":"request"},"name":"terminal.history above"}
 {"direction":"server","message":{"api":1,"conversation_details":true,"features":["conversation_details","terminal_history"],"host":"desktop","server_version":"0.2.20","type":"welcome"},"name":"welcome terminal history"}
+{"direction":"client","message":{"id":70,"op":"work.options","params":{"fresh":true,"project":"/home/person/shop/.git"},"type":"request"},"name":"work.options with the current models"}
