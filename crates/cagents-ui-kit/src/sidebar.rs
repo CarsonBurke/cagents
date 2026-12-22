@@ -4151,6 +4151,13 @@ pub enum SidebarAction {
 }
 
 impl SidebarAction {
+    /// Whether this reports something rather than asks for it, so that it is
+    /// taken whatever dialog or menu is open: the pointer's coming and going,
+    /// which must not leave a hold behind, and a message read for a draft.
+    pub fn is_report(&self) -> bool {
+        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+    }
+
     /// Whether this action answers one of the sidebar's own confirmation
     /// dialogs (discard or destructive Git confirmation).
     ///

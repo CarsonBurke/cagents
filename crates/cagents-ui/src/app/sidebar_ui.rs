@@ -327,16 +327,7 @@ impl Cagents {
         // `SidebarAction`s that arrive right here, so refusing
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
-        // The pointer's coming and going is reported whatever is open, so a
-        // hold does not outlast the dialog.
-        if self.modal_is_open()
-            && !action.answers_confirmation()
-            // Read for a draft, not pressed: it opens nothing.
-            && !matches!(
-                action,
-                SidebarAction::ListHover(_) | SidebarAction::AmendedMessageRead { .. }
-            )
-        {
+        if self.modal_is_open() && !action.answers_confirmation() && !action.is_report() {
             return ControlFlow::Break(Task::none());
         }
         // Nothing reaches the primary, or this computer's disk, for another
