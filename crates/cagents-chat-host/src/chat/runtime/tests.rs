@@ -1796,8 +1796,8 @@ fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
 }
 
 /// An older subagent of a fleet keeps only the start of its task. A code
-/// span that start ends within reads as its words, without the backtick
-/// nothing in it closes any more (#8816).
+/// span that start ends within stays one, rather than opening with a
+/// backtick nothing closes (#8816).
 #[test]
 fn the_start_of_a_trimmed_task_leaves_no_marker_open() {
     let events = (0..40)
@@ -1824,9 +1824,11 @@ fn the_start_of_a_trimmed_task_leaves_no_marker_open() {
     let mut state = Snapshot::default();
     project_events_for_test(&mut state, events);
     let (oldest, newest) = (&state.subagents[0], &state.subagents[39]);
-    assert!(oldest.items.is_empty() && oldest.description.len() <= 512);
-    assert!(oldest.description.starts_with("Run cargo test --quiet"));
-    assert!(!oldest.description.contains('`'), "{}", oldest.description);
+    assert!(oldest.items.is_empty());
+    // The 512 bytes kept of it, and the backtick that closes them.
+    assert_eq!(oldest.description.len(), 513);
+    assert!(oldest.description.starts_with("Run `cargo test --quiet"));
+    assert!(oldest.description.ends_with('`'), "{}", oldest.description);
     assert!(newest.description.starts_with("Run `cargo test"));
 }
 
