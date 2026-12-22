@@ -93,7 +93,7 @@ impl Binding {
             .document
             .devices
             .into_iter()
-            .find(|saved| saved.device == *profile)
+            .find(|saved| saved.connects_with(profile))
             .ok_or_else(|| {
                 io::Error::other(
                     "the profile changed while connecting. Reopen the device from its current profile.",
@@ -133,7 +133,7 @@ impl Binding {
                 .document
                 .devices
                 .iter_mut()
-                .find(|saved| saved.device == *profile)
+                .find(|saved| saved.connects_with(profile))
             else {
                 return Ok(());
             };
@@ -177,7 +177,7 @@ impl Binding {
             .document
             .devices
             .iter_mut()
-            .find(|saved| saved.device == *profile)
+            .find(|saved| saved.connects_with(profile))
             .ok_or_else(|| configuration_error(io::Error::other(
                 "the profile changed while connecting. Reopen the device from its current profile.",
             )))?;
@@ -1093,6 +1093,32 @@ pub(super) mod tests {
             Some(sidecar_id)
         );
         assert_eq!(sidecar_binding.expected(), Some(sidecar_id));
+    }
+
+    /// A profile can change carrier while SSH still connects to its old
+    /// `host`, which may be another computer than the carrier leads to.
+    #[test]
+    fn a_profile_that_changed_carrier_takes_no_identity_from_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let configuration = dir.path().join("devices.json");
+        let saved = profile("fw16");
+        super::super::save_to_path(&configuration, saved.clone()).unwrap();
+        let unbound = Binding::new(configuration.clone(), None);
+        let id = DeviceId(Uuid::new_v4());
+        let bound = Binding::new(configuration.clone(), Some(id));
+
+        let mut devices = read_devices(&configuration).unwrap();
+        devices[0].carrier =
+            Some(serde_json::value::RawValue::from_string(r#"{"kind":"link"}"#.into()).unwrap());
+        super::super::write_devices(&configuration, devices).unwrap();
+        let before = fs::read(&configuration).unwrap();
+
+        assert!(unbound.refresh_expected(&saved).is_err());
+        assert!(unbound.check(&saved, Some(id)).is_err());
+        assert_eq!(unbound.expected(), None);
+        bound.check(&saved, Some(id)).unwrap();
+        assert_eq!(fs::read(&configuration).unwrap(), before);
+        assert!(!dir.path().join("device-bindings.json").exists());
     }
 
     #[cfg(feature = "host")]

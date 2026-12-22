@@ -503,38 +503,21 @@ fn startup_recovery_and_exit_pending_keep_exact_close_available_until_foreign_ow
     }
     let (originals, mut pins) = foreign_originals(&root, NAME, 1);
     let original = &originals[0];
-    // Ordinary startup can adopt terminals with the shared model unavailable.
-    // Admit the real model and make authority restoration fail after adoption
-    // by storing an issuing capability from a different holder lineage.
-    let connection = rusqlite::Connection::open(registry_path()).unwrap();
-    let saved: String = connection
-        .query_row(
-            "SELECT source FROM agent_authorities WHERE session_id=?1",
-            [original.session.id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let mut unrelated: HostedSession = serde_json::from_str(&saved).unwrap();
-    let HostedSession::Terminal(TerminalSession {
-        continuity: TerminalContinuity::Live {
-            host_incarnation, ..
-        },
-        ..
-    }) = &mut unrelated
-    else {
-        panic!("the original terminal must have live issuing authority");
-    };
-    *host_incarnation = HostIncarnation::new("unrelated-authority");
-    let unrelated = serde_json::to_string(&unrelated).unwrap();
-    replace_authority_source(&connection, original.session.id, &saved, &unrelated);
     let paths = RuntimePaths::discover().unwrap();
     let (host, completed, running) = run_host();
+    let adopted = same_original(&host, original);
+    // Adopt the same original again with its publication refused, so what
+    // became of it is unknown and it is held.
+    carry_back_to_holder(&host, original.session.id, &adopted);
+    let fault = AuthoritySchemaFault::inject();
+    state::restore_orphaned_holders(&host).unwrap();
     let handle = same_original(&host, original);
     assert!(host.lock().unwrap().startup_blocks_shutdown());
-    let detail = host.lock().unwrap().startup_recovery().unwrap().to_owned();
     assert!(
-        detail.contains("The issuing capability belongs to another session lineage"),
-        "{detail}"
+        host.lock()
+            .unwrap()
+            .original_hold(original.session.id)
+            .is_some()
     );
     let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
         panic!("ordinary fixture must enter cleanup");
@@ -553,8 +536,6 @@ fn startup_recovery_and_exit_pending_keep_exact_close_available_until_foreign_ow
     let mut rpc = Rpc::connect(&paths.socket);
     inspect_and_refuse_mutation(&mut rpc, original, &root);
     stale_close_is_refused(&paths, original);
-    replace_authority_source(&connection, original.session.id, &unrelated, &saved);
-    let fault = AuthoritySchemaFault::inject();
     unknown_pin_close_retains_original(&mut rpc, &host, original, &handle);
     fault.restore(&host);
     assert!(
@@ -657,7 +638,12 @@ fn final_foreign_worker_completion_wakes_exit_after_other_recovery_owner_checked
     // All setup/adoption finishes BEFORE ordinary exit closes new admission.
     carry_back_to_holder(&host, originals[1].session.id, &before_recovery);
     let fault = AuthoritySchemaFault::inject();
-    assert!(state::restore_orphaned_holders(&host).is_err());
+    state::restore_orphaned_holders(&host).unwrap();
+    // One failed original is held alone. A restore that fails as a whole holds
+    // every original, so each one still running keeps the daemon.
+    host.lock()
+        .unwrap()
+        .retain_startup_recovery("fixture: the restore failed as a whole".into());
     let retained = same_original(&host, &originals[1]);
     assert!(host.lock().unwrap().startup_blocks_shutdown());
     let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
@@ -747,8 +733,13 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
     )
     .unwrap();
     host.lock().unwrap().test_fail_startup_commit = Some(original.session.id);
-    let failure = state::restore_orphaned_holders(&host).unwrap_err();
-    assert!(failure.contains("original ownership"));
+    state::restore_orphaned_holders(&host).unwrap();
+    assert!(
+        host.lock()
+            .unwrap()
+            .original_hold(original.session.id)
+            .is_some_and(|reason| reason.contains("startup is unconfirmed"))
+    );
     let retained = same_original(&host, original);
     assert!(!retained.same_worker(&first));
     assert!(retained.startup_unresolved());
@@ -987,4 +978,106 @@ fn repeated_orphan_adoption_preserves_provider_terminal_authority() {
     assert!(second_handle.worker_joined_for_test());
     prove_foreign_reaped(&mut pins[0].0);
     prove_foreign_reaped(&mut pins[0].1);
+}
+
+/// The failure of #8777: one terminal's agent could not be moved to the new
+/// daemon, and every conversation the update carried over was refused for as
+/// long as that daemon ran. The terminal is adopted either way.
+#[test]
+fn an_adopted_terminal_whose_agent_authority_is_refused_holds_nothing() {
+    const NAME: &str = "host::exit_drain_tests::startup_recovery_tests::an_adopted_terminal_whose_agent_authority_is_refused_holds_nothing";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    if let Ok(count) = std::env::var(ORIGIN) {
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
+        return;
+    }
+    let (originals, mut pins) = foreign_originals(&root, NAME, 2);
+    let original = &originals[0];
+    // Make authority restoration fail after adoption by storing an issuing
+    // capability from a different holder lineage.
+    let connection = rusqlite::Connection::open(registry_path()).unwrap();
+    let saved: String = connection
+        .query_row(
+            "SELECT source FROM agent_authorities WHERE session_id=?1",
+            [original.session.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut unrelated: HostedSession = serde_json::from_str(&saved).unwrap();
+    let HostedSession::Terminal(TerminalSession {
+        continuity: TerminalContinuity::Live {
+            host_incarnation, ..
+        },
+        ..
+    }) = &mut unrelated
+    else {
+        panic!("the original terminal must have live issuing authority");
+    };
+    *host_incarnation = HostIncarnation::new("unrelated-authority");
+    let unrelated = serde_json::to_string(&unrelated).unwrap();
+    replace_authority_source(&connection, original.session.id, &saved, &unrelated);
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completed, running) = run_host();
+    let handles = originals
+        .iter()
+        .map(|original| same_original(&host, original))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        host.startup_state(),
+        crate::terminal_ipc::StartupState::Ready
+    );
+    assert!(!host.lifecycle().holds_originals());
+    let stored: String = connection
+        .query_row(
+            "SELECT source FROM agent_authorities WHERE session_id=?1",
+            [original.session.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, unrelated, "an unproved authority is left as it was");
+    let mut rpc = Rpc::connect(&paths.socket);
+    for original in &originals {
+        let id = original.session.id;
+        assert!(matches!(
+            rpc.request(ClientRequest::Attach {
+                terminal_id: id,
+                after_generation: 0,
+                after_event_sequence: 0,
+            })
+            .unwrap(),
+            ServerResponse::Attached { terminal } if terminal.session.id == id
+        ));
+        rpc.request(ClientRequest::Input {
+            terminal_id: id,
+            bytes: b"typed".to_vec(),
+        })
+        .unwrap();
+        assert!(matches!(
+            rpc.request(ClientRequest::CloseTerminalChecked {
+                terminal_id: id,
+                allow_active: true,
+            })
+            .unwrap(),
+            ServerResponse::TerminalCloseChecked {
+                outcome: crate::terminal_ipc::TerminalCloseResult::Closed,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        rpc.request(ClientRequest::Shutdown).unwrap(),
+        ServerResponse::ShutdownAccepted
+    ));
+    assert!(completed.recv_timeout(EVENTUALLY).unwrap().is_ok());
+    running.join().unwrap();
+    for handle in &handles {
+        assert!(handle.worker_joined_for_test());
+    }
+    for pin in &mut pins {
+        prove_foreign_reaped(&mut pin.0);
+        prove_foreign_reaped(&mut pin.1);
+    }
+    prove_released(&paths);
 }

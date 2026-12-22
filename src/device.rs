@@ -78,11 +78,60 @@ struct Devices {
 #[derive(Debug)]
 struct SavedDevice {
     device: Device,
-    // The legacy fields still route the connection over SSH. Preserve any
-    // explicit carrier on disk without assigning one to new profiles.
+    /// How to reach the device, kept as written so that saving another
+    /// profile loses nothing a newer version added. SSH when absent.
     carrier: Option<Box<serde_json::value::RawValue>>,
     device_id: Option<DeviceId>,
     extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+}
+
+impl SavedDevice {
+    /// What the profile says it connects over, unless that is SSH. Anything
+    /// that doesn't plainly say SSH counts as something else.
+    fn other_carrier(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Carrier {
+            kind: String,
+        }
+        let carrier = self.carrier.as_ref()?;
+        match serde_json::from_str::<Carrier>(carrier.get()) {
+            Ok(Carrier { kind }) if kind == "ssh" => None,
+            Ok(Carrier { kind }) => Some(format!("{kind:?}")),
+            Err(_) => Some("an unreadable carrier".into()),
+        }
+    }
+
+    /// Whether this is still the profile `device` was connected with. One
+    /// that changed to another carrier isn't, even if it kept its `host`.
+    fn connects_with(&self, device: &Device) -> bool {
+        self.device == *device && self.other_carrier().is_none()
+    }
+
+    /// The profile to connect with. A profile for a carrier this version
+    /// doesn't know is refused, never dialled at its `host`: a newer version
+    /// can leave one there for older readers, and SSH may find another
+    /// computer at it.
+    fn into_connectable(self) -> io::Result<Device> {
+        match self.other_carrier() {
+            None => Ok(self.device),
+            Some(kind) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} connects over {kind}, which this version of cagents doesn't support. Update cagents on this computer, then connect again.",
+                    self.device.name
+                ),
+            )),
+        }
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        // Another carrier's profile is only listed and kept, so its name is
+        // all that has to make sense here.
+        match self.other_carrier() {
+            None => validate(&self.device),
+            Some(_) => validate_name(&self.device.name),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -144,13 +193,18 @@ impl<'de> Deserialize<'de> for Devices {
 impl Serialize for SavedDevice {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let len = 3
+        // Only a carrier other than SSH may leave its profile without a host.
+        let host = (!self.device.host.is_empty()).then_some(&self.device.host);
+        let len = 2
+            + usize::from(host.is_some())
             + usize::from(self.carrier.is_some())
             + usize::from(self.device_id.is_some())
             + self.extra.len();
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("name", &self.device.name)?;
-        map.serialize_entry("host", &self.device.host)?;
+        if let Some(host) = host {
+            map.serialize_entry("host", host)?;
+        }
         map.serialize_entry("executable", &self.device.executable)?;
         if let Some(carrier) = &self.carrier {
             map.serialize_entry("carrier", carrier)?;
@@ -253,18 +307,22 @@ impl<'de> Deserialize<'de> for SavedDevice {
                     }
                 }
                 let name = name.ok_or_else(|| serde::de::Error::missing_field("name"))?;
-                let host = host.ok_or_else(|| serde::de::Error::missing_field("host"))?;
                 let executable = executable.unwrap_or_else(default_executable);
-                Ok(SavedDevice {
+                let missing_host = host.is_none();
+                let saved = SavedDevice {
                     device: Device {
                         name,
-                        host,
+                        host: host.unwrap_or_default(),
                         executable,
                     },
                     carrier: carrier.flatten(),
                     device_id: device_id.flatten(),
                     extra,
-                })
+                };
+                if missing_host && saved.other_carrier().is_none() {
+                    return Err(serde::de::Error::missing_field("host"));
+                }
+                Ok(saved)
             }
         }
 
@@ -505,7 +563,8 @@ impl DeviceRegistry {
             && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
         let binding =
             identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
-        let endpoint = self.insert(ConnectionContext::with_binding(saved.device, Some(binding)));
+        let device = saved.into_connectable()?;
+        let endpoint = self.insert(ConnectionContext::with_binding(device, Some(binding)));
         crate::descriptor_limit::raise();
         Ok(endpoint)
     }
@@ -1191,8 +1250,13 @@ pub fn configuration_path() -> io::Result<PathBuf> {
         .map(|dirs| dirs.config_dir().join("devices.json"))
         .ok_or_else(|| io::Error::other("configuration directory unavailable"))
 }
+/// Every saved device, whether or not this version can connect to it.
 pub fn list() -> io::Result<Vec<Device>> {
     list_from_path(&configuration_path()?)
+}
+/// The saved device `name` to connect with, if there is one.
+pub fn saved(name: &str) -> io::Result<Option<Device>> {
+    saved_from_path(&configuration_path()?, name)
 }
 
 /// The names saved devices had when this process last read or wrote
@@ -1237,6 +1301,14 @@ fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
         .into_iter()
         .map(|saved| saved.device)
         .collect())
+}
+
+fn saved_from_path(path: &Path, name: &str) -> io::Result<Option<Device>> {
+    read_devices(path)?
+        .into_iter()
+        .find(|saved| saved.device.name == name)
+        .map(SavedDevice::into_connectable)
+        .transpose()
 }
 
 fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
@@ -1322,7 +1394,7 @@ fn read_configuration(path: &Path) -> io::Result<LoadedConfiguration> {
                 return Err(io::Error::other("configure at most 64 devices"));
             }
             for saved in &document.devices {
-                validate(&saved.device)?;
+                saved.validate()?;
             }
             let mut names = std::collections::HashSet::new();
             if document
@@ -1419,13 +1491,14 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
                 configuration.display()
             ))
         })?;
-    // Before the selection itself, so nothing that sees it still finds this
-    // process acting for the local computer.
-    crate::device_selection::select_remote();
     let mirrored = saved.device_id.is_some()
         && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
     let binding = identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
-    REGISTRY.select_primary(ConnectionContext::with_binding(saved.device, Some(binding)))?;
+    let device = saved.into_connectable()?;
+    // Before the selection itself, so nothing that sees it still finds this
+    // process acting for the local computer.
+    crate::device_selection::select_remote();
+    REGISTRY.select_primary(ConnectionContext::with_binding(device, Some(binding)))?;
     // Every daemon connection is now an SSH stream costing about ten
     // descriptors. At the customary soft limit, a window holding its cards
     // and chats ran out at about ninety, and the bridge then dropped each new
@@ -1650,6 +1723,10 @@ fn ssh_command_hint(host: &str, executable: &str, arguments: &str) -> String {
 /// [`session_ssh`].
 fn ssh(control: Option<&str>) -> Command {
     let mut command = plain_ssh();
+    share_master(&mut command, control);
+    command
+}
+fn share_master(command: &mut Command, control: Option<&str>) {
     if let Some(control) = control {
         command.args([
             "-o",
@@ -1660,7 +1737,6 @@ fn ssh(control: Option<&str>) -> Command {
             &format!("ControlPersist={MASTER_PERSIST_SECONDS}"),
         ]);
     }
-    command
 }
 /// A multiplexed session's SSH, by its `route`: through the master every
 /// cagents process of this user and instance shares for its destination
@@ -1677,6 +1753,7 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
         Route::Join(_) | Route::Alone => Command::new("ssh"),
     };
     ssh_options(&mut command);
+    compress_stream(&mut command);
     match route {
         Route::Lead(master) => command.args([
             "-o",
@@ -1717,8 +1794,16 @@ fn ssh_options(command: &mut Command) {
         "ServerAliveCountMax=3",
     ]);
 }
+/// Conversations and terminals are text, which shrinks several times over,
+/// and a chat opens only once its window has crossed. Only the connections
+/// that carry them ask for this: an update is compressed already.
+fn compress_stream(command: &mut Command) {
+    command.args(["-o", "Compression=yes"]);
+}
 fn bridge_command(transport: &Transport, control: Option<&str>) -> Command {
-    let mut command = ssh(control);
+    let mut command = plain_ssh();
+    compress_stream(&mut command);
+    share_master(&mut command, control);
     command.args(["--", &transport.device.host]);
     let arguments = if transport.no_start {
         "--no-start daemon bridge"
@@ -3083,7 +3168,7 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         .iter()
         .find(|saved| saved.device.name == device.name)
     {
-        return if existing.device == device {
+        return if existing.connects_with(&device) {
             sync_bindings_file(path, &config)
         } else {
             Err(io::Error::new(

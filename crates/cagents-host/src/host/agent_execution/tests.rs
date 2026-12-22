@@ -2177,6 +2177,56 @@ pub(in crate::host) fn settled(host: &SharedHost, run: RunId) -> Run {
     }
 }
 
+/// An agent's conversation keeps whether the agent's account was named, for
+/// when that account runs out. A project's own account is not kept with it:
+/// that choice is read anew each time, and an older version would take the
+/// conversation for one that may leave the project's account.
+#[test]
+fn an_agents_conversation_records_whether_its_account_was_named() {
+    if isolated("an_agents_conversation_records_whether_its_account_was_named").is_some() {
+        return;
+    }
+    use crate::account::routing::Hold;
+    let (host, request, _path) = fixture();
+    let Destination::New(spec) = &request.destination else {
+        unreachable!()
+    };
+    let system = Account::system(spec.provider);
+    let recorded = |key: &str, account| {
+        let started = submit(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::New(Spec {
+                    account,
+                    ..spec.clone()
+                }),
+                idempotency_key: key.into(),
+                ..request.clone()
+            },
+        )
+        .unwrap();
+        settled(&host, started.run.id);
+        let agent = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(started.agent.id)
+            .unwrap();
+        let Some(HostedSession::Chat(session)) = agent.session else {
+            panic!("the agent has a conversation")
+        };
+        Hold::recorded(&session.launch.recipe)
+    };
+    assert_eq!(recorded("anywhere", None), Some(Hold::Preferred));
+    assert_eq!(recorded("named", Some(system.id())), Some(Hold::Pinned));
+    Store::installation()
+        .unwrap()
+        .update(|registry| registry.set_project_default(&spec.target.repository, &system))
+        .unwrap();
+    assert_eq!(recorded("project", None), None);
+}
+
 /// Closing a conversation leaves running what its provider detached, such
 /// as a server a command started with `nohup`, unless nobody attends it: an
 /// automation's agent stops it, until a person takes part.

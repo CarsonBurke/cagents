@@ -338,10 +338,8 @@ fn links(reply: Reply) -> Vec<LinkStatus> {
 }
 
 fn saved(name: &str) -> Result<cagents::device::Device, AppError> {
-    cagents::device::list()
+    cagents::device::saved(name)
         .map_err(|error| AppError::new("device", error))?
-        .into_iter()
-        .find(|device| device.name == name)
         .ok_or_else(|| {
             AppError::new(
                 "device",

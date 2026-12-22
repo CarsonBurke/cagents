@@ -3951,7 +3951,7 @@ fn automatic_handoff(fail_publication: bool) {
     assert_eq!(pinned.code, ProtocolErrorCode::NotAdmitted);
     assert_eq!(
         pinned.message,
-        "This conversation has an explicitly pinned account"
+        "This conversation stays on the account chosen for it or its project"
     );
     assert!(!handle.is_completed());
     assert!(host.lock().unwrap().chat_spawning.is_empty());

@@ -63,8 +63,9 @@ def completed_cohort(rows):
             row["phases"].get("probe_fresh") is True for row in rows
             if isinstance(row.get("phases"), dict) and not str(row.get("kind")).startswith("hold")),
         "exact_foreign_routes_confirmed_fresh_by_probe": sum(
-            row.get("warm_route") is True and isinstance(row.get("phases"), dict)
-            and row["phases"].get("probe_fresh") is True for row in rows),
+            row["phases"].get("probe_fresh") is True for row in rows
+            if row.get("warm_route") is True and isinstance(row.get("phases"), dict)
+            and not str(row.get("kind")).startswith("hold")),
     }
 
 

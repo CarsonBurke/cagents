@@ -752,7 +752,7 @@ fn prepare_in(
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
     validate_open_target(host, &definition, &directory, &identity)?;
-    match agent_execution::selected_account(&definition.agent) {
+    match agent_execution::account_selection::lasting_account(&definition.agent) {
         Ok(account) => definition.agent.account = Some(account.id()),
         Err(error) if account_required => return Err(error),
         Err(_) => {}

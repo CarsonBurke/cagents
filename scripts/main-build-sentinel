@@ -182,7 +182,7 @@ PRUNER = Path(__file__).resolve().parent / "prune-build-dirs"
 BUILD_TRIM_BUDGET = 600
 # Whether that trim removes the compiled units no lane has used for days, or
 # only reports them to build-trim.log. See --units in prune-build-dirs.
-BUILD_TRIM_UNITS = "report"
+BUILD_TRIM_UNITS = "remove"
 # Diagnostic files outlive transient failures, with a daily sweep under the watcher lock.
 EVIDENCE_SWEEP_SECONDS = 24 * 60 * 60
 LOG_RETENTION_SECONDS = 30 * EVIDENCE_SWEEP_SECONDS
