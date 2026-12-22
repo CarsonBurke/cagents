@@ -824,23 +824,32 @@ mod tests {
         )));
         // No registry is installed: denial must precede even reading shared
         // automation definitions, rather than rely on a CLI-only restriction.
-        let error = process_under_control(
-            &host,
-            Authority::session("private-child-capability".into()),
+        for request in [
             Request::ResolveProposal {
                 id: Uuid::new_v4(),
                 revision: 1,
                 approved: true,
             },
-        )
-        .unwrap_err();
-        assert!(matches!(&error, Error::PermissionDenied(_)));
-        assert!(
-            error
-                .to_string()
-                .contains("does not grant automation management")
-        );
-        assert!(!error.to_string().contains("private-child-capability"));
+            Request::PromptDevices,
+            Request::SetPromptDevice {
+                device: "desktop".into(),
+                allowed: true,
+            },
+        ] {
+            let error = process_under_control(
+                &host,
+                Authority::session("private-child-capability".into()),
+                request,
+            )
+            .unwrap_err();
+            assert!(matches!(&error, Error::PermissionDenied(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains("does not grant automation management")
+            );
+            assert!(!error.to_string().contains("private-child-capability"));
+        }
     }
 
     #[test]

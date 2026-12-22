@@ -46,12 +46,10 @@ use std::{
 /// How long one exchange other than a watch may take.
 pub(in crate::host) const REQUEST: Duration = Duration::from_secs(20);
 /// The first pause before making a failed connection again, doubled after
-/// each failure in a row up to [`LAST_RETRY`].
+/// each failure in a row up to [`LAST_RETRY`], which is also how long a device
+/// whose daemon is too old is left alone: nothing says when it is updated.
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
-/// The pause before asking again a device whose daemon predates the relay;
-/// a session reaching the device, as after it is updated, asks at once.
-const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
 /// The most of a relayed sender's title kept.
 const TITLE_CHARS: usize = 256;
 /// The most of a relay failure reason kept for status reporting.
@@ -136,6 +134,21 @@ struct RelaysState {
     /// Set once the courier stops, after which no relay starts.
     stopped: bool,
     watchers: BTreeMap<String, Watcher>,
+}
+
+impl RelaysState {
+    /// Stops any watcher whose device isn't in `allowed`, and drops those that
+    /// ended. A stopped one ends by itself; waiting for it here could wait on
+    /// whoever changed the link.
+    fn stop_but(&mut self, allowed: &[String]) {
+        self.watchers.retain(|device, watcher| {
+            let kept = allowed.contains(device) && !watcher.thread.is_finished();
+            if !kept {
+                watcher.control.stop();
+            }
+            kept
+        });
+    }
 }
 
 struct Watcher {
@@ -322,16 +335,8 @@ impl Relays {
         if state.stopped {
             return;
         }
+        state.stop_but(allowed);
         let watchers = &mut state.watchers;
-        // A stopped watcher ends by itself; waiting for it here could wait
-        // on whoever changed the link.
-        watchers.retain(|device, watcher| {
-            let kept = allowed.contains(device) && !watcher.thread.is_finished();
-            if !kept {
-                watcher.control.stop();
-            }
-            kept
-        });
         for device in allowed {
             // A link saved again may now reach a device it could not. One
             // re-keyed ends its open connection there, as the device forgets
@@ -354,6 +359,12 @@ impl Relays {
                 }
             }
         }
+    }
+
+    /// Stops the relay of any device not in `allowed`, ending its open
+    /// connection before this returns.
+    pub(in crate::host) fn stop_but(&self, allowed: &[String]) {
+        self.state().stop_but(allowed);
     }
 
     /// Makes the connection to `device` again at once.
@@ -601,7 +612,7 @@ pub(in crate::host) fn keep(
             said = Some(reason.clone());
         }
         let (pause, next_state) = match failure {
-            Failure::Unsupported => (UNSUPPORTED_RETRY, RelayState::NeedsUpdate),
+            Failure::Unsupported => (LAST_RETRY, RelayState::NeedsUpdate),
             Failure::Failed(_) | Failure::Refused(_) => (
                 FIRST_RETRY
                     .saturating_mul(1 << failures.min(8))
@@ -611,7 +622,7 @@ pub(in crate::host) fn keep(
         };
         failures = failures.saturating_add(1);
         // Natural retry wakeups keep `BackingOff` / `NeedsUpdate` until `prove`
-        // succeeds, preserving error context and avoiding hourly flicker.
+        // succeeds, preserving error context and avoiding flicker.
         if !control.pause_in_state(pause, next_state) {
             return;
         }

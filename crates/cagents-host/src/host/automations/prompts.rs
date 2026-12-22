@@ -70,6 +70,7 @@ const STALLED: &str = "The automation's run stopped responding";
 const LOST: &str = "The automation's run could not be read";
 const TAKEN_OVER: &str = "You took over the automation's session";
 const NOT_ACCEPTING: &str = "The daemon stopped accepting work before it could answer";
+const UNHEARD: &str = "The device got the answer but never said whether it used it";
 
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
     if host.services().automations().is_none() {
@@ -116,7 +117,12 @@ pub(in crate::host) fn automations_changed(host: &SharedHost) {
 /// Tells it which linked devices' prompts it may answer has changed.
 pub(in crate::host) fn links_changed(host: &SharedHost) {
     if let Some(handle) = handle(host) {
-        handle.0.devices.links_changed();
+        let untold = handle.0.devices.links_changed();
+        if let Ok(registry) = agent_execution::registry(host) {
+            for untold in untold {
+                record(&registry, &untold.withdrawn());
+            }
+        }
         handle.wake();
     }
 }
@@ -298,6 +304,8 @@ struct PendingAnswer {
     /// The automation's edit it was decided under, and its name.
     revision: u64,
     name: String,
+    /// Whether a device was sent it before, and its reply was lost.
+    sent: bool,
 }
 
 /// Who decided, or would have decided, a prompt.
@@ -329,12 +337,21 @@ impl By {
 impl PendingAnswer {
     /// What became of it once its automation may no longer answer.
     fn withdrawn(&self) -> Decision {
-        withdrawn(
+        let withdrawn = withdrawn(
             &self.key,
             &self.expected,
             By::decided(&self.decision),
             self.decision.at_ms,
-        )
+        );
+        Decision {
+            reason: self.unheard().unwrap_or(withdrawn.reason),
+            ..withdrawn
+        }
+    }
+
+    /// Why it can't be said that it answered nothing, when that is so.
+    fn unheard(&self) -> Option<String> {
+        self.sent.then(|| UNHEARD.to_owned())
     }
 }
 
@@ -863,6 +880,7 @@ impl Handle {
                 decision,
                 revision: answerer.revision,
                 name: answerer.name.clone(),
+                sent: false,
             });
         }
         answers

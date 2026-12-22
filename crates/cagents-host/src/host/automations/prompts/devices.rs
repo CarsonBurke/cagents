@@ -21,12 +21,10 @@ use std::{
 
 use uuid::Uuid;
 
-use super::{
-    By, Handle, Key, PendingAnswer, agent_execution, chat, failed, record, stands, withdrawn,
-};
+use super::{By, Handle, Key, PendingAnswer, agent_execution, chat, failed, record, stands};
 use crate::{
     automations::prompts::{
-        Decision, PromptContext,
+        Decision, Outcome, PromptContext,
         remote::{Answer, Answered, Decider, Offer, Reply, Request, Waiting},
     },
     control::{ControlClient, ControlError},
@@ -35,6 +33,7 @@ use crate::{
         agent_execution::mailbox::devices::{Control, Failure, REQUEST, Relays, answered, keep},
         device_trust::{self as trust, Purpose},
     },
+    terminal_ipc::ProtocolErrorCode,
 };
 
 #[derive(Default)]
@@ -67,9 +66,18 @@ impl Devices {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Has the devices' links read again at the next look.
-    pub(super) fn links_changed(&self) {
+    /// Stops answering the prompts of any device a person no longer allows,
+    /// so nothing more reaches it once this returns, and has the links read
+    /// again at the next look. Returns the decisions it will never be told.
+    pub(super) fn links_changed(&self) -> Vec<PendingAnswer> {
         self.state().links_read = false;
+        let allowed = trust::allowed_devices(Purpose::Prompts).unwrap_or_else(|error| {
+            // One of them may just have been stopped.
+            tracing::warn!(%error, "cannot read this computer's device links; prompts on devices wait until it can");
+            Vec::new()
+        });
+        self.relays.stop_but(&allowed);
+        self.forget_but(&allowed)
     }
 
     /// How the connection to each device stands.
@@ -99,31 +107,48 @@ impl Devices {
         } else {
             trust::allowed_devices(Purpose::Prompts)
         };
-        let allowed = match allowed {
-            Ok(allowed) => allowed,
+        let untold = match allowed {
+            Ok(allowed) => {
+                let untold = self.only(&allowed);
+                let owner = owner.clone();
+                self.relays
+                    .follow(&allowed, "device-prompts", move |device, control| {
+                        watch(&owner, device, control);
+                    });
+                untold
+            }
+            // Those watched already stay so: each was allowed when the links
+            // last changed.
             Err(error) => {
-                tracing::warn!(%error, "cannot read this computer's device links, so prompts on devices wait for the person");
+                tracing::warn!(%error, "cannot read this computer's device links; trying again at the next look");
+                self.state().links_read = false;
                 Vec::new()
             }
         };
-        let untold = self.only(&allowed);
-        let owner = owner.clone();
-        self.relays
-            .follow(&allowed, "device-prompts", move |device, control| {
-                watch(&owner, device, control);
-            });
         if renamed {
             // The next watch says who decides now.
-            for device in &allowed {
+            let watched: Vec<String> = self.state().devices.keys().cloned().collect();
+            for device in &watched {
                 self.relays.renew(device);
             }
         }
         untold
     }
 
+    /// Keeps what waits on each device in `allowed`, and no other. Returns
+    /// what those were still to be told.
+    fn only(&self, allowed: &[String]) -> Vec<PendingAnswer> {
+        let untold = self.forget_but(allowed);
+        let mut state = self.state();
+        for device in allowed {
+            state.devices.entry(device.clone()).or_default();
+        }
+        untold
+    }
+
     /// Forgets every device not in `allowed`, returning what each was still
     /// to be told.
-    fn only(&self, allowed: &[String]) -> Vec<PendingAnswer> {
+    fn forget_but(&self, allowed: &[String]) -> Vec<PendingAnswer> {
         let mut state = self.state();
         let mut untold = Vec::new();
         state.devices.retain(|device, kept| {
@@ -133,9 +158,6 @@ impl Devices {
             }
             keeps
         });
-        for device in allowed {
-            state.devices.entry(device.clone()).or_default();
-        }
         untold
     }
 
@@ -252,6 +274,22 @@ impl Devices {
         self.state().devices.get(device)?.answers.first().cloned()
     }
 
+    /// Notes whether `device` may have applied the decision `id` without
+    /// saying so. False when it is no longer to be told it.
+    fn note_sent(&self, device: &str, id: Uuid, sent: bool) -> bool {
+        let mut state = self.state();
+        let answer = state.devices.get_mut(device).and_then(|kept| {
+            kept.answers
+                .iter_mut()
+                .find(|answer| answer.decision.id == id)
+        });
+        let Some(answer) = answer else {
+            return false;
+        };
+        answer.sent = sent;
+        true
+    }
+
     fn next_left(&self, device: &str) -> Option<Key> {
         self.state().devices.get(device)?.left.first().cloned()
     }
@@ -275,20 +313,31 @@ impl Devices {
             let told = if !stands(registry, &pending) {
                 None
             } else {
+                if !self.note_sent(device, decision.id, true) {
+                    continue;
+                }
                 match ask(client, Request::Answer(wire(&pending)), REQUEST) {
                     Ok(Reply::Answered(became)) => Some(Ok(became)),
                     Ok(_) => return Err(out_of_turn()),
-                    // One that can't be answered must not hold up the rest.
+                    // One that can't be answered must not hold up the rest. Any
+                    // other refusal, as by a stopping daemon, is of the
+                    // connection, and says nothing about the prompt.
                     Err(Failure::Refused(ControlError::Remote {
+                        code: ProtocolErrorCode::InvalidRequest | ProtocolErrorCode::Internal,
                         message,
                         retryable: false,
-                        ..
                     })) => Some(Err(message)),
-                    Err(failure) => return Err(failure),
+                    Err(failure) => {
+                        // Only a reply that never came leaves it in doubt.
+                        if !matches!(failure, Failure::Failed(_)) {
+                            self.note_sent(device, decision.id, pending.sent);
+                        }
+                        return Err(failure);
+                    }
                 }
             };
             let became = match told {
-                None => withdrawn(key, expected, by, decision.at_ms),
+                None => pending.withdrawn(),
                 Some(Err(error)) => failed(key, expected, &error, by, decision.at_ms),
                 Some(Ok(Answered {
                     outcome,
@@ -296,6 +345,14 @@ impl Devices {
                     reason,
                 })) => {
                     self.told(device, key);
+                    // A device that restarted since forgot what it applied, and
+                    // finds only that the prompt is gone.
+                    let (outcome, reason) = match pending.unheard() {
+                        Some(unheard) if outcome == Outcome::Superseded => {
+                            (Outcome::Failed, unheard)
+                        }
+                        _ => (outcome, reason),
+                    };
                     Decision {
                         outcome,
                         action,

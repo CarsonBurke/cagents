@@ -51,20 +51,25 @@ fn link(host: &SharedHost) {
         trust::sign_relay(DEVICE, &[0; 32], Purpose::Prompts).is_err(),
         "off until a person allows it"
     );
-    let allow = crate::automations::Request::SetPromptDevice {
-        device: DEVICE.into(),
-        allowed: true,
-    };
-    let crate::automations::Response::PromptDevices(devices) =
-        super::super::process(host, allow).unwrap()
-    else {
-        panic!("the devices")
-    };
-    assert!(devices[0].allowed);
+    allow(host, true);
     assert!(
         trust::sign_relay(DEVICE, &[0; 32], Purpose::Mail).is_err(),
         "agents stay denied"
     );
+}
+
+/// Lets the automations here answer the device's prompts, or stops them.
+fn allow(host: &SharedHost, allowed: bool) {
+    let request = crate::automations::Request::SetPromptDevice {
+        device: DEVICE.into(),
+        allowed,
+    };
+    let crate::automations::Response::PromptDevices(devices) =
+        super::super::process(host, request).unwrap()
+    else {
+        panic!("the devices")
+    };
+    assert_eq!(devices[0].allowed, allowed);
 }
 
 fn connect(host: &SharedHost, client: u64) -> ControlClient {
@@ -141,6 +146,7 @@ fn approval(devices: &Devices, key: &Key, revision: u64) -> PendingAnswer {
         expected: context.request,
         revision,
         name: "Permission reviewer".into(),
+        sent: false,
     }
 }
 
@@ -211,6 +217,22 @@ fn a_devices_prompt_is_decided_here_and_answered_there() {
     assert_eq!(decision.reason, "It only runs the tests");
     assert!(devices.waiting(|_, _| true).is_empty());
 
+    // Sent before to a device that restarted since, and so forgot whether it
+    // applied it.
+    let mut forgotten = answer;
+    forgotten.sent = true;
+    forgotten.decision.id = Uuid::new_v4();
+    assert!(devices.answer(forgotten.clone()).is_none());
+    if let Err(failure) = devices.tell(&local, DEVICE, &mut client) {
+        panic!("the device takes the decision: {failure}");
+    }
+    let unheard = decided()
+        .into_iter()
+        .find(|decision| decision.id == forgotten.decision.id)
+        .unwrap();
+    assert_eq!(unheard.outcome, Outcome::Failed);
+    assert_eq!(unheard.reason, super::super::UNHEARD);
+
     // One the automation was edited over isn't sent, and stays the person's
     // once the device is told so.
     submit.idempotency_key = "second".into();
@@ -243,6 +265,69 @@ fn a_devices_prompt_is_decided_here_and_answered_there() {
         panic!("the device is told: {failure}");
     }
     assert!(look(&mut client, &mut seen).is_empty());
+    assert_eq!(super::super::waiting(&device).len(), 1);
+}
+
+#[test]
+fn a_decision_waits_out_a_stopping_device_but_not_the_person_stopping_it() {
+    let name =
+        format!("{MODULE}::a_decision_waits_out_a_stopping_device_but_not_the_person_stopping_it");
+    if isolated(&name).is_some() {
+        return;
+    }
+    let (device, mut submit, path) = fixture();
+    submit.prompt = "ASK_PERMISSION to fix the parser".into();
+    ask(&device, submit.clone());
+    link(&device);
+    let local = here(path.parent().unwrap());
+    let revision = local.lock().unwrap().prompt_answerers().unwrap()[0].revision;
+    let devices = Devices::default();
+    devices.only(&[DEVICE.into()]);
+    let decide = |client: &mut ControlClient| {
+        assert!(matches!(
+            devices.look(DEVICE, client, &mut None, decider()),
+            Ok(true)
+        ));
+        let waiting = devices.waiting(|_, _| true);
+        let [(key, _)] = waiting.as_slice() else {
+            panic!("{waiting:?}")
+        };
+        assert!(devices.answer(approval(&devices, key, revision)).is_none());
+    };
+
+    let mut client = connect(&device, 81);
+    decide(&mut client);
+    device.lock().unwrap().set_shutting_down(true);
+    assert!(devices.tell(&local, DEVICE, &mut client).is_err());
+    let decisions = || {
+        local
+            .lock()
+            .unwrap()
+            .prompt_decisions(None, None, 10)
+            .unwrap()
+    };
+    assert!(decisions().is_empty(), "nothing came of it yet");
+    assert!(
+        !devices.next_answer(DEVICE).unwrap().sent,
+        "a refusal leaves no doubt that it wasn't used"
+    );
+    device.lock().unwrap().set_shutting_down(false);
+    let mut client = connect(&device, 82);
+    if let Err(failure) = devices.tell(&local, DEVICE, &mut client) {
+        panic!("the device takes the decision once it is back: {failure}");
+    }
+    assert_eq!(decisions()[0].outcome, Outcome::Approved);
+
+    submit.idempotency_key = "second".into();
+    ask(&device, submit);
+    decide(&mut client);
+    allow(&device, false);
+    let [untold] = <[PendingAnswer; 1]>::try_from(devices.links_changed())
+        .map_err(|untold| untold.len())
+        .unwrap();
+    assert_eq!(untold.withdrawn().outcome, Outcome::Withdrawn);
+    assert!(devices.tell(&local, DEVICE, &mut client).is_ok());
+    assert_eq!(decisions().len(), 1);
     assert_eq!(super::super::waiting(&device).len(), 1);
 }
 
