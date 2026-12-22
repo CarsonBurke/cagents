@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use super::own::Commit;
@@ -94,6 +95,9 @@ const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
 /// is all subject.
 const SUBJECT_CHARS: usize = 240;
 
+/// How long comparing one branch's trees may take. Others wait for it.
+const SIZE_WITHIN: Duration = Duration::from_secs(30);
+
 /// Parses [`COMMIT_FORMAT`] records.
 fn parse_commits(output: &[u8]) -> Result<Vec<(String, Commit)>, GitParseError> {
     nul_terminated_lines(output)
@@ -114,6 +118,7 @@ fn parse_commits(output: &[u8]) -> Result<Vec<(String, Commit)>, GitParseError> 
                         .collect(),
                     subject: String::from_utf8_lossy(subject)
                         .chars()
+                        .map(|character| if character == '\t' { ' ' } else { character })
                         .filter(|character| !character.is_control())
                         .take(SUBJECT_CHARS)
                         .collect(),
@@ -328,6 +333,7 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
                 ],
             )
             .local_objects()
+            .timeout(SIZE_WITHIN)
             .parse(cancellation, parse_numstat)?;
         Ok(records.iter().fold(Size::default(), |size, record| Size {
             additions: size.additions + record.added.unwrap_or(0),
@@ -620,7 +626,7 @@ mod tests {
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].0, A);
         assert_eq!(commits[0].1.parents, [B, B]);
-        assert_eq!(commits[0].1.subject, "Mergemain");
+        assert_eq!(commits[0].1.subject, "Merge main");
         assert_eq!(commits[0].1.summary, None);
         assert_eq!(commits[1].1.parents, <[String; 0]>::default());
         assert_eq!(commits[1].1.subject.chars().count(), SUBJECT_CHARS);
