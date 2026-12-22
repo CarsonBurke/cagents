@@ -1,13 +1,14 @@
 #!/usr/bin/python3
 """Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
 
-  scripts/rust-ci plan --event pull_request
-  scripts/rust-ci plan --event workflow_dispatch --lanes LANE,... --sha SHA
-        print the CI matrix. A pull request gets the lanes its merge result
-        changes something in, judged as scripts/land-pr judges them; one that
-        changes how these lanes run gets them all. A dispatch, which is how a
-        merge train tests a union, gets the lanes it names, and is refused
-        unless it runs on a merge-train/ branch at exactly SHA
+  scripts/rust-ci plan LANE --event pull_request
+  scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
+        print `true` when LANE has to run, else `false`. A pull request needs
+        the lanes its merge result changes something in, judged as
+        scripts/land-pr judges them; one that changes how these lanes run
+        needs them all. A dispatch, which is how a merge train tests a union,
+        needs the lanes it names, and is refused unless it runs on a
+        merge-train/ branch at exactly SHA
   scripts/rust-ci build LANE
   scripts/rust-ci test LANE
         what `mise run test:LANE` runs, in two steps and with this machine's
@@ -55,9 +56,6 @@ LANES = ("cli", "editor")
 # out .github, which no build reads.
 OWN_FILES = {".github/workflows/rust.yml"}
 TRAIN_REFS = "refs/heads/merge-train/"
-# Jobs of this workflow that may run at once, over every pull request. Hosted
-# runners are shared with releases, Pages and the script suites.
-POOL = 8
 # Tests bind sockets below this, so it is short; it is private and on disk.
 TEMPORARY = Path("/var/tmp/ct/t")
 
@@ -91,18 +89,13 @@ def dispatched_lanes(names, sha, environment):
     return lanes
 
 
-def plan(root, event, names, sha, environment):
+def needed(root, lane, event, names, sha, environment):
+    """Whether the event calls for LANE."""
     if event == "pull_request":
-        lanes = changed_lanes(root)
-    elif event == "workflow_dispatch":
-        lanes = dispatched_lanes(names, sha, environment)
-    else:
-        raise Refused(f"no plan for the event {event!r}")
-    # Each lane goes round the pool one run at a time, its lanes spread evenly
-    # apart, so a job seldom waits for a place while another is free.
-    first = int(environment.get("GITHUB_RUN_NUMBER", 0))
-    return [{"lane": lane, "place": (first + index * POOL // len(LANES)) % POOL}
-            for index, lane in enumerate(LANES) if lane in lanes]
+        return lane in changed_lanes(root)
+    if event == "workflow_dispatch":
+        return lane in dispatched_lanes(names, sha, environment)
+    raise Refused(f"no plan for the event {event!r}")
 
 
 def lane_command(root, lane, *options):
@@ -228,17 +221,18 @@ def summary(found):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    command = commands.add_parser("plan")
-    command.add_argument("--event", required=True)
-    command.add_argument("--lanes", default="")
-    command.add_argument("--sha", default="")
-    for name in ("build", "test", "verdict"):
+    for name in ("plan", "build", "test", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
+        if name == "plan":
+            command.add_argument("--event", required=True)
+            command.add_argument("--lanes", default="")
+            command.add_argument("--sha", default="")
     options = parser.parse_args(arguments)
     try:
         if options.command == "plan":
-            print(json.dumps(plan(ROOT, options.event, options.lanes, options.sha, os.environ)))
+            wanted = needed(ROOT, options.lane, options.event, options.lanes, options.sha, os.environ)
+            print("true" if wanted else "false")
             return 0
         out = Path(os.environ["RUST_CI_OUT"])
         out.mkdir(parents=True, exist_ok=True)

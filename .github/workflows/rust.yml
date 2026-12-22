@@ -32,14 +32,29 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 # Every job checks out the event's own commit: for a pull request, its merge
-# result. Nothing here has a secret, or writes a cache.
+# result. Nothing here has a secret, or writes a cache. Each lane is one job
+# that decides for itself whether it has to run, since a job to plan them and
+# another to sum them up would each wait for a runner of their own.
 jobs:
-  plan:
-    name: Rust plan
+  lane:
+    name: Rust ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [cli, editor]
+    # At most five jobs of a lane run at once over all pull requests, and the
+    # rest queue: releases, Pages and the script contracts share the runners.
+    # Consecutive runs take consecutive places, by their number's last digit.
+    concurrency:
+      group: >-
+        rust-${{ matrix.lane }}-${{
+        (endsWith(github.run_number, '0') || endsWith(github.run_number, '5')) && 'a' ||
+        (endsWith(github.run_number, '1') || endsWith(github.run_number, '6')) && 'b' ||
+        (endsWith(github.run_number, '2') || endsWith(github.run_number, '7')) && 'c' ||
+        (endsWith(github.run_number, '3') || endsWith(github.run_number, '8')) && 'd' || 'e' }}
+      queue: max
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -47,45 +62,24 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # The plan can skip a lane, so it is tested first, on every event.
-      - name: Test the planner
-        run: python3 -I -B tests/rust_ci.py
-
-      - name: Plan lanes
+      # When the lane has nothing to test, every later step is skipped and the
+      # job passes. A plan that fails, fails the job.
+      - name: Decide whether the lane has to run
         id: plan
         env:
           LANES: ${{ inputs.lanes }}
           SHA: ${{ inputs.sha }}
         run: |
-          matrix=$(python3 -I -B scripts/rust-ci plan --event "$GITHUB_EVENT_NAME" --lanes "$LANES" --sha "$SHA")
-          printf 'matrix=%s\n' "$matrix" | tee -a "$GITHUB_OUTPUT"
-
-  lane:
-    name: Rust ${{ matrix.lane }}
-    needs: plan
-    # GitHub refuses an empty matrix; with no lane selected the job is skipped.
-    if: needs.plan.outputs.matrix != '[]'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    # At most one job per place runs, over all pull requests, so these lanes
-    # never hold every runner the account may use.
-    concurrency:
-      group: rust-pool-${{ matrix.place }}
-      queue: max
-    steps:
-      - name: Check out the tested revision
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
+          needed=$(python3 -I -B scripts/rust-ci plan ${{ matrix.lane }} --event "$GITHUB_EVENT_NAME" --lanes "$LANES" --sha "$SHA")
+          printf 'commit=%s needed=%s\n' "$(git rev-parse HEAD)" "$needed"
+          printf 'needed=%s\n' "$needed" >> "$GITHUB_OUTPUT"
 
       - name: Choose where the logs go
+        if: steps.plan.outputs.needed == 'true'
         run: printf 'RUST_CI_OUT=%s\n' "$RUNNER_TEMP/rust-ci" >> "$GITHUB_ENV"
 
       - name: Install native build and test dependencies
+        if: steps.plan.outputs.needed == 'true'
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq install --yes --no-install-recommends \
@@ -93,11 +87,13 @@ jobs:
             libgbm-dev libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev xdg-utils
 
       - name: Install the pinned toolchain
+        if: steps.plan.outputs.needed == 'true'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
 
       # The tests start services under a user manager, and sandbox processes in
       # user namespaces, which Ubuntu otherwise refuses to unconfined programs.
       - name: Start a user session for the tests
+        if: steps.plan.outputs.needed == 'true'
         run: |
           sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
           sudo loginctl enable-linger "$USER"
@@ -109,21 +105,24 @@ jobs:
           printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
 
       - name: Download crates
+        if: steps.plan.outputs.needed == 'true'
         run: cargo fetch --locked
 
       - name: Build and lint
+        if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
 
       - name: Test
+        if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
 
       - name: Record the verdict
-        if: always()
+        if: always() && steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }}
 
       # Losing the logs is not a reason to fail a lane that passed.
       - name: Keep the verdict and logs
-        if: always()
+        if: always() && steps.plan.outputs.needed == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -132,29 +131,8 @@ jobs:
           retention-days: 3
 
       - name: Verify the source remains unchanged
+        if: steps.plan.outputs.needed == 'true'
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code
           git diff --cached --exit-code
-
-  result:
-    # One stable check that passes only when every planned lane passed, so a
-    # skipped or cancelled lane cannot read as success. The lanes may be
-    # skipped only because the plan selected none.
-    name: Rust lanes
-    if: always()
-    needs: [plan, lane]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - name: Require every planned lane
-        env:
-          PLAN: ${{ needs.plan.result }}
-          LANE: ${{ needs.lane.result }}
-          MATRIX: ${{ needs.plan.outputs.matrix }}
-        run: |
-          printf 'sha=%s plan=%s lanes=%s matrix=%s\n' "$GITHUB_SHA" "$PLAN" "$LANE" "$MATRIX"
-          # One test per line: errexit ignores a failure before the last
-          # command of an && list.
-          test "$PLAN" = success
-          test "$LANE" = success || { test "$LANE" = skipped && test "$MATRIX" = '[]'; }

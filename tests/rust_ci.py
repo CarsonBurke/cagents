@@ -46,18 +46,18 @@ class Planning(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
 
-    def planned(self, *changed, **environment):
-        """The lanes for a pull request changing CHANGED, planned from its merge result."""
+    def needed(self, event, lanes="", sha="", **environment):
+        return [lane for lane in ci.LANES if ci.needed(self.repo, lane, event, lanes, sha, environment)]
+
+    def lanes(self, *changed):
+        """The lanes a pull request changing CHANGED needs, judged from its merge result."""
         self.git("checkout", "-q", "-B", "change", "main")
         for path in changed:
             (self.repo / path).write_text("changed = 1\n" if path.endswith(".lock") else "// changed\n")
         self.commit("change")
         self.git("checkout", "-q", "-B", "merge", "main")
         self.git("merge", "-q", "--no-ff", "-m", "merge", "change")
-        return ci.plan(self.repo, "pull_request", "", "", environment)
-
-    def lanes(self, *changed):
-        return [entry["lane"] for entry in self.planned(*changed)]
+        return self.needed("pull_request")
 
     def test_a_pull_request_gets_the_lanes_its_change_reaches(self):
         self.assertEqual(self.lanes("crates/cagents-cli/src/lib.rs"), ["cli"])
@@ -73,19 +73,12 @@ class Planning(unittest.TestCase):
         self.assertEqual(self.lanes(".github/workflows/rust.yml"), list(ci.LANES))
         self.assertTrue(all((ROOT / path).is_file() for path in ci.OWN_FILES))
 
-    def test_consecutive_runs_share_the_pool_out(self):
-        for changed, runs in (("src/lib.rs", ci.POOL // len(ci.LANES)), ("crates/cagents-cli/src/lib.rs", ci.POOL)):
-            with self.subTest(changed=changed):
-                places = [entry["place"] for number in range(1, 1 + runs)
-                          for entry in self.planned(changed, GITHUB_RUN_NUMBER=str(number))]
-                self.assertEqual(sorted(places), list(range(ci.POOL)))
-
     def dispatch(self, lanes="cli,editor", sha=SHA, ref="refs/heads/merge-train/1", at=SHA):
-        return ci.plan(self.repo, "workflow_dispatch", lanes, sha, {"GITHUB_REF": ref, "GITHUB_SHA": at})
+        return self.needed("workflow_dispatch", lanes, sha, GITHUB_REF=ref, GITHUB_SHA=at)
 
     def test_a_dispatch_runs_the_named_lanes_at_the_named_commit_of_a_train(self):
-        self.assertEqual([entry["lane"] for entry in self.dispatch("editor, cli")], ["cli", "editor"])
-        self.assertEqual([entry["lane"] for entry in self.dispatch("cli")], ["cli"])
+        self.assertEqual(self.dispatch("editor, cli"), ["cli", "editor"])
+        self.assertEqual(self.dispatch("cli"), ["cli"])
         for refused in ({"lanes": "host"}, {"lanes": "cli,cef"}, {"lanes": ""}, {"sha": "b" * 40}, {"sha": ""},
                         {"sha": SHA[:12]}, {"ref": "refs/heads/main"}, {"ref": "refs/tags/merge-train/1"}):
             with self.subTest(**refused), self.assertRaises(ci.Refused):
@@ -94,7 +87,7 @@ class Planning(unittest.TestCase):
     def test_any_other_event_is_refused(self):
         for event in ("push", "pull_request_target"):
             with self.subTest(event=event), self.assertRaises(ci.Refused):
-                ci.plan(self.repo, event, "", "", {})
+                self.needed(event)
 
 
 class Running(unittest.TestCase):
@@ -262,9 +255,15 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(self.judged(0, 1, WARNED, "test result: ok. 3 passed; 0 failed\n"), ("failed", "lint"))
 
 
-def job(name):
-    """The text of one of the workflow's jobs."""
-    return re.search(rf"^  {name}:\n((?:(?:    .*)?\n)+)", WORKFLOW + "\n", re.MULTILINE)[1]
+def steps():
+    """The workflow's steps, by name: each one's text."""
+    return dict(re.findall(r"^      - name: (.+)\n((?:(?!      - name: ).*\n)*)", WORKFLOW, re.MULTILINE))
+
+
+def step_script(name):
+    """What GitHub runs for a step, with its lane expanded."""
+    lines = steps()[name].split("        run: |\n")[1].splitlines()
+    return "\n".join(line[10:] for line in lines if line.startswith(" " * 10)).replace("${{ matrix.lane }}", "cli")
 
 
 class Workflow(unittest.TestCase):
@@ -283,58 +282,72 @@ class Workflow(unittest.TestCase):
         self.assertIsNone(re.search(r"^\s*ref:", WORKFLOW, re.MULTILINE))
 
     def test_no_run_step_expands_what_a_caller_wrote(self):
-        for step in re.findall(r"^ +run: (?:\|\n(?:(?: {10}.*)?\n)+|.+\n)", WORKFLOW, re.MULTILINE):
-            for expression in re.findall(r"\$\{\{\s*(.+?)\s*\}\}", step):
+        for step in steps().values():
+            for expression in re.findall(r"\$\{\{\s*(.+?)\s*\}\}", step.partition("        run: ")[2]):
                 self.assertRegex(expression, r"^matrix\.lane$")
 
+    def test_every_covered_lane_has_a_job(self):
+        self.assertEqual(re.findall(r"^  (\w+):\n    name:", WORKFLOW, re.MULTILINE), ["lane"])
+        self.assertIn(f"        lane: [{', '.join(ci.LANES)}]\n", WORKFLOW)
+        self.assertIn("    name: Rust ${{ matrix.lane }}\n    runs-on: ", WORKFLOW)
+
     def test_a_failed_step_fails_its_lane(self):
-        lane = job("lane")
         for step, command in (("Build and lint", "build"), ("Test", "test")):
-            self.assertIn(f"      - name: {step}\n        run: python3 -I -B scripts/rust-ci {command} "
-                          "${{ matrix.lane }}\n\n", lane)
+            self.assertEqual(steps()[step], "        if: steps.plan.outputs.needed == 'true'\n"
+                             f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
         # Only the upload of the logs may fail without failing the lane.
         self.assertEqual(WORKFLOW.count("continue-on-error"), 1)
-        self.assertIn("continue-on-error: true\n        uses: actions/upload-artifact@", lane)
+        self.assertIn("continue-on-error: true", steps()["Keep the verdict and logs"])
         self.assertNotIn("|| true", WORKFLOW)
 
-    def test_a_lane_is_skipped_only_when_none_was_planned(self):
-        self.assertEqual(re.findall(r"^    if: (.+)$", job("lane"), re.MULTILINE), ["needs.plan.outputs.matrix != '[]'"])
-        self.assertEqual(re.findall(r"^    if: (.+)$", job("plan"), re.MULTILINE), [])
+    def test_only_the_plan_can_excuse_a_lane_from_running(self):
+        needed = "steps.plan.outputs.needed == 'true'"
+        conditions = {name: re.findall(r"^        if: (.+)$", text, re.MULTILINE) for name, text in steps().items()}
+        self.assertEqual(conditions.pop("Check out the tested revision"), [])
+        self.assertEqual(conditions.pop("Decide whether the lane has to run"), [])
+        self.assertIn("        id: plan\n", steps()["Decide whether the lane has to run"])
+        for name in ("Record the verdict", "Keep the verdict and logs"):
+            self.assertEqual(conditions.pop(name), [f"always() && {needed}"])
+        self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
+        self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
+        self.assertEqual(re.findall(r"^    if:", WORKFLOW, re.MULTILINE), [])
 
-    def test_the_result_is_one_named_check_that_always_judges_both_jobs(self):
-        result = job("result")
-        self.assertIn("    name: Rust lanes\n    if: always()\n    needs: [plan, lane]\n", result)
-        for name, value in (("PLAN", "needs.plan.result"), ("LANE", "needs.lane.result"),
-                            ("MATRIX", "needs.plan.outputs.matrix")):
-            self.assertIn(f"          {name}: ${{{{ {value} }}}}\n", result)
+    def test_the_plan_step_passes_on_the_answer_or_fails(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            fake, output = Path(scratch, "python3"), Path(scratch, "output")
+            environment = {"PATH": f"{scratch}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output), "LANES": "cli; x",
+                           "GITHUB_EVENT_NAME": "workflow_dispatch", "SHA": SHA}
+            for answer, status in (("true", 0), ("false", 0), ("", 2)):
+                with self.subTest(answer=answer, status=status):
+                    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {scratch}/called\necho {answer}\nexit {status}\n')
+                    fake.chmod(0o755)
+                    output.write_text("")
+                    result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c",
+                                             step_script("Decide whether the lane has to run")],
+                                            env=environment, cwd=ROOT, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, status == 0, result.stderr)
+                    self.assertEqual(output.read_text(), "" if status else f"needed={answer}\n")
+                    self.assertEqual(Path(scratch, "called").read_text().splitlines(),
+                                     ["-I", "-B", "scripts/rust-ci", "plan", "cli", "--event", "workflow_dispatch",
+                                      "--lanes", "cli; x", "--sha", SHA])
 
     def test_a_dispatch_is_planned_with_the_commit_and_lanes_its_caller_named(self):
-        plan = job("plan")
-        self.assertIn("          LANES: ${{ inputs.lanes }}\n          SHA: ${{ inputs.sha }}\n", plan)
-        self.assertIn('--event "$GITHUB_EVENT_NAME" --lanes "$LANES" --sha "$SHA")', plan)
+        self.assertIn("          LANES: ${{ inputs.lanes }}\n          SHA: ${{ inputs.sha }}\n",
+                      steps()["Decide whether the lane has to run"])
 
-    def test_a_push_supersedes_the_older_run_and_the_pool_only_queues(self):
+    def test_a_push_supersedes_the_older_run(self):
         self.assertIn("  group: rust-${{ github.event_name }}-${{ github.ref }}\n", WORKFLOW)
         self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", WORKFLOW)
-        self.assertIn("    concurrency:\n      group: rust-pool-${{ matrix.place }}\n      queue: max\n", job("lane"))
 
-    def test_the_planner_is_tested_before_it_can_skip_a_lane(self):
-        self.assertLess(WORKFLOW.index("tests/rust_ci.py"), WORKFLOW.index("scripts/rust-ci plan"))
-
-    def test_the_result_passes_only_when_every_planned_lane_passed(self):
-        step = WORKFLOW[WORKFLOW.index("- name: Require every planned lane"):]
-        script = "\n".join(line[10:] for line in step[step.index("        run: |\n") + 15:].splitlines())
-        planned = '[{"lane": "cli", "place": 0}]'
-        for plan, lane, matrix, passes in (
-                ("success", "success", planned, True), ("success", "skipped", "[]", True),
-                ("success", "skipped", planned, False), ("success", "failure", planned, False),
-                ("success", "cancelled", planned, False), ("failure", "skipped", "", False),
-                ("cancelled", "skipped", "", False), ("failure", "skipped", "[]", False)):
-            with self.subTest(plan=plan, lane=lane, matrix=matrix):
-                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
-                                        env={"PLAN": plan, "LANE": lane, "MATRIX": matrix, "GITHUB_SHA": SHA,
-                                             "PATH": os.environ["PATH"]}, capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+    def test_a_lanes_jobs_share_five_places_and_only_queue_for_them(self):
+        group = WORKFLOW[WORKFLOW.index("    concurrency:\n      group: >-\n"):WORKFLOW.index("    steps:\n")]
+        self.assertTrue(group.endswith("      queue: max\n"), group)
+        self.assertNotIn("cancel-in-progress", group)
+        self.assertIn("rust-${{ matrix.lane }}-${{", group)
+        places = dict.fromkeys("0123456789", "e")
+        for digits, place in re.findall(r"\(((?:endsWith\(github\.run_number, '\d'\)(?: \|\| )?)+)\) && '(\w)'", group):
+            places.update(dict.fromkeys(re.findall(r"'(\d)'", digits), place))
+        self.assertEqual("".join(places.values()), "abcde" * 2)
 
 
 if __name__ == "__main__":

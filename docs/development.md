@@ -2577,18 +2577,18 @@ need fw16.
 
 A pull request runs the covered lanes its merge result changes something in, by
 the rule `scripts/land-pr` uses, or both when it changes the workflow itself.
-Each lane is one job that runs what `mise run test:LANE` runs, so it also fails
-on a warning from the workspace's crates. A newer push cancels the older run.
-The `Rust lanes` check passes only when every planned lane passed, or none was
-planned. `scripts/land-pr` also waits for a run that has listed no check yet,
+Each lane is one job and one check, `Rust cli` or `Rust editor`, that runs what
+`mise run test:LANE` runs, so it also fails on a warning from the workspace's
+crates. A lane the change can't affect passes within seconds, and its log says
+`needed=false`. A newer push cancels the older run. `scripts/land-pr` also waits for a run that has listed no check yet,
 as one does while the run it supersedes is ending.
 
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token, no secrets and no cache. At most `POOL` of them run at once
-over all pull requests, since releases, Pages and the script contracts share
-the same runners.
+read-only token, no secrets and no cache. At most five jobs of a lane run at
+once over all pull requests and the rest queue, since releases, Pages and the
+script contracts share the same runners.
 
 To test a commit that isn't a pull request, such as a merge train's union, push
 it to a branch under `merge-train/` and name it when starting the workflow:
