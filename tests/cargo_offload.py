@@ -1795,49 +1795,78 @@ fn bounded_allocation() {
                 grants = (slot.parent / "leases.log").read_text().splitlines()
                 self.assertEqual(json.loads(grants[-1])["returned"], sign > 4)
 
-    def test_a_build_leases_its_own_slot_once_a_hold_has_ended_or_is_not_its_checkouts(self):
+    def build_under_hold(self, held, *changed):
+        """A gated build inside a hold whose lock is `held` and whose record
+        has `changed` applied; returns its result and how many leases it took."""
         log = self.root / "requests"
-        lock = self.root / "runtime" / "cagents-hold-ended" / "lock"
-        lock.parent.mkdir(parents=True)
-        lock.touch()
-        base = "~/.cache/cagents-offload/crate"
-        for top in (str(self.crate.resolve()), str(self.root / "elsewhere")):
-            with self.subTest(top=top):
-                holder = open(lock)
-                if top != str(self.crate.resolve()):
-                    # Held, but for another checkout.
-                    fcntl.flock(holder, fcntl.LOCK_EX)
-                held = json.dumps({"host": "stand-in", "base": base, "top": top,
-                                   "slot": f"{base}/slot-1", "marker": None, "lock": str(lock)})
-                env = self.remote_env() | {"STAND_IN_LOG": str(log),
-                                           "CAGENTS_BUILD_OFFLOAD_HELD": held}
-                result = self.gate_run("build", "--bin", "probe", env=env)
-                holder.close()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.leases(log), 1)
-                self.assertFalse((self.host_home / ".cache/cagents-offload/crate/slot-1").exists())
-                log.unlink()
-
-    def test_a_build_leases_its_own_slot_when_a_hold_names_no_slot(self):
-        log = self.root / "requests"
+        log.unlink(missing_ok=True)
         lock = self.root / "runtime" / "cagents-hold-held" / "lock"
-        lock.parent.mkdir(parents=True)
-        holder = open(lock, "w")
-        self.addCleanup(holder.close)
-        fcntl.flock(holder, fcntl.LOCK_EX)
+        lock.parent.mkdir(parents=True, exist_ok=True)
         base = "~/.cache/cagents-offload/crate"
-        for slot in ("/home/someone/slot-1/../other", "/home/someone/../slot-1",
-                     "/home/someone/slot-1/src", f"{base}/slot-1", "slot-1"):
-            with self.subTest(slot=slot):
-                held = json.dumps({"host": "stand-in", "base": base,
-                                   "top": str(self.crate.resolve()), "slot": slot,
-                                   "marker": None, "lock": str(lock)})
-                env = self.remote_env() | {"STAND_IN_LOG": str(log),
-                                           "CAGENTS_BUILD_OFFLOAD_HELD": held}
-                result = self.gate_run("build", "--bin", "probe", env=env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.leases(log), 1)
-                log.unlink()
+        record = {"host": "stand-in", "base": base, "top": str(self.crate.resolve()),
+                  "slot": f"{self.host_home}/.cache/cagents-offload/crate/slot-1", "marker": None,
+                  "generation": "1", "lock": str(lock)} | dict(changed)
+        env = self.remote_env() | {"STAND_IN_LOG": str(log),
+                                   "CAGENTS_BUILD_OFFLOAD_HELD": json.dumps(record)}
+        with open(lock, "w") as holder:
+            if held:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+            result = self.gate_run("build", "--bin", "probe", env=env)
+        return result, self.leases(log) if log.exists() else 0
+
+    def test_a_build_leases_its_own_slot_once_a_hold_has_ended(self):
+        result, leases = self.build_under_hold(False)
+        self.assertEqual((result.returncode, leases), (0, 1), result.stderr)
+        self.assertFalse((self.host_home / ".cache/cagents-offload/crate/slot-1").exists())
+
+    def test_a_build_its_hold_cannot_serve_is_refused_and_never_waits(self):
+        for changed, reason in (
+                (("base", "~/.cache/cagents-offload/other"), "for the repository other"),
+                (("host", "elsewhere"), "holds a build slot on elsewhere"),
+                (("generation", None), "predates lease fencing"),
+                *((("slot", slot), "does not name it") for slot in (
+                    "/home/someone/slot-1/../other", "/home/someone/../slot-1",
+                    "/home/someone/slot-1/src", "~/.cache/cagents-offload/crate/slot-1", "slot-1"))):
+            with self.subTest(changed=changed):
+                result, leases = self.build_under_hold(True, changed)
+                self.assertEqual((result.returncode, leases), (78, 0), result.stderr)
+                self.assertIn(reason, result.stderr)
+                if "fencing" not in reason:
+                    self.assertIn("`cargo-gate exec` without --hold", result.stderr)
+        self.assertFalse((self.root / "local-build").exists())
+
+    def test_a_build_that_cannot_take_its_turn_in_a_hold_is_refused(self):
+        directory = self.root / "runtime" / "cagents-hold-held"
+        (directory / "lock.builds").mkdir(parents=True)
+        result, leases = self.build_under_hold(True)
+        self.assertEqual((result.returncode, leases), (78, 0), result.stderr)
+        self.assertIn("could not take a turn in the build slot", result.stderr)
+
+    def test_a_hold_builds_another_checkout_in_its_slot(self):
+        # On a host of one slot, a lease for the other checkout would wait
+        # for the hold around it.
+        other = self.root / "elsewhere" / "crate"
+        (other / "src").mkdir(parents=True)
+        for name in ("Cargo.toml", ".gitignore"):
+            (other / name).write_text((self.crate / name).read_text())
+        (other / "src/main.rs").write_text('fn main() { println!("other"); }\n')
+        self.scope.run(["git", "init", "-q"], cwd=other, check=True)
+        log = self.root / "requests"
+        env = self.remote_env() | {"STAND_IN_LOG": str(log), "CAGENTS_BUILD_REMOTE_SLOTS": "1",
+                                   "CAGENTS_BUILD_REMOTE_RETRY_SECONDS": "1"}
+        result = self.gate_run(
+            "exec", "--hold", "sh", "-ec",
+            'cargo build; cd "$1"; cargo build; "$2" exec --hold cargo test; cargo run --quiet; '
+            'cd "$3"; cargo run --quiet', "sh", str(other), str(self.gate), str(self.crate),
+            env=env, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-2:], ["other", "probe"])
+        self.assertEqual(self.leases(log), 1, log.read_text())
+        self.assertNotIn("waiting", result.stderr)
+        # Each checkout has its own executable.
+        for checkout, said in ((self.crate, "probe\n"), (other, "other\n")):
+            executable = checkout / "target/debug/probe"
+            self.assertEqual(self.scope.run([executable], capture_output=True, text=True).stdout, said)
 
     def test_tests_in_a_hold_run_in_its_slot(self):
         # On a host of one slot, tests leasing a slot of their own would wait
@@ -3014,6 +3043,7 @@ class RemoteRun(unittest.TestCase):
     def test_test_lease_records_the_build_and_run_phases_on_release(self):
         for kind, subcommand, expected in (("test:2:run", "test", True),
                                            ("clippy:2", "clippy", True),
+                                           ("hold:lanes.sh", "clippy", True),
                                            ("doc:2", "doc", False)):
             with self.subTest(kind=kind), self.slots() as base:
                 lease, lines = self.lease(base, slots=1, kind=kind)
@@ -3039,6 +3069,7 @@ class RemoteRun(unittest.TestCase):
                 if expected:
                     phases = row["phases"]
                     self.assertEqual((phases["version"], phases["sync_ms"], phases["status"]), (1, 123, 0))
+                    self.assertEqual(phases["lanes"], ["cli"])
                     fields = ["prepare_ms", "share_wait_ms", "build_ms"]
                     if subcommand == "test":
                         fields.append("run_ms")
