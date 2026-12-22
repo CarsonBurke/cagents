@@ -2284,6 +2284,21 @@ fn bounded_allocation() {
         self.assertEqual(self.gate_run("check", env=env).returncode, 0)
         self.assertTrue((slots / "slot-1/src/src/main.rs").exists())
 
+    def test_a_build_of_a_running_train_says_so_to_the_build_host(self):
+        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
+                                                     register=False)
+        for command in (["add", "--all"],
+                        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "crate"],
+                        ["worktree", "add", "-q", "--detach", ".worktrees/merge-train"]):
+            self.scope.run(["git", *command], cwd=self.crate, check=True)
+        with merge_train.only_train(self.crate / ".git/merge-train"):
+            for checkout in (self.crate / ".worktrees/merge-train", self.crate):
+                result = self.scope.run([str(self.gate), "check"], cwd=checkout, env=self.remote_env(),
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        leases = (self.host_home / ".cache/cagents-offload/crate/leases.log").read_text().splitlines()
+        self.assertEqual([json.loads(lease)["train"] for lease in leases], [True, False])
+
     def test_the_admission_budget_bounds_the_wait_for_a_build_host_slot(self):
         slots = self.host_home / ".cache/cagents-offload/crate"
         held = []
@@ -2950,11 +2965,11 @@ class RemoteRun(unittest.TestCase):
             yield scope.name
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
-              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600):
+              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600, train=False):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
-            compiles, encoded, place, str(limit),
+            compiles, encoded, place, str(limit), "train" if train else "",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
             | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
@@ -3473,25 +3488,93 @@ class RemoteRun(unittest.TestCase):
             self.leave(again)
             self.assert_granted(last[1])
 
-    def test_a_place_outlasts_a_wait_outside_the_line(self):
+    def test_a_trains_build_goes_ahead_of_those_that_wait(self):
+        with self.slots() as base:
+            lock, [first, second] = self.in_line(base, "first", "second")
+            train, lines = self.lease(base, slots=1, place="train", train=True)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            lock.close()
+            # The head of the line keeps the slot it is already waiting for.
+            self.assert_granted(first[1])
+            self.leave(first[0])
+            self.assert_granted(lines)
+            with self.assertRaises(TimeoutError):
+                second[1].next(1)
+            self.leave(train)
+            self.assert_granted(second[1])
+            self.leave(second[0])
+            grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertEqual([grant["train"] for grant in grants], [False, True, False])
+
+    def test_a_trains_build_passes_only_those_that_came_within_its_lead(self):
+        place = self.places()
+        with self.slots() as base:
+            long, short = place(base, "long"), place(base, "short")
+            long.since = time.time_ns() - (offload.TRAIN_LEAD + 60) * 10**9
+            short.since = time.time_ns() - (offload.TRAIN_LEAD - 60) * 10**9
+            train = place(base, "train", offload.TRAIN_LEAD)
+            for one in (long, short, train):
+                one.enter()
+            line = [path for since, path, _ in sorted((since, path, waiting) for path, since, waiting
+                                                      in train.places())]
+            self.assertEqual(line, [long.path, train.path, short.path])
+            # Coming back to a place it left, it gains nothing more.
+            train.leave()
+            again = place(base, "train", offload.TRAIN_LEAD)
+            again.enter()
+            self.assertEqual((again.returned, again.since), (True, train.since))
+            again.step_out()
+            # An ordinary build of its checkout left a later one.
+            ordinary = place(base, "train")
+            ordinary.enter()
+            ordinary.leave()
+            train = place(base, "train", offload.TRAIN_LEAD)
+            train.enter()
+            self.assertLess(train.since, short.since)
+            for one in (long, short, train):
+                one.step_out()
+
+    def test_only_a_build_of_a_running_train_is_one(self):
+        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
+                                                     register=False)
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            common, own = Path(root, ".git"), os.path.join(root, ".worktrees/merge-train")
+            common.mkdir()
+            os.makedirs(own)
+            build = offload.Offload("stand-in", None, {})
+            self.assertFalse(build.in_train(own))
+            build.common_directory = str(common)
+            self.assertFalse(build.in_train(own))
+            with merge_train.only_train(common / "merge-train"):
+                self.assertTrue(build.in_train(own))
+                self.assertFalse(build.in_train(root))
+            self.assertFalse(build.in_train(own))
+
+    def places(self):
+        """The agent's Place."""
         agent = {"__name__": "agent"}
         source = offload.REMOTE_AGENT
         source = source[source.index("class Place:"):source.index("def repair_incremental(")]
         exec("import contextlib, fcntl, hashlib, os, time\n"
              f"PLACE_KEPT = {offload.PLACE_KEPT}\n" + source, agent)
+        return agent["Place"]
+
+    def test_a_place_outlasts_a_wait_outside_the_line(self):
+        place = self.places()
         with self.slots() as base:
-            aside, other = agent["Place"](base, "aside"), agent["Place"](base, "other")
+            aside, other = place(base, "aside"), place(base, "other")
             aside.enter()
             other.enter()
             aside.step_out()
             # A build of the same checkout meanwhile has a place of its own.
-            sibling = agent["Place"](base, "aside")
+            sibling = place(base, "aside")
             sibling.enter()
             self.assertFalse(sibling.returned)
             self.assertGreater(sibling.since, other.since)
             sibling.step_out()
             aside.leave()
-            again = agent["Place"](base, "aside")
+            again = place(base, "aside")
             again.enter()
             self.assertEqual((again.returned, again.since), (True, aside.since))
             again.step_out()

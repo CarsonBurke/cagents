@@ -1272,6 +1272,7 @@ if Path('warning-' + lane).exists():
         self.assertIn("--apply", arguments)
         # A lock of its own: the host's pruner runs, which builds wait for, go on.
         self.assertEqual(arguments[arguments.index("--lock") + 1], str(self.state / "build-trim.lock"))
+        self.assertEqual(arguments[arguments.index("--units") + 1], sentinel.BUILD_TRIM_UNITS)
         # After the commit's lanes, which a trim at their start would find
         # holding every lock.
         self.assertTrue(self.recorded_tests())
