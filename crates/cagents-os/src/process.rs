@@ -747,7 +747,7 @@ impl ProcessFailure {
             }
         }
         let line = first.or(opening)?;
-        Some(output::bounded(line, FAILURE_DETAIL_LIMIT))
+        Some(output::bounded(line.trim_start().to_owned(), FAILURE_DETAIL_LIMIT))
     }
 
     /// The start of stderr as one log entry of at most `limit` characters,
