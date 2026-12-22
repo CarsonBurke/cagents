@@ -85,6 +85,15 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    // Here only to try the merge queue. Never merge this.
+    #[test]
+    fn link_needs_a_provider_and_a_home() {
+        for arguments in [&["link"][..], &["link", "codex"]] {
+            let arguments = ["cagents", "account"].iter().chain(arguments);
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
+
     #[test]
     fn link_grammar_preserves_destination_paths_and_rejects_unsupported_inputs() {
         for (device, provider, home) in [
