@@ -1,24 +1,8 @@
 use super::*;
-use crate::{github::GitHubRepoKey, model::WorktreeId, work::Read};
+use crate::{github::GitHubRepoKey, work::Read};
+use std::collections::BTreeMap;
 
 const NOON: u64 = 1_790_856_000_000;
-
-fn worktree(path: &str, branch: Option<&str>) -> scan::Worktree {
-    scan::Worktree {
-        id: WorktreeId::new(),
-        path: path.into(),
-        primary: false,
-        locked: false,
-        created_at_unix_ms: None,
-        branch: branch.map(str::to_owned),
-        head: None,
-        comparison: None,
-        dirty: None,
-        link: None,
-        error: None,
-        status_read_at: None,
-    }
-}
 
 fn pull_request(number: u64, branch: &str, state: &str, closed_at: Option<&str>) -> PullRequest {
     serde_json::from_value(serde_json::json!({
@@ -36,25 +20,6 @@ fn pull_request(number: u64, branch: &str, state: &str, closed_at: Option<&str>)
         "url": format!("https://github.com/me/repo/pull/{number}"),
     }))
     .unwrap()
-}
-
-#[test]
-fn a_worktree_is_named_by_its_branch_unless_two_have_it() {
-    let local = scan::Local {
-        worktrees: vec![
-            worktree("/one", Some("fix")),
-            worktree("/two", None),
-            worktree("/three", Some("twice")),
-            worktree("/four", Some("twice")),
-        ],
-        ..scan::Local::default()
-    };
-    let names = names(Some(&local), &Forge::Pending, None);
-    assert_eq!(
-        names.branches,
-        BTreeMap::from([("worktree:/one".into(), "branch:fix".into())])
-    );
-    assert!(names.pull_requests.is_empty());
 }
 
 #[test]
@@ -83,8 +48,7 @@ fn a_branch_has_its_pull_requests_in_order_and_until_when() {
         error: None,
     };
     let known = |forge: &Forge, branch: &str| {
-        let names = names(None, forge, Some(&snapshot));
-        names.pull_requests[&format!("branch:{branch}")]
+        opened_from(forge, &snapshot)[&format!("branch:{branch}")]
             .iter()
             .map(|opened| (opened.canonical.clone(), opened.until_unix_ms))
             .collect::<Vec<_>>()
@@ -97,9 +61,9 @@ fn a_branch_has_its_pull_requests_in_order_and_until_when() {
     assert_eq!(known(&synced, "forked"), [], "from no remote of this one");
 }
 
-/// What a scan and a poll find reaches the comments without anyone asking.
+/// What a poll finds reaches the comments without anyone asking.
 #[test]
-fn what_the_board_learns_settles_the_comments() {
+fn what_a_poll_learns_settles_the_comments() {
     use crate::{
         agent_execution::Authority,
         candidates::items::{ItemRef, ItemRequest},
@@ -111,9 +75,8 @@ fn what_the_board_learns_settles_the_comments() {
     let project = repo.join(".git");
     let item = ItemRef {
         project: project.clone(),
-        key: ItemKey::Worktree("/one".into()),
+        key: ItemKey::Branch("fix".into()),
         pull_request: None,
-        worktree: None,
     };
     let ask = |request| {
         candidates
@@ -125,6 +88,7 @@ fn what_the_board_learns_settles_the_comments() {
         id: uuid::Uuid::new_v4(),
         text: "Why?".into(),
         place: None,
+        head: None,
     });
     let filed = || {
         ask(ItemRequest::Waiting { after: None })
@@ -132,31 +96,8 @@ fn what_the_board_learns_settles_the_comments() {
             .item
             .unwrap()
     };
-    let id = {
-        let mut shared = work.shared();
-        let tracked = shared.track(&project, "repo", 0, None);
-        tracked.id
-    };
-    work.tie_items(&project);
-    assert_eq!(filed().key, ItemKey::Worktree("/one".into()));
-    let job = super::super::Job {
-        repository: project.clone(),
-        id,
-        previous: None,
-        change: Default::default(),
-        full: false,
-        in_use: Default::default(),
-        hints: Default::default(),
-        sequence: 1,
-    };
-    work.publish(
-        job,
-        Ok(scan::Local {
-            worktrees: vec![worktree("/one", Some("fix"))],
-            ..scan::Local::default()
-        }),
-    );
-    assert_eq!(filed().key, ItemKey::Branch("fix".into()));
+    work.shared().track(&project, "repo", 0, None);
+    assert_eq!(filed().pull_request, None);
 
     let repository = GitHubRepoKey::new("github.com", None, "me", "repo").unwrap();
     let mut polled = false;

@@ -1957,7 +1957,6 @@ impl Handle {
         if !stale.is_empty() {
             self.store(|store| store.retain_pins(&job.repository, |item| !stale.contains(item)));
         }
-        self.tie_items(&job.repository);
         self.changed();
         if projection_changed {
             self.projection_changed();

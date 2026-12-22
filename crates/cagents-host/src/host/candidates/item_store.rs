@@ -27,34 +27,15 @@ pub(super) struct Subject {
     pub(super) project: Option<String>,
     /// The item's key in that project.
     pub(super) key: String,
-    /// The key it had in that project while its worktree was on no branch.
-    pub(super) before_its_branch: Option<String>,
     /// The canonical form of the pull request its work is in.
     pub(super) pull_request: Option<String>,
 }
 
-/// Something kept under a name that its work can outgrow.
+/// A comment on a branch that was in no pull request.
 pub(super) struct Loose {
-    pub(super) kind: LooseKind,
+    pub(super) sequence: i64,
     pub(super) key: String,
     pub(super) at_unix_ms: u64,
-    pub(super) has_pull_request: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LooseKind {
-    /// The comment with this sequence.
-    Comment(i64),
-    Look,
-}
-
-/// The names something loose gets.
-pub(super) struct Tie {
-    pub(super) loose: Loose,
-    /// The key of the branch its worktree is on.
-    pub(super) branch: Option<String>,
-    /// The canonical form of the pull request its branch went into.
-    pub(super) pull_request: Option<String>,
 }
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
@@ -74,6 +55,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              at_ms INTEGER NOT NULL,
              text TEXT,
              place TEXT,
+             head TEXT,
              revision INTEGER NOT NULL DEFAULT 0,
              given_revision INTEGER,
              given_at_ms INTEGER,
@@ -85,8 +67,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              ON item_comments(pull_request, sequence) WHERE pull_request IS NOT NULL;
          CREATE INDEX IF NOT EXISTS item_comments_loose
              ON item_comments(project)
-             WHERE text IS NOT NULL
-               AND (pull_request IS NULL OR key GLOB 'worktree:*');
+             WHERE text IS NOT NULL AND pull_request IS NULL;
          CREATE TABLE IF NOT EXISTS item_looks (
              project TEXT NOT NULL,
              key TEXT NOT NULL,
@@ -151,7 +132,7 @@ impl Store {
             .connection()
             .prepare_cached(
                 "SELECT id, at_ms, text, place, revision,
-                        given_revision, given_at_ms, given_session,
+                        given_revision, given_at_ms, given_session, head, pull_request,
                         project, key, coalesce(pull_request, '')
                  FROM item_comments
                  WHERE text IS NOT NULL AND given_revision IS NOT revision
@@ -172,11 +153,13 @@ impl Store {
         let mut size = 0;
         while let Some(row) = rows.next().map_err(database)? {
             let names: (String, String, String) = (
-                row.get(8).map_err(database)?,
-                row.get(9).map_err(database)?,
                 row.get(10).map_err(database)?,
+                row.get(11).map_err(database)?,
+                row.get(12).map_err(database)?,
             );
-            let comment = comment(row)?;
+            let Some(comment) = comment(row) else {
+                continue;
+            };
             size += encode(&comment)?.len();
             if current.as_ref() != Some(&names) {
                 let (project, key, pull_request) = &names;
@@ -188,7 +171,6 @@ impl Store {
                     project: project.into(),
                     key,
                     pull_request: address(pull_request),
-                    worktree: None,
                 };
                 size += encode(&item)?.len();
                 if records.len() == max_items {
@@ -233,7 +215,7 @@ impl Store {
                 item,
                 comment.id,
                 comment.at_unix_ms,
-                Some((&comment.text, place)),
+                Some((&comment.text, place, comment.head.as_deref())),
             )?;
             check_room(tx, item)
         })
@@ -287,7 +269,7 @@ impl Store {
             Some(kept) if kept.revision != revision => Err(CHANGED.into()),
             Some(_) => {
                 tx.execute(
-                    "UPDATE item_comments SET text=NULL, place=NULL WHERE id=?1",
+                    "UPDATE item_comments SET text=NULL, place=NULL, head=NULL WHERE id=?1",
                     [id.to_string()],
                 )
                 .map_err(database)?;
@@ -368,27 +350,19 @@ impl Store {
         Ok(record)
     }
 
-    /// What is kept in `project` for a worktree, which can come to hold other
-    /// work, or for a branch without a pull request, whose name can.
+    /// The comments in `project` on a branch that was in no pull request.
     pub(super) fn loose(&self, project: &str) -> Result<Vec<Loose>> {
         self.connection()
             .prepare_cached(
-                "SELECT sequence, key, at_ms, pull_request IS NOT NULL FROM item_comments
-                 WHERE project=?1 AND text IS NOT NULL
-                   AND (pull_request IS NULL OR key GLOB 'worktree:*')
-                 UNION ALL
-                 SELECT NULL, key, at_ms, 0 FROM item_looks
-                 WHERE project=?1 AND key GLOB 'worktree:*'",
+                "SELECT sequence, key, at_ms FROM item_comments
+                 WHERE project=?1 AND text IS NOT NULL AND pull_request IS NULL",
             )
             .map_err(database)?
             .query_map([project], |row| {
                 Ok(Loose {
-                    kind: row
-                        .get::<_, Option<i64>>(0)?
-                        .map_or(LooseKind::Look, LooseKind::Comment),
+                    sequence: row.get(0)?,
                     key: row.get(1)?,
                     at_unix_ms: row.get(2)?,
-                    has_pull_request: row.get(3)?,
                 })
             })
             .map_err(database)?
@@ -396,40 +370,18 @@ impl Store {
             .map_err(database)
     }
 
-    /// Files each of `ties` under the names its work has now.
-    pub(super) fn tie(&mut self, project: &str, ties: &[Tie]) -> Result<()> {
+    /// Files each comment, by its sequence, under the canonical form of the
+    /// pull request its branch went into.
+    pub(super) fn tie(&mut self, ties: &[(i64, String)]) -> Result<()> {
         let (tx, revision) = self.begin_tx()?;
         let before = tx.total_changes();
-        for tie in ties {
-            match tie.loose.kind {
-                LooseKind::Comment(sequence) => {
-                    tx.execute(
-                        "UPDATE item_comments
-                         SET key=coalesce(?2, key), pull_request=coalesce(pull_request, ?3)
-                         WHERE sequence=?1",
-                        params![sequence, tie.branch, tie.pull_request],
-                    )
-                    .map_err(database)?;
-                }
-                LooseKind::Look => {
-                    let Some(branch) = &tie.branch else { continue };
-                    tx.execute(
-                        "INSERT INTO item_looks(project, key, at_ms, head)
-                         SELECT project, ?3, at_ms, head FROM item_looks
-                         WHERE project=?1 AND key=?2
-                         ON CONFLICT(project, key) DO UPDATE
-                         SET at_ms=excluded.at_ms, head=excluded.head
-                         WHERE excluded.at_ms >= at_ms",
-                        params![project, tie.loose.key, branch],
-                    )
-                    .map_err(database)?;
-                    tx.execute(
-                        "DELETE FROM item_looks WHERE project=?1 AND key=?2",
-                        params![project, tie.loose.key],
-                    )
-                    .map_err(database)?;
-                }
-            }
+        for (sequence, pull_request) in ties {
+            tx.execute(
+                "UPDATE item_comments SET pull_request=?2
+                 WHERE sequence=?1 AND pull_request IS NULL",
+                params![sequence, pull_request],
+            )
+            .map_err(database)?;
         }
         if tx.total_changes() > before {
             commit_change(tx, revision)?;
@@ -444,12 +396,15 @@ fn insert(
     item: &Subject,
     id: Uuid,
     at_unix_ms: u64,
-    words: Option<(&str, Option<String>)>,
+    words: Option<(&str, Option<String>, Option<&str>)>,
 ) -> Result<()> {
-    let (text, place) = words.unzip();
+    let (text, place, head) = match words {
+        Some((text, place, head)) => (Some(text), place, head),
+        None => (None, None, None),
+    };
     tx.execute(
-        "INSERT INTO item_comments(id, project, key, pull_request, at_ms, text, place)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO item_comments(id, project, key, pull_request, at_ms, text, place, head)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             id.to_string(),
             item.project.as_deref().unwrap_or_default(),
@@ -457,7 +412,8 @@ fn insert(
             item.pull_request,
             at_unix_ms,
             text,
-            place.flatten()
+            place,
+            head
         ],
     )
     .map_err(database)?;
@@ -475,56 +431,41 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
     let seen = db
         .prepare_cached(
             "SELECT at_ms, head FROM item_looks
-             WHERE (project=?1 AND key IN (?2, ?3)) OR (project='' AND key=?4)
+             WHERE (project=?1 AND key=?2) OR (project='' AND key=?3)
              ORDER BY at_ms DESC LIMIT 1",
         )
         .map_err(database)?
-        .query_row(
-            params![
-                item.project,
-                item.key,
-                item.before_its_branch,
-                item.look_key()
-            ],
-            |row| {
-                Ok(Look {
-                    at_unix_ms: row.get(0)?,
-                    head: row.get(1)?,
-                })
-            },
-        )
+        .query_row(params![item.project, item.key, item.look_key()], |row| {
+            Ok(Look {
+                at_unix_ms: row.get(0)?,
+                head: row.get(1)?,
+            })
+        })
         .optional()
         .map_err(database)?;
     let mut statement = db
         .prepare_cached(
             "SELECT id, at_ms, text, place, revision,
-                    given_revision, given_at_ms, given_session, pull_request
+                    given_revision, given_at_ms, given_session, head, pull_request
              FROM item_comments
-             WHERE ((project=?1 AND key IN (?2, ?3)) OR pull_request=?4) AND text IS NOT NULL
+             WHERE ((project=?1 AND key=?2) OR pull_request=?3) AND text IS NOT NULL
              ORDER BY sequence",
         )
         .map_err(database)?;
     let mut rows = statement
-        .query(params![
-            item.project,
-            item.key,
-            item.before_its_branch,
-            item.pull_request
-        ])
+        .query(params![item.project, item.key, item.pull_request])
         .map_err(database)?;
     let mut comments = Vec::new();
     while let Some(row) = rows.next().map_err(database)? {
-        let comment = comment(row)?;
-        let left_on: Option<String> = row.get(8).map_err(database)?;
-        let left_on = left_on.filter(|left_on| item.pull_request.as_ref() != Some(left_on));
-        // Of what was said about an earlier one, only what waits still matters.
-        if left_on.is_some() && !comment.waits() {
+        let Some(comment) = comment(row) else {
             continue;
+        };
+        let filed_under: Option<String> = row.get(9).map_err(database)?;
+        // Of what was said about an earlier one, only what waits still matters.
+        let earlier = filed_under.is_some() && filed_under != item.pull_request;
+        if !earlier || comment.waits() {
+            comments.push(comment);
         }
-        comments.push(Comment {
-            earlier_pull_request: left_on.and_then(|left_on| address(&left_on)),
-            ..comment
-        });
     }
     Ok(ItemRecord {
         item: None,
@@ -534,10 +475,18 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
 }
 
 /// The comment in the first columns of `row`: its ID, time, text, place and
-/// revision, and of the last time it was given its revision, time and session.
-fn comment(row: &Row<'_>) -> Result<Comment> {
+/// revision; of the last time it was given its revision, time and session;
+/// its head and its pull request. One that can't be read costs only itself.
+fn comment(row: &Row<'_>) -> Option<Comment> {
+    read_comment(row)
+        .inspect_err(|error| tracing::warn!(%error, "a kept comment can't be read"))
+        .ok()
+}
+
+fn read_comment(row: &Row<'_>) -> Result<Comment> {
     let id: String = row.get(0).map_err(database)?;
     let place: Option<String> = row.get(3).map_err(database)?;
+    let pull_request: Option<String> = row.get(9).map_err(database)?;
     Ok(Comment {
         id: id.parse().map_err(database)?,
         at_unix_ms: row.get(1).map_err(database)?,
@@ -550,7 +499,8 @@ fn comment(row: &Row<'_>) -> Result<Comment> {
                 Place::Other
             })
         }),
-        earlier_pull_request: None,
+        head: row.get(8).map_err(database)?,
+        pull_request: pull_request.as_deref().and_then(address),
         given: match row.get(5).map_err(database)? {
             Some(revision) => Some(Given {
                 revision,

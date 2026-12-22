@@ -15,10 +15,7 @@ use crate::{
 };
 
 use super::{
-    Handle, actor, invalid,
-    item_store::{Subject, Tie},
-    permission_denied, repository_file,
-    store::encode,
+    Handle, actor, invalid, item_store::Subject, permission_denied, repository_file, store::encode,
     validate_text,
 };
 
@@ -54,8 +51,9 @@ impl Handle {
                 id,
                 text,
                 place,
+                head,
             } => {
-                let comment = new_comment(id, text, place).map_err(invalid)?;
+                let comment = new_comment(id, text, place, head).map_err(invalid)?;
                 self.change_item(host, &authority, &item, |store, item| {
                     store.keep_comment(item, &comment)
                 })
@@ -132,22 +130,18 @@ impl Handle {
         let subject = subject(item).map_err(invalid)?;
         let _admitted = admit_person(host, authority)?;
         let record = change(&mut self.store(), &subject).map_err(invalid)?;
-        // The board may have moved on from what the person was shown.
-        if let Some(work) = host.services().work() {
-            work.tie_items(&item.project);
-        }
         Ok(vec![record])
     }
 
-    /// Files what is kept in `project` for a worktree or a branch under the
-    /// branch and the pull request that work has come to be in, which `names`
-    /// says. Done whenever the board learns more, before the worktree is used
-    /// for another branch, or the branch's name for other work.
+    /// Files the comments on branches in `project` that were in no pull
+    /// request under the one each branch went into, which `opened` says. Done
+    /// whenever GitHub answers, before the branch's name is used again for
+    /// other work.
     pub(in crate::host) fn tie_items(
         &self,
         host: &SharedHost,
         project: &Path,
-        names: impl FnOnce() -> Option<Names>,
+        opened: impl FnOnce() -> OpenedFrom,
     ) -> Result<(), String> {
         let Some(project) = project.to_str().filter(|project| !project.is_empty()) else {
             return Ok(());
@@ -157,45 +151,27 @@ impl Handle {
         if loose.is_empty() {
             return Ok(());
         }
-        let Some(names) = names() else {
-            return Ok(());
-        };
+        let opened = opened();
         let ties: Vec<_> = loose
             .into_iter()
             .filter_map(|loose| {
-                let branch = names.branches.get(&loose.key).cloned();
-                let pull_request = (!loose.has_pull_request)
-                    .then(|| {
-                        let key = branch.as_ref().unwrap_or(&loose.key);
-                        let mut opened = names.pull_requests.get(key)?.iter();
-                        opened.find(|opened| opened.until_unix_ms > loose.at_unix_ms)
-                    })
-                    .flatten()
-                    .map(|pull_request| pull_request.canonical.clone());
-                (branch.is_some() || pull_request.is_some()).then_some(Tie {
-                    loose,
-                    branch,
-                    pull_request,
-                })
+                let mut opened = opened.get(&loose.key)?.iter();
+                let into = opened.find(|opened| opened.until_unix_ms > loose.at_unix_ms)?;
+                Some((loose.sequence, into.canonical.clone()))
             })
             .collect();
         if ties.is_empty() {
             return Ok(());
         }
-        self.store().tie(project, &ties)
+        self.store().tie(&ties)
     }
 }
 
-/// What the board knows the work in a project by, each by its storage key.
-#[derive(Debug, Default)]
-pub(in crate::host) struct Names {
-    /// The branch each worktree is on.
-    pub(in crate::host) branches: BTreeMap<String, String>,
-    /// Each branch's pull requests, the first opened first. What was left on
-    /// the branch belongs to the first that was still open after that: one
-    /// finished before is about other work, as is one opened later still.
-    pub(in crate::host) pull_requests: BTreeMap<String, Vec<Opened>>,
-}
+/// The pull requests from each branch, by its storage key, the first opened
+/// first. What was left on the branch belongs to the first that was still
+/// open after that: one finished before is about other work, as is one opened
+/// later still.
+pub(in crate::host) type OpenedFrom = BTreeMap<String, Vec<Opened>>;
 
 #[derive(Debug)]
 pub(in crate::host) struct Opened {
@@ -248,37 +224,32 @@ fn subject(item: &ItemRef) -> Result<Subject, String> {
     if project.is_none() && pull_request.is_none() {
         return Err("Name the candidate's project or its pull request".into());
     }
-    let before_its_branch = match (&item.key, &item.worktree) {
-        (ItemKey::Branch(_), Some(worktree)) => {
-            let key = ItemKey::Worktree(worktree.clone());
-            let stored = key.storage_key();
-            // Nothing can have been kept under a name that is refused above.
-            (stored.len() <= MAX_NAME_BYTES
-                && ItemKey::from_storage_key(&stored).as_ref() == Some(&key))
-            .then_some(stored)
-        }
-        _ => None,
-    };
     Ok(Subject {
         project,
         key,
-        before_its_branch,
         pull_request,
     })
 }
 
-fn new_comment(id: uuid::Uuid, text: String, place: Option<Place>) -> Result<Comment, String> {
+fn new_comment(
+    id: uuid::Uuid,
+    text: String,
+    place: Option<Place>,
+    head: Option<String>,
+) -> Result<Comment, String> {
     if id.is_nil() {
         return Err("Use a nonempty comment ID".into());
     }
     check_words(&text)?;
+    check_commit(head.as_deref())?;
     Ok(Comment {
         id,
         at_unix_ms: now_ms(),
         text,
         revision: 0,
         place: place.map(check_place).transpose()?,
-        earlier_pull_request: None,
+        head,
+        pull_request: None,
         given: None,
     })
 }

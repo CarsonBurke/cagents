@@ -14,7 +14,7 @@ pub(super) fn execute(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect(context, command.is_some())?;
-    let (name, records, human) = match command {
+    let (name, id, records, human) = match command {
         None => {
             let records = daemon.commented(context)?;
             let human = human(&records, cagents::chat::now_ms().unwrap_or_default());
@@ -39,16 +39,19 @@ pub(super) fn execute(
             };
             let card = named(&board.items, &item_argument(item))?;
             let label = super::super::format::plain(&card.label());
+            let id = Uuid::new_v4();
             let request = ItemRequest::Comment {
                 item: ItemRef::of(card),
-                id: Uuid::new_v4(),
+                id,
                 text,
                 place: None,
+                head: card.head.as_ref().map(|head| head.oid.clone()),
             };
             (
                 "work.comments.add",
+                id,
                 daemon.items(context, request)?,
-                format!("Kept a comment on {label}"),
+                format!("Kept comment {id} on {label}"),
             )
         }
         Some(WorkCommentsCommand::Edit { id, message }) => {
@@ -62,6 +65,7 @@ pub(super) fn execute(
             };
             (
                 "work.comments.edit",
+                comment.id,
                 daemon.items(context, request)?,
                 "Changed the comment".to_owned(),
             )
@@ -75,6 +79,7 @@ pub(super) fn execute(
             };
             (
                 "work.comments.remove",
+                comment.id,
                 daemon.items(context, request)?,
                 "Removed the comment".to_owned(),
             )
@@ -82,7 +87,7 @@ pub(super) fn execute(
     };
     Ok(CommandOutput {
         command: name,
-        data: json!({ "item": records.first() }),
+        data: json!({ "id": id, "item": records.first() }),
         human,
     })
 }
@@ -121,11 +126,37 @@ impl Daemon {
             let after = records.last().and_then(|record| record.item.clone());
             let more = self.items(context, ItemRequest::Waiting { after })?;
             if more.is_empty() {
-                return Ok(records);
+                return Ok(by_pull_request(records));
             }
             records.extend(more);
         }
     }
+}
+
+/// Joins the records of one pull request, whose comments are kept apart when
+/// some were left on its page and others from the board.
+fn by_pull_request(records: Vec<ItemRecord>) -> Vec<ItemRecord> {
+    let its_pull_request = |record: &ItemRecord| {
+        record
+            .item
+            .as_ref()
+            .and_then(|item| item.pull_request.clone())
+    };
+    let mut joined: Vec<ItemRecord> = Vec::new();
+    for record in records {
+        let pull_request = its_pull_request(&record);
+        let same = joined
+            .iter_mut()
+            .find(|other| pull_request.is_some() && its_pull_request(other) == pull_request);
+        match same {
+            Some(same) => {
+                same.comments.extend(record.comments);
+                same.comments.sort_by_key(|comment| comment.at_unix_ms);
+            }
+            None => joined.push(record),
+        }
+    }
+    joined
 }
 
 /// The one card `name` stands for: by its branch, its worktree's path, or its
@@ -174,7 +205,7 @@ fn one(records: Vec<ItemRecord>, id: &str) -> Result<(ItemRef, Comment), AppErro
         (Some(comment), None) if !wanted.is_empty() => Ok(comment),
         (None, _) => Err(AppError::new(
             "work",
-            format!("No comment has the ID {id}. `cagents work comments` lists them."),
+            format!("No comment that waits has the ID {id}. `cagents work comments` lists them."),
         )),
         _ => Err(AppError::new(
             "work",
@@ -263,7 +294,8 @@ mod tests {
             text: text.into(),
             revision: 0,
             place,
-            earlier_pull_request: None,
+            head: None,
+            pull_request: None,
             given: None,
         }
     }
@@ -273,7 +305,6 @@ mod tests {
             project: "/app/.git".into(),
             key: ItemKey::Branch(branch.into()),
             pull_request: pull_request.map(str::to_owned),
-            worktree: None,
         };
         let lines = |first, last| {
             Some(Place::File {
@@ -316,6 +347,32 @@ mod tests {
         assert!(!shown.contains('\u{1b}'), "{shown}");
         assert_eq!(lines[7], "other  /app/.git");
         assert_eq!(human(&[], 0), "No comments");
+    }
+
+    #[test]
+    fn a_pull_request_is_listed_once_however_it_was_named() {
+        let [fix, other] = records().try_into().unwrap();
+        let mut page = fix.clone();
+        page.item = Some(ItemRef::of_pull_request(
+            "https://github.com/me/app/pull/7".into(),
+            "fix",
+        ));
+        page.comments = vec![Comment {
+            at_unix_ms: 1,
+            ..comment(9, "Newest", None)
+        }];
+        let mut unopened = other.clone();
+        unopened.comments[0].text = "Another branch".into();
+        let joined = by_pull_request(vec![page, fix, other, unopened]);
+        let says = |record: &ItemRecord| {
+            let comments = record.comments.iter();
+            comments.map(|it| it.text.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            says(&joined[0]),
+            ["Why?\nIt was fine", "\u{1b}[31mred", "Newest"]
+        );
+        assert_eq!(joined.len(), 3, "a branch without one is only itself");
     }
 
     #[test]

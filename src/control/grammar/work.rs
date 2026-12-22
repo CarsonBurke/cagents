@@ -83,7 +83,7 @@ pub enum WorkCommentsCommand {
         #[arg(long)]
         project: Option<PathBuf>,
     },
-    /// Change what a comment says.
+    /// Change what a comment that waits says.
     #[command(group(clap::ArgGroup::new("body").required(true).args(["text", "file"])))]
     Edit {
         /// The comment's ID, or the start of it, from `cagents work comments`.
@@ -91,7 +91,7 @@ pub enum WorkCommentsCommand {
         #[command(flatten)]
         message: super::messages::MessageArgs,
     },
-    /// Remove a comment.
+    /// Remove a comment that waits.
     Remove {
         /// The comment's ID, or the start of it, from `cagents work comments`.
         id: String,
