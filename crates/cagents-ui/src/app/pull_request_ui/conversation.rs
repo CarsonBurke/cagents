@@ -866,7 +866,7 @@ pub(super) fn view<'a>(
     shown: &dyn Fn(&Work<'_>) -> bool,
     openable: &dyn Fn(&Path) -> bool,
     files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
-    reviewable: &dyn Fn(&GitHubRepoKey, u64) -> bool,
+    reviewable: &dyn Fn(&GitHubRepoKey) -> bool,
     named_branch: &dyn Fn(&ConversationPullRequest) -> bool,
     candidate: &dyn Fn(&Path) -> Option<CandidateLink>,
 ) -> Vec<([u8; 32], Element<'a, Action>)> {
@@ -896,7 +896,7 @@ pub(super) fn view<'a>(
                 checks,
                 openable,
                 files,
-                row.is_some_and(|row| reviewable(&row.repository, row.number)),
+                row.is_some_and(|row| reviewable(&row.repository)),
                 row.is_some_and(named_branch),
                 item.worktree().and_then(candidate),
             ),

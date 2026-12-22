@@ -307,7 +307,8 @@ button (its tooltip reads "Pull requests in" and the project's name). It
 opens that project's open PRs, including those with no local worktree. The
 **pull request pane** shows open pull requests on the left, and the selected
 one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub.
+progress and links to GitHub. To open one that has merged or closed, search for
+its number, such as `#123`, and choose **Open #123**.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
@@ -535,12 +536,13 @@ another repository names that repository beneath its title. When GitHub can't
 be reached, rows keep their last known state and say when it was read.
 
 Pressing a row opens its work in a pane. A pull request opens in the
-[review pane](#pull-request-review), and the inspector stays as it was. It opens
-on GitHub instead when **Settings → Links → Open pull requests in** says so, when
-no project in the sidebar has its repository, or once it has merged or closed. A
-worktree without a pull request opens at its first uncommitted change in the diff
-editor; when it has none, its source control comes into view. A row stays marked
-while a pane shows its work.
+[review pane](#pull-request-review), also once it has merged or closed, and the
+inspector stays as it was. It opens on GitHub instead when **Settings → Links →
+Open pull requests in** says so, when no project in the sidebar has its
+repository, or while GitHub CLI isn't signed in. A worktree without a pull
+request opens at its first uncommitted change in the diff editor; when it has
+none, its source control comes into view. A row stays marked while a pane shows
+its work.
 
 Point at a pull request's row for its buttons: review it, open it on GitHub, or
 list its checks beneath the row, the ones most in need of attention first; choose

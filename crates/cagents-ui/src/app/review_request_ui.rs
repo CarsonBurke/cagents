@@ -22,6 +22,15 @@ pub(super) struct RepositoryLoadState {
 }
 
 impl RepositoryLoadState {
+    /// The GitHub repository `project`'s pull requests are read from: the one
+    /// its last refresh confirmed, or else the one its remotes name.
+    pub(super) fn read_repository(&self, project: ProjectId) -> Option<&GitHubRepoKey> {
+        self.github_availability
+            .get(&project)
+            .and_then(GitHubAvailability::repository_key)
+            .or_else(|| self.review_repositories.get(&project))
+    }
+
     /// Allocates the next globally ordered load generation for `project` and
     /// records it as the active generation for stale-reply filtering.
     pub(super) fn next_generation(&mut self, project: ProjectId) -> u64 {
@@ -288,12 +297,7 @@ impl Cagents {
         }
         // A listing can discover that authentication was lost after the
         // separate auth probe succeeded.
-        if matches!(
-            availability,
-            GitHubAvailability::Unauthenticated
-                | GitHubAvailability::MissingCli
-                | GitHubAvailability::UnsupportedCli
-        ) {
+        if availability.needs_setup() {
             self.repository_load.review_watches.remove(&project);
             return;
         }

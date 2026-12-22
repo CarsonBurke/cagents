@@ -2196,6 +2196,59 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
     assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
 }
 
+/// A pull request opened by its number has the pane from the moment it is
+/// asked for: its number shows while it is looked up, not the list it may
+/// not be on. Asked for again it keeps its place, unless it couldn't be
+/// read. One that can't be found, or is closed first, gives the list back.
+#[test]
+fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
+    let (mut state, _) = state();
+    let repository = target(35).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: repository.clone(),
+        worktree: "/repo".into(),
+    })));
+    assert!(!state.is_open());
+
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(state.shows(&repository, 35) && state.target().is_none());
+    assert!(!state.shows(&repository, 36));
+    let header = element_texts(state.header(false, false));
+    assert!(header.iter().any(|text| text == "#35"), "{header:?}");
+    assert_eq!(
+        element_texts(state.summary(false)),
+        ["Loading pull request"]
+    );
+    let close = press_named(|| state.header(false, false), "Close review").unwrap();
+    assert!(matches!(close.as_slice(), [Action::Close]), "{close:?}");
+
+    let asked = state.generation;
+    drop(state.update(Action::OpenNumber(35)));
+    assert_eq!(state.generation, asked, "the lookup under way goes on");
+    drop(state.update(Action::TargetLoaded {
+        generation: asked,
+        number: 35,
+        result: Ok(target(35)),
+    }));
+    assert!(state.shows(&repository, 35) && state.target().is_some());
+    let read = state.generation;
+    drop(state.update(Action::OpenNumber(35)));
+    assert_eq!(state.generation, read, "the open review keeps its place");
+    state.load = LoadState::Failed("Offline.".into());
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(state.shows(&repository, 35) && state.target().is_none());
+
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 35,
+        result: Err("Not found.".into()),
+    }));
+    assert!(!state.is_open());
+    drop(state.update(Action::OpenNumber(36)));
+    drop(state.update(Action::Close));
+    assert!(!state.is_open());
+}
+
 #[test]
 fn a_new_source_or_closed_lookup_rejects_old_browser_results() {
     let (mut state, _) = state();

@@ -568,36 +568,33 @@ impl Cagents {
             } => {
                 // It is what the user asked for last.
                 self.pull_request_inspector.unread_review = None;
-                match self.reviewable_project(&repository, number) {
+                match self.reviewable_project(&repository) {
                     Some(project) => self.review_pull_request(project, number),
-                    // A pull request no open project's GitHub state lists can
-                    // still be read on GitHub.
                     None => self.open_clicked_link(url),
                 }
             }
         }
     }
 
-    /// The open project whose review pane would open pull request `number`
-    /// of `repository`, when the settings send pull requests there and its
-    /// GitHub state lists it.
-    fn reviewable_project(&self, repository: &GitHubRepoKey, number: u64) -> Option<ProjectId> {
+    /// The open project whose review pane opens `repository`'s pull requests,
+    /// open or not, when the settings send them there and gh can read them.
+    fn reviewable_project(&self, repository: &GitHubRepoKey) -> Option<ProjectId> {
         if self.settings.pull_request_open_target != PullRequestOpenTarget::Review {
             return None;
         }
-        let project = self
-            .sidebar_model
+        let load = &self.repository_load;
+        self.sidebar_model
             .projects
             .iter()
+            .map(|project| project.id)
             .find(|project| {
-                self.repository_load
-                    .github_availability
-                    .get(&project.id)
-                    .and_then(GitHubAvailability::repository_key)
+                load.read_repository(*project)
                     .is_some_and(|own| own.same_repository(repository))
-            })?
-            .id;
-        self.pull_request_target(project, number).map(|_| project)
+                    && !load
+                        .github_availability
+                        .get(project)
+                        .is_some_and(GitHubAvailability::needs_setup)
+            })
     }
 
     /// How many files `row`'s pull request changes, preferring the count the
@@ -1080,10 +1077,7 @@ impl Cagents {
             .filter_map(|card| self.cards.get(&card))
             .any(|runtime| match (runtime, work) {
                 (CardRuntime::PullRequests(pane), conversation::Work::PullRequest { row, .. }) => {
-                    pane.review.target().is_some_and(|target| {
-                        target.pull_request.number == row.number
-                            && target.repository.same_repository(&row.repository)
-                    })
+                    pane.review.shows(&row.repository, row.number)
                 }
                 (CardRuntime::Repository(editor), conversation::Work::Worktree(worktree)) => {
                     editor.shows_diff() && editor.descriptor.worktree == worktree.path
@@ -1155,7 +1149,7 @@ impl Cagents {
             &|work| self.work_in_pane(work),
             &|path| self.lists_worktree(path),
             &|row| self.pull_request_files(row),
-            &|repository, number| self.reviewable_project(repository, number).is_some(),
+            &|repository| self.reviewable_project(repository).is_some(),
             &|row| self.pull_request_branch(row).is_some(),
             &|path| {
                 self.candidates_ui
@@ -1521,16 +1515,14 @@ mod tests {
         }
     }
 
-    /// The number of the pull request each review pane shows.
+    /// The pull request each review pane is on, of those numbered up to ten.
     fn reviewed(app: &Cagents) -> Vec<Option<u64>> {
         app.workspace
             .order()
             .filter_map(|card| match app.cards.get(&card)? {
-                CardRuntime::PullRequests(pane) => Some(
-                    pane.review
-                        .target()
-                        .map(|target| target.pull_request.number),
-                ),
+                CardRuntime::PullRequests(pane) => {
+                    Some((1..=10).find(|number| pane.review.shows(&repository(), *number)))
+                }
                 _ => None,
             })
             .collect()
@@ -1539,7 +1531,8 @@ mod tests {
     /// Pressing a pull request's row opens it in the review pane, beside the
     /// chat, and changes nothing in the inspector but the row's mark: no
     /// section unfolds or moves, and source control stays on the worktree it
-    /// showed. The next one takes the same pane over.
+    /// showed. The next one takes the same pane over, and one that isn't
+    /// among its project's open pull requests does the same.
     #[test]
     fn pressing_a_pull_request_opens_its_pane_and_leaves_the_inspector_alone() {
         use context_sections::Section;
@@ -1589,7 +1582,7 @@ mod tests {
         );
         assert!(marked(&app).is_empty());
 
-        for number in [7, 4] {
+        for number in [7, 9, 4] {
             drop(app.handle_pull_request_ui(press(number)));
             assert_eq!(reviewed(&app), [Some(number)], "one pane, showing the last");
             assert_eq!(marked(&app), [number]);
@@ -1603,8 +1596,13 @@ mod tests {
             "{names:?}"
         );
 
-        // One its project's GitHub state doesn't list can't be reviewed
-        // here, and says before the press that it opens on GitHub.
+        // With gh signed out only GitHub can show it, and its row says so
+        // before the press.
+        let load = &mut app.repository_load;
+        load.review_repositories.insert(project, repository());
+        load.github_availability
+            .insert(project, GitHubAvailability::Unauthenticated);
+        let names = context_sections::tests::card_names(&app, chat);
         assert!(
             names
                 .iter()
@@ -1614,6 +1612,41 @@ mod tests {
         drop(app.handle_pull_request_ui(press(9)));
         assert_eq!(reviewed(&app), [Some(4)]);
         assert_eq!(inspector(&app), before);
+    }
+
+    /// A pull request opens here when a project in the sidebar has its
+    /// repository, whether or not GitHub answered last time; the pane shows
+    /// what it read before, or says why it can't read.
+    #[test]
+    fn a_projects_pull_requests_open_here_while_github_is_out_of_reach() {
+        let (mut app, _) = working_app(&[], Vec::new());
+        let project = app.sidebar_model.projects[0].id;
+        assert_eq!(app.reviewable_project(&repository()), None);
+        app.repository_load
+            .review_repositories
+            .insert(project, repository());
+        for (availability, here) in [
+            (
+                GitHubAvailability::Failed {
+                    detail: "offline".into(),
+                },
+                true,
+            ),
+            (GitHubAvailability::Loading { confirmed: None }, true),
+            (GitHubAvailability::MissingCli, false),
+        ] {
+            app.repository_load
+                .github_availability
+                .insert(project, availability);
+            assert_eq!(
+                app.reviewable_project(&repository()),
+                here.then_some(project)
+            );
+        }
+        app.repository_load.github_availability.remove(&project);
+        assert_eq!(app.reviewable_project(&repository()), Some(project));
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Link;
+        assert_eq!(app.reviewable_project(&repository()), None);
     }
 
     /// The change a press opened in the diff editor, if it opened one.

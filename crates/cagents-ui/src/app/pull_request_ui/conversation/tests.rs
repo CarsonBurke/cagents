@@ -647,7 +647,7 @@ fn releasing_after_a_work_row_moves_does_not_open_the_row_that_replaced_it() {
             &|_| false,
             &|_| true,
             &|_| None,
-            &|_, _| false,
+            &|_| false,
             &|_| false,
             &|_| None,
         );
@@ -775,7 +775,7 @@ fn a_pull_request_title_runs_under_its_hidden_actions() {
             &|_| false,
             &|_| true,
             &|_| None,
-            &|_, _| true,
+            &|_| true,
             &|_| false,
             &|_| None,
         );

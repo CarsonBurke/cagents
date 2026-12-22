@@ -794,6 +794,8 @@ pub struct State {
     list_request: BrowserRequest,
     search: Option<RepositorySearch>,
     search_request: BrowserRequest,
+    /// The pull request being looked up by its number, until it opens.
+    opening: Option<u64>,
     /// The pull request opening by number couldn't be read, and why.
     open_error: Option<(u64, String)>,
     browser_query: String,
@@ -1062,6 +1064,7 @@ impl State {
             list_request: BrowserRequest::default(),
             search: None,
             search_request: BrowserRequest::default(),
+            opening: None,
             open_error: None,
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
@@ -1334,8 +1337,26 @@ impl State {
         self.selected.as_ref()
     }
 
+    /// The pull request the pane is on, from the moment it is asked for: one
+    /// opened by its number is still being looked up while there is no
+    /// target.
+    fn subject(&self) -> Option<(&GitHubRepoKey, u64)> {
+        match (&self.target, self.opening) {
+            (Some(target), _) => Some((&target.repository, target.pull_request.number)),
+            (None, Some(number)) => Some((&self.source.as_ref()?.repository, number)),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the pane is on a pull request rather than its list.
     pub fn is_open(&self) -> bool {
-        self.target.is_some()
+        self.subject().is_some()
+    }
+
+    /// Whether the pane is on pull request `number` of `repository`.
+    pub fn shows(&self, repository: &GitHubRepoKey, number: u64) -> bool {
+        self.subject()
+            .is_some_and(|(shown, open)| open == number && shown.same_repository(repository))
     }
 
     /// Resolves a listed number to a target when this state owns the list.
@@ -1709,6 +1730,7 @@ impl State {
                 match result {
                     Ok(target) => self.open(target),
                     Err(message) => {
+                        self.opening = None;
                         self.open_error = Some((number, message));
                         ActionTask::none()
                     }
@@ -1980,10 +2002,15 @@ impl State {
         let Some(source) = self.source.clone() else {
             return ActionTask::none();
         };
+        // Asked for again, it keeps its place, unless it couldn't be read.
+        if self.shows(&source.repository, number) && !matches!(self.load, LoadState::Failed(_)) {
+            return ActionTask::none();
+        }
         if self.block_discussion_navigation() {
             return ActionTask::none();
         }
         let closed = self.close();
+        self.opening = Some(number);
         self.open_error = None;
         let generation = self.generation;
         let cancellation = self.cancellation.clone();
@@ -2420,6 +2447,7 @@ impl State {
         self.review_catch_up_owed = false;
         self.review_catch_up_due = None;
         self.target = None;
+        self.opening = None;
         self.load = LoadState::Idle;
         self.refreshing = false;
         self.context = None;
@@ -3054,15 +3082,19 @@ impl State {
     /// that act on it as a whole. It keeps the height of the toolbar beside
     /// it, so the title, which needs more room than a toolbar row has, reads
     /// in [`Self::summary`] beneath it instead of being elided to a few
-    /// letters between the controls.
+    /// letters between the controls. While the pull request is being looked
+    /// up, only its number shows here and only Close works.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
-        let Some(target) = &self.target else {
+        let Some((repository, number)) = self.subject() else {
             return widget::Space::new().into();
         };
-        let pull_request = &target.pull_request;
-        let state = WorktreePullRequestState::from_github(pull_request);
-        let shown = state.unwrap_or(WorktreePullRequestState::Open);
-        let (icon, state_label) = (shown.icon(), shown.label());
+        let pull_request = self.target.as_ref().map(|target| &target.pull_request);
+        let state = pull_request.and_then(WorktreePullRequestState::from_github);
+        let icon = state.unwrap_or(WorktreePullRequestState::Open).icon();
+        let kind = state.map_or_else(
+            || "Pull request".to_owned(),
+            |state| format!("{} pull request", state.label()),
+        );
         let tone = design::Tone::Themed(
             state.map_or(design::muted_icon_color, WorktreePullRequestState::tone),
         );
@@ -3076,18 +3108,18 @@ impl State {
                         }
                     })))
                     .into(),
-                design::heading(format!("#{}", pull_request.number))
+                design::heading(format!("#{number}"))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
             ])
             .spacing(space::S)
             .align_y(Alignment::Center),
             format!(
-                "{state_label} pull request #{} in {}/{}",
-                pull_request.number, target.repository.owner, target.repository.name
+                "{kind} #{number} in {}/{}",
+                repository.owner, repository.name
             ),
         );
-        let busy = self.refreshing || self.load == LoadState::Loading;
+        let busy = self.opening.is_some() || self.refreshing || self.load == LoadState::Loading;
         // The review reads itself again on its own, so there is no control
         // for it, only this spinner while a read runs. It has a permanent
         // slot: mounting it only while busy would move the named controls
@@ -3115,7 +3147,11 @@ impl State {
         let mut controls: Vec<Element<'_, Action>> = vec![
             checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(Icon::PopOut, "Open on GitHub")
-                .on_press_maybe((!modal_open).then(|| Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(
+                    pull_request
+                        .filter(|_| !modal_open)
+                        .map(|found| Action::OpenUrl(found.url.clone())),
+                )
                 .into(),
             icon_button(Icon::Close, "Close review")
                 .on_press_maybe((!modal_open).then_some(Action::Close))
@@ -3148,7 +3184,10 @@ impl State {
     /// proposes merging which branch into which, and the review entry point.
     pub fn summary<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         let Some(target) = &self.target else {
-            return widget::Space::new().into();
+            return widget::container(design::caption("Loading pull request"))
+                .padding(space::M)
+                .width(Length::Fill)
+                .into();
         };
         let pull_request = &target.pull_request;
         let title = crate::interaction::tooltip(

@@ -1493,6 +1493,15 @@ impl GitHubAvailability {
         !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
     }
 
+    /// Whether nothing can be read from GitHub until gh is installed,
+    /// upgraded or signed in.
+    pub fn needs_setup(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingCli | Self::UnsupportedCli | Self::Unauthenticated
+        )
+    }
+
     pub fn guidance(&self) -> String {
         match self {
             Self::MissingCli => {
