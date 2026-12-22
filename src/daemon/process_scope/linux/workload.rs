@@ -15,11 +15,11 @@
 //!
 //! The provider starts its commands, so they begin in its leaf. A sweeper
 //! moves each one into its own leaf shortly after it starts: within
-//! [`FAST`] while the provider is active, [`SLOW`] otherwise, and up to
+//! [`FAST`] after activity that may announce it, [`SLOW`] otherwise, and up to
 //! [`QUIET`] for a provider that has long been quiet (below). Memory a
 //! command allocated before it moved stays charged to the provider leaf,
-//! because cgroup v2 does not move charges, so the sweeper is woken early
-//! whenever the provider reports activity. Command leaves are checked for
+//! because cgroup v2 does not move charges, so such activity wakes the
+//! sweeper early. Command leaves are checked for
 //! memory kills and collected once they empty, on the kernel's word: it
 //! reports a changed `cgroup.events` or `memory.events.local` through inotify,
 //! so a provider that leaves dozens of background commands running costs
@@ -27,15 +27,19 @@
 //! leaf's watch, as when the user's watches run out, leaves are read every
 //! [`SLOW`] until that leaf is collected.
 //!
-//! cgroup v2 reports no process creation, so finding new commands polls. A
-//! provider whose owner reports all its activity, its output and the input it
-//! is sent, does not start commands unannounced, and a running command's own
-//! children start in its leaf: once the provider has been quiet for a while,
-//! with no command left that only a timer would notice ending, sweeps slow
-//! towards [`QUIET`]. A provider idle for hours
-//! then wakes this thread rarely instead of every second. What it might still
-//! start unannounced while quiet, such as an idle-time hook, moves within
-//! [`QUIET`].
+//! cgroup v2 reports no process creation, so finding new commands polls. An
+//! owner may report all the provider's activity: its output and the input it
+//! is sent. A provider announces most commands that way, with the call that
+//! starts one, and a running command's own children start in its leaf. Text it
+//! streams announces none. So sweeps are [`FAST`] for [`FAST_FOR`] after
+//! anything else it writes or reads, and [`SLOW`] while it only streams text,
+//! as an agent does for most of its turn. Once the provider has been quiet for
+//! a while, with no command left that only a timer would notice ending, sweeps
+//! slow towards [`QUIET`], until it writes or reads again. A provider idle for
+//! hours then wakes this thread rarely instead of every second.
+//!
+//! What it starts unannounced, such as a hook, or long after announcing it,
+//! moves within [`SLOW`] while it streams and [`QUIET`] while it is quiet.
 //!
 //! The scope's `OOMPolicy=continue` keeps an OOM kill in one leaf from
 //! stopping the whole scope, which `stop` would do.
@@ -69,11 +73,11 @@ use crate::daemon::{
     process_scope::{CommandStop, CommandStopReporter, Killer},
 };
 
-const ROOT: &str = "/sys/fs/cgroup";
+pub(super) const ROOT: &str = "/sys/fs/cgroup";
 const PROVIDER: &str = "provider";
 const COMMAND: &str = "command-";
-/// Sweep interval while the provider reports activity, and for a while
-/// after a command moves.
+/// Sweep interval for [`FAST_FOR`] after activity that may announce a command,
+/// and after a command moves.
 const FAST: Duration = Duration::from_millis(50);
 const SLOW: Duration = Duration::from_secs(1);
 const FAST_FOR: Duration = Duration::from_secs(5);
@@ -211,9 +215,10 @@ impl ProviderScope {
         oomd_marked(directory)
     }
 
-    /// The owner will [`Self::poke`] on all of the provider's output and on
-    /// the input it sends, so a quiet provider is not about to start a
-    /// command and sweeps may slow while it stays quiet.
+    /// The owner will [`Self::poke`] on the input it sends the provider and
+    /// on its output, or [`Self::streamed`] on output that is only text, so a
+    /// quiet provider is not about to start a command and sweeps may slow
+    /// while it stays quiet.
     pub fn reports_activity(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper
@@ -227,6 +232,14 @@ impl ProviderScope {
     pub fn poke(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper.poke();
+        }
+    }
+
+    /// The provider streamed text: it is working, but this announces no
+    /// command.
+    pub fn streamed(&self) {
+        if let Some(sweeper) = &self.sweeper {
+            sweeper.streamed();
         }
     }
 
@@ -543,7 +556,7 @@ struct Shared {
     stop: AtomicBool,
     /// Milliseconds since `epoch` until which sweeps stay frequent.
     fast_until: AtomicU64,
-    /// Whether the owner pokes on every output and input, so quiet means no
+    /// Whether the owner reports every output and input, so quiet means no
     /// command is about to start.
     activity_reported: AtomicBool,
     epoch: Instant,
@@ -555,6 +568,15 @@ impl Shared {
         let until = (self.epoch.elapsed() + FAST_FOR).as_millis() as u64;
         let previous = self.fast_until.swap(until, Ordering::AcqRel);
         previous <= self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Counts the provider as active now, without fast sweeps. Returns
+    /// whether it was quiet for longer than [`SLOW`], so that the sweeper may
+    /// be waiting longer than that too.
+    fn stay_awake(&self) -> bool {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        let previous = self.fast_until.fetch_max(now, Ordering::AcqRel);
+        now.saturating_sub(previous) > SLOW.as_millis() as u64
     }
 
     /// How long to wait before the next sweep. `commands` is whether any
@@ -667,6 +689,12 @@ impl Sweeper {
 
     fn poke(&self) {
         if self.shared.hasten() {
+            poke(&self.poke);
+        }
+    }
+
+    fn streamed(&self) {
+        if self.shared.stay_awake() {
             poke(&self.poke);
         }
     }
@@ -1134,5 +1162,29 @@ mod tests {
         assert!(wait > SLOW && wait < QUIET, "{wait:?}");
         assert!(later.hasten(), "a poke wakes a slowed sweeper at once");
         assert_eq!(later.interval(false), FAST);
+    }
+
+    #[test]
+    fn streamed_text_keeps_sweeps_slow_until_a_poke() {
+        let streaming = shared(Duration::from_secs(60), true);
+        assert_eq!(streaming.interval(false), QUIET);
+        assert!(streaming.stay_awake(), "it may be in a QUIET wait");
+        for _ in 0..100 {
+            assert!(!streaming.stay_awake(), "later text wakes nothing");
+        }
+        assert_eq!(streaming.interval(false), SLOW, "neither fast nor quiet");
+        assert!(streaming.hasten(), "a tool call still wakes the sweeper");
+        assert!(!streaming.stay_awake());
+        assert_eq!(
+            streaming.interval(false),
+            FAST,
+            "text after the call does not end the fast period"
+        );
+        // A wait that began within SLOW of the last activity lasts SLOW.
+        let resumed = shared(SLOW * 3, true);
+        resumed
+            .fast_until
+            .store((SLOW * 3 - SLOW / 2).as_millis() as u64, Ordering::Release);
+        assert!(!resumed.stay_awake());
     }
 }

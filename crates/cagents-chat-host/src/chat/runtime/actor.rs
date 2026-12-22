@@ -272,7 +272,7 @@ impl Actor {
             .stderr
             .take()
             .ok_or("Provider stderr unavailable")?;
-        // Every read and write of the provider's pipes below pokes the scope.
+        // Every frame and write of the provider's pipes below reaches the scope.
         if let Some(scope) = self.child.as_ref().and_then(|c| c.scope.as_ref()) {
             scope.reports_activity();
         }
@@ -432,10 +432,17 @@ impl Actor {
                 partial_started = None;
                 parsed += 1;
                 let Some(frame) = frame else {
+                    self.poke_scope();
                     continue;
                 };
                 self.first_frame = true;
                 let step = self.adapter.receive(frame)?;
+                // Output often announces a command: move it soon.
+                if step.only_text() {
+                    self.streamed_to_scope();
+                } else {
+                    self.poke_scope();
+                }
                 self.provider_step(step)?;
                 startup_progress = Some(Instant::now());
             }
@@ -796,8 +803,6 @@ impl Actor {
                     Ok(n) => {
                         reserve_frame(&mut self.output, n)?;
                         self.output.extend_from_slice(&buffer[..n]);
-                        // Output often announces a command: move it soon.
-                        self.poke_scope();
                     }
                     Err(e) if !provider_exited && e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(format!("Provider stdout: {e}")),
@@ -843,11 +848,18 @@ impl Actor {
             self.write_started = None;
         }
     }
-    /// The provider read input or wrote output, so it may be about to start
-    /// a command: move it to a leaf of its own soon.
+    /// The provider read input or wrote more than text, so it may be about
+    /// to start a command: move it to a leaf of its own soon.
     pub(super) fn poke_scope(&self) {
         if let Some(scope) = self.child.as_ref().and_then(|c| c.scope.as_ref()) {
             scope.poke();
+        }
+    }
+    /// The provider wrote only text: it is at work, but is not announcing a
+    /// command. An agent streams text most of the time it works.
+    fn streamed_to_scope(&self) {
+        if let Some(scope) = self.child.as_ref().and_then(|c| c.scope.as_ref()) {
+            scope.streamed();
         }
     }
 
@@ -1991,6 +2003,7 @@ impl Actor {
             history_append: None,
             compaction: None,
             suppress_current_notification: false,
+            thinking_progress: false,
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,

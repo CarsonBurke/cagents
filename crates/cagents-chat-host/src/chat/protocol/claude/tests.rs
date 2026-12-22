@@ -89,6 +89,68 @@ fn embedded_frames_are_recognized_without_flagging_ordinary_text() {
     );
 }
 
+/// The daemon looks for new commands often after any frame but these.
+#[test]
+fn only_streamed_text_announces_no_command() {
+    // As a live agent's run: every frame then also names its session and run.
+    let mut adapter = Claude {
+        ready: true,
+        execution: Some(crate::model::RunId::new()),
+        ..Claude::default()
+    };
+    let mut announces = |mut frame: Value| {
+        frame["session_id"] = json!("11111111-2222-4333-8444-555555555555");
+        !adapter.receive(frame).unwrap().only_text()
+    };
+    let event = |event: Value| json!({"type":"stream_event","event":event});
+    assert!(announces(event(
+        json!({"type":"message_start","message":{"id":"m"}})
+    )));
+    for (index, block, delta) in [
+        (
+            0,
+            json!({"type":"thinking","thinking":""}),
+            json!({"type":"thinking_delta","thinking":"More"}),
+        ),
+        (
+            1,
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":"More"}),
+        ),
+    ] {
+        assert!(announces(event(
+            json!({"type":"content_block_start","index":index,"content_block":block})
+        )));
+        let hastened = (0..50)
+            .filter(|_| {
+                announces(event(
+                    json!({"type":"content_block_delta","index":index,"delta":delta}),
+                ))
+            })
+            .count();
+        assert_eq!(hastened, 0, "{delta}");
+        assert!(!announces(
+            json!({"type":"system","subtype":"thinking_tokens","estimated_tokens":50})
+        ));
+        assert!(announces(event(
+            json!({"type":"content_block_stop","index":index})
+        )));
+    }
+    for tool in [
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"Bash","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"make\"}"}}),
+        json!({"type":"content_block_stop","index":2}),
+    ] {
+        assert!(announces(event(tool.clone())), "{tool}");
+    }
+    assert!(announces(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"make"}}]}})
+    ));
+    assert!(announces(
+        json!({"type":"user","uuid":"u","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"done"}]}})
+    ));
+}
+
 #[test]
 fn a_reply_of_only_unknown_content_says_it_was_omitted() {
     let private = "private protocol payload";

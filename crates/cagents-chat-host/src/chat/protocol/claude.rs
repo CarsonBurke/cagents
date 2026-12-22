@@ -3518,9 +3518,9 @@ impl Claude {
             | "api_retry"
             // A side question's progress; its answer is the control response.
             | "control_request_progress"
-            | "thinking_tokens"
             | "vcs_state_changed"
             | "elicitation_complete" => {}
+            "thinking_tokens" => step.thinking_progress = true,
             other => self.warn_unknown("system", other),
         }
         Ok(())

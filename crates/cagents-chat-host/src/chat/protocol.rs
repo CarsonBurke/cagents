@@ -1,5 +1,6 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
 use super::{Command, Event, Launch};
+use crate::agent_execution::ProviderEvent;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -668,6 +669,9 @@ pub struct Step {
     /// Written in order before the next incoming frame is processed.
     pub writes: Vec<Value>,
     pub events: Vec<Event>,
+    /// The frame only counted what the provider has thought so far, which it
+    /// may send instead of the thinking itself.
+    pub thinking_progress: bool,
     /// Persisted rows discovered at an established position after opening.
     pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
@@ -680,6 +684,31 @@ pub struct Step {
     /// into the same run. Each begins an exchange of its own rather than
     /// steering the work before it.
     pub follow_ups: Vec<String>,
+}
+
+impl Step {
+    /// Whether this is only more of a message's text or thinking, with the
+    /// session and run that providers name on every frame. Every tool call,
+    /// hook, request and turn boundary is another kind of event, or none this
+    /// build knows, so a call that is about to start a command is something for
+    /// which this is false.
+    pub(in crate::chat) fn only_text(&self) -> bool {
+        let mut text = self.thinking_progress;
+        self.writes.is_empty()
+            && self.events.iter().all(|event| match event {
+                Event::TextDelta { .. } | Event::SubagentTextDelta { .. } => {
+                    text = true;
+                    true
+                }
+                Event::Session { title: None, .. }
+                | Event::Execution {
+                    event: ProviderEvent::Scope,
+                    ..
+                } => true,
+                _ => false,
+            })
+            && text
+    }
 }
 
 #[derive(Debug)]
