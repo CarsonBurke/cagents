@@ -1179,7 +1179,7 @@ a test verdict still waiting to be sent. If the tip compiled, it then builds
 the three executables [native evidence](#native-evidence) uses, before that
 tip's tests: a test pass runs a lane per tick over hours, and Before sides
 near main's tip would otherwise compile main themselves meanwhile. It gives
-way to newer tips for at most two hours, counted until a build is kept, and
+way to newer tips for at most two hours, counted until a build finishes, and
 then builds the newest checked commit. While a
 pass of another commit is running, it builds at most one tip each half hour.
 It keeps the executables under `builds/` for the six newest built commits,

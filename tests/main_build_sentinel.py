@@ -2281,6 +2281,62 @@ for name in BINS:
             self.tick()
         self.assertEqual(self.evidence_builds(), [merged[2]])
 
+    def test_main_is_checked_between_an_evidence_build_and_a_pass_that_turns_overdue_during_it(self):
+        built = self.with_evidence_tool()
+        keep_build = sentinel.keep_main_build
+        merged = []
+
+        def keep_slowly(*args):
+            keep_build(*args)
+            if not merged:
+                merged.append(self.commit("lands during the evidence build"))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+
+        self.state.mkdir()
+        (self.state / "state.json").write_text(json.dumps(
+            {"background_tests": {"since": self.now - sentinel.TEST_PASS_YIELD_LIMIT + 60}}))
+        with patch.object(sentinel, "keep_main_build", side_effect=keep_slowly):
+            self.tick()
+            self.assertEqual((self.evidence_builds(), self.recorded_tests()), ([built], []))
+            self.tick()
+        # Overdue from the start of this tick, the pass goes before evidence.
+        self.assertEqual(self.recorded_tests(), [[merged[0], lane] for lane in sentinel.TEST_LANES])
+        self.assertEqual(self.evidence_builds(), [built])
+
+    def test_a_failed_fetch_after_a_check_leaves_the_tests_running(self):
+        self.with_evidence_tool()
+        check = sentinel.check_commit
+        moved = self.root / "unreachable"
+
+        def check_then_lose_the_remote(*args, **kwargs):
+            result = check(*args, **kwargs)
+            self.origin.rename(moved)
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        with patch.object(sentinel, "check_commit", side_effect=check_then_lose_the_remote):
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [self.saved()["checked"]])
+        self.assertEqual([lane for _, lane in self.recorded_tests()], list(sentinel.TEST_LANES))
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.tick()
+
+    def test_main_is_not_fetched_again_before_a_verdict_is_reported(self):
+        self.with_evidence_tool()
+        with patch.object(sentinel, "keep_main_build"), \
+                patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")), \
+                self.assertRaisesRegex(RuntimeError, "rate limit"):
+            self.tick()
+        tested = self.saved()["tests_pending"]
+        self.commit("lands before the verdict is reported")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        with patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")), \
+                self.assertRaisesRegex(RuntimeError, "rate limit"):
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.assertFalse(self.saved()["queue"])
+
     def test_an_evidence_build_that_got_no_slot_keeps_its_age_for_the_next_tip(self):
         self.with_evidence_tool()
         (self.origin / "busy-evidence").touch()
