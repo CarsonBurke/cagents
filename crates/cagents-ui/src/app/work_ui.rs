@@ -10,16 +10,18 @@ pub(super) mod transport;
 const CLOCK: Duration = Duration::from_secs(30);
 
 impl Cagents {
-    /// Whether an open Work pane is currently showing the board/list on screen
-    /// in a visible window.
+    /// Whether an open Work pane is showing what is on the board, in one of
+    /// its own layouts or as the candidates, on screen in a visible window.
     pub(super) fn work_board_watched(&self) -> bool {
-        self.refresh_ui.watching() && !self.work_ui.shows_other() && self.work_pane_visible()
+        self.refresh_ui.watching()
+            && self.work_ui.layout().reads_board()
+            && self.work_pane_visible()
     }
 
     /// Only a Work pane the user can see keeps the daemon's listings fresh.
     pub(super) fn work_subscription(&self) -> Subscription<Message> {
         // The checkouts come from the window's own project model, and the
-        // candidates from reads of their own.
+        // agents from reads of their own.
         if !self.work_board_watched() {
             return Subscription::none();
         }
@@ -69,6 +71,7 @@ impl Cagents {
         }
         let shown = self.work_ui.layout();
         let effect = self.work_ui.update(action);
+        self.show_candidates_board();
         self.fold_worktrees_filter(false);
         // The candidates are read as they or the checkouts, which link to
         // them, come on screen; the poll keeps them fresh after.
@@ -487,6 +490,104 @@ mod tests {
             2,
             "uncovered window resumes watching Work"
         );
+    }
+
+    /// The candidates are the board's work, so they follow it as the board
+    /// itself does. The checkouts do not.
+    #[test]
+    fn the_candidates_follow_the_board() {
+        use crate::work_ui::{CardRef, Layout};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        app.refresh_ui.focused = true;
+        drop(app.open_utility_card(CardKind::Work));
+        app.workspace.resize_viewport(1200.0);
+        app.workspace.native_scroll(0.0, 1200.0);
+        for (layout, followed) in [
+            (Layout::Worktrees, 0),
+            (Layout::Board, 2),
+            (Layout::Candidates, 2),
+        ] {
+            drop(app.update_work_ui(Action::Layout(layout)));
+            assert_eq!(subscriptions(&app), followed, "{layout:?}");
+        }
+
+        let watched = subscription_ids(&app);
+        let push = |app: &mut Cagents, revision, branches: &[&str]| {
+            let items = branches
+                .iter()
+                .map(|branch| crate::work::Item {
+                    project: "/src/atlas/.git".into(),
+                    project_name: "atlas".into(),
+                    key: crate::work::ItemKey::Branch((*branch).into()),
+                    branch: Some((*branch).into()),
+                    worktree: None,
+                    head: None,
+                    comparison: Some(crate::work::Comparison {
+                        base: "origin/main".into(),
+                        ahead: 1,
+                        behind: 0,
+                    }),
+                    dirty: None,
+                    pull_request: None,
+                    linear: None,
+                    sessions: Vec::new(),
+                    last_activity: None,
+                    error: None,
+                    column: crate::work::Column::Active,
+                    derived: crate::work::Column::Active,
+                    pinned: false,
+                    head_comparison: None,
+                    subject: None,
+                    summary: None,
+                    size: None,
+                    record: Default::default(),
+                })
+                .collect();
+            let projects = vec![crate::work::Project {
+                repository: "/src/atlas/.git".into(),
+                name: "atlas".into(),
+                root: Some("/src/atlas".into()),
+                base: Some("origin/main".into()),
+                scanned_at_unix_ms: Some(1_000),
+                scan_error: None,
+                forge: crate::work::Forge::NotGitHub,
+            }];
+            let generation = app.work_ui.watch_generation();
+            drop(app.update_work_ui(Action::Watched(
+                generation,
+                Watch::Board {
+                    version: BoardVersion {
+                        daemon: Arc::new(HostSessionProof {
+                            host_session_id: crate::model::HostSessionId::new("host"),
+                            boot_id: crate::model::BootId::new("boot"),
+                            host_incarnation: crate::model::HostIncarnation::new("one"),
+                        }),
+                        revision,
+                    },
+                    board: Arc::new(crate::work::Board {
+                        generated_at_unix_ms: 1_000,
+                        stale_after_days: 7,
+                        projects,
+                        items,
+                        linear_unavailable: None,
+                    }),
+                    first: revision == 1,
+                },
+            )));
+        };
+        let card = |branch: &str| CardRef {
+            project: "/src/atlas/.git".into(),
+            key: crate::work::ItemKey::Branch(branch.into()),
+        };
+        push(&mut app, 1, &["fix/seam"]);
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::SelectAll));
+        assert_eq!(app.candidates_ui.selected(), [card("fix/seam")]);
+        push(&mut app, 2, &["feat/labels"]);
+        assert!(app.candidates_ui.selected().is_empty(), "it was landed");
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::SelectAll));
+        assert_eq!(app.candidates_ui.selected(), [card("feat/labels")]);
+        assert_eq!(subscription_ids(&app), watched, "over the one watch");
     }
 
     fn subscription_ids(app: &Cagents) -> Vec<u64> {

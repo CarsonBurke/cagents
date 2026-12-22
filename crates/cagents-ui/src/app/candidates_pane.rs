@@ -1,16 +1,22 @@
-//! The Work pane's Candidates view, as the application drives it: reading
-//! candidates and live sessions from the daemon and Git off the update
-//! thread, and carrying out a page's actions through the window's own
-//! handlers, so a candidate's channel, its pull request dialog and its
-//! worktree's deletion work as they do from the sidebar.
+//! The Work pane's Candidates view, as the application drives it: handing it
+//! the Work board, reading what was filed and the live sessions from the
+//! daemon and Git off the update thread, and carrying out a page's actions
+//! through the window's own handlers, so a candidate's channel, its pull
+//! request dialog and its worktree's deletion work as they do from the
+//! sidebar.
 use super::work_ui::transport;
 use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
-    Action, Bulk, BulkResults, Effect, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Bulk, BulkResults, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
+use crate::work_ui::{CardRef, Destination};
+
+/// How much of the list stays in view over the old rows' line as it unfolds
+/// them.
+const KEPT_ABOVE: f32 = 120.0;
 
 impl Cagents {
     /// Whether the window offers candidates. While it does not, it neither
@@ -159,6 +165,7 @@ impl Cagents {
             return Task::none();
         }
         self.refresh_candidates_pane();
+        self.show_candidates_board();
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         effects.extend(
             self.candidates_ui
@@ -170,6 +177,13 @@ impl Cagents {
                 .map(|effect| self.candidates_effect(effect))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Hands the view the Work board as it is now, while the pane shows it.
+    pub(super) fn show_candidates_board(&mut self) {
+        if self.candidates_enabled() && self.work_ui.shows_candidates() {
+            self.candidates_ui.show_board(self.work_ui.board());
+        }
     }
 
     /// Takes the window's projects and settings again, as the Worktrees view
@@ -291,21 +305,20 @@ impl Cagents {
             Effect::Focus(control) | Effect::Reveal(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
             }
+            Effect::RevealAfter(control) => {
+                crate::ui_controls::reveal_near_top(control, widget::Id::new(LIST_ID), KEPT_ABOVE)
+                    .map(cosmic::Action::App)
+            }
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
-            Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
+            Effect::Show(card) => self.open_candidate(card),
+            Effect::Work(action) => self.update_work_ui(*action),
             Effect::SavePullRequestFilter(filter) => self.save_pull_request_filter(filter),
             Effect::List(ticket, known) => candidates_read(
                 super::request_failure::Activity::ViewCandidates,
                 move |client, authority| list(client, authority, known),
                 move |result| Action::Listed(ticket, result),
-            ),
-            // Uncounted candidates are counted again with the next list.
-            Effect::Stats(requests) => blocking(
-                move || git::stats(requests),
-                Action::Stats,
-                Action::Stats(Vec::new()),
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
             Effect::Queue { ids, mode } => {
@@ -354,6 +367,44 @@ impl Cagents {
                 });
                 Task::none()
             }
+        }
+    }
+
+    /// Opens a row's work where the window reads it today: its open pull
+    /// request, the page of what was filed from it, or else its worktree.
+    fn open_candidate(&mut self, card: CardRef) -> Task<Message> {
+        let item = self
+            .work_ui
+            .board()
+            .and_then(|board| board.items.iter().find(|item| card.names(item)));
+        let pull_request = item
+            .and_then(|item| item.pull_request.as_ref())
+            .filter(|pull_request| pull_request.state == crate::work::PullRequestState::Open)
+            .map(|pull_request| Destination::PullRequest {
+                number: pull_request.number,
+                url: pull_request.url.clone(),
+            });
+        let filed = self.candidates_ui.filed_from(&card).map(|filed| filed.id);
+        if pull_request.is_none()
+            && let Some(filed) = filed
+        {
+            let effects = self.candidates_ui.open_page(filed);
+            return Task::batch(
+                effects
+                    .into_iter()
+                    .map(|effect| self.candidates_effect(effect))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let destination = pull_request.or_else(|| {
+            let worktree = item?.worktree.as_ref()?;
+            Some(Destination::Worktree(worktree.path.clone()))
+        });
+        match destination {
+            Some(destination) => {
+                self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
+            }
+            None => Task::none(),
         }
     }
 
@@ -625,7 +676,7 @@ fn list(
     };
     let mut candidates = Vec::new();
     let mut before = None;
-    let truncated = loop {
+    loop {
         match client.candidates(
             authority.clone(),
             Request::List {
@@ -637,21 +688,15 @@ fn list(
             Response::List(page) => {
                 candidates.extend(page.candidates);
                 match page.earlier {
-                    Some(_) if candidates.len() >= MAX_LISTED => break true,
-                    Some(earlier) => before = Some(earlier),
-                    None => break false,
+                    Some(earlier) if candidates.len() < MAX_LISTED => before = Some(earlier),
+                    _ => break,
                 }
             }
             response => return Err(unexpected(&response)),
         }
-    };
+    }
     candidates.truncate(MAX_LISTED);
-    Ok(Some(Listed {
-        candidates,
-        sessions: sessions(client),
-        truncated,
-        revision,
-    }))
+    Ok(Some(Listed::new(candidates, sessions(client), revision)))
 }
 
 /// One candidate, its newest events and who is working; `None` when
@@ -883,6 +928,46 @@ const GIT_FAILED: &str = "Git stopped unexpectedly";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Work filed for review has a page to read, which its row opens and
+    /// leaving gives the keyboard back to.
+    #[test]
+    fn a_row_opens_the_page_of_what_was_filed_from_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        let filed = wire::Candidate {
+            id: CandidateId::from(uuid::Uuid::from_u128(7)),
+            title: "Close the seam".into(),
+            description: String::new(),
+            project: "/src/atlas/.git".into(),
+            worktree: "/trees/atlas-seam".into(),
+            branch: "fix/seam".into(),
+            base_branch: "refs/heads/main".into(),
+            author: None,
+            created_ms: 100,
+            updated_ms: 100,
+            state: wire::State::Open,
+            channel: None,
+            last_viewed_ms: None,
+            worktree_gone: false,
+            session_ended: false,
+        };
+        let id = filed.id;
+        let card = CardRef {
+            project: filed.project.clone(),
+            key: crate::work::ItemKey::Branch(filed.branch.clone()),
+        };
+        let ticket = app.candidates_ui.reading_ticket().expect("a read");
+        drop(app.update_candidates_ui(Action::Listed(
+            ticket,
+            Ok(Some(Listed::new(vec![filed], Vec::new(), None))),
+        )));
+        drop(app.update_candidates_ui(Action::Click(card)));
+        assert_eq!(app.candidates_ui.page().map(|page| page.id()), Some(id));
+        drop(app.update_candidates_ui(Action::Back));
+        assert!(app.candidates_ui.page().is_none());
+    }
 
     #[test]
     fn changed_since_distinguishes_unchanged_moved_and_unversioned_daemons() {

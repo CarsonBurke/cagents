@@ -18065,12 +18065,7 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     // A read's answer still lists nothing.
     let _ = app.update(Message::CandidatesUi(Action::Listed(
         crate::live_read::Ticket::outdated(),
-        Ok(Some(Listed {
-            candidates: vec![dismissed],
-            sessions: Vec::new(),
-            truncated: false,
-            revision: None,
-        })),
+        Ok(Some(Listed::new(vec![dismissed], Vec::new(), None))),
     )));
     assert!(app.candidates_ui.candidates().is_empty());
 
@@ -18612,12 +18607,7 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
             .expect("a read in flight");
         drop(app.update(Message::CandidatesUi(Action::Listed(
             ticket,
-            Ok(Some(Listed {
-                candidates: Vec::new(),
-                sessions: Vec::new(),
-                truncated: false,
-                revision: None,
-            })),
+            Ok(Some(Listed::new(Vec::new(), Vec::new(), None))),
         ))));
         assert!(!app.candidates_ui.reading());
     };

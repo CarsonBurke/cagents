@@ -1,17 +1,20 @@
-//! The Candidates view of the Work pane: the work agents filed for review
-//! before it becomes a pull request, listed as a forge lists pull requests,
-//! and each one's page, where the user reads what changed, tells the agent
-//! what to do next, and opens the pull request or dismisses the candidate.
+//! The Candidates view of the Work pane: every branch in progress and every
+//! open pull request, as one list across projects to go through, pick from
+//! and act on. What an agent filed for review is the same work under a title
+//! and description of its own, and has a page, where the user reads what
+//! changed, tells the agent what to do next, and opens the pull request or
+//! dismisses it.
 //!
-//! The daemon owns candidates; this view only reads and asks. Every read and
-//! every Git command runs where the application sends it, off the update
-//! thread, and comes back as an [`Action`]: the view never blocks to learn
-//! anything. A list row's facts that the daemon does not keep, such as the
-//! pull request its worktree has, come from the window's own project model,
-//! as the Worktrees view's do.
+//! The daemon owns all of it. The branches and pull requests are the Work
+//! board's ([`crate::work_ui`]), which the daemon pushes; what was filed is
+//! read on a schedule. Every read and every Git command runs where the
+//! application sends it, off the update thread, and comes back as an
+//! [`Action`]: the view never blocks to learn anything.
 
 pub mod git;
+mod list;
 pub mod page;
+mod rows;
 pub mod selection;
 #[cfg(test)]
 mod tests;
@@ -20,100 +23,47 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
-use cosmic::{
-    Element,
-    iced::{self, Alignment, Length, Padding},
-    widget,
-};
+use cosmic::{Element, iced, widget};
 
 pub use page::{COMPOSER_ID, Destination, Draft, Outgoing, Page, PageTab, TIMELINE_PAGE};
 pub use selection::Selection;
 
+use rows::{Counts, Figures, Filter, Line, Listing, Row, Standing};
+
 use crate::{
     agent::{ActivityState, Provider},
     candidates::{Candidate, CandidateId, Revision, State as CandidateState, StewardMode},
-    design::{self, Tone, space},
+    design,
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
     sidebar::SidebarProject,
-    ui_controls::{
-        Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
-        popover_choice, popover_item,
-        search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
-    },
-    work_ui::Layout,
+    ui_controls::{Icon, listbox::option_id},
+    work::Board,
+    work_ui::{self, CardRef},
 };
 
-/// The search button the filter opens from, and returns to.
-pub const FILTER_TOGGLE_ID: &str = "candidates.filter.toggle";
-/// The filter's field, while it is open.
+/// The field that filters the list.
 pub const FILTER_ID: &str = "candidates.filter";
-const FILTER: SearchIds = SearchIds {
-    button: FILTER_TOGGLE_ID,
-    field: FILTER_ID,
-};
 /// The scrolled list of candidates, which the keyboard walks.
 pub const LIST_ID: &str = "candidates.list";
 const PROJECT_CONTROL_ID: &str = "candidates.project";
-const SORT_CONTROL_ID: &str = "candidates.sort";
-const PULL_REQUESTS_CONTROL_ID: &str = "candidates.pull-requests";
 const STEWARD_CONTROL_ID: &str = "candidates.steward";
-const MENU_WIDTH: f32 = 300.0;
-/// A row's height before it has been measured: title, then what names it.
-const ROW_ESTIMATE: f32 = 56.0;
-/// The most candidates the list reads, a page at a time.
+/// The most filed candidates the list reads, a page at a time.
 pub const MAX_LISTED: usize = 1_000;
-/// How often the list is checked while it, or a view linking to it, is on
-/// screen. A check is one small revision request; the list itself is read
-/// only when the revision moved. It matches how often the daemon looks at
-/// the candidates' branches and sessions while someone asks.
-pub const LIST_POLL: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Which candidates the list shows, as a forge's Open and Closed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Tab {
-    /// Waiting on the user, or queued for an agent to steward.
-    #[default]
-    Open,
-    /// Promoted to a pull request, or dismissed.
-    Closed,
-}
-
-impl Tab {
-    pub fn admits(self, state: &CandidateState) -> bool {
-        let open = matches!(state, CandidateState::Open | CandidateState::Queued { .. });
-        match self {
-            Self::Open => open,
-            Self::Closed => !open,
-        }
-    }
-}
-
-/// The order the list shows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Sort {
-    /// Newest filed first, which holds still while agents work.
-    #[default]
-    Newest,
-    Oldest,
-    /// Most recently changed first.
-    Updated,
-}
-
-impl Sort {
-    const ALL: [Self; 3] = [Self::Newest, Self::Oldest, Self::Updated];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Newest => "Newest",
-            Self::Oldest => "Oldest",
-            Self::Updated => "Recently updated",
-        }
-    }
-}
+/// How often what was filed is checked while it, or a view linking to it, is
+/// on screen. A check is one small revision request; the candidates
+/// themselves are read only when the revision moved. It matches how often
+/// the daemon looks at the candidates' branches and sessions while someone
+/// asks.
+pub const LIST_POLL: Duration = Duration::from_secs(10);
+/// How long the rows hold their places after the person last did something
+/// here. Work that changes meanwhile changes where it stands; only when they
+/// have been away a while is it sorted again.
+const SETTLED: Duration = Duration::from_secs(10 * 60);
 
 /// A live agent session as the daemon's directory reports it, for naming a
 /// candidate's author and saying whether anyone works on it now.
@@ -126,14 +76,6 @@ pub struct Session {
     pub state: ActivityState,
     pub worktree: Option<PathBuf>,
     pub channel: Option<ChannelId>,
-}
-
-/// What an agent working on a candidate is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Activity {
-    /// Waiting on the user, for permission, an answer or a plan's review.
-    Waiting,
-    Working,
 }
 
 /// Whether the user has seen a candidate as it is now.
@@ -175,6 +117,8 @@ pub struct Facts {
     pub channels: HashMap<ChannelId, String>,
     /// The worktrees the window lists, which can be opened and deleted.
     pub worktrees: HashSet<PathBuf>,
+    /// The picture of each project that has one, by its key.
+    pub avatars: HashMap<PathBuf, iced::advanced::image::Handle>,
 }
 
 impl Facts {
@@ -185,6 +129,11 @@ impl Facts {
             facts
                 .projects
                 .insert(project.repository.clone(), project.name.clone());
+            if let Some(avatar) = &project.avatar {
+                facts
+                    .avatars
+                    .insert(project.repository.clone(), avatar.clone());
+            }
             for worktree in &project.worktrees {
                 facts.worktrees.insert(worktree.path.clone());
                 if let Some(pull_request) = worktree.pull_request() {
@@ -225,13 +174,35 @@ impl Facts {
 /// What a list read brings back.
 #[derive(Debug, Clone)]
 pub struct Listed {
-    pub candidates: Vec<Candidate>,
-    pub sessions: Vec<Session>,
-    /// Whether there were more than [`MAX_LISTED`].
-    pub truncated: bool,
+    candidates: Vec<Candidate>,
+    /// What each says first, by position among the candidates.
+    summaries: Vec<Option<String>>,
+    sessions: Vec<Session>,
     /// The daemon's revision of the candidates, read before the pages, or
     /// `None` from a daemon that keeps none.
-    pub revision: Option<Revision>,
+    revision: Option<Revision>,
+}
+
+impl Listed {
+    /// Takes what was read, and reads each description's first sentence
+    /// here, where the list was read rather than where it is drawn.
+    pub fn new(
+        candidates: Vec<Candidate>,
+        sessions: Vec<Session>,
+        revision: Option<Revision>,
+    ) -> Self {
+        Self {
+            summaries: candidates.iter().map(summary).collect(),
+            candidates,
+            sessions,
+            revision,
+        }
+    }
+}
+
+/// What a filed candidate's description says first.
+fn summary(candidate: &Candidate) -> Option<String> {
+    crate::work::first_sentence(&candidate.description)
 }
 
 /// The list's read, which is checked against the daemon's revision first.
@@ -271,48 +242,55 @@ pub type BulkResults = Vec<(CandidateId, Result<Box<Candidate>, String>)>;
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    /// The filter; [`SearchEvent::Open`] is also Find in pane.
-    Filter(SearchEvent),
-    Tab(Tab),
+    /// What is typed in the filter field.
+    Query(String),
+    /// Moves the keyboard to the filter field, as Find in pane does.
+    Find,
+    /// The filter field's clear button, and Escape in it: empties it, or
+    /// once it is empty gives the keyboard back to the list.
+    ClearFilter,
     ProjectMenu(bool),
     Project(Option<PathBuf>),
-    SortMenu(bool),
-    Sort(Sort),
-    PullRequestMenu(bool),
     PullRequests(PullRequestFilter),
+    /// Shows only the work an agent is on, or all of it again.
+    WorkedOn(bool),
+    /// Lets go of every choice that narrows the list, but not of what is
+    /// typed.
+    ShowAll,
+    /// Lists the work nobody touched for long, or folds it away.
+    Old(bool),
     /// Escape closed an open menu: focus goes back to what opened it.
     Dismiss(widget::Id),
-    /// Shows one of the pane's other views instead.
-    Layout(Layout),
-    /// Reads the list and the open page again now: Try again, or a change
-    /// made here that they should show.
+    /// Reads what was filed and the open page again now: Try again, or a
+    /// change made here that they should show.
     Refresh,
-    /// Reads the list and the open page when each is due: their schedule.
+    /// Reads what was filed and the open page when each is due: their
+    /// schedule.
     Tick,
-    /// The answer to a list read: `None` when the revision it checked
-    /// first was the one the list shown was read at.
+    /// The answer to a read of what was filed: `None` when the revision it
+    /// checked first was the one last read.
     Listed(Ticket, Result<Option<Listed>, String>),
-    Stats(Vec<(CandidateId, git::Stat)>),
-    /// The keyboard moves through the list, by this many rows.
+    /// The keyboard moves through the list, by this many lines.
     Step(isize),
-    /// Opens the candidate under the keyboard.
+    /// The keyboard moves by this many lines, selecting what it passes.
+    Extend(isize),
+    /// Opens the work under the keyboard, or the line of old rows.
     OpenCurrent,
-    Open(CandidateId),
-    /// A row was clicked: it opens, or with Ctrl or Shift held, selects.
-    Click(CandidateId),
-    /// A row's checkbox: adds the row to the selection or takes it out.
-    Check(CandidateId),
     /// Selects the row under the keyboard, or takes it out.
     ToggleCurrent,
-    /// Moves the keyboard by this many rows, selecting as it goes.
-    Extend(isize),
-    /// Selects every candidate the list shows.
+    /// A row was clicked: it opens, or with Ctrl or Shift held, selects.
+    Click(CardRef),
+    /// A row's own mark: adds the row to the selection or takes it out.
+    Check(CardRef),
+    /// A project's own mark: the same for every row listed under it.
+    CheckProject(PathBuf),
+    /// Selects every row listed.
     SelectAll,
     ClearSelection,
     StewardMenu(bool),
-    /// Queues the selected open candidates for stewarding.
+    /// Queues what is selected and still open for stewarding.
     Steward(StewardMode),
-    /// Asks to dismiss the selected open candidates.
+    /// Asks to dismiss what is selected and still open.
     DismissSelected,
     /// The person confirmed dismissing these candidates.
     DismissConfirmed {
@@ -329,6 +307,9 @@ pub enum Action {
     /// visit. A page closed or replaced since never sees it, so a slow read
     /// cannot land on another page.
     Answer(u64, page::Action),
+    /// What the parts this view takes from the Work board do: switching to
+    /// another of the pane's views, and what the board says of itself.
+    Work(Box<work_ui::Action>),
 }
 
 impl Action {
@@ -337,11 +318,7 @@ impl Action {
     pub fn closes_menu(&self) -> bool {
         matches!(
             self,
-            Self::ProjectMenu(false)
-                | Self::SortMenu(false)
-                | Self::PullRequestMenu(false)
-                | Self::StewardMenu(false)
-                | Self::Dismiss(_)
+            Self::ProjectMenu(false) | Self::StewardMenu(false) | Self::Dismiss(_)
         ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
 
@@ -350,7 +327,7 @@ impl Action {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Self::Listed(..) | Self::Stats(_) | Self::Answer(..) | Self::Changed(..)
+            Self::Listed(..) | Self::Answer(..) | Self::Changed(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 
@@ -371,17 +348,20 @@ pub enum Effect {
     /// Hand the keyboard back to this control, which opened a popover just
     /// dismissed, as [`crate::ui_controls::return_focus`] does.
     ReturnFocus(widget::Id),
-    /// Focus this control and scroll the list to show it.
+    /// Focus this line of the list and scroll the list to show it.
     Reveal(widget::Id),
-    Layout(Layout),
+    /// Focus this line of the list and scroll until what follows it shows.
+    RevealAfter(widget::Id),
+    /// Open this work.
+    Show(CardRef),
+    /// Hand the Work board what one of its parts here was asked to do.
+    Work(Box<work_ui::Action>),
     /// Remember the pull request filter, which the Worktrees view shares.
     SavePullRequestFilter(PullRequestFilter),
     /// Read the daemon's revision of the candidates and, unless it is the
     /// one given, every candidate, a page at a time, and the live sessions,
     /// then answer [`Action::Listed`] with this ticket.
     List(Ticket, Option<Revision>),
-    /// Count each candidate's changed lines, answering [`Action::Stats`].
-    Stats(Vec<git::StatRequest>),
     /// What only a candidate's page asks for.
     Page(page::Effect),
     /// Queue each candidate for stewarding, answering [`Action::Changed`].
@@ -415,42 +395,52 @@ pub enum Effect {
     },
 }
 
+/// The line of the list the keyboard is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cursor {
+    Card(CardRef),
+    /// The line that folds the old rows away.
+    Old,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
-    filter: SearchToggle,
-    tab: Tab,
-    project: Option<PathBuf>,
-    sort: Sort,
-    pull_requests: PullRequestFilter,
-    /// The open menu: its opener's identity.
-    menu: Option<&'static str>,
+    /// The branches and pull requests there are, as the Work board has them.
+    board: Option<Arc<Board>>,
+    /// What was filed for review, and what each of those says first.
     candidates: Vec<Candidate>,
-    /// The list's read: in flight, when it last succeeded, and why it last
-    /// failed while the list shown is what was read before.
+    summaries: Vec<Option<String>>,
+    /// The read of what was filed: in flight, when it last succeeded, and
+    /// why it last failed while the list shows what was read before.
     list: ListRead,
-    truncated: bool,
     sessions: Vec<Session>,
-    activity: HashMap<CandidateId, Activity>,
-    stats: HashMap<CandidateId, (git::Tips, git::DiffStat)>,
-    /// Candidates whose branch or base no longer resolves.
-    unresolved: HashSet<CandidateId>,
-    /// Whether a stats read is in flight; another waits for it.
-    counting: bool,
     facts: Facts,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
     facts_revision: Option<u64>,
-    /// Each candidate's searchable text, lowercase, by position.
-    search: Vec<String>,
-    /// The rows shown, as positions in `candidates`.
-    rows: Vec<usize>,
-    /// How many candidates each tab holds under the other filters.
-    counts: [usize; 2],
-    /// The shown rows' candidates, in order, for ranges and select all.
-    row_ids: Vec<CandidateId>,
-    /// The row the keyboard is on.
-    cursor: Option<CandidateId>,
-    /// The candidates picked to act on together.
+    /// All the work there is to go through, listed or not.
+    rows: Vec<Row>,
+    filter: Filter,
+    /// The rows the filter lets through, in order.
+    listing: Listing,
+    /// What is drawn from top to bottom, and each line's identity among the
+    /// list's widgets.
+    lines: Vec<Line>,
+    keys: Vec<u64>,
+    /// The cards on those lines, in order, for ranges and select all.
+    shown: Vec<CardRef>,
+    counts: Counts,
+    figures: Figures,
+    several_projects: bool,
+    /// Whether the old rows are listed, once the person chose. Until then
+    /// they are only where the filter leaves nothing else.
+    unfolded: Option<bool>,
+    /// When the person last did something here, which holds the rows still.
+    touched: Option<Instant>,
+    /// The open menu: its opener's identity.
+    menu: Option<&'static str>,
+    cursor: Option<Cursor>,
+    /// The work picked to act on together.
     selection: Selection,
     /// The bulk action the daemon is carrying out, if any; another waits.
     bulk: Option<Bulk>,
@@ -472,29 +462,23 @@ pub struct State {
 }
 
 impl State {
-    /// Forgets the view when the pane closes; the filters it was left with
-    /// stay, as the board's do.
+    /// Forgets the view when the pane closes. The project and the kind of
+    /// work it was left with stay, as the board's do; what was typed was for
+    /// finding something then.
     pub fn reset(&mut self) {
         self.leave_page();
         let unsent = std::mem::take(&mut self.unsent);
         // Answers to a read from before stay outdated.
         let mut list = std::mem::take(&mut self.list);
         list.forget();
-        let (tab, project, sort, pull_requests, local, theme) = (
-            self.tab,
-            self.project.take(),
-            self.sort,
-            self.pull_requests,
-            self.local,
-            self.theme,
-        );
         *self = Self {
-            tab,
-            project,
-            sort,
-            pull_requests,
-            local,
-            theme,
+            filter: Filter {
+                project: self.filter.project.take(),
+                pull_requests: self.filter.pull_requests,
+                ..Filter::default()
+            },
+            local: self.local,
+            theme: self.theme,
             list,
             // Answers to the pages of before name visits that stay outdated.
             visit: self.visit,
@@ -515,16 +499,6 @@ impl State {
             .collect()
     }
 
-    /// Whether the filter shows as a field rather than its button.
-    pub fn filter_shown(&self) -> bool {
-        self.filter.shown()
-    }
-
-    /// Folds an empty filter whose field went away with the pane's view.
-    pub fn fold_filter(&mut self) {
-        self.filter.fold();
-    }
-
     pub fn page(&self) -> Option<&Page> {
         self.page.as_ref()
     }
@@ -533,22 +507,26 @@ impl State {
         &self.candidates
     }
 
-    /// The candidate a channel or session is about, among those listed.
+    /// The candidate a channel or session is about, among those filed.
     pub fn by_worktree(&self, worktree: &Path) -> Option<&Candidate> {
         self.candidates
             .iter()
             .filter(|candidate| candidate.worktree == worktree)
-            .max_by_key(|candidate| (Tab::Open.admits(&candidate.state), candidate.created_ms))
+            .max_by_key(|candidate| (rows::is_open(&candidate.state), candidate.created_ms))
     }
 
-    /// The rows shown, in order.
-    pub fn shown(&self) -> impl Iterator<Item = &Candidate> {
-        self.rows.iter().map(|index| &self.candidates[*index])
+    /// What was filed from this work and still waits for a decision.
+    pub fn filed_from(&self, card: &CardRef) -> Option<&Candidate> {
+        self.rows
+            .iter()
+            .find(|row| row.card == *card)
+            .and_then(|row| self.candidates.get(row.filed?))
+            .filter(|candidate| rows::is_open(&candidate.state))
     }
 
     pub fn set_pull_request_filter(&mut self, filter: PullRequestFilter) {
-        if self.pull_requests != filter {
-            self.pull_requests = filter;
+        if self.filter.pull_requests != filter {
+            self.filter.pull_requests = filter;
             self.relist();
         }
     }
@@ -560,14 +538,9 @@ impl State {
 
     /// Takes the window's facts about projects again when they changed.
     pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) {
-        if self.facts_revision == Some(revision) {
-            return;
-        }
-        self.facts_revision = Some(revision);
-        let facts = Facts::of(projects);
-        if facts != self.facts {
-            self.facts = facts;
-            self.relist();
+        if self.facts_revision != Some(revision) {
+            self.facts_revision = Some(revision);
+            self.facts = Facts::of(projects);
         }
     }
 
@@ -575,9 +548,30 @@ impl State {
         &self.facts
     }
 
-    /// What the view needs read when it is shown: the list, and when
-    /// `include_page` is true, the open page's candidate.
+    /// Takes the branches and pull requests there are now.
+    pub fn show_board(&mut self, board: Option<&Arc<Board>>) {
+        if self.board.as_ref().map(Arc::as_ptr) == board.map(Arc::as_ptr) {
+            return;
+        }
+        let held = self.holds(Instant::now());
+        self.board = board.cloned();
+        self.reread(held);
+    }
+
+    /// What the view needs read when it is shown: what was filed, and when
+    /// `include_page` is true, the open page's candidate. Someone who comes
+    /// back to it finds the latest work first, unless they left a selection
+    /// among the rows.
     pub fn shown_again(&mut self, include_page: bool) -> Vec<Effect> {
+        self.now_ms = now_ms();
+        self.touched = Some(Instant::now());
+        if self.selection.is_empty() {
+            self.arrange(None);
+        }
+        self.read_again(include_page)
+    }
+
+    fn read_again(&mut self, include_page: bool) -> Vec<Effect> {
         let mut effects: Vec<Effect> = self.read().into_iter().collect();
         if include_page && let Some(page) = &mut self.page {
             effects.extend(page.refresh().into_iter().map(Effect::Page));
@@ -585,20 +579,20 @@ impl State {
         effects
     }
 
-    /// A list read, unless one is in flight.
+    /// A read of what was filed, unless one is in flight.
     fn read(&mut self) -> Option<Effect> {
         let ticket = self.list.start()?;
         Some(Effect::List(
             ticket,
-            self.list.revision(std::time::Instant::now()).copied(),
+            self.list.revision(Instant::now()).copied(),
         ))
     }
 
-    /// A list read, when none is in flight and one is due: the list's
+    /// A read of what was filed, when none is in flight and one is due: its
     /// schedule, a view coming back into view, or a view elsewhere in the
     /// window that links to candidates without showing this one.
     pub fn freshen(&mut self) -> Option<Effect> {
-        if self.list.due(std::time::Instant::now()) {
+        if self.list.due(Instant::now()) {
             self.read()
         } else {
             None
@@ -616,18 +610,18 @@ impl State {
             .collect()
     }
 
-    /// Owes the list and the open page a read regardless of age: the daemon
-    /// answers again after an outage, or the computer woke, and either may
-    /// have changed meanwhile.
+    /// Owes what was filed and the open page a read regardless of age: the
+    /// daemon answers again after an outage, or the computer woke, and
+    /// either may have changed meanwhile.
     pub fn owe(&mut self) {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         self.list.owe(now);
         if let Some(page) = &mut self.page {
             page.owe(now);
         }
     }
 
-    /// Whether the list owes a read regardless of age.
+    /// Whether what was filed owes a read regardless of age.
     pub fn list_owed(&self) -> bool {
         self.list.owed()
     }
@@ -637,57 +631,85 @@ impl State {
         self.page.as_ref().is_some_and(Page::owed)
     }
 
-    /// When the list's next read falls due, while none is in flight.
-    pub fn list_due_at(&self) -> Option<std::time::Instant> {
+    /// When the next read of what was filed falls due, while none is in
+    /// flight.
+    pub fn list_due_at(&self) -> Option<Instant> {
         self.list.next()
     }
 
     /// When the open page's next read falls due, while none is in flight.
-    pub fn page_due_at(&self) -> Option<std::time::Instant> {
+    pub fn page_due_at(&self) -> Option<Instant> {
         self.page.as_ref().and_then(Page::due_at)
     }
 
-    /// Whether a list read is in flight.
+    /// Whether a read of what was filed is in flight.
     pub fn reading(&self) -> bool {
         self.list.reading()
     }
 
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         self.now_ms = now_ms();
+        if !action.is_reply() && !matches!(action, Action::Refresh | Action::Tick) {
+            self.touched = Some(Instant::now());
+        }
         match action {
-            Action::Filter(event) => {
-                if matches!(event, SearchEvent::Open | SearchEvent::Input(_)) {
-                    self.menu = None;
-                }
-                let focus = self.filter.update(event, FILTER);
-                self.relist();
-                focus.map(Effect::Focus).into_iter().collect()
-            }
-            Action::Tab(tab) => {
-                self.tab = tab;
-                self.relist();
-                // Closed candidates are counted once they are shown.
-                self.count()
-            }
-            Action::ProjectMenu(open) => self.toggle(PROJECT_CONTROL_ID, open),
-            Action::SortMenu(open) => self.toggle(SORT_CONTROL_ID, open),
-            Action::PullRequestMenu(open) => self.toggle(PULL_REQUESTS_CONTROL_ID, open),
-            Action::Project(project) => {
+            Action::Query(query) => {
                 self.menu = None;
-                self.project = project;
+                // The keyboard goes on from the first row that matches, and
+                // from the one it was on once all of them are listed again.
+                if !query.trim().is_empty() {
+                    self.cursor = None;
+                }
+                self.filter.query = query;
                 self.relist();
                 Vec::new()
             }
-            Action::Sort(sort) => {
+            Action::Find => {
                 self.menu = None;
-                self.sort = sort;
+                vec![Effect::Focus(widget::Id::new(FILTER_ID))]
+            }
+            Action::ClearFilter if self.filter.query.is_empty() => self.resume(),
+            Action::ClearFilter => {
+                let mut effects = self.update(Action::Query(String::new()));
+                effects.push(Effect::Focus(widget::Id::new(FILTER_ID)));
+                effects
+            }
+            Action::ProjectMenu(open) => self.toggle(PROJECT_CONTROL_ID, open),
+            Action::Project(project) => {
+                self.menu = None;
+                self.filter.project = project;
                 self.relist();
                 Vec::new()
             }
             Action::PullRequests(filter) => {
-                self.menu = None;
                 self.set_pull_request_filter(filter);
                 vec![Effect::SavePullRequestFilter(filter)]
+            }
+            Action::WorkedOn(only) => {
+                self.filter.worked_on = only;
+                self.relist();
+                Vec::new()
+            }
+            Action::ShowAll => {
+                // The Worktrees view shares this one.
+                let saved = (self.filter.pull_requests != PullRequestFilter::Any)
+                    .then_some(Effect::SavePullRequestFilter(PullRequestFilter::Any));
+                self.filter = self.filter.typed();
+                self.relist();
+                // The button that had the keyboard went with the choices.
+                let mut effects = self.resume();
+                effects.extend(saved);
+                effects
+            }
+            Action::Old(open) => {
+                self.unfolded = Some(open);
+                self.set_lines();
+                self.cursor = Some(Cursor::Old);
+                vec![if open {
+                    Effect::RevealAfter(old_id())
+                } else {
+                    Effect::Reveal(old_id())
+                }]
             }
             Action::Dismiss(opener) => {
                 let page = self
@@ -701,11 +723,10 @@ impl State {
                     Vec::new()
                 }
             }
-            Action::Layout(layout) => vec![Effect::Layout(layout)],
             Action::Refresh => {
                 // A read in flight may predate what this is to show.
-                self.list.owe(std::time::Instant::now());
-                self.shown_again(true)
+                self.list.owe(Instant::now());
+                self.read_again(true)
             }
             Action::Tick => {
                 let mut effects: Vec<Effect> = self.freshen().into_iter().collect();
@@ -713,78 +734,80 @@ impl State {
                 effects
             }
             Action::Listed(ticket, result) => {
-                match self.list.finish(ticket, std::time::Instant::now(), result) {
-                    Some(Some(listed)) => {
-                        self.list
-                            .set_revision(listed.revision, std::time::Instant::now());
-                        self.truncated = listed.truncated;
-                        self.take(listed.candidates, listed.sessions);
-                        self.count()
+                let now = Instant::now();
+                // What was filed joins a list that waited for it in order,
+                // and one already shown without moving its rows.
+                let held = self.holds(now);
+                // Unchanged since it was read, or failed, it leaves the list
+                // as it is; the view says when it failed.
+                if let Some(Some(listed)) = self.list.finish(ticket, now, result) {
+                    self.list.set_revision(listed.revision, now);
+                    self.candidates = listed.candidates;
+                    self.summaries = listed.summaries;
+                    self.sessions = listed.sessions;
+                    if let Some(page) = &mut self.page {
+                        page.set_sessions(self.sessions.clone());
                     }
-                    // Unchanged since the list shown: every row's branch
-                    // tips are checked again, and a row whose tips moved,
-                    // or whose count failed, is counted again.
-                    Some(None) => self.count(),
-                    // Failed, which keeps the list shown and says so.
-                    None => Vec::new(),
-                }
-            }
-            Action::Stats(stats) => {
-                self.counting = false;
-                for (id, stat) in stats {
-                    match stat {
-                        git::Stat::Counted(tips, stat) => {
-                            self.unresolved.remove(&id);
-                            self.stats.insert(id, (tips, stat));
-                        }
-                        git::Stat::Unchanged => {}
-                        git::Stat::Missing => {
-                            self.stats.remove(&id);
-                            self.unresolved.insert(id);
-                        }
-                    }
+                    self.reread(held);
                 }
                 Vec::new()
             }
             Action::Step(step) => self.step(step),
-            Action::OpenCurrent => match self.cursor.or_else(|| self.first()) {
-                Some(id) => self.open(id),
-                None => Vec::new(),
+            Action::Extend(step) => self.extend(step),
+            Action::OpenCurrent => match self.current() {
+                Some((_, Line::Row(row))) => self.open(self.rows[row].card.clone()),
+                Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
+                Some((_, Line::Project(_))) | None => Vec::new(),
             },
-            Action::Open(id) => self.open(id),
-            Action::Click(id) => self.click(id),
-            Action::Check(id) => {
-                // The keyboard carries on from the row checked, so a later
-                // Shift+j extends from where the mouse left off.
-                self.cursor = Some(id);
-                self.selection.toggle(id);
+            Action::ToggleCurrent => match self.current() {
+                Some((line, Line::Row(row))) => {
+                    self.selection.toggle(&self.rows[row].card);
+                    self.go_to(line)
+                }
+                Some((_, Line::Old)) => self.update(Action::Old(!self.unfolds())),
+                Some((_, Line::Project(_))) | None => Vec::new(),
+            },
+            Action::Click(card) => {
+                if self.modifiers.shift() || self.modifiers.control() || self.modifiers.logo() {
+                    self.check(card);
+                    Vec::new()
+                } else {
+                    self.open(card)
+                }
+            }
+            Action::Check(card) => {
+                self.check(card);
                 Vec::new()
             }
-            Action::ToggleCurrent => {
-                if self.page.is_some() {
-                    return Vec::new();
-                }
-                let Some(id) = self.cursor.or_else(|| self.first()) else {
-                    return Vec::new();
-                };
-                self.cursor = Some(id);
-                self.selection.toggle(id);
-                vec![Effect::Reveal(row_id(id))]
+            Action::CheckProject(project) => {
+                let listed = self
+                    .listing
+                    .groups
+                    .iter()
+                    .filter(|group| group.project == project)
+                    .flat_map(|group| &group.rows);
+                self.selection
+                    .toggle_all(listed.map(|row| &self.rows[*row].card));
+                self.close_unused_menu();
+                Vec::new()
             }
-            Action::Extend(step) => self.extend(step),
             Action::SelectAll => {
-                self.selection.all(&self.row_ids);
+                self.selection.all(&self.shown);
                 Vec::new()
             }
             Action::ClearSelection => {
                 self.selection.clear();
-                self.menu = None;
+                self.close_unused_menu();
                 Vec::new()
             }
             Action::StewardMenu(open) => self.toggle(STEWARD_CONTROL_ID, open),
             Action::Steward(mode) => {
                 self.menu = None;
-                let ids = self.steward_targets();
+                let ids: Vec<_> = self
+                    .targets(can_queue)
+                    .into_iter()
+                    .map(|candidate| candidate.id)
+                    .collect();
                 if self.bulk.is_some() || ids.is_empty() {
                     return Vec::new();
                 }
@@ -793,11 +816,7 @@ impl State {
             }
             Action::DismissSelected => {
                 self.menu = None;
-                let targets: Vec<_> = self
-                    .dismiss_targets()
-                    .into_iter()
-                    .filter_map(|id| self.candidate(id).cloned())
-                    .collect();
+                let targets: Vec<_> = self.targets(rows::is_open).into_iter().cloned().collect();
                 if self.bulk.is_some() || targets.is_empty() {
                     return Vec::new();
                 }
@@ -821,9 +840,16 @@ impl State {
                 let Some(page) = self.leave_page() else {
                     return Vec::new();
                 };
-                // The keyboard returns to the row it left.
-                self.cursor = Some(page.id());
-                vec![Effect::Reveal(row_id(page.id()))]
+                // The keyboard returns to the row it left, which a link to
+                // the page may never have been on.
+                if let Some(card) = self.card_of(page.id()) {
+                    self.cursor = Some(Cursor::Card(card));
+                    if self.cursor_line().is_none() && !self.unfolds() {
+                        self.unfolded = Some(true);
+                        self.set_lines();
+                    }
+                }
+                self.resume()
             }
             Action::Answer(visit, action) => {
                 if self.page_visit() == Some(visit) {
@@ -840,12 +866,12 @@ impl State {
                     }
                     page::Action::Discarded(_, Err(error)) => vec![Effect::Notice {
                         text: "The candidate couldn’t be dismissed.".to_owned(),
-                        details: Some(crate::design::failure_cause(&error).to_owned()),
+                        details: Some(design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
                     page::Action::Sent(_, Err(error)) => vec![Effect::Notice {
                         text: "Your feedback couldn’t be sent.".to_owned(),
-                        details: Some(crate::design::failure_cause(&error).to_owned()),
+                        details: Some(design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
                     _ => Vec::new(),
@@ -857,29 +883,38 @@ impl State {
                 };
                 let effects = page.update(action, self.local);
                 // The page's candidate is the list's, newer.
-                if let Some(candidate) = page.candidate()
-                    && let Some(listed) = self
-                        .candidates
-                        .iter_mut()
-                        .find(|listed| listed.id == candidate.id)
-                    && *listed != *candidate
-                {
-                    *listed = candidate.clone();
-                    self.relist();
-                }
-                let sessions = self.page.as_ref().and_then(Page::sessions_changed);
-                if let Some(sessions) = sessions {
+                let newer = page
+                    .candidate()
+                    .filter(|candidate| {
+                        self.candidates
+                            .iter()
+                            .any(|listed| listed.id == candidate.id && listed != *candidate)
+                    })
+                    .cloned();
+                if let Some(sessions) = page.sessions_changed() {
                     self.sessions = sessions;
-                    self.derive_activity();
+                }
+                if let Some(candidate) = newer {
+                    self.replace(candidate);
+                    self.reread(self.holds(Instant::now()));
                 }
                 effects.into_iter().map(Effect::Page).collect()
             }
+            Action::Work(action) => vec![Effect::Work(action)],
         }
     }
 
     fn toggle(&mut self, menu: &'static str, open: bool) -> Vec<Effect> {
         self.menu = open.then_some(menu);
         Vec::new()
+    }
+
+    /// Closes the selection bar's menu once nothing is selected: the bar is
+    /// gone, and an open menu would only hold the list's keys.
+    fn close_unused_menu(&mut self) {
+        if self.selection.is_empty() && self.menu == Some(STEWARD_CONTROL_ID) {
+            self.menu = None;
+        }
     }
 
     /// Takes the page shown, keeping what was written on it and not sent.
@@ -891,11 +926,20 @@ impl State {
         Some(page)
     }
 
-    fn open(&mut self, id: CandidateId) -> Vec<Effect> {
+    /// The visit of the page shown, which its effects' answers name.
+    pub fn page_visit(&self) -> Option<u64> {
+        self.page.is_some().then_some(self.visit)
+    }
+
+    /// Opens a candidate's page whether or not the list has it yet, as a
+    /// link from elsewhere in the window does.
+    pub fn open_page(&mut self, id: CandidateId) -> Vec<Effect> {
+        self.now_ms = now_ms();
+        if let Some(page) = self.page.as_mut().filter(|page| page.id() == id) {
+            return page.refresh().into_iter().map(Effect::Page).collect();
+        }
         self.leave_page();
         self.menu = None;
-        self.cursor = Some(id);
-        self.selection.anchor_at(id);
         let candidate = self.candidates.iter().find(|candidate| candidate.id == id);
         let mut page = Page::new(id, candidate.cloned(), self.sessions.clone());
         if let Some(unsent) = self.unsent.remove(&id) {
@@ -908,34 +952,250 @@ impl State {
         effects.into_iter().map(Effect::Page).collect()
     }
 
-    /// The visit of the page shown, which its effects' answers name.
-    pub fn page_visit(&self) -> Option<u64> {
-        self.page.is_some().then_some(self.visit)
+    /// The work a candidate was filed from, where the list has it.
+    fn card_of(&self, id: CandidateId) -> Option<CardRef> {
+        self.rows
+            .iter()
+            .find(|row| {
+                row.filed
+                    .is_some_and(|filed| self.candidates[filed].id == id)
+            })
+            .map(|row| row.card.clone())
     }
 
-    /// Opens a candidate's page whether or not the list has it yet, as a
-    /// link from elsewhere in the window does.
-    pub fn open_page(&mut self, id: CandidateId) -> Vec<Effect> {
-        self.now_ms = now_ms();
-        if self.page.as_ref().is_some_and(|page| page.id() == id) {
-            return self
-                .page
-                .as_mut()
-                .map(Page::refresh)
-                .unwrap_or_default()
-                .into_iter()
-                .map(Effect::Page)
-                .collect();
+    /// Takes one candidate as the daemon now has it.
+    fn replace(&mut self, candidate: Candidate) {
+        if let Some(index) = self
+            .candidates
+            .iter()
+            .position(|listed| listed.id == candidate.id)
+        {
+            self.summaries[index] = summary(&candidate);
+            self.candidates[index] = candidate;
         }
-        self.open(id)
     }
 
-    fn first(&self) -> Option<CandidateId> {
-        self.rows.first().map(|index| self.candidates[*index].id)
+    /// Whether there is everything a first look at the list needs: the
+    /// board, and what was filed or that it can't be read. Drawn sooner, its
+    /// rows would move as the rest arrived.
+    fn ready(&self) -> bool {
+        self.board.is_some() && (self.list.loaded() || self.list.error().is_some())
     }
 
-    fn candidate(&self, id: CandidateId) -> Option<&Candidate> {
-        self.candidates.iter().find(|candidate| candidate.id == id)
+    /// Whether the rows hold their places as the work changes: while some
+    /// are selected, and for a while after the person did anything here.
+    fn holds(&self, now: Instant) -> bool {
+        self.ready()
+            && (!self.selection.is_empty()
+                || self
+                    .touched
+                    .is_some_and(|at| now.saturating_duration_since(at) < SETTLED))
+    }
+
+    /// Works the rows out again from the board and what was filed. With
+    /// `held`, those listed stay where they are.
+    fn reread(&mut self, held: bool) {
+        let standing = held.then(|| self.listing.standing(&self.rows));
+        let was_at = self.cursor_line();
+        self.rows = self
+            .board
+            .as_ref()
+            .map(|board| rows::rows(board, &self.candidates, &self.summaries))
+            .unwrap_or_default();
+        if !self.selection.is_empty() {
+            self.selection
+                .retain(&self.rows.iter().map(|row| &row.card).collect());
+            self.close_unused_menu();
+        }
+        self.arrange(standing);
+        // The keyboard stays where it was when its row leaves the board.
+        if self.cursor.is_some() && self.cursor_line().is_none() {
+            self.cursor = was_at
+                .and_then(|line| self.stops().take_while(|stop| *stop <= line).last())
+                .and_then(|line| self.cursor_at(line));
+        }
+    }
+
+    /// Lists the rows afresh, in answer to someone who asked for others.
+    fn relist(&mut self) {
+        // Old rows folded away for being all there was show again when they
+        // are for another filter.
+        if self.unfolded == Some(false) {
+            self.unfolded = None;
+        }
+        self.arrange(None);
+        if self.cursor_line().is_none() {
+            self.cursor = None;
+        }
+    }
+
+    /// Puts the rows the filter lets through in order, around those of
+    /// `standing`.
+    fn arrange(&mut self, standing: Option<Standing>) {
+        self.listing = self
+            .board
+            .as_ref()
+            .map(|board| Listing::of(&self.rows, board, &self.filter, standing.as_ref()))
+            .unwrap_or_default();
+        self.counts = Counts::of(&self.rows, &self.filter);
+        self.figures = Figures::of(&self.rows, &self.listing);
+        self.several_projects = self.listing.several_projects(&self.rows);
+        self.set_lines();
+    }
+
+    fn unfolds(&self) -> bool {
+        self.unfolded
+            .unwrap_or_else(|| self.filter.narrows() && self.listing.groups.is_empty())
+    }
+
+    fn set_lines(&mut self) {
+        self.lines = rows::lines(&self.listing, self.unfolds());
+        self.keys = self
+            .lines
+            .iter()
+            .map(|line| match line {
+                Line::Project(group) => heading_key(&self.listing.groups[*group].project),
+                Line::Row(row) => self.rows[*row].widget_key(),
+                Line::Old => OLD_KEY,
+            })
+            .collect();
+        self.shown = self
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Row(row) => Some(self.rows[*row].card.clone()),
+                Line::Project(_) | Line::Old => None,
+            })
+            .collect();
+    }
+
+    /// The lines the keyboard stops on: all but the projects' names.
+    fn stops(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !matches!(line, Line::Project(_)))
+            .map(|(index, _)| index)
+    }
+
+    /// Where a keyboard that has not moved yet starts: on work, rather than
+    /// on the line that folds it away.
+    fn first_stop(&self) -> Option<usize> {
+        self.lines
+            .iter()
+            .position(|line| matches!(line, Line::Row(_)))
+            .or_else(|| self.stops().next())
+    }
+
+    /// Where the keyboard is among the lines, while its row is listed.
+    fn cursor_line(&self) -> Option<usize> {
+        let cursor = self.cursor.as_ref()?;
+        self.lines.iter().position(|line| match (line, cursor) {
+            (Line::Row(row), Cursor::Card(card)) => self.rows[*row].card == *card,
+            (Line::Old, Cursor::Old) => true,
+            _ => false,
+        })
+    }
+
+    fn cursor_at(&self, line: usize) -> Option<Cursor> {
+        match self.lines[line] {
+            Line::Row(row) => Some(Cursor::Card(self.rows[row].card.clone())),
+            Line::Old => Some(Cursor::Old),
+            Line::Project(_) => None,
+        }
+    }
+
+    /// The line a key acts on: the keyboard's, or the first before it has
+    /// moved. None while a page covers the list.
+    fn current(&self) -> Option<(usize, Line)> {
+        if self.page.is_some() {
+            return None;
+        }
+        let line = self.cursor_line().or_else(|| self.first_stop())?;
+        Some((line, self.lines[line]))
+    }
+
+    /// Gives the list the keyboard, on the row it was last on.
+    fn resume(&mut self) -> Vec<Effect> {
+        match self.current() {
+            Some((line, _)) => self.go_to(line),
+            None => Vec::new(),
+        }
+    }
+
+    /// Moves the keyboard to a line, where a later range starts.
+    fn go_to(&mut self, line: usize) -> Vec<Effect> {
+        let Some(cursor) = self.cursor_at(line) else {
+            return Vec::new();
+        };
+        let control = match &cursor {
+            Cursor::Card(card) => {
+                self.selection.anchor_at(card);
+                row_id(card)
+            }
+            Cursor::Old => old_id(),
+        };
+        self.cursor = Some(cursor);
+        vec![Effect::Reveal(control)]
+    }
+
+    fn step(&mut self, step: isize) -> Vec<Effect> {
+        if self.page.is_some() {
+            return Vec::new();
+        }
+        let stops: Vec<_> = self.stops().collect();
+        let Some(last) = stops.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        let at = self
+            .cursor_line()
+            .and_then(|line| stops.binary_search(&line).ok());
+        let next = match at {
+            Some(at) => stops[at.saturating_add_signed(step).min(last)],
+            // The first key finds the first row, but for End.
+            None if step == isize::MAX => stops[last],
+            None => self.first_stop().unwrap_or(stops[0]),
+        };
+        self.go_to(next)
+    }
+
+    /// Shift with an arrow: every row from the one the keyboard leaves to the
+    /// one it reaches joins the selection.
+    fn extend(&mut self, step: isize) -> Vec<Effect> {
+        let from = self.cursor_line();
+        let effects = self.step(step);
+        if !effects.is_empty()
+            && let Some(to) = self.cursor_line()
+        {
+            let from = from.unwrap_or(to);
+            for line in &self.lines[from.min(to)..=from.max(to)] {
+                if let Line::Row(row) = line {
+                    self.selection.insert(&self.rows[*row].card);
+                }
+            }
+        }
+        effects
+    }
+
+    /// Opens a row's work, leaving the keyboard on the row.
+    fn open(&mut self, card: CardRef) -> Vec<Effect> {
+        self.menu = None;
+        self.selection.anchor_at(&card);
+        self.cursor = Some(Cursor::Card(card.clone()));
+        vec![Effect::Show(card)]
+    }
+
+    /// Selects a row or takes it out, or with Shift held, selects from the
+    /// last row toggled or opened, as a file list does. The keyboard carries
+    /// on from there.
+    fn check(&mut self, card: CardRef) {
+        if self.modifiers.shift() {
+            self.selection.extend_to(&card, &self.shown);
+        } else {
+            self.selection.toggle(&card);
+        }
+        self.cursor = Some(Cursor::Card(card));
+        self.close_unused_menu();
     }
 
     /// The keyboard's modifiers, which decide what a click on a row does.
@@ -943,71 +1203,43 @@ impl State {
         self.modifiers = modifiers;
     }
 
-    /// A plain click opens the row; Ctrl adds or removes it, and Shift
-    /// selects from the last row toggled or opened, as a file list does.
-    fn click(&mut self, id: CandidateId) -> Vec<Effect> {
-        let additive = self.modifiers.control() || self.modifiers.logo();
-        if self.modifiers.shift() {
-            self.selection.range(id, &self.row_ids, additive);
-            self.cursor = Some(id);
-            Vec::new()
-        } else if additive {
-            self.selection.toggle(id);
-            self.cursor = Some(id);
-            Vec::new()
-        } else {
-            self.open(id)
-        }
-    }
-
-    /// Shift with j or k: the row the keyboard is on joins the selection,
-    /// and so does each row it moves to.
-    fn extend(&mut self, step: isize) -> Vec<Effect> {
-        if self.page.is_some() || self.rows.is_empty() {
-            return Vec::new();
-        }
-        let from = self.cursor.or_else(|| self.first());
-        if let Some(from) = from {
-            self.selection.insert(from);
-        }
-        let effects = if self.cursor.is_some() {
-            self.step(step)
-        } else {
-            self.cursor = from;
-            from.map(|id| vec![Effect::Reveal(row_id(id))])
-                .unwrap_or_default()
-        };
-        if let Some(to) = self.cursor {
-            self.selection.insert(to);
-        }
-        effects
-    }
-
-    /// The selection, in the list's order.
-    pub fn selected(&self) -> Vec<CandidateId> {
-        self.selection.ordered(&self.row_ids)
-    }
-
-    /// The selected candidates a steward can take: those open and not
-    /// already queued.
-    fn steward_targets(&self) -> Vec<CandidateId> {
-        self.selected()
+    /// The work selected: what is listed, in the list's order, then any the
+    /// filter hides.
+    pub fn selected(&self) -> Vec<CardRef> {
+        self.selected_rows()
             .into_iter()
-            .filter(|id| {
-                self.candidate(*id)
-                    .is_some_and(|candidate| candidate.state == CandidateState::Open)
-            })
+            .map(|row| row.card.clone())
             .collect()
     }
 
-    /// The selected candidates that can be dismissed: the open ones.
-    fn dismiss_targets(&self) -> Vec<CandidateId> {
-        self.selected()
+    /// The rows selected: those listed, in order, then any the filter hides.
+    fn selected_rows(&self) -> Vec<&Row> {
+        if self.selection.is_empty() {
+            return Vec::new();
+        }
+        let mut hidden = vec![true; self.rows.len()];
+        let mut order = Vec::with_capacity(self.rows.len());
+        for line in &self.lines {
+            if let Line::Row(row) = line {
+                hidden[*row] = false;
+                order.push(*row);
+            }
+        }
+        order.extend((0..self.rows.len()).filter(|row| hidden[*row]));
+        order
             .into_iter()
-            .filter(|id| {
-                self.candidate(*id)
-                    .is_some_and(|candidate| Tab::Open.admits(&candidate.state))
-            })
+            .map(|row| &self.rows[row])
+            .filter(|row| self.selection.contains(&row.card))
+            .collect()
+    }
+
+    /// The selected work that was filed for review and is in a state
+    /// `admits`, in the list's order.
+    fn targets(&self, admits: fn(&CandidateState) -> bool) -> Vec<&Candidate> {
+        self.selected_rows()
+            .into_iter()
+            .filter_map(|row| self.candidates.get(row.filed?))
+            .filter(|candidate| admits(&candidate.state))
             .collect()
     }
 
@@ -1016,13 +1248,14 @@ impl State {
     /// person can try them again.
     fn changed(&mut self, bulk: Bulk, results: BulkResults) -> Vec<Effect> {
         self.bulk = None;
+        let held = self.holds(Instant::now());
         let total = results.len();
         let mut dismissed = Vec::new();
         let mut refused = Vec::new();
         for (id, result) in results {
             match result {
                 Ok(candidate) => {
-                    self.selection.remove(id);
+                    self.selection.remove(&rows::card(&candidate));
                     if matches!(
                         bulk,
                         Bulk::Dismiss {
@@ -1032,23 +1265,22 @@ impl State {
                     {
                         dismissed.push(id);
                     }
-                    if let Some(listed) = self
-                        .candidates
-                        .iter_mut()
-                        .find(|listed| listed.id == candidate.id)
-                    {
-                        *listed = *candidate;
-                    }
+                    self.replace(*candidate);
                 }
                 Err(error) => {
                     let title = self
-                        .candidate(id)
-                        .map_or_else(|| "A candidate".to_owned(), |c| format!("“{}”", c.title));
+                        .candidates
+                        .iter()
+                        .find(|candidate| candidate.id == id)
+                        .map_or_else(
+                            || "A candidate".to_owned(),
+                            |candidate| format!("“{}”", candidate.title),
+                        );
                     refused.push((title, error));
                 }
             }
         }
-        self.relist();
+        self.reread(held);
         let done = total - refused.len();
         let text = match bulk {
             Bulk::Steward(mode) => {
@@ -1080,7 +1312,7 @@ impl State {
         // the notice, and the refused rows stay selected to look at. Its
         // sentence joins the summary, and any report it keeps goes beneath.
         let (text, details) = if let Some((title, error)) = refused.first() {
-            let (reason, report) = crate::design::failure_parts(error);
+            let (reason, report) = design::failure_parts(error);
             let text = match refused.len() {
                 1 => format!("{text}. The other stays selected. {title}: {reason}"),
                 others => format!(
@@ -1107,182 +1339,39 @@ impl State {
                 warning,
             }
         }];
-        // A list read that started before the batch finished would bring
-        // back rows as they were; a new one supersedes it, and shows what
-        // the daemon made of every row, including any whose answer was lost.
+        // A read that started before the batch finished would bring back
+        // rows as they were; a new one supersedes it, and shows what the
+        // daemon made of every row, including any whose answer was lost.
         self.list.cancel();
         effects.extend(self.read());
         effects
     }
 
-    fn step(&mut self, step: isize) -> Vec<Effect> {
-        if self.page.is_some() || self.rows.is_empty() {
-            return Vec::new();
-        }
-        let at = self.cursor.and_then(|id| {
-            self.rows
-                .iter()
-                .position(|index| self.candidates[*index].id == id)
-        });
-        let next = match at {
-            None => 0,
-            Some(at) => at
-                .saturating_add_signed(step)
-                .min(self.rows.len().saturating_sub(1)),
-        };
-        let id = self.candidates[self.rows[next]].id;
-        self.cursor = Some(id);
-        vec![Effect::Reveal(row_id(id))]
-    }
-
-    /// Replaces the listed candidates and sessions.
-    fn take(&mut self, candidates: Vec<Candidate>, sessions: Vec<Session>) {
-        self.candidates = candidates;
-        self.sessions = sessions;
-        if let Some(page) = &mut self.page {
-            page.set_sessions(self.sessions.clone());
-        }
-        let ids: HashSet<_> = self
-            .candidates
-            .iter()
-            .map(|candidate| candidate.id)
-            .collect();
-        self.stats.retain(|id, _| ids.contains(id));
-        self.unresolved.retain(|id| ids.contains(id));
-        self.search = self.candidates.iter().map(search_text).collect();
-        self.derive_activity();
-        self.relist();
-    }
-
-    fn derive_activity(&mut self) {
-        self.activity = self
-            .candidates
-            .iter()
-            .filter_map(|candidate| {
-                activity(candidate, &self.sessions).map(|activity| (candidate.id, activity))
-            })
-            .collect();
-    }
-
-    /// Asks for the changed lines of the candidates shown that the view
-    /// has not counted at their current tips.
-    fn count(&mut self) -> Vec<Effect> {
-        if !self.local || self.counting {
-            return Vec::new();
-        }
-        let requests: Vec<_> = self
-            .candidates
-            .iter()
-            .filter(|candidate| Tab::Open.admits(&candidate.state) || self.tab == Tab::Closed)
-            .map(|candidate| {
-                git::StatRequest::of(
-                    candidate,
-                    self.stats.get(&candidate.id).map(|(tips, _)| tips.clone()),
-                )
-            })
-            .collect();
-        if requests.is_empty() {
-            return Vec::new();
-        }
-        self.counting = true;
-        vec![Effect::Stats(requests)]
-    }
-
-    fn has_pull_request(&self, candidate: &Candidate) -> bool {
-        matches!(candidate.state, CandidateState::Promoted { .. })
-            || self.facts.pull_requests.contains_key(&candidate.worktree)
-    }
-
-    /// Lists the rows again from the candidates and the filters.
-    fn relist(&mut self) {
-        let query = self.filter.query().trim().to_lowercase();
-        let mut counts = [0, 0];
-        let mut rows = Vec::new();
-        for (index, candidate) in self.candidates.iter().enumerate() {
-            if self
-                .project
-                .as_ref()
-                .is_some_and(|project| *project != candidate.project)
-                || !self.pull_requests.admits(self.has_pull_request(candidate))
-                || (!query.is_empty()
-                    && !query
-                        .split_whitespace()
-                        .all(|word| self.search[index].contains(word)))
-            {
-                continue;
-            }
-            let open = Tab::Open.admits(&candidate.state);
-            counts[usize::from(!open)] += 1;
-            if self.tab.admits(&candidate.state) {
-                rows.push(index);
-            }
-        }
-        let candidates = &self.candidates;
-        match self.sort {
-            // The daemon lists newest filed first.
-            Sort::Newest => {
-                rows.sort_by_key(|index| std::cmp::Reverse(candidates[*index].created_ms))
-            }
-            Sort::Oldest => rows.sort_by_key(|index| candidates[*index].created_ms),
-            Sort::Updated => {
-                rows.sort_by_key(|index| std::cmp::Reverse(candidates[*index].updated_ms))
-            }
-        }
-        self.row_ids = rows.iter().map(|index| candidates[*index].id).collect();
-        self.rows = rows;
-        self.counts = counts;
-        if !self.selection.is_empty() {
-            let shown: HashSet<_> = self.row_ids.iter().copied().collect();
-            self.selection.retain(&shown);
-        }
-        // The Steward menu is the selection bar's; with nothing left
-        // selected, the bar is gone, and an open menu would only hold the
-        // list's keys.
-        if self.selection.is_empty() && self.menu == Some(STEWARD_CONTROL_ID) {
-            self.menu = None;
-        }
-        if self.cursor.is_some_and(|id| {
-            !self
-                .rows
-                .iter()
-                .any(|index| self.candidates[*index].id == id)
-        }) && self.page.is_none()
-        {
-            self.cursor = None;
-        }
-    }
-
-    /// The projects the candidates are in, named, with how many each has.
-    fn projects(&self) -> Vec<(PathBuf, String, usize)> {
+    /// The projects there is work in, as the sidebar orders them, with how
+    /// much of it is recent.
+    fn projects(&self) -> Vec<(&Path, usize)> {
         let mut counts: HashMap<&Path, usize> = HashMap::new();
-        for candidate in &self.candidates {
-            *counts.entry(&candidate.project).or_default() += 1;
+        for row in &self.rows {
+            *counts.entry(row.card.project.as_path()).or_default() += usize::from(!row.old);
         }
-        let mut projects: Vec<_> = counts
-            .into_iter()
-            .map(|(project, count)| {
-                (
-                    project.to_path_buf(),
-                    self.facts.project_name(project).into_owned(),
-                    count,
-                )
-            })
+        let mut projects: Vec<_> = self
+            .board
+            .iter()
+            .flat_map(|board| &board.projects)
+            .filter_map(|project| counts.remove_entry(project.repository.as_path()))
             .collect();
-        projects.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        // Work filed from projects that aren't open here.
+        let mut others: Vec<_> = counts.into_iter().collect();
+        others.sort_unstable();
+        projects.extend(others);
         projects
     }
 
-    /// The name a candidate's author goes by: its session's title while the
-    /// daemon lists it.
-    pub fn author_name(&self, candidate: &Candidate) -> Option<String> {
-        author_name(candidate, &self.sessions)
-    }
-
     /// The key the view answers while it has the keyboard and nothing in it
-    /// took the key: `j` and `k` walk the list, Enter opens, `x` selects,
-    /// Shift with `j` or `k` selects as it walks, Ctrl+A selects every row
-    /// shown and Escape clears the selection. On a candidate's page, Escape
-    /// goes back and `c` writes feedback.
+    /// took the key. The arrows, Home and End walk the list, selecting with
+    /// Shift; Enter opens the row, Space selects it, Ctrl+A selects every
+    /// row listed and Escape clears the selection. On a candidate's page,
+    /// Escape goes back and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
         let Event::KeyPressed { key, modifiers, .. } = event else {
@@ -1291,19 +1380,18 @@ impl State {
         if self.menu.is_some() {
             return None;
         }
-        if self.page.is_none()
-            && (modifiers.control() || modifiers.logo())
-            && !modifiers.alt()
-            && !modifiers.shift()
-            && matches!(key.as_ref(), Key::Character(c) if c.eq_ignore_ascii_case("a"))
-        {
-            return (!self.row_ids.is_empty()).then_some(Action::SelectAll);
+        let key = key.as_ref();
+        let command = modifiers.control() || modifiers.logo();
+        if self.page.is_none() && command && !modifiers.alt() && !modifiers.shift() {
+            return (matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("a"))
+                && !self.shown.is_empty())
+            .then_some(Action::SelectAll);
         }
-        if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        if command || modifiers.alt() {
             return None;
         }
         if let Some(page) = &self.page {
-            return match key.as_ref() {
+            return match key {
                 // Escape closes the page's open menu first, its focus going
                 // back to the control that opened it.
                 Key::Named(Named::Escape) => match page.open_menu() {
@@ -1317,33 +1405,35 @@ impl State {
                 _ => None,
             };
         }
-        let down = match key.as_ref() {
-            Key::Character(c) if c.eq_ignore_ascii_case("j") => Some(true),
-            Key::Character(c) if c.eq_ignore_ascii_case("k") => Some(false),
-            Key::Named(Named::ArrowDown) => Some(true),
-            Key::Named(Named::ArrowUp) => Some(false),
+        let step = match key {
+            Key::Named(Named::ArrowDown) => Some(1),
+            Key::Named(Named::ArrowUp) => Some(-1),
+            Key::Named(Named::End) => Some(isize::MAX),
+            Key::Named(Named::Home) => Some(isize::MIN),
             _ => None,
         };
-        if let Some(down) = down {
-            let step = if down { 1 } else { -1 };
+        if let Some(step) = step {
             return Some(if modifiers.shift() {
                 Action::Extend(step)
             } else {
                 Action::Step(step)
             });
         }
-        match key.as_ref() {
-            Key::Character(c) if c.eq_ignore_ascii_case("x") => Some(Action::ToggleCurrent),
+        match key {
+            Key::Character(" ") => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
             Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
             _ => None,
         }
     }
 
+    /// Draws the list or the page open over it. `work` is the Work board's
+    /// own state, which knows what its cards' facts still hold and what the
+    /// daemon could not read.
     pub fn view<'a>(
         &'a self,
+        work: &'a work_ui::State,
         modal_open: bool,
-        shortcuts: &'a crate::settings::KeyboardShortcuts,
         daemon_health: &'a crate::daemon_health::State,
     ) -> Element<'a, Action> {
         if let Some(page) = &self.page {
@@ -1356,111 +1446,42 @@ impl State {
             };
             return page.view(context).map(Action::Page);
         }
-        let view = View {
+        list::View {
             state: self,
+            work,
             modal_open,
-            shortcuts,
             daemon_health,
-        };
-        widget::column::with_children(vec![view.header(), design::horizontal_rule(), view.body()])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        }
+        .view()
     }
 }
 
-/// What a [`pull_request_filter_picker`] raises.
-pub struct PullRequestPicker<Message> {
-    /// Opens or closes its menu.
-    pub toggle: fn(bool) -> Message,
-    pub choose: fn(PullRequestFilter) -> Message,
-    /// Escape closed the menu: focus returns to this opener.
-    pub dismiss: fn(widget::Id) -> Message,
+/// Whether a steward can take a candidate: it is open and not queued yet.
+fn can_queue(state: &CandidateState) -> bool {
+    *state == CandidateState::Open
 }
 
-/// The persistent with-or-without-a-pull-request filter, as a menu button
-/// showing the current choice. Candidates and Worktrees share it, so each
-/// says so under its choices with `note`, while the other view is offered.
-pub fn pull_request_filter_picker<'a, Message: Clone + 'static>(
-    id: &'static str,
-    current: PullRequestFilter,
-    open: bool,
-    modal_open: bool,
-    note: Option<&'static str>,
-    messages: PullRequestPicker<Message>,
-) -> Element<'a, Message> {
-    let label = match current {
-        PullRequestFilter::Any => "Any PR",
-        PullRequestFilter::With => "With PR",
-        PullRequestFilter::Without => "Without PR",
-    };
-    let anchor = widget::button::custom(
-        widget::row::with_children(vec![
-            widget::icon(Icon::PullRequest.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .into(),
-            design::body(label)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            widget::icon(Icon::ChevronDown.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center),
-    )
-    .name("Filter by pull request")
-    .id(widget::Id::new(id))
-    .class(crate::ui_controls::control_style(
-        open || current != PullRequestFilter::Any,
-        None,
-    ))
-    .padding([space::XS, space::S])
-    .on_press_maybe((!modal_open).then(|| (messages.toggle)(!open)));
-    let anchor = crate::interaction::tooltip(anchor, current.label());
-    let choose = messages.choose;
-    let content = (open && !modal_open).then(|| {
-        pointer_moves_focus(
-            widget::column::with_children(
-                PullRequestFilter::ALL
-                    .into_iter()
-                    .map(|filter| {
-                        popover_choice(
-                            match filter {
-                                PullRequestFilter::Any => Icon::Grid,
-                                PullRequestFilter::With => Icon::PullRequest,
-                                PullRequestFilter::Without => Icon::DraftPullRequest,
-                            }
-                            .handle(),
-                            filter.label(),
-                            note.unwrap_or_default(),
-                            current == filter,
-                            choose(filter),
-                        )
-                        .into()
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .width(MENU_WIDTH),
-        )
-    });
-    popover(
-        anchor,
-        content,
-        widget::popover::Position::Bottom,
-        Close::new(
-            (messages.toggle)(false),
-            widget::Id::new(id),
-            messages.dismiss,
-        ),
-    )
+/// The control a row is, for the keyboard to move to: the same node in every
+/// snapshot, so a screen reader hears focus move only when the keyboard
+/// moves it.
+fn row_id(card: &CardRef) -> widget::Id {
+    option_id(format!("candidates.row.{:016x}", card.widget_key()))
 }
 
-/// The control a candidate's row is, for the keyboard to move to: the same
-/// node in every snapshot, so a screen reader hears focus move only when the
-/// keyboard moves it. Candidates' IDs are unique, and so are their rows'.
-pub fn row_id(id: CandidateId) -> widget::Id {
-    crate::ui_controls::listbox::option_id(format!("candidates.row.{id}"))
+/// The control that folds the old rows away, likewise.
+fn old_id() -> widget::Id {
+    option_id("candidates.old")
+}
+
+/// The identity of the old rows' line among the list's widgets.
+const OLD_KEY: u64 = 0;
+
+/// The identity of a project's name among the list's widgets.
+fn heading_key(project: &Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    project.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn now_ms() -> u64 {
@@ -1469,51 +1490,25 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-/// What a query is matched against: the title, branch and description's
-/// first line, one per line so no match spans two.
-fn search_text(candidate: &Candidate) -> String {
-    let branch = crate::work::branch_name(&candidate.branch);
-    [
-        candidate.title.as_str(),
-        &branch.to_string_lossy(),
-        candidate.description.lines().next().unwrap_or_default(),
-    ]
-    .join("\n")
-    .to_lowercase()
-}
-
-/// Who works on the candidate now, most in need of the user first: its
-/// author's sessions, and any session in its worktree.
-pub fn activity(candidate: &Candidate, sessions: &[Session]) -> Option<Activity> {
-    let mut working = false;
-    for session in sessions.iter().filter(|session| {
-        candidate
-            .author
-            .as_ref()
-            .is_some_and(|author| author.lineage.0 == session.lineage)
-            || (!candidate.worktree_gone
-                && session.worktree.as_deref() == Some(candidate.worktree.as_path()))
-    }) {
-        if session.state.waits_on_user() {
-            return Some(Activity::Waiting);
-        }
-        working |= session.state == ActivityState::Working;
-    }
-    working.then_some(Activity::Working)
-}
-
-pub fn author_name(candidate: &Candidate, sessions: &[Session]) -> Option<String> {
+/// The session that filed a candidate, or another of the same agent's.
+fn author<'a>(candidate: &Candidate, sessions: &'a [Session]) -> Option<&'a Session> {
     let author = candidate.author.as_ref()?;
-    let session = sessions
+    sessions
         .iter()
         .find(|session| session.id == author.session)
         .or_else(|| {
             sessions
                 .iter()
                 .find(|session| session.lineage == author.lineage.0)
-        });
+        })
+}
+
+/// The name a candidate's author goes by: its session's title while the
+/// daemon lists it.
+fn author_name(candidate: &Candidate, sessions: &[Session]) -> Option<String> {
+    candidate.author.as_ref()?;
     Some(
-        session
+        author(candidate, sessions)
             .and_then(|session| {
                 session
                     .title
@@ -1541,23 +1536,6 @@ pub fn state_look(
     }
 }
 
-pub(crate) fn state_glyph<'a, Message: 'a>(
-    state: &CandidateState,
-    size: u16,
-) -> Element<'a, Message> {
-    let (icon, color, label) = state_look(state);
-    crate::interaction::tooltip(
-        widget::icon(icon.handle())
-            .size(size)
-            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
-                widget::svg::Style {
-                    color: Some(color(theme)),
-                }
-            }))),
-        label,
-    )
-}
-
 /// The branch a candidate is on, and the base it would merge into.
 pub fn branches(candidate: &Candidate) -> String {
     format!(
@@ -1565,785 +1543,6 @@ pub fn branches(candidate: &Candidate) -> String {
         crate::work::branch_name(&candidate.branch).to_string_lossy(),
         git::short_ref(&candidate.base_branch)
     )
-}
-
-#[derive(Clone, Copy)]
-struct View<'a> {
-    state: &'a State,
-    modal_open: bool,
-    shortcuts: &'a crate::settings::KeyboardShortcuts,
-    daemon_health: &'a crate::daemon_health::State,
-}
-
-impl<'a> View<'a> {
-    fn gated(&self, action: Action) -> Option<Action> {
-        (!self.modal_open).then_some(action)
-    }
-
-    /// The title with the pane's controls, which wrap beneath it in a
-    /// pane beside a chat rather than run past the pane's edge.
-    fn toolbar(&self) -> Element<'a, Action> {
-        let state = self.state;
-        let filter = state.filter.view(
-            FILTER,
-            "Filter candidates",
-            !self.modal_open,
-            self.shortcuts,
-            Action::Filter,
-        );
-        crate::ui_controls::pane_toolbar(
-            design::title("Candidates").wrapping(iced::widget::text::Wrapping::None),
-        )
-        .push(self.project_picker())
-        .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
-        .push(
-            crate::work_ui::layout_switch(Layout::Candidates, true).map(|action| match action {
-                crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
-                _ => Action::Layout(Layout::Candidates),
-            }),
-        )
-        .spacing(space::S)
-        .line_spacing(space::XS)
-        .line_height(design::PRIMARY_CONTROL_SIZE)
-        .into()
-    }
-
-    fn header(&self) -> Element<'a, Action> {
-        let state = self.state;
-        let toolbar = self.toolbar();
-        let tabs = crate::ui_controls::view_tabs(
-            [Tab::Open, Tab::Closed]
-                .into_iter()
-                .map(|tab| {
-                    let count = state.counts[usize::from(tab == Tab::Closed)];
-                    crate::ui_controls::ViewTab {
-                        label: match tab {
-                            Tab::Open => "Open".into(),
-                            Tab::Closed => "Closed".into(),
-                        },
-                        description: match tab {
-                            Tab::Open => "Candidates waiting for review, or for an agent".into(),
-                            Tab::Closed => {
-                                "Candidates that became pull requests, or were dismissed".into()
-                            }
-                        },
-                        count: state.list.loaded().then(|| {
-                            (
-                                count.to_string().into(),
-                                crate::ui_controls::CountTone::Neutral,
-                            )
-                        }),
-                        selected: state.tab == tab,
-                        id: None,
-                        on_press: (state.tab != tab)
-                            .then_some(Action::Tab(tab))
-                            .and_then(|action| self.gated(action)),
-                    }
-                })
-                .collect(),
-            true,
-        );
-        // While anything is selected, what can be done to it takes the
-        // filters' place, as a forge's list does. In a pane beside a chat,
-        // the pickers move beneath the tabs rather than take their room.
-        let options = if state.selection.is_empty() {
-            // Tabs wrapped onto two lines keep the box beside their first.
-            let inset =
-                (design::PRIMARY_CONTROL_SIZE - crate::ui_controls::view_tab_height(true)) / 2.0;
-            crate::ui_controls::pane_toolbar(
-                widget::row::with_children(vec![
-                    self.select_all_box(),
-                    widget::container(tabs)
-                        .padding(Padding {
-                            top: inset,
-                            ..Padding::ZERO
-                        })
-                        .into(),
-                ])
-                .spacing(space::S),
-            )
-            .push(self.pull_request_picker())
-            .push(self.sort_picker())
-        } else {
-            self.selection_bar()
-        }
-        .spacing(space::S)
-        .line_spacing(space::XS)
-        .line_height(design::PRIMARY_CONTROL_SIZE);
-        let mut header =
-            widget::column::with_children(vec![toolbar, options.into()]).spacing(space::XS);
-        // A list that never loaded says why in its body instead.
-        if let Some(error) = state.list.stale() {
-            header = header.push(crate::live_read::stale_notice(
-                "the candidates",
-                state.list.read_ms(),
-                state.now_ms,
-                error,
-                crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
-                self.daemon_health,
-            ));
-        }
-        widget::container(header)
-            .padding(Padding::from([space::S, space::L]))
-            .width(Length::Fill)
-            .into()
-    }
-
-    /// A menu button: the choice it shows, opening the choices.
-    fn picker(
-        &self,
-        id: &'static str,
-        label: String,
-        name: &'static str,
-        icon: Option<Icon>,
-        content: impl FnOnce() -> Element<'a, Action>,
-        toggle: fn(bool) -> Action,
-        enabled: bool,
-    ) -> Element<'a, Action> {
-        let open = self.state.menu == Some(id);
-        let mut parts: Vec<Element<'a, Action>> = Vec::new();
-        if let Some(icon) = icon {
-            parts.push(
-                widget::icon(icon.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-            );
-        }
-        parts.push(
-            design::body(label)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        );
-        parts.push(
-            widget::icon(Icon::ChevronDown.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .into(),
-        );
-        let anchor = widget::button::custom(
-            widget::row::with_children(parts)
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-        )
-        .name(name)
-        .id(widget::Id::new(id))
-        .class(crate::ui_controls::control_style(open, None))
-        .padding([space::XS, space::S])
-        .on_press_maybe((enabled && !self.modal_open).then(|| toggle(!open)));
-        let anchor = crate::interaction::tooltip(anchor, name);
-        popover(
-            anchor,
-            (open && !self.modal_open).then(content),
-            widget::popover::Position::Bottom,
-            Close::new(toggle(false), widget::Id::new(id), Action::Dismiss),
-        )
-    }
-
-    /// The box that selects every row shown, or clears the selection: mixed
-    /// while only some are selected.
-    fn select_all_box(&self) -> Element<'a, Action> {
-        let state = self.state;
-        let all = state.selection.covers(&state.row_ids);
-        let (icon, label, action) = if all {
-            (
-                Icon::CheckboxChecked,
-                "Clear selection".to_owned(),
-                Action::ClearSelection,
-            )
-        } else if state.selection.is_empty() {
-            (
-                Icon::Checkbox,
-                format!("Select all {}", candidates(state.row_ids.len())),
-                Action::SelectAll,
-            )
-        } else {
-            (
-                Icon::CheckboxMixed,
-                format!("Select all {}", candidates(state.row_ids.len())),
-                Action::SelectAll,
-            )
-        };
-        let control = icon_button(icon, label)
-            .chord(Some(if all { "Escape" } else { "Ctrl+A" }))
-            .on_press_maybe(
-                (state.list.loaded() && !state.row_ids.is_empty())
-                    .then_some(action)
-                    .and_then(|action| self.gated(action)),
-            );
-        if state.selection.is_empty() {
-            control.into()
-        } else {
-            control.tone(Tone::Themed(design::accent_color)).into()
-        }
-    }
-
-    /// What can be done to the selection: what is selected at the start,
-    /// the commands at the end, beneath it in a narrow pane.
-    fn selection_bar(&self) -> crate::ui_controls::PaneToolbar<'a, Action> {
-        let state = self.state;
-        let count = state.selection.len();
-        let mut selected = vec![
-            self.select_all_box(),
-            design::body(format!("{count} selected"))
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        ];
-        if !state.selection.covers(&state.row_ids) {
-            selected.push(
-                widget::button::custom(
-                    design::caption(format!("Select all {}", state.row_ids.len()))
-                        .class(cosmic::theme::Text::Custom(design::accent_text))
-                        .wrapping(iced::widget::text::Wrapping::None),
-                )
-                .padding([space::XXS, space::XS])
-                .class(cosmic::theme::Button::Text)
-                .on_press_maybe(self.gated(Action::SelectAll))
-                .into(),
-            );
-        }
-        let mut toolbar = crate::ui_controls::pane_toolbar(
-            widget::row::with_children(selected)
-                .spacing(space::S)
-                .align_y(Alignment::Center),
-        );
-        match state.bulk {
-            Some(bulk) => {
-                toolbar = toolbar.push(
-                    widget::row::with_children(vec![
-                        crate::ui_controls::activity_spinner(14.0, design::muted_color),
-                        design::caption(match bulk {
-                            Bulk::Steward(_) => "Queuing…",
-                            Bulk::Dismiss { .. } => "Dismissing…",
-                        })
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-                )
-            }
-            None => {
-                toolbar = toolbar.push(self.steward_picker());
-                let dismissable = state.dismiss_targets().len();
-                let dismiss = crate::ui_controls::button::secondary("Dismiss…")
-                    .icon(Icon::ClosedPullRequest.handle())
-                    .on_press_maybe(
-                        (dismissable > 0)
-                            .then_some(Action::DismissSelected)
-                            .and_then(|action| self.gated(action)),
-                    );
-                toolbar = toolbar.push(if dismissable == 0 {
-                    crate::interaction::tooltip(dismiss, "Only open candidates can be dismissed")
-                } else {
-                    dismiss.into()
-                });
-            }
-        }
-        toolbar.push(
-            icon_button(Icon::Close, "Clear selection")
-                .chord(Some("Escape"))
-                .on_press_maybe(self.gated(Action::ClearSelection)),
-        )
-    }
-
-    fn steward_picker(&self) -> Element<'a, Action> {
-        let state = self.state;
-        let eligible = state.steward_targets().len();
-        let selected = state.selection.len();
-        let rows = move || {
-            let scope = if eligible == selected {
-                String::new()
-            } else {
-                format!(" {eligible} of the {selected} selected are open and not queued.")
-            };
-            let soft = format!("Your steward automation keeps it moving, without merging.{scope}");
-            let merge = format!("Your steward automation takes it through to merge.{scope}");
-            pointer_moves_focus(
-                widget::column::with_children(vec![
-                    popover_item(
-                        Icon::CheckRunning.handle(),
-                        "Steward",
-                        soft,
-                        Action::Steward(StewardMode::Soft),
-                    )
-                    .into(),
-                    popover_item(
-                        Icon::MergedPullRequest.handle(),
-                        "Steward to merge",
-                        merge,
-                        Action::Steward(StewardMode::Merge),
-                    )
-                    .into(),
-                ])
-                .width(MENU_WIDTH),
-            )
-        };
-        let picker = self.picker(
-            STEWARD_CONTROL_ID,
-            "Steward".to_owned(),
-            "Queue the selection for your steward automation",
-            Some(Icon::CheckRunning),
-            rows,
-            Action::StewardMenu,
-            eligible > 0,
-        );
-        if eligible == 0 {
-            crate::interaction::tooltip(
-                picker,
-                "Only open candidates not yet queued can be stewarded",
-            )
-        } else {
-            picker
-        }
-    }
-
-    fn project_picker(&self) -> Element<'a, Action> {
-        let state = self.state;
-        let projects = state.projects();
-        let name = state.project.as_ref().map_or_else(
-            || "All projects".to_owned(),
-            |project| state.facts.project_name(project).into_owned(),
-        );
-        let enabled = projects.len() > 1 || state.project.is_some();
-        self.picker(
-            PROJECT_CONTROL_ID,
-            name,
-            "Choose project",
-            None,
-            move || {
-                let mut items = vec![owned(
-                    None::<PathBuf>,
-                    popover_choice(
-                        Icon::Grid.handle(),
-                        "All projects",
-                        candidates(state.candidates.len()),
-                        state.project.is_none(),
-                        Action::Project(None),
-                    ),
-                )];
-                items.extend(projects.into_iter().map(|(project, name, count)| {
-                    let selected = state.project.as_ref() == Some(&project);
-                    owned(
-                        Some(project.clone()),
-                        popover_choice(
-                            Icon::Folder.handle(),
-                            name,
-                            candidates(count),
-                            selected,
-                            Action::Project(Some(project)),
-                        ),
-                    )
-                }));
-                widget::scrollable(pointer_moves_focus(
-                    widget::column::with_children(items).width(MENU_WIDTH),
-                ))
-                .height(Length::Shrink)
-                .into()
-            },
-            Action::ProjectMenu,
-            enabled,
-        )
-    }
-
-    fn pull_request_picker(&self) -> Element<'a, Action> {
-        pull_request_filter_picker(
-            PULL_REQUESTS_CONTROL_ID,
-            self.state.pull_requests,
-            self.state.menu == Some(PULL_REQUESTS_CONTROL_ID),
-            self.modal_open,
-            Some("The Worktrees view lists the same"),
-            PullRequestPicker {
-                toggle: Action::PullRequestMenu,
-                choose: Action::PullRequests,
-                dismiss: Action::Dismiss,
-            },
-        )
-    }
-
-    fn sort_picker(&self) -> Element<'a, Action> {
-        let state = self.state;
-        self.picker(
-            SORT_CONTROL_ID,
-            state.sort.label().to_owned(),
-            "Sort candidates",
-            None,
-            move || {
-                pointer_moves_focus(
-                    widget::column::with_children(
-                        Sort::ALL
-                            .into_iter()
-                            .map(|sort| {
-                                popover_choice(
-                                    Icon::Filter.handle(),
-                                    sort.label(),
-                                    match sort {
-                                        Sort::Newest => "Filed most recently first",
-                                        Sort::Oldest => "Filed longest ago first",
-                                        Sort::Updated => "Changed most recently first",
-                                    },
-                                    state.sort == sort,
-                                    Action::Sort(sort),
-                                )
-                                .into()
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .width(MENU_WIDTH),
-                )
-            },
-            Action::SortMenu,
-            true,
-        )
-    }
-
-    fn body(&self) -> Element<'a, Action> {
-        let state = self.state;
-        if !state.list.loaded() {
-            return match state.list.error() {
-                Some(error) => crate::live_read::failed(
-                    "Candidates couldn’t be read",
-                    error,
-                    crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
-                    self.daemon_health,
-                )
-                .into(),
-                None => widget::container(crate::ui_controls::activity_spinner(
-                    20.0,
-                    design::muted_color,
-                ))
-                .center(Length::Fill)
-                .into(),
-            };
-        }
-        if state.rows.is_empty() {
-            return self.empty();
-        }
-        let rows = &state.rows;
-        let keys = rows
-            .iter()
-            .map(|index| key(state.candidates[*index].id))
-            .collect();
-        let view = *self;
-        // The rows are the options of a list box, which the keyboard moves
-        // focus through; only those near view are built, so each says where
-        // it is among them all.
-        let mut list = widget::column::with_children(vec![crate::ui_controls::listbox::listbox(
-            crate::ui_controls::culled_column(keys, move |index| {
-                view.row(&state.candidates[rows[index]], index, rows.len())
-            })
-            .spacing(space::XS)
-            .estimate(ROW_ESTIMATE)
-            .keep_built(state.cursor.map(key)),
-            crate::ui_controls::listbox::option_id("candidates.list"),
-            "Candidates",
-        )]);
-        if state.truncated {
-            list = list.push(
-                design::caption(format!(
-                    "Showing the newest {MAX_LISTED} candidates. Choose a project to see others."
-                ))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill),
-            );
-        }
-        // A row the keyboard moves to scrolls into view as it takes focus.
-        crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
-            crate::ui_controls::keep_in_place(
-                widget::scrollable(widget::container(list.spacing(space::S)).padding(
-                    design::with_vertical_rail(Padding::from([space::S, space::L])),
-                ))
-                .id(widget::Id::new(LIST_ID))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill),
-            ),
-            design::base,
-        ))
-    }
-
-    fn empty(&self) -> Element<'a, Action> {
-        let state = self.state;
-        let query = state.filter.query().trim();
-        if !query.is_empty() {
-            return placeholder("No candidates match")
-                .icon(Icon::Search.handle())
-                .detail(format!(
-                    "No title, branch or description mentions “{query}”."
-                ))
-                .into();
-        }
-        if state.candidates.is_empty() {
-            return placeholder("No candidates yet")
-                .icon(Icon::DraftPullRequest.handle())
-                .detail(
-                    "When an agent files its work for review with `cagents candidates create`, \
-                     it appears here to read, send feedback on, and open as a pull request.",
-                )
-                .into();
-        }
-        let other = match state.tab {
-            Tab::Open => Tab::Closed,
-            Tab::Closed => Tab::Open,
-        };
-        let mut placeholder = placeholder(match state.tab {
-            Tab::Open => "No open candidates",
-            Tab::Closed => "No closed candidates",
-        })
-        .icon(Icon::Inbox.handle());
-        if state.pull_requests != PullRequestFilter::Any || state.project.is_some() {
-            placeholder = placeholder
-                .detail("None match the project and pull request filters.")
-                .action(
-                    crate::ui_controls::button::secondary("Show all")
-                        .on_press_maybe(self.gated(Action::PullRequests(PullRequestFilter::Any))),
-                );
-        } else if state.counts[usize::from(other == Tab::Closed)] > 0 {
-            placeholder = placeholder.action(
-                crate::ui_controls::button::secondary(match other {
-                    Tab::Open => "Show open",
-                    Tab::Closed => "Show closed",
-                })
-                .on_press_maybe(self.gated(Action::Tab(other))),
-            );
-        }
-        placeholder.into()
-    }
-
-    /// A row: its state, title and marks for what needs the user, then the
-    /// project, branches, author and age, and how much it changes.
-    fn row(&self, candidate: &'a Candidate, index: usize, count: usize) -> Element<'a, Action> {
-        let state = self.state;
-        let checked = state.selection.contains(candidate.id);
-        let mut title = vec![
-            state_glyph(&candidate.state, design::ROW_ICON_SIZE),
-            crate::ui_controls::FadeText::heading(candidate.title.as_str())
-                .width(Length::Fill)
-                .into(),
-        ];
-        title.extend(self.marks(candidate));
-        let calendar = crate::ui_controls::Calendar::at_unix_ms(state.now_ms);
-        if let Some(updated) = Some(candidate.updated_ms)
-            .filter(|at| *at != 0)
-            .and_then(crate::ui_controls::timestamp_ms)
-        {
-            title.push(crate::interaction::tooltip(
-                design::caption(calendar.compact(updated).text)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .wrapping(iced::widget::text::Wrapping::None),
-                crate::interaction::RichTip::new(format!(
-                    "Filed {}, updated {}",
-                    crate::work_ui::ago(state.now_ms, candidate.created_ms),
-                    calendar.recent(updated).in_sentence()
-                ))
-                .note(calendar.full(updated)),
-            ));
-        }
-        let mut names = vec![
-            state.facts.project_name(&candidate.project).into_owned(),
-            branches(candidate),
-        ];
-        if let Some(author) = state.author_name(candidate) {
-            names.push(format!("by {author}"));
-        }
-        let mut details: Vec<Element<'a, Action>> = vec![
-            crate::ui_controls::FadeText::caption(names.join(" · "))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
-        ];
-        if let Some((_, stat)) = state.stats.get(&candidate.id) {
-            details.push(crate::interaction::tooltip(
-                crate::ui_controls::change_counts(&format!("+{} −{}", stat.added, stat.removed)),
-                format!(
-                    "{} changed against {}",
-                    files(stat.files),
-                    git::short_ref(&candidate.base_branch)
-                ),
-            ));
-        }
-        let lines = widget::column::with_children(vec![
-            widget::row::with_children(title)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-            widget::container(
-                widget::row::with_children(details)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-            )
-            .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
-            .into(),
-        ])
-        .spacing(space::XXS);
-        let check = icon_button(
-            if checked {
-                Icon::CheckboxChecked
-            } else {
-                Icon::Checkbox
-            },
-            if checked { "Deselect" } else { "Select" },
-        )
-        .chord(Some("x"))
-        .on_press_maybe(self.gated(Action::Check(candidate.id)));
-        let check: Element<'a, Action> = if checked {
-            check.tone(Tone::Themed(design::accent_color)).into()
-        } else {
-            check.into()
-        };
-        let current = state.cursor == Some(candidate.id);
-        let button = widget::button::custom(
-            widget::row::with_children(vec![check, lines.width(Length::Fill).into()])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-        )
-        .name(row_name(candidate, state))
-        .id(row_id(candidate.id))
-        .class(row_style(current, checked))
-        .padding([space::XS + space::XXS, space::S])
-        .width(Length::Fill)
-        .on_press_maybe(self.gated(Action::Click(candidate.id)));
-        // Selected, to a screen reader, when it is the row the keyboard is
-        // on; the checkbox says whether it is checked.
-        crate::ui_controls::listbox::option_of(owned(candidate.id, button), current, index, count)
-    }
-
-    /// What may need the user about a candidate: an agent waiting or
-    /// working, changes they have not seen, and what is gone.
-    fn marks(&self, candidate: &'a Candidate) -> Vec<Element<'a, Action>> {
-        let state = self.state;
-        let mut marks = Vec::new();
-        match state.activity.get(&candidate.id) {
-            Some(Activity::Waiting) => marks.push(crate::interaction::tooltip(
-                badge("Waiting for you", Tone::Themed(design::warning_color)),
-                "An agent on this candidate waits for you",
-            )),
-            Some(Activity::Working) => marks.push(crate::interaction::tooltip(
-                crate::ui_controls::activity_spinner(12.0, design::activity_color),
-                "An agent is working on this candidate",
-            )),
-            None => {}
-        }
-        if Tab::Open.admits(&candidate.state) {
-            match Seen::of(candidate) {
-                Seen::New => marks.push(crate::interaction::tooltip(
-                    badge("New", Tone::Themed(design::accent_color)),
-                    "You haven’t opened this candidate yet",
-                )),
-                Seen::Updated => marks.push(crate::interaction::tooltip(
-                    badge("Updated", Tone::Themed(design::accent_color)),
-                    "Changed since you last opened it",
-                )),
-                Seen::Current => {}
-            }
-        }
-        if let Some(unsent) = state.unsent.get(&candidate.id) {
-            marks.push(crate::interaction::tooltip(
-                badge("Draft", Tone::Themed(design::muted_color)),
-                if unsent.has_drafts() {
-                    "You have review comments you haven’t sent"
-                } else {
-                    "You have feedback you haven’t sent"
-                },
-            ));
-        }
-        if let Some(pull_request) = state.facts.pull_requests.get(&candidate.worktree) {
-            marks.push(crate::interaction::tooltip(
-                design::caption(format!("#{}", pull_request.number))
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .wrapping(iced::widget::text::Wrapping::None),
-                "Its worktree has this pull request",
-            ));
-        }
-        if candidate.worktree_gone && Tab::Open.admits(&candidate.state) {
-            marks.push(crate::interaction::tooltip(
-                badge("Worktree deleted", Tone::Themed(design::muted_color)),
-                "Its branch remains; its worktree was deleted",
-            ));
-        } else if state.unresolved.contains(&candidate.id) && Tab::Open.admits(&candidate.state) {
-            marks.push(crate::interaction::tooltip(
-                badge("Branch missing", Tone::Themed(design::warning_color)),
-                "Its branch or base no longer exists",
-            ));
-        }
-        marks
-    }
-}
-
-/// What a screen reader announces for a row.
-fn row_name(candidate: &Candidate, state: &State) -> String {
-    let (_, _, look) = state_look(&candidate.state);
-    let mut name = format!("Open {}, {}", candidate.title, look.to_lowercase());
-    if state.selection.contains(candidate.id) {
-        name.push_str(", selected");
-    }
-    match state.activity.get(&candidate.id) {
-        Some(Activity::Waiting) => name.push_str(", an agent waits for you"),
-        Some(Activity::Working) => name.push_str(", an agent is working"),
-        None => {}
-    }
-    match Seen::of(candidate) {
-        Seen::New => name.push_str(", new"),
-        Seen::Updated => name.push_str(", updated since you last opened it"),
-        Seen::Current => {}
-    }
-    name.push_str(&format!(", {}", branches(candidate)));
-    name
-}
-
-/// A row's look: the keyboard's row outlined, as other cards are, and a
-/// selected row tinted, so the two read apart.
-fn row_style(current: bool, checked: bool) -> cosmic::theme::Button {
-    if !checked {
-        return crate::work_ui::card_style(current);
-    }
-    fn appearance(
-        theme: &cosmic::Theme,
-        focused: bool,
-        lifted: bool,
-        current: bool,
-    ) -> widget::button::Style {
-        let accent = design::accent_color(theme);
-        let mut fill = design::mix(design::raised(theme), accent, 0.10);
-        if lifted {
-            let on: iced::Color = theme.current_container().on.into();
-            fill = design::mix(fill, on, 0.04);
-        }
-        crate::ui_controls::focus_ring(
-            widget::button::Style {
-                background: Some(iced::Background::Color(fill)),
-                border_radius: design::RADIUS_S.into(),
-                border_width: design::BORDER_WIDTH,
-                border_color: if current {
-                    accent
-                } else {
-                    design::mix(design::hairline(theme), accent, 0.4)
-                },
-                text_color: Some(theme.current_container().on.into()),
-                ..design::button_style()
-            },
-            focused,
-            theme,
-        )
-    }
-    fn class<const CURRENT: bool>() -> cosmic::theme::Button {
-        cosmic::theme::Button::Custom {
-            active: Box::new(|focused, theme| appearance(theme, focused, false, CURRENT)),
-            disabled: Box::new(|theme| appearance(theme, false, false, CURRENT)),
-            hovered: Box::new(|focused, theme| appearance(theme, focused, true, CURRENT)),
-            pressed: Box::new(|focused, theme| appearance(theme, focused, true, CURRENT)),
-        }
-    }
-    if current {
-        class::<true>()
-    } else {
-        class::<false>()
-    }
-}
-
-fn key(id: CandidateId) -> u64 {
-    let (high, low) = id.as_u64_pair();
-    high ^ low.rotate_left(17)
 }
 
 fn candidates(count: usize) -> String {
@@ -2360,18 +1559,9 @@ pub(crate) fn files(count: u64) -> String {
     }
 }
 
-/// The candidates' rows the keyboard walks, as the application asks to
-/// show them, for tests.
+/// What tests look at and do that the application never needs to.
 #[cfg(any(test, feature = "test-support"))]
 impl State {
-    pub fn cursor(&self) -> Option<CandidateId> {
-        self.cursor
-    }
-
-    pub fn tab(&self) -> Tab {
-        self.tab
-    }
-
     pub fn page_mut(&mut self) -> Option<&mut Page> {
         self.page.as_mut()
     }
@@ -2387,12 +1577,12 @@ impl State {
     }
 
     /// Makes the list `by` older than it is.
-    pub fn age_list(&mut self, by: std::time::Duration) {
+    pub fn age_list(&mut self, by: Duration) {
         self.list.age(by);
     }
 
     /// Makes the open page's read `by` older than it is.
-    pub fn age_page(&mut self, by: std::time::Duration) {
+    pub fn age_page(&mut self, by: Duration) {
         if let Some(page) = &mut self.page {
             page.age(by);
         }
@@ -2405,8 +1595,8 @@ pub fn by_worktree(candidates: &[Candidate]) -> HashMap<PathBuf, Arc<Candidate>>
     let mut by_worktree: HashMap<PathBuf, Arc<Candidate>> = HashMap::new();
     for candidate in candidates {
         let replace = by_worktree.get(&candidate.worktree).is_none_or(|known| {
-            (Tab::Open.admits(&candidate.state), candidate.created_ms)
-                > (Tab::Open.admits(&known.state), known.created_ms)
+            (rows::is_open(&candidate.state), candidate.created_ms)
+                > (rows::is_open(&known.state), known.created_ms)
         });
         if replace {
             by_worktree.insert(candidate.worktree.clone(), Arc::new(candidate.clone()));

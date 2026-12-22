@@ -2,9 +2,16 @@
 
 use std::sync::Arc;
 
-use cosmic::iced::widget::text_editor;
+use cosmic::iced::{
+    keyboard::{self, Modifiers, key::Named},
+    widget::text_editor,
+};
+use iced_accessibility::accesskit::Role;
 
-use super::*;
+use super::{
+    rows::tests::{NOW, board, branch, pull_request},
+    *,
+};
 use crate::{
     agent_execution::Lineage,
     candidates::{
@@ -12,6 +19,7 @@ use crate::{
         TimelinePage,
     },
     model::TerminalId,
+    work::{self, Checks, Column, Item, Size},
 };
 
 fn session(id: u128) -> TerminalId {
@@ -44,142 +52,433 @@ fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
     }
 }
 
-/// A view that has read `candidates`.
-fn listed(candidates: Vec<Candidate>) -> State {
-    let mut state = State::default();
-    let ticket = match state.update(Action::Refresh).as_slice() {
-        [Effect::List(ticket, _)] => *ticket,
-        effects => panic!("{effects:?}"),
+fn id(n: u128) -> CandidateId {
+    uuid::Uuid::from_u128(n)
+}
+
+/// The work [`candidate`] files under this number.
+fn filed(n: u128) -> CardRef {
+    rows::card(&candidate(n, "", 0))
+}
+
+/// A board of no projects, from before any [`candidate`] was filed.
+fn no_projects() -> Board {
+    Board {
+        generated_at_unix_ms: 0,
+        ..board(&[], Vec::new())
+    }
+}
+
+/// Two branches of one project, one of another, and one nobody touched for
+/// long.
+fn two_projects() -> Board {
+    let mut old = branch("atlas", "old", "Left alone", 24 * 30);
+    old.column = Column::Stale;
+    board(
+        &["atlas", "comet"],
+        vec![
+            branch("atlas", "a", "First", 1),
+            branch("atlas", "b", "Second", 2),
+            old,
+            branch("comet", "c", "Third", 3),
+        ],
+    )
+}
+
+/// Reads what was filed again, which the daemon answers with this.
+fn read(state: &mut State, answer: Result<Vec<Candidate>, String>) {
+    let effects = state.update(Action::Refresh);
+    let [Effect::List(ticket, _), ..] = effects[..] else {
+        panic!("{effects:?}");
     };
-    state.update(Action::Listed(
-        ticket,
-        Ok(Some(Listed {
-            candidates,
-            sessions: Vec::new(),
-            truncated: false,
-            revision: None,
-        })),
-    ));
+    let answer = answer.map(|candidates| Some(Listed::new(candidates, Vec::new(), None)));
+    state.update(Action::Listed(ticket, answer));
+}
+
+/// The list of a board's work and of what was filed, once both are read.
+fn viewing(board: Board, candidates: Vec<Candidate>) -> State {
+    let mut state = State::default();
+    state.show_board(Some(&Arc::new(board)));
+    read(&mut state, Ok(candidates));
     state
 }
 
-fn titles(state: &State) -> Vec<&str> {
+/// The list of candidates whose projects aren't open.
+fn listed(candidates: Vec<Candidate>) -> State {
+    viewing(no_projects(), candidates)
+}
+
+/// The list from top to bottom: a project's name after `# `, a row's title,
+/// and how many old rows there are.
+fn shown(state: &State) -> Vec<String> {
     state
-        .shown()
-        .map(|candidate| candidate.title.as_str())
+        .lines
+        .iter()
+        .map(|line| match line {
+            Line::Project(group) => {
+                let project = &state.listing.groups[*group].project;
+                format!("# {}", state.facts.project_name(project))
+            }
+            Line::Row(row) => state.rows[*row].title.clone(),
+            Line::Old => format!("{} older", state.listing.old.len()),
+        })
         .collect()
 }
 
-#[test]
-fn the_list_shows_open_candidates_newest_first_and_closed_ones_apart() {
-    let mut dismissed = candidate(3, "Dismissed", 300);
-    dismissed.state = CandidateState::Discarded;
-    let mut promoted = candidate(4, "Promoted", 50);
-    promoted.state = CandidateState::Promoted {
-        pull_request: "https://github.com/acme/acme/pull/7".into(),
+/// The line the keyboard is on.
+fn current(state: &State) -> Option<String> {
+    state
+        .cursor_line()
+        .map(|line| shown(state).swap_remove(line))
+}
+
+/// The titles selected, in the order they are acted on.
+fn picked(state: &State) -> Vec<&str> {
+    state
+        .selected_rows()
+        .into_iter()
+        .map(|row| row.title.as_str())
+        .collect()
+}
+
+fn pressing(key: &str, modifiers: Modifiers) -> keyboard::Event {
+    use keyboard::{Key, Location, key};
+    let key = match key {
+        "Down" => Key::Named(Named::ArrowDown),
+        "Up" => Key::Named(Named::ArrowUp),
+        "Home" => Key::Named(Named::Home),
+        "End" => Key::Named(Named::End),
+        "Enter" => Key::Named(Named::Enter),
+        "Escape" => Key::Named(Named::Escape),
+        character => Key::Character(character.into()),
     };
-    let mut state = listed(vec![
-        candidate(1, "Older", 100),
-        candidate(2, "Newer", 200),
-        dismissed,
-        promoted,
-    ]);
-    assert_eq!(titles(&state), ["Newer", "Older"]);
-    state.update(Action::Sort(Sort::Oldest));
-    assert_eq!(titles(&state), ["Older", "Newer"]);
-    state.update(Action::Tab(Tab::Closed));
-    // The order chosen holds across tabs.
-    assert_eq!(titles(&state), ["Promoted", "Dismissed"]);
+    keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    }
+}
+
+/// Presses a key the view answers, and does what it asks for.
+fn press(state: &mut State, key: &str, modifiers: Modifiers) -> Vec<Effect> {
+    let action = state
+        .key(&pressing(key, modifiers))
+        .unwrap_or_else(|| panic!("{key} is left to the window"));
+    state.update(action)
+}
+
+/// Before both the board and what was filed are read, a list of either would
+/// move under the person as the other came. When what was filed can't be
+/// read, the branches and pull requests are still there to go through, and
+/// the header says what is missing.
+#[test]
+fn the_list_waits_for_what_was_filed_and_goes_on_without_it_when_it_cannot_be_read() {
+    let mut state = State::default();
+    let Some(Effect::List(ticket, _)) = state.freshen() else {
+        panic!("the first read is due");
+    };
+    state.show_board(Some(&Arc::new(two_projects())));
+    assert!(!state.ready());
+    state.update(Action::Listed(
+        ticket,
+        Err("The daemon is restarting.".into()),
+    ));
+    assert!(state.ready());
+    let work = ["# atlas", "First", "Second", "# comet", "Third", "1 older"];
+    assert_eq!(shown(&state), work);
+    let controls = header_controls(&state);
+    assert!(
+        controls.iter().any(|name| name == "Try again"),
+        "{controls:?}"
+    );
+
+    // Once it is read, what was filed names its work and nothing moves, and
+    // the notice goes.
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "b".into(),
+        ..candidate(1, "Second, as it was filed", NOW)
+    };
+    read(&mut state, Ok(vec![filed]));
+    assert_eq!(
+        shown(&state),
+        [
+            "# atlas",
+            "First",
+            "Second, as it was filed",
+            "# comet",
+            "Third",
+            "1 older",
+        ]
+    );
+    let controls = header_controls(&state);
+    assert!(
+        !controls.iter().any(|name| name == "Try again"),
+        "{controls:?}"
+    );
 }
 
 #[test]
 fn a_read_overtaken_by_a_newer_one_is_dropped_and_none_is_doubled() {
     let mut state = State::default();
+    state.show_board(Some(&Arc::new(no_projects())));
     let [Effect::List(first, _)] = state.update(Action::Refresh)[..] else {
         panic!("a read");
     };
     // The poll firing while the read is out asks for nothing more.
     assert!(state.update(Action::Refresh).is_empty());
+    let answer = |candidate| Ok(Some(Listed::new(vec![candidate], Vec::new(), None)));
     state.update(Action::Listed(
-        crate::live_read::Ticket::outdated(),
-        Ok(Some(Listed {
-            candidates: vec![candidate(1, "Stale", 1)],
-            sessions: Vec::new(),
-            truncated: false,
-            revision: None,
-        })),
+        Ticket::outdated(),
+        answer(candidate(1, "Stale", 1)),
     ));
-    assert!(state.shown().next().is_none());
+    assert!(shown(&state).is_empty());
     assert!(state.reading());
-    state.update(Action::Listed(
-        first,
-        Ok(Some(Listed {
-            candidates: vec![candidate(2, "Current", 2)],
-            sessions: Vec::new(),
-            truncated: false,
-            revision: None,
-        })),
-    ));
-    assert_eq!(titles(&state), ["Current"]);
+    state.update(Action::Listed(first, answer(candidate(2, "Current", 2))));
+    assert_eq!(shown(&state), ["Current"]);
     assert!(!state.reading());
 }
 
 #[test]
-fn the_keyboard_walks_the_rows_opens_one_and_comes_back_to_it() {
-    let mut state = listed(vec![
-        candidate(1, "First", 300),
-        candidate(2, "Second", 200),
-        candidate(3, "Third", 100),
-    ]);
-    let key = |state: &State, key: &str| {
-        state.key(&cosmic::iced::keyboard::Event::KeyPressed {
-            key: cosmic::iced::keyboard::Key::Character(key.into()),
-            modified_key: cosmic::iced::keyboard::Key::Character(key.into()),
-            physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
-                cosmic::iced::keyboard::key::NativeCode::Unidentified,
-            ),
-            location: cosmic::iced::keyboard::Location::Standard,
-            modifiers: cosmic::iced::keyboard::Modifiers::default(),
-            text: None,
-            repeat: false,
-        })
-    };
-    // The first j lands on the first row; a move past the last stays there.
-    for _ in 0..4 {
-        let step = key(&state, "j").expect("j moves down");
-        state.update(step);
+fn the_keyboard_walks_the_work_and_the_line_of_old_rows() {
+    let none = Modifiers::empty();
+    let mut state = viewing(two_projects(), Vec::new());
+    // The first key finds the first row, a project's name is no stop, and a
+    // key past the end stays there.
+    let mut walked = Vec::new();
+    for _ in 0..5 {
+        press(&mut state, "Down", none);
+        walked.extend(current(&state));
     }
-    let up = key(&state, "k").expect("k moves up");
-    state.update(up);
-    assert_eq!(state.cursor(), Some(uuid::Uuid::from_u128(2)));
+    assert_eq!(walked, ["First", "Second", "Third", "1 older", "1 older"]);
+    press(&mut state, "Home", none);
+    assert_eq!(current(&state).as_deref(), Some("First"));
+    press(&mut state, "End", none);
+    assert_eq!(current(&state).as_deref(), Some("1 older"));
 
-    let effects = state.update(Action::OpenCurrent);
-    assert_eq!(state.page().map(Page::id), Some(uuid::Uuid::from_u128(2)));
+    // Enter there lists the old rows and scrolls until they show, and folds
+    // them away again.
+    let effects = press(&mut state, "Enter", none);
+    assert!(
+        matches!(effects[..], [Effect::RevealAfter(_)]),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state)[5..], ["1 older", "Left alone"]);
+    let effects = press(&mut state, "Enter", none);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(shown(&state)[5..], ["1 older"]);
+
+    // On a row it opens the work, and the keyboard stays in the list.
+    press(&mut state, "Up", none);
+    let effects = press(&mut state, "Enter", none);
+    let third = CardRef::of(&branch("comet", "c", "Third", 3));
+    assert!(
+        matches!(&effects[..], [Effect::Show(card)] if *card == third),
+        "{effects:?}"
+    );
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+}
+
+#[test]
+fn leaving_a_page_returns_the_keyboard_to_its_row() {
+    let none = Modifiers::empty();
+    let long_ago = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "old".into(),
+        ..candidate(1, "Filed long ago", 1)
+    };
+    let third = Candidate {
+        project: "/comet/.git".into(),
+        branch: "c".into(),
+        ..candidate(2, "Third", NOW)
+    };
+    let mut state = viewing(two_projects(), vec![long_ago, third]);
+    press(&mut state, "Down", none);
+    let effects = state.open_page(id(2));
+    assert_eq!(state.page().map(Page::id), Some(id(2)));
     assert!(
         effects
             .iter()
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { .. }))),
         "{effects:?}"
     );
-    // On a page, c writes feedback and j does nothing.
+    // On a page, c writes feedback and an arrow is not the list's.
     assert!(matches!(
-        key(&state, "c"),
+        state.key(&pressing("c", none)),
         Some(Action::Page(page::Action::FocusComposer))
     ));
-    assert!(key(&state, "j").is_none());
+    assert!(state.key(&pressing("Down", none)).is_none());
 
     let effects = state.update(Action::Page(page::Action::Back));
     assert!(state.page().is_none());
-    assert!(matches!(&effects[..], [Effect::Reveal(_)]));
-    assert_eq!(state.cursor(), Some(uuid::Uuid::from_u128(2)));
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+
+    // A row folded away is unfolded to come back to.
+    state.open_page(id(1));
+    let effects = state.update(Action::Back);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(current(&state).as_deref(), Some("Filed long ago"));
 }
 
-/// The rows a screen reader finds in the list as `state` draws it.
-fn accessible_rows(state: &State) -> Vec<iced_accessibility::A11yNode> {
+/// What is typed finds work and Enter opens the first that matches. The
+/// field gives the row the keyboard was on back once it is empty.
+#[test]
+fn typing_finds_work_and_enter_opens_the_first() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::Step(1));
+    state.update(Action::Query("s".into()));
+    assert_eq!(shown(&state), ["First", "Second"]);
+    let effects = state.update(Action::OpenCurrent);
+    let first = CardRef::of(&branch("atlas", "a", "First", 1));
+    assert!(
+        matches!(&effects[..], [Effect::Show(card)] if *card == first),
+        "{effects:?}"
+    );
+
+    // With nothing else to show, the old rows that match are not folded.
+    state.update(Action::Query("alone".into()));
+    assert_eq!(shown(&state), ["1 older", "Left alone"]);
+    let effects = state.update(Action::OpenCurrent);
+    let old = CardRef::of(&branch("atlas", "old", "Left alone", 24 * 30));
+    assert!(
+        matches!(&effects[..], [Effect::Show(card)] if *card == old),
+        "{effects:?}"
+    );
+    state.update(Action::Query("nothing like it".into()));
+    assert!(shown(&state).is_empty());
+    assert!(state.update(Action::OpenCurrent).is_empty());
+
+    // Escape empties the field, then leaves it for the list.
+    state.update(Action::Query("third".into()));
+    state.update(Action::Step(1));
+    let effects = state.update(Action::ClearFilter);
+    assert!(matches!(effects[..], [Effect::Focus(_)]), "{effects:?}");
+    assert_eq!(shown(&state).len(), 6);
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+    let effects = state.update(Action::ClearFilter);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+}
+
+/// With nothing listed, the view says what was looked for, or which choices
+/// leave nothing. Work that only those hide is one press away, and what is
+/// typed stays.
+#[test]
+fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
+    let says = |state: &State, words: &str| {
+        accessible_nodes(state)
+            .iter()
+            .any(|node| node.node().label() == Some(words))
+    };
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::Query("no such thing".into()));
+    assert!(says(&state, "Nothing matches “no such thing”"));
+    assert!(!says(&state, "Show all"), "there is nothing more to show");
+
+    let project = |name: &str| Action::Project(Some(format!("/{name}/.git").into()));
+    let with = || Action::PullRequests(PullRequestFilter::With);
+    let without = || Action::PullRequests(PullRequestFilter::Without);
+    for (choices, words) in [
+        (vec![with()], "Nothing with a pull request"),
+        (vec![Action::WorkedOn(true)], "Nothing being worked on"),
+        (
+            vec![Action::WorkedOn(true), without()],
+            "Nothing matches these filters",
+        ),
+        (
+            vec![project("atlas"), with()],
+            "Nothing with a pull request in atlas",
+        ),
+        (vec![project("empty")], "Nothing in empty"),
+    ] {
+        let mut state = viewing(two_projects(), Vec::new());
+        for choice in choices {
+            state.update(choice);
+        }
+        assert!(shown(&state).is_empty(), "{words}");
+        assert!(says(&state, words), "{words}");
+        assert!(says(&state, "Show all"), "{words}");
+        state.update(Action::ShowAll);
+        assert_eq!(shown(&state).len(), 6, "{words}");
+    }
+
+    // The keyboard goes on in the list, and the choice the Worktrees view
+    // shares is let go of there too.
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(with());
+    state.update(Action::Query("third".into()));
+    assert!(says(&state, "Nothing matches “third”"));
+    let effects = state.update(Action::ShowAll);
+    assert!(
+        matches!(
+            effects[..],
+            [
+                Effect::Reveal(_),
+                Effect::SavePullRequestFilter(PullRequestFilter::Any)
+            ]
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Third"]);
+    assert_eq!(current(&state).as_deref(), Some("Third"));
+}
+
+/// While someone goes through the list, work that changes stays where it is
+/// and new work joins the end of its project. It is put in order again when
+/// they come back to it.
+#[test]
+fn rows_hold_their_places_until_the_person_comes_back() {
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::Step(1));
+    state.update(Action::Step(1));
+    assert_eq!(current(&state).as_deref(), Some("Second"));
+    let changed = board(
+        &["atlas", "comet"],
+        vec![
+            branch("atlas", "d", "Fourth", 0),
+            branch("atlas", "b", "Second", 0),
+            branch("atlas", "a", "First", 1),
+            branch("comet", "c", "Third", 3),
+        ],
+    );
+    state.show_board(Some(&Arc::new(changed)));
+    assert_eq!(
+        shown(&state),
+        ["# atlas", "First", "Second", "Fourth", "# comet", "Third"]
+    );
+    assert_eq!(current(&state).as_deref(), Some("Second"));
+
+    // The row under the keyboard is landed elsewhere: it stays in its place.
+    let landed = board(
+        &["atlas", "comet"],
+        vec![
+            branch("atlas", "d", "Fourth", 0),
+            branch("atlas", "a", "First", 1),
+            branch("comet", "c", "Third", 3),
+        ],
+    );
+    state.show_board(Some(&Arc::new(landed)));
+    assert_eq!(current(&state).as_deref(), Some("Fourth"));
+
+    // Left with some selected, they are found as they were.
+    state.update(Action::ToggleCurrent);
+    state.shown_again(true);
+    assert_eq!(shown(&state)[..3], ["# atlas", "First", "Fourth"]);
+    state.update(Action::ClearSelection);
+    state.shown_again(true);
+    assert_eq!(shown(&state)[..3], ["# atlas", "Fourth", "First"]);
+}
+
+/// What a screen reader finds in the list as `state` draws it.
+fn accessible_nodes(state: &State) -> Vec<iced_accessibility::A11yNode> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let work = work_ui::State::default();
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view(false, &shortcuts, &crate::daemon_health::State::Responsive);
+    let mut element = state.view(&work, false, &crate::daemon_health::State::Responsive);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -202,52 +501,122 @@ fn accessible_rows(state: &State) -> Vec<iced_accessibility::A11yNode> {
 }
 
 /// The keyboard moves focus through the rows, so each row is an option of
-/// a list box that says whether it is the one the keyboard is on and where
-/// it is among them all, and is the same node each time the list is drawn:
-/// a node made anew for each frame would be focus moving to a new control.
+/// a list box that says whether it is selected and where it is among them
+/// all, and is the same node each time the list is drawn: a node made anew
+/// for each frame would be focus moving to a new control.
 #[test]
-fn the_rows_are_options_the_keyboard_selects_and_keep_their_node() {
-    use iced_accessibility::{
-        A11yId,
-        accesskit::{NodeId, Role},
-    };
-    let mut state = listed(vec![
-        candidate(1, "First", 300),
-        candidate(2, "Second", 200),
-        candidate(3, "Third", 100),
-    ]);
+fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
+    use iced_accessibility::{A11yId, accesskit::NodeId};
+    let mut state = viewing(two_projects(), Vec::new());
     state.update(Action::Step(1));
     let effects = state.update(Action::Step(1));
-    let second = uuid::Uuid::from_u128(2);
-    assert_eq!(state.cursor(), Some(second));
     let focused = match effects.as_slice() {
         [Effect::Reveal(id)] => NodeId::from(A11yId::from(id.clone())),
         effects => panic!("{effects:?}"),
     };
-    let rows = accessible_rows(&state);
-    let list = rows
+    state.update(Action::ToggleCurrent);
+    let nodes = accessible_nodes(&state);
+    let list = nodes
         .iter()
         .find(|node| node.node().role() == Role::ListBox)
         .expect("the rows sit in a list box");
     assert_eq!(list.node().label(), Some("Candidates"));
-    let options = rows
+    // The projects' names are no options.
+    let options = nodes
         .iter()
         .filter(|node| node.node().role() == Role::ListBoxOption)
         .collect::<Vec<_>>();
-    assert_eq!(options.len(), 3);
+    assert_eq!(options.len(), 4);
     for (index, option) in options.iter().enumerate() {
         let node = option.node();
         assert_eq!(node.is_selected(), Some(index == 1));
         assert_eq!(node.position_in_set(), Some(index));
-        assert_eq!(node.size_of_set(), Some(3));
+        assert_eq!(node.size_of_set(), Some(4));
     }
-    // The control the keyboard focused is the selected option's node, and
-    // it stays that node when the list is drawn again.
+    // The control the keyboard focused is the second option's node, and it
+    // stays that node when the list is drawn again.
     assert_eq!(NodeId::from(options[1].id().clone()), focused);
-    let again = accessible_rows(&state);
+    let again = accessible_nodes(&state);
     assert!(again.iter().any(|node| {
         NodeId::from(node.id().clone()) == focused && node.node().is_selected() == Some(true)
     }));
+}
+
+/// Beneath its title a row says what holds its work up before what it is
+/// about, and only while GitHub's word on it is recent. A screen reader
+/// hears the row as it is drawn.
+#[test]
+fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
+    let name = |item: &Item| {
+        let state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+        accessible_nodes(&state)
+            .iter()
+            .find(|node| node.node().role() == Role::ListBoxOption)
+            .and_then(|node| node.node().label().map(str::to_owned))
+            .expect("the row")
+    };
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    let local = name(&item);
+    assert!(local.starts_with("Open wip, local, "), "{local}");
+
+    item.summary = Some("Labels stay upright while the map turns.".to_owned());
+    item.pull_request = Some(work::PullRequest {
+        checks: Some(Checks {
+            passed: 3,
+            ..Checks::default()
+        }),
+        size: Some(Size {
+            additions: 40,
+            deletions: 2,
+            files: 3,
+        }),
+        read: Some(work::Read {
+            at_unix_ms: NOW,
+            reader: 1,
+        }),
+        ..pull_request(48, "Keep labels upright")
+    });
+    let passing = name(&item);
+    assert!(
+        passing.starts_with(
+            "Open Keep labels upright, open pull request #48, \
+             Labels stay upright while the map turns., 3 files, "
+        ),
+        "{passing}"
+    );
+    let set = |item: &mut Item, change: fn(&mut work::PullRequest)| {
+        change(item.pull_request.as_mut().unwrap());
+    };
+    set(&mut item, |pull_request| {
+        pull_request.checks.as_mut().unwrap().failed = 2;
+    });
+    let failing = name(&item);
+    assert!(failing.contains("#48, 2 checks fail, 3 files"), "{failing}");
+    set(&mut item, |pull_request| {
+        pull_request.mergeable = Some(false);
+    });
+    let conflicting = name(&item);
+    assert!(
+        conflicting.contains("#48, Has merge conflicts, 3 files"),
+        "{conflicting}"
+    );
+    item.sessions = vec![work::Session {
+        id: TerminalId::new(),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Question,
+    }];
+    let asking = name(&item);
+    assert!(
+        asking.contains("#48, Waiting for your answer, 3 files"),
+        "{asking}"
+    );
+
+    // Nothing says it still conflicts.
+    item.sessions.clear();
+    set(&mut item, |pull_request| pull_request.read = None);
+    let lapsed = name(&item);
+    assert!(lapsed.contains(", Labels stay upright"), "{lapsed}");
 }
 
 /// A page on `candidate`, read once.
@@ -255,7 +624,7 @@ fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
     let id = candidate.id;
     let mut state = listed(vec![candidate.clone()]);
     let ticket = state
-        .update(Action::Open(id))
+        .open_page(id)
         .into_iter()
         .find_map(|effect| match effect {
             Effect::Page(page::Effect::Show { ticket, .. }) => Some(ticket),
@@ -439,7 +808,7 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
             }))),
         )))
     };
-    let opened = state.update(Action::Open(id));
+    let opened = state.open_page(id);
     let effects = shown(&mut state, opened, fresh.clone());
     assert!(
         effects.iter().any(|effect| matches!(
@@ -465,16 +834,18 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
 
 #[test]
 fn the_pull_request_filter_is_shared_and_remembered() {
-    let mut state = listed(vec![candidate(1, "Fix", 100)]);
+    let mut opened = branch("atlas", "b", "wip", 2);
+    opened.pull_request = Some(pull_request(48, "Keep labels upright"));
+    let board = board(&["atlas"], vec![branch("atlas", "a", "First", 1), opened]);
+    let mut state = viewing(board, Vec::new());
     let effects = state.update(Action::PullRequests(PullRequestFilter::With));
     assert!(matches!(
-        &effects[..],
+        effects[..],
         [Effect::SavePullRequestFilter(PullRequestFilter::With)]
     ));
-    // Its worktree has no pull request.
-    assert!(state.shown().next().is_none());
+    assert_eq!(shown(&state), ["Keep labels upright"]);
     state.set_pull_request_filter(PullRequestFilter::Without);
-    assert_eq!(titles(&state), ["Fix"]);
+    assert_eq!(shown(&state), ["First"]);
 }
 
 #[test]
@@ -492,10 +863,10 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     let first = candidate(1, "First", 100);
     let second = candidate(2, "Second", 200);
     let mut state = listed(vec![first.clone(), second.clone()]);
-    state.update(Action::Open(first.id));
+    state.open_page(first.id);
     let left = state.page_visit().expect("a page is open");
     state.update(Action::Back);
-    state.update(Action::Open(second.id));
+    state.open_page(second.id);
     assert_ne!(state.page_visit(), Some(left));
     state.update(Action::Answer(
         left,
@@ -559,7 +930,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
 #[test]
 fn a_failure_report_goes_beneath_the_notice_not_into_its_line() {
     let mut state = inbox();
-    state.update(Action::Open(id(1)));
+    state.open_page(id(1));
     let left = state.page_visit().expect("a page is open");
     state.update(Action::Back);
     let effects = state.update(Action::Answer(
@@ -699,7 +1070,7 @@ fn feedback_written_and_not_sent_survives_leaving_the_page() {
     // Escape twice: the composer lets go of the keyboard, then the page.
     state.update(Action::Back);
     assert!(state.page().is_none());
-    state.update(Action::Open(first.id));
+    state.open_page(first.id);
     assert_eq!(
         state.page().unwrap().composer_text().trim(),
         "Split this function"
@@ -712,7 +1083,7 @@ fn feedback_written_and_not_sent_survives_leaving_the_page() {
         Feedback::Comment("Split this function".into())
     );
     state.update(Action::Back);
-    state.update(Action::Open(first.id));
+    state.open_page(first.id);
     assert_eq!(state.page().unwrap().composer_text().trim(), "");
 }
 
@@ -720,19 +1091,7 @@ fn feedback_written_and_not_sent_survives_leaving_the_page() {
 fn escape_closes_a_page_menu_before_leaving_the_page() {
     let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
     state.update(Action::Page(page::Action::DestinationMenu(true)));
-    let escape = cosmic::iced::keyboard::Event::KeyPressed {
-        key: cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Escape),
-        modified_key: cosmic::iced::keyboard::Key::Named(
-            cosmic::iced::keyboard::key::Named::Escape,
-        ),
-        physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
-            cosmic::iced::keyboard::key::NativeCode::Unidentified,
-        ),
-        location: cosmic::iced::keyboard::Location::Standard,
-        modifiers: cosmic::iced::keyboard::Modifiers::empty(),
-        text: None,
-        repeat: false,
-    };
+    let escape = pressing("Escape", Modifiers::empty());
     assert!(matches!(
         state.key(&escape),
         Some(Action::Page(page::Action::Dismiss(_)))
@@ -741,121 +1100,105 @@ fn escape_closes_a_page_menu_before_leaving_the_page() {
     assert!(matches!(state.key(&escape), Some(Action::Back)));
 }
 
-fn press(state: &State, key: &str, modifiers: cosmic::iced::keyboard::Modifiers) -> Option<Action> {
-    use cosmic::iced::keyboard::{Event, Key, Location, key};
-    let key = match key {
-        "Escape" => Key::Named(key::Named::Escape),
-        key => Key::Character(key.into()),
-    };
-    state.key(&Event::KeyPressed {
-        key: key.clone(),
-        modified_key: key,
-        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
-        location: Location::Standard,
-        modifiers,
-        text: None,
-        repeat: false,
-    })
-}
-
-fn id(n: u128) -> CandidateId {
-    uuid::Uuid::from_u128(n)
-}
-
 /// Six open candidates, newest first: 1 is the newest.
+fn six_candidates() -> Vec<Candidate> {
+    (1..=6)
+        .map(|n| candidate(n, &format!("Candidate {n}"), 1_000 - n as u64))
+        .collect()
+}
+
 fn inbox() -> State {
-    listed(
-        (1..=6)
-            .map(|n| candidate(n, &format!("Candidate {n}"), 1_000 - n as u64))
-            .collect(),
-    )
+    listed(six_candidates())
 }
 
 #[test]
-fn the_keyboard_selects_rows_ranges_and_everything_shown_and_escape_clears() {
-    use cosmic::iced::keyboard::Modifiers;
-    let mut state = inbox();
-    // x on no row starts at the first.
-    let x = press(&state, "x", Modifiers::empty()).expect("x selects");
-    state.update(x);
-    assert_eq!(state.selected(), [id(1)]);
-    // Shift+j selects as it walks.
-    for _ in 0..2 {
-        let extend = press(&state, "J", Modifiers::SHIFT).expect("Shift+j extends");
-        state.update(extend);
+fn the_keyboard_selects_rows_ranges_and_everything_listed_and_escape_clears() {
+    let none = Modifiers::empty();
+    let mut state = viewing(two_projects(), Vec::new());
+    // Space before the keyboard has moved takes the first row.
+    press(&mut state, " ", none);
+    assert_eq!(picked(&state), ["First"]);
+    // Shift with an arrow selects as it walks, past what is no row.
+    for _ in 0..3 {
+        press(&mut state, "Down", Modifiers::SHIFT);
     }
-    assert_eq!(state.selected(), [id(1), id(2), id(3)]);
-    assert_eq!(state.cursor(), Some(id(3)));
-    // x again takes the row under the keyboard out.
-    let x = press(&state, "x", Modifiers::empty()).unwrap();
-    state.update(x);
-    assert_eq!(state.selected(), [id(1), id(2)]);
-    // Ctrl+A selects every row shown; Escape clears.
-    let all = press(&state, "a", Modifiers::CTRL).expect("Ctrl+A selects all");
-    state.update(all);
-    assert_eq!(state.selected().len(), 6);
-    let clear = press(&state, "Escape", Modifiers::empty()).expect("Escape clears");
-    state.update(clear);
-    assert!(state.selected().is_empty());
+    assert_eq!(current(&state).as_deref(), Some("1 older"));
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    // Space again takes the row under the keyboard out.
+    press(&mut state, "Up", none);
+    press(&mut state, " ", none);
+    assert_eq!(picked(&state), ["First", "Second"]);
+    // Ctrl+A selects every row listed, which those folded away are not.
+    press(&mut state, "a", Modifiers::CTRL);
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    press(&mut state, "Escape", none);
+    assert!(picked(&state).is_empty());
     assert!(
-        press(&state, "Escape", Modifiers::empty()).is_none(),
+        state.key(&pressing("Escape", none)).is_none(),
         "Escape with nothing selected is left to the window"
     );
 }
 
 #[test]
+fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
+    let mut state = viewing(two_projects(), Vec::new());
+    let mark = |state: &mut State, project: &str| {
+        state.update(Action::CheckProject(project.into()));
+    };
+    state.update(Action::Step(1));
+    state.update(Action::ToggleCurrent);
+    mark(&mut state, "/atlas/.git");
+    assert_eq!(picked(&state), ["First", "Second"]);
+    mark(&mut state, "/comet/.git");
+    assert_eq!(picked(&state), ["First", "Second", "Third"]);
+    mark(&mut state, "/atlas/.git");
+    assert_eq!(picked(&state), ["Third"]);
+}
+
+#[test]
 fn a_click_opens_and_ctrl_or_shift_clicks_select() {
-    use cosmic::iced::keyboard::Modifiers;
     let mut state = inbox();
     state.set_modifiers(Modifiers::CTRL);
-    state.update(Action::Click(id(2)));
-    assert!(state.page().is_none(), "a Ctrl-click never opens");
+    assert!(
+        state.update(Action::Click(filed(2))).is_empty(),
+        "a Ctrl-click never opens"
+    );
     state.set_modifiers(Modifiers::SHIFT);
-    state.update(Action::Click(id(4)));
-    assert_eq!(state.selected(), [id(2), id(3), id(4)]);
+    state.update(Action::Click(filed(4)));
+    assert_eq!(state.selected(), [filed(2), filed(3), filed(4)]);
     state.set_modifiers(Modifiers::CTRL);
-    state.update(Action::Click(id(3)));
-    assert_eq!(state.selected(), [id(2), id(4)]);
+    state.update(Action::Click(filed(3)));
+    assert_eq!(state.selected(), [filed(2), filed(4)]);
     state.set_modifiers(Modifiers::empty());
-    state.update(Action::Click(id(5)));
-    assert_eq!(state.page().map(Page::id), Some(id(5)));
+    let effects = state.update(Action::Click(filed(5)));
+    assert!(
+        matches!(&effects[..], [Effect::Show(card)] if *card == filed(5)),
+        "{effects:?}"
+    );
     assert_eq!(
         state.selected(),
-        [id(2), id(4)],
-        "opening a page keeps the selection to come back to"
+        [filed(2), filed(4)],
+        "opening work keeps the selection"
     );
 }
 
 #[test]
-fn the_selection_survives_a_new_read_and_drops_only_what_leaves_the_list() {
+fn the_selection_outlasts_reads_and_filters_and_drops_what_is_gone() {
     let mut state = inbox();
-    state.update(Action::Check(id(1)));
-    state.update(Action::Check(id(4)));
-    // The next poll: 4 was dismissed elsewhere, and a new candidate came.
-    let ticket = match state.update(Action::Refresh).as_slice() {
-        [Effect::List(ticket, _), ..] => *ticket,
-        effects => panic!("{effects:?}"),
-    };
-    let mut candidates: Vec<_> = (1..=6)
-        .map(|n| candidate(n, &format!("Candidate {n}"), 1_000 - n as u64))
-        .collect();
+    for n in [1, 4, 5] {
+        state.update(Action::Check(filed(n)));
+    }
+    // The next read: 4 was dismissed elsewhere, and a new candidate came.
+    let mut candidates = six_candidates();
     candidates[3].state = CandidateState::Discarded;
     candidates.push(candidate(7, "Arrived", 2_000));
-    state.update(Action::Listed(
-        ticket,
-        Ok(Some(Listed {
-            candidates,
-            sessions: Vec::new(),
-            truncated: false,
-            revision: None,
-        })),
-    ));
-    assert_eq!(state.selected(), [id(1)]);
-    // A filter that hides a selected row takes it out, so no action can
-    // reach a candidate the person can't see.
-    state.update(Action::Filter(SearchEvent::Open));
-    state.update(Action::Filter(SearchEvent::Input("Arrived".into())));
-    assert!(state.selected().is_empty());
+    read(&mut state, Ok(candidates));
+    assert_eq!(state.selected(), [filed(1), filed(5)]);
+
+    // A filter hides rows without letting them go: they follow those listed.
+    state.update(Action::Query("candidate 5".into()));
+    assert_eq!(shown(&state), ["Candidate 5"]);
+    assert_eq!(state.selected(), [filed(5), filed(1)]);
 }
 
 #[test]
@@ -904,7 +1247,11 @@ fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
         text.starts_with("Queued 5 of 6 candidates for stewarding to merge"),
         "{text}"
     );
-    assert_eq!(state.selected(), [id(3)], "the refused one stays selected");
+    assert_eq!(
+        state.selected(),
+        [filed(3)],
+        "the refused one stays selected"
+    );
     // Already queued candidates are not queued again.
     state.update(Action::SelectAll);
     let effects = state.update(Action::Steward(StewardMode::Soft));
@@ -917,8 +1264,8 @@ fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
 #[test]
 fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     let mut state = inbox();
-    state.update(Action::Check(id(2)));
-    state.update(Action::Check(id(5)));
+    state.update(Action::Check(filed(2)));
+    state.update(Action::Check(filed(5)));
     let effects = state.update(Action::DismissSelected);
     let [Effect::ConfirmDismiss(targets)] = &effects[..] else {
         panic!("{effects:?}");
@@ -950,7 +1297,7 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
         vec![(id(2), Ok(dismissed(2))), (id(5), Ok(dismissed(5)))],
     ));
     assert!(state.selected().is_empty());
-    assert_eq!(state.shown().count(), 4, "dismissed candidates leave Open");
+    assert_eq!(shown(&state).len(), 4, "dismissed work leaves the list");
     assert!(matches!(
         &effects[..],
         [
@@ -980,100 +1327,106 @@ fn catching_up_reads_the_open_page_only_when_due() {
     );
 }
 
+/// The names of the controls over the list.
+fn header_controls(state: &State) -> Vec<String> {
+    let work = work_ui::State::default();
+    let view = list::View {
+        state,
+        work: &work,
+        modal_open: false,
+        daemon_health: &crate::daemon_health::State::Responsive,
+    };
+    crate::ui_controls::accessibility_probe::control_bounds(view.header(), 900.0)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
 /// A later read that fails keeps the candidates read earlier, says why and
 /// offers Try again, as a list that never loaded does.
 #[test]
 fn a_failed_later_read_offers_try_again_beside_the_earlier_list() {
     let mut state = listed(vec![candidate(1, "Fix the login redirect", 1)]);
-    let ticket = match state.update(Action::Refresh).as_slice() {
-        [Effect::List(ticket, _)] => *ticket,
-        effects => panic!("{effects:?}"),
-    };
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let names = |state: &State| {
-        let view = View {
-            state,
-            modal_open: false,
-            shortcuts: &shortcuts,
-            daemon_health: &crate::daemon_health::State::Responsive,
-        };
-        crate::ui_controls::accessibility_probe::control_bounds(view.header(), 900.0)
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>()
-    };
-    state.update(Action::Listed(
-        ticket,
-        Err("The daemon is restarting.".into()),
-    ));
-    let shown = names(&state);
-    assert!(shown.iter().any(|name| name == "Try again"), "{shown:?}");
+    read(&mut state, Err("The daemon is restarting.".into()));
+    assert_eq!(shown(&state), ["Fix the login redirect"]);
+    let controls = header_controls(&state);
     assert!(
-        matches!(state.update(Action::Refresh).as_slice(), [Effect::List(..)]),
-        "Try again reads the list"
+        controls.iter().any(|name| name == "Try again"),
+        "{controls:?}"
+    );
+    assert!(
+        matches!(state.update(Action::Refresh)[..], [Effect::List(..)]),
+        "Try again reads what was filed"
     );
 }
 
-/// #7925, #7962: in a pane beside a chat, the header's controls wrap
-/// beneath the title, and the pickers beneath the Open and Closed tabs,
-/// rather than run past the pane's edge or take the tabs' room.
+/// #7925, #7962: in a pane beside a chat, the controls over the list wrap
+/// beneath the filter rather than run past the pane's edge or squeeze it,
+/// and so does what can be done with the work selected.
 #[test]
-fn every_header_control_stays_whole_inside_a_narrow_pane() {
-    let mut state = listed(vec![
-        candidate(1, "Fix the login redirect", 1),
-        candidate(2, "Cache the board", 2),
-    ]);
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let whole = |state: &State| {
-        let view = View {
-            state,
-            modal_open: false,
-            shortcuts: &shortcuts,
-            daemon_health: &crate::daemon_health::State::Responsive,
-        };
-        crate::ui_controls::accessibility_probe::assert_controls_whole(
-            || view.header(),
-            1200.0,
-            &[900.0, 360.0, 285.0],
-        )
+fn every_control_stays_whole_inside_a_narrow_pane() {
+    use crate::ui_controls::accessibility_probe::assert_controls_whole;
+    let mut opened = branch("comet", "d", "wip", 1);
+    opened.pull_request = Some(pull_request(48, "Keep labels upright"));
+    opened.sessions = vec![work::Session {
+        id: TerminalId::new(),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Working,
+    }];
+    let mut board = two_projects();
+    board.items.push(opened);
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "a".into(),
+        ..candidate(1, "Fix the login redirect", NOW)
     };
-    let names = whole(&state);
-    // The view reads itself again, so the header has no control for it.
-    assert!(
-        !names.iter().any(|name| name.contains("again")),
-        "{names:?}"
-    );
+    let card = rows::card(&filed);
+    let mut state = viewing(board, vec![filed]);
+    state.update(Action::Check(card));
+    let work = work_ui::State::default();
+    let view = list::View {
+        state: &state,
+        work: &work,
+        modal_open: false,
+        daemon_health: &crate::daemon_health::State::Responsive,
+    };
+    let widths = [900.0, 360.0, 285.0];
+    let header = assert_controls_whole(|| view.header(), 1_200.0, &widths);
     for expected in [
+        "Filter 4 candidates",
+        "Choose project",
         "Board",
         "Worktrees",
         "Candidates",
-        "Candidates waiting for review",
-        "Candidates that became pull requests",
-        "Filter by pull request",
-        "Sort candidates",
+        "Only what an agent is on, 1 candidate",
+        "Only here, no pull request yet, 3 candidates",
+        "Pull requests, 1 candidate",
     ] {
-        assert!(
-            names.iter().any(|name| name.starts_with(expected)),
-            "{expected}: {names:?}"
-        );
+        assert!(header.iter().any(|name| name == expected), "{header:?}");
     }
-    // With a candidate selected, what can be done to it stays whole too.
-    state.update(Action::Check(id(1)));
-    let names = whole(&state);
-    for expected in ["Select all", "Dismiss…", "Clear selection"] {
-        assert!(
-            names.iter().any(|name| name.starts_with(expected)),
-            "{expected}: {names:?}"
-        );
-    }
+    let selection = assert_controls_whole(
+        || view.selection_bar().expect("a row is selected"),
+        1_200.0,
+        &widths,
+    );
+    assert_eq!(
+        selection,
+        [
+            "Select all 4",
+            "Queue the selection for your steward automation",
+            "Dismiss…",
+            "Clear selection",
+        ]
+    );
 }
 
 #[test]
 fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll() {
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let page_controls = |state: &State| {
+        let work = work_ui::State::default();
         crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(false, &shortcuts, &crate::daemon_health::State::Responsive),
+            state.view(&work, false, &crate::daemon_health::State::Responsive),
             900.0,
         )
         .into_iter()
@@ -1083,7 +1436,7 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
 
     // 1. Page-level candidate read failure offers Try again and rereads.
     let mut missing = State::default();
-    let open_effects = missing.update(Action::Open(id(1)));
+    let open_effects = missing.open_page(id(1));
     let initial_ticket = open_effects
         .iter()
         .find_map(|effect| match effect {
@@ -1111,7 +1464,7 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     // 2. Failed Commits tab offers Try again and auto-recovers on tab switch and poll.
     let mut state = listed(vec![candidate(1, "Fix the login redirect", 1)]);
     state.set_local(true);
-    let open_effects = state.update(Action::Open(id(1)));
+    let open_effects = state.open_page(id(1));
     let ticket = open_effects
         .iter()
         .find_map(|effect| match effect {
@@ -1331,9 +1684,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     );
 }
 
-/// A list read at a revision checks it before reading everything again,
-/// keeps the rows when nothing changed, asks again for the changed-line
-/// counts, and reads in full at least once a minute.
+/// What was filed, read at a revision, is checked against it before it is
+/// all read again, stays when nothing changed, and is read in full at least
+/// once a minute.
 #[test]
 fn an_unchanged_list_is_kept_and_read_in_full_once_a_minute() {
     let revision = crate::candidates::Revision {
@@ -1341,32 +1694,27 @@ fn an_unchanged_list_is_kept_and_read_in_full_once_a_minute() {
         sequence: 3,
     };
     let mut state = State::default();
-    state.set_local(true);
+    state.show_board(Some(&Arc::new(no_projects())));
     let [Effect::List(ticket, None)] = state.update(Action::Refresh)[..] else {
         panic!("a full first read");
     };
-    let effects = state.update(Action::Listed(
+    state.update(Action::Listed(
         ticket,
-        Ok(Some(Listed {
-            candidates: vec![candidate(1, "Kept", 1)],
-            sessions: Vec::new(),
-            truncated: false,
-            revision: Some(revision),
-        })),
+        Ok(Some(Listed::new(
+            vec![candidate(1, "Kept", 1)],
+            Vec::new(),
+            Some(revision),
+        ))),
     ));
-    assert!(matches!(effects[..], [Effect::Stats(_)]), "{effects:?}");
-    state.update(Action::Stats(Vec::new()));
 
     state.age_list(LIST_POLL);
     let [Effect::List(ticket, Some(known))] = state.update(Action::Tick)[..] else {
         panic!("a revision check");
     };
     assert_eq!(known, revision);
-    let effects = state.update(Action::Listed(ticket, Ok(None)));
-    assert_eq!(titles(&state), ["Kept"]);
+    state.update(Action::Listed(ticket, Ok(None)));
+    assert_eq!(shown(&state), ["Kept"]);
     assert!(!state.reading());
-    assert!(matches!(effects[..], [Effect::Stats(_)]), "{effects:?}");
-    state.update(Action::Stats(Vec::new()));
 
     state.age_list(crate::live_read::FULL_READ_EVERY);
     assert!(
@@ -1383,7 +1731,7 @@ fn an_unchanged_page_is_kept_and_read_in_full_once_a_minute() {
     };
     let mut state = State::default();
     state.set_local(true);
-    let open = state.update(Action::Open(id(1)));
+    let open = state.open_page(id(1));
     let ticket = open
         .iter()
         .find_map(|effect| match effect {
@@ -1460,10 +1808,10 @@ fn an_unchanged_page_is_kept_and_read_in_full_once_a_minute() {
 
 #[test]
 fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let controls = |state: &State, health: &crate::daemon_health::State| {
+        let work = work_ui::State::default();
         crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(false, &shortcuts, health),
+            state.view(&work, false, health),
             900.0,
         )
         .into_iter()
@@ -1472,7 +1820,7 @@ fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
     };
 
     let mut state = State::default();
-    let open = state.update(Action::Open(id(1)));
+    let open = state.open_page(id(1));
     let ticket = open
         .iter()
         .find_map(|effect| match effect {
@@ -1552,75 +1900,4 @@ fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
         responsive.iter().any(|name| name == "Try again"),
         "without an active outage banner, Try again remains available: {responsive:?}"
     );
-}
-
-#[test]
-fn recounting_changed_lines_tracks_counted_unchanged_missing_and_avoids_overlap() {
-    let mut state = State::default();
-    state.set_local(true);
-    let [Effect::List(ticket, None)] = state.update(Action::Refresh)[..] else {
-        panic!("expected initial list");
-    };
-    let effects = state.update(Action::Listed(
-        ticket,
-        Ok(Some(Listed {
-            candidates: vec![candidate(1, "One", 1)],
-            sessions: Vec::new(),
-            truncated: false,
-            revision: Some(crate::candidates::Revision {
-                epoch: uuid::Uuid::from_u128(3),
-                sequence: 1,
-            }),
-        })),
-    ));
-    let [Effect::Stats(requests)] = &effects[..] else {
-        panic!("expected initial stats request: {effects:?}");
-    };
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].known.is_none());
-
-    // While counting is in flight, an unchanged list must not start an
-    // overlapping Effect::Stats.
-    state.age_list(LIST_POLL);
-    let [Effect::List(poll_ticket, Some(_))] = state.update(Action::Tick)[..] else {
-        panic!("expected revision check");
-    };
-    let overlapping = state.update(Action::Listed(poll_ticket, Ok(None)));
-    assert!(
-        !overlapping
-            .iter()
-            .any(|effect| matches!(effect, Effect::Stats(_))),
-        "must not start overlapping stats while counting: {overlapping:?}"
-    );
-
-    // Missing marks the candidate unresolved; a subsequent Counted clears it
-    // and records tips so the next request carries `known: Some(tips)`.
-    state.update(Action::Stats(vec![(id(1), git::Stat::Missing)]));
-    state.age_list(LIST_POLL);
-    let [Effect::List(poll_ticket, Some(_))] = state.update(Action::Tick)[..] else {
-        panic!("expected second revision check");
-    };
-    let recount = state.update(Action::Listed(poll_ticket, Ok(None)));
-    assert!(matches!(&recount[..], [Effect::Stats(_)]), "{recount:?}");
-    let tips = git::Tips::of("head-1", "base-1");
-    let stat = git::DiffStat {
-        files: 2,
-        added: 12,
-        removed: 3,
-    };
-    state.update(Action::Stats(vec![(
-        id(1),
-        git::Stat::Counted(tips.clone(), stat),
-    )]));
-
-    state.age_list(LIST_POLL);
-    let [Effect::List(poll_ticket, Some(_))] = state.update(Action::Tick)[..] else {
-        panic!("expected third revision check");
-    };
-    let recount = state.update(Action::Listed(poll_ticket, Ok(None)));
-    let [Effect::Stats(requests)] = &recount[..] else {
-        panic!("expected stats recount: {recount:?}");
-    };
-    assert_eq!(requests[0].known, Some(tips));
-    state.update(Action::Stats(vec![(id(1), git::Stat::Unchanged)]));
 }
