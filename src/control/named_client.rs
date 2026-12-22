@@ -51,6 +51,22 @@ impl ControlClient {
         self.request_named(target)
     }
 
+    /// Reads what stopped agents left unfinished, or settles it as the
+    /// person; see [`crate::chat::unfinished`]. `Ok(None)` from a daemon that
+    /// predates it.
+    pub fn chat_unfinished(
+        &mut self,
+        request: crate::chat::unfinished::Request,
+    ) -> Result<Option<crate::chat::unfinished::Reply>, ControlError> {
+        // A connection waiting for notifications reads without a deadline.
+        self.stream
+            .set_read_timeout(Some(super::io_timeout()))
+            .map_err(ControlError::Configure)?;
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatUnfinished(request))?
+            .map(|reply| reply.0))
+    }
+
     /// Arranges a pane, channel or project in every window; see
     /// [`crate::workspace_model::arrange`]. `Ok(None)` from a daemon that
     /// predates it.

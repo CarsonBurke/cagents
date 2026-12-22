@@ -56,6 +56,7 @@ pub enum Capability {
     Arrange,
     WorktreeDeletion,
     CandidateItems,
+    ChatUnfinished,
 }
 
 impl Capability {
@@ -103,6 +104,7 @@ impl Capability {
         Self::Arrange,
         Self::WorktreeDeletion,
         Self::CandidateItems,
+        Self::ChatUnfinished,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -150,6 +152,7 @@ impl Capability {
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
             Self::CandidateItems => "candidate.items.v1",
+            Self::ChatUnfinished => "chat.unfinished.v1",
         }
     }
 

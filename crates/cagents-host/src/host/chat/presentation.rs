@@ -2,7 +2,7 @@
 //!
 //! Streaming chat updates (`Update::Presentation`, `Update::Activity`,
 //! `Update::AccountUsage`, `Update::AgentAddresses`, `Update::ActiveModel`,
-//! `Update::Schedule`, `Update::SideAnswer`, `Update::RecordChanged`,
+//! `Update::Schedule`, `Update::BackgroundCommands`, `Update::SideAnswer`, `Update::RecordChanged`,
 //! `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`,
 //! `Update::ConversationNameChanged`, `Update::Attention`,
 //! `Update::AttentionContext`) and interactive chat RPCs (`ChatRead`,

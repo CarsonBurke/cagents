@@ -1209,7 +1209,10 @@ fn interrupt_ahead(
                     )
                 };
             };
-            match handle.interrupt_run(run) {
+            let chat = record.session.as_ref().map(HostedSession::id);
+            let interrupted = super::unfinished::stopping(host, chat, || handle.interrupt_run(run))
+                .map_err(String::from);
+            match interrupted {
                 Err(error) if error == chat::runtime::RUN_NO_LONGER_ACTIVE && settled()? => Ok(()),
                 interrupted => interrupted,
             }
@@ -3447,7 +3450,7 @@ fn suspend_for_update(
     if run.is_none() && handle.is_idle() {
         return Ok(());
     }
-    let Err(refusal) = handle.interrupt_owned(run, false) else {
+    let Err(refusal) = handle.interrupt_owned(run, false).map_err(String::from) else {
         return Ok(());
     };
     // The turn already ended, perhaps at an earlier request of this update,
@@ -3663,13 +3666,20 @@ fn control(
                     "{error}. The {count} prompt(s) waiting behind it were withdrawn unsent"
                 ),
             };
+            let chat = match &agent.session {
+                Some(HostedSession::Chat(session)) => Some(session.id),
+                _ => None,
+            };
             match (active, &handle) {
                 (Some(active), handle) => {
                     if !withdraw_undelivered(host, &mut dispatch, Some(active))? {
-                        let interrupted = handle
+                        let handle = handle
                             .as_ref()
-                            .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?
-                            .interrupt_owned(Some(active), including_subagents);
+                            .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
+                        let interrupted = super::unfinished::stopping(host, chat, || {
+                            handle.interrupt_owned(Some(active), including_subagents)
+                        })
+                        .map_err(String::from);
                         match interrupted {
                             // A dispatcher claimed the run to carry on an
                             // update's stopped turn, and has yet to send
@@ -3687,9 +3697,10 @@ fn control(
                 }
                 // The withdrawn prompts waited on a turn no run started.
                 (None, Some(handle)) if !handle.is_idle() => {
-                    handle
-                        .interrupt_owned(None, including_subagents)
-                        .map_err(stopped)?;
+                    super::unfinished::stopping(host, chat, || {
+                        handle.interrupt_owned(None, including_subagents)
+                    })
+                    .map_err(|error| stopped(error.into()))?;
                 }
                 (None, _) => {}
             }
@@ -4066,7 +4077,10 @@ fn console(
             if !withdraw_undelivered(host, &mut dispatch, None)?
                 && !(forgone.any() && handle.is_idle())
             {
-                handle.interrupt_owned(None, including_subagents)?;
+                super::unfinished::stopping(host, Some(terminal.id), || {
+                    handle.interrupt_owned(None, including_subagents)
+                })
+                .map_err(String::from)?;
             }
             registry
                 .lock()
