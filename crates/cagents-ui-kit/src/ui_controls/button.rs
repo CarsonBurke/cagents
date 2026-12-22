@@ -448,7 +448,7 @@ pub fn stock_instead<'a, Message: Clone + 'a>(
 }
 
 /// The quiet weight's look for a control with content of its own, such as
-/// a checkbox row: no surface until hovered, ordinary ink and the shared
+/// a choice's row: no surface until hovered, ordinary ink and the shared
 /// focus ring.
 pub fn quiet_class() -> cosmic::theme::Button {
     style(Weight::Quiet)

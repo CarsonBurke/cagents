@@ -91,7 +91,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
      * must show a notification; from 12 on this isn't called.
      */
     override suspend fun getForegroundInfo(): ForegroundInfo =
-        ForegroundInfo(AgentNotifications.CHECKING_ID, applicationContext.graph.agentNotifications.checking(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        ForegroundInfo(AgentNotifications.CHECKING_ID, applicationContext.graph.agentNotifications.working("Checking your agents"), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
 
     companion object {
         private const val WORK = "wake-check"

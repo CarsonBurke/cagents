@@ -637,8 +637,8 @@ cmd_build() {
     fi
     # Each of the three builds goes through the gate's `cargo`, into one slot
     # it holds for all three: on the build host, or with
-    # CAGENTS_BUILD_REMOTE=local here. The hold is the checkout's, whose
-    # builds alone can use it.
+    # CAGENTS_BUILD_REMOTE=local here. The hold serves only the
+    # builds run inside it.
     # A shared build doesn't read the slot's incremental state, which the
     # parallel frontend may have left wrong in a way rustc doesn't detect:
     # other tasks run what it builds.

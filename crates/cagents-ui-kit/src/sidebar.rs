@@ -2701,6 +2701,41 @@ impl MutationKind {
     }
 }
 
+impl MutationKind {
+    /// Whether it runs the repository's hooks or waits on a remote, so that
+    /// it has no time limit and can be cancelled instead.
+    pub fn runs_long(self) -> bool {
+        matches!(
+            self,
+            Self::Commit | Self::Push | Self::Continue | Self::Skip
+        )
+    }
+}
+
+/// How long the running mutation has kept the user waiting, which decides
+/// whether the panel spells out what it is doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MutationWait {
+    /// Most finish before anything could be read or pressed.
+    #[default]
+    Brief,
+    /// `cancellable` where this window can stop it: Git on another device
+    /// runs to its end.
+    Long { cancellable: bool },
+    /// The user cancelled it, and Git has not stopped yet.
+    Cancelling,
+}
+
+/// What went wrong with the last mutation, as the panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationProblem {
+    pub headline: String,
+    /// Why, in a few lines; empty when the headline says everything.
+    pub cause: String,
+    /// Everything Git printed, when `cause` leaves some out.
+    pub output: Option<String>,
+}
+
 /// A Git command in the Changes panel the user has been asked to confirm.
 ///
 /// Built once, when the intent is raised, so what the dialog describes is
@@ -3595,6 +3630,8 @@ pub struct SidebarState {
     panel_open: bool,
     files_query: String,
     files_filter_open: bool,
+    /// Whether a failed Git command's whole output is spelled out beneath it.
+    git_output_shown: bool,
     /// The tree/flat arrangement the user chose for changed files; read
     /// through [`Self::change_list_mode`], which is flat until they choose.
     change_list_mode: FileListMode,
@@ -4038,6 +4075,17 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         branch: ValidatedBranchName,
         target: PushTarget,
+    },
+    /// Stops the commit, push or continued operation running in `key`.
+    CancelMutation {
+        key: ActiveWorktreeKey,
+    },
+    /// Shows or hides everything Git printed about the last failure.
+    ToggleGitOutput {
+        key: ActiveWorktreeKey,
+    },
+    CopyGitOutput {
+        key: ActiveWorktreeKey,
     },
     /// Opens the remote picker for a branch with no upstream.
     ///
