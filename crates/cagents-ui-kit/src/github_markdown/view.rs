@@ -10,7 +10,7 @@ use crate::{
 use cosmic::{
     Element,
     iced::{
-        self, Alignment, Length, Padding,
+        Alignment, Length, Padding,
         alignment::Horizontal,
         widget::{
             Stack, scrollable,
