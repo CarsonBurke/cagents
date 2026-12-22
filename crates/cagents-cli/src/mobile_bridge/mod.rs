@@ -86,7 +86,7 @@ impl From<Allowed> for Scope {
 }
 
 impl Scope {
-    /// Refuses a call this pairing doesn't allow. Every call passes here
+    /// Refuses a call the person hasn't allowed this phone. Every call passes here
     /// before anything is asked of the daemon.
     fn admit(self, call: &api::Call) -> Result<(), api::Error> {
         let allowed = match call.access() {
@@ -99,8 +99,8 @@ impl Scope {
         Err(api::Error {
             open_url: None,
             code: api::ErrorCode::NotAllowed,
-            message: "This phone wasn't allowed to start work when it was paired. \
-                      Pair it again on the computer to allow it."
+            message: "This phone isn't allowed to start work on this computer. Allow it \
+                      from the phone menu in cagents there."
                 .into(),
         })
     }
