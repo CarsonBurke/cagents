@@ -57,6 +57,15 @@ elif args[1].endswith("/commits?per_page=100&page=1"):
     print(json.dumps([{"commit": {"message": message.rstrip("\n")},
                        "parents": [{"sha": sha} for sha in parents.split()]}
                       for parents, message in commits]))
+elif "/actions/runs?" in args[1]:
+    queued = root / "runs.json"  # One answer per read, then the last one.
+    answers = json.loads(queued.read_text()) if queued.exists() else [[]]
+    answer = answers.pop(0) if len(answers) > 1 else answers[0]
+    queued.write_text(json.dumps(answers))
+    if answer == "refused" or f"head_sha={head}&event=pull_request&" not in args[1]:
+        print("gh: refused (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"workflow_runs": answer}))
 elif "/commits?" in args[1]:
     print("[]")
 else:
@@ -248,6 +257,48 @@ class LandTests(unittest.TestCase):
         self.assertEqual(merged["commit_message"], "* feat: add a feature\n\nWhy it matters.")
         self.assertEqual(self.remote_head(), head)
         self.assertIn("landed #7", self.output)
+
+    def runs(self, *answers):
+        """What each read of the head's workflow runs returns, the last repeated."""
+        (self.root / "runs.json").write_text(json.dumps(list(answers)))
+
+    @staticmethod
+    def workflow_run(name, status="completed", conclusion="success", number=1, branch="feature"):
+        return {"workflow_id": sum(map(ord, name)), "name": name, "run_number": number, "status": status,
+                "conclusion": conclusion, "head_branch": branch}
+
+    def test_a_workflow_with_no_check_yet_is_waited_for(self):
+        # Its run stays pending while the push it supersedes is still ending,
+        # and until it starts a job GitHub lists no check for it.
+        scripts = self.workflow_run("Script contracts")
+        self.runs([scripts, self.workflow_run("Rust", "pending", None)], "refused",
+                  [scripts, self.workflow_run("Rust", "in_progress", None)],
+                  [scripts, self.workflow_run("Rust", "completed", None)], [scripts, self.workflow_run("Rust")])
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(len(self.sleeps), 4)
+        self.assertIn("waiting for Rust", self.output)
+        self.assertIsNotNone(self.merged())
+
+    def test_a_workflow_that_ended_without_passing_or_a_check_is_refused(self):
+        for conclusion in ("failure", "cancelled", "startup_failure", "timed_out"):
+            with self.subTest(conclusion=conclusion):
+                self.runs([self.workflow_run("Script contracts"), self.workflow_run("Rust", conclusion=conclusion)])
+                self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
+                self.assertIn("Rust", self.output)
+                self.assertIsNone(self.merged())
+
+    def test_a_later_run_of_a_workflow_on_the_head_supersedes_an_earlier_one(self):
+        self.runs([self.workflow_run("Rust", number=2), self.workflow_run("Rust", conclusion="cancelled")])
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_another_branch_at_the_head_hides_no_run(self):
+        self.runs([self.workflow_run("Rust", conclusion="failure"), self.workflow_run("Rust", number=2, branch="other")])
+        self.assertEqual(self.run_land(), land.CI_FAILED, self.output)
+
+    def test_a_dry_run_says_which_workflow_is_still_to_finish(self):
+        self.runs([self.workflow_run("Rust", "queued", None)])
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertIn("waiting for Rust", self.output)
 
     def evidence_task(self, name, sides, host="buildhost", built=None):
         """sides: each side's checkout HEAD; built: the commit a side was

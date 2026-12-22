@@ -213,6 +213,20 @@ impl Slots {
         }
     }
 
+    /// Gives `card` a slot of its own after `beside`'s, or a new last slot
+    /// when no slot holds `beside`.
+    pub(super) fn insert_after(&mut self, card: CardId, beside: CardId) {
+        if self.cards.contains(&card) {
+            return;
+        }
+        let slot = self
+            .cards
+            .iter()
+            .position(|id| *id == beside)
+            .map_or(self.cards.len(), |slot| slot + 1);
+        self.cards.insert(slot, card);
+    }
+
     /// Shows `card` in slot `slot`, counted from 0: a pane already in
     /// another slot trades places with the one there, and any other replaces
     /// it. Past the last slot, the pane takes a new last slot. Whether the
@@ -936,6 +950,13 @@ impl Cagents {
             self.install_slots(),
             self.save_window_view_soon(),
         ]))
+    }
+
+    /// Gives `card`, opened beside a slot that keeps the keyboard, a slot of
+    /// its own after it.
+    pub(super) fn open_slot_after(&mut self, card: CardId, beside: CardId) -> Task<Message> {
+        self.slots_ui.slots.insert_after(card, beside);
+        Task::batch([self.install_slots(), self.save_window_view_soon()])
     }
 
     /// Notes that the next scope installed while the workspace shows puts

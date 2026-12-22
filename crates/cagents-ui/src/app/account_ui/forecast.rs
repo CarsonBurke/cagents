@@ -128,6 +128,14 @@ pub struct ProviderForecast {
     pub latest_reading: Option<u64>,
 }
 
+impl ProviderForecast {
+    /// Whether there is any usage history, though maybe none within the
+    /// range the chart covers.
+    pub fn has_history(&self) -> bool {
+        self.chart.is_some() || self.latest_reading.is_some()
+    }
+}
+
 /// Every forecast, with the history they came from.
 #[derive(Debug, Default)]
 pub struct Forecasts {

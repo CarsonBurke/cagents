@@ -2368,7 +2368,7 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
                     "{case}: {labels:?}"
                 );
                 assert!(
-                    labels.iter().any(|l| l == wait.guidance(false)),
+                    labels.iter().any(|l| *l == wait.guidance(false)),
                     "{case}: {labels:?}"
                 );
             }
@@ -2395,7 +2395,7 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
         assert!(
             labels
                 .iter()
-                .any(|l| l == UpdateWait::Unconfirmed.guidance(false)),
+                .any(|l| *l == UpdateWait::Unconfirmed.guidance(false)),
             "runtime={runtime}: {labels:?}"
         );
         let retry = if runtime { "Try again" } else { "Retry Chat" };
@@ -2478,7 +2478,7 @@ fn a_first_message_refused_by_the_update_restore_waits_for_it() {
         };
         assert!(labels.iter().any(|l| l == headline), "{state}: {labels:?}");
         assert!(
-            labels.iter().any(|l| l == wait.guidance(true)),
+            labels.iter().any(|l| *l == wait.guidance(true)),
             "{state}: {labels:?}"
         );
         assert!(
@@ -2512,7 +2512,7 @@ fn a_first_message_refused_by_the_update_restore_waits_for_it() {
     assert!(
         labels
             .iter()
-            .any(|l| l == UpdateWait::Unconfirmed.guidance(true)),
+            .any(|l| *l == UpdateWait::Unconfirmed.guidance(true)),
         "{labels:?}"
     );
     let (_, mut send) = frame(app.card_view(card, true, false), 1200.0, Some("Send again"));

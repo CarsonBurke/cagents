@@ -30,6 +30,13 @@ impl Cagents {
         !review_files_collapsed(pane, self.pull_request_card_width(id))
     }
 
+    /// Whether the pull request card shows its review's summary, in which
+    /// the review asks its questions and from which its popover hangs: in
+    /// the side panel, or else above the description.
+    pub(super) fn review_summary_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
+        pane.review.shows_description() || self.pull_request_side_shown(id, pane)
+    }
+
     pub(super) fn pull_request_card_layout<'a>(
         &'a self,
         id: CardId,
@@ -114,7 +121,9 @@ impl Cagents {
             }));
         }
         review_controls.push(file_panel_toggle().into());
-        if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+        if review.shows_description() {
+            main.push(self.description_toolbar(id, review, collapsed, file_panel_toggle().into()));
+        } else if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
             id,
             &pane.runtime,
             Some(crate::ui_controls::toolbar_actions(review_controls)),
@@ -127,7 +136,13 @@ impl Cagents {
             main.push(
                 widget::container(
                     widget::row::with_children(vec![
-                        design::heading("Changes").width(Length::Fill).into(),
+                        design::heading(if pane.note.is_some() {
+                            "Pull request"
+                        } else {
+                            "Changes"
+                        })
+                        .width(Length::Fill)
+                        .into(),
                         file_panel_toggle().into(),
                     ])
                     .align_y(Alignment::Center),
@@ -139,7 +154,36 @@ impl Cagents {
             );
         }
         main.push(design::horizontal_rule());
-        if review.selected().is_some() {
+        let in_review = move |action| Message::PullRequestReview { card: id, action };
+        if let Some(note) = &pane.note {
+            let page = crate::ui_controls::placeholder(note.title.as_str())
+                .icon(Icon::PullRequest)
+                .detail(note.detail.as_str());
+            main.push(match &note.link {
+                None => page.into(),
+                Some(link) => page
+                    .action(
+                        crate::ui_controls::button::secondary("Open on GitHub").on_press_maybe(
+                            (!modal_open).then(|| {
+                                in_review(pull_request_review::Action::OpenUrl(link.clone()))
+                            }),
+                        ),
+                    )
+                    .into(),
+            });
+        } else if let Some(opening) = review.opening_page(collapsed, modal_open) {
+            main.push(opening.map(in_review));
+        } else if review.shows_description() {
+            // Without the side panel, what it says about the review comes
+            // before the description.
+            let (above, page_width) = if collapsed {
+                main.push(review.notice(modal_open).map(in_review));
+                (Some(review.summary(modal_open)), width)
+            } else {
+                (None, width - panel_width)
+            };
+            main.push(review.description_page(above, page_width).map(in_review));
+        } else if review.selected().is_some() {
             main.push(
                 repository_widget::view_with_review(
                     id,
@@ -209,6 +253,39 @@ impl Cagents {
         widget::row::with_children(children)
             .width(Length::Fill)
             .height(Length::Fill)
+            .into()
+    }
+
+    /// The toolbar over a review's description, ending with `toggle`, the
+    /// side panel's own. While the panel is `collapsed` the description is
+    /// the review's whole page and has its header.
+    fn description_toolbar<'a>(
+        &'a self,
+        id: CardId,
+        review: &'a pull_request_review::State,
+        collapsed: bool,
+        toggle: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let modal_open = self.modal_is_open();
+        let sections = review.description_control(modal_open);
+        let start: Element<'a, pull_request_review::Action> = if collapsed {
+            let preparing = self.preparing_pr_checkouts.contains_key(&id);
+            review.header_with(sections, modal_open, preparing)
+        } else {
+            widget::row::with_capacity(2)
+                .push(design::heading("Description").width(Length::Fill))
+                .push_maybe(sections)
+                .align_y(Alignment::Center)
+                .padding(Padding::ZERO.left(design::TOOLBAR_INSET))
+                .into()
+        };
+        let start = start.map(move |action| Message::PullRequestReview { card: id, action });
+        widget::row::with_capacity(2)
+            .push(widget::container(start).width(Length::Fill))
+            .push(toggle)
+            .align_y(Alignment::Center)
+            .padding(Padding::ZERO.right(design::TOOLBAR_INSET))
+            .height(design::HEADER_CONTENT_HEIGHT)
             .into()
     }
 

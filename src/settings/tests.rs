@@ -76,6 +76,20 @@ fn editor_find_options_round_trip_with_disabled_language_servers() {
 }
 
 #[test]
+fn description_sections_start_folded_and_the_choice_survives_a_restart() {
+    let mut old = toml::Value::try_from(AppSettings::default()).unwrap();
+    old.as_table_mut()
+        .unwrap()
+        .remove("expand_description_sections");
+    let mut settings: AppSettings = old.try_into().unwrap();
+    assert!(!settings.expand_description_sections);
+
+    settings.expand_description_sections = true;
+    let restored: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+    assert!(restored.expand_description_sections);
+}
+
+#[test]
 fn account_usage_display_defaults_to_left_and_round_trips_both_choices() {
     let defaults = AppSettings::default();
     assert_eq!(defaults.account_usage_display, AccountUsageDisplay::Left);
@@ -4164,6 +4178,39 @@ fn turned_off_providers_merge_per_key_and_keep_unknown_ones() {
     assert!(saved.uses_provider(Provider::Muse));
     assert!(!saved.uses_provider(Provider::Antigravity));
     assert!(!saved.providers.contains_key(Provider::Muse.executable()));
+}
+
+#[test]
+fn usage_history_choices_merge_per_provider_and_start_unchosen() {
+    use crate::agent::Provider;
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    // A file from before the setting names no choice.
+    let mut legacy = toml::Value::try_from(AppSettings::default()).unwrap();
+    legacy.as_table_mut().unwrap().remove("usage_history");
+    let base: AppSettings = legacy.try_into().unwrap();
+    assert_eq!(base.usage_history_shown(Provider::Claude), None);
+    save(&path, &base).unwrap();
+
+    // Two windows each choose for a different provider from the same base.
+    let mut claude = base.clone();
+    claude.set_usage_history_shown(Provider::Claude, Some(false));
+    save_merged(&path, &base, &claude).unwrap();
+    let mut codex = base.clone();
+    codex.set_usage_history_shown(Provider::Codex, Some(true));
+    save_merged(&path, &base, &codex).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), Some(false));
+    assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
+    assert_eq!(saved.usage_history_shown(Provider::Antigravity), None);
+
+    // Taking one back leaves the other.
+    let mut unchosen = saved.clone();
+    unchosen.set_usage_history_shown(Provider::Claude, None);
+    save_merged(&path, &saved, &unchosen).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), None);
+    assert_eq!(saved.usage_history_shown(Provider::Codex), Some(true));
 }
 
 #[test]

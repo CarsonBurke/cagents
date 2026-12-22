@@ -605,6 +605,13 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::RepositoryIdentified {
+                project_id,
+                repository,
+            } => {
+                self.repository_load.identify(project_id, repository);
+                Task::none()
+            }
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -1290,6 +1297,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
+                        into.usage_history = settings.usage_history.clone();
                         into.adopt_experiments(&settings);
                         into.set_candidates_enabled(settings.candidates_enabled);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
@@ -3151,7 +3159,11 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
-                let loaded = handled!(self.source_control_loaded(key, request, result));
+                let loaded = self.source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 Task::batch([loaded, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
@@ -3160,7 +3172,11 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
-                let loaded = handled!(self.secondary_source_control_loaded(key, request, result));
+                let loaded = self.secondary_source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 Task::batch([loaded, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {

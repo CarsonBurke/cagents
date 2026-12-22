@@ -3929,9 +3929,9 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
     };
     let mut pane = app.pull_request_pane(&view);
     let renderer = headless_renderer();
-    // Until a file is chosen the panel holds what to choose from, the pull
-    // requests or the review's files, so only a file's diff folds it away on
-    // a narrow card unasked.
+    // The panel holds the pull requests to choose from until one is chosen,
+    // so only a review folds it away on a narrow card unasked: its
+    // description, and then a file's diff, needs the room.
     #[derive(Clone, Copy)]
     enum Review {
         Browsing,
@@ -3943,9 +3943,11 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
         (260.0, None, Review::Browsing, "Hide pull requests"),
         (260.0, Some(true), Review::Browsing, "Show pull requests"),
         (500.0, None, Review::Browsing, "Hide pull requests"),
-        (260.0, None, Review::Opened, "Hide review files"),
-        (500.0, None, Review::Opened, "Hide review files"),
-        (500.0, Some(true), Review::Opened, "Show review files"),
+        (260.0, None, Review::Opened, "Show review files"),
+        (260.0, Some(false), Review::Opened, "Hide review files"),
+        (500.0, None, Review::Opened, "Show review files"),
+        (900.0, None, Review::Opened, "Hide review files"),
+        (900.0, Some(true), Review::Opened, "Show review files"),
         (260.0, None, Review::FileChosen, "Show review files"),
         (260.0, Some(false), Review::FileChosen, "Hide review files"),
         (500.0, None, Review::FileChosen, "Show review files"),
@@ -3954,7 +3956,7 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
         pane.file_panel_collapsed = collapsed;
         pane.review = match review {
             Review::Browsing => app.pull_request_pane(&view).review,
-            Review::Opened => ready_unselected(),
+            Review::Opened => ready_unselected().with_descriptions(false),
             Review::FileChosen => ready(),
         };
         drop(app.workspace.resize_viewport(width));
@@ -4913,6 +4915,10 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             repository: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
+        }),
+        Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
+            card: focused,
+            path: PathBuf::from("/worktree"),
         }),
         Message::PullRequestUi(pull_request_ui::Action::OpenCheck(
             Url::parse("https://example.com").unwrap(),
@@ -14429,6 +14435,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
+        candidate_page: None,
         agents_ui: crate::agents_ui::State::default(),
         automation_approval: automation_approval::State::default(),
         active_workspace: None,
