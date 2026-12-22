@@ -2833,3 +2833,129 @@ fn authenticated_terminal_adoption_updates_retention_in_the_same_transaction() {
         BTreeSet::from([id])
     );
 }
+
+#[test]
+fn adopt_authenticated_terminal_pane_accepts_metadata_and_preserves_learned_observations() {
+    use crate::agent_execution::{
+        Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
+    };
+
+    let (mut registry, _directory, a, _) = setup();
+    let accepted = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: crate::agent::Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: "/repo".into(),
+                        directory: "/repo".into(),
+                        placement: Some(Scope::Channel(a)),
+                    },
+                    surface: Surface::Terminal,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Work".into(),
+                idempotency_key: "terminal-pane-observations".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let mut pane = live_source_pane();
+    pane.id = CardId::from_uuid(accepted.agent.id.as_uuid());
+    let CardKind::Terminal(mut saved_terminal) = pane.kind.clone() else {
+        panic!("terminal");
+    };
+    saved_terminal.launch.program = "/usr/local/bin/claude".into();
+    saved_terminal.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new("live"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new("prev"),
+    };
+    saved_terminal.resume_hint = Some("claude --resume saved-thread".into());
+    saved_terminal.transcript_path = Some("/tmp/saved-pane.log".into());
+    pane.kind = CardKind::Terminal(saved_terminal.clone());
+
+    let mut holder_source = saved_terminal.clone();
+    holder_source.resume_hint = None;
+    holder_source.transcript_path = None;
+    let retained = HostedSession::Terminal(holder_source.clone());
+
+    registry
+        .bind_agent(
+            accepted.agent.id,
+            None,
+            HostedSession::Terminal(holder_source.clone()),
+        )
+        .unwrap();
+    seed(&mut registry, a, vec![pane]);
+
+    let mut successor = holder_source;
+    successor.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new("live"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new("next"),
+    };
+    successor.resume_hint =
+        crate::model::agent_recovery::observed_hint_from_launch(&successor.launch);
+    let successor_session = HostedSession::Terminal(successor.clone());
+
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(std::slice::from_ref(&retained), &successor_session)
+            .unwrap()
+    );
+    let updated = &read(&registry.db, &Scope::Channel(a)).unwrap().panes[0].kind;
+    let CardKind::Terminal(updated) = updated else {
+        panic!("expected terminal pane");
+    };
+    assert_eq!(updated.continuity, successor.continuity);
+    assert_eq!(
+        updated.resume_hint.as_deref(),
+        Some("claude --resume saved-thread")
+    );
+    assert_eq!(
+        updated.transcript_path.as_deref(),
+        Some(std::path::Path::new("/tmp/saved-pane.log"))
+    );
+    // Repeated adoption with the same successor is a no-op.
+    assert!(
+        !registry
+            .adopt_authenticated_agent_session(std::slice::from_ref(&retained), &successor_session)
+            .unwrap()
+    );
+
+    // Replacing a closed console with a fresh process must NOT carry stale
+    // resume_hint or transcript_path onto the replacement pane, even when the
+    // launch recipe is unchanged.
+    let mut replacement = successor.clone();
+    replacement.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new("live"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new("replaced-console"),
+    };
+    replacement.resume_hint = None;
+    replacement.transcript_path = None;
+    let replacement_session = HostedSession::Terminal(replacement.clone());
+    assert!(
+        adopt_authenticated_agent_pane_with_console(
+            &registry.db,
+            accepted.agent.id,
+            std::slice::from_ref(&successor_session),
+            &replacement_session,
+            Some(&successor),
+        )
+        .unwrap()
+    );
+    let replaced = &read(&registry.db, &Scope::Channel(a)).unwrap().panes[0].kind;
+    let CardKind::Terminal(replaced) = replaced else {
+        panic!("expected terminal pane");
+    };
+    assert_eq!(replaced.continuity, replacement.continuity);
+    assert_eq!(replaced.resume_hint, None);
+    assert_eq!(replaced.transcript_path, None);
+}
