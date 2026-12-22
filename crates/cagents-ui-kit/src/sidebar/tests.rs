@@ -6237,6 +6237,10 @@ impl PanelKeys {
             );
         }
         self.tree = Some(tree);
+        // The commit box drops its text selection whenever the keyboard is
+        // elsewhere, which asks nothing about the files.
+        messages
+            .retain(|message| !matches!(message, SidebarAction::CommitSubjectEditorAction { .. }));
         messages
     }
 
