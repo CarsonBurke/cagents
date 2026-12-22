@@ -17,7 +17,7 @@ use rusqlite::{
 use crate::work::Column;
 
 mod holders;
-pub(super) use holders::{Conversation, Position, Touch, Worked};
+pub(super) use holders::{Conversation, Position, Span, Touch, Worked};
 
 // The next migration must use version 3. Version 2 identifies the old forge activity layout.
 const SCHEMA_VERSION: i32 = 1;

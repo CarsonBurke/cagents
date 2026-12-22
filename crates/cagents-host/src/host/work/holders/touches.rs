@@ -45,13 +45,13 @@ fn address(repository: &RepoKeyOrd) -> String {
 }
 
 /// What `found` says a conversation started in `directory` worked on, once
-/// for each thing and way of working on it. Being named is not work.
+/// for each thing, way of working on it and time. Being named is not work.
 pub(super) fn of(found: &[Found], directory: &Path) -> Vec<Touch> {
     let mut places = Places {
         directory,
         checkouts: HashMap::new(),
     };
-    let mut touches = BTreeMap::<(String, Relation), Touch>::new();
+    let mut touches = BTreeMap::<(String, Relation, u64), Touch>::new();
     for Found {
         signal,
         by_subagent,
@@ -65,17 +65,12 @@ pub(super) fn of(found: &[Found], directory: &Path) -> Vec<Touch> {
             continue;
         };
         touches
-            .entry((target.clone(), signal.relation))
-            .and_modify(|touch| {
-                touch.first_at_unix_ms = touch.first_at_unix_ms.min(at_unix_ms);
-                touch.last_at_unix_ms = touch.last_at_unix_ms.max(at_unix_ms);
-                touch.by_subagent &= *by_subagent;
-            })
+            .entry((target.clone(), signal.relation, at_unix_ms))
+            .and_modify(|touch| touch.by_subagent &= *by_subagent)
             .or_insert(Touch {
                 target,
                 relation: signal.relation,
-                first_at_unix_ms: at_unix_ms,
-                last_at_unix_ms: at_unix_ms,
+                at_unix_ms,
                 by_subagent: *by_subagent,
             });
     }

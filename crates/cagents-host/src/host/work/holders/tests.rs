@@ -377,7 +377,7 @@ pub(super) fn append(path: &Path, text: &str) {
 }
 
 /// A minute of the day on which all of this happens.
-fn at(minute: u64) -> u64 {
+pub(super) fn at(minute: u64) -> u64 {
     1_793_491_200_000 + minute * 60_000
 }
 
@@ -402,6 +402,17 @@ fn said(minute: u64) -> String {
 
 /// Claude runs `script` in `directory`, which prints `printed`.
 pub(super) fn ran(minute: u64, directory: &Path, script: &str, printed: &str) -> String {
+    called(
+        minute,
+        directory,
+        "Bash",
+        json!({"command": script}),
+        json!({"content": printed, "is_error": false}),
+    )
+}
+
+/// Claude calls `tool` in `directory`, which ends in `result`.
+fn called(minute: u64, directory: &Path, tool: &str, input: Value, mut result: Value) -> String {
     let id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
     let message = |kind: &str, block: Value| {
         line(&json!({
@@ -411,13 +422,12 @@ pub(super) fn ran(minute: u64, directory: &Path, script: &str, printed: &str) ->
             "message": {"content": [block]},
         }))
     };
+    result["type"] = json!("tool_result");
+    result["tool_use_id"] = json!(id);
     message(
         "assistant",
-        json!({"type": "tool_use", "id": id, "name": "Bash", "input": {"command": script}}),
-    ) + &message(
-        "user",
-        json!({"type": "tool_result", "tool_use_id": id, "content": printed, "is_error": false}),
-    )
+        json!({"type": "tool_use", "id": id, "name": tool, "input": input}),
+    ) + &message("user", result)
 }
 
 /// What Git prints when `branch` is pushed to `owner`'s repository.
@@ -811,22 +821,21 @@ fn neither_the_default_branch_nor_a_forks_is_taken_for_a_cards() {
 fn an_edit_is_work_on_the_branch_checked_out_then() {
     let mut daemon = Daemon::new();
     daemon.checked_out_since(10);
-    let edited = |minute: u64| {
-        line(&json!({
-            "type": "assistant",
-            "timestamp": stamp(minute),
-            "cwd": daemon.root.join("app"),
-            "message": {"content": [{
-                "type": "tool_use",
-                "id": "toolu_edit",
-                "name": "Edit",
-                "input": {"file_path": daemon.login().join("login.rs")},
-            }]},
-        }))
+    let edited = |minute: u64, failed: bool| {
+        called(
+            minute,
+            &daemon.root.join("app"),
+            "Edit",
+            json!({"file_path": daemon.login().join("login.rs")}),
+            json!({"content": "", "is_error": failed}),
+        )
     };
-    let (before, after) = (edited(9), edited(11));
+    let (before, refused, after) = (edited(9, false), edited(11, true), edited(12, false));
     let session = daemon.open(Provider::Claude, FIRST);
     append(&daemon.claude(FIRST), &before);
+    daemon.turn(session);
+    assert_eq!(daemon.holder_of("fix/login"), None);
+    append(&daemon.claude(FIRST), &refused);
     daemon.turn(session);
     assert_eq!(daemon.holder_of("fix/login"), None);
     append(&daemon.claude(FIRST), &after);

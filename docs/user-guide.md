@@ -660,9 +660,9 @@ answer; a worktree's pin is forgotten with the worktree.
 
 ### Who holds a card
 
-The session that last opened a card's pull request, pushed to its branch or
-edited files there holds it, and `HOLDER` names it, so that a remark can go to the agent that has
-the context. Nobody files this: the daemon reads it from the transcripts of the
+The session that last opened a card's pull request, pushed to its branch, or
+committed or edited files there holds it, and `HOLDER` names it, so that a remark
+can go to the agent that has the context. Nobody files this: the daemon reads it from the transcripts of the
 sessions it hosts as their turns end, and a subagent's work is its session's.
 Reviewing, checking out, merging or mentioning a pull request never changes who
 holds it. A session keeps what it holds after its agent exits, its tab closes or
@@ -673,6 +673,8 @@ session `moved on`, with no memory of the work. `warm` and `cold` say whether th
 provider likely still has the conversation cached, which cagents can tell for a
 chat but not for a terminal. Each computer's daemon knows only its own sessions:
 `--device` asks a linked one, and nobody can answer for one that is offline.
+Work in another clone of the repository counts once it is pushed, and what a
+conversation did is forgotten 180 days after it was last written to.
 
 `cagents work show` answers for one pull request or card, whether or not the
 board lists it. It takes a pull request's number in this project, its URL or

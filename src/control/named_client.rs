@@ -166,7 +166,7 @@ impl ControlClient {
 
     /// Which session holds each card on the Work board of `scope`; see
     /// [`crate::work::holders`]. `Ok(None)` from a daemon that predates this
-    /// read, which a caller shows as none known.
+    /// read, which a caller tells from nobody holding any.
     pub fn work_holders(
         &mut self,
         scope: crate::work::Scope,

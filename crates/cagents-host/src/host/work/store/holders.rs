@@ -18,11 +18,15 @@ pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS conversations (
          before BLOB NOT NULL,
          PRIMARY KEY (conversation, file)) WITHOUT ROWID;
      CREATE TABLE IF NOT EXISTS conversation_work (
-         conversation INTEGER NOT NULL, target TEXT NOT NULL, relation TEXT NOT NULL,
+         id INTEGER PRIMARY KEY, conversation INTEGER NOT NULL, target TEXT NOT NULL,
+         relation TEXT NOT NULL,
          first_at_unix_ms INTEGER NOT NULL, last_at_unix_ms INTEGER NOT NULL,
          by_subagent INTEGER NOT NULL,
-         PRIMARY KEY (conversation, target, relation)) WITHOUT ROWID;
-     CREATE INDEX IF NOT EXISTS conversation_work_by_target ON conversation_work (target);";
+         UNIQUE (conversation, target, relation));
+     CREATE INDEX IF NOT EXISTS conversation_work_by_target ON conversation_work (target);
+     CREATE TABLE IF NOT EXISTS conversation_work_times (
+         work INTEGER NOT NULL, at_unix_ms INTEGER NOT NULL, by_subagent INTEGER NOT NULL,
+         PRIMARY KEY (work, at_unix_ms)) WITHOUT ROWID;";
 
 /// A provider's conversation and the session it is open in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,20 +48,31 @@ pub(in crate::host::work) struct Position {
     pub before: Vec<u8>,
 }
 
-/// One way a conversation worked on a pull request or branch.
+/// Once that a conversation worked on a pull request or branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host::work) struct Touch {
     pub target: String,
     pub relation: Relation,
+    pub at_unix_ms: u64,
+    /// A subagent of the conversation did it.
+    pub by_subagent: bool,
+}
+
+/// The first and last of the times something was done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host::work) struct Span {
     pub first_at_unix_ms: u64,
     pub last_at_unix_ms: u64,
     /// Every time, it was a subagent of the conversation.
     pub by_subagent: bool,
 }
 
-/// A [`Touch`] and whose it is.
+/// One way a conversation worked on a pull request or branch, and whose it
+/// is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host::work) struct Worked {
+    /// Names this for [`Store::span_between`].
+    pub id: i64,
     /// Orders conversations by when they were first seen.
     pub row: i64,
     /// The provider's ID for the conversation.
@@ -68,7 +83,9 @@ pub(in crate::host::work) struct Worked {
     pub title: Option<String>,
     /// The session has gone on to another conversation, as after `/clear`.
     pub left: bool,
-    pub touch: Touch,
+    pub target: String,
+    pub relation: Relation,
+    pub span: Span,
 }
 
 /// Relations that make whoever last had one the holder.
@@ -84,6 +101,15 @@ fn holding() -> String {
 fn parsed<T: std::str::FromStr>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
     row.get_ref(index)?.as_str()?.parse().map_err(|_| {
         rusqlite::Error::InvalidColumnType(index, "text".into(), rusqlite::types::Type::Text)
+    })
+}
+
+/// The span in the three columns of `row` from `first`.
+fn span(row: &Row<'_>, first: usize) -> rusqlite::Result<Span> {
+    Ok(Span {
+        first_at_unix_ms: millis(row.get(first)?),
+        last_at_unix_ms: millis(row.get(first + 1)?),
+        by_subagent: row.get(first + 2)?,
     })
 }
 
@@ -215,14 +241,23 @@ impl Store {
                     ])
                     .map_err(failed)?;
             }
-            let mut touch = tx
+            let mut worked = tx
                 .prepare_cached(
                     "INSERT INTO conversation_work (conversation, target, relation,
                          first_at_unix_ms, last_at_unix_ms, by_subagent)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5)
                      ON CONFLICT (conversation, target, relation) DO UPDATE SET
                          first_at_unix_ms = min(first_at_unix_ms, excluded.first_at_unix_ms),
                          last_at_unix_ms = max(last_at_unix_ms, excluded.last_at_unix_ms),
+                         by_subagent = by_subagent AND excluded.by_subagent
+                     RETURNING id",
+                )
+                .map_err(failed)?;
+            let mut time = tx
+                .prepare_cached(
+                    "INSERT INTO conversation_work_times (work, at_unix_ms, by_subagent)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT (work, at_unix_ms) DO UPDATE SET
                          by_subagent = by_subagent AND excluded.by_subagent",
                 )
                 .map_err(failed)?;
@@ -240,19 +275,31 @@ impl Store {
                     .optional()
                     .map_err(failed)
             };
+            let mut held = BTreeMap::new();
             for one in work {
-                let before = holder(&one.target)?;
-                touch
-                    .execute(params![
-                        conversation,
-                        one.target,
-                        one.relation.as_str(),
-                        stored(one.first_at_unix_ms),
-                        stored(one.last_at_unix_ms),
-                        one.by_subagent,
-                    ])
+                if !held.contains_key(one.target.as_str()) {
+                    held.insert(one.target.as_str(), holder(&one.target)?);
+                }
+            }
+            for one in work {
+                let at = stored(one.at_unix_ms);
+                let id = worked
+                    .query_row(
+                        params![
+                            conversation,
+                            one.target,
+                            one.relation.as_str(),
+                            at,
+                            one.by_subagent,
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
                     .map_err(failed)?;
-                moved |= holder(&one.target)? != before;
+                time.execute(params![id, at, one.by_subagent])
+                    .map_err(failed)?;
+            }
+            for (target, before) in held {
+                moved |= holder(target)? != before;
             }
         }
         tx.commit().map_err(failed)?;
@@ -276,7 +323,8 @@ impl Store {
                          EXISTS (SELECT 1 FROM conversations AS later
                              WHERE later.lineage = conversations.lineage
                              AND later.written_at_unix_ms > conversations.written_at_unix_ms),
-                         target, relation, first_at_unix_ms, last_at_unix_ms, by_subagent
+                         target, relation, first_at_unix_ms, last_at_unix_ms, by_subagent,
+                         conversation_work.id
                      FROM conversation_work
                      JOIN conversations ON conversations.id = conversation_work.conversation
                      WHERE target IN ({})",
@@ -287,30 +335,31 @@ impl Store {
                 .query_map(params_from_iter(targets), |row| {
                     let provider = row.get::<_, String>(4)?;
                     let relation = row.get::<_, String>(8)?;
-                    // A relation a newer version added means nothing here.
-                    let Some(relation) = Relation::ALL
-                        .into_iter()
-                        .find(|known| known.as_str() == relation)
-                    else {
+                    // A relation a newer version added means nothing here,
+                    // and one damaged row must not hide the others.
+                    let (Some(relation), Ok(session), Ok(lineage)) = (
+                        Relation::ALL
+                            .into_iter()
+                            .find(|known| known.as_str() == relation),
+                        parsed(row, 2),
+                        parsed(row, 3),
+                    ) else {
                         return Ok(None);
                     };
                     Ok(Some(Worked {
+                        id: row.get(12)?,
                         row: row.get(0)?,
                         conversation: row.get(1)?,
-                        session: parsed(row, 2)?,
-                        lineage: Lineage(parsed(row, 3)?),
+                        session,
+                        lineage: Lineage(lineage),
                         provider: Provider::ALL
                             .into_iter()
                             .find(|known| known.executable() == provider),
                         title: row.get(5)?,
                         left: row.get(6)?,
-                        touch: Touch {
-                            target: row.get(7)?,
-                            relation,
-                            first_at_unix_ms: millis(row.get(9)?),
-                            last_at_unix_ms: millis(row.get(10)?),
-                            by_subagent: row.get(11)?,
-                        },
+                        target: row.get(7)?,
+                        relation,
+                        span: span(row, 9)?,
                     }))
                 })
                 .map_err(failed)?;
@@ -321,6 +370,30 @@ impl Store {
         Ok(found)
     }
 
+    /// The part of the work `id` done after `since` and no later than
+    /// `until`, if any of it was.
+    pub(in crate::host::work) fn span_between(
+        &mut self,
+        id: i64,
+        since_unix_ms: u64,
+        until_unix_ms: u64,
+    ) -> Result<Option<Span>, String> {
+        self.0
+            .prepare_cached(
+                "SELECT min(at_unix_ms), max(at_unix_ms), min(by_subagent)
+                 FROM conversation_work_times
+                 WHERE work = ?1 AND at_unix_ms > ?2 AND at_unix_ms <= ?3
+                 HAVING count(*) > 0",
+            )
+            .map_err(failed)?
+            .query_row(
+                params![id, stored(since_unix_ms), stored(until_unix_ms)],
+                |row| span(row, 0),
+            )
+            .optional()
+            .map_err(failed)
+    }
+
     /// Forgets the conversations last written before `before_unix_ms`.
     pub(in crate::host::work) fn forget_conversations(
         &mut self,
@@ -328,6 +401,13 @@ impl Store {
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
         let before = stored(before_unix_ms);
+        tx.execute(
+            "DELETE FROM conversation_work_times WHERE work IN
+                 (SELECT id FROM conversation_work WHERE conversation IN
+                     (SELECT id FROM conversations WHERE written_at_unix_ms < ?1))",
+            [before],
+        )
+        .map_err(failed)?;
         for table in ["conversation_files", "conversation_work"] {
             tx.execute(
                 &format!(
@@ -362,13 +442,20 @@ mod tests {
         }
     }
 
-    fn touch(relation: Relation, first: u64, last: u64) -> Touch {
+    fn touch(relation: Relation, at_unix_ms: u64) -> Touch {
         Touch {
             target: "github.com/me/repo#7".to_owned(),
             relation,
-            first_at_unix_ms: first,
-            last_at_unix_ms: last,
+            at_unix_ms,
             by_subagent: true,
+        }
+    }
+
+    fn span(first_at_unix_ms: u64, last_at_unix_ms: u64, by_subagent: bool) -> Span {
+        Span {
+            first_at_unix_ms,
+            last_at_unix_ms,
+            by_subagent,
         }
     }
 
@@ -412,7 +499,7 @@ mod tests {
             (row, true)
         );
         store
-            .save_work(row, &BTreeMap::new(), &[touch(Relation::Pushed, 1, 1)])
+            .save_work(row, &BTreeMap::new(), &[touch(Relation::Pushed, 1)])
             .unwrap();
         let work = store.work_on(&["github.com/me/repo#7".to_owned()]).unwrap();
         assert_eq!(
@@ -438,47 +525,59 @@ mod tests {
         };
         let positions = BTreeMap::from([("a".to_owned(), position)]);
         let mut save = |row, touch: Touch| store.save_work(row, &positions, &[touch]).unwrap();
-        assert!(save(old, touch(Relation::Pushed, 1, 1)));
-        assert!(!save(first, touch(Relation::Reviewed, 5, 5)));
-        assert!(save(first, touch(Relation::Pushed, 4, 6)));
+        assert!(save(old, touch(Relation::Pushed, 1)));
+        assert!(!save(first, touch(Relation::Reviewed, 5)));
+        assert!(save(first, touch(Relation::Pushed, 6)));
+        assert!(!save(first, touch(Relation::Pushed, 4)));
         assert!(!save(
             first,
             Touch {
                 by_subagent: false,
-                ..touch(Relation::Pushed, 3, 5)
+                ..touch(Relation::Pushed, 3)
             }
         ));
-        assert!(!save(second, touch(Relation::Edited, 2, 2)));
-        assert!(save(second, touch(Relation::Edited, 7, 7)));
+        assert!(!save(second, touch(Relation::Edited, 2)));
+        assert!(save(second, touch(Relation::Edited, 7)));
         assert_eq!(store.read_positions(first).unwrap(), positions);
 
         // Written by a version that knows more ways of working.
         store
             .0
             .execute(
-                "INSERT INTO conversation_work VALUES (?1, 'github.com/me/repo#7', 'sung', 9, 9, 0)",
+                "INSERT INTO conversation_work
+                     (conversation, target, relation, first_at_unix_ms, last_at_unix_ms, by_subagent)
+                 VALUES (?1, 'github.com/me/repo#7', 'sung', 9, 9, 0)",
                 [second],
             )
             .unwrap();
         store.forget_conversations(2).unwrap();
         let mut work = store.work_on(&["github.com/me/repo#7".to_owned()]).unwrap();
-        work.sort_by_key(|work| (work.row, work.touch.relation));
+        work.sort_by_key(|work| (work.row, work.relation));
         assert_eq!(
-            work.into_iter()
-                .map(|work| (work.row, work.touch))
+            work.iter()
+                .map(|work| (work.row, work.relation, work.span))
                 .collect::<Vec<_>>(),
             [
-                (
-                    first,
-                    Touch {
-                        by_subagent: false,
-                        ..touch(Relation::Pushed, 3, 6)
-                    }
-                ),
-                (first, touch(Relation::Reviewed, 5, 5)),
-                (second, touch(Relation::Edited, 2, 7)),
+                (first, Relation::Pushed, span(3, 6, false)),
+                (first, Relation::Reviewed, span(5, 5, true)),
+                (second, Relation::Edited, span(2, 7, true)),
             ]
         );
+        let pushed = work[0].id;
+        for (since, until, expected) in [
+            (0, u64::MAX, Some(span(3, 6, false))),
+            (3, 5, Some(span(4, 4, true))),
+            (4, 5, None),
+        ] {
+            assert_eq!(store.span_between(pushed, since, until).unwrap(), expected);
+        }
+        let times = store
+            .0
+            .query_row("SELECT count(*) FROM conversation_work_times", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(times, 6, "those of a forgotten conversation are too");
         assert!(store.read_positions(old).unwrap().is_empty());
     }
 }

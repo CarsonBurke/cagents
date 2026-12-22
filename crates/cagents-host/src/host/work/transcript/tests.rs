@@ -95,14 +95,17 @@ fn a_failed_claude_push_with_no_report_names_nothing() {
 
 #[test]
 fn claude_edits_point_at_their_directory_s_branch() {
+    let edit = claude_call(
+        "t1",
+        "Edit",
+        json!({"file_path": "/w/app/src/main.rs", "old_string": "#1", "new_string": "#2"}),
+    );
+    let refused = claude_result("t1", json!("String to replace not found in file."), true);
+    assert_eq!(read(Format::Claude, false, &[edit.clone(), refused]), []);
     let found = read(
         Format::Claude,
         false,
-        &[claude_call(
-            "t1",
-            "Edit",
-            json!({"file_path": "/w/app/src/main.rs", "old_string": "#1", "new_string": "#2"}),
-        )],
+        &[edit, claude_result("t1", json!("Updated."), false)],
     );
     assert_eq!(
         found,
@@ -198,6 +201,9 @@ fn codex_commands_outputs_and_patches_are_read() {
                 "metadata": {"exit_code": 0}}).to_string()}}),
             json!({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch",
                 "call_id": "c2", "input": "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-#3\n+#4\n*** End Patch"}}),
+            json!({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c2",
+                "output": json!({"output": "Success. Updated the following files:\nM src/a.rs\n",
+                "metadata": {"exit_code": 0}}).to_string()}}),
             json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
                 "call_id": "c3", "arguments": json!({"cmd": "gh pr merge 2 --squash"}).to_string()}}),
             json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c3",
@@ -232,6 +238,43 @@ fn codex_commands_outputs_and_patches_are_read() {
             (Reference::Number(2), Relation::Mentioned, false),
         ]
     );
+}
+
+#[test]
+fn a_codex_patch_that_was_not_applied_is_not_work() {
+    let patch = "*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch";
+    let calls = [
+        json!({"type": "custom_tool_call", "name": "apply_patch", "call_id": "c1", "input": patch}),
+        json!({"type": "function_call", "name": "apply_patch", "call_id": "c1",
+            "arguments": json!({"input": patch}).to_string()}),
+    ];
+    for (output, count) in [
+        (
+            json!("apply_patch verification failed: Failed to find expected lines"),
+            0,
+        ),
+        (json!("patch rejected by user"), 0),
+        (
+            json!(json!({"output": "", "metadata": {"exit_code": 1}}).to_string()),
+            0,
+        ),
+        (json!("Exit code: 0\nWall time: 0 seconds\nOutput:\n"), 1),
+        (
+            json!("Success. Updated the following files:\nM src/a.rs\n"),
+            1,
+        ),
+    ] {
+        for call in &calls {
+            let kind = format!("{}_output", call["type"].as_str().unwrap());
+            let lines = [
+                call.clone(),
+                json!({"type": kind, "call_id": "c1", "output": output}),
+            ]
+            .map(|payload| json!({"type": "response_item", "payload": payload}));
+            let found = read(Format::Codex, false, &lines);
+            assert_eq!(found.len(), count, "{call}: {output}");
+        }
+    }
 }
 
 #[test]
@@ -342,6 +385,8 @@ fn reading_only_work_misses_none_of_it() {
         json!({"type": "response_item", "payload": {"type": "custom_tool_call",
             "name": "apply_patch", "call_id": "c3",
             "input": "*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch"}}),
+        json!({"type": "response_item", "payload": {"type": "custom_tool_call_output",
+            "call_id": "c3", "output": "Success. Updated the following files:\nM src/a.rs\n"}}),
         json!({"type": "response_item", "payload": {"type": "function_call",
             "name": "create_pull_request", "call_id": "c4", "arguments": "{}"}}),
         json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c4",
@@ -409,9 +454,10 @@ fn a_forks_copies_are_not_its_work() {
     assert_eq!(count(&[meta(json!({})), copied]), 1);
 
     let mut call = claude_call("t1", "Edit", json!({"file_path": "/w/app/a.rs"}));
-    let count = |line: &Value| {
+    let count = |call: &Value| {
         let mut reader = Reader::work_only(Format::Claude, false);
-        read_with(&mut reader, std::slice::from_ref(line)).len()
+        let result = claude_result("t1", json!("Updated."), false);
+        read_with(&mut reader, &[call.clone(), result]).len()
     };
     assert_eq!(count(&call), 1);
     call["forkedFrom"] = json!({"sessionId": "s", "messageUuid": "m"});

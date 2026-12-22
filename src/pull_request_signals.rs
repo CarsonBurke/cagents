@@ -210,12 +210,13 @@ fn script(
     let result = result
         .filter(|_| owns_result)
         .map(|index| result_source(&commands, index));
-    for (index, simple) in commands.into_iter().enumerate() {
+    for (index, simple) in commands.iter().enumerate() {
         let words = command_words(&simple.argv);
         let Some((program, rest)) = words.split_first() else {
             continue;
         };
         let owns_result = result == Some(index);
+        let succeeded = succeeded.filter(|worked| !worked || !filtered(&commands, index, output));
         match program_name(program) {
             "cd" => {
                 if let Some(next) = rest.first() {
@@ -246,6 +247,23 @@ fn script(
             _ => {}
         }
     }
+}
+
+/// Whether command `index` is piped through others, so that the line can
+/// succeed although it failed, and say nothing of it. Those that pass on
+/// what they are given would have, had it printed anything.
+fn filtered(commands: &[Simple], index: usize, output: &str) -> bool {
+    let mut filters = commands[index + 1..]
+        .iter()
+        .take_while(|command| command.stdin == Stdin::Pipe)
+        .peekable();
+    filters.peek().is_some()
+        && !(output_before_metadata(output).0.trim().is_empty()
+            && filters.all(|filter| {
+                command_words(&filter.argv)
+                    .first()
+                    .is_some_and(|word| matches!(program_name(word), "cat" | "tail" | "head"))
+            }))
 }
 
 /// A plain cat can relay a create's output and `gh pr view --web` opens a
@@ -318,7 +336,14 @@ pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
             input,
             output,
             status,
-        } => (!status.is_live()).then(|| tool(name, input, output)),
+        } => (!status.is_live()).then(|| {
+            let succeeded = match status {
+                ToolStatus::Succeeded => Some(true),
+                ToolStatus::Failed => Some(false),
+                _ => None,
+            };
+            tool(name, input, output, succeeded)
+        }),
         _ => None,
     }
 }
@@ -337,17 +362,21 @@ pub fn shell_quote(word: &str) -> String {
 }
 
 /// A tool call other than a shell command, such as a forge MCP server's.
-pub fn tool(name: &str, input: &str, output: &str) -> Vec<Signal> {
+/// `succeeded` is as for [`command`].
+pub fn tool(name: &str, input: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
     let lower = name.to_ascii_lowercase();
     let mut signals = Vec::new();
     let forge = lower.contains("pull_request") || lower.contains("pullrequest");
     if forge {
-        let relation = if lower.contains("create") {
+        // `create_pull_request_review` creates no pull request.
+        let relation = if succeeded == Some(false) {
+            Relation::Mentioned
+        } else if lower.contains("review") || lower.contains("comment") {
+            Relation::Reviewed
+        } else if lower.contains("create") {
             Relation::Created
         } else if lower.contains("merge") || lower.contains("update") {
             Relation::Updated
-        } else if lower.contains("review") || lower.contains("comment") {
-            Relation::Reviewed
         } else {
             Relation::Mentioned
         };
@@ -601,6 +630,7 @@ fn commit(
     if succeeded == Some(true)
         && !output.contains("nothing to commit")
         && !output.contains("added to commit")
+        && !reports_failure(output)
         && !args.iter().any(|arg| arg == "--dry-run")
     {
         signals.push(signal(
@@ -627,6 +657,15 @@ fn push(
     directory: Option<String>,
     signals: &mut Vec<Signal>,
 ) {
+    // Its report reads as a push's does.
+    if args.iter().any(|arg| {
+        arg == "--dry-run"
+            || arg
+                .strip_prefix('-')
+                .is_some_and(|flags| !flags.starts_with(['-', 'o']) && flags.contains('n'))
+    }) {
+        return;
+    }
     let reported = pushed_branches(output);
     if !reported.is_empty() {
         for (repository, name) in reported {
@@ -642,8 +681,13 @@ fn push(
         return;
     }
     // Quiet or filtered output: only a push that is known to have worked
-    // says what it pushed through its arguments.
-    if succeeded != Some(true) || output_says_nothing_pushed(output) {
+    // says what it pushed through its arguments. One that sets the upstream
+    // says so last, which is what is left of a report cut to its end.
+    let tracks = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-u" | "--set-upstream"))
+        && output.contains("' set up to track ");
+    if !(succeeded == Some(true) || tracks) || output_says_nothing_pushed(output) {
         return;
     }
     let mut positionals = Vec::new();
@@ -651,9 +695,7 @@ fn push(
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--delete" | "-d" | "--tags" | "--mirror" | "--all" | "--dry-run" | "-n" => {
-                deleting = true
-            }
+            "--delete" | "-d" | "--tags" | "--mirror" | "--all" => deleting = true,
             "--repo" | "--push-option" | "-o" | "--receive-pack" | "--exec" => {
                 iter.next();
             }
@@ -699,7 +741,20 @@ fn push(
 }
 
 fn output_says_nothing_pushed(output: &str) -> bool {
-    output.contains("Everything up-to-date") || output.contains("[rejected]")
+    ["Everything up-to-date", "[rejected]", "[remote rejected]"]
+        .iter()
+        .any(|text| output.contains(text))
+        || reports_failure(output)
+}
+
+/// Whether Git said in `output` that it gave up, as it does on a line of its
+/// own even when it is quiet.
+fn reports_failure(output: &str) -> bool {
+    output.lines().map(str::trim_start).any(|line| {
+        line.starts_with("fatal: ")
+            || line.starts_with("error: ")
+            || line.contains("failed to push some refs")
+    })
 }
 
 /// Branches `git push` reports updating, with the repository each `To` line
@@ -873,10 +928,11 @@ fn gh(
                 return;
             }
             // gh prints the URL on its own line, including when it reports
-            // that the branch already has a pull request.
+            // that the branch already has a pull request, which only says
+            // that it is the one the command was for.
             if let Ok(key) = PullRequestKey::from_url(url) {
                 let relation = if existing {
-                    Relation::Pushed
+                    Relation::CheckedOut
                 } else {
                     Relation::Created
                 };

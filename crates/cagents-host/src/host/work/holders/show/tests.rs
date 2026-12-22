@@ -3,7 +3,7 @@
 
 use super::{
     super::tests::{
-        Daemon, FIRST, SECOND, append, list, printed, pull_request, pushed, ran, sent, stamp,
+        Daemon, FIRST, SECOND, append, at, list, printed, pull_request, pushed, ran, sent, stamp,
         unmerged,
     },
     *,
@@ -235,6 +235,42 @@ fn a_merged_pull_request_is_not_held_by_who_uses_its_branch_now() {
         assert!(shown.others.is_empty(), "{subject}");
     }
     assert!(github.asked().is_empty());
+}
+
+/// Who had last worked on a branch when its pull request merged, though
+/// someone who had worked on it before then has used it for another since.
+#[test]
+fn work_on_a_reused_branch_counts_for_the_pull_request_it_was_for() {
+    let mut daemon = Daemon::new();
+    let merged = json!({"state": "MERGED", "mergedAt": stamp(10)});
+    list(
+        &daemon.work,
+        &daemon.repository(),
+        vec![
+            unmerged(7, "me", "fix/login"),
+            pull_request(3, "me", "fix/login", merged),
+        ],
+    );
+    listed(&daemon, 0);
+    let again = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &(pushed(1) + &pushed(12)));
+    daemon.turn(again);
+    let last = daemon.open(Provider::Claude, SECOND);
+    append(&daemon.claude(SECOND), &pushed(9));
+    daemon.turn(last);
+    let github = GitHub::with(Vec::new());
+    let shown = show(&daemon, &github, "#3").unwrap();
+    assert_eq!(shown.holder.unwrap().session, last);
+    let times = |work: &crate::work::holders::Contributor| {
+        (work.session, work.first_at_unix_ms, work.last_at_unix_ms)
+    };
+    assert_eq!(
+        shown.others.iter().map(times).collect::<Vec<_>>(),
+        [(again, at(1), at(1))]
+    );
+    let shown = show(&daemon, &github, "#7").unwrap();
+    assert_eq!(times(&shown.holder.unwrap()), (again, at(12), at(12)));
+    assert!(shown.others.is_empty());
 }
 
 #[test]

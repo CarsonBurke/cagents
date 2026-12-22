@@ -5,7 +5,7 @@ use super::{
     super::{
         super::{agent_execution, state::SharedHost},
         Handle, conversations, forge, scan,
-        store::Worked,
+        store::{Span, Worked},
     },
     touches,
 };
@@ -126,12 +126,31 @@ impl Handle {
         }
         let mut by_name = HashMap::<&str, Vec<&Worked>>::new();
         for one in &worked {
-            by_name.entry(&one.touch.target).or_default().push(one);
+            by_name.entry(&one.target).or_default().push(one);
+        }
+        // Outside what was done to a pull request's branch for it, a
+        // conversation may have worked on the branch for another.
+        let mut within = HashMap::new();
+        for names in names.clone() {
+            let (since, until) = names.window();
+            for worked in named(&names.branch, &by_name) {
+                let Span {
+                    first_at_unix_ms: first,
+                    last_at_unix_ms: last,
+                    ..
+                } = worked.span;
+                if last > since && first <= until && (first <= since || last > until) {
+                    let span = self
+                        .store(|store| store.span_between(worked.id, since, until))
+                        .ok_or("What sessions worked on could not be read")?;
+                    within.insert((worked.id, since, until), span);
+                }
+            }
         }
         let sessions = Sessions::read(host)?;
         Ok(names
             .map(|names| {
-                shares(names, &by_name)
+                shares(names, &by_name, &within)
                     .iter()
                     .map(|share| sessions.contributor(share))
                     .collect()
@@ -314,62 +333,76 @@ impl Names {
             ..self
         }
     }
+
+    /// What was done to the branch was for this after the first of these
+    /// and up to the second.
+    fn window(&self) -> (u64, u64) {
+        (self.since_unix_ms, self.until_unix_ms.unwrap_or(u64::MAX))
+    }
+}
+
+/// What part of a work, by its ID, was done in a window that it began before
+/// or went on after.
+type Within = HashMap<(i64, u64, u64), Option<Span>>;
+
+/// What is saved under any of `names`.
+fn named<'a>(
+    names: &[String],
+    by_name: &HashMap<&str, Vec<&'a Worked>>,
+) -> impl Iterator<Item = &'a Worked> {
+    names
+        .iter()
+        .filter_map(|name| by_name.get(name.as_str()))
+        .flatten()
+        .copied()
 }
 
 /// What one lineage did to a pull request and its branch.
 struct Share<'a> {
     /// The last of it. What holds the pull request counts before any other.
     last: &'a Worked,
-    first_at_unix_ms: u64,
-    last_at_unix_ms: u64,
-    by_subagent: bool,
+    span: Span,
 }
 
 /// Everyone's share in what `names` is, whoever holds it first, from what is
 /// saved by name.
-fn shares<'a>(names: &Names, by_name: &HashMap<&str, Vec<&'a Worked>>) -> Vec<Share<'a>> {
-    let named = |names: &'_ [String], since: u64, until: u64| {
-        names
-            .iter()
-            .filter_map(|name| by_name.get(name.as_str()))
-            .flatten()
-            .copied()
-            .filter(|worked| {
-                worked.touch.last_at_unix_ms > since && worked.touch.first_at_unix_ms <= until
-            })
-            .map(|worked| Share {
-                last: worked,
-                first_at_unix_ms: worked.touch.first_at_unix_ms.max(since),
-                last_at_unix_ms: worked.touch.last_at_unix_ms.min(until),
-                by_subagent: worked.touch.by_subagent,
-            })
-            .collect::<Vec<_>>()
-    };
+fn shares<'a>(
+    names: &Names,
+    by_name: &HashMap<&str, Vec<&'a Worked>>,
+    within: &Within,
+) -> Vec<Share<'a>> {
+    let (since, until) = names.window();
+    let whole = named(&names.pull_request, by_name).map(|last| Share {
+        last,
+        span: last.span,
+    });
+    let part = named(&names.branch, by_name).filter_map(|last| {
+        let span = match within.get(&(last.id, since, until)) {
+            Some(span) => (*span)?,
+            None if last.span.last_at_unix_ms > since && last.span.first_at_unix_ms <= until => {
+                last.span
+            }
+            None => return None,
+        };
+        Some(Share { last, span })
+    });
     let mut lineages = BTreeMap::<Lineage, Vec<Share<'a>>>::new();
-    for share in named(&names.pull_request, 0, u64::MAX)
-        .into_iter()
-        .chain(named(
-            &names.branch,
-            names.since_unix_ms,
-            names.until_unix_ms.unwrap_or(u64::MAX),
-        ))
-    {
+    for share in whole.chain(part) {
         lineages.entry(share.last.lineage).or_default().push(share);
     }
     let mut shares = lineages
         .into_values()
         .filter_map(|mut work| {
-            let holds = |share: &Share<'_>| share.last.touch.relation.holds();
+            let holds = |share: &Share<'_>| share.last.relation.holds();
             if work.iter().any(holds) {
                 work.retain(holds);
             }
-            let first_at_unix_ms = work.iter().map(|share| share.first_at_unix_ms).min()?;
-            let by_subagent = work.iter().all(|share| share.by_subagent);
-            Some(Share {
-                first_at_unix_ms,
-                by_subagent,
-                ..work.into_iter().min_by_key(Share::rank)?
-            })
+            let first_at_unix_ms = work.iter().map(|share| share.span.first_at_unix_ms).min()?;
+            let by_subagent = work.iter().all(|share| share.span.by_subagent);
+            let mut share = work.into_iter().min_by_key(Share::rank)?;
+            share.span.first_at_unix_ms = first_at_unix_ms;
+            share.span.by_subagent = by_subagent;
+            Some(share)
         })
         .collect::<Vec<_>>();
     shares.sort_by_key(Share::rank);
@@ -382,10 +415,10 @@ impl Share<'_> {
     /// moment the stronger relation counts, and then the conversation seen
     /// first: a fork repeats what its original did.
     fn rank(&self) -> impl Ord + use<> {
-        let relation = self.last.touch.relation;
+        let relation = self.last.relation;
         (
             !relation.holds(),
-            Reverse(self.last_at_unix_ms),
+            Reverse(self.span.last_at_unix_ms),
             relation,
             self.last.row,
         )
@@ -476,7 +509,7 @@ impl<'a> Sessions<'a> {
             cache: shown
                 .filter(|member| !member.exited)
                 .and_then(|member| member.cache),
-            relation: last.touch.relation,
+            relation: last.relation,
             first_at_unix_ms,
             last_at_unix_ms,
             by_subagent,

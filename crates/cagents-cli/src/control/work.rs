@@ -17,6 +17,9 @@ use holders::{holder_cell, holder_json};
 /// How long a board may wait on its first scan or a fresh rescan, on top of
 /// daemon's own minute.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(90);
+/// Why a daemon that predates the answer doesn't say who holds a card.
+const HOLDERS_NEED_UPDATE: &str =
+    "the running daemon is older than this command. Restart cagents to update it";
 const FETCHED_PLAN_TIMEOUT: Duration = Duration::from_secs(150);
 /// Removal inspects twice, or inspects and snapshots, then gives Git up to
 /// ten minutes to delete the files.
@@ -881,10 +884,10 @@ fn list(
     let Response::Board(mut board) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    // The board is worth listing without its holders, and an older daemon
-    // knows of none.
+    // The board is worth listing without its holders.
     let (holders, holders_unavailable) = match daemon.client.work_holders(scope.clone()) {
-        Ok(holders) => (holders.unwrap_or_default(), None),
+        Ok(Some(holders)) => (holders, None),
+        Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
         Err(error) => (Holders::default(), Some(error.to_string())),
     };
     if let Some(column) = arguments.column {

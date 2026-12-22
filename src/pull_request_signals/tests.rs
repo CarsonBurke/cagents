@@ -272,7 +272,8 @@ fn an_existing_pull_request_reported_by_create_is_the_branch_s_not_a_new_one() {
         "a pull request for branch \"feat\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/9",
         Some(false),
     );
-    assert_eq!(of(&signals), vec![(key("o", "r", 9), Relation::Pushed)]);
+    assert_eq!(of(&signals), vec![(key("o", "r", 9), Relation::CheckedOut)]);
+    assert!(!Relation::CheckedOut.holds());
 }
 
 #[test]
@@ -362,6 +363,62 @@ fn a_quiet_push_falls_back_to_its_arguments_only_when_it_worked() {
         .is_empty()
     );
     assert!(command("git push --delete origin feat", "", Some(true)).is_empty());
+}
+
+#[test]
+fn a_push_that_did_not_happen_is_not_inferred() {
+    let update = "To github.com:o/r.git\n   1a2b3c4..5d6e7f8  feat -> feat\n";
+    let refused = "error: failed to push some refs to 'github.com:o/r.git'\n";
+    let remote = " ! [remote rejected] feat -> feat (protected branch hook declined)\n";
+    for (script, output) in [
+        ("git push --dry-run origin feat", update),
+        ("git push -n origin feat", update),
+        ("git push -fn origin feat", update),
+        // The last command's success says nothing of the push's.
+        (
+            "git push origin feat; echo done",
+            "fatal: unable to access\ndone\n",
+        ),
+        ("git push -q origin feat || true", refused),
+        ("git push origin feat 2>&1 | tail -1", refused),
+        ("git push origin feat 2>&1 | grep '!'", remote),
+        // Nor does a filter's, which may have dropped what says so.
+        ("git push origin feat 2>&1 | grep -v error", ""),
+        (
+            "git push origin feat 2>&1 | tail -2",
+            "hint: See the 'Note' for details.\n",
+        ),
+        ("bash -lc 'git push origin feat' | wc -l", "3\n"),
+        ("git commit -qm Fix | sort", ""),
+    ] {
+        assert_eq!(work(script, output, Some(true)), [], "{script}: {output}");
+    }
+    let pushed = [(branch(None, "feat"), Relation::Pushed)];
+    for (script, output) in [
+        // Whatever it printed would be here.
+        ("git push -q origin feat 2>&1 | tail -3", ""),
+        ("git push -q origin feat 2>&1 | tail -3", "Exit code: 0\n"),
+        // The report's last line, which only a push that worked prints.
+        (
+            "git push -u origin feat 2>&1 | tail -1",
+            "branch 'feat' set up to track 'origin/feat'.\n",
+        ),
+        ("git push -qo ci.skip origin feat", ""),
+    ] {
+        assert_eq!(
+            of(&work(script, output, Some(true))),
+            pushed,
+            "{script}: {output}"
+        );
+    }
+    assert_eq!(
+        of(&work(
+            "git push origin feat 2>&1 | tail -2",
+            update,
+            Some(true)
+        )),
+        vec![(branch(Some(("o", "r")), "feat"), Relation::Pushed)]
+    );
 }
 
 #[test]
@@ -713,6 +770,7 @@ fn forge_tools_create_update_and_name_pull_requests() {
             "mcp__github__create_pull_request",
             r#"{"owner":"o","repo":"r","title":"x","head":"feat","base":"main"}"#,
             r#"{"number":11,"html_url":"https://github.com/o/r/pull/11"}"#,
+            Some(true),
         )),
         vec![(key("o", "r", 11), Relation::Created)]
     );
@@ -721,14 +779,43 @@ fn forge_tools_create_update_and_name_pull_requests() {
             "mcp__github__merge_pull_request",
             r#"{"owner":"o","repo":"r","pullNumber":12}"#,
             "merged",
+            Some(true),
         )),
         vec![(key("o", "r", 12), Relation::Updated)]
     );
+    // It did nothing, but named the pull request.
+    assert_eq!(
+        of(&tool(
+            "mcp__github__merge_pull_request",
+            r#"{"owner":"o","repo":"r","pullNumber":12}"#,
+            "not mergeable",
+            Some(false),
+        )),
+        vec![(key("o", "r", 12), Relation::Mentioned)]
+    );
+    // A review is not a pull request it created.
+    for name in [
+        "mcp__github__create_pull_request_review",
+        "mcp__github__create_pending_pull_request_review",
+        "mcp__github__add_comment_to_pull_request",
+    ] {
+        assert_eq!(
+            of(&tool(
+                name,
+                r#"{"owner":"o","repo":"r","pullNumber":12}"#,
+                r#"{"html_url":"https://github.com/o/r/pull/12#pullrequestreview-1"}"#,
+                None,
+            )),
+            vec![(key("o", "r", 12), Relation::Reviewed)],
+            "{name}"
+        );
+    }
     assert_eq!(
         of(&tool(
             "mcp__github__get_pull_request",
             r#"{"owner":"o","repo":"r","pull_number":"13"}"#,
             r#"{"body":"links https://github.com/o/r/pull/99"}"#,
+            None,
         )),
         // Output of a read names the pull requests it found, not ones the
         // conversation pointed at.
@@ -738,7 +825,8 @@ fn forge_tools_create_update_and_name_pull_requests() {
         tool(
             "Read",
             r#"{"file_path":"/x"}"#,
-            "#12 https://github.com/o/r/pull/1"
+            "#12 https://github.com/o/r/pull/1",
+            Some(true),
         )
         .is_empty()
     );

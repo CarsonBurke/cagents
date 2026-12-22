@@ -47,6 +47,10 @@ enum Call {
     Shell {
         script: String,
     },
+    /// Files to edit, which it does only if its result says so.
+    Edit {
+        paths: Vec<String>,
+    },
     /// A delegated agent: its result is its report, read as prose.
     Agent,
     Tool {
@@ -61,6 +65,7 @@ impl Call {
     fn may_be_work(&self) -> bool {
         match self {
             Call::Shell { script } => script.contains("git") || script.contains("gh"),
+            Call::Edit { paths } => !paths.is_empty(),
             Call::Agent => false,
             Call::Tool { name, .. } => name.to_ascii_lowercase().contains("pull"),
         }
@@ -192,8 +197,7 @@ impl Reader {
             return;
         }
         if self.pending.len() >= PENDING {
-            // Calls this old will not be answered; their results would only
-            // have refined a signal, never been the only one.
+            // Calls this old will not be answered.
             self.pending.clear();
         }
         self.pending
@@ -213,8 +217,18 @@ impl Reader {
         };
         let signals = match call {
             Call::Shell { script } => self.ran(&script, output, succeeded),
+            Call::Edit { paths } => {
+                // Codex doesn't always say how its patch command exited.
+                if succeeded.unwrap_or_else(|| output.contains("Success. Updated")) {
+                    edits(paths.iter().map(String::as_str))
+                } else {
+                    Vec::new()
+                }
+            }
             Call::Agent => pull_request_signals::prose(output),
-            Call::Tool { name, input } => pull_request_signals::tool(&name, &input, output),
+            Call::Tool { name, input } => {
+                pull_request_signals::tool(&name, &input, output, succeeded)
+            }
         };
         (signals, directory)
     }
@@ -277,7 +291,8 @@ impl Reader {
                                     let path = input["file_path"]
                                         .as_str()
                                         .or_else(|| input["notebook_path"].as_str());
-                                    line.found(edits(path), directory);
+                                    let paths = path.into_iter().map(str::to_owned).collect();
+                                    self.remember(id, Call::Edit { paths }, directory);
                                 }
                                 "Agent" | "Task" => {
                                     // What it was asked to do names pull
@@ -364,7 +379,7 @@ impl Reader {
                 match name {
                     "apply_patch" => {
                         let patch = parsed["input"].as_str().unwrap_or("");
-                        line.found(edits(patched(patch)), directory);
+                        self.remember(id, patches(patch), directory);
                     }
                     _ => match codex_call(&parsed) {
                         Some(script) => self.remember(id, Call::Shell { script }, directory),
@@ -386,8 +401,9 @@ impl Reader {
                 }
             }
             Some("custom_tool_call") if payload["name"] == "apply_patch" => {
+                let id = payload["call_id"].as_str().unwrap_or("");
                 let patch = payload["input"].as_str().unwrap_or("");
-                line.found(edits(patched(patch)), directory);
+                self.remember(id, patches(patch), directory);
             }
             Some(
                 "function_call_output" | "local_shell_call_output" | "custom_tool_call_output",
@@ -427,8 +443,13 @@ impl Reader {
             Some("McpToolCall") => {
                 let name = item["tool"].as_str().unwrap_or("");
                 let output = block_text(&item["result"]["content"]);
-                let signals =
-                    pull_request_signals::tool(name, &item["arguments"].to_string(), &output);
+                let succeeded = match item["status"].as_str() {
+                    Some("completed") => Some(true),
+                    Some("failed") => Some(false),
+                    _ => None,
+                };
+                let input = item["arguments"].to_string();
+                let signals = pull_request_signals::tool(name, &input, &output, succeeded);
                 line.found(signals, directory);
             }
             Some("SubAgentActivity") => {
@@ -547,6 +568,13 @@ fn patched(patch: &str) -> impl Iterator<Item = &str> {
             .find_map(|prefix| line.strip_prefix(prefix))
             .map(str::trim)
     })
+}
+
+/// Applying a Codex patch.
+fn patches(patch: &str) -> Call {
+    Call::Edit {
+        paths: patched(patch).map(str::to_owned).collect(),
+    }
 }
 
 /// The shell text of a Codex command call's arguments.
