@@ -320,7 +320,11 @@ fn the_self_test_draws_a_page_and_cleans_up() {
             command.env("CAGENTS_CEF_RUNTIME", runtime);
         }
         let output = command.output().unwrap();
-        assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
+        let left: Vec<_> = std::fs::read_dir(temporary.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "it left {left:?} behind: {output:?}");
         output
     };
     let output = run(None);

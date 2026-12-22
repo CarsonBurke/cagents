@@ -74,8 +74,9 @@ struct Host {
 
 impl Host {
     fn start() -> Result<Self, String> {
-        let profile =
-            std::env::temp_dir().join(format!("cagents-browser-self-test-{}", std::process::id()));
+        // Short, because Chromium's socket goes in it and a socket's path is
+        // limited to 107 bytes.
+        let profile = std::env::temp_dir().join(format!("cagents-st-{}", std::process::id()));
         // Refuses a directory that is already there, which might be another
         // person's; the host is given only one made here.
         std::fs::DirBuilder::new()
@@ -135,6 +136,8 @@ impl Host {
             .env(wire::ROLE_ENV, wire::SNAPSHOT_ROLE)
             .env(wire::SOCKET_ENV, number.to_string())
             .env("CAGENTS_BROWSER_PROFILE", profile)
+            // Chromium leaves some of its temporary files behind.
+            .env("TMPDIR", profile)
             .env_remove(wire::DEVTOOLS_ENV)
             .stdin(Stdio::null())
             .process_group(0);
