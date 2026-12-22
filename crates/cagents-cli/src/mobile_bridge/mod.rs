@@ -224,7 +224,7 @@ fn serve(
         );
         return Ok(());
     };
-    let (scope, lease) = match admitted(socket, claim) {
+    let (scope, lease) = match admitted(socket, claim.clone()) {
         Ok(admitted) => admitted,
         Err(Unserved::Refused(error)) => {
             outbox.error(None, error);
@@ -257,7 +257,14 @@ fn serve(
         offer.as_ref().map(push::Offer::welcome),
         control.answers_pending(),
     )));
-    let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
+    let mut bridge = Bridge::new(
+        socket.to_owned(),
+        claim,
+        scope,
+        control,
+        outbox.clone(),
+        offer,
+    );
     loop {
         let line = match read_line(input) {
             Ok(Some(line)) => line,
@@ -686,6 +693,8 @@ struct Bridge {
     upload_slot: Arc<()>,
     /// Held while an unwatched answer is being given.
     answer_slot: Arc<()>,
+    /// Which phone this serves, as its terminals' connections tell the daemon.
+    claim: Claim,
     /// What the phone's pairing allows.
     scope: Scope,
     /// Held while work the phone asked to start is being started.
@@ -708,6 +717,7 @@ struct Bridge {
 impl Bridge {
     fn new(
         socket: PathBuf,
+        claim: Claim,
         scope: Scope,
         control: ControlClient,
         outbox: Outbox,
@@ -715,6 +725,7 @@ impl Bridge {
     ) -> Self {
         Self {
             socket,
+            claim,
             scope,
             control,
             sessions: None,
@@ -1098,6 +1109,7 @@ impl Bridge {
                 session,
                 self.socket.clone(),
                 self.control.proof().clone(),
+                self.claim.clone(),
                 self.outbox.clone(),
             )
             .map_err(|error| {

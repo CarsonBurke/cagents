@@ -15,7 +15,10 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 
-use cagents::model::{HostSessionProof, TerminalId, TerminalSession};
+use cagents::{
+    mobile::access::{Claim, Request as PhoneAccess},
+    model::{HostSessionProof, TerminalId, TerminalSession},
+};
 
 use cagents::terminal::{
     HostedTerminalStartError, KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent,
@@ -31,9 +34,7 @@ use cagents::terminal::{
         TerminalScroll, TerminalSnapshot, TerminalSpawnOptions, TerminalVisibility,
         WireTerminalSize,
         capabilities::{Capabilities, Capability, Hello},
-        named::{
-            AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, NamedEnvelope, Operation,
-        },
+        named::{AttachCheckedTerminal, Frame, NamedEnvelope, Operation},
         write_frame,
     },
 };
@@ -1061,17 +1062,22 @@ impl HostedTerminalHandle {
         )
     }
 
-    /// Follow the current terminal descriptor and live events from its cursor.
+    /// Follow the current terminal descriptor and live events from its cursor,
+    /// for the phone that `claim` names. Every connection, including
+    /// reconnects, makes the claim before it attaches, so the daemon refuses
+    /// a phone the person no longer allows, takes no input from one that may
+    /// not type, and closes the terminal when what the phone may do changes.
     pub fn observe_at(
         socket: impl Into<PathBuf>,
         terminal_id: TerminalId,
         expected_host: HostSessionProof,
+        claim: Claim,
         wake: impl Fn(TerminalWake) + Send + Sync + 'static,
     ) -> Result<Self, HostedTerminalStartError> {
         Self::start(
             socket.into(),
             terminal_id,
-            ConnectionIntent::Observe,
+            ConnectionIntent::Observe { claim },
             Some(expected_host),
             Arc::new(wake),
         )
@@ -1168,7 +1174,7 @@ impl HostedTerminalHandle {
         let initially_visible = match &intent {
             ConnectionIntent::Attach
             | ConnectionIntent::AttachRecovered { .. }
-            | ConnectionIntent::Observe => true,
+            | ConnectionIntent::Observe { .. } => true,
             ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
                 spawn.options.initially_visible
             }
@@ -1577,7 +1583,9 @@ enum ConnectionIntent {
     AttachRecovered {
         worker: uuid::Uuid,
     },
-    Observe,
+    Observe {
+        claim: Claim,
+    },
     Spawn(Box<SpawnIntent>),
     AuthorizedSpawn {
         spawn: Box<SpawnIntent>,
@@ -1589,7 +1597,7 @@ impl ConnectionIntent {
     fn requires_checked_attachment(&self) -> bool {
         matches!(
             self,
-            Self::AttachRecovered { .. } | Self::AuthorizedSpawn { .. }
+            Self::AttachRecovered { .. } | Self::Observe { .. } | Self::AuthorizedSpawn { .. }
         )
     }
 }
@@ -1934,36 +1942,40 @@ fn provisional_frame_bytes(envelope: &ServerEnvelope, limit: usize) -> Option<us
     Some(limit - budget.0)
 }
 
-fn checked_attachment(
+/// Sends `request` and waits for its reply, before the terminal is attached.
+fn exchange<O: Operation>(
     context: &ConnectionContext<'_>,
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     deadline: Instant,
     proof: &HostSessionProof,
     request_id: u64,
-    request: AttachCheckedTerminal,
-) -> Result<TerminalDescriptor, ConnectionEnd> {
+    request: O,
+) -> Result<O::Reply, ConnectionEnd> {
     let ConnectionContext {
         events,
         published,
         stop,
         ..
     } = context;
-    let invalid = |message| {
+    let name = O::CAPABILITY.name();
+    let invalid = |what: &str| {
         reject_handshake(
             events,
             published,
             stop,
-            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false),
+            ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                format!("The terminal service gave {what} to {name}"),
+                false,
+            ),
         )
     };
-    let terminal_id = request.terminal_id;
-    let worker = request.worker;
     let frame = NamedEnvelope::new(
         PROTOCOL_VERSION,
         request_id,
         proof.clone(),
-        AttachCheckedTerminal::CAPABILITY,
+        O::CAPABILITY,
         request,
     )
     .map_err(|_| ConnectionEnd::Retry)?;
@@ -1997,7 +2009,7 @@ fn checked_attachment(
             stop,
             ProtocolError::new(
                 ProtocolErrorCode::ProofMismatch,
-                "Checked attachment returned a different terminal service proof",
+                format!("The reply to {name} came from a different terminal service"),
                 false,
             ),
         ));
@@ -2013,39 +2025,49 @@ fn checked_attachment(
             ..
         }) if correlation.is_none() || correlation == Some(request_id) => {
             if error.retryable && error.code != ProtocolErrorCode::ProofMismatch {
-                // No worker was confirmed. A failure event could reach the
+                // Nothing is attached yet. A failure event could reach the
                 // pane after this transport retry has already attached it.
                 Err(ConnectionEnd::Retry)
             } else {
                 Err(reject_handshake(events, published, stop, error))
             }
         }
-        _ if correlation != Some(request_id) => {
-            Err(invalid("Checked attachment returned an uncorrelated reply"))
-        }
-        Frame::Named(reply) if reply.capability() == Some(AttachCheckedTerminal::CAPABILITY) => {
-            let reply = reply
-                .decode_payload::<AttachCheckedTerminalReply>()
-                .map_err(|_| invalid("Invalid checked terminal attachment reply"))?;
-            if reply.terminal.session.id != terminal_id
-                || reply.worker != worker
-                || !published.observe_worker(worker)
-            {
-                return Err(reject_handshake(
-                    events,
-                    published,
-                    stop,
-                    ProtocolError::new(
-                        ProtocolErrorCode::ProofMismatch,
-                        "The recovered terminal worker changed",
-                        false,
-                    ),
-                ));
-            }
-            Ok(reply.terminal)
-        }
-        _ => Err(invalid("Unexpected checked terminal attachment reply")),
+        _ if correlation != Some(request_id) => Err(invalid("an uncorrelated reply")),
+        Frame::Named(reply) if reply.capability() == Some(O::CAPABILITY) => reply
+            .decode_payload::<O::Reply>()
+            .map_err(|_| invalid("an unreadable reply")),
+        _ => Err(invalid("an unexpected reply")),
     }
+}
+
+fn checked_attachment(
+    context: &ConnectionContext<'_>,
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    deadline: Instant,
+    proof: &HostSessionProof,
+    request_id: u64,
+    request: AttachCheckedTerminal,
+) -> Result<TerminalDescriptor, ConnectionEnd> {
+    let terminal_id = request.terminal_id;
+    let worker = request.worker;
+    let reply = exchange(context, stream, codec, deadline, proof, request_id, request)?;
+    if reply.terminal.session.id != terminal_id
+        || reply.worker != worker
+        || !context.published.observe_worker(worker)
+    {
+        return Err(reject_handshake(
+            context.events,
+            context.published,
+            context.stop,
+            ProtocolError::new(
+                ProtocolErrorCode::ProofMismatch,
+                "The recovered terminal worker changed",
+                false,
+            ),
+        ));
+    }
+    Ok(reply.terminal)
 }
 
 fn publish_attached_terminal(
@@ -2170,6 +2192,9 @@ fn serve_connection(
     let mut offer = Capabilities::default();
     if matches!(intent, ConnectionIntent::AttachRecovered { .. }) {
         offer = offer.with(AttachCheckedTerminal::CAPABILITY);
+    }
+    if matches!(intent, ConnectionIntent::Observe { .. }) {
+        offer = offer.with(PhoneAccess::CAPABILITY);
     }
     if remote.is_some() {
         offer = offer.with(Capability::DeviceIdentity);
@@ -2329,11 +2354,6 @@ fn serve_connection(
                     .iter()
                     .find(|terminal| terminal.session.id == terminal_id && terminal.attached)
                 {
-                    if matches!(intent, ConnectionIntent::Observe) {
-                        published
-                            .event_sequence
-                            .fetch_max(terminal.event_sequence, Ordering::AcqRel);
-                    }
                     published.observe_activity(terminal.activity);
                     if published
                         .observe_agent_activity(events, terminal.agent_activity)
@@ -2353,6 +2373,40 @@ fn serve_connection(
     };
 
     let mut next_request_id = connect_id + 1;
+    if let ConnectionIntent::Observe { claim } = intent {
+        let negotiated = negotiated.as_ref().ok().copied().flatten();
+        if negotiated.is_some_and(|offer| offer.contains(PhoneAccess::CAPABILITY)) {
+            let request = PhoneAccess::Connect {
+                claim: claim.clone(),
+            };
+            if let Err(end) = exchange(
+                context,
+                &mut stream,
+                &mut handshake_codec,
+                handshake_deadline,
+                &proof,
+                next_request_id,
+                request,
+            ) {
+                return end;
+            }
+            next_request_id += 1;
+        } else if matches!(claim, Claim::Phone(_)) {
+            // A daemon from before it kept which phones are allowed. It would
+            // take this connection for the person's own. A line that names no
+            // phone never lets one type.
+            return reject_handshake(
+                events,
+                published,
+                stop,
+                ProtocolError::new(
+                    ProtocolErrorCode::PermissionDenied,
+                    "The computer's cagents is still running an older version. Restart it there.",
+                    false,
+                ),
+            );
+        }
+    }
     if let ConnectionIntent::AttachRecovered { worker } = intent {
         let negotiated = negotiated.ok().flatten().unwrap_or_default();
         if !negotiated.contains(AttachCheckedTerminal::CAPABILITY) {
@@ -2577,7 +2631,7 @@ fn serve_connection(
                     after_event_sequence: published.event_sequence.load(Ordering::Acquire),
                 },
             ),
-            ConnectionIntent::Attach | ConnectionIntent::Observe => (
+            ConnectionIntent::Attach | ConnectionIntent::Observe { .. } => (
                 PendingRequest::Attach,
                 ClientRequest::Attach {
                     terminal_id,
@@ -2810,9 +2864,7 @@ fn serve_connection(
         if envelope.proof != proof {
             return ConnectionEnd::Retry;
         }
-        if (intent.requires_checked_attachment()
-            || awaiting_spawn_probe
-            || matches!(intent, ConnectionIntent::Observe))
+        if (intent.requires_checked_attachment() || awaiting_spawn_probe)
             && !attached
             && envelope.request_id.is_none()
             && matches!(
@@ -2903,7 +2955,7 @@ fn serve_connection(
                             events,
                             &proof,
                             terminal,
-                            matches!(intent, ConnectionIntent::Observe),
+                            matches!(intent, ConnectionIntent::Observe { .. }),
                         ) {
                             return ConnectionEnd::Retry;
                         }

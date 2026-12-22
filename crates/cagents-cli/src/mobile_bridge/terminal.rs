@@ -24,6 +24,7 @@ use cagents::{
     agent::Provider,
     control::ControlClient,
     digest,
+    mobile::access::Claim,
     model::{HostSessionProof, TerminalId},
     terminal::{
         KeyAction, KeyInput, KeyModifiers, PasteOrigin, RenderSnapshot, RowSnapshot, TerminalEvent,
@@ -54,6 +55,7 @@ pub(super) struct Watch {
     history: Option<History>,
     socket: PathBuf,
     proof: HostSessionProof,
+    claim: Claim,
 }
 
 impl Watch {
@@ -62,6 +64,7 @@ impl Watch {
         session: TerminalId,
         socket: PathBuf,
         proof: HostSessionProof,
+        claim: Claim,
         outbox: Outbox,
     ) -> std::io::Result<Self> {
         let (stop, stopped) = bounded(0);
@@ -77,14 +80,14 @@ impl Watch {
             outbox,
         };
         let worker = publisher.clone();
-        let (daemon, host) = (socket.clone(), proof.clone());
+        let (daemon, host, phone) = (socket.clone(), proof.clone(), claim.clone());
         thread::Builder::new()
             .name("mobile-terminal".into())
             .spawn(move || {
                 let provider = find_provider(&socket, &proof, session, &worker_lookup);
                 worker_lookup.stop();
                 let ending = match provider {
-                    Ok(provider) => follow(&worker, stopped, typed, provider, socket, proof),
+                    Ok(provider) => follow(&worker, stopped, typed, provider, socket, proof, claim),
                     Err(error) => Some(error),
                 };
                 if let Some(ending) = ending {
@@ -100,6 +103,7 @@ impl Watch {
             history: None,
             socket: daemon,
             proof: host,
+            claim: phone,
         })
     }
 
@@ -121,9 +125,13 @@ impl Watch {
         let history = match &mut self.history {
             Some(history) => history,
             none => none.insert(
-                History::start(self.session, self.socket.clone(), self.proof.clone()).map_err(
-                    |error| unavailable(format!("Could not read the terminal: {error}")),
-                )?,
+                History::start(
+                    self.session,
+                    self.socket.clone(),
+                    self.proof.clone(),
+                    self.claim.clone(),
+                )
+                .map_err(|error| unavailable(format!("Could not read the terminal: {error}")))?,
             ),
         };
         history.read(id, above, self.publisher.outbox.clone());
@@ -457,13 +465,14 @@ fn follow(
     provider: Provider,
     socket: PathBuf,
     proof: HostSessionProof,
+    claim: Claim,
 ) -> Option<api::Error> {
     if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
         return None;
     }
     let (wake, updates) = bounded(1);
     let handle =
-        match HostedTerminalHandle::observe_at(socket, publisher.session, proof, move |_| {
+        match HostedTerminalHandle::observe_at(socket, publisher.session, proof, claim, move |_| {
             let _ = wake.try_send(());
         }) {
             Ok(handle) => handle,

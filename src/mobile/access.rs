@@ -134,7 +134,8 @@ pub enum Request {
     /// Allows the phone nothing any more.
     Remove { phone: String },
     /// What this connection's phone may do. The connection stays open for as
-    /// long as that holds.
+    /// long as that holds, and the daemon takes no terminal's input on it
+    /// without [`Ability::TypeInTerminals`].
     Connect { claim: Claim },
 }
 

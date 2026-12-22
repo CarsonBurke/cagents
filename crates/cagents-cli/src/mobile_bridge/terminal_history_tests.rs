@@ -17,7 +17,7 @@ use cagents::{
 use super::*;
 use crate::mobile_bridge::{
     Lines,
-    terminal::tests::{FakeDaemon, accept_watch, frame, next_line, proof},
+    terminal::tests::{FakeDaemon, accept_watch, claim, frame, next_line, proof},
 };
 
 /// A terminal `HEIGHT` rows tall, as the daemon shows it to one client.
@@ -121,7 +121,7 @@ impl Phone {
         let (outbox, lines) = Outbox::new();
         Self {
             session,
-            history: History::start(session, socket, proof()).unwrap(),
+            history: History::start(session, socket, proof(), claim()).unwrap(),
             outbox,
             lines,
             terminal,
@@ -132,7 +132,7 @@ impl Phone {
     /// Follows the terminal anew, as after the phone was locked.
     fn watch_again(&mut self) {
         let socket = self.dir.path().join("daemon.sock");
-        self.history = History::start(self.session, socket, proof()).unwrap();
+        self.history = History::start(self.session, socket, proof(), claim()).unwrap();
     }
 
     fn terminal(&self) -> MutexGuard<'_, Terminal> {

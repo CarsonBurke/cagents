@@ -8,13 +8,17 @@ use crate::mobile_bridge::{Lines, Outgoing, write_lines};
 use cagents::{
     agent::ActivityState,
     agent_execution::{Lineage, Operation, Reply, directory},
+    mobile::access::{self, Allowed},
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
     terminal::{
         CellSnapshot, CellStyle, CellText, RowSnapshot,
         ipc::{
-            ClientEnvelope, ClientRequest, FrameError, PROTOCOL_VERSION, ServerEnvelope,
-            ServerMessage, ServerResponse, TerminalDescriptor, TerminalSnapshot,
-            TerminalVisibility, WireTerminalEvent, read_frame, write_frame,
+            ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES,
+            PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor,
+            TerminalSnapshot, TerminalVisibility, WireTerminalEvent,
+            capabilities::Capabilities,
+            named::{Frame, NamedEnvelope, Operation as _},
+            read_frame, write_frame,
         },
     },
 };
@@ -162,6 +166,11 @@ impl FakeDaemon {
     }
 }
 
+/// The phone these tests serve.
+pub(in crate::mobile_bridge) fn claim() -> Claim {
+    Claim::Phone("SHA256:phone".into())
+}
+
 pub(in crate::mobile_bridge) fn proof() -> HostSessionProof {
     HostSessionProof {
         host_session_id: HostSessionId::new("session"),
@@ -245,7 +254,7 @@ fn unwatch_cancels_a_stalled_terminal_directory_lookup() {
     let listener = cagents::descriptor::bind(&socket).unwrap();
     let proof = proof();
     let (outbox, lines) = Outbox::new();
-    let watch = Watch::start(1, TerminalId::new(), socket, proof.clone(), outbox).unwrap();
+    let watch = Watch::start(1, TerminalId::new(), socket, proof.clone(), claim(), outbox).unwrap();
     let (mut lookup, _) = accept_directory_lookup(&listener, &proof);
     lookup
         .stream
@@ -299,7 +308,8 @@ fn the_phone_acknowledges_at_most_ten_frames_a_second_and_never_strands_the_last
 }
 
 /// Accepts the watch itself, whose terminal runs Claude Code doing `state`,
-/// up to its first snapshot.
+/// up to its first snapshot. It says which phone it is for before it asks for
+/// the terminal.
 pub(in crate::mobile_bridge) fn accept_watch(
     listener: &UnixListener,
     proof: HostSessionProof,
@@ -325,13 +335,45 @@ pub(in crate::mobile_bridge) fn accept_watch(
     terminal.attached = true;
     terminal.event_sequence = 2;
     terminal.agent_activity = Some(cagents::agent::Activity::new(Provider::Claude, state));
-    daemon.reply(
-        connect.request_id,
-        ServerResponse::Connected {
-            proof: daemon.proof.clone(),
-            resumed: vec![terminal],
+    let welcome = ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(connect.request_id),
+        proof: daemon.proof.clone(),
+        message: ServerMessage::Response {
+            response: ServerResponse::Connected {
+                proof: daemon.proof.clone(),
+                resumed: Vec::new(),
+            },
         },
+    };
+    let offer = Capabilities::only(access::Request::CAPABILITY);
+    write_frame(&mut daemon.stream, &offer.with_frame(welcome)).unwrap();
+    let Frame::Named(asked) = FrameCodec::new(MAX_FRAME_BYTES)
+        .read_decoding(&mut daemon.stream, Frame::<ClientEnvelope>::decode)
+        .unwrap()
+        .expect("the phone's claim")
+    else {
+        panic!("the terminal was asked for before the phone was named");
+    };
+    assert_eq!(
+        asked.decode_payload::<access::Request>().unwrap(),
+        access::Request::Connect { claim: claim() }
     );
+    let allowed = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        asked.request_id,
+        daemon.proof.clone(),
+        access::Request::CAPABILITY,
+        access::Reply::Connected(Allowed::asked()),
+    )
+    .unwrap();
+    write_frame(&mut daemon.stream, &allowed.wire()).unwrap();
+    let attach = daemon.receive();
+    assert!(matches!(
+        attach.request,
+        ClientRequest::Attach { terminal_id, .. } if terminal_id == session
+    ));
+    daemon.reply(attach.request_id, ServerResponse::Attached { terminal });
     let visible = daemon.receive();
     assert!(matches!(
         visible.request,
@@ -509,7 +551,7 @@ fn types_into_the_watched_terminal_and_answers_only_the_question_it_shows() {
     let session = TerminalId::new();
     let proof = proof();
     let (outbox, lines) = Outbox::new();
-    let watch = Watch::start(1, session, socket, proof.clone(), outbox).unwrap();
+    let watch = Watch::start(1, session, socket, proof.clone(), claim(), outbox).unwrap();
     let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
     lookup.reply(request, listed_terminal(session));
     let mut daemon = accept_watch(&listener, proof, session, ActivityState::Approval);
@@ -630,7 +672,7 @@ fn typing_before_the_first_screen_goes_nowhere() {
     let listener = cagents::descriptor::bind(&socket).unwrap();
     let proof = proof();
     let (outbox, lines) = Outbox::new();
-    let watch = Watch::start(1, TerminalId::new(), socket, proof.clone(), outbox).unwrap();
+    let watch = Watch::start(1, TerminalId::new(), socket, proof.clone(), claim(), outbox).unwrap();
     let (_lookup, _) = accept_directory_lookup(&listener, &proof);
     watch.input(2, Input::paste("too soon".into(), true).unwrap());
     drop(watch);
@@ -653,7 +695,7 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
     let session = TerminalId::new();
     let proof = proof();
     let (outbox, lines) = Outbox::new();
-    let _watch = Watch::start(1, session, socket, proof.clone(), outbox).unwrap();
+    let _watch = Watch::start(1, session, socket, proof.clone(), claim(), outbox).unwrap();
     let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
     lookup.reply(request, listed_terminal(session));
     assert!(

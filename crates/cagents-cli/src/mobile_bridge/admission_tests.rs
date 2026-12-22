@@ -202,7 +202,10 @@ fn a_daemon_that_keeps_no_record_serves_a_line_as_it_did_but_never_a_named_phone
     let api::ServerLine::Welcome(welcome) = phone.told() else {
         panic!("expected a welcome");
     };
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::TerminalInput]
+    );
     assert_eq!(phone.hangs_up(), Ok(()));
 
     let phone = Phone::connects(named());
