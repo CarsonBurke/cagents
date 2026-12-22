@@ -761,7 +761,7 @@ because the workflow only admits commits in main's history.
 1. Once a `main` tip passes every check and test lane on fw16, the sentinel
    automatically dispatches `gh workflow run release.yml --ref main -f verify_macos=true`
    so GitHub Actions qualifies Linux and Apple Silicon ahead of time and keeps
-   the bundles for seven days. A newer `main` dispatch cancels any superseded
+   the bundles for three days. A newer `main` dispatch cancels any superseded
    in-progress `main` qualification run (tag pushes are never cancelled). You
    can also dispatch it by hand while fw16 tests a candidate.
 
