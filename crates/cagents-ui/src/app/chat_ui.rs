@@ -328,6 +328,10 @@ pub struct RowTarget {
     id: String,
     item: Weak<chat::Item>,
     child: Option<String>,
+    /// Whether no other row, nor another part of the transcript, has this ID,
+    /// so that it can name the row's control. What the row is doesn't turn on
+    /// it.
+    unique: bool,
     #[cfg(test)]
     test_by_id: bool,
 }
@@ -369,6 +373,7 @@ impl From<String> for RowTarget {
             id,
             item: Weak::new(),
             child: None,
+            unique: true,
             test_by_id: true,
         }
     }

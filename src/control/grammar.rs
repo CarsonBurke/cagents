@@ -37,7 +37,7 @@ pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
 pub use transcript::TranscriptArgs;
-pub use work::{WorkCommand, WorkListArgs, WorkSetupCommand};
+pub use work::{WorkCommand, WorkCommentsCommand, WorkListArgs, WorkSetupCommand};
 
 use crate::model::{ChannelId, TerminalId};
 
@@ -365,7 +365,7 @@ pub enum TopCommand {
     Reply(ReplyArgs),
     /// Read the messages left for this session.
     Inbox(InboxArgs),
-    /// List, pin or remove this project's worktrees and branches in progress.
+    /// List, pin, comment on or remove this project's worktrees and branches in progress.
     #[command(
         after_help = "Alone, `cagents work` lists them, newest activity first, and takes the list options above."
     )]

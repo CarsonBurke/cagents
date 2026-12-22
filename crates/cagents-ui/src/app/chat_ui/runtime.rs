@@ -3396,6 +3396,7 @@ impl Runtime {
             id: item.id.clone(),
             item: owner.unwrap_or_default(),
             child: self.selected_subagent.clone(),
+            unique: !requires_row_identity(&self.colliding_row_ids, &item.id),
             #[cfg(test)]
             test_by_id: false,
         }
