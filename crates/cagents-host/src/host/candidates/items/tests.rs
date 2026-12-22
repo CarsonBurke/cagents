@@ -476,6 +476,20 @@ fn a_damaged_comment_leaves_the_others_and_what_it_says() {
         .unwrap();
     assert_eq!(desk.comments(&item), ["Two"]);
     assert_eq!(desk.commented()[0].1, ["Two"]);
+
+    // Nor can one be asked for what comes after an item it doesn't name.
+    for damage in ["pull_request='x'", "pull_request='a#b'", "project='repo'"] {
+        let left = desk.comment(&desk.branch("zone"), "Three");
+        desk.candidates()
+            .store()
+            .connection()
+            .execute(
+                &format!("UPDATE item_comments SET {damage} WHERE id=?1"),
+                [left.to_string()],
+            )
+            .unwrap();
+        assert_eq!(desk.commented(), [(item.clone(), vec!["Two".to_owned()])]);
+    }
 }
 
 #[test]

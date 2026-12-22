@@ -37,15 +37,14 @@ pub(super) fn execute(
             let Response::Board(board) = daemon.send(request, BOARD_TIMEOUT)? else {
                 return Err(AppError::new("work", "Unexpected Work board response"));
             };
-            let card = named(&board.items, &item_argument(item))?;
-            let label = super::super::format::plain(&card.label());
+            let (item, head, label) = subject(&board.items, &item_argument(item))?;
             let id = Uuid::new_v4();
             let request = ItemRequest::Comment {
-                item: ItemRef::of(card),
+                item,
                 id,
                 text,
                 place: None,
-                head: card.head.as_ref().map(|head| head.oid.clone()),
+                head,
             };
             (
                 "work.comments.add",
@@ -159,22 +158,54 @@ fn by_pull_request(records: Vec<ItemRecord>) -> Vec<ItemRecord> {
     joined
 }
 
+/// What a comment on `name` is about, the commit that is at, and what to call
+/// it. A pull request's number or address means that one itself, even once its
+/// branch went on to other work.
+fn subject(items: &[Item], name: &str) -> Result<(ItemRef, Option<String>, String), AppError> {
+    let card = named(items, name)?;
+    let its_pull_request = card
+        .pull_request
+        .as_ref()
+        .filter(|pull_request| names_pull_request(name, pull_request));
+    Ok(match its_pull_request {
+        Some(pull_request) => (
+            ItemRef {
+                project: PathBuf::new(),
+                key: card.key.clone(),
+                pull_request: Some(pull_request.url.clone()),
+            },
+            Some(pull_request.head_oid.clone()),
+            pull_request.url.clone(),
+        ),
+        None => (
+            ItemRef::of(card),
+            card.head.as_ref().map(|head| head.oid.clone()),
+            super::super::format::plain(&card.label()),
+        ),
+    })
+}
+
+fn names_pull_request(name: &str, pull_request: &cagents::work::PullRequest) -> bool {
+    let number = name.strip_prefix('#').unwrap_or(name).parse().ok();
+    number == Some(pull_request.number)
+        || pull_request
+            .url
+            .eq_ignore_ascii_case(name.trim_end_matches('/'))
+}
+
 /// The one card `name` stands for: by its branch, its worktree's path, or its
 /// pull request's number or address.
 fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppError> {
-    let number = name.strip_prefix('#').unwrap_or(name).parse::<u64>().ok();
     let is_named = |item: &&Item| {
         let its_branch = item.branch.as_deref() == Some(name);
         let its_path = item
             .worktree
             .as_ref()
             .is_some_and(|worktree| worktree.path == Path::new(name));
-        let its_pull_request = item.pull_request.as_ref().is_some_and(|pull_request| {
-            number == Some(pull_request.number)
-                || pull_request
-                    .url
-                    .eq_ignore_ascii_case(name.trim_end_matches('/'))
-        });
+        let its_pull_request = item
+            .pull_request
+            .as_ref()
+            .is_some_and(|pull_request| names_pull_request(name, pull_request));
         its_branch || its_path || its_pull_request
     };
     let mut found = items.iter().filter(is_named);
@@ -402,6 +433,13 @@ mod tests {
             assert_eq!(named(&items, name).unwrap().key, card.key, "{name}");
         }
         assert!(named(&items, "43").is_err());
+        for (name, project) in [
+            ("42", ""),
+            ("fix/main-12-login", card.project.to_str().unwrap()),
+        ] {
+            let (item, ..) = subject(&items, name).unwrap();
+            assert_eq!(item.project, Path::new(project), "{name}");
+        }
         assert!(named(&[card.clone(), card], "42").is_err());
     }
 }

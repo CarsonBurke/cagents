@@ -144,7 +144,7 @@ impl Snapshot {
     }
 
     /// The pull requests opened from `branch` of one of the project's remotes.
-    pub fn from_branch<'a>(&'a self, branch: &'a str) -> impl Iterator<Item = &'a PullRequest> {
+    pub fn from_branch<'a>(&'a self, branch: &str) -> impl Iterator<Item = &'a PullRequest> {
         self.pull_requests
             .iter()
             .chain(self.others.get(branch))

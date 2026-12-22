@@ -1612,6 +1612,7 @@ fn candidates_changed_pushes_on_store_mutations_and_refresh_observations_not_noo
         id: Uuid::new_v4(),
         text: "Why?".into(),
         place: None,
+        head: None,
     };
     let keep = || handle.process_items(&host, Authority::default(), comment.clone());
     let kept = keep().unwrap();
