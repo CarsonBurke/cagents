@@ -318,7 +318,7 @@ fn an_agent_accepted_just_before_the_daemon_stopped_is_not_started_again() {
     }
     let (start, list) = handle.store().part_request(parts[1].id).unwrap();
     let submit = submission(&start, &parts[1].opening, &list, run_key(run, parts[1].id));
-    let accepted = agent_execution::submit(&host, &Authority::default(), &submit).unwrap();
+    let accepted = agent_execution::submit(&host, &Authority::default(), submit).unwrap();
 
     let watching = runner::start(&host).unwrap();
     let over = until_over(&handle, run);
