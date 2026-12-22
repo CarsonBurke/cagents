@@ -8539,6 +8539,39 @@ fn an_older_conversation_that_moved_off_the_default_can_move_again() {
     );
 }
 
+/// A clone of a chat whose account ran out starts where a new chat would.
+/// One whose account somebody chose keeps it.
+#[test]
+fn a_clone_leaves_an_account_that_is_out_unless_it_was_chosen() {
+    use account::routing::Hold;
+
+    for (hold, moves) in [(Hold::Preferred, true), (Hold::Pinned, false)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (source, target) = limited_automatic_chat(&mut app, "");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        hold.record(&mut runtime.session.launch.recipe);
+        let session = runtime.session.clone();
+        app.replace_chat_conversation(source, session);
+        assert_eq!(app.workspace.focused(), Some(source));
+
+        drop(app.clone_focused_pane());
+        let clone = app.workspace.focused().unwrap();
+        assert_ne!(clone, source);
+        let runtime = chat_runtime(&app, clone);
+        assert!(runtime.is_draft());
+        let launch = &runtime.session.launch;
+        let account = app.chat_account(launch.provider, &launch.recipe).unwrap();
+        let system = Account::system(Provider::Codex).id();
+        assert_eq!(account != system, moves, "{hold:?}");
+        assert_eq!(Hold::recorded(&launch.recipe), Some(hold));
+        assert_eq!(
+            app.card_state(clone).unwrap().kind,
+            CardKind::Chat(runtime.session.clone()),
+            "the saved pane starts there too"
+        );
+    }
+}
+
 /// With no other account to go to, a message goes to the provider, whose own
 /// answer says what is wrong.
 #[test]

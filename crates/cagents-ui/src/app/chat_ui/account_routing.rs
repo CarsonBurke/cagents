@@ -705,6 +705,48 @@ impl Cagents {
         Ok(self.load_draft_details(target))
     }
 
+    /// Puts `clone`, a new draft with the launch of the chat in `source`, on
+    /// the account a new chat would start on, where `source`'s is out and
+    /// nobody chose it.
+    pub(in crate::app) fn start_clone_where_there_is_room(
+        &mut self,
+        source: CardId,
+        clone: CardId,
+    ) -> Task<Message> {
+        // Its provider can say so before the account's usage does.
+        let reported = matches!(self.cards.get(&source),
+            Some(CardRuntime::Chat(runtime)) if runtime.reported_account_limit());
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&clone) else {
+            return Task::none();
+        };
+        if !runtime.is_draft() || self.chat_holds_account(runtime) {
+            return Task::none();
+        }
+        let (target, launch) = (runtime.target, &runtime.session.launch);
+        let Some(current) = self
+            .chat_account(launch.provider, &launch.recipe)
+            .and_then(|id| self.known_account(&id))
+            .filter(|current| reported || self.account_out(&current.id(), None, None).is_some())
+        else {
+            return Task::none();
+        };
+        let new =
+            self.default_account_for_directory(launch.provider, &launch.recipe.working_directory);
+        let Some(account) = Some(new)
+            .filter(|new| new.id() != current.id() && self.routing_account_available(new))
+            .or_else(|| self.available_routing_account(&current))
+        else {
+            return Task::none();
+        };
+        // A draft that can't be bound there stays as it was cloned, and its
+        // first message looks for an account again.
+        self.select_chat_draft_account(target, &account, true)
+            .unwrap_or_else(|(reason, _)| {
+                tracing::debug!(?reason, "a cloned chat keeps its source's account");
+                Task::none()
+            })
+    }
+
     pub(super) fn prepare_chat_draft_account(
         runtime: &Runtime,
         account: &Account,
