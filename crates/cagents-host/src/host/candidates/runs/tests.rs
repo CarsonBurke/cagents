@@ -15,6 +15,7 @@ fn item(branch: &str) -> ItemRef {
         project: "/app/.git".into(),
         key: ItemKey::Branch(branch.into()),
         pull_request: None,
+        worktree: None,
     }
 }
 
@@ -446,16 +447,16 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
     let handle = Handle::at(&directory.path().join("candidates.sqlite3")).unwrap();
     let fix = item("fix");
     let subject = items::subject(&fix).unwrap();
-    let merged = Default::default();
     let comment = Comment {
         id: Uuid::new_v4(),
         at_unix_ms: 1,
         text: "Rename the flag".into(),
         place: None,
         given: None,
+        earlier_pull_request: None,
     };
     let mut store = handle.store();
-    store.keep_comment(&subject, &merged, &comment).unwrap();
+    store.keep_comment(&subject, &comment).unwrap();
     let start = request("/check", &[fix.clone()]);
     let opening = Opening {
         repository: "/app/.git".into(),
@@ -475,7 +476,7 @@ fn a_comment_waits_again_when_nobody_got_its_item() {
     };
     assert!(repeated(&store, &other).is_err());
     let given = |store: &Store| {
-        let record = store.item_record(&subject, &merged).unwrap();
+        let record = store.item_record(&subject).unwrap();
         record.comments[0].given.map(|given| given.run)
     };
     assert_eq!(given(&store), Some(start.id));

@@ -84,15 +84,22 @@ fn add_comment(lines: &mut Vec<String>, comment: &Comment, head: Option<&str>) {
     };
     let mut text = comment.text.trim().lines();
     let first = text.next().unwrap_or_default();
-    match (place.and_then(|place| place_name(place, head)), quote) {
-        (Some(place), Some(quote)) => {
-            lines.push(format!("  - {place}"));
+    let earlier = comment.earlier_pull_request.as_ref();
+    let about: Vec<_> = place
+        .and_then(|place| place_name(place, head))
+        .into_iter()
+        .chain(earlier.map(|earlier| format!("on {earlier}")))
+        .collect();
+    let about = (!about.is_empty()).then(|| about.join(", "));
+    match (about, quote) {
+        (Some(about), Some(quote)) => {
+            lines.push(format!("  - {about}"));
             lines.extend(quote.lines().map(|line| indented(&format!("> {line}"))));
             // Without it, Markdown takes the comment for more of the quote.
             lines.push(String::new());
             lines.push(indented(first));
         }
-        (Some(place), None) => lines.push(format!("  - {place}: {first}")),
+        (Some(about), None) => lines.push(format!("  - {about}: {first}")),
         (None, _) => lines.push(format!("  - {first}")),
     }
     lines.extend(text.map(indented));
@@ -155,6 +162,7 @@ mod tests {
             project: "/me/app/.git".into(),
             key,
             pull_request: pull_request.map(Into::into),
+            worktree: None,
         }
     }
 
@@ -169,6 +177,7 @@ mod tests {
             text: text.into(),
             place,
             given: None,
+            earlier_pull_request: None,
         }
     }
 
@@ -301,6 +310,22 @@ mod tests {
                 format!("- Branch fix\n  - {expected}Why?\n    It was fine.")
             );
         }
+
+        let earlier = |place| Comment {
+            earlier_pull_request: Some("https://github.com/me/app/pull/6".into()),
+            ..comment("Why?", place)
+        };
+        let list = list(&[Entry {
+            item: &branch("fix"),
+            folder: None,
+            head: Some(&head),
+            comments: &[earlier(None), earlier(place(None, None))],
+        }]);
+        let expected = "\
+- Branch fix
+  - on https://github.com/me/app/pull/6: Why?
+  - src/quota.rs, on https://github.com/me/app/pull/6: Why?";
+        assert_eq!(list, expected);
     }
 
     #[test]

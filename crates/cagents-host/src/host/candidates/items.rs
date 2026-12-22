@@ -1,10 +1,5 @@
 //! Requests about items of the Work board; see [`crate::candidates::items`].
 
-use std::{
-    collections::{BTreeSet, HashSet},
-    path::Path,
-};
-
 use crate::{
     agent_execution::Authority,
     candidates::{
@@ -40,7 +35,7 @@ impl Handle {
     ) -> Result<Vec<ItemRecord>, ProtocolError> {
         let _notify = self.notify_guard(host);
         match request {
-            ItemRequest::Read { items } => self.read_items(host, &items).map_err(invalid),
+            ItemRequest::Read { items } => self.read_items(&items).map_err(invalid),
             ItemRequest::Comment {
                 item,
                 id,
@@ -48,50 +43,62 @@ impl Handle {
                 place,
             } => {
                 let comment = new_comment(id, text, place).map_err(invalid)?;
-                self.change_item(host, &authority, &item, |store, item, merged| {
-                    store.keep_comment(item, merged, &comment)
+                self.change_item(host, &authority, &item, |store, item| {
+                    store.keep_comment(item, &comment)
                 })
             }
-            ItemRequest::Reword { item, id, text } => {
+            ItemRequest::Reword {
+                item,
+                id,
+                was,
+                text,
+            } => {
                 validate_text(&text, true).map_err(invalid)?;
-                self.change_item(host, &authority, &item, |store, item, merged| {
-                    store.reword_comment(item, merged, id, &text)
+                self.change_item(host, &authority, &item, |store, item| {
+                    store.reword_comment(item, id, &was, &text)
                 })
             }
             ItemRequest::Remove { item, id } => {
-                self.change_item(host, &authority, &item, |store, item, merged| {
-                    store.remove_comment(item, merged, id)
+                self.change_item(host, &authority, &item, |store, item| {
+                    store.remove_comment(item, id, now_ms())
                 })
             }
-            ItemRequest::Seen { item, head } => {
+            ItemRequest::Seen {
+                item,
+                head,
+                at_unix_ms,
+            } => {
                 check_commit(head.as_deref()).map_err(invalid)?;
+                let now = now_ms();
                 let look = Look {
-                    at_unix_ms: now_ms(),
+                    at_unix_ms: at_unix_ms.map_or(now, |at| at.min(now)),
                     head,
                 };
-                self.change_item(host, &authority, &item, |store, item, merged| {
-                    store.keep_look(item, merged, &look)
+                self.change_item(host, &authority, &item, |store, item| {
+                    store.keep_look(item, &look)
                 })
             }
         }
     }
 
-    fn read_items(&self, host: &SharedHost, items: &[ItemRef]) -> Result<Vec<ItemRecord>, String> {
+    fn read_items(&self, items: &[ItemRef]) -> Result<Vec<ItemRecord>, String> {
         if items.len() > usize::from(MAX_LIMIT) {
             return Err(format!("Read at most {MAX_LIMIT} candidates at once"));
         }
         let subjects = items.iter().map(subject).collect::<Result<Vec<_>, _>>()?;
-        let merged = merged(host, items);
         let store = self.store();
-        let records = subjects
+        let mut size = 0;
+        subjects
             .iter()
-            .map(|item| store.item_record(item, &merged))
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(store);
-        if encode(&records)?.len() > MAX_REPLY_BYTES {
-            return Err("Read fewer candidates at once".into());
-        }
-        Ok(records)
+            .map(|item| {
+                let record = store.item_record(item)?;
+                size += encode(&record)?.len();
+                if size > MAX_REPLY_BYTES {
+                    return Err("Read fewer candidates at once".into());
+                }
+                Ok(record)
+            })
+            .collect()
     }
 
     /// Makes a change that is only the person's to make.
@@ -100,16 +107,11 @@ impl Handle {
         host: &SharedHost,
         authority: &Authority,
         item: &ItemRef,
-        change: impl FnOnce(
-            &mut super::store::Store,
-            &Subject,
-            &HashSet<String>,
-        ) -> Result<ItemRecord, String>,
+        change: impl FnOnce(&mut super::store::Store, &Subject) -> Result<ItemRecord, String>,
     ) -> Result<Vec<ItemRecord>, ProtocolError> {
         let subject = subject(item).map_err(invalid)?;
-        let merged = merged(host, std::slice::from_ref(item));
         let _admitted = admit_person(host, authority)?;
-        let record = change(&mut self.store(), &subject, &merged).map_err(invalid)?;
+        let record = change(&mut self.store(), &subject).map_err(invalid)?;
         Ok(vec![record])
     }
 }
@@ -144,8 +146,20 @@ pub(super) fn subject(item: &ItemRef) -> Result<Subject, String> {
     } else {
         return Err("Name the candidate's project or its pull request".into());
     };
+    let before_its_branch = match (&item.key, &item.worktree) {
+        (ItemKey::Branch(_), Some(worktree)) => {
+            let key = ItemKey::Worktree(worktree.clone());
+            let stored = key.storage_key();
+            // Nothing can have been kept under a name that is refused above.
+            (stored.len() <= MAX_NAME_BYTES
+                && ItemKey::from_storage_key(&stored).as_ref() == Some(&key))
+            .then_some(stored)
+        }
+        _ => None,
+    };
     Ok(Subject {
         place,
+        before_its_branch,
         pull_request,
     })
 }
@@ -172,6 +186,7 @@ fn new_comment(id: uuid::Uuid, text: String, place: Option<Place>) -> Result<Com
         text,
         place: place.map(check_place).transpose()?,
         given: None,
+        earlier_pull_request: None,
     })
 }
 

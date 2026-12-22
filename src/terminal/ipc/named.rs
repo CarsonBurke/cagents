@@ -1746,6 +1746,7 @@ mod tests {
                     project: "/repo/.git".into(),
                     key: ItemKey::Branch("fix/quota".into()),
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
+                    worktree: Some("/worktrees/quota".into()),
                 },
                 id,
                 text: text.into(),
@@ -1764,6 +1765,7 @@ mod tests {
                     text: text.into(),
                     place: Some(place),
                     given: None,
+                    earlier_pull_request: None,
                 },
                 Comment {
                     id: uuid::Uuid::from_u128(2),
@@ -1778,6 +1780,7 @@ mod tests {
                         }),
                     }),
                     given: None,
+                    earlier_pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                 },
             ],
         }]);
@@ -1804,6 +1807,7 @@ mod tests {
             project: "/repo/.git".into(),
             key: ItemKey::Branch("fix/quota".into()),
             pull_request: Some("https://github.com/owner/repo/pull/7".into()),
+            worktree: Some("/worktrees/quota".into()),
         };
         let prompt = "/steward-pr until it can merge";
         let request = CandidateRun {

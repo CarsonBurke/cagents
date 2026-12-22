@@ -97,7 +97,6 @@ impl Handle {
             .and_then(|work| work.board_of(host, &projects.collect()))
             .map_err(fault)?;
         let mut found = Shown::of(&board).find_all(&start.items);
-        let merged = items::merged(host, &start.items);
 
         let _admitted = admit_person(host, authority)?;
         keep_attachments(&start.attachments).map_err(invalid)?;
@@ -108,7 +107,7 @@ impl Handle {
         }
         for found in found.iter_mut().flatten() {
             let subject = items::subject(&found.item).map_err(invalid)?;
-            let record = store.item_record(&subject, &merged).map_err(fault)?;
+            let record = store.item_record(&subject).map_err(fault)?;
             found.comments = record.comments;
             found.comments.retain(|comment| comment.given.is_none());
         }
@@ -303,14 +302,14 @@ impl<'a> Shown<'a> {
                 .or_else(|| self.pull_requests.get(&(path, name)).copied())
                 // The board can be about to hear of it.
                 .or_else(|| here.filter(|item| item.pull_request.is_none()));
-            let key = shown.map_or(&asked.key, |item| &item.key).clone();
-            (
-                shown,
-                ItemRef {
-                    key,
-                    ..asked.clone()
+            let item = shown.map_or_else(
+                || asked.clone(),
+                |item| ItemRef {
+                    pull_request: asked.pull_request.clone(),
+                    ..ItemRef::of(item)
                 },
-            )
+            );
+            (shown, item)
         } else {
             (here, here.map_or_else(|| asked.clone(), ItemRef::of))
         };

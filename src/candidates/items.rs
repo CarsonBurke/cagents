@@ -25,6 +25,10 @@ pub struct ItemRef {
     /// branch is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
+    /// Where the item's branch is checked out. What the person did there
+    /// while it was on no branch is found by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
 }
 
 impl ItemRef {
@@ -46,6 +50,10 @@ impl ItemRef {
                     pull_request.state != PullRequestState::Merged || has_all(pull_request)
                 })
                 .map(|pull_request| pull_request.url.clone()),
+            worktree: match &item.key {
+                ItemKey::Branch(_) => item.worktree.as_ref().map(|it| it.path.clone()),
+                ItemKey::Worktree(_) => None,
+            },
         }
     }
 }
@@ -56,10 +64,13 @@ impl ItemRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemRequest {
-    /// At most [`super::MAX_LIMIT`] items.
+    /// At most [`super::MAX_LIMIT`] items. Refused when their records don't
+    /// fit in one reply, which takes thousands of comments; a single item's
+    /// always do.
     Read { items: Vec<ItemRef> },
     /// Keeps a comment. A repeated `id` with the same comment changes
-    /// nothing, so a request whose answer was lost can be sent again.
+    /// nothing, not even once it was reworded or removed, so a request whose
+    /// answer was lost can be sent again.
     Comment {
         item: ItemRef,
         id: Uuid,
@@ -67,20 +78,27 @@ pub enum ItemRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         place: Option<Place>,
     },
-    /// Changes what a comment says, until an agent is given it.
+    /// Changes what a comment says from `was` to `text`. Refused when it says
+    /// neither, as it was changed elsewhere, and once an agent was given it.
     Reword {
         item: ItemRef,
         id: Uuid,
+        was: String,
         text: String,
     },
     /// Takes a comment back. One that is already gone stays gone.
     Remove { item: ItemRef, id: Uuid },
-    /// The person has seen the item.
+    /// The person has seen the item. Changes nothing when they looked at it
+    /// later than this.
     Seen {
         item: ItemRef,
         /// The full ID of the commit they were shown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head: Option<String>,
+        /// When they did, for a request that could not be sent at once. The
+        /// daemon takes the time it arrives when this is absent or later.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_unix_ms: Option<u64>,
     },
 }
 
@@ -112,6 +130,10 @@ pub struct Comment {
     /// Absent while it waits for a run to take it to an agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<Given>,
+    /// The address of the pull request the item's work was in when this was
+    /// left, if it is in another or in none now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_pull_request: Option<String>,
 }
 
 /// The run that took a comment to an agent; see [`super::runs`].
@@ -230,6 +252,7 @@ mod tests {
             project: "/app/.git".into(),
             key,
             pull_request: None,
+            worktree: None,
         };
         let branch = || named(ItemKey::Branch("fix".into()));
         let branch_json = serde_json::json!({"project": "/app/.git", "key": {"branch": "fix"}});
@@ -243,6 +266,7 @@ mod tests {
                             project: PathBuf::new(),
                             key: ItemKey::Branch("fix".into()),
                             pull_request: Some("https://github.com/me/app/pull/7".into()),
+                            worktree: Some("/app/tree".into()),
                         },
                     ],
                 },
@@ -251,7 +275,8 @@ mod tests {
                     {
                         "project": "",
                         "key": {"branch": "fix"},
-                        "pull_request": "https://github.com/me/app/pull/7"
+                        "pull_request": "https://github.com/me/app/pull/7",
+                        "worktree": "/app/tree"
                     },
                 ]}}),
             ),
@@ -312,10 +337,11 @@ mod tests {
                 ItemRequest::Reword {
                     item: branch(),
                     id,
+                    was: "Why?".into(),
                     text: "Why now?".into(),
                 },
                 serde_json::json!({"reword": {
-                    "item": branch_json, "id": id_json, "text": "Why now?"
+                    "item": branch_json, "id": id_json, "was": "Why?", "text": "Why now?"
                 }}),
             ),
             (
@@ -326,8 +352,11 @@ mod tests {
                 ItemRequest::Seen {
                     item: branch(),
                     head: Some("abc".into()),
+                    at_unix_ms: Some(5),
                 },
-                serde_json::json!({"seen": {"item": branch_json, "head": "abc"}}),
+                serde_json::json!({"seen": {
+                    "item": branch_json, "head": "abc", "at_unix_ms": 5
+                }}),
             ),
         ] {
             assert_eq!(serde_json::to_value(&request).unwrap(), json);
@@ -342,6 +371,7 @@ mod tests {
                 "at_unix_ms": 5,
                 "text": "Why?",
                 "place": {"kind": "added_later", "any": [1]},
+                "earlier_pull_request": "https://github.com/me/app/pull/6",
                 "added_later": 1
             }],
             "added_later": {}
@@ -356,6 +386,7 @@ mod tests {
                     text: "Why?".into(),
                     place: Some(Place::Other),
                     given: None,
+                    earlier_pull_request: Some("https://github.com/me/app/pull/6".into()),
                 }],
             }
         );
