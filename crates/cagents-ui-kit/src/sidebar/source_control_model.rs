@@ -87,7 +87,9 @@ pub enum TreeGitStatus {
     Untracked,
     /// A staged or unstaged change. A folder's any such change.
     Modified,
+    TypeChanged,
     Renamed,
+    Copied,
     Added,
     Deleted,
     Conflicted,
@@ -98,8 +100,10 @@ impl TreeGitStatus {
         match (entry.area, entry.kind) {
             (ChangeArea::Conflict, _) | (_, ChangeKind::Unmerged) => Self::Conflicted,
             (ChangeArea::Untracked, _) => Self::Untracked,
-            (_, ChangeKind::Added | ChangeKind::Copied) => Self::Added,
+            (_, ChangeKind::Added) => Self::Added,
+            (_, ChangeKind::Copied) => Self::Copied,
             (_, ChangeKind::Renamed) => Self::Renamed,
+            (_, ChangeKind::TypeChanged) => Self::TypeChanged,
             (_, ChangeKind::Deleted) => Self::Deleted,
             _ => Self::Modified,
         }
@@ -116,7 +120,7 @@ impl TreeGitStatus {
     pub(super) fn tone(self) -> BadgeTone {
         match self {
             Self::Untracked | Self::Added => BadgeTone::Success,
-            Self::Modified | Self::Renamed => BadgeTone::Neutral,
+            Self::Modified | Self::TypeChanged | Self::Renamed | Self::Copied => BadgeTone::Neutral,
             Self::Deleted | Self::Conflicted => BadgeTone::Danger,
         }
     }
@@ -125,7 +129,9 @@ impl TreeGitStatus {
         match (self, directory) {
             (Self::Untracked, false) => "Untracked",
             (Self::Modified, false) => "Modified",
+            (Self::TypeChanged, false) => "Type changed",
             (Self::Renamed, false) => "Renamed",
+            (Self::Copied, false) => "Copied",
             (Self::Added, false) => "Added",
             (Self::Deleted, false) => "Deleted",
             (Self::Conflicted, false) => "Conflicted",
@@ -823,7 +829,15 @@ impl<'a> TreeGitStatuses<'a> {
     fn file(&mut self, path: &'a RepoPath, status: TreeGitStatus) {
         self.files
             .entry(path.as_path())
-            .and_modify(|known| *known = status.max(*known))
+            .and_modify(|known| {
+                // Git calls a file it was told to forget both deleted and
+                // untracked, and only the second is true of the file here.
+                *known = if status.min(*known) == TreeGitStatus::Untracked {
+                    TreeGitStatus::Untracked
+                } else {
+                    status.max(*known)
+                };
+            })
             .or_insert(status);
         self.folders_above(path, status);
     }

@@ -14173,6 +14173,72 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
 }
 
 #[test]
+fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
+    use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
+    let cases: [(&str, &[(ChangeArea, ChangeKind)], TreeGitStatus); 6] = [
+        (
+            "conflict",
+            &[
+                (Staged, ChangeKind::Added),
+                (Conflict, ChangeKind::Unmerged),
+            ],
+            TreeGitStatus::Conflicted,
+        ),
+        (
+            "copied",
+            &[(Staged, ChangeKind::Copied)],
+            TreeGitStatus::Copied,
+        ),
+        (
+            "deleted",
+            &[
+                (Staged, ChangeKind::Modified),
+                (Unstaged, ChangeKind::Deleted),
+            ],
+            TreeGitStatus::Deleted,
+        ),
+        // `git rm --cached` keeps the file.
+        (
+            "forgotten",
+            &[
+                (Staged, ChangeKind::Deleted),
+                (Untracked, ChangeKind::Untracked),
+            ],
+            TreeGitStatus::Untracked,
+        ),
+        (
+            "renamed",
+            &[
+                (Staged, ChangeKind::Renamed),
+                (Unstaged, ChangeKind::Modified),
+            ],
+            TreeGitStatus::Renamed,
+        ),
+        (
+            "typed",
+            &[(Unstaged, ChangeKind::TypeChanged)],
+            TreeGitStatus::TypeChanged,
+        ),
+    ];
+    let mut snapshot = snapshot();
+    snapshot.files.paths = cases.map(|(path, ..)| repo_path(path)).to_vec();
+    snapshot.status.entries = cases
+        .iter()
+        .flat_map(|(path, changes, _)| {
+            changes
+                .iter()
+                .map(|(area, kind)| changed(repo_path(path), *area, *kind, None))
+        })
+        .collect();
+    for _ in 0..2 {
+        let model = SourceControlModel::ready(main_key(), &snapshot);
+        let statuses: Vec<_> = model.files.iter().map(|row| row.git_status).collect();
+        assert_eq!(statuses, cases.map(|(.., status)| Some(status)));
+        snapshot.status.entries.reverse();
+    }
+}
+
+#[test]
 fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
     let mut snapshot = snapshot();
     snapshot.status.entries = vec![

@@ -1617,8 +1617,10 @@ fn files_section_parts<'a>(
     }
 }
 
-/// A Files row's Git status: the mark Changes gives the file, or for a folder
-/// a dot in the color of what it holds.
+/// A Files row's Git status: the mark and color Changes gives the file, or for
+/// a folder a dot in the color of what it holds. Changes tells an added file
+/// from an untracked one by the section it is in, which the tree lacks, so
+/// here the added one has its letter.
 fn tree_git_mark<'a>(status: TreeGitStatus, directory: bool) -> Element<'a, SidebarAction> {
     let tone = status.tone();
     let mark: Element<'a, SidebarAction> = if directory {
@@ -1645,17 +1647,21 @@ fn tree_git_mark<'a>(status: TreeGitStatus, directory: bool) -> Element<'a, Side
             .into()
     } else {
         match status {
-            TreeGitStatus::Untracked | TreeGitStatus::Added => {
-                super::chrome::toned_icon(Icon::AddedFile, tone)
-            }
+            TreeGitStatus::Untracked => super::chrome::toned_icon(Icon::AddedFile, tone),
             TreeGitStatus::Modified => semantic_caption("M", tone),
+            TreeGitStatus::TypeChanged => semantic_caption("T", tone),
             TreeGitStatus::Renamed => semantic_caption("R", tone),
+            TreeGitStatus::Copied => semantic_caption("C", tone),
+            TreeGitStatus::Added => semantic_caption("A", tone),
             TreeGitStatus::Deleted => semantic_caption("D", tone),
             TreeGitStatus::Conflicted => semantic_caption("U", tone),
         }
     };
     crate::interaction::tooltip(
-        widget::container(mark).center_x(Length::Fixed(ROW_ICON_WIDTH)),
+        // As tall as the row, so its meaning isn't hidden behind a tiny dot.
+        widget::container(mark)
+            .center_x(Length::Fixed(ROW_ICON_WIDTH))
+            .center_y(Length::Fixed(PANEL_ROW_HEIGHT)),
         crate::interaction::TipBody::Text(status.describe(directory).into()),
     )
 }
