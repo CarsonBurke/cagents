@@ -1699,9 +1699,9 @@ impl State {
         )
     }
 
-    /// A list row: its pull request's title, or its branch when it has
-    /// none, with marks for what may need the user and its agents, then the
-    /// number, branch and project that name it. Its folder and how far it
+    /// A list row: what the work is called, with marks for what may need the
+    /// user and its agents, then the number, branch and project that name
+    /// it. Its folder and how far it
     /// has gone from its base are on hover; its column is said only where
     /// its glyph and age leave it unsaid.
     fn row<'a>(&'a self, item: &'a Item) -> Element<'a, Action> {
@@ -1799,13 +1799,15 @@ impl State {
     }
 
     /// The quiet line beneath a card's title, in words: its pull request's
-    /// number and branch when the title is the pull request's, then its
-    /// project and Linear ticket. `#212 · feat/search · atlas · ENG-12`.
+    /// number, its branch when the title is not that, then its project and
+    /// Linear ticket. `#212 · feat/search · atlas · ENG-12`.
     fn names(&self, item: &Item) -> Vec<String> {
         let mut names = Vec::with_capacity(4);
         if let Some(pull_request) = &item.pull_request {
             names.push(format!("#{}", pull_request.number));
-            names.extend(item.branch.clone());
+        }
+        if item.words().is_some() {
+            names.push(name(item).to_owned());
         }
         names.extend(self.context(item));
         names
@@ -2174,9 +2176,9 @@ fn copy_branch(item: &Item) -> Option<&String> {
 }
 
 /// Whether `query`, already lowercase, appears in anything the card shows.
-/// What a query is matched against: the branch, project, worktree path,
-/// pull request number and title, and Linear ticket, one per line so no
-/// match spans two of them.
+/// What a query is matched against: the title, branch, project, worktree
+/// path, pull request number and Linear ticket, one per line so no match
+/// spans two of them.
 fn search_text(item: &Item) -> String {
     let mut fields = vec![item.project_name.clone()];
     match &item.branch {
@@ -2190,8 +2192,8 @@ fn search_text(item: &Item) -> String {
     );
     if let Some(pull_request) = &item.pull_request {
         fields.push(format!("#{}", pull_request.number));
-        fields.push(pull_request.title.clone());
     }
+    fields.extend(item.words().map(str::to_owned));
     if let Some(ticket) = &item.linear {
         fields.extend(ticket.identifier.clone());
         fields.extend(ticket.title.clone());
@@ -2330,15 +2332,18 @@ impl<'a> Leading<'a> {
     }
 }
 
-/// What a card is called: its pull request's title, else its branch, else
-/// the folder of a linked checkout whose HEAD is detached, which says more
-/// about what it is for than that it is detached; the glyph's tooltip and the
-/// card's accessible name say that. The primary checkout's folder is the
-/// project's own name, so a detached one there is said to be detached.
+/// What a card is called: what its work is, in the words its pull request,
+/// its commits or its agent have for it, else its name.
 fn title(item: &Item) -> &str {
-    if let Some(pull_request) = &item.pull_request {
-        return &pull_request.title;
-    }
+    item.words().unwrap_or_else(|| name(item))
+}
+
+/// The name of a card's work in Git: its branch, else the folder of a linked
+/// checkout whose HEAD is detached, which says more about what it is for than
+/// that it is detached; the glyph's tooltip and the card's accessible name
+/// say that. The primary checkout's folder is the project's own name, so a
+/// detached one there is said to be detached.
+fn name(item: &Item) -> &str {
     if let Some(branch) = &item.branch {
         return branch;
     }
@@ -2431,28 +2436,31 @@ fn pull_request_words_in_sentence(
     }
 }
 
-/// What a card or row is called aloud: a pull request's title and number,
-/// which lead what it draws, then its branch or folder; otherwise the
-/// branch or folder alone.
+/// What a card or row is called aloud: its title and its pull request's
+/// number, which lead what it draws, then the branch or folder the title
+/// didn't name.
 fn spoken_label(item: &Item) -> String {
-    match &item.pull_request {
-        Some(pull_request) => format!(
-            "{}, #{}, {}",
-            pull_request.title,
-            pull_request.number,
-            item.label()
-        ),
-        // A detached checkout named by its folder says so when its glyph
-        // speaks of an agent instead.
-        None if item.branch.is_none()
-            && item.worktree.is_some()
-            && !matches!(Leading::of(item), Leading::Branch)
-            && title(item) != "Detached HEAD" =>
-        {
-            format!("{}, detached HEAD", title(item))
-        }
-        None => title(item).to_owned(),
+    let mut spoken = vec![title(item).to_owned()];
+    if let Some(pull_request) = &item.pull_request {
+        spoken.push(format!("#{}", pull_request.number));
     }
+    if item.words().is_some() {
+        spoken.push(match &item.branch {
+            // Two checkouts of one branch differ in their folder alone.
+            Some(_) => item.label(),
+            None => name(item).to_owned(),
+        });
+    }
+    // A detached checkout named by its folder says so when its glyph speaks
+    // of an agent instead.
+    if item.branch.is_none()
+        && item.worktree.is_some()
+        && !matches!(Leading::of(item), Leading::Branch)
+        && name(item) != "Detached HEAD"
+    {
+        spoken.push("detached HEAD".to_owned());
+    }
+    spoken.join(", ")
 }
 
 /// What a card's leading glyph says, and the column it is in: `Draft pull

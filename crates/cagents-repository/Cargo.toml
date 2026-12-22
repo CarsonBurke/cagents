@@ -21,6 +21,7 @@ bench = false
 cagents-os = { path = "../cagents-os" }
 jiff = { workspace = true, optional = true }
 libc.workspace = true
+pulldown-cmark.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
@@ -28,4 +29,4 @@ tempfile.workspace = true
 thiserror.workspace = true
 tracing = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["serde", "v4"] }

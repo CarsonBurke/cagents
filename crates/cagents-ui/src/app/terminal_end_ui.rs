@@ -45,6 +45,8 @@ pub(super) enum RetainedOutput {
 pub(super) enum TerminalRelaunch {
     /// A managed agent's conversation lives on in the native chat view.
     OpenConversation,
+    /// Another open pane already continues the agent's conversation.
+    ShowOpen,
     /// The agent's exact conversation can be resumed in a new terminal.
     Resume,
     /// The agent's conversation picker opens in a new terminal, since the
@@ -60,7 +62,7 @@ pub(super) enum TerminalRelaunch {
 impl TerminalRelaunch {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::OpenConversation => "Open conversation",
+            Self::OpenConversation | Self::ShowOpen => "Open conversation",
             Self::Resume => "Resume session",
             Self::Choose => "Choose conversation",
             Self::Restart => "Restart",
@@ -73,6 +75,7 @@ impl TerminalRelaunch {
         let name = terminal_process_name(session);
         match self {
             Self::OpenConversation => "Continue this conversation in the chat view".into(),
+            Self::ShowOpen => "Go to the pane this conversation is open in".into(),
             Self::Resume => format!("Continue this {name} conversation in a new terminal"),
             Self::Choose => format!(
                 "Choose a {name} conversation in a new terminal: cagents couldn't confirm which one this was last in"
@@ -93,9 +96,11 @@ impl TerminalRelaunch {
             Self::NewTerminal => {
                 Message::TerminalFailure(super::terminal_failure::Action::NewTerminal(card))
             }
-            Self::OpenConversation | Self::Resume | Self::Choose | Self::Restart => {
-                Message::RetryCard(card)
-            }
+            Self::OpenConversation
+            | Self::ShowOpen
+            | Self::Resume
+            | Self::Choose
+            | Self::Restart => Message::RetryCard(card),
         }
     }
 }
@@ -445,6 +450,8 @@ impl Cagents {
     ) -> TerminalRelaunch {
         if self.completed_terminal_has_native_owner(card) {
             TerminalRelaunch::OpenConversation
+        } else if self.relaunch_already_open(card).is_some() {
+            TerminalRelaunch::ShowOpen
         } else {
             match super::terminal_relaunch_plan(session) {
                 Ok(super::Relaunch::Resume) => TerminalRelaunch::Resume,
@@ -457,22 +464,20 @@ impl Cagents {
 
     /// Whether a finished agent's action may read Open conversation while
     /// its footer shows. That depends on whether this window still holds the
-    /// agent's conversation, which can change under a footer already in view,
-    /// so the action keeps that label's room either way.
+    /// agent's conversation, or has it open in another pane, which can change
+    /// under a footer already in view, so the action keeps that label's room
+    /// either way.
     fn terminal_relaunch_may_open_conversation(
         &self,
         card: CardId,
         session: &TerminalSession,
     ) -> bool {
-        self.completed_terminal(card).is_some() && chat_ui::conversion(session).is_ok()
+        self.ended_terminal(card).is_some() && chat_ui::conversion(session).is_ok()
     }
 
     /// Relaunches an ended terminal from Enter on its final screen, unless the
     /// key followed the end too closely to have been meant for it.
     pub(super) fn relaunch_from_ended_screen(&mut self, card: CardId) -> Task<Message> {
-        if self.refuse_workspace_write() {
-            return Task::none();
-        }
         let settled = self.ended_terminal(card).is_some_and(|session| {
             terminal_end_report(session)
                 .at_unix_ms
@@ -485,6 +490,10 @@ impl Cagents {
         else {
             return Task::none();
         };
+        // Going to a pane already open writes nothing.
+        if relaunch != TerminalRelaunch::ShowOpen && self.refuse_workspace_write() {
+            return Task::none();
+        }
         match relaunch {
             TerminalRelaunch::NewTerminal => {
                 self.update_terminal_failure(super::terminal_failure::Action::NewTerminal(card))

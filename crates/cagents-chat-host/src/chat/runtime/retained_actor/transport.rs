@@ -275,6 +275,9 @@ pub struct Resident {
     /// reports none, so its requests offer nothing in one tap.
     #[serde(default)]
     pub request_readings: BTreeMap<String, chat::RequestReading>,
+    /// Always empty. The helper words each notice itself, when it records it,
+    /// and no daemon has read these; but every released daemon refuses a
+    /// reply without the field, and one can adopt a newer helper.
     pub notification_content: Vec<(crate::notifications::Kind, crate::notifications::Content)>,
     prompt_revision: u64,
     pub completed: bool,
@@ -1448,19 +1451,6 @@ impl RemoteActor {
             exited: state.completed,
             ..Snapshot::default()
         }
-    }
-    /// Bounded resident projection; never performs socket I/O or reads transcript pages.
-    #[cfg(test)]
-    pub fn notification_content(
-        &self,
-        kind: crate::notifications::Kind,
-    ) -> crate::notifications::Content {
-        self.state()
-            .notification_content
-            .iter()
-            .find(|(candidate, _)| *candidate == kind)
-            .map(|(_, content)| content.clone())
-            .unwrap_or_default()
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn conversation_title(

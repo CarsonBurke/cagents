@@ -1149,10 +1149,16 @@ def main() -> int:
         """Bounds the compiled units of a build directory that stays; see
         --units in this file's description. Returns how many went and their
         bytes, which is none when it only reports."""
-        for leftover in build.glob(f".{UNITS_ASIDE}.cagents-pruned-*") if arguments.apply and arguments.units == "remove" else ():
+        nonlocal failed
+        remove = arguments.apply and arguments.units == "remove"
+        for leftover in build.glob(f".{UNITS_ASIDE}-*.cagents-pruned-*") if remove else ():
             match = PRUNED.match(leftover.name)
             if match and not alive(int(match["pid"])):
-                shutil.rmtree(leftover, ignore_errors=True)
+                try:
+                    shutil.rmtree(leftover)
+                except OSError as error:
+                    print(f"failed to remove {leftover}: {error}", file=sys.stderr, flush=True)
+                    failed = True
         try:
             unkept = os.statvfs(build).f_flag & os.ST_NOATIME
         except OSError:
@@ -1168,28 +1174,28 @@ def main() -> int:
             if deadline_passed():
                 return 0, 0
             if not any((profile.build_directory / name).exists() for name in PROFILE_LOCKS):
-                note(f"keep the units in {profile.build_directory}: it has no build lock")
+                print(f"keep the units in {profile.build_directory}: it has no build lock", flush=True)
                 continue
             dated.append((profile.build_directory, list(dated_outputs(profile))))
         uses = [output.used for _, outputs in dated for output in outputs if output.unit is not None]
         cutoff = in_use_since(uses, arguments.unit_days * 86400)
         workspace_cutoff = in_use_since(uses, arguments.unit_workspace_hours * 3600)
         count = size = 0
-        for profile, outputs in dated:
+        for index, (profile, outputs) in enumerate(dated):
             unused = [output for output in outputs if output.unused_since(cutoff, workspace_cutoff)]
             if not unused:
                 continue
             total = sum(sum(output.sizes) for output in outputs)
             what = (f"units unused for {arguments.unit_days:g} days, or {arguments.unit_workspace_hours:g} hours "
                     "for the workspace's crates")
-            if not arguments.apply or arguments.units == "report":
+            if not remove:
                 bytes_ = sum(sum(output.sizes) for output in unused)
                 print(f"would remove {len(unused)} of {len(outputs)} {what}, in {profile} "
                       f"({bytes_ / 2**30:.1f} of {total / 2**30:.1f} GiB)", flush=True)
                 if not arguments.apply:
                     count, size = count + len(unused), size + bytes_
                 continue
-            gone, bytes_ = move_units(build, profile, unused)
+            gone, bytes_ = move_units(build / f".{UNITS_ASIDE}-{index}.cagents-pruned-{os.getpid()}", profile, unused)
             if gone:
                 print(f"removed {gone} of {len(outputs)} {what}, in {profile} "
                       f"({bytes_ / 2**30:.1f} of {total / 2**30:.1f} GiB)", flush=True)
@@ -1197,11 +1203,10 @@ def main() -> int:
             count, size = count + gone, size + bytes_
         return count, size
 
-    def move_units(build, profile, unused):
-        """Removes these outputs of a profile, in batches; stops when a build
-        holds its locks or the budget runs out."""
+    def move_units(aside, profile, unused):
+        """Removes these outputs of a profile by way of `aside`, in batches;
+        stops when a build holds its locks or the budget runs out."""
         nonlocal failed
-        aside = build / f".{UNITS_ASIDE}.cagents-pruned-{os.getpid()}"
         count = size = moved = 0
         for start in range(0, len(unused), UNIT_BATCH):
             locks = [lock for lock in (profile / name for name in PROFILE_LOCKS) if lock.exists()]
