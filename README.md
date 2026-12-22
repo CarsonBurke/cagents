@@ -23,6 +23,7 @@
 Run Claude Code, Codex and the rest side by side on every account
 you have, with your terminals and PRs.
 
+cagents is a free, open-source desktop app for coding agents on Linux and macOS.
 Each account keeps its own allowance. Claude Code, Codex, Antigravity, Muse
 and Oh My Pi share one native app, across repositories and Git worktrees.
 

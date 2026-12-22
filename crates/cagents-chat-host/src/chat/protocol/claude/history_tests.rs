@@ -499,39 +499,190 @@ fn a_reopened_conversation_restores_tasks_created_before_the_newest_page() {
 
 #[test]
 fn a_reopened_conversation_keeps_an_earlier_page_plan_when_the_newest_page_has_none() {
-    let filler_count = 110;
-    let total = 3 + filler_count;
-    let fixture = Fixture::of(total, |index| match index {
-        0 => json!({"type":"user","message":{"role":"user","content":"Track tasks"}}),
-        1 => json!({"type":"assistant","message":{"role":"assistant","content":[
-            {"type":"tool_use","id":"todo-1","name":"TodoWrite","input":{"todos":[
-                {"content":"Land the fix","status":"in_progress"}
-            ]}}
-        ]}}),
-        2 => json!({"type":"user","message":{"role":"user","content":[
-            {"type":"tool_result","tool_use_id":"todo-1","content":"Todos have been modified successfully."}
-        ]}}),
-        i if i % 2 == 1 => {
-            json!({"type":"assistant","message":{"role":"assistant","content":format!("Work {i}")}})
-        }
-        i => json!({"type":"user","message":{"role":"user","content":format!("Next {i}")}}),
-    });
-    let (_, mut adapter) = create(&fixture.launch).unwrap();
-    let initial = adapter.initialize().unwrap();
-    let plans: Vec<_> = initial
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Plan { steps } => Some(steps),
-            _ => None,
-        })
-        .collect();
+    // One long turn: the plan is written before the newest page, and the
+    // page is the same turn's work, with no prompt of the person's.
+    let opened_plans = |later: Option<(usize, Value)>| {
+        let total = 114;
+        let fixture = Fixture::of(total, |index| match index {
+            0 => json!({"type":"user","message":{"role":"user","content":"Track tasks"}}),
+            1 => json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"tool_use","id":"todo-1","name":"TodoWrite","input":{"todos":[
+                    {"content":"Land the fix","status":"in_progress"}
+                ]}}
+            ]}}),
+            2 => json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"todo-1","content":"Todos have been modified successfully."}
+            ]}}),
+            i if later.as_ref().is_some_and(|(at, _)| *at == i) => {
+                later.as_ref().unwrap().1.clone()
+            }
+            i => {
+                json!({"type":"assistant","message":{"role":"assistant","content":format!("Work {i}")}})
+            }
+        });
+        let (_, mut adapter) = create(&fixture.launch).unwrap();
+        let initial = adapter.initialize().unwrap();
+        initial
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Plan { steps } => Some(steps),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        plans,
-        [&vec![chat::PlanStep {
+        opened_plans(None),
+        [vec![chat::PlanStep {
             text: "Land the fix".into(),
             status: chat::PlanState::Active,
         }]]
+    );
+    // A prompt after it started a turn that ended without touching the
+    // plan, which put it away.
+    let thanks = json!({"type":"user","message":{"role":"user","content":"Thanks"}});
+    assert_eq!(
+        opened_plans(Some((113, thanks))),
+        Vec::<Vec<chat::PlanStep>>::new()
+    );
+    // So did a scheduled one, though its prompt is never shown and came
+    // before the page.
+    let scheduled = json!({"type":"user","isMeta":true,"promptSource":"system",
+        "message":{"role":"user","content":"Check again"}
+    });
+    assert_eq!(
+        opened_plans(Some((5, scheduled))),
+        Vec::<Vec<chat::PlanStep>>::new()
+    );
+}
+
+#[test]
+fn a_reopened_conversation_pins_only_a_plan_its_last_turn_changed() {
+    let opened_plans = |records: Vec<Value>| {
+        let fixture = Fixture::of(records.len(), |index| records[index].clone());
+        let (_, mut adapter) = create(&fixture.launch).unwrap();
+        adapter
+            .initialize()
+            .unwrap()
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Plan { steps } => Some(steps),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let prompt = |text: &str| json!({"type":"user","message":{"role":"user","content":text}});
+    let todo = |id: &str, status: &str| {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":id,"name":"TodoWrite","input":{"todos":[
+                {"content":"Land the fix","status":status}
+            ]}}
+        ]}})
+    };
+    let written = |id: &str| {
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":id,"content":"Todos have been modified successfully."}
+        ]}})
+    };
+    let answer =
+        |text: &str| json!({"type":"assistant","message":{"role":"assistant","content":text}});
+    let landed = vec![chat::PlanStep {
+        text: "Land the fix".into(),
+        status: chat::PlanState::Done,
+    }];
+    // The last turn finished the plan: it stays pinned until the next turn.
+    assert_eq!(
+        opened_plans(vec![
+            prompt("Land it"),
+            todo("t-1", "in_progress"),
+            written("t-1"),
+            todo("t-2", "completed"),
+            written("t-2"),
+            answer("Landed"),
+        ]),
+        std::slice::from_ref(&landed)
+    );
+    // A later turn left it alone, so it was put away when that turn ended.
+    assert_eq!(
+        opened_plans(vec![
+            prompt("Land it"),
+            todo("t-1", "completed"),
+            written("t-1"),
+            answer("Landed"),
+            prompt("Thanks"),
+            answer("You're welcome"),
+        ]),
+        Vec::<Vec<chat::PlanStep>>::new()
+    );
+    // Taken up again in the last turn, it is pinned as that turn left it.
+    assert_eq!(
+        opened_plans(vec![
+            prompt("Land it"),
+            todo("t-1", "in_progress"),
+            written("t-1"),
+            answer("Paused"),
+            prompt("Go on"),
+            todo("t-2", "completed"),
+            written("t-2"),
+            answer("Landed"),
+        ]),
+        [landed.clone()]
+    );
+    // Stopping the turn, or a compaction in the middle of it, starts no
+    // other one.
+    let stopped = json!({"type":"user","message":{"role":"user","content":[
+        {"type":"text","text":"[Request interrupted by user]"}
+    ]}});
+    let compacted = json!({"type":"user","isCompactSummary":true,"message":{
+        "role":"user","content":"This session is being continued"
+    }});
+    // Nor does a notification that reached it while it worked.
+    let attached = json!({"type":"attachment","attachment":{"type":"queued_command",
+        "commandMode":"task-notification","prompt":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>"
+    }});
+    for later in [
+        vec![stopped],
+        vec![compacted, answer("Still going")],
+        vec![attached, answer("Noted")],
+    ] {
+        let mut records = vec![prompt("Land it"), todo("t-1", "completed"), written("t-1")];
+        records.extend(later);
+        assert_eq!(opened_plans(records), std::slice::from_ref(&landed));
+    }
+    // What woke the agent once it was idle did, though nobody wrote.
+    let notified = json!({"type":"user","promptSource":"system",
+        "origin":{"kind":"task-notification"},
+        "message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>"}
+    });
+    let scheduled = json!({"type":"user","isMeta":true,"promptSource":"system",
+        "message":{"role":"user","content":"Check again"}
+    });
+    for woke in [notified, scheduled] {
+        assert_eq!(
+            opened_plans(vec![
+                prompt("Land it"),
+                todo("t-1", "completed"),
+                written("t-1"),
+                answer("Landed"),
+                woke,
+                answer("Nothing else to do"),
+            ]),
+            Vec::<Vec<chat::PlanStep>>::new()
+        );
+    }
+    // The same plan written again is no change, as it is none live.
+    assert_eq!(
+        opened_plans(vec![
+            prompt("Land it"),
+            todo("t-1", "completed"),
+            written("t-1"),
+            answer("Landed"),
+            prompt("Thanks"),
+            todo("t-2", "completed"),
+            written("t-2"),
+        ]),
+        Vec::<Vec<chat::PlanStep>>::new()
     );
 }
 
@@ -578,7 +729,9 @@ fn abandoned_branch_plan_calls_and_reused_tool_ids_do_not_leak_into_active_branc
         ]}}),
     );
     // Active branch starts at root, creates real task on page 1, has >100
-    // filler turns, and reuses tool_use_id "t-reuse" for a Read tool on page 2.
+    // filler records, and reuses tool_use_id "t-reuse" for a Read tool on
+    // page 2. The filler is the agent's own, so the plan stays its last
+    // turn's and is pinned on reopen.
     push(
         "active-1",
         Some("root"),
@@ -600,12 +753,11 @@ fn abandoned_branch_plan_calls_and_reused_tool_ids_do_not_leak_into_active_branc
     let mut prev = "active-2".to_owned();
     for i in 0..110 {
         let u = format!("fill-{i}");
-        let rec = if i % 2 == 0 {
-            json!({"type":"assistant","message":{"role":"assistant","content":format!("Work {i}")}})
-        } else {
-            json!({"type":"user","message":{"role":"user","content":format!("Continue {i}")}})
-        };
-        push(&u, Some(&prev), rec);
+        push(
+            &u,
+            Some(&prev),
+            json!({"type":"assistant","message":{"role":"assistant","content":format!("Work {i}")}}),
+        );
         prev = u;
     }
     push(

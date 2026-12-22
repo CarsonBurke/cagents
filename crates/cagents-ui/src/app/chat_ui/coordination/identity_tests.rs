@@ -783,6 +783,8 @@ fn a_rows_words_are_one_line_whose_start_its_state_gives_way_to() {
         quoted,
         agent_type: None,
         full: String::new(),
+        runs_on: String::new(),
+        reply: None,
         state: RowStatus::plain("Queued", disclosure::Mark::Pending),
         elapsed: None,
         open: None,
@@ -1410,9 +1412,13 @@ fn launches_describe_only_what_was_reported() {
         cli: false,
         sequence: None,
     };
-    assert_eq!(spawn_details(&reading, &spawn, None), "");
+    assert_eq!(spawn_details(&reading, &spawn, &runs_on(&spawn, None)), "");
     assert_eq!(
-        spawn_details(&reading, &spawn, Some("gpt-child-reported")),
+        spawn_details(
+            &reading,
+            &spawn,
+            &runs_on(&spawn, Some("gpt-child-reported"))
+        ),
         "gpt-child-reported"
     );
     spawn.agents.push(crate::chat::coordination::Delegate {
@@ -1421,18 +1427,24 @@ fn launches_describe_only_what_was_reported() {
         description: "Relocate the repo".into(),
         prompt: Text::Inline("Move it".into()),
     });
-    assert_eq!(spawn_details(&reading, &spawn, None), "general-purpose");
+    assert_eq!(
+        spawn_details(&reading, &spawn, &runs_on(&spawn, None)),
+        "general-purpose"
+    );
     spawn.agents.clear();
     reading.cli = true;
-    assert_eq!(spawn_details(&reading, &spawn, None), "cagents agent");
+    assert_eq!(
+        spawn_details(&reading, &spawn, &runs_on(&spawn, None)),
+        "cagents agent"
+    );
     spawn.provider = "codex".into();
     spawn.model = "gpt-reported".into();
     spawn.effort = "low".into();
     let channel = crate::model::ChannelId::new();
     spawn.channel = Some(channel);
     assert_eq!(
-        spawn_details(&reading, &spawn, None),
-        "cagents agent · codex · gpt-reported · low",
+        spawn_details(&reading, &spawn, &runs_on(&spawn, None)),
+        "cagents agent · codex · gpt-reported · low effort",
         "a channel's ID is no name to show"
     );
     spawn.placement = Some(crate::agent_execution::Placement::Worktree {
@@ -1441,8 +1453,8 @@ fn launches_describe_only_what_was_reported() {
     });
     spawn.directory = "/repo".into();
     assert_eq!(
-        spawn_details(&reading, &spawn, None),
-        "cagents agent · codex · gpt-reported · low · Worktree view /repo/tree · in /repo"
+        spawn_details(&reading, &spawn, &runs_on(&spawn, None)),
+        "cagents agent · codex · gpt-reported · low effort · Worktree view /repo/tree · in /repo"
     );
 }
 
@@ -1459,6 +1471,8 @@ fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
         quoted: true,
         agent_type: None,
         full: "The repo is now at /srv/repos/t3code.".to_owned(),
+        runs_on: String::new(),
+        reply: None,
         state,
         elapsed: None,
         open,
@@ -1581,4 +1595,260 @@ fn a_rows_name_keeps_what_tells_its_agent_apart() {
         live: false,
     };
     assert_eq!(report.shown(), report.name);
+}
+
+/// #7787: a launch that did not go through came back with why, which its
+/// row already says, not with anything its agent said, so nothing shows
+/// beneath its words; a failed Codex launch gives what Codex said of its
+/// agent as the reason, never the record of the agent's state. One that
+/// finished shows the start of what it came back with.
+#[test]
+fn only_a_launch_that_went_through_shows_what_came_back() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let claude = serde_json::json!({
+        "description": "Review the change",
+        "prompt": "Review the change on this branch.",
+        "subagent_type": "general-purpose"
+    })
+    .to_string();
+    let quota = "Model quota exceeded";
+    let codex = format!(r#"{{"thread-a":{{"status":"errored","message":"{quota}"}}}}"#);
+    let cases = [
+        (
+            Provider::Claude,
+            "Agent",
+            claude.as_str(),
+            "The user doesn't want to proceed with this tool use.",
+            ToolStatus::Denied,
+            None,
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            &claude,
+            "[Request interrupted by user for tool use]",
+            ToolStatus::Stopped,
+            None,
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            &claude,
+            "<tool_use_error>Agent type 'reviewer' not found</tool_use_error>",
+            ToolStatus::Failed,
+            None,
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            &claude,
+            "The change is sound.",
+            ToolStatus::Succeeded,
+            Some("The change is sound."),
+        ),
+        (
+            Provider::Codex,
+            "spawnAgent",
+            "",
+            &codex,
+            ToolStatus::Failed,
+            None,
+        ),
+    ];
+    for (provider, name, input, output, status, reply) in cases {
+        let item = chat::Item {
+            id: "toolu_step".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let coordinated = Coordinated::of(chat::coordination::recognize(&item, provider));
+        let row = runtime
+            .step_rows(&item, &coordinated)
+            .next()
+            .and_then(|(_, row)| row)
+            .expect("a launch is a row");
+        assert_eq!(
+            row.reply.as_ref().map(|reply| reply.preview.as_str()),
+            reply,
+            "{status:?}: {output}"
+        );
+        // The result is in, so the agent that gave it is not still starting.
+        if status == ToolStatus::Succeeded {
+            assert_eq!(row.state, {
+                RowStatus::plain("Finished", disclosure::Mark::Finished).quiet()
+            });
+        }
+        // Its card is as tall as the line that shows takes, before layout.
+        assert_eq!(
+            runtime.card_estimate(&item, Some(&coordinated)) - view::TIMELINE_ROW,
+            if reply.is_some() {
+                design::LINE_CAPTION
+            } else {
+                0.0
+            },
+            "{status:?}: {output}"
+        );
+        if provider == Provider::Codex {
+            let (tip, accessible) = row.described();
+            let tip = tip.plain();
+            assert!(tip.contains(quota), "{tip}");
+            assert!(
+                !tip.contains("thread-a") && !accessible.contains("thread-a"),
+                "{tip} / {accessible}"
+            );
+        }
+    }
+}
+
+/// #7787: a message's row that collected an answer shows its start beneath
+/// its words, as a launch's row shows a report.
+#[test]
+fn an_answered_messages_row_shows_the_start_of_its_answer() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let mut item = running_command("asked", "cagents ask peer 'ok?'");
+    let answered = "ab12  from session 95fcd1b9\n  Yes, it is ready.\n";
+    for (printed, reply) in [("", None), (answered, Some("Yes, it is ready."))] {
+        if let ItemContent::Command { status, output, .. } = &mut item.content {
+            *status = ToolStatus::Succeeded;
+            *output = printed.into();
+        }
+        let asked = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
+        let row = runtime
+            .step_rows(&item, &asked)
+            .next()
+            .and_then(|(_, row)| row)
+            .expect("a message is a row");
+        assert_eq!(
+            row.reply,
+            reply.map(|preview| Reply {
+                verb: "answered",
+                preview: preview.to_owned(),
+            })
+        );
+    }
+}
+
+/// An agent Codex couldn't start, and gave no reason for, says so where its
+/// row opens, rather than opening on nothing, whether Codex's record names a
+/// thread or none was made; what it would have run on is not said of an agent
+/// that never ran.
+#[test]
+fn a_launch_that_failed_without_a_reason_says_so() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::super::tests::subagent(
+        "thread-a",
+        ToolStatus::Failed,
+        Vec::new(),
+    )];
+    for output in [
+        r#"{"thread-a":{"status":"errored","model":"gpt-5.5"}}"#,
+        "{}",
+    ] {
+        let item = tool("spawnAgent", "", output, ToolStatus::Failed);
+        let mut reading = chat::coordination::recognize(&item, Provider::Codex);
+        for step in &mut reading {
+            if let Kind::Spawn(spawn) = &mut step.kind {
+                spawn.model = "gpt-5.5".into();
+            }
+        }
+        let row = only_row(&runtime, &item, reading);
+        assert_eq!(row.verb, "Couldn't start", "{output}");
+        assert_eq!(row.state.told(), NO_REASON, "{output}");
+        assert_eq!(row.runs_on, "", "{output}");
+        assert!(!row.full.contains("gpt-5.5"), "{output}: {}", row.full);
+    }
+}
+
+/// A launch that left its agent running says the agent finished only where
+/// the conversation still tracks it: its own result tells only that it
+/// started.
+#[test]
+fn a_background_launch_whose_agent_is_no_longer_listed_is_not_finished() {
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let input = r#"{"description":"Audit","prompt":"Audit it.","run_in_background":true}"#;
+    for (provider, name, input, output) in [
+        (
+            Provider::Claude,
+            "Agent",
+            input,
+            "Async agent launched successfully.",
+        ),
+        (
+            Provider::Codex,
+            "spawnAgent",
+            "Audit it.",
+            r#"{"thread-a":{"status":"running"}}"#,
+        ),
+    ] {
+        let item = tool(name, input, output, ToolStatus::Succeeded);
+        let row = only_row(
+            &runtime,
+            &item,
+            chat::coordination::recognize(&item, provider),
+        );
+        assert_eq!(row.state.told(), "Launch accepted", "{name}");
+    }
+    // OMP's doesn't say whether it waited, so its result is all there is.
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    runtime.session.launch.provider = Provider::Omp;
+    let item = tool("task", r#"{"task":"Audit it."}"#, "", ToolStatus::Succeeded);
+    let reading = chat::coordination::recognize(&item, Provider::Omp);
+    assert_eq!(only_row(&runtime, &item, reading).state.told(), "Finished");
+}
+
+/// The reason a refused launch gives, which its row says, is not said again
+/// as a result; an agent's own answer is.
+#[test]
+fn a_refused_launchs_reason_is_not_also_its_result() {
+    let input = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    let said = "Agent type 'reviewer' not found";
+    for (status, told) in [
+        (ToolStatus::Failed, true),
+        (ToolStatus::Denied, true),
+        (ToolStatus::Succeeded, false),
+    ] {
+        let item = tool("Agent", input, said, status);
+        let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
+        assert_eq!(
+            told_as_failure(&item, &coordinated.steps()[0], said),
+            told,
+            "{status:?}"
+        );
+        // What the row's one line leaves out is still shown.
+        assert!(!told_as_failure(
+            &item,
+            &coordinated.steps()[0],
+            "More. And why."
+        ));
+    }
+}
+
+fn tool(name: &str, input: &str, output: &str, status: ToolStatus) -> chat::Item {
+    chat::Item {
+        id: "launch".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: name.into(),
+            input: input.into(),
+            output: output.into(),
+            status,
+        },
+        started_at: None,
+        at: None,
+    }
+}
+
+fn only_row(runtime: &Runtime, item: &chat::Item, reading: Vec<Coordination>) -> Row {
+    runtime
+        .step_rows(item, &Coordinated::of(reading))
+        .next()
+        .and_then(|(_, row)| row)
+        .expect("a launch is a row")
 }

@@ -43,7 +43,7 @@ pub use list_navigation::{
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
 mod focus_fallback;
-pub use focus_fallback::{focus_fallback, focus_fallbacks};
+pub use focus_fallback::{focus_fallbacks, region_focus_fallback};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;
@@ -993,6 +993,8 @@ thread_local! {
     /// Whether the last press a [`notes_input`] surface saw was the
     /// pointer's or a finger's rather than a key's.
     static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether Tab came last, with no pointer motion since: see [`focus_stepped_last`].
+    static FOCUS_STEPPED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The control the next Tab or Shift+Tab continues from while nothing
     /// holds keyboard focus: see [`continue_tab_from`].
     static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
@@ -1035,6 +1037,14 @@ pub fn window_input<'a, Message: 'a>(
 /// or a finger's, rather than a key's.
 pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
+}
+
+/// Whether the last thing a [`notes_input`] surface saw the reader do was
+/// press Tab or Shift+Tab, so that focus arriving now is their step, rather
+/// than the application's answer to a click, a shortcut or the pointer
+/// entering a pane. A modifier pressed alone changes nothing.
+pub fn focus_stepped_last() -> bool {
+    FOCUS_STEPPED_LAST.get()
 }
 
 /// Lets the next Tab or Shift+Tab that finds nothing focused move on from
@@ -3289,8 +3299,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 Event::Mouse(mouse::Event::ButtonPressed(_))
                 | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => {
                     POINTER_PRESSED_LAST.set(true);
+                    FOCUS_STEPPED_LAST.set(false);
                     TAB_START.set(None);
                 }
+                // Focus follows the pointer into a pane.
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => FOCUS_STEPPED_LAST.set(false),
                 // A reader back from another window starts afresh.
                 Event::Window(window::Event::Unfocused) => TAB_START.set(None),
                 // An assistive technology's action is no pointer's either:
@@ -3298,6 +3311,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
                 | Event::A11y(..) => {
                     POINTER_PRESSED_LAST.set(false);
+                    if !is_modifier_press(event) {
+                        FOCUS_STEPPED_LAST.set(tab_step(event).is_some());
+                    }
                     if tab_step(event).is_none() && !is_modifier_press(event) {
                         TAB_START.set(None);
                     }

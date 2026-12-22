@@ -10345,13 +10345,55 @@ fn a_published_plan_arrives_as_its_steps() {
 }
 
 #[test]
-fn reopened_codex_thread_recovers_last_plan_from_rollout_unless_live_plan_arrived() {
+fn reopened_codex_thread_recovers_its_last_turns_plan_unless_live_plan_arrived() {
     const THREAD_ID: &str = "019b2c3d-4e5f-7000-8000-000000000001";
     let dir = tempfile::tempdir().unwrap();
     let day = dir.path().join("sessions/2026/12/18");
     std::fs::create_dir_all(&day).unwrap();
     let rollout_path = day.join(format!("rollout-2026-12-18T10-00-00-{THREAD_ID}.jsonl"));
-    let lines = [
+    let turn = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}});
+    let write = |records: &[Value]| {
+        let lines = records
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&rollout_path, lines).unwrap();
+    };
+    let opened_plan = || {
+        let mut restored = adapter();
+        restored.thread = Some(THREAD_ID.into());
+        restored.expected_home = dir.path().to_path_buf();
+        let mut step = Step::default();
+        restored
+            .page(&json!({"data":[],"nextCursor":null}), &mut step, false)
+            .unwrap();
+        step.events.into_iter().find_map(|event| match event {
+            Event::Plan { steps } => Some(steps),
+            _ => None,
+        })
+    };
+    let meta = json!({"type":"session_meta","payload":{"id":THREAD_ID}});
+    let plan = json!({"type":"response_item","payload":{
+        "type":"function_call",
+        "call_id":"plan-1",
+        "name":"update_plan",
+        "arguments":"{\"plan\":[{\"step\":\"Recovered step\",\"status\":\"in_progress\"}]}"
+    }});
+    write(&[meta.clone(), turn.clone(), plan.clone()]);
+    assert_eq!(
+        opened_plan(),
+        Some(vec![PlanStep {
+            text: "Recovered step".into(),
+            status: PlanState::Active,
+        }])
+    );
+    // A later turn that ended without touching the plan put it away, so the
+    // reopened thread pins none.
+    write(&[meta, turn.clone(), plan, turn]);
+    assert_eq!(opened_plan(), None);
+    write(&[
         json!({"type":"session_meta","payload":{"id":THREAD_ID}}),
         json!({"type":"response_item","payload":{
             "type":"function_call",
@@ -10359,32 +10401,7 @@ fn reopened_codex_thread_recovers_last_plan_from_rollout_unless_live_plan_arrive
             "name":"update_plan",
             "arguments":"{\"plan\":[{\"step\":\"Recovered step\",\"status\":\"in_progress\"}]}"
         }}),
-    ]
-    .iter()
-    .map(|v| serde_json::to_string(v).unwrap())
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n";
-    std::fs::write(&rollout_path, lines).unwrap();
-
-    let mut restored = adapter();
-    restored.thread = Some(THREAD_ID.into());
-    restored.expected_home = dir.path().to_path_buf();
-    let mut step = Step::default();
-    restored
-        .page(&json!({"data":[],"nextCursor":null}), &mut step, false)
-        .unwrap();
-    let plan = step.events.iter().find_map(|event| match event {
-        Event::Plan { steps } => Some(steps.clone()),
-        _ => None,
-    });
-    assert_eq!(
-        plan,
-        Some(vec![PlanStep {
-            text: "Recovered step".into(),
-            status: PlanState::Active,
-        }])
-    );
+    ]);
 
     // A live plan update received before initial history completes is newer and
     // must not be replaced by the rollout's older snapshot.

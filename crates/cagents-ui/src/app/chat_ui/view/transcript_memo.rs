@@ -674,12 +674,10 @@ impl Runtime {
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => TIMELINE_ROW,
-                (TurnPart::Card(_), Some(_)) => {
-                    let rows = cached
-                        .and_then(|cached| cached.coordination.as_deref())
-                        .map_or(1, Coordinated::rows);
-                    rows as f32 * TIMELINE_ROW
-                }
+                (TurnPart::Card(_), Some(item)) => self.card_estimate(
+                    item,
+                    cached.and_then(|cached| cached.coordination.as_deref()),
+                ),
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
                 (_, None) => self.steps_row_estimate(turn),
             };

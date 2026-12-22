@@ -2263,7 +2263,7 @@ fn a_closing_chat_keeps_its_draft_in_the_read_only_composer() {
     );
 }
 
-fn startup(state: &str) -> Result<crate::terminal::ipc::StartupState, String> {
+fn startup(state: &str) -> Result<crate::terminal::ipc::StartupState, update_recovery::Unanswered> {
     use crate::terminal::ipc::StartupState;
     match state {
         "restoring" => Ok(StartupState::Restoring { awaiting: 1 }),
@@ -2271,7 +2271,10 @@ fn startup(state: &str) -> Result<crate::terminal::ipc::StartupState, String> {
             detail: "Codex server did not open its local socket within 15 seconds".into(),
         }),
         "ready" => Ok(StartupState::Ready),
-        _ => Err("the daemon socket is gone".into()),
+        _ => Err(update_recovery::Unanswered {
+            reason: "the daemon socket is gone".into(),
+            away: false,
+        }),
     }
 }
 

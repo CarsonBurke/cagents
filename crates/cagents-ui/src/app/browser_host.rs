@@ -320,14 +320,14 @@ impl Cagents {
         let Some((browser, url)) = self.browser_system_request(card) else {
             return Task::none();
         };
-        let opened = self.system_url_opener.open(url);
+        let opened = self.system_url_opener.open_item(url);
         cosmic::task::future(async move {
             // The explicit action needs the complete navigation URL. Neither
             // the URL nor an opener's backend error enters a public property.
             Message::BrowserSystemOpened {
                 card,
                 browser,
-                opened: opened.await.is_ok(),
+                opened: opened.await.map_err(drop),
             }
         })
     }
@@ -335,7 +335,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         browser: crate::model::BrowserId,
-        opened: bool,
+        opened: Result<file_manager::Opened, ()>,
     ) {
         if self
             .browser_system_request(card)
@@ -343,10 +343,13 @@ impl Cagents {
         {
             return;
         }
-        self.status = Some(if opened {
-            TransientNotice::success("Opened in the system browser")
-        } else {
-            TransientNotice::error("Could not open in the system browser")
+        self.status = Some(match opened {
+            Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                TransientNotice::success("Opened in the system browser")
+            }
+            // The person closed the desktop's chooser: nothing to report.
+            Ok(file_manager::Opened::Dismissed) => return,
+            Err(()) => TransientNotice::error("Could not open in the system browser"),
         });
     }
 }
@@ -785,7 +788,7 @@ mod tests {
         assert_eq!(app.browser_system_request(card), Some((browser, newer)));
         let focus = app.workspace.focused();
         let saved = app.durable.focused;
-        for opened in [true, false] {
+        for opened in [Ok(file_manager::Opened::WithApplication), Err(())] {
             app.browser_system_opened(card, browser, opened);
             assert_eq!(app.workspace.focused(), focus);
             assert_eq!(app.durable.focused, saved);
@@ -796,7 +799,7 @@ mod tests {
             }
         }
         let previous = app.status.clone();
-        app.browser_system_opened(card, crate::model::BrowserId::new(), false);
+        app.browser_system_opened(card, crate::model::BrowserId::new(), Err(()));
         assert_eq!(app.status, previous);
         app.card_state_mut(card).unwrap().existence = Existence::Closed {
             tombstone: crate::model::Tombstone {
@@ -806,7 +809,7 @@ mod tests {
             },
         };
         assert!(app.browser_system_request(card).is_none());
-        app.browser_system_opened(card, browser, false);
+        app.browser_system_opened(card, browser, Err(()));
         assert_eq!(app.status, previous);
     }
 

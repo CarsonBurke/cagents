@@ -768,17 +768,20 @@ pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::Openin
 /// Tail window scanned for the latest `update_plan` call when a rollout is large.
 const PLAN_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Recovers the last plan published in a Codex rollout for `id`, if one was
-/// recorded. Used when reopening or resuming a conversation so the pinned
-/// plan card matches what Codex last published before the session closed.
-pub(super) fn latest_plan(home: &Path, id: &str) -> Option<Vec<crate::chat::PlanStep>> {
+/// Recovers the plan Codex last published in the rollout for `id`, when its
+/// last turn changed it. Used when reopening or resuming a conversation,
+/// so the pinned plan card shows what it would have shown live: a turn that
+/// ends without touching the plan puts it away, so a plan from an earlier
+/// turn stays put away.
+pub(super) fn last_turn_plan(home: &Path, id: &str) -> Option<Vec<crate::chat::PlanStep>> {
     let path = crate::agent::codex_rollout(home, id)
         .or_else(|_| crate::agent::codex_archived_rollout(home, id))
         .ok()?;
-    latest_plan_at(&path, Some(id))
+    last_turn_plan_at(&path, Some(id))
 }
 
-pub(super) fn latest_plan_at(
+/// [`last_turn_plan`] from the rollout at `path`.
+pub(super) fn last_turn_plan_at(
     path: &Path,
     expected_id: Option<&str>,
 ) -> Option<Vec<crate::chat::PlanStep>> {
@@ -834,7 +837,7 @@ pub(super) fn latest_plan_at(
         scan.skip_until(b'\n').ok()?;
     }
 
-    let mut latest = None;
+    let mut plan = super::super::saved_plan::SavedPlan::default();
     loop {
         line.clear();
         let read = (&mut scan)
@@ -842,10 +845,14 @@ pub(super) fn latest_plan_at(
             .read_until(b'\n', &mut line)
             .ok()?;
         if read == 0 {
-            return latest;
+            return plan.pinned();
         }
         if !line.ends_with(b"\n") && read as u64 >= OPENING_RECORD_BYTES {
             scan.skip_until(b'\n').ok()?;
+            continue;
+        }
+        if starts_turn(&line) {
+            plan.turn_started();
             continue;
         }
         if ![b"\"update_plan\"".as_slice(), b"\"plan_update\"".as_slice()]
@@ -858,7 +865,7 @@ pub(super) fn latest_plan_at(
             continue;
         };
         if let Some(steps) = plan_from_record(&record) {
-            latest = Some(steps);
+            plan.publish(steps);
         }
     }
 }
@@ -2586,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_plan_recovers_last_update_plan_call_and_respects_clearing() {
+    fn the_last_turns_plan_is_recovered_and_respects_clearing() {
         use crate::chat::{PlanState, PlanStep};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2618,9 +2625,9 @@ mod tests {
         ]);
         std::fs::write(&path, content).unwrap();
 
-        assert_eq!(latest_plan_at(&path, Some("wrong-thread")), None);
+        assert_eq!(last_turn_plan_at(&path, Some("wrong-thread")), None);
         assert_eq!(
-            latest_plan_at(&path, Some("thread-plan")),
+            last_turn_plan_at(&path, Some("thread-plan")),
             Some(vec![
                 PlanStep {
                     text: "Inspect parser".into(),
@@ -2649,6 +2656,54 @@ mod tests {
             }}),
         ]);
         std::fs::write(&path, cleared).unwrap();
-        assert_eq!(latest_plan_at(&path, Some("thread-plan")), Some(Vec::new()));
+        assert_eq!(last_turn_plan_at(&path, Some("thread-plan")), None);
+
+        // Only the last turn's plan is recovered: one an earlier turn left
+        // was put away when a later turn ended without touching it.
+        let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let plan = |step: &str| {
+            json!({"type":"response_item","payload":{
+                "type":"function_call",
+                "name":"update_plan",
+                "arguments":serde_json::to_string(&json!({
+                    "plan":[{"step":step,"status":"in_progress"}]
+                })).unwrap()
+            }})
+        };
+        let meta = json!({"type":"session_meta","payload":{"id":"thread-plan"}});
+        std::fs::write(
+            &path,
+            lines(&[meta.clone(), turn.clone(), plan("Earlier"), turn.clone()]),
+        )
+        .unwrap();
+        assert_eq!(last_turn_plan_at(&path, Some("thread-plan")), None);
+        std::fs::write(
+            &path,
+            lines(&[
+                meta.clone(),
+                turn.clone(),
+                plan("Same"),
+                turn.clone(),
+                plan("Same"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            last_turn_plan_at(&path, Some("thread-plan")),
+            None,
+            "published again as it stood"
+        );
+        std::fs::write(
+            &path,
+            lines(&[meta, turn.clone(), plan("Earlier"), turn, plan("Latest")]),
+        )
+        .unwrap();
+        assert_eq!(
+            last_turn_plan_at(&path, Some("thread-plan")),
+            Some(vec![PlanStep {
+                text: "Latest".into(),
+                status: PlanState::Active,
+            }])
+        );
     }
 }

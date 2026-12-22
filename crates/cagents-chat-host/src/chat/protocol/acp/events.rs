@@ -177,7 +177,7 @@ impl Acp {
             for (id, content) in self.calls.stop_running() {
                 replay.absorb(Event::Item(tool_item(id, content)));
             }
-            let (items, opening_title) = replay.finish();
+            let (items, opening_title, plan) = replay.finish();
             if let Some(title) = opening_title {
                 step.events.push(Event::OpeningTitle(title));
             }
@@ -186,6 +186,7 @@ impl Acp {
                 has_earlier: false,
                 unfetched: None,
             });
+            step.events.extend(plan.map(|steps| Event::Plan { steps }));
             // The transcript store consumes History before it reaches the
             // snapshot. End loading after the replay has been saved.
             step.events.push(Event::HistoryLoading(false));

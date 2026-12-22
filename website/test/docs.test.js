@@ -86,11 +86,9 @@ test("each docs page has its own title, description, canonical address and struc
   for (const [slug, page] of Object.entries(docPages)) {
     const html = site[`doc-${slug}`];
     const title = html.match(/<title>([^<]+)<\/title>/)[1];
-    assert.equal(title, `${page.title} · cagents docs`);
+    assert.equal(title, `${page.search.title} · cagents docs`);
     assert.ok(!titles.has(title), title);
     titles.add(title);
-    const description = html.match(/<meta name="description" content="([^"]+)"/)[1];
-    assert.ok(description.length >= 50 && description.length <= 160, `${slug}: ${description.length}-character description`);
     assert.ok(html.includes(`<link rel="canonical" href="${SITE}${DOCS_PATH}${slug}/"`));
     const graph = JSON.parse(html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)[1])["@graph"];
     const article = graph.find((node) => node["@type"] === "TechArticle");

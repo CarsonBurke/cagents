@@ -469,6 +469,17 @@ impl Cagents {
         }
     }
 
+    /// What menu `id` of `card`'s page was opened over is gone, as when the
+    /// frame it was in loads another document. A newer menu stays.
+    pub(super) fn browser_menu_gone(&mut self, card: CardId, id: u64) -> Task<Message> {
+        let gone = |open: &Open| open.card == card && open.menu.id == id;
+        if self.browser_menu.open.as_ref().is_some_and(gone) {
+            self.close_browser_menu(ContextMenuCommand::Dismiss)
+        } else {
+            Task::none()
+        }
+    }
+
     /// Steers the open menu with a key press `event`: the arrows, Home and
     /// End move the highlight, Enter or Space chooses it, and Escape closes
     /// the menu. Every other press does nothing while it is open, as in a
@@ -1008,6 +1019,16 @@ pub(super) mod tests {
         assert_eq!(open.placed_at, (300.0, 20.0));
         assert_eq!(open.follow(10.0, true), Follow::Moves((290.0, 20.0)));
         assert_eq!(open.follow(10.0, true), Follow::Stays);
+    }
+
+    #[test]
+    fn a_menu_whose_document_is_gone_closes_and_a_newer_one_stays() {
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(card, ContextMenu { id: 2, ..menu() }));
+        drop(app.browser_menu_gone(card, 1));
+        assert_eq!(open_id(&app), Some(2));
+        drop(app.browser_menu_gone(card, 2));
+        assert_eq!(open_id(&app), None);
     }
 
     #[test]

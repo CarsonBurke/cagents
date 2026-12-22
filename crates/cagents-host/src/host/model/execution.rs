@@ -4624,15 +4624,17 @@ pub(super) fn require_placement(
     }
 }
 
+fn channel_open(db: &Connection, channel: ChannelId) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?1)",
+        [channel.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn require_channel(db: &Connection, channel: ChannelId) -> Result<(), String> {
-    let open: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?1)",
-            [channel.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    if !open {
+    if !channel_open(db, channel)? {
         return Err("The channel is no longer open".into());
     }
     Ok(())

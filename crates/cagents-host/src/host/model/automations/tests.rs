@@ -4288,3 +4288,4 @@ fn a_saved_definition_that_can_no_longer_start_pauses_its_automation() {
 
 include!("history_tests.rs");
 include!("slot_wait_tests.rs");
+include!("placement_tests.rs");
