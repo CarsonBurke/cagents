@@ -1,0 +1,212 @@
+//! An expired Claude sign-in, from the failure to the message sent again.
+use super::super::blocked_recovery_tests::buttons;
+use super::super::tests::{
+    chat_runtime, history_app_for, item, presentation_text, publish, text, visible_text,
+};
+use super::*;
+use crate::account::UsageStatus;
+
+const EXPIRED: &str = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
+
+fn asked(id: &str, body: &str) -> Arc<chat::Item> {
+    item(format!("{id}:0"), chat::Role::User, text(body))
+}
+
+fn refused(id: &str) -> Arc<chat::Item> {
+    let mut said = (*item(id, chat::Role::Assistant, text(EXPIRED))).clone();
+    assert!(chat::failure::mark_provider_error(
+        Provider::Claude,
+        &mut said
+    ));
+    Arc::new(said)
+}
+
+fn report() -> String {
+    chat::failure::claude_error_report("authentication_failed", EXPIRED)
+}
+
+/// A live Claude chat whose only message was refused for its sign-in, with
+/// its account read as signed out for it.
+fn expired() -> (
+    Cagents,
+    CardId,
+    Target,
+    Arc<ClientHandle>,
+    account::AccountId,
+) {
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.turn_generation = 1;
+        snapshot.items = vec![asked("ask", "Tidy the notes"), refused("refused")];
+        snapshot.error = Some(report());
+        snapshot.finished_at = chat::now_ms();
+    });
+    let id = Account::system(Provider::Claude).id();
+    drop(app.check_signed_in_chats());
+    read(&mut app, &id, UsageStatus::NeedsLogin);
+    (app, card, target, handle, id)
+}
+
+/// Settles a reading of the account, as `App::update` ends one.
+fn read(app: &mut Cagents, id: &account::AccountId, status: UsageStatus) {
+    let read = app.account_ui.reading_for_test(id, status);
+    drop(app.update(Message::AccountUi(read)));
+}
+
+/// Whether the chat's provider is being asked if the sign-in works.
+fn checking(app: &Cagents, card: CardId) -> bool {
+    let check = Command::ResumeAfterLogin {
+        failure: report(),
+        expected: app.expected_account_login(&Account::system(Provider::Claude)),
+    };
+    chat_runtime(app, card).commands.repeats(&check)
+}
+
+fn labels(app: &Cagents, card: CardId) -> Vec<String> {
+    buttons(app, card)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect()
+}
+
+#[test]
+fn an_expired_sign_in_is_said_once_in_plain_words() {
+    let (app, card, ..) = expired();
+    let shown = visible_text(&app, card);
+    let said = shown.join("\n");
+    assert_eq!(said.matches("Claude sign-in expired").count(), 1, "{said}");
+    assert!(!said.contains("claude auth login"), "{said}");
+    assert!(!said.contains("Finished"), "{said}");
+    let labels = labels(&app, card);
+    assert!(labels.iter().any(|label| label == "Sign in again"));
+    for absent in ["Resume chat", "Open accounts", "Send again"] {
+        assert!(!labels.iter().any(|label| label == absent), "{absent}");
+    }
+}
+
+#[test]
+fn a_confirmed_sign_in_is_checked_once_and_never_sends_the_message() {
+    let (mut app, card, target, _, id) = expired();
+    assert!(!checking(&app, card));
+    read(&mut app, &id, UsageStatus::Ok);
+    assert!(checking(&app, card));
+    assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+
+    // The check fails, and reading the same sign-in again asks nothing.
+    let command = chat_runtime(&app, card).next_command_for_test();
+    drop(app.update(Message::ChatUi(Action::CommandFinished(
+        target,
+        command,
+        Ok(()),
+    ))));
+    read(&mut app, &id, UsageStatus::Ok);
+    assert!(!checking(&app, card));
+    // A new sign-in is another reason to.
+    read(&mut app, &id, UsageStatus::NeedsLogin);
+    read(&mut app, &id, UsageStatus::Ok);
+    assert!(checking(&app, card));
+}
+
+/// Another window can mend the conversation first, which refuses this one's.
+#[test]
+fn a_refused_automatic_check_says_nothing_and_leaves_the_reader_a_way_on() {
+    let (mut app, card, target, _, id) = expired();
+    read(&mut app, &id, UsageStatus::Ok);
+    let command = chat_runtime(&app, card).next_command_for_test();
+    let notes = chat_runtime(&app, card).failures.len();
+    drop(app.update(Message::ChatUi(Action::CommandFinished(
+        target,
+        command,
+        Err("The sign-in failure changed or the conversation is no longer idle".into()),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.failures.len(), notes);
+    assert_eq!(runtime.error, None);
+    assert!(
+        labels(&app, card)
+            .iter()
+            .any(|label| label == "Resume chat")
+    );
+}
+
+#[test]
+fn the_message_is_sent_again_with_one_press_after_signing_in() {
+    let (mut app, card, target, handle, _) = expired();
+    drop(app.handle_chat_ui(Action::SendAgain(target)));
+    assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+
+    let said = visible_text(&app, card).join("\n");
+    assert!(
+        said.contains("Signed in. Your last message wasn't answered."),
+        "{said}"
+    );
+    assert!(!said.contains("Sign in again"), "{said}");
+    assert!(!said.contains("Finished"), "{said}");
+    assert!(
+        labels(&app, card)
+            .iter()
+            .any(|label| label.starts_with("Send your last message"))
+    );
+
+    // A draft is the reader's: it is not set aside for the old message.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Something else"));
+    drop(app.handle_chat_ui(Action::SendAgain(target)));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Something else"
+    );
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::new());
+
+    drop(app.handle_chat_ui(Action::SendAgain(target)));
+    let runtime = chat_runtime(&app, card);
+    let sent: Vec<_> = runtime
+        .commands
+        .outgoing()
+        .map(|outgoing| outgoing.prompt.text().to_owned())
+        .collect();
+    assert_eq!(sent, ["Tidy the notes"]);
+    assert!(runtime.composer_is_untouched());
+    assert_eq!(runtime.unanswered(), None);
+}
+
+#[test]
+fn a_reopened_chat_knows_its_message_was_not_answered() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    let mut show = |items: Vec<Arc<chat::Item>>| {
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.items = items;
+        });
+        chat_runtime(&app, card).unanswered()
+    };
+    use unanswered::Unanswered::{Unfinished, Untouched};
+    let ask = || asked("ask", "Tidy the notes");
+    assert_eq!(show(vec![ask(), refused("refused")]), Some(Untouched));
+    // Work came first: it is not repeated.
+    assert_eq!(
+        show(vec![
+            ask(),
+            presentation_text("work", "I renamed the file."),
+            refused("refused")
+        ]),
+        Some(Unfinished)
+    );
+    // Answered since, or a failure of another kind.
+    assert_eq!(
+        show(vec![
+            ask(),
+            refused("refused"),
+            presentation_text("work", "Done.")
+        ]),
+        None
+    );
+    assert_eq!(show(vec![ask()]), None);
+    // An agent that quotes the words was not refused.
+    assert_eq!(show(vec![ask(), presentation_text("quote", EXPIRED)]), None);
+}

@@ -289,6 +289,25 @@ impl State {
         self.account(id)?.probe.pending_for_test()
     }
 
+    /// What a reading of `id` that found `status` delivers.
+    #[cfg(test)]
+    pub(in crate::app) fn reading_for_test(
+        &mut self,
+        id: &AccountId,
+        status: UsageStatus,
+    ) -> Action {
+        let now = now_ms();
+        let read = self.begin_probe_for_test(id, Trigger::Manual, now);
+        Action::ProbeFinished(read.answered(
+            Outcome::Answered {
+                catalog: None,
+                identity: None,
+                snapshot: Box::new(account::UsageSnapshot::state(status, "fixture", now)),
+            },
+            false,
+        ))
+    }
+
     #[cfg(test)]
     pub(super) fn pending_probe_is_forced_for_test(&self, id: &AccountId) -> bool {
         self.pending_probe_for_test(id)

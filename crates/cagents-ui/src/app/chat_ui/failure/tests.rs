@@ -600,6 +600,77 @@ fn multipart_prompt_failure_shows_one_notice() {
     }
 }
 
+/// Sending again while the sign-in is still refused is one failure that
+/// still holds, not a copy for each attempt (#1915), however the provider
+/// words it. What each attempt reported stays under its details.
+#[test]
+fn attempts_that_fail_the_same_way_read_as_one_notice() {
+    let provider = Provider::Claude;
+    let expired = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    let signed_out = "Not logged in · Please run /login";
+    let attempt = |index: usize, words: &str| {
+        [
+            text(&format!("ask-{index}:0"), chat::Role::User, "."),
+            provider_error(provider, &format!("refused-{index}"), words),
+        ]
+    };
+    let (mut runtime, handle) = live_runtime(provider, attempt(1, expired).to_vec());
+    publish_error(&mut runtime, &handle, expired);
+    for (index, words) in [(2, expired), (3, signed_out)] {
+        publish_runtime(&mut runtime, &handle, |next| {
+            next.turn_generation += 1;
+            next.error = None;
+            next.items.extend(attempt(index, words).map(Arc::new));
+        });
+        publish_error(&mut runtime, &handle, words);
+    }
+    let [incident] = &runtime.failure_ui.incidents[..] else {
+        panic!("one notice");
+    };
+    assert_eq!(incident.attempts, 3);
+    assert_eq!(incident.headline(), "Claude sign-in expired · 3 attempts");
+    let details = runtime.failure_details(&incident.key).unwrap();
+    assert!(details.contains(expired) && details.contains(signed_out));
+
+    // The history alone, as after a restart, reads the same, and the notice
+    // is drawn with the latest attempt.
+    let items = (1..=3).flat_map(|index| attempt(index, expired)).collect();
+    let (runtime, _) = live_runtime(provider, items);
+    let [incident] = &runtime.failure_ui.incidents[..] else {
+        panic!("one notice");
+    };
+    assert_eq!(incident.attempts, 3);
+    let latest = runtime.turns.last().unwrap();
+    assert_eq!(runtime.placed_turn_notices(latest).len(), 1);
+}
+
+#[test]
+fn work_or_another_failure_between_attempts_keeps_them_apart() {
+    let provider = Provider::Claude;
+    let expired = "Failed to authenticate: OAuth session expired and could not be refreshed";
+    let failed = |id: &str, words: &str| provider_error(provider, id, words);
+    let ask = |id: &str| text(id, chat::Role::User, "Try");
+    for between in [
+        vec![ask("b:0"), text("answer", chat::Role::Assistant, "Done.")],
+        vec![ask("b:0"), failed("other", "API Error: 529 Overloaded")],
+        vec![],
+    ] {
+        let apart = !between.is_empty();
+        let mut items = vec![ask("a:0"), failed("first", expired)];
+        items.extend(between);
+        items.extend([ask("c:0"), failed("last", expired)]);
+        let (runtime, _) = live_runtime(provider, items);
+        let expired: Vec<_> = runtime
+            .failure_ui
+            .incidents
+            .iter()
+            .filter(|incident| incident.summary == "Claude sign-in expired")
+            .map(|incident| incident.attempts)
+            .collect();
+        assert_eq!(expired, if apart { vec![1, 1] } else { vec![2] });
+    }
+}
+
 /// The rows of `runtime`'s only exchange each notice follows, and how
 /// many rows the exchange draws.
 fn notice_rows(runtime: &Runtime) -> (Vec<usize>, usize) {

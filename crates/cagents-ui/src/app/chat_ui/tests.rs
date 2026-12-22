@@ -9634,7 +9634,7 @@ fn history_app() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
 }
 
 /// A fresh test app holding a [`history_fixture_for_provider`].
-fn history_app_for(provider: Provider) -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+pub(super) fn history_app_for(provider: Provider) -> (Cagents, CardId, Target, Arc<ClientHandle>) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, handle) = history_fixture_for_provider(&mut app, provider);
     (app, card, target, handle)

@@ -63,6 +63,37 @@ class Streaming(unittest.TestCase):
         peer.until(lambda f: f.get("uuid") == "replay-start-1")
         return peer
 
+    def test_a_refused_sign_in_fails_prompts_and_usage_until_auth_login(self):
+        words = "Failed to authenticate: this login reached its time limit"
+        refused = self.config / "fixture-login-refused"
+        refused.write_text(words + "\n")
+        (self.config / "fixture-login-seconds").write_text("0\n")
+        (self.config / "fixture-usage.json").write_text('{"remaining": 17}')
+        (self.config / "fixture-stream-reply").unlink()
+        self.reply.write_text("Answered.")
+        peer = Peer(self.project, self.config)
+        self.addCleanup(peer.close)
+
+        def usage(identifier):
+            peer.send(control("get_usage", identifier))
+            return peer.response(identifier)["response"]
+
+        peer.send(prompt(1))
+        result = peer.until(lambda f: f.get("type") == "result")
+        self.assertEqual((result["is_error"], result["result"]), (True, words))
+        said = self.history()[-1]
+        self.assertEqual(said["error"], "authentication_failed")
+        self.assertEqual(said["message"]["content"], [{"type": "text", "text": words}])
+        self.assertEqual(usage("refused")["error"], words)
+
+        subprocess.run([SCRIPT, "auth", "login", "--claudeai"], check=True, timeout=HANG_GUARD,
+                       stdout=subprocess.DEVNULL,
+                       env={**os.environ, "CLAUDE_CONFIG_DIR": str(self.config)})
+        self.assertFalse(refused.exists())
+        self.assertEqual(usage("accepted")["response"], {"remaining": 17})
+        peer.send(prompt(2))
+        self.assertFalse(peer.until(lambda f: f.get("type") == "result")["is_error"])
+
     def test_permission_settings_read_is_valid_idle_and_while_replying_without_stopping_the_peer(self):
         peer = Peer(self.project, self.config)
         self.addCleanup(peer.close)

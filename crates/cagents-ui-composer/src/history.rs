@@ -508,6 +508,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_last_message_comes_back_whole_or_not_at_all() {
+        chat::attachment_assets::with_test_image(|sent_image| {
+            let item = |id: &str, role, content| {
+                Arc::new(chat::Item {
+                    id: id.into(),
+                    role,
+                    content,
+                    at: None,
+                    started_at: None,
+                })
+            };
+            let said = |text: &str| ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            };
+            let file = |path: &str, reference| ItemContent::Image {
+                path: path.into(),
+                description: String::new(),
+                reference,
+            };
+            let user = chat::Role::User;
+            let mut items = vec![
+                item("a:0", user, said("Earlier")),
+                item("b:0", chat::Role::Assistant, said("Answered")),
+                item("c:0", user, said("Look at these\n")),
+                item(
+                    "c:1",
+                    user,
+                    file(
+                        &sent_image.path.to_string_lossy(),
+                        sent_image.reference.clone(),
+                    ),
+                ),
+                item("c:2", user, file("/fixture/notes.txt", None)),
+                item("d:0", chat::Role::System, said("Refused")),
+            ];
+            assert_eq!(
+                last_sent(Provider::Claude, &items),
+                Some(Prompt {
+                    text: "Look at these".into(),
+                    attachments: vec![sent_image.clone(), Attachment::file("/fixture/notes.txt")],
+                })
+            );
+            // A document kept only by its title can't be sent again.
+            items.insert(5, item("c:3", user, file("", None)));
+            assert_eq!(last_sent(Provider::Claude, &items), None);
+            assert_eq!(last_sent(Provider::Claude, &[]), None);
+        });
+    }
+
+    #[test]
     fn recalling_a_prompt_borrows_files_and_restores_the_exact_editor() {
         chat::attachment_assets::with_test_image(|draft_image| {
             let sent_image = chat::attachment_assets::test_image("history.png");

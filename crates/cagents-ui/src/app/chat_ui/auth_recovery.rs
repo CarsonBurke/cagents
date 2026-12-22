@@ -426,6 +426,9 @@ pub(super) fn view<'a>(
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 mod home_tests {
     use super::runs_under_system_home;
     use std::ffi::OsStr;
