@@ -36,7 +36,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
     io,
     os::unix::fs::{FileExt as _, MetadataExt as _},
@@ -128,8 +128,8 @@ struct State {
     observed: BTreeMap<PullRequestKeyOrd, Observed>,
     /// Which pull request heads a branch, by (base repository, branch).
     branches: BTreeMap<(RepoKeyOrd, String), BranchLookup>,
-    /// How often in a row asking about a branch has failed.
-    failed_branches: BTreeMap<(RepoKeyOrd, String), u32>,
+    /// Branches whose last lookup failed.
+    failed_branches: BTreeMap<(RepoKeyOrd, String), FailedBranch>,
     forge_error: Option<String>,
     /// The line totals of edited worktrees' uncommitted changes, by path,
     /// with the status they were measured at.
@@ -328,11 +328,24 @@ impl State {
                     {
                         continue;
                     }
-                    Resolved::Branch { base, head, branch } => Lookup::Branch {
-                        base: RepoKeyOrd::from(&base),
-                        head: RepoKeyOrd::from(&head),
-                        branch,
-                    },
+                    Resolved::Branch { base, head, branch } => {
+                        let asked = (RepoKeyOrd::from(&base), branch);
+                        if let Some(due) = self
+                            .failed_branches
+                            .get(&asked)
+                            .map(FailedBranch::retry_at)
+                            .filter(|&due| due > now)
+                        {
+                            sooner(&mut cached_deadline, due);
+                            continue;
+                        }
+                        let (base, branch) = asked;
+                        Lookup::Branch {
+                            base,
+                            head: RepoKeyOrd::from(&head),
+                            branch,
+                        }
+                    }
                     Resolved::Deferred(due) => {
                         sooner(&mut cached_deadline, due);
                         continue;
@@ -359,8 +372,7 @@ impl State {
             Lookup::Branch { base, branch, .. } => self
                 .failed_branches
                 .get(&(base.clone(), branch.clone()))
-                .copied()
-                .unwrap_or_default(),
+                .map_or(0, |failed| failed.failures),
         }
     }
 
@@ -374,6 +386,7 @@ impl State {
 
     fn recovered(&mut self) {
         self.succeeded();
+        self.failed_branches.clear();
         self.forge_error = None;
     }
 
@@ -441,6 +454,30 @@ impl Observed {
 struct BranchLookup {
     number: Option<u64>,
     checked: Instant,
+}
+
+/// When in a pass lists are sent: with what is known before Git is asked
+/// about worktrees, or with its answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Publish {
+    BeforeGit,
+    Settled,
+}
+
+/// A branch GitHub gave no answer about. It waits as long as its own failures
+/// say, however other lookups fare, and no row shows it meanwhile, so lists
+/// say why.
+#[derive(Debug, Clone)]
+struct FailedBranch {
+    failures: u32,
+    checked: Instant,
+    error: String,
+}
+
+impl FailedBranch {
+    fn retry_at(&self) -> Instant {
+        self.checked + backoff(self.failures)
+    }
 }
 
 struct Watched {
@@ -614,6 +651,25 @@ impl Watched {
             searches_missed: 0,
             input: InputRead::default(),
         }
+    }
+
+    /// Whether `list` says more than that Git has yet to answer again. What
+    /// Git said of a worktree lapses with each edit and commit, and a list
+    /// sent without it would only have rows lose it and get it back.
+    fn worth_sending_before_git(&self, list: &ConversationPullRequests) -> bool {
+        let Some(sent) = &self.sent else {
+            return true;
+        };
+        let listed = sent
+            .pull_requests
+            .iter()
+            .map(|row| (&row.repository, row.number))
+            .collect::<HashSet<_>>();
+        list.transcript != sent.transcript
+            || list
+                .pull_requests
+                .iter()
+                .any(|row| !listed.contains(&(&row.repository, row.number)))
     }
 
     fn take_list(&mut self, list: &ConversationPullRequests) -> bool {
@@ -1487,11 +1543,11 @@ impl Handle {
         let measures = self.due_measures(&read, &facts);
         let comparisons = self.due_comparisons(&read, &facts);
         if !measures.is_empty() || !comparisons.is_empty() {
-            self.publish_lists(host, &conversations, &facts);
+            self.publish_lists(host, &conversations, &facts, Publish::BeforeGit);
         }
         let more_diffs = self.measure(measures);
         let more_bases = self.relate(comparisons);
-        self.publish_lists(host, &conversations, &facts);
+        self.publish_lists(host, &conversations, &facts, Publish::Settled);
         self.conversations().prune_caches();
         let mut next = NextPass {
             deadline,
@@ -1510,6 +1566,7 @@ impl Handle {
         host: &SharedHost,
         conversations: &[TerminalId],
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
+        publish: Publish,
     ) {
         let proof = host.proof_arc();
         let mut state = self.conversations();
@@ -1540,6 +1597,9 @@ impl Handle {
                 measured,
                 heads,
             );
+            if publish == Publish::BeforeGit && !watched.worth_sending_before_git(&list) {
+                continue;
+            }
             if !watched.take_list(&list) {
                 continue;
             }
@@ -1980,11 +2040,15 @@ impl Handle {
                 return pass.failed(self, &repository, &error, |state| match &lookup {
                     Lookup::PullRequest(key) => unanswered(state, key.clone()),
                     Lookup::Branch { base, branch, .. } => {
-                        let failures = state
-                            .failed_branches
-                            .entry((base.clone(), branch.clone()))
-                            .or_default();
-                        *failures = failures.saturating_add(1);
+                        let failures = state.lookup_failures(&lookup).saturating_add(1);
+                        state.failed_branches.insert(
+                            (base.clone(), branch.clone()),
+                            FailedBranch {
+                                failures,
+                                checked: Instant::now(),
+                                error: error.reported_detail(),
+                            },
+                        );
                     }
                 });
             }
@@ -2117,10 +2181,14 @@ impl Pass {
             super::rate_limit_pause(limit.retry_at)
                 .unwrap_or_else(|| limit.retry_at.saturating_add(1))
         });
-        let error = limit.map(ToString::to_string);
+        let limited = limit.map(ToString::to_string);
         // A spent quota is said once, not each time nothing can be asked.
         let changed = {
             let mut state = work.conversations();
+            let error = limited.or_else(|| {
+                let failed = state.failed_branches.values().next()?;
+                Some(failed.error.clone())
+            });
             let changed = state.forge_error != error;
             state.forge_error = error;
             changed

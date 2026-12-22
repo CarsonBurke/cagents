@@ -750,6 +750,31 @@ fn a_branch_that_fails_does_not_hold_up_the_rest() {
     let state = work.conversations();
     assert!(state.observed[&key("me", 20)].pull_request.is_some());
     assert_eq!(state.lookup_failures(&slow()), 2);
+    drop(state);
+
+    // Another's answer ends neither its wait nor the report of its failure,
+    // as no row says it went unanswered.
+    let conversation = TerminalId::new();
+    let chat = watched(&[(branch(None, "slow"), Relation::Pushed, false)]);
+    work.conversations().watched.insert(conversation, chat);
+    ask(vec![(
+        Relation::Mentioned,
+        Lookup::PullRequest(key("me", 21)),
+    )]);
+    let due = || {
+        work.conversations().due_lookups(
+            &[conversation],
+            &BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]),
+        )
+    };
+    let (lookups, again) = due();
+    assert!(lookups.is_empty() && again.is_some());
+    assert!(work.conversations().lookup_retry().is_none());
+    assert!(work.conversations().forge_error.is_some());
+
+    // GitHub answering a listing again does.
+    work.listing_recovered();
+    assert!(due().0 == [(Relation::Pushed, slow())]);
 }
 
 #[test]
@@ -3055,7 +3080,7 @@ fn a_list_is_sent_before_git_measures_its_worktrees() {
     Arc::get_mut(local).unwrap().worktrees[1].dirty = Some(Default::default());
     let queue = Arc::new(DeliveryQueue::new(1, 16));
     let mut watched = Watched::new();
-    watched.edited_in(edited, false);
+    watched.edited_in(edited.clone(), false);
     watched.facts = Some((0, Some(Arc::new(facts))));
     watched.watchers.insert(1, Arc::downgrade(&queue));
     work.conversations().watched.insert(conversation, watched);
@@ -3070,6 +3095,17 @@ fn a_list_is_sent_before_git_measures_its_worktrees() {
         .unwrap()
         .coverage = TranscriptCoverage::Complete;
     work.conversation_pass(&host, &mut files);
+    // Measured again, it keeps its lines until Git answers.
+    {
+        let mut state = work.conversations();
+        let watched = state.watched.get_mut(&conversation).unwrap();
+        let facts = Arc::get_mut(watched.facts.as_mut().unwrap().1.as_mut().unwrap()).unwrap();
+        let local = facts.project.as_mut().unwrap().local.as_mut().unwrap();
+        Arc::get_mut(local).unwrap().worktrees[1].created_at_unix_ms = Some(1);
+    }
+    work.conversation_pass(&host, &mut files);
+    let remeasured = work.conversations().measured[&edited].fingerprint.clone();
+    assert_eq!(remeasured.created_at_unix_ms, Some(1));
 
     queue.close_after_drain();
     let diffs = std::iter::from_fn(|| queue.pop())
