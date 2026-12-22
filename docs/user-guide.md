@@ -1036,6 +1036,10 @@ which holds for the sessions that resume it; the session's permissions menu has
 the same switch. Only you can change these settings; an agent's request is
 refused.
 
+One that answers in every project can also answer the prompts waiting on your
+[linked devices](devices.md#answering-a-devices-prompts), once you allow it for
+each device.
+
 ```sh
 cagents automation session SESSION_ID off
 cagents automation decisions --session SESSION_ID

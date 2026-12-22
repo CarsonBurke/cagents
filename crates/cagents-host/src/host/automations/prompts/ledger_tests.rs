@@ -18,7 +18,7 @@ fn request(id: &str, title: &str) -> chat::Request {
     }
 }
 
-fn none() -> std::iter::Empty<(TerminalId, chat::Request)> {
+fn none() -> std::iter::Empty<(Key, chat::Request)> {
     std::iter::empty()
 }
 
@@ -26,11 +26,23 @@ fn nothing() -> std::iter::Empty<Routed> {
     std::iter::empty()
 }
 
+fn key(session: TerminalId, id: &str) -> Key {
+    Key::here(session, &request(id, ""))
+}
+
+fn here(session: TerminalId, request: chat::Request) -> (Key, chat::Request) {
+    (Key::here(session, &request), request)
+}
+
+fn to(owner: Uuid, session: TerminalId, request: chat::Request) -> Routed {
+    (owner, Key::here(session, &request), request)
+}
+
 /// Prompts waiting in `session`, all going to automation `A`.
 fn to_a(prompts: impl IntoIterator<Item = (TerminalId, chat::Request)>) -> Vec<Routed> {
     prompts
         .into_iter()
-        .map(|(session, request)| (A, session, request))
+        .map(|(session, request)| to(A, session, request))
         .collect()
 }
 
@@ -162,7 +174,7 @@ fn a_prompt_whose_runs_keep_failing_waits_longer_each_time() {
         assert_eq!(again, failure < MAX_OWN_FAILURES, "failure {failure}");
         now += 1_000;
     }
-    let key = &(session, "r1".to_owned());
+    let key = &key(session, "r1");
     let expected = &prompt;
     assert_eq!(ledger.claim(key, expected, now), Claim::Current);
     // One settled, or replaced by another request of its ID, isn't tried.
@@ -179,7 +191,7 @@ fn prompts_of_a_failed_run_are_tried_one_at_a_time_and_hold_up_no_new_one() {
     let mut ledger = Ledger::default();
     let shown = |ids: &[&str]| to_a(ids.iter().map(|id| (session, request(id, "Push"))));
     let ids = |due: Vec<(Key, chat::Request)>| -> Vec<String> {
-        due.into_iter().map(|((_, id), _)| id).collect()
+        due.into_iter().map(|(key, _)| key.prompt).collect()
     };
     let fail = |ledger: &mut Ledger, now| {
         let turn = start_at(ledger, A, now);
@@ -239,12 +251,12 @@ fn new_prompts_and_those_of_a_failed_run_take_turns() {
         ledger.recovered(A, now);
         for (_, key, request) in &turn.prompts {
             assert_eq!(ledger.claim(key, request, now), Claim::Current);
-            waiting.retain(|id| *id != key.1);
+            waiting.retain(|id| *id != key.prompt);
         }
         decided.push(
             turn.prompts
                 .into_iter()
-                .map(|(_, (_, id), _)| id)
+                .map(|(_, key, _)| key.prompt)
                 .collect::<Vec<_>>()
                 .join(" "),
         );
@@ -276,7 +288,7 @@ fn a_prompt_left_long_before_a_restart_stays_the_persons_while_it_waits() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");
     let mut ledger = Ledger::default();
-    ledger.restore([((session, "r1".into()), prompt.clone(), 0)]);
+    ledger.restore([(key(session, "r1"), prompt.clone(), 0)]);
     let now = 3 * SETTLED_RETENTION_MS;
     let kept = ledger.observe(to_a([(session, prompt)]), none(), now);
     assert_eq!(kept.len(), 1, "kept fresh in the store again");
@@ -302,7 +314,7 @@ fn a_prompt_left_for_the_person_stays_theirs_when_it_reappears() {
     assert!(due_for(&ledger, A).is_empty());
     // Nor after the daemon restarts, from what the store kept.
     let mut restarted = Ledger::default();
-    restarted.restore([((session, "r1".into()), prompt.clone(), 1_000)]);
+    restarted.restore([(key(session, "r1"), prompt.clone(), 1_000)]);
     restarted.observe(shown(), none(), 4_000);
     assert!(due_for(&restarted, A).is_empty());
 }
@@ -330,7 +342,7 @@ fn a_prompt_that_reappears_undecided_is_decided_afresh() {
 fn what_waits_when_the_automation_is_turned_on_stays_for_the_person() {
     let session = TerminalId::new();
     let mut ledger = Ledger::default();
-    let settled = ledger.settle_untracked([(session, request("old", "a"))], 0);
+    let settled = ledger.settle_untracked([here(session, request("old", "a"))], 0);
     assert_eq!(settled.len(), 1);
     ledger.observe(
         to_a([
@@ -350,7 +362,7 @@ fn a_session_the_automation_is_off_for_keeps_its_prompts_when_turned_back_on() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");
     let mut ledger = Ledger::default();
-    let observed = ledger.observe(nothing(), [(session, prompt.clone())], 0);
+    let observed = ledger.observe(nothing(), [here(session, prompt.clone())], 0);
     assert_eq!(observed.len(), 1);
     // Turned back on for the session: the prompt that waited stays.
     ledger.observe(to_a([(session, prompt.clone())]), none(), 1_000);
@@ -369,12 +381,12 @@ fn a_settled_prompt_stays_the_persons_while_it_waits_and_is_forgotten_once_gone(
     let session = TerminalId::new();
     let prompt = request("r1", "a");
     let mut ledger = Ledger::default();
-    ledger.settle_untracked([(session, prompt.clone())], 0);
+    ledger.settle_untracked([here(session, prompt.clone())], 0);
     // Left open for days, it is still never taken up, and the store is
     // told to keep it.
     let later = SETTLED_RETENTION_MS * 3;
     let observed = ledger.observe(to_a([(session, prompt.clone())]), none(), later);
-    assert_eq!(observed, vec![((session, "r1".into()), prompt.clone())]);
+    assert_eq!(observed, vec![(key(session, "r1"), prompt.clone())]);
     assert!(due_for(&ledger, A).is_empty());
     assert!(!ledger.is_active());
     // Once gone, it is forgotten a while after it was last seen waiting.
@@ -383,7 +395,7 @@ fn a_settled_prompt_stays_the_persons_while_it_waits_and_is_forgotten_once_gone(
     ledger.observe(nothing(), none(), later + SETTLED_RETENTION_MS);
     assert!(ledger.settled.is_empty());
     let mut recent = Ledger::default();
-    recent.settle_untracked([(session, prompt)], 0);
+    recent.settle_untracked([here(session, prompt)], 0);
     recent.observe(nothing(), none(), SETTLED_RETENTION_MS - 1);
     assert_eq!(recent.settled.len(), 1, "kept in case it reappears");
     recent.observe(nothing(), none(), SETTLED_RETENTION_MS);
@@ -438,7 +450,7 @@ fn a_turn_takes_the_oldest_first() {
     let due = due_for(&ledger, A);
     assert_eq!(
         due.iter()
-            .map(|(key, _)| key.1.as_str())
+            .map(|(key, _)| key.prompt.as_str())
             .collect::<Vec<_>>(),
         ["old", "new"]
     );
@@ -472,8 +484,8 @@ fn turning_an_automation_off_leaves_its_prompts_for_the_person() {
     let mut ledger = Ledger::default();
     ledger.observe(
         vec![
-            (A, session, request("r1", "x")),
-            (B, session, request("r2", "y")),
+            to(A, session, request("r1", "x")),
+            to(B, session, request("r2", "y")),
         ],
         none(),
         0,
@@ -481,14 +493,14 @@ fn turning_an_automation_off_leaves_its_prompts_for_the_person() {
     let turn = start(&mut ledger, A);
     let (ended, settled) = ledger.disarm(A, 1_000);
     assert_eq!(ended, Some(turn.clone()));
-    assert_eq!(settled, vec![((session, "r1".into()), request("r1", "x"))]);
+    assert_eq!(settled, vec![(key(session, "r1"), request("r1", "x"))]);
     let (_, key, expected) = &turn.prompts[0];
     assert_eq!(ledger.claim(key, expected, 1_000), Claim::Settled);
     // Turned back on, it does not take up what it left.
     ledger.observe(
         vec![
-            (A, session, request("r1", "x")),
-            (B, session, request("r2", "y")),
+            to(A, session, request("r1", "x")),
+            to(B, session, request("r2", "y")),
         ],
         none(),
         2_000,
@@ -504,8 +516,8 @@ fn each_automation_decides_its_own_prompts_in_its_own_turn() {
     let mut ledger = Ledger::default();
     ledger.observe(
         vec![
-            (A, first, request("r1", "x")),
-            (B, second, request("r2", "y")),
+            to(A, first, request("r1", "x")),
+            to(B, second, request("r2", "y")),
         ],
         none(),
         0,
@@ -525,10 +537,41 @@ fn a_prompt_keeps_the_automation_it_went_to_first() {
     let session = TerminalId::new();
     let prompt = request("r1", "x");
     let mut ledger = Ledger::default();
-    ledger.observe(vec![(A, session, prompt.clone())], none(), 0);
+    ledger.observe(vec![to(A, session, prompt.clone())], none(), 0);
     // Another automation now covers the session, as when one scoped to the
     // project is turned on: what already went to the first stays with it.
-    ledger.observe(vec![(B, session, prompt.clone())], none(), 1_000);
+    ledger.observe(vec![to(B, session, prompt.clone())], none(), 1_000);
     assert_eq!(due_for(&ledger, A).len(), 1);
     assert!(due_for(&ledger, B).is_empty());
+}
+
+#[test]
+fn a_devices_prompt_is_never_one_waiting_here() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Run tests");
+    let there = Key {
+        device: Some("desktop".into()),
+        ..Key::here(session, &prompt)
+    };
+    let shown = || {
+        vec![
+            to(A, session, prompt.clone()),
+            (A, there.clone(), prompt.clone()),
+        ]
+    };
+    let mut ledger = Ledger::default();
+    ledger.observe(shown(), none(), 0);
+    let turn = start(&mut ledger, A);
+    assert_eq!(turn.prompts.len(), 2);
+    // A session here shows only its own as being decided.
+    let [deciding] = ledger.deciding().try_into().unwrap();
+    assert_eq!(
+        (deciding.session, deciding.request_id),
+        (session, "r1".into())
+    );
+    // Settling the device's leaves the one here to be decided.
+    ledger.end_turn(A);
+    assert_eq!(ledger.claim(&there, &prompt, 1_000), Claim::Current);
+    assert!(ledger.is_settled(&there, &prompt));
+    assert!(ledger.is_current(&Key::here(session, &prompt), &prompt));
 }

@@ -146,6 +146,15 @@ pub(super) fn execute_with_context(
             let human = decisions_human(&decisions);
             (json!({"decisions": decisions}), human)
         }
+        Response::PromptDevices(devices) => {
+            let human = devices
+                .iter()
+                .filter(|device| device.allowed)
+                .map(|device| device.device.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (json!({"devices": devices}), human)
+        }
     };
     if let Some(outcome) = outcome {
         data["outcome"] = json!(outcome);
@@ -185,8 +194,12 @@ fn decisions_human(decisions: &[cagents::automations::prompts::Decision]) -> Str
     decisions
         .iter()
         .map(|decision| {
+            let place = decision
+                .device
+                .as_ref()
+                .map_or_else(String::new, |device| format!(" on {device}"));
             let mut line = format!(
-                "{} {} {}: {}",
+                "{}{place} {} {}: {}",
                 decision.session,
                 decision.outcome.label(),
                 decision.asked(),

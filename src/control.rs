@@ -3617,6 +3617,19 @@ impl ControlClient {
         self.request_named_until(request, deadline)
     }
 
+    /// One request about the prompts waiting on a device, over a connection
+    /// [`Self::prove_relay`] proved; `None` from a device whose daemon
+    /// predates answering them from another computer.
+    #[cfg(feature = "host")]
+    pub fn device_prompts(
+        &mut self,
+        request: crate::automations::prompts::remote::Request,
+        deadline: Instant,
+    ) -> Result<Option<crate::automations::prompts::remote::Reply>, ControlError> {
+        self.request_named_until(crate::terminal_ipc::named::DevicePrompts(request), deadline)
+            .map(|reply| reply.map(|reply| reply.0))
+    }
+
     /// Reads this daemon's current mail-relay state for each linked device
     /// whose agents are allowed, or `None` when the daemon predates the query.
     pub fn device_relay_statuses(

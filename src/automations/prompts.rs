@@ -133,6 +133,18 @@ impl Status {
     }
 }
 
+/// Whether the automations here that answer prompts in every project also
+/// answer those waiting on one linked device. Off until a person allows it;
+/// letting agents use the device doesn't.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptDevice {
+    pub device: String,
+    pub allowed: bool,
+    /// How the connection the device's prompts come over stands, while it is
+    /// allowed and an automation here answers them.
+    pub state: Option<crate::device_trust::RelayState>,
+}
+
 fn requests_in(prompts: &[PromptRef], session: TerminalId) -> impl Iterator<Item = &str> {
     prompts
         .iter()
@@ -190,6 +202,9 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
     pub id: Uuid,
+    /// The linked device the session is on, or none for this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// The session whose prompt it was.
     pub session: TerminalId,
     pub request_id: String,
@@ -357,6 +372,9 @@ pub struct PromptContext {
     /// How the automation's reply names this prompt.
     #[serde(skip)]
     pub reference: String,
+    /// The linked device its session is on, or none for this computer.
+    #[serde(skip)]
+    pub device: Option<String>,
     pub request: chat::Request,
     pub provider: Provider,
     pub directory: std::path::PathBuf,
@@ -419,6 +437,13 @@ pub fn input(prompts: &[PromptContext]) -> String {
                 .as_deref()
                 .unwrap_or("(provider default)"),
         );
+        if let Some(device) = &prompt.device {
+            let _ = writeln!(
+                text,
+                "Computer: {}, not this one, so its files can't be read from here",
+                one_line(device)
+            );
+        }
         if let Some(task) = &prompt.task {
             let author = if task.by_person {
                 "written by the person"

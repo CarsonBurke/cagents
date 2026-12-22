@@ -398,6 +398,15 @@ pub fn not_allowed(device: &str) -> String {
     )
 }
 
+/// The refusal when a person has not let automations here answer the prompts
+/// on `device`.
+#[cfg(feature = "host")]
+pub fn prompts_not_allowed(device: &str) -> String {
+    format!(
+        "Automations on this computer are not allowed to answer prompts on {device}. A person can allow it by running `cagents device allow-prompts {device}` in a system terminal outside cagents."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

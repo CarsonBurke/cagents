@@ -74,6 +74,19 @@ impl ControlClient {
             },
         };
 
+        // Nothing else says whether a daemon that carries every automation
+        // request knows these: it reads each by its name.
+        if matches!(
+            operation,
+            Request::PromptDevices | Request::SetPromptDevice { .. }
+        ) && !self.supports(Capability::DevicePrompts)
+        {
+            return Err(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: "Update the daemon to answer the prompts waiting on linked devices".into(),
+                retryable: false,
+            });
+        }
         if self.supports(Capability::AutomationJson) {
             let request = self.for_device_with(
                 ClientRequest::Automation {
@@ -209,7 +222,9 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
     match operation {
         Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
-        | Request::PromptDecisions { .. } => Some(ANSWERING),
+        | Request::PromptDecisions { .. }
+        | Request::PromptDevices
+        | Request::SetPromptDevice { .. } => Some(ANSWERING),
         Request::Create { definition }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {

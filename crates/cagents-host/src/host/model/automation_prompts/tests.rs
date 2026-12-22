@@ -77,6 +77,7 @@ fn request(id: &str) -> chat::Request {
 fn decision(session: TerminalId, automation: Option<Uuid>, at_ms: u64) -> Decision {
     Decision {
         id: Uuid::new_v4(),
+        device: None,
         session,
         request_id: format!("r{at_ms}"),
         prompt: "Run tests".into(),

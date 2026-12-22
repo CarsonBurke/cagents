@@ -2,6 +2,9 @@
 //! whether sessions here may use them. See [`cagents::device_trust`].
 
 use super::*;
+use cagents::automations::{
+    Request as AutomationRequest, Response as AutomationResponse, prompts::PromptDevice,
+};
 use cagents::device_trust::{DeviceRelayStatus, LinkKey, LinkStatus, RelayState, Reply, Request};
 
 use cagents::control::grammar::devices::*;
@@ -35,6 +38,12 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
     // This computer's daemon first: selecting the device routes every later
     // connection there.
     let mut local = control_daemon_client()?;
+    if let DeviceCommand::AllowPrompts { name } = command {
+        return set_prompts_allowed(&mut local, name, true);
+    }
+    if let DeviceCommand::DenyPrompts { name } = command {
+        return set_prompts_allowed(&mut local, name, false);
+    }
     let mut trust = |request| local.device_trust(request).map_err(protocol_error);
     match command {
         DeviceCommand::List => {
@@ -44,7 +53,9 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            list(&links, &relay)
+            let prompts =
+                prompt_devices(&mut local, AutomationRequest::PromptDevices).unwrap_or_default();
+            list(&links, &relay, &prompts)
         }
         DeviceCommand::Link { name, allow_agents } => {
             let device = saved(&name)?;
@@ -75,9 +86,10 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 },
             })
         }
-        DeviceCommand::Update { .. } | DeviceCommand::RetireWindow { .. } => {
-            unreachable!("handled before the local daemon")
-        }
+        DeviceCommand::Update { .. }
+        | DeviceCommand::RetireWindow { .. }
+        | DeviceCommand::AllowPrompts { .. }
+        | DeviceCommand::DenyPrompts { .. } => unreachable!("handled above"),
         DeviceCommand::AllowAgents { name } => set_allowed(&mut trust, name, true),
         DeviceCommand::DenyAgents { name } => set_allowed(&mut trust, name, false),
         DeviceCommand::Unlink { name } => {
@@ -320,6 +332,47 @@ fn set_allowed(
     })
 }
 
+/// Asks about, or sets, which devices' prompts automations here answer.
+fn prompt_devices(
+    local: &mut ControlClient,
+    request: AutomationRequest,
+) -> Result<Vec<PromptDevice>, AppError> {
+    match local
+        .automation_with_visibility(effective_authority(), request)
+        .map_err(protocol_error)?
+    {
+        AutomationResponse::PromptDevices(devices) => Ok(devices),
+        _ => Err(AppError::new("device", "unexpected reply about prompts")),
+    }
+}
+
+fn set_prompts_allowed(
+    local: &mut ControlClient,
+    name: String,
+    allowed: bool,
+) -> Result<CommandOutput, AppError> {
+    let request = AutomationRequest::SetPromptDevice {
+        device: name.clone(),
+        allowed,
+    };
+    prompt_devices(local, request)?;
+    Ok(CommandOutput {
+        command: if allowed {
+            "device.allow_prompts"
+        } else {
+            "device.deny_prompts"
+        },
+        data: json!({ "device": name, "prompts_allowed": allowed }),
+        human: if allowed {
+            format!(
+                "Automations on this computer that answer prompts in every project may now answer {name}'s."
+            )
+        } else {
+            format!("Automations on this computer no longer answer prompts on {name}.")
+        },
+    })
+}
+
 /// The identity this computer links to `device` with. Linking again
 /// replaces only the key: this computer keeps its identity on the device, so
 /// the agents its sessions started there stay theirs.
@@ -412,19 +465,29 @@ fn relay_json_state(state: &RelayState) -> &'static str {
     }
 }
 
-fn list(reply: &Reply, relay: &[DeviceRelayStatus]) -> Result<CommandOutput, AppError> {
+fn list(
+    reply: &Reply,
+    relay: &[DeviceRelayStatus],
+    prompts: &[PromptDevice],
+) -> Result<CommandOutput, AppError> {
     let Reply::Links(links) = reply else {
         return Err(AppError::new("device", "unexpected reply to listing links"));
     };
     let devices = cagents::device::list().map_err(|error| AppError::new("device", error))?;
-    Ok(format_device_list(&devices, links, relay))
+    Ok(format_device_list(&devices, links, relay, prompts))
 }
 
 fn format_device_list(
     devices: &[cagents::device::Device],
     links: &[LinkStatus],
     relay: &[DeviceRelayStatus],
+    prompts: &[PromptDevice],
 ) -> CommandOutput {
+    let prompts = |device: &cagents::device::Device| {
+        prompts
+            .iter()
+            .find(|grant| grant.device == device.name && grant.allowed)
+    };
     let rows: Vec<Value> = devices
         .iter()
         .map(|device| {
@@ -439,9 +502,16 @@ fn format_device_list(
                 "linked": link.is_some(),
                 "agents_allowed": link.is_some_and(|link| link.agents_allowed),
                 "relay": relay_state.map(relay_json_state),
+                "prompts_allowed": prompts(device).is_some(),
             });
             if let Some(RelayState::BackingOff { reason }) = relay_state {
                 row["relay_error"] = json!(reason);
+            }
+            if let Some(state) = prompts(device).and_then(|grant| grant.state.as_ref()) {
+                row["prompts_relay"] = json!(relay_json_state(state));
+                if let RelayState::BackingOff { reason } = state {
+                    row["prompts_relay_error"] = json!(reason);
+                }
             }
             row
         })
@@ -450,8 +520,8 @@ fn format_device_list(
         "No saved devices. Add one with Connect to a device… in the app.".to_owned()
     } else {
         let mut lines = vec![format!(
-            "{:<16}  {:<24}  {:<12}  {}",
-            "DEVICE", "SSH HOST", "AGENTS", "RELAY"
+            "{:<16}  {:<24}  {:<12}  {:<12}  {}",
+            "DEVICE", "SSH HOST", "AGENTS", "RELAY", "PROMPTS"
         )];
         for device in devices {
             let link = links.iter().find(|link| link.device == device.name);
@@ -460,7 +530,7 @@ fn format_device_list(
                 .and_then(|_| relay.iter().find(|entry| entry.device == device.name))
                 .map(|entry| &entry.state);
             lines.push(format!(
-                "{:<16}  {:<24}  {:<12}  {}",
+                "{:<16}  {:<24}  {:<12}  {:<12}  {}",
                 device.name,
                 device.host,
                 match link {
@@ -469,6 +539,18 @@ fn format_device_list(
                     Some(_) => "not allowed",
                 },
                 relay_state.map_or_else(|| "-".into(), relay_label),
+                match (link, prompts(device)) {
+                    (None, _) => "-".into(),
+                    (Some(_), None) => "not allowed".into(),
+                    // Nothing connects while no automation would answer them.
+                    (Some(_), Some(PromptDevice { state: None, .. })) => "allowed".into(),
+                    (
+                        Some(_),
+                        Some(PromptDevice {
+                            state: Some(state), ..
+                        }),
+                    ) => format!("allowed, {}", relay_label(state)),
+                },
             ));
         }
         lines.join("\n")
@@ -546,7 +628,31 @@ mod tests {
             },
         ];
 
-        let out = format_device_list(&devices, &links, &relay);
+        let prompts = [
+            ("buildbox", true, Some(RelayState::Connected)),
+            ("lab", true, None),
+            ("legacy", false, None),
+        ]
+        .map(|(device, allowed, state)| PromptDevice {
+            device: device.into(),
+            allowed,
+            state,
+        });
+
+        let out = format_device_list(&devices, &links, &relay, &prompts);
+        let ends = |row: usize, text: &str| {
+            let line = out.human.lines().nth(row).unwrap();
+            assert!(line.ends_with(text), "{line}");
+        };
+        ends(0, "PROMPTS");
+        ends(1, "allowed, connected");
+        ends(2, "  allowed");
+        ends(3, "not allowed");
+        ends(5, "-");
+        assert_eq!(out.data["devices"][0]["prompts_allowed"], true);
+        assert_eq!(out.data["devices"][0]["prompts_relay"], "connected");
+        assert_eq!(out.data["devices"][2]["prompts_allowed"], false);
+
         assert!(out.human.contains("RELAY"), "{}", out.human);
         assert!(out.human.contains("connected"), "{}", out.human);
         assert!(

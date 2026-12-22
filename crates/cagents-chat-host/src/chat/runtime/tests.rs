@@ -7705,6 +7705,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     let request = snapshot.requests[0].clone();
     let decision = |reason: &str| Decision {
         id: uuid::Uuid::new_v4(),
+        device: None,
         session: crate::model::TerminalId::new(),
         request_id: request.id.clone(),
         prompt: request.title.clone(),

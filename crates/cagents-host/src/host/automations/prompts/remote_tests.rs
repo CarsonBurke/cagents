@@ -124,7 +124,7 @@ impl Device {
 }
 
 /// Starts an agent and returns its session once it waits on a prompt.
-fn ask(host: &SharedHost, submit: Submit) -> TerminalId {
+pub(in super::super) fn ask(host: &SharedHost, submit: Submit) -> TerminalId {
     let accepted = agent_execution::submit(host, &Authority::default(), submit).unwrap();
     let mut session = None;
     eventually(
@@ -148,7 +148,7 @@ fn ask(host: &SharedHost, submit: Submit) -> TerminalId {
     session.unwrap()
 }
 
-fn verdict(decision: VerdictKind, action: Option<&str>) -> Verdict {
+pub(in super::super) fn verdict(decision: VerdictKind, action: Option<&str>) -> Verdict {
     Verdict {
         reference: String::new(),
         decision,

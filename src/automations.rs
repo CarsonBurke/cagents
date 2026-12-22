@@ -120,6 +120,14 @@ pub enum Request {
         session: Option<crate::model::TerminalId>,
         limit: usize,
     },
+    /// The linked devices, and whether automations here answer the prompts
+    /// waiting on each.
+    PromptDevices,
+    /// Lets them answer one device's prompts, or stops them.
+    SetPromptDevice {
+        device: String,
+        allowed: bool,
+    },
 }
 
 impl Request {
@@ -161,6 +169,7 @@ pub enum Response {
     Audit(LifecyclePage),
     PromptAnswering(prompts::Status),
     PromptDecisions(Vec<prompts::Decision>),
+    PromptDevices(Vec<prompts::PromptDevice>),
 }
 
 /// Actor classes describe the admitted operation, never a guessed person.

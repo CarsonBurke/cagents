@@ -346,10 +346,12 @@ there.
 
 | Command | What it does |
 | --- | --- |
-| `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). |
+| `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). Also whether automations here may answer its prompts and, while one does, that connection's state. |
 | `cagents device link NAME [--allow-agents]` | Links a saved device. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
 | `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
+| `cagents device allow-prompts NAME` | Lets automations on this computer answer the prompts waiting on a linked device. |
+| `cagents device deny-prompts NAME` | Stops them. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 
 Only a person may link, allow, deny or unlink: the CLI refuses these commands
@@ -379,6 +381,41 @@ with. When `unlink` reaches the device, the device
 closes that computer's connections at once, as it does when a device is linked
 again with a new key. Unlinking deletes the key here at once, so no connection
 can be proved again even when the device cannot be reached to forget it.
+
+## Answering a device's prompts
+
+An automation on this computer that [answers permission prompts](user-guide.md#automations-that-answer-permission-prompts)
+in every project can answer those waiting on a linked device too, so one
+Permission reviewer covers every computer you use. It is off for each device
+until you allow it, whether or not agents may use the device:
+
+```console
+cagents device allow-prompts build-host
+```
+
+Linking the device again turns it off, as it does agents. Once on, the oldest
+such automation decides the device's prompts beside this computer's own, in the
+same runs, and each run is told which computer a prompt is from. The device's
+own automations come first: only prompts none of them covers are offered.
+Turning answering off for a session on the device keeps its prompts from this
+computer as well.
+
+This computer's daemon keeps a connection open to the device, as it does for
+mail, and the device sends its waiting prompts down it: what each asks, the
+session's title, directory, task and latest messages, but no secret. The
+decision goes back the same way. The device checks it as it would one of its
+own automations' (the answer must be one the prompt offers, and never a lasting
+permission) and applies it only while that very prompt still waits, so you can
+answer first on either computer. The session's transcript there says which
+computer decided, as in "Approved by Permission reviewer on laptop: …", and
+`cagents automation decisions` here says which device the session is on.
+
+Prompts that were already waiting when you allow it, or turn the automation on,
+are decided as well. While the device is out of reach no run is started for its
+prompts, and a decision already made is delivered once the connection returns if
+the prompt still waits. A prompt no run could decide is left for you on the
+device. A device whose cagents is too old says `waiting for update` in
+`cagents device list`; its prompts stay yours until you update it.
 
 ## Explicit daemon endpoints
 

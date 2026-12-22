@@ -249,7 +249,9 @@ fn process_user(
         }
         request @ (Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
-        | Request::PromptDecisions { .. }) => {
+        | Request::PromptDecisions { .. }
+        | Request::PromptDevices
+        | Request::SetPromptDevice { .. }) => {
             return super::prompts::process(host, request).map_err(Into::into);
         }
     };

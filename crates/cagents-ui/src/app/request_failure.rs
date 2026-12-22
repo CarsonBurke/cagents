@@ -58,7 +58,8 @@ impl Activity {
             | Request::ShowFiring { .. }
             | Request::ShowRun { .. }
             | Request::PromptAnswering
-            | Request::PromptDecisions { .. } => Self::ViewAutomations,
+            | Request::PromptDecisions { .. }
+            | Request::PromptDevices => Self::ViewAutomations,
             Request::Proposal { .. } | Request::PendingProposals { .. } => Self::ViewApprovals,
             Request::ResolveProposal { .. } => Self::DecideApproval,
             Request::Audit { .. } => Self::ViewLifecycle,
@@ -67,7 +68,8 @@ impl Activity {
             | Request::SetEnabled { .. }
             | Request::Remove { .. }
             | Request::Propose { .. }
-            | Request::SetSessionPrompts { .. } => Self::ChangeAutomations,
+            | Request::SetSessionPrompts { .. }
+            | Request::SetPromptDevice { .. } => Self::ChangeAutomations,
             Request::RunNow { .. } | Request::Cancel { .. } => Self::RunAutomations,
         }
     }

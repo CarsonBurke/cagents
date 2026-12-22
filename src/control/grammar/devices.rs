@@ -1,7 +1,7 @@
 #[derive(Debug, clap::Subcommand)]
 #[command(defer = true)]
 pub enum DeviceCommand {
-    /// List saved devices, which are linked, and which agents here may use.
+    /// List saved devices, which are linked, and what agents and automations here may do there.
     List,
     /// Link a saved device to this computer.
     #[command(
@@ -25,6 +25,20 @@ pub enum DeviceCommand {
         after_help = "Their agents there keep running; a person on that device can still reach them."
     )]
     DenyAgents {
+        /// A linked device's name.
+        name: String,
+    },
+    /// Let automations on this computer answer the permission prompts waiting on a linked device.
+    #[command(
+        after_help = "Run it in a system terminal outside cagents. It covers what an automation that answers prompts in every project would answer here, once no automation on the device does."
+    )]
+    AllowPrompts {
+        /// A linked device's name.
+        name: String,
+    },
+    /// Stop automations on this computer from answering a device's prompts.
+    #[command(after_help = "Run it in a system terminal outside cagents.")]
+    DenyPrompts {
         /// A linked device's name.
         name: String,
     },

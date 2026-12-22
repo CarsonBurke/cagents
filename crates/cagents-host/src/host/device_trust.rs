@@ -422,6 +422,9 @@ struct StoredLink {
     peer: uuid::Uuid,
     key: StoredKey,
     agents_allowed: bool,
+    /// Whether the automations here may answer the prompts waiting there.
+    #[serde(default)]
+    prompts_allowed: bool,
     linked_at: u64,
 }
 
@@ -570,6 +573,7 @@ impl Store {
                     peer,
                     key: StoredKey(key),
                     agents_allowed,
+                    prompts_allowed: false,
                     linked_at: now(),
                 });
                 self.links.sort_by(|a, b| a.device.cmp(&b.device));
@@ -696,6 +700,7 @@ pub(in crate::host) fn process_with(
     }
     if relinked {
         super::agent_execution::mailbox::links_changed(host);
+        super::automations::prompts::links_changed(host);
     }
     Ok(reply)
 }
@@ -892,28 +897,44 @@ pub(in crate::host) fn peer_label_at(path: &Path, peer: uuid::Uuid) -> Option<St
         .filter(|label| !label.is_empty())
 }
 
-/// What this daemon presents to carry its sessions' mail to and from
-/// `device`: the peer its link names this computer as, and the relay proof
-/// for `nonce`, while a person allows sessions here to use the device.
-pub(crate) fn sign_relay(
-    device: &str,
-    nonce: &[u8; SECRET_BYTES],
-) -> Result<(uuid::Uuid, [u8; SECRET_BYTES]), ProtocolError> {
-    sign_relay_at(&store_path().map_err(store_failed)?, device, nonce)
+/// What a connection this daemon keeps to a linked device is for, each of
+/// which a person allows by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum Purpose {
+    /// Carrying the mail of sessions here that use the device.
+    Mail,
+    /// Answering the device's prompts with the automations here.
+    Prompts,
 }
 
-pub(in crate::host) fn sign_relay_at(
-    path: &Path,
+impl StoredLink {
+    fn allows(&self, purpose: Purpose) -> bool {
+        match purpose {
+            Purpose::Mail => self.agents_allowed,
+            Purpose::Prompts => self.prompts_allowed,
+        }
+    }
+}
+
+/// What this daemon presents to reach `device` for `purpose`: the peer its
+/// link names this computer as, and the relay proof for `nonce`, while a
+/// person allows it.
+pub(in crate::host) fn sign_relay(
     device: &str,
     nonce: &[u8; SECRET_BYTES],
+    purpose: Purpose,
 ) -> Result<(uuid::Uuid, [u8; SECRET_BYTES]), ProtocolError> {
+    let path = store_path().map_err(store_failed)?;
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
-    let store = Store::load(path).map_err(store_failed)?;
+    let store = Store::load(&path).map_err(store_failed)?;
     let link = store
         .link(device)
         .ok_or_else(|| denied(crate::device_trust::unlinked(device)))?;
-    if !link.agents_allowed {
-        return Err(denied(crate::device_trust::not_allowed(device)));
+    if !link.allows(purpose) {
+        return Err(denied(match purpose {
+            Purpose::Mail => crate::device_trust::not_allowed(device),
+            Purpose::Prompts => crate::device_trust::prompts_not_allowed(device),
+        }));
     }
     Ok((
         link.peer,
@@ -921,16 +942,45 @@ pub(in crate::host) fn sign_relay_at(
     ))
 }
 
-/// The devices whose links allow sessions here to use them.
-pub(crate) fn allowed_devices() -> Result<Vec<String>, String> {
+/// The devices a person allows this computer to reach for `purpose`.
+pub(in crate::host) fn allowed_devices(purpose: Purpose) -> Result<Vec<String>, String> {
     let path = store_path()?;
     let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
     Ok(Store::load(&path)?
         .links
         .iter()
-        .filter(|link| link.agents_allowed)
+        .filter(|link| link.allows(purpose))
         .map(|link| link.device.clone())
         .collect())
+}
+
+/// Every linked device, and whether automations here may answer its prompts.
+pub(in crate::host) fn prompt_devices() -> Result<Vec<(String, bool)>, String> {
+    let path = store_path()?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(Store::load(&path)?
+        .links
+        .into_iter()
+        .map(|link| (link.device, link.prompts_allowed))
+        .collect())
+}
+
+/// Lets automations here answer `device`'s prompts, or stops them. Returns
+/// whether that changed anything.
+pub(in crate::host) fn allow_prompts(device: &str, allowed: bool) -> Result<bool, String> {
+    let path = store_path()?;
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut store = Store::load(&path)?;
+    let link = store
+        .links
+        .iter_mut()
+        .find(|link| link.device == device)
+        .ok_or_else(|| format!("{device} is not linked to this computer"))?;
+    if std::mem::replace(&mut link.prompts_allowed, allowed) == allowed {
+        return Ok(false);
+    }
+    store.save(&path)?;
+    Ok(true)
 }
 
 /// Signs `nonce` from `device` for the live session `authority` was issued

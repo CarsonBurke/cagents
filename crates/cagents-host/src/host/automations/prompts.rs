@@ -14,6 +14,7 @@
 //! other: they reuse its agent or start a new one as it says, show in its
 //! history, and stop when it is turned off.
 
+mod devices;
 mod ledger;
 mod remote;
 
@@ -29,6 +30,7 @@ use std::{
 
 use uuid::Uuid;
 
+use self::devices::Devices;
 pub(super) use self::ledger::SETTLED_RETENTION_MS;
 use self::ledger::{Claim, Key, Ledger, Routed, Turn};
 pub(in crate::host) use self::remote::{Offers, serve};
@@ -36,11 +38,14 @@ use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
     automations::{
         Firing, FiringState, PromptScope, Request, Response,
-        prompts::{self as shared, Coverage, Decision, Outcome, PromptRef, Status},
+        prompts::{
+            self as shared, Coverage, Decision, Outcome, PromptDevice, PromptRef, Status, Verdict,
+            remote::Decider,
+        },
     },
     chat,
     host::{
-        agent_execution,
+        agent_execution, device_trust as trust,
         model::automation_prompts::{Answerer, route},
         state::{HostLock, SharedHost},
         wake::Wake,
@@ -76,6 +81,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
         wake: Wake::default(),
         work: Mutex::default(),
         progress: Mutex::default(),
+        devices: Devices::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -107,6 +113,14 @@ pub(in crate::host) fn automations_changed(host: &SharedHost) {
     }
 }
 
+/// Tells it which linked devices' prompts it may answer has changed.
+pub(in crate::host) fn links_changed(host: &SharedHost) {
+    if let Some(handle) = handle(host) {
+        handle.0.devices.links_changed();
+        handle.wake();
+    }
+}
+
 fn handle(host: &SharedHost) -> Option<Handle> {
     host.services().prompt_answering()
 }
@@ -127,6 +141,7 @@ impl Drop for Answering {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.handle.0.devices.stop();
     }
 }
 
@@ -140,9 +155,12 @@ struct Inner {
     /// How the prompts stood at the last look, for a reader that must not
     /// wait behind `work`, which is held while a run starts.
     progress: Mutex<Progress>,
+    /// The linked devices whose prompts it answers too.
+    devices: Devices,
 }
 
-/// The prompts runs are deciding, and those that wait to be tried again.
+/// The prompts here that runs are deciding, and those that wait to be tried
+/// again.
 #[derive(Debug, Clone, Default)]
 struct Progress {
     deciding: Vec<PromptRef>,
@@ -217,7 +235,8 @@ impl Work {
     /// already waits when an automation is turned on is the person's, and
     /// returned for the store to keep. One that was on before the daemon
     /// started keeps what it had not decided; what was the person's then is
-    /// settled already.
+    /// settled already. A device's prompts can't be told apart so, as they are
+    /// known only once it is in reach: all of them are decided.
     fn arm(
         &mut self,
         answerers: &[Answerer],
@@ -235,8 +254,8 @@ impl Work {
         }
         let waiting = pending
             .iter()
-            .filter(|(owner, _, _)| !resuming && fresh.contains(owner))
-            .map(|(_, session, request)| (*session, request.clone()));
+            .filter(|(owner, key, _)| !resuming && key.is_here() && fresh.contains(owner))
+            .map(|(_, key, request)| (key.clone(), request.clone()));
         self.ledger.settle_untracked(waiting, now)
     }
 
@@ -268,10 +287,13 @@ enum Tick {
 }
 
 /// A resolved verdict, claimed under the work lock and delivered outside it.
+#[derive(Clone)]
 struct PendingAnswer {
     key: Key,
     expected: chat::Request,
     answer: Option<chat::Command>,
+    /// What `answer` was read from, for a device to check itself.
+    verdict: Verdict,
     decision: Decision,
     /// The automation's edit it was decided under, and its name.
     revision: u64,
@@ -304,6 +326,28 @@ impl By {
     }
 }
 
+impl PendingAnswer {
+    /// What became of it once its automation may no longer answer.
+    fn withdrawn(&self) -> Decision {
+        withdrawn(
+            &self.key,
+            &self.expected,
+            By::decided(&self.decision),
+            self.decision.at_ms,
+        )
+    }
+}
+
+/// Whether the automation that decided `pending` is still on, at the edit it
+/// was decided under.
+fn stands(registry: &agent_execution::SharedRegistry, pending: &PendingAnswer) -> bool {
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .automation(By::decided(&pending.decision).automation)
+        .is_ok_and(|automation| automation.enabled && automation.revision == pending.revision)
+}
+
 fn now() -> Result<u64, String> {
     chat::now_ms().ok_or_else(|| "The system clock is outside the supported range".into())
 }
@@ -334,7 +378,7 @@ impl Handle {
                 let mut work = self.work();
                 work.ledger.restore(settled.into_iter().map(|prompt| {
                     (
-                        (prompt.session, prompt.request.id.clone()),
+                        Key::here(prompt.session, &prompt.request),
                         prompt.request,
                         prompt.at_ms,
                     )
@@ -365,6 +409,9 @@ impl Handle {
             drop(host);
             let progress = {
                 let work = self.work();
+                self.0
+                    .devices
+                    .leave(|key, request| work.ledger.is_settled(key, request));
                 Progress {
                     deciding: work.ledger.deciding(),
                     retrying: work.ledger.retrying(),
@@ -410,8 +457,9 @@ impl Handle {
             Tick::End(..) => unreachable!("ended above"),
             Tick::Deliver(registry, answers) => {
                 for answer in answers {
-                    let decision = self.deliver(host, &registry, answer);
-                    record(&registry, &decision);
+                    if let Some(decision) = self.deliver(host, &registry, answer) {
+                        record(&registry, &decision);
+                    }
                 }
                 // Look again with the resulting prompts before starting the
                 // next run.
@@ -441,6 +489,15 @@ impl Handle {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             (registry.prompt_answerers()?, registry.prompt_opt_outs()?)
         };
+        // Only one that answers in every project covers what isn't on this
+        // computer, so a single one decides for every device.
+        let elsewhere = route(&answerers, None).map(|answerer| Decider {
+            automation: answerer.id,
+            name: answerer.name.clone(),
+        });
+        for untold in self.0.devices.follow(self, elsewhere.clone()) {
+            record(&registry, &untold.withdrawn());
+        }
         let broker = host.services().automations();
         let mut work = self.work();
         // One turned off, edited or removed since the last look stops; what
@@ -466,7 +523,18 @@ impl Handle {
             work.looked = true;
             return Ok(Tick::Wait(None));
         }
-        let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
+        let (mut pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
+        if let Some(decider) = &elsewhere {
+            let waiting = self
+                .0
+                .devices
+                .waiting(|key, request| work.ledger.is_current(key, request));
+            pending.extend(
+                waiting
+                    .into_iter()
+                    .map(|(key, request)| (decider.automation, key, request)),
+            );
+        }
         let settled = work.arm(&answerers, &pending, now);
         keep_settled(&registry, &settled, now);
         let observed = work.ledger.observe(pending, withheld, now);
@@ -671,10 +739,15 @@ impl Handle {
         let described: Vec<((Key, chat::Request), shared::PromptContext)> = due
             .into_iter()
             .filter_map(|(key, request)| {
-                match context(host, registry, key.0, &request, String::new()) {
+                let context = if key.is_here() {
+                    context(host, registry, key.session, &request, String::new())
+                } else {
+                    self.0.devices.context(&key, String::new())
+                };
+                match context {
                     Ok(context) => Some(((key, request), context)),
                     Err(error) => {
-                        tracing::debug!(%error, session = %key.0, "a prompt can no longer be answered");
+                        tracing::debug!(%error, session = %key.session, "a prompt can no longer be answered");
                         if work.ledger.settle(&key, &request, now) {
                             keep_settled(registry, &[(key, request)], now);
                         }
@@ -765,9 +838,12 @@ impl Handle {
             let resolution = verdicts
                 .as_ref()
                 .map_err(Clone::clone)
-                .and_then(|verdicts| shared::resolve(expected, &verdicts.get(reference)?));
-            let resolution = match resolution {
-                Ok(resolution) => resolution,
+                .and_then(|verdicts| {
+                    let verdict = verdicts.get(reference)?;
+                    Ok((shared::resolve(expected, &verdict)?, verdict))
+                });
+            let (resolution, verdict) = match resolution {
+                Ok(resolved) => resolved,
                 Err(error) => {
                     record(registry, &failed(key, expected, &error, by, now));
                     continue;
@@ -783,6 +859,7 @@ impl Handle {
                 key: key.clone(),
                 expected: expected.clone(),
                 answer: resolution.answer,
+                verdict,
                 decision,
                 revision: answerer.revision,
                 name: answerer.name.clone(),
@@ -793,7 +870,7 @@ impl Handle {
 
     /// Sends a verdict to its session, unless the automation was turned
     /// off, edited, or turned off for the session since it began. Returns
-    /// the decision as it ended.
+    /// the decision as it ended, or none when a device is to say.
     ///
     /// No lock is held over the send. A switch acknowledged before the check
     /// stops the answer; one that lands while it is being sent can't, but
@@ -804,34 +881,38 @@ impl Handle {
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
         pending: PendingAnswer,
-    ) -> Decision {
+    ) -> Option<Decision> {
+        if !pending.key.is_here() {
+            return self
+                .0
+                .devices
+                .answer(pending)
+                .map(|untold| untold.withdrawn());
+        }
+        let answered = {
+            let session = pending.key.session;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let lineage = registry
+                .session_lineage(session)
+                .ok()
+                .flatten()
+                .map_or(session, |lineage| lineage.0);
+            registry
+                .prompt_opt_outs()
+                .is_ok_and(|opt_outs| !opt_outs.contains(&session) && !opt_outs.contains(&lineage))
+        };
+        if !answered || !stands(registry, &pending) {
+            return Some(pending.withdrawn());
+        }
         let PendingAnswer {
             key,
             expected,
             answer,
             decision,
-            revision,
             name,
+            ..
         } = pending;
-        let by = By::decided(&decision);
-        let still_on = {
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let lineage = registry
-                .session_lineage(key.0)
-                .ok()
-                .flatten()
-                .map_or(key.0, |lineage| lineage.0);
-            registry
-                .automation(by.automation)
-                .is_ok_and(|automation| automation.enabled && automation.revision == revision)
-                && registry.prompt_opt_outs().is_ok_and(|opt_outs| {
-                    !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage)
-                })
-        };
-        if !still_on {
-            return withdrawn(&key, &expected, by, decision.at_ms);
-        }
-        send(host, &key, &expected, answer, decision, &name)
+        Some(send(host, &key, &expected, answer, decision, &name))
     }
 
     /// Records what became of a turn's prompts when its answer could no
@@ -999,6 +1080,13 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
                 .prompt_decisions(automation, session, limit)
                 .map(Response::PromptDecisions);
         }
+        Request::PromptDevices => return linked_devices(host).map(Response::PromptDevices),
+        Request::SetPromptDevice { device, allowed } => {
+            if trust::allow_prompts(&device, allowed)? {
+                links_changed(host);
+            }
+            return linked_devices(host).map(Response::PromptDevices);
+        }
         _ => return Err("Not a request about answering permission prompts".into()),
     }
     status(host, &registry).map(Response::PromptAnswering)
@@ -1009,6 +1097,23 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
 /// still reopening the workspace is about to start it.
 fn answering_runs(host: &SharedHost) -> bool {
     handle(host).is_some() || crate::host::workspace_reopening(host)
+}
+
+/// Every linked device, and whether the automations here answer its prompts.
+fn linked_devices(host: &SharedHost) -> Result<Vec<PromptDevice>, String> {
+    let mut states: BTreeMap<_, _> = handle(host)
+        .map_or_else(Vec::new, |handle| handle.0.devices.statuses())
+        .into_iter()
+        .map(|status| (status.device, status.state))
+        .collect();
+    Ok(trust::prompt_devices()?
+        .into_iter()
+        .map(|(device, allowed)| PromptDevice {
+            state: states.remove(&device).filter(|_| allowed),
+            allowed,
+            device,
+        })
+        .collect())
 }
 
 /// Which automation answers each live session's prompts, and which prompts
@@ -1163,17 +1268,20 @@ fn record(registry: &agent_execution::SharedRegistry, decision: &Decision) {
     }
 }
 
+/// Keeps the prompts of `settled` waiting here as the person's, across a
+/// restart too. A device keeps its own once told.
 fn keep_settled(
     registry: &agent_execution::SharedRegistry,
     settled: &[(Key, chat::Request)],
     now: u64,
 ) {
-    if settled.is_empty() {
+    if !settled.iter().any(|(key, _)| key.is_here()) {
         return;
     }
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    for ((session, _), request) in settled {
-        if let Err(error) = registry.settle_prompt(*session, request, now, SETTLED_RETENTION_MS) {
+    for (key, request) in settled.iter().filter(|(key, _)| key.is_here()) {
+        if let Err(error) = registry.settle_prompt(key.session, request, now, SETTLED_RETENTION_MS)
+        {
             tracing::warn!(%error, "cannot keep a prompt that stays the person's");
         }
     }
@@ -1221,7 +1329,8 @@ fn still_shown(
 fn decision(key: &Key, request: &chat::Request, by: By, now: u64) -> Decision {
     Decision {
         id: Uuid::new_v4(),
-        session: key.0,
+        device: key.device.clone(),
+        session: key.session,
         request_id: request.id.clone(),
         prompt: shared::title(request),
         outcome: Outcome::Failed,
@@ -1351,7 +1460,7 @@ fn scan(
     registry: &agent_execution::SharedRegistry,
     answerers: &[Answerer],
     opt_outs: &[TerminalId],
-) -> Result<(Vec<Routed>, Vec<(TerminalId, chat::Request)>), String> {
+) -> Result<(Vec<Routed>, Vec<(Key, chat::Request)>), String> {
     let waiting = waiting(host);
     if waiting.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -1372,12 +1481,16 @@ fn scan(
             .session_lineage(session)?
             .map_or(session, |lineage| lineage.0);
         if opt_outs.contains(&session) || opt_outs.contains(&lineage) {
-            withheld.extend(requests.into_iter().map(|request| (session, request)));
+            withheld.extend(
+                requests
+                    .into_iter()
+                    .map(|request| (Key::here(session, &request), request)),
+            );
         } else {
             pending.extend(
                 requests
                     .into_iter()
-                    .map(|request| (answerer.id, session, request)),
+                    .map(|request| (answerer.id, Key::here(session, &request), request)),
             );
         }
     }
@@ -1446,6 +1559,7 @@ fn context(
             .as_ref()
             .map(|snapshot| shared::excerpt(&snapshot.items))
             .unwrap_or_default(),
+        device: None,
     })
 }
 
@@ -1472,7 +1586,7 @@ fn send(
     };
     let result = answer_session(
         host,
-        key.0,
+        key.session,
         chat::ReviewedAnswer {
             expected: expected.clone(),
             answer,
@@ -1519,7 +1633,7 @@ fn send(
             // Its answer expired before the wait for the reply ended, so
             // the session all but surely refused it: the prompt is the
             // person's. Had it landed, its note says so.
-            tracing::warn!(%error, session = %key.0, "an automation's answer to a prompt is unconfirmed");
+            tracing::warn!(%error, session = %key.session, "an automation's answer to a prompt is unconfirmed");
             failed(
                 key,
                 expected,
@@ -1530,7 +1644,7 @@ fn send(
         }
         Err(error) => {
             let error = String::from(error);
-            tracing::warn!(%error, session = %key.0, "an automation could not answer a prompt");
+            tracing::warn!(%error, session = %key.session, "an automation could not answer a prompt");
             failed(key, expected, &error, by, at)
         }
     }
@@ -1629,7 +1743,20 @@ mod tests {
             active_firing: None,
         };
         let session = TerminalId::new();
-        let waiting = [(answerer.id, session, request("r1"))];
+        // A linked device's is decided however long it waited.
+        let elsewhere = Key {
+            device: Some("laptop".into()),
+            session,
+            prompt: "digest".into(),
+        };
+        let waiting = [
+            (
+                answerer.id,
+                Key::here(session, &request("r1")),
+                request("r1"),
+            ),
+            (answerer.id, elsewhere, request("r1")),
+        ];
         let settled = |work: &mut Work, answerer: &Answerer| {
             work.arm(std::slice::from_ref(answerer), &waiting, 0).len()
         };

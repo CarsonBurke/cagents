@@ -2746,7 +2746,11 @@ impl State {
                         pending.command(),
                     );
                 }
-                Ok(Response::PromptAnswering(_) | Response::PromptDecisions(_)) => {
+                Ok(
+                    Response::PromptAnswering(_)
+                    | Response::PromptDecisions(_)
+                    | Response::PromptDevices(_),
+                ) => {
                     self.set_error(
                         "Unexpected permission prompt response".into(),
                         pending.command(),

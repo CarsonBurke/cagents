@@ -27,7 +27,12 @@ use crate::{
         DeviceRelayStatus, RELAY_WATCH, Relay, RelayReply, RelayState, RelayedMail, SECRET_BYTES,
         peer_lineage,
     },
-    host::{SharedHost, agent_execution::SharedRegistry, device_trust as trust, state::HostLock},
+    host::{
+        SharedHost,
+        agent_execution::SharedRegistry,
+        device_trust::{self as trust, Purpose},
+        state::HostLock,
+    },
     model::{MessageId, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -39,7 +44,7 @@ use std::{
 };
 
 /// How long one exchange other than a watch may take.
-const REQUEST: Duration = Duration::from_secs(20);
+pub(in crate::host) const REQUEST: Duration = Duration::from_secs(20);
 /// The first pause before making a failed connection again, doubled after
 /// each failure in a row up to [`LAST_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_secs(2);
@@ -120,9 +125,9 @@ fn sanitize_reason(raw: &str) -> String {
     out
 }
 
-/// A relay for each device this computer's sessions may use.
+/// A connection kept to each device this computer may use for one purpose.
 #[derive(Default)]
-pub(super) struct Relays {
+pub(in crate::host) struct Relays {
     state: Mutex<RelaysState>,
 }
 
@@ -141,7 +146,7 @@ struct Watcher {
 /// What ends a watcher's pause or connection: being stopped, or asked to
 /// connect again at once.
 #[derive(Default)]
-struct Control {
+pub(in crate::host) struct Control {
     state: Mutex<ControlState>,
     changed: Condvar,
 }
@@ -198,6 +203,16 @@ impl Control {
         self.changed.notify_all();
     }
 
+    /// Makes an open connection again, without a word: nothing is wrong
+    /// with it.
+    fn renew(&self) {
+        let mut state = self.state();
+        if let Some(hangup) = &state.hangup {
+            hangup.hang_up();
+            state.kicked = true;
+        }
+    }
+
     fn set_relay_state(&self, relay_state: RelayState) {
         self.state().relay_state = relay_state;
     }
@@ -230,7 +245,7 @@ impl Control {
         }
     }
 
-    fn stopped(&self) -> bool {
+    pub(in crate::host) fn stopped(&self) -> bool {
         self.state().stopped
     }
 
@@ -271,7 +286,7 @@ impl Relays {
         let allowed = if cfg!(test) {
             Ok(Vec::new())
         } else {
-            trust::allowed_devices()
+            trust::allowed_devices(Purpose::Mail)
         };
         let allowed = match allowed {
             Ok(allowed) => allowed,
@@ -289,6 +304,20 @@ impl Relays {
         {
             tracing::warn!(%error, "cannot forget which sessions used devices no longer linked");
         }
+        let (host, registry) = (host.clone(), registry.clone());
+        self.follow(&allowed, "device-mail", move |device, control| {
+            watch(device, control, &host, &registry);
+        });
+    }
+
+    /// Runs `keep` on a thread of its own for each device in `allowed`, at
+    /// once if one was out of reach, and stops it for any other.
+    pub(in crate::host) fn follow(
+        &self,
+        allowed: &[String],
+        thread: &str,
+        keep: impl Fn(&str, &Control) + Clone + Send + 'static,
+    ) {
         let mut state = self.state();
         if state.stopped {
             return;
@@ -307,22 +336,21 @@ impl Relays {
             // A link saved again may now reach a device it could not. One
             // re-keyed ends its open connection there, as the device forgets
             // the old key.
-            if let Some(watcher) = watchers.get(&device) {
+            if let Some(watcher) = watchers.get(device) {
                 watcher.control.retry();
                 continue;
             }
             let control = Arc::new(Control::default());
-            let (owned, name) = (control.clone(), device.clone());
-            let (host, registry) = (host.clone(), registry.clone());
+            let (owned, name, keep) = (control.clone(), device.clone(), keep.clone());
             match std::thread::Builder::new()
-                .name("device-mail".into())
-                .spawn(move || watch(&name, &owned, &host, &registry))
+                .name(thread.into())
+                .spawn(move || keep(&name, &owned))
             {
                 Ok(thread) => {
-                    watchers.insert(device, Watcher { control, thread });
+                    watchers.insert(device.clone(), Watcher { control, thread });
                 }
                 Err(error) => {
-                    tracing::warn!(%device, %error, "cannot relay mail from the device");
+                    tracing::warn!(%device, %error, "cannot keep a connection to the device");
                 }
             }
         }
@@ -378,7 +406,7 @@ impl Relays {
     }
 
     /// Current relay link state for each active device watcher, sorted by name.
-    pub(super) fn statuses(&self) -> Vec<DeviceRelayStatus> {
+    pub(in crate::host) fn statuses(&self) -> Vec<DeviceRelayStatus> {
         let state = self.state();
         state
             .watchers
@@ -396,9 +424,17 @@ impl Relays {
             .collect()
     }
 
+    /// Ends the open connection to `device`, if there is one, so it is made
+    /// again at once and first carries what was left for it meanwhile.
+    pub(in crate::host) fn renew(&self, device: &str) {
+        if let Some(watcher) = self.state().watchers.get(device) {
+            watcher.control.renew();
+        }
+    }
+
     /// Stops every relay. One still reaching its device, which nothing can
     /// interrupt, ends once it has; it takes no mail after this.
-    pub(super) fn stop(&self) {
+    pub(in crate::host) fn stop(&self) {
         let mut state = self.state();
         state.stopped = true;
         for (_, watcher) in std::mem::take(&mut state.watchers) {
@@ -408,8 +444,8 @@ impl Relays {
 }
 
 /// Why a connection to a device ended.
-enum Failure {
-    /// The device's daemon predates the relay.
+pub(in crate::host) enum Failure {
+    /// The device's daemon predates what it is asked.
     Unsupported,
     /// The device answered with a refusal.
     Refused(ControlError),
@@ -431,9 +467,9 @@ impl From<std::io::Error> for Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unsupported => f.write_str(
-                "its cagents predates relaying mail; update it there to receive its mail here",
-            ),
+            Self::Unsupported => {
+                f.write_str("its cagents is too old for this; update it there first")
+            }
             Self::Refused(error) => error.fmt(f),
             Self::Failed(error) => f.write_str(error),
         }
@@ -448,12 +484,13 @@ fn refusal(error: ProtocolError) -> ControlError {
     }
 }
 
-/// A connection to `device`'s daemon, proved as this computer's relay by
-/// `deadline`, and the peer the device knows this computer as. `connected`
+/// A connection to `device`'s daemon, proved as this computer's for `purpose`
+/// by `deadline`, and the peer the device knows this computer as. `connected`
 /// gets what ends the connection from another thread, before anything is
 /// asked over it.
 fn connect(
     device: &str,
+    purpose: Purpose,
     deadline: Instant,
     connected: impl FnOnce(Hangup) -> std::io::Result<()>,
 ) -> Result<(ControlClient, uuid::Uuid), Failure> {
@@ -463,30 +500,32 @@ fn connect(
     prove(
         ControlClient::connect_with_hangup_before(&socket, deadline, connected)?,
         device,
+        purpose,
         deadline,
     )
 }
 
 /// What became of a request to a device: a refusal, which asking again
 /// would not change, or a failure to hear back.
-fn answered(error: ControlError) -> Failure {
+pub(in crate::host) fn answered(error: ControlError) -> Failure {
     match error {
         error @ ControlError::Remote { .. } => Failure::Refused(error),
         error => error.into(),
     }
 }
 
-/// `client`, a connection to `device`, proved as this computer's relay by
-/// `deadline`, and the peer the device knows this computer as. A link this
+/// `client`, a connection to `device`, proved as this computer's for
+/// `purpose` by `deadline`, and the peer the device knows this computer as. A link this
 /// computer no longer allows, or one the device does not know, is refused.
-fn prove(
+pub(in crate::host) fn prove(
     mut client: ControlClient,
     device: &str,
+    purpose: Purpose,
     deadline: Instant,
 ) -> Result<(ControlClient, uuid::Uuid), Failure> {
     let mut link = None;
     let sign = |nonce: &[u8; SECRET_BYTES]| {
-        let signed = trust::sign_relay(device, nonce).map_err(refusal)?;
+        let signed = trust::sign_relay(device, nonce, purpose).map_err(refusal)?;
         link = Some(signed.0);
         Ok(signed)
     };
@@ -499,10 +538,29 @@ fn prove(
 
 /// Relays `device`'s mail until stopped.
 fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &SharedRegistry) {
+    keep(device, Purpose::Mail, control, |client, link, answered| {
+        let mut refused = BTreeSet::new();
+        while !control.stopped() {
+            carry(device, link, client, &mut refused, control, host, registry)?;
+            answered();
+        }
+        Ok(())
+    });
+}
+
+/// Keeps a connection to `device` for `purpose` until stopped: `serve` uses
+/// each one made, with the peer the device knows this computer as, until it
+/// fails or the relay is stopped, and says each time the device answered.
+pub(in crate::host) fn keep(
+    device: &str,
+    purpose: Purpose,
+    control: &Control,
+    mut serve: impl FnMut(&mut ControlClient, uuid::Uuid, &mut dyn FnMut()) -> Result<(), Failure>,
+) {
     let mut failures = 0u32;
     let mut said = None::<String>;
     loop {
-        let connected = connect(device, Instant::now() + REQUEST, |hangup| {
+        let connected = connect(device, purpose, Instant::now() + REQUEST, |hangup| {
             let mut state = control.state();
             if state.stopped {
                 return Err(std::io::Error::other("the relay stopped"));
@@ -516,24 +574,11 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
         let ended = connected.and_then(|(mut client, link)| {
             control.set_relay_state(RelayState::Connected);
             if said.take().is_some() {
-                tracing::info!(%device, "relaying mail from the device again");
+                tracing::info!(%device, ?purpose, "connected to the device again");
             }
-            let mut refused = BTreeSet::new();
-            while !control.stopped() {
-                carry(
-                    device,
-                    link,
-                    &mut client,
-                    &mut refused,
-                    control,
-                    host,
-                    registry,
-                )?;
-                // Only a device that answers is in reach again: one that
-                // refuses each watch is asked ever less often.
-                failures = 0;
-            }
-            Ok(())
+            // Only a device that answers is in reach again: one that
+            // refuses each request is asked ever less often.
+            serve(&mut client, link, &mut || failures = 0)
         });
         let kicked = {
             let mut state = control.state();
@@ -552,7 +597,7 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
         }
         let reason = sanitize_reason(&failure.to_string());
         if said.as_ref() != Some(&reason) {
-            tracing::warn!(%device, error = %reason, "cannot relay mail from the device");
+            tracing::warn!(%device, ?purpose, error = %reason, "cannot stay connected to the device");
             said = Some(reason.clone());
         }
         let (pause, next_state) = match failure {
@@ -818,7 +863,8 @@ pub(super) fn reply(
     body: String,
     wait_ms: Option<u64>,
 ) -> Result<RelayedDelivery, AcceptanceError> {
-    let connected = |deadline| connect(device, deadline, |_| Ok(())).map(|(client, _)| client);
+    let connected =
+        |deadline| connect(device, Purpose::Mail, deadline, |_| Ok(())).map(|(client, _)| client);
     reply_over(
         connected, registry, device, replier, original, body, wait_ms,
     )
@@ -985,6 +1031,7 @@ mod tests {
         match prove(
             device_connection(host, client),
             "desktop",
+            Purpose::Mail,
             Instant::now() + REQUEST,
         ) {
             Ok(proved) => proved,

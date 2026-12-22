@@ -154,7 +154,7 @@ pub(in crate::host) fn serve(
             let registry = agent_execution::registry(host).map_err(internal)?;
             if let Some(request) = pending(host, session, &digest) {
                 let now = super::now().map_err(internal)?;
-                keep_settled(&registry, &[((session, request.id.clone()), request)], now);
+                keep_settled(&registry, &[(Key::here(session, &request), request)], now);
             }
             Ok(Reply::Left)
         }
@@ -282,7 +282,7 @@ fn offered(
                 match settled_at {
                     Some(at) if now.saturating_sub(at) < SETTLED_RETENTION_MS / 2 => {}
                     None if !off => offered.push((session, request)),
-                    _ => left.push(((session, request.id.clone()), request)),
+                    _ => left.push((Key::here(session, &request), request)),
                 }
             }
         }
@@ -347,7 +347,7 @@ fn apply(host: &SharedHost, answer: Answer) -> Result<Answered, ProtocolError> {
         ));
     }
     let now = super::now().map_err(internal)?;
-    let key = (answer.session, expected.id.clone());
+    let key = Key::here(answer.session, &expected);
     let by = By {
         automation: answer.by.automation,
         firing: None,
@@ -406,4 +406,4 @@ fn name(automation: &str, computer: Option<&str>) -> String {
 
 #[cfg(test)]
 #[path = "remote_tests.rs"]
-mod tests;
+pub(super) mod tests;

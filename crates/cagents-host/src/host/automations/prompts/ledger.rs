@@ -12,13 +12,43 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
-    automations::prompts::{MAX_PROMPTS_PER_TURN, PromptRef},
+    automations::prompts::{MAX_PROMPTS_PER_TURN, PromptRef, remote::Offer},
     chat,
     model::TerminalId,
 };
 
-/// A prompt, by the session it stopped and its provider's request ID.
-pub(super) type Key = (TerminalId, String);
+/// Which prompt it is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Key {
+    /// The linked device it waits on, or none for this computer.
+    pub(super) device: Option<String>,
+    /// The session it stopped.
+    pub(super) session: TerminalId,
+    /// Its provider's request ID here, and its digest on a device.
+    pub(super) prompt: String,
+}
+
+impl Key {
+    pub(super) fn here(session: TerminalId, request: &chat::Request) -> Self {
+        Self {
+            device: None,
+            session,
+            prompt: request.id.clone(),
+        }
+    }
+
+    pub(super) fn on(device: &str, offer: &Offer) -> Self {
+        Self {
+            device: Some(device.to_owned()),
+            session: offer.session,
+            prompt: offer.digest.clone(),
+        }
+    }
+
+    pub(super) fn is_here(&self) -> bool {
+        self.device.is_none()
+    }
+}
 
 /// How long a prompt no automation will take up is remembered once nothing
 /// keeps it fresh: no session shows it, though it may reappear, as across a
@@ -74,7 +104,7 @@ pub(super) enum Claim {
 }
 
 /// A prompt waiting in a session, with the automation it goes to.
-pub(super) type Routed = (Uuid, TerminalId, chat::Request);
+pub(super) type Routed = (Uuid, Key, chat::Request);
 
 #[derive(Debug, Default)]
 pub(super) struct Ledger {
@@ -86,10 +116,6 @@ pub(super) struct Ledger {
     /// When the prompts of each automation's failed turns are, or were, ready
     /// to be tried again.
     retries: BTreeMap<Uuid, u64>,
-}
-
-fn keyed((session, request): (TerminalId, chat::Request)) -> (Key, chat::Request) {
-    ((session, request.id.clone()), request)
 }
 
 impl Ledger {
@@ -111,17 +137,14 @@ impl Ledger {
     pub(super) fn observe(
         &mut self,
         pending: impl IntoIterator<Item = Routed>,
-        withheld: impl IntoIterator<Item = (TerminalId, chat::Request)>,
+        withheld: impl IntoIterator<Item = (Key, chat::Request)>,
         now_ms: u64,
     ) -> Vec<(Key, chat::Request)> {
         let pending: BTreeMap<Key, (Uuid, chat::Request)> = pending
             .into_iter()
-            .map(|(owner, session, request)| {
-                let (key, request) = keyed((session, request));
-                (key, (owner, request))
-            })
+            .map(|(owner, key, request)| (key, (owner, request)))
             .collect();
-        let withheld: BTreeMap<Key, chat::Request> = withheld.into_iter().map(keyed).collect();
+        let withheld: BTreeMap<Key, chat::Request> = withheld.into_iter().collect();
         let mut newly_settled = Vec::new();
         // A provider may reuse an ID for a later request, as a restarted
         // adapter can; that is a new prompt, so only the same request stays
@@ -180,11 +203,11 @@ impl Ledger {
     /// already waits is the person's.
     pub(super) fn settle_untracked(
         &mut self,
-        shown: impl IntoIterator<Item = (TerminalId, chat::Request)>,
+        shown: impl IntoIterator<Item = (Key, chat::Request)>,
         now_ms: u64,
     ) -> Vec<(Key, chat::Request)> {
         let mut settled = Vec::new();
-        for (key, request) in shown.into_iter().map(keyed) {
+        for (key, request) in shown {
             if self.prompts.contains_key(&key) || self.settled.contains_key(&key) {
                 continue;
             }
@@ -346,11 +369,7 @@ impl Ledger {
             let tracked = self.prompts.remove(key).expect("current");
             self.settled.insert(key.clone(), (tracked.request, now_ms));
             Claim::Current
-        } else if self
-            .settled
-            .get(key)
-            .is_some_and(|(request, _)| request == expected)
-        {
+        } else if self.is_settled(key, expected) {
             Claim::Settled
         } else {
             Claim::Gone
@@ -395,12 +414,19 @@ impl Ledger {
         (turn, settled)
     }
 
-    /// Every prompt a turn is deciding now.
+    /// Whether `request` is one no automation will take up any more.
+    pub(super) fn is_settled(&self, key: &Key, request: &chat::Request) -> bool {
+        self.settled
+            .get(key)
+            .is_some_and(|(settled, _)| settled == request)
+    }
+
+    /// Every prompt here a turn is deciding now.
     pub(super) fn deciding(&self) -> Vec<PromptRef> {
         self.shown(|tracked| tracked.reviewing)
     }
 
-    /// Every prompt a failed turn gave back that waits to be tried again.
+    /// Every prompt here a failed turn gave back that waits to be tried again.
     pub(super) fn retrying(&self) -> Vec<PromptRef> {
         self.shown(|tracked| !tracked.reviewing && tracked.failures > 0)
     }
@@ -408,10 +434,10 @@ impl Ledger {
     fn shown(&self, which: impl Fn(&Tracked) -> bool) -> Vec<PromptRef> {
         self.prompts
             .iter()
-            .filter(|(_, tracked)| which(tracked))
-            .map(|((session, request), _)| PromptRef {
-                session: *session,
-                request_id: request.clone(),
+            .filter(|(key, tracked)| key.is_here() && which(tracked))
+            .map(|(key, _)| PromptRef {
+                session: key.session,
+                request_id: key.prompt.clone(),
             })
             .collect()
     }

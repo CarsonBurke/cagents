@@ -1886,6 +1886,7 @@ mod tests {
             digest: digest(&request),
             prompt: PromptContext {
                 reference: String::new(),
+                device: None,
                 request,
                 provider: crate::agent::Provider::Claude,
                 directory: "/work/parser".into(),
