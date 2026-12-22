@@ -1274,7 +1274,11 @@ while not pathlib.Path('exit-gate').exists(): time.sleep(.005)
         assert_eq!(successor.lock().unwrap().original_hold(*id), None);
     }
     assert!(!successor.lifecycle().holds_originals());
-    super::super::client::process_request(&successor, 0, ClientRequest::Shutdown).unwrap();
+    // This process also started the originals, and a stop waits until it has
+    // reaped them.
+    crate::test_timing::eventually("the stop's acceptance", || {
+        super::super::client::process_request(&successor, 0, ClientRequest::Shutdown).is_ok()
+    });
     successor.lock().unwrap().request_shutdown();
     assert!(successor.lock().unwrap().is_shutting_down());
     drop(successor);
