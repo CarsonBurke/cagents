@@ -1194,7 +1194,14 @@ impl Cagents {
                 self.cards.insert(id, CardRuntime::Loading);
                 self.start_terminal(id, session, true, TerminalStartIntent::Open)
             }
-            CardKind::Chat(session) => self.open_chat(id, session, crate::chat::Intent::Start),
+            CardKind::Chat(session) => {
+                let start = self.open_chat(id, session, crate::chat::Intent::Start);
+                if reopening {
+                    start
+                } else {
+                    Task::batch([start, self.start_clone_where_there_is_room(source_id, id)])
+                }
+            }
             #[cfg(target_os = "linux")]
             CardKind::Browser(_) => self.retry_card(id),
             #[cfg(not(target_os = "linux"))]
