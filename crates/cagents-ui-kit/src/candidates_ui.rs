@@ -1359,7 +1359,6 @@ impl State {
                 project: row.card.project.clone(),
                 key: row.card.key.clone(),
                 pull_request: None,
-                worktree: None,
             },
             ItemRef::of,
         )
