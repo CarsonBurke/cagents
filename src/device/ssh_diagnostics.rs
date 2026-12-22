@@ -27,7 +27,8 @@ pub(super) fn ssh_exit_diagnostics(
 /// SSH's own complaint in what it wrote to stderr: its last line, without
 /// the `ssh: ` it starts with. Warnings it printed first are not the cause.
 /// SSH also exits 255 when the command it ran dies by a signal, after that
-/// command wrote its own last words, so only a line in SSH's words counts.
+/// command wrote its own last words, so only a line in SSH's words counts,
+/// or one that such a line follows from what SSH connects through.
 pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     /// How OpenSSH words a failure to connect or log in, before any command
     /// runs on the device.
@@ -47,12 +48,23 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         "Could not resolve hostname",
         "connect to host",
     ];
-    let line = stderr
+    let mut lines = stderr
         .lines()
         .map(str::trim)
-        .rfind(|line| !line.is_empty())?;
+        .filter(|line| !line.is_empty())
+        .rev();
+    let mut line = lines.next()?;
     if !OWN.iter().any(|own| line.contains(own)) {
         return None;
+    }
+    // SSH has no address for a connection that a ProxyCommand or ProxyJump
+    // makes, so its own last line says only that it ended. What made the
+    // connection says why, just before.
+    if line.contains("UNKNOWN port") {
+        let warns = |line: &str| line.starts_with("Warning:") || line.starts_with("**");
+        line = lines
+            .find(|line| *line != "stdio forwarding failed" && !warns(line))
+            .unwrap_or(line);
     }
     let reason = line.strip_prefix("ssh: ").unwrap_or(line);
     let reason = reason.trim_end_matches('.');
@@ -85,6 +97,36 @@ pub(super) fn network_failure(reason: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_through_a_proxy_fails_for_the_proxys_reason() {
+        const ENDED: &str = "Connection closed by UNKNOWN port 65535\r\n";
+        for (before, reason) in [
+            (
+                "ssh: connect to host jump port 22: Connection refused\r\n",
+                "connect to host jump port 22: Connection refused",
+            ),
+            (
+                "channel 0: open failed: connect failed: No route to host\r\nstdio forwarding failed\r\n",
+                "channel 0: open failed: connect failed: No route to host",
+            ),
+            (
+                "tunnel: the computer is offline\nWarning: Permanently added 'studio' (ED25519) to the list of known hosts.\r\n",
+                "tunnel: the computer is offline",
+            ),
+            ("", "Connection closed by UNKNOWN port 65535"),
+        ] {
+            assert_eq!(
+                ssh_reason(&format!("{before}{ENDED}")).as_deref(),
+                Some(reason)
+            );
+        }
+        // Without a proxy, an earlier warning is still not the cause.
+        assert_eq!(
+            ssh_reason("tunnel: slow\nConnection closed by 192.0.2.1 port 22").as_deref(),
+            Some("Connection closed by 192.0.2.1 port 22")
+        );
+    }
 
     #[test]
     fn only_a_network_failure_says_the_device_is_down_for_everyone() {
