@@ -343,9 +343,8 @@ fail the task as the check's do. `test:host` and `test:ui` add the opt-in
 targets their checks add, the Codex qualification and the timing workloads,
 whose tests are ignored unless asked for. Every lane's test task passes
 `--no-fail-fast`, as the main test sentinel does, so one run reports every
-failing test target in the lane rather than stopping at the first. The
-[merge train](#testing-ready-pull-requests-together) runs the whole lanes. If you
-do run one yourself, run it in place of the matching check, not after it: the check would compile
+failing test target in the lane rather than stopping at the first. Run `test:cli`, `test:host` or
+`test:ui` in place of the matching check, not after it: the check would compile
 everything again, after another wait for the build host. A narrowed test task
 still checks the lane's library, binaries and examples afterwards.
 On fw16, Clippy added about a fifth to a library's type checking and two fifths
@@ -2870,8 +2869,8 @@ inputs run the ordinary formatter instead.
 
 For UI changes, launch the real UI with
 the runner and exercise the changed path. For browser or feature-boundary
-changes, verify `check:isolation`, `check:cef`, and the unavailable-browser
-fallback path; the merge train runs their `test:ui` and `test:cef`. Performance
+changes, verify `check:isolation`, `test:ui`, `test:cef`, and the
+unavailable-browser fallback path. Performance
 workloads are described in [Performance](performance.md).
 
 ## Output agents read
@@ -3129,7 +3128,8 @@ slot; this is not enforcement of an account-wide GitHub quota.
 
 ### Testing ready pull requests together
 
-When a reviewer has approved a pull request, queue the exact commit they read:
+When a reviewer has approved a pull request, you can queue the exact commit they
+read, and have its full lanes run together with the others that are ready:
 
 ```sh
 scripts/merge-train add 1234 --reviewed FULL_SHA
@@ -3223,9 +3223,9 @@ Logs stay in `.git/merge-train/UNION/`. Offline coverage:
 
 ### Landing a pull request
 
-[`scripts/merge-train add`](#testing-ready-pull-requests-together) lands a
-reviewed PR through `scripts/land-pr`, which this section describes. To land one
-by hand, once CI is green, the reviewer is satisfied and its lanes have passed:
+Once CI is green and the reviewer is satisfied, land the PR with the command
+below. [`scripts/merge-train add`](#testing-ready-pull-requests-together) runs it
+for you once the PR's lanes have passed.
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents
