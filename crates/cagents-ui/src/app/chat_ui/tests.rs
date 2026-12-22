@@ -8430,6 +8430,35 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
     assert_eq!(state(&app), moves);
 }
 
+/// A conversation from before cagents recorded who chose its account could
+/// move because it was on the default. After it has, it is not, and must not
+/// read as one whose account somebody picked.
+#[test]
+fn an_older_conversation_that_moved_off_the_default_can_move_again() {
+    use account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Carry on");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .session
+        .launch
+        .recipe
+        .environment
+        .remove(account::routing::AUTOMATIC_MARKER);
+    let session = chat_runtime(&app, card).session.clone();
+    app.replace_chat_conversation(card, session);
+    let system = Account::system(Provider::Codex);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let attempt = app.chat_ui.attempt(card).expect("the conversation moves");
+    assert_eq!(
+        Hold::recorded(&attempt.session.launch.recipe),
+        Some(Hold::Preferred)
+    );
+}
+
 /// A clone of a chat whose account ran out starts where a new chat would.
 /// One whose account somebody chose keeps it.
 #[test]
@@ -8461,35 +8490,6 @@ fn a_clone_leaves_an_account_that_is_out_unless_it_was_chosen() {
             "the saved pane starts there too"
         );
     }
-}
-
-/// A conversation from before cagents recorded who chose its account could
-/// move because it was on the default. After it has, it is not, and must not
-/// read as one whose account somebody picked.
-#[test]
-fn an_older_conversation_that_moved_off_the_default_can_move_again() {
-    use account::routing::Hold;
-
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Carry on");
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .session
-        .launch
-        .recipe
-        .environment
-        .remove(account::routing::AUTOMATIC_MARKER);
-    let session = chat_runtime(&app, card).session.clone();
-    app.replace_chat_conversation(card, session);
-    let system = Account::system(Provider::Codex);
-    app.choose_accounts_for_test(|registry| registry.set_default(&system));
-
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    let attempt = app.chat_ui.attempt(card).expect("the conversation moves");
-    assert_eq!(
-        Hold::recorded(&attempt.session.launch.recipe),
-        Some(Hold::Preferred)
-    );
 }
 
 /// With no other account to go to, a message goes to the provider, whose own
