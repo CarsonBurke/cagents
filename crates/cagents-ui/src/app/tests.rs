@@ -12892,6 +12892,45 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
 }
 
 #[test]
+fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let kinds = [
+        (
+            MutationKind::Push,
+            MutationOperation::Push,
+            NoticeKey::GitPush(key.clone()),
+        ),
+        (
+            MutationKind::Fetch,
+            MutationOperation::Fetch,
+            NoticeKey::GitFetch(key.clone()),
+        ),
+        (
+            MutationKind::Pull,
+            MutationOperation::Pull,
+            NoticeKey::GitPull(key.clone()),
+        ),
+    ];
+    for (kind, operation, _) in &kinds {
+        for _ in 0..2 {
+            let id = app.begin_mutation(&key, *kind, None).unwrap();
+            let report = MutationReport::worker_failed(*operation, "fixture refusal");
+            source_control_mutated(&mut app, &key, id, Some(report), false);
+        }
+    }
+    assert_eq!(app.notices.len(), 3, "a second refusal replaces the first");
+    for (position, (kind, _, notice)) in kinds.iter().enumerate() {
+        assert!(app.notices.has(notice.clone()));
+        let id = app.begin_mutation(&key, *kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert!(!app.notices.has(notice.clone()));
+        assert_eq!(app.notices.len(), 2 - position);
+    }
+}
+
+#[test]
 fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     let mut app = context_inspector_test_app(false);
     let key = install_panel(&mut app);

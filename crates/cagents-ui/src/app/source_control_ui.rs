@@ -464,8 +464,18 @@ impl Cagents {
         else {
             return ControlFlow::Break(Task::none());
         };
-        let notice_key =
-            (mutation.kind == MutationKind::Commit).then(|| NoticeKey::GitCommit(key.clone()));
+        let notice_key = match mutation.kind {
+            MutationKind::Commit => Some(NoticeKey::GitCommit(key.clone())),
+            MutationKind::Push => Some(NoticeKey::GitPush(key.clone())),
+            MutationKind::Fetch => Some(NoticeKey::GitFetch(key.clone())),
+            MutationKind::Pull => Some(NoticeKey::GitPull(key.clone())),
+            MutationKind::Stage
+            | MutationKind::Unstage
+            | MutationKind::Discard
+            | MutationKind::Abort
+            | MutationKind::Continue
+            | MutationKind::Skip => None,
+        };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
             self.sidebar_state.clear_submitted_commit(&key, revision);
@@ -527,9 +537,9 @@ impl Cagents {
                 None => notice,
             });
         } else if let Some(notice_key) = notice_key {
-            // Only an admitted Commit's complete success resolves its
-            // report. Path selections and push targets are not captured
-            // here, so other Git actions retain their unkeyed notices.
+            // The next attempt answers the last one's report, which would
+            // otherwise keep calling for attention. Path selections are not
+            // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
         }
         // Navigation does not cancel Git. Only this exact completion
