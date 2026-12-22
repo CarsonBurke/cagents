@@ -1,4 +1,4 @@
-use super::*;
+use super::{terminal::tests::claim, *};
 use std::time::Duration;
 
 /// A pairing that allows everything the bridge serves.
@@ -1128,7 +1128,7 @@ fn try_answer_unwatched(
             .unwrap()
     });
     let (outbox, lines) = Outbox::new();
-    let mut bridge = Bridge::new(socket, ALL, control, outbox, None);
+    let mut bridge = Bridge::new(socket, claim(), ALL, control, outbox, None);
     // The phone's line is answered later, off the bridge's loop.
     assert_eq!(bridge.handle(line.as_bytes()), None);
     let asked = answering.join().unwrap();
@@ -1410,7 +1410,14 @@ fn bridge_watching_conversation() -> (
     let control = ControlClient::from_stream(bridge_end).unwrap();
     assert!(daemon.join().unwrap().is_none());
     let (outbox, lines) = Outbox::new();
-    let bridge = Bridge::new(PathBuf::from("/nonexistent"), ALL, control, outbox, None);
+    let bridge = Bridge::new(
+        PathBuf::from("/nonexistent"),
+        claim(),
+        ALL,
+        control,
+        outbox,
+        None,
+    );
     let session = TerminalId::new();
     let (watch, commands) = conversation::Watch::for_test();
     bridge

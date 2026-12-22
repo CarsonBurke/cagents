@@ -1037,3 +1037,111 @@ fn reserved_window_id_remains_unclaimable_after_losing_shell_authority() {
     drop(bootstrap);
     server.finish();
 }
+
+/// Serves whoever connects at `socket` as this daemon serves a phone's bridge,
+/// for as long as the test's process runs.
+fn serve_bridges(host: SharedHost, socket: &Path) {
+    let listener = crate::descriptor::bind(socket).unwrap();
+    thread::spawn(move || {
+        for client in 1000.. {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            let host = host.clone();
+            thread::spawn(move || serve_fixture_user(stream, client, host));
+        }
+    });
+}
+
+/// Types `text` until the daemon refuses it. What is on its way as the
+/// connection ends is lost without an answer.
+fn type_until_refused(handle: &HostedTerminalHandle, text: &str) {
+    let events = handle.events();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        handle.input(text.as_bytes().to_vec()).unwrap();
+        let answered = Instant::now() + Duration::from_millis(500);
+        while let Ok(event) = events.recv_deadline(answered) {
+            if matches!(event, TerminalEvent::InputRejected { .. }) {
+                return;
+            }
+        }
+    }
+    panic!("nothing refused the input");
+}
+
+#[test]
+fn a_phone_types_into_a_terminal_only_while_the_person_allows_it() {
+    use crate::mobile::{
+        access::{Allowed, Claim, Reply, Request},
+        pairing::{AuthorizedKeys, PublicKey, bridge_command},
+    };
+
+    let name = thread::current().name().unwrap().to_owned();
+    let Some(root) = crate::host::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let (mut server, mut person) = PrivateServer::start(&root, false);
+    let shell = terminal(&root, "shell");
+    person.spawn(shell.clone(), Default::default()).unwrap();
+    let typed =
+        || fs::read_to_string(shell.launch.working_directory.join("input")).unwrap_or_default();
+
+    // The phone was allowed all there was to allow before typing was.
+    let key = PublicKey::ed25519(&[7; 32]);
+    let phone = key.fingerprint();
+    let keys = AuthorizedKeys::in_home(&root.join("home"));
+    let before = "/x/cagents daemon bridge --mobile --start-work";
+    keys.add_phone(&key, "Phone", before).unwrap();
+    server
+        .host
+        .phone_access()
+        .open(root.join("phone-access.json"), Ok(keys.clone()));
+    let bridges = root.join("bridges.sock");
+    serve_bridges(server.host.clone(), &bridges);
+    let follow = |claim: Claim| {
+        let (socket, proof) = (bridges.clone(), server.proof.clone());
+        let handle =
+            HostedTerminalHandle::observe_at(socket, shell.id, proof, claim, |_| {}).unwrap();
+        handle.wait_until_attached(Duration::from_secs(5)).unwrap();
+        handle
+    };
+    let mut allow = |allowed| {
+        let request = Request::Allow {
+            phone: phone.clone(),
+            allowed,
+        };
+        assert_eq!(person.phone_access(request).unwrap(), Some(Reply::Recorded));
+    };
+
+    // It follows the terminal, and the daemon takes nothing it types.
+    let old = follow(Claim::Unnamed(Allowed::start_work()));
+    type_until_refused(&old, "BEFORE\n");
+    drop(old);
+
+    // The person allows it.
+    let named = bridge_command(Path::new("/x/cagents"), &key).unwrap();
+    keys.add_phone(&key, "Phone", &named).unwrap();
+    allow(Allowed::asked());
+    let handle = follow(Claim::Phone(phone.clone()));
+    handle.input(b"ALLOWED\n".to_vec()).unwrap();
+    wait_until("the phone's input", || typed() == "ALLOWED\n");
+
+    // And takes it back with the terminal open. The terminal's connection
+    // ends, and the one it makes again may no longer type.
+    allow(Allowed::start_work());
+    type_until_refused(&handle, "AFTER\n");
+    assert_eq!(typed(), "ALLOWED\n");
+
+    // Nor does it follow the terminal once the phone is removed.
+    let request = Request::Remove {
+        phone: phone.clone(),
+    };
+    assert_eq!(person.phone_access(request).unwrap(), Some(Reply::Recorded));
+    let refusal = wait_error(&handle);
+    assert!(refusal.contains("isn't allowed"), "{refusal}");
+    assert!(handle.current_attachment().is_err());
+    assert_eq!(typed(), "ALLOWED\n");
+
+    drop(handle);
+    drop(person);
+    server.finish();
+}

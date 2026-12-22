@@ -17,6 +17,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, never, select, unbounded};
 use sha2::{Digest, Sha256};
 
 use cagents::{
+    mobile::access::Claim,
     model::{HostSessionProof, TerminalId},
     terminal::{RenderSnapshot, TerminalEvent, TerminalSendError},
 };
@@ -50,12 +51,13 @@ impl History {
         session: TerminalId,
         socket: PathBuf,
         proof: HostSessionProof,
+        claim: Claim,
     ) -> std::io::Result<Self> {
         let (requests, asked) = unbounded::<Asked>();
         thread::Builder::new()
             .name("mobile-history".into())
             .spawn(move || {
-                let open = || Reader::open(session, socket.clone(), proof.clone());
+                let open = || Reader::open(session, socket.clone(), proof.clone(), claim.clone());
                 // The client that read the last page, and the place it is at,
                 // which the next request most likely reads on from.
                 let mut idle: Option<(Reader, Place)> = None;
@@ -261,9 +263,10 @@ impl Reader {
         session: TerminalId,
         socket: PathBuf,
         proof: HostSessionProof,
+        claim: Claim,
     ) -> Result<Self, api::Error> {
         let (wake, updates) = bounded(1);
-        let handle = HostedTerminalHandle::observe_at(socket, session, proof, move |_| {
+        let handle = HostedTerminalHandle::observe_at(socket, session, proof, claim, move |_| {
             let _ = wake.try_send(());
         })
         .map_err(|error| unavailable(format!("Could not read the terminal: {error}")))?;

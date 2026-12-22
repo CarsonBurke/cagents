@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     mobile::{
-        access::{self, Allowed, AllowedPhone, Claim, Reply, Request},
+        access::{self, Ability, Allowed, AllowedPhone, Claim, Reply, Request},
         pairing::{AuthorizedKeys, Phone},
     },
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
@@ -120,10 +120,18 @@ struct State {
     record: Result<Record, String>,
     /// Whether the file may not say what `record` does.
     unsaved: bool,
-    /// Each connection that holds a phone's bridge open.
-    bridges: BTreeMap<ClientId, Claim>,
+    /// Each connection that serves a phone: the one that holds its bridge
+    /// open, and its terminals'.
+    bridges: BTreeMap<ClientId, Bridge>,
     /// Those among them being closed.
     ended: BTreeSet<ClientId>,
+}
+
+struct Bridge {
+    claim: Claim,
+    /// What its phone may do for as long as the connection is open: changing
+    /// that closes it.
+    allowed: Allowed,
 }
 
 impl Default for State {
@@ -326,8 +334,28 @@ impl SharedPhoneAccess {
         let record = state.record.as_ref().map_err(|error| unusable(error))?;
         let allowed =
             access::admit(&claim, &phones, |phone| record.allowed(phone)).map_err(refused)?;
-        state.bridges.insert(client, claim);
+        let bridge = Bridge {
+            claim,
+            allowed: allowed.clone(),
+        };
+        state.bridges.insert(client, bridge);
         Ok(Reply::Connected(allowed))
+    }
+
+    /// Refuses `client` a terminal's input when it serves a phone that may
+    /// not type. One being closed types nothing more, whatever it could.
+    pub(super) fn admit_typing(&self, client: ClientId) -> Result<(), ProtocolError> {
+        let state = self.state();
+        if state.ended.contains(&client) {
+            return Err(refused("What this phone may do here changed."));
+        }
+        match state.bridges.get(&client) {
+            Some(bridge) if !bridge.allowed.allows(Ability::TypeInTerminals) => Err(refused(
+                "This phone isn't allowed to type into terminals on this computer. Allow it \
+                 from the phone menu in cagents there.",
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -382,7 +410,7 @@ impl State {
         let ended: Vec<_> = self
             .bridges
             .iter()
-            .filter(|(_, claim)| match claim {
+            .filter(|(_, bridge)| match &bridge.claim {
                 Claim::Phone(named) => named == phone,
                 Claim::Unnamed(_) => true,
             })

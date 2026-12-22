@@ -1,4 +1,5 @@
 use super::*;
+use crate::mobile_bridge::terminal::tests::claim;
 use std::{os::unix::net::UnixStream, path::Path, sync::Arc, thread, time::Duration};
 
 use cagents::{
@@ -1028,7 +1029,7 @@ fn the_bridge_answers_a_start_on_a_connection_of_its_own() {
     let main = computer.daemon(daemon_end);
     let control = ControlClient::from_stream(bridge_end).unwrap();
     let (outbox, lines) = Outbox::new();
-    let mut bridge = Bridge::new(socket, ALL, control, outbox, None);
+    let mut bridge = Bridge::new(socket, claim(), ALL, control, outbox, None);
     let settings = computer.settings.clone();
     bridge.settings = Arc::new(move || Ok(settings.clone()));
     let channel = ChannelId::new();
@@ -1207,7 +1208,14 @@ fn a_start_while_another_is_under_way_waits_its_turn() {
     let control = ControlClient::from_stream(bridge_end).unwrap();
     let (outbox, lines) = Outbox::new();
     let root = tempfile::tempdir().unwrap();
-    let mut bridge = Bridge::new(root.path().join("daemon"), ALL, control, outbox, None);
+    let mut bridge = Bridge::new(
+        root.path().join("daemon"),
+        claim(),
+        ALL,
+        control,
+        outbox,
+        None,
+    );
     let _under_way = bridge.work_slot.clone();
     let line = json!({
         "type": "request",
@@ -1241,6 +1249,7 @@ fn a_phone_paired_to_follow_is_refused_more_before_the_daemon_is_asked() {
     let root = tempfile::tempdir().unwrap();
     let mut bridge = Bridge::new(
         root.path().join("daemon"),
+        claim(),
         Scope {
             start_work: false,
             operate: false,
@@ -1562,7 +1571,7 @@ fn one_change_at_a_time_across_every_bridge() {
     let main = computer.daemon(daemon_end);
     let control = ControlClient::from_stream(bridge_end).unwrap();
     let (outbox, lines) = Outbox::new();
-    let mut bridge = Bridge::new(socket, ALL, control, outbox, None);
+    let mut bridge = Bridge::new(socket, claim(), ALL, control, outbox, None);
     let mut answer = |id: u64, op: &str, params: serde_json::Value| {
         let line = json!({"type": "request", "id": id, "op": op, "params": params}).to_string();
         assert_eq!(bridge.handle(line.as_bytes()), None);

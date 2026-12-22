@@ -901,9 +901,15 @@ oldest.
 #### Typing into a terminal
 
 On a computer with the `terminal_input` feature, from a phone allowed to (see
-[Connecting](#connecting)), the person can type into the terminal the phone
-watches. Whatever they type runs as them, exactly as at the desktop's keyboard,
-so this can do anything on the computer.
+[What a phone may do](#what-a-phone-may-do)), the person can type into the
+terminal the phone watches. Whatever they type runs as them, exactly as at the
+desktop's keyboard, so this can do anything on the computer.
+
+The daemon checks each input itself. The bridge's connection to a terminal
+names its phone before it attaches, also when it connects again after a
+failure, and the daemon takes no input on it unless the person lets that phone
+type. When they change what the phone may do, the daemon closes its terminals
+too, and what was on its way is refused.
 
 Input goes only to the watched terminal, only after its first screen, and only
 while the agent it was opened for runs there: once the agent leaves, the shell

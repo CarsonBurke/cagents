@@ -77,7 +77,7 @@ use std::{os::unix::net::UnixListener, sync::atomic::AtomicUsize};
 
 use cagents::{
     model::LaunchRecipe,
-    terminal::ipc::{TerminalDescriptor, read_frame},
+    terminal::ipc::{TerminalDescriptor, named::AttachCheckedTerminalReply, read_frame},
     test_fixture::terminal::{accept_connection, proof},
 };
 
@@ -1043,6 +1043,145 @@ fn recovered_terminal_does_not_send_input_without_the_exact_worker() {
             "{error}"
         );
         assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
+    }
+}
+
+/// The next connection a phone's terminal makes, welcomed by a daemon that
+/// offers `offer`.
+fn accept_phone(
+    listener: &UnixListener,
+    pinned: &HostSessionProof,
+    offer: Capabilities,
+) -> UnixStream {
+    use cagents::terminal::ipc::capabilities::read_hello;
+
+    let mut stream = accept_connection(listener);
+    let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hello.capabilities.unwrap(),
+        Some(Capabilities::only(PhoneAccess::CAPABILITY))
+    );
+    assert!(matches!(
+        hello.envelope.request,
+        ClientRequest::Connect { ref resume, .. } if resume.is_empty()
+    ));
+    let welcome = ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(hello.envelope.request_id),
+        proof: pinned.clone(),
+        message: ServerMessage::Response {
+            response: ServerResponse::Connected {
+                proof: pinned.clone(),
+                resumed: Vec::new(),
+            },
+        },
+    };
+    write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
+    stream
+}
+
+#[test]
+fn a_phones_terminal_names_its_phone_on_every_connection_before_anything_else() {
+    use cagents::mobile::access::{Allowed, Reply};
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = cagents::descriptor::bind(&socket).unwrap();
+    let pinned = proof("daemon");
+    let session = session();
+    let claim = Claim::Phone("SHA256:phone".into());
+    let handle =
+        HostedTerminalHandle::observe_at(socket, session.id, pinned.clone(), claim.clone(), |_| {})
+            .unwrap();
+    handle.input(b"typed".to_vec()).unwrap();
+
+    let offer = Capabilities::only(PhoneAccess::CAPABILITY);
+    // Allowed, then lost before it attached, then no longer allowed.
+    for allowed in [true, false] {
+        let mut stream = accept_phone(&listener, &pinned, offer);
+        let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut stream, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("something came before the phone's name");
+        };
+        assert_eq!(
+            request.decode_payload::<PhoneAccess>().unwrap(),
+            PhoneAccess::Connect {
+                claim: claim.clone()
+            }
+        );
+        if allowed {
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request.request_id,
+                pinned.clone(),
+                PhoneAccess::CAPABILITY,
+                Reply::Connected(Allowed::asked()),
+            )
+            .unwrap();
+            write_frame(&mut stream, &reply.wire()).unwrap();
+            // What was typed waits for the terminal.
+            let attach: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            assert!(matches!(
+                attach.request,
+                ClientRequest::Attach { terminal_id, .. } if terminal_id == session.id
+            ));
+            continue;
+        }
+        let refusal = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(request.request_id),
+            proof: pinned.clone(),
+            message: ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "This phone isn't allowed on this computer.",
+                false,
+            )),
+        };
+        write_frame(&mut stream, &refusal).unwrap();
+        assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
+    }
+    let error = handle
+        .wait_until_attached(Duration::from_secs(2))
+        .unwrap_err();
+    assert!(error.contains("isn't allowed"), "{error}");
+}
+
+#[test]
+fn a_named_phone_gets_no_terminal_from_a_daemon_that_cannot_tell_it_is_one() {
+    use cagents::mobile::access::Allowed;
+
+    for (claim, served) in [
+        (Claim::Phone("SHA256:phone".into()), false),
+        // Which never lets a phone type.
+        (Claim::Unnamed(Allowed::start_work()), true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = cagents::descriptor::bind(&socket).unwrap();
+        let pinned = proof("older-daemon");
+        let terminal = TerminalId::new();
+        let handle =
+            HostedTerminalHandle::observe_at(socket, terminal, pinned.clone(), claim, |_| {})
+                .unwrap();
+        let mut stream = accept_phone(&listener, &pinned, Capabilities::default());
+        let next = read_frame::<ClientEnvelope>(&mut stream).unwrap();
+        if served {
+            assert!(matches!(
+                next.unwrap().request,
+                ClientRequest::Attach { terminal_id, .. } if terminal_id == terminal
+            ));
+        } else {
+            assert!(next.is_none());
+            let error = handle
+                .wait_until_attached(Duration::from_secs(2))
+                .unwrap_err();
+            assert!(error.contains("older version"), "{error}");
+        }
     }
 }
 

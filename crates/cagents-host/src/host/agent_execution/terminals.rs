@@ -664,11 +664,15 @@ fn admit_with_mode(
             "A device capability acts only on the connection that proved it",
         ));
     }
+    let access = access(request);
+    if matches!(access, Access::Input(_)) {
+        host.phone_access().admit_typing(client_id)?;
+    }
     admit_access(
         host,
         client_id,
         standing,
-        access(request),
+        access,
         request,
         mode,
         || own_peer_request(host, client_id, request),

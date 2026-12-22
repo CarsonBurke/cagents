@@ -1,8 +1,5 @@
 use super::*;
-use crate::mobile::{
-    access::Ability,
-    pairing::{PublicKey, bridge_command},
-};
+use crate::mobile::pairing::{PublicKey, bridge_command};
 
 const FOLLOW: &str = "/x/cagents daemon bridge --mobile";
 const START_WORK: &str = "/x/cagents daemon bridge --mobile --start-work";
@@ -197,6 +194,37 @@ fn removing_or_changing_a_phone_ends_its_open_bridges() {
     // A bridge that left has nothing to end.
     computer.phones.disconnect(14);
     assert!(computer.remove(&key(1)).is_empty());
+}
+
+#[test]
+fn only_a_phone_allowed_to_type_types() {
+    let computer = Computer::new();
+    // From before the person could allow typing.
+    computer.keys.add_phone(&key(1), "Old", START_WORK).unwrap();
+    computer.start();
+    computer.allow(&key(2), Allowed::asked());
+    computer
+        .connect(11, Claim::Unnamed(Allowed::start_work()))
+        .unwrap();
+    computer.connect_named(12, &key(2)).unwrap();
+    let types = |client| computer.phones.admit_typing(client).is_ok();
+    assert!(!types(11));
+    assert!(types(12));
+    // The person's own window claims to be nobody's phone.
+    assert!(types(1));
+
+    // A connection being closed, for a change of any kind, types nothing in
+    // the meantime. One made since types what the change allows.
+    computer.allow(&key(2), Allowed::start_work());
+    assert!(!types(12));
+    computer.connect_named(13, &key(2)).unwrap();
+    assert!(!types(13));
+    computer.allow(&key(2), Allowed::asked());
+    assert!(!types(13));
+    computer.connect_named(14, &key(2)).unwrap();
+    assert!(types(14));
+    computer.remove(&key(2));
+    assert!(!types(14));
 }
 
 #[test]
