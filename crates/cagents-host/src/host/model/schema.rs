@@ -16,7 +16,7 @@ use std::{
 
 // The current schema has 147 named objects. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
-const MAX_SCHEMA_OBJECTS: usize = 149;
+const MAX_SCHEMA_OBJECTS: usize = 151;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
