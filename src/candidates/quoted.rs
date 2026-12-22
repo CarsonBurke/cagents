@@ -620,7 +620,7 @@ mod tests {
         // The same branch of another project is other work.
         let other = ItemRef {
             project: "/other/.git".into(),
-            ..branch
+            ..branch.clone()
         };
         let text = draft(&[(branch, record(vec![comment(3, "Rename it")]))]);
         let other = waiting(&[(other, record(vec![comment(4, "Rename it")]))]);
