@@ -7,7 +7,7 @@
 //! It never races the person: a prompt they answer first is gone when the
 //! actor checks. A prompt has no deadline; the run deciding it is watched
 //! instead, and one that stops making progress is ended and its prompts
-//! tried once more before they are left for the person. It adds no
+//! tried again, for as long as most outages last. It adds no
 //! permission policy: its answer is one the prompt offers, as the person's
 //! would be.
 //!
@@ -205,6 +205,33 @@ struct Stalled {
 }
 
 impl Work {
+    /// Starts watching for each of `answerers` not watched for yet. Whatever
+    /// already waits when an automation is turned on is the person's, and
+    /// returned for the store to keep. One that was on before the daemon
+    /// started keeps what it had not decided; what was the person's then is
+    /// settled already.
+    fn arm(
+        &mut self,
+        answerers: &[Answerer],
+        pending: &[Routed],
+        now: u64,
+    ) -> Vec<(Key, chat::Request)> {
+        let resuming = !std::mem::replace(&mut self.looked, true);
+        let fresh: BTreeSet<Uuid> = answerers
+            .iter()
+            .filter(|answerer| self.armed.get(&answerer.id) != Some(&answerer.revision))
+            .map(|answerer| answerer.id)
+            .collect();
+        for answerer in answerers.iter().filter(|a| fresh.contains(&a.id)) {
+            self.armed.insert(answerer.id, answerer.revision);
+        }
+        let waiting = pending
+            .iter()
+            .filter(|(owner, _, _)| !resuming && fresh.contains(owner))
+            .map(|(_, session, request)| (*session, request.clone()));
+        self.ledger.settle_untracked(waiting, now)
+    }
+
     /// Keeps watching for one that moved, as the edit it now is, and
     /// reports a failure to move once until it changes.
     fn note_moves(&mut self, moves: &super::service::Moves) {
@@ -418,26 +445,8 @@ impl Handle {
             return Ok(Tick::Wait(None));
         }
         let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
-        let fresh: BTreeSet<Uuid> = answerers
-            .iter()
-            .filter(|answerer| work.armed.get(&answerer.id) != Some(&answerer.revision))
-            .map(|answerer| answerer.id)
-            .collect();
-        let resuming = !std::mem::replace(&mut work.looked, true);
-        if !fresh.is_empty() {
-            // Whatever already waits when an automation is turned on is the
-            // person's. One that was on before the daemon started keeps what
-            // it had not decided; what was the person's then is settled.
-            let waiting = pending
-                .iter()
-                .filter(|(owner, _, _)| !resuming && fresh.contains(owner))
-                .map(|(_, session, request)| (*session, request.clone()));
-            let settled = work.ledger.settle_untracked(waiting, now);
-            keep_settled(&registry, &settled, now);
-            for answerer in answerers.iter().filter(|a| fresh.contains(&a.id)) {
-                work.armed.insert(answerer.id, answerer.revision);
-            }
-        }
+        let settled = work.arm(&answerers, &pending, now);
+        keep_settled(&registry, &settled, now);
         let observed = work.ledger.observe(pending, withheld, now);
         keep_settled(&registry, &observed, now);
         // A confirmed update holds new runs and ends those in flight; the
@@ -471,7 +480,7 @@ impl Handle {
             }
         }
         if let Some(broker) = broker.as_ref().filter(|_| !held) {
-            for (owner, due) in work.ledger.due() {
+            for (owner, due) in work.ledger.due(now) {
                 let Some(answerer) = answerers.iter().find(|answerer| answerer.id == owner) else {
                     continue;
                 };
@@ -500,7 +509,7 @@ impl Handle {
                             agent: None,
                         };
                         for (key, request) in due {
-                            if !work.ledger.retry(&key, &request)
+                            if !work.ledger.retry(&key, &request, now)
                                 && work.ledger.settle(&key, &request, now)
                             {
                                 keep_settled(&registry, &[(key.clone(), request.clone())], now);
@@ -584,7 +593,9 @@ impl Handle {
                 });
                 let by = By::turn(owner, turn, firing.agent);
                 for (_, key, expected) in &turn.prompts {
-                    if firing.state != FiringState::Cancelled && work.ledger.retry(key, expected) {
+                    if firing.state != FiringState::Cancelled
+                        && work.ledger.retry(key, expected, now)
+                    {
                         continue;
                     }
                     match work.ledger.claim(key, expected, now) {
@@ -708,9 +719,12 @@ impl Handle {
         // One that lost its provider or its connection says nothing about its
         // prompts, so another run gets to try.
         let again = matches!(run.state, State::Failed | State::Interrupted);
+        if run.state == State::Succeeded {
+            work.ledger.recovered(answerer.id);
+        }
         let mut answers = Vec::new();
         for (reference, key, expected) in &turn.prompts {
-            if again && work.ledger.retry(key, expected) {
+            if again && work.ledger.retry(key, expected, now) {
                 continue;
             }
             match work.ledger.claim(key, expected, now) {
@@ -899,9 +913,9 @@ impl Handle {
     }
 
     /// Ends a run that hung by closing its agent, so the next one starts a
-    /// new conversation. Its prompts go to that run, unless they hung one
-    /// before or the agent can't be closed, which leaves the automation
-    /// unable to start another: then they are left for the person.
+    /// new conversation. Its prompts are tried again, unless too many runs
+    /// deciding them failed or the agent can't be closed, which leaves the
+    /// automation unable to start another: then they are left for the person.
     fn end_stalled(
         &self,
         host: &SharedHost,
@@ -954,7 +968,7 @@ impl Handle {
             agent: Some(agent),
         };
         for (_, key, expected) in turn.iter().flat_map(|turn| &turn.prompts) {
-            if closed.is_ok() && work.ledger.retry(key, expected) {
+            if closed.is_ok() && work.ledger.retry(key, expected, now) {
                 continue;
             }
             match work.ledger.claim(key, expected, now) {
@@ -1545,6 +1559,48 @@ mod tests {
             }));
         }
         assert!(watch.stalled(last + STALLED_AFTER, |_| None));
+    }
+
+    #[test]
+    fn what_waited_is_the_automations_only_if_it_was_on_before_the_daemon_started() {
+        let request = |id: &str| chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: id.into(),
+            title: "Push".into(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+        };
+        let mut answerer = Answerer {
+            id: Uuid::new_v4(),
+            revision: 1,
+            execution_revision: 1,
+            name: "Reviewer".into(),
+            repository: "/project".into(),
+            scope: crate::automations::PromptScope::Everywhere,
+            created_ms: 0,
+            active_firing: None,
+        };
+        let session = TerminalId::new();
+        let waiting = [(answerer.id, session, request("r1"))];
+        let settled = |work: &mut Work, answerer: &Answerer| {
+            work.arm(std::slice::from_ref(answerer), &waiting, 0).len()
+        };
+
+        // On when the daemon starts: it was on before.
+        let mut work = Work::default();
+        assert_eq!(settled(&mut work, &answerer), 0);
+        // Turned off and on since.
+        answerer.revision = 2;
+        assert_eq!(settled(&mut work, &answerer), 1);
+        assert_eq!(settled(&mut work, &answerer), 0, "settled once");
+        // Turned on only after the first look, or on while what was left for
+        // the person before the restart can't be read.
+        let mut work = Work {
+            looked: true,
+            ..Work::default()
+        };
+        assert_eq!(settled(&mut work, &answerer), 1);
     }
 
     #[test]

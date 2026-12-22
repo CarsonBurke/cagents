@@ -35,11 +35,19 @@ fn to_a(prompts: impl IntoIterator<Item = (TerminalId, chat::Request)>) -> Vec<R
 }
 
 fn due_for(ledger: &Ledger, owner: Uuid) -> Vec<(Key, chat::Request)> {
-    ledger.due().remove(&owner).unwrap_or_default()
+    due_at(ledger, owner, 0)
+}
+
+fn due_at(ledger: &Ledger, owner: Uuid, now_ms: u64) -> Vec<(Key, chat::Request)> {
+    ledger.due(now_ms).remove(&owner).unwrap_or_default()
 }
 
 fn start(ledger: &mut Ledger, owner: Uuid) -> Turn {
-    let prompts = due_for(ledger, owner)
+    start_at(ledger, owner, 0)
+}
+
+fn start_at(ledger: &mut Ledger, owner: Uuid, now_ms: u64) -> Turn {
+    let prompts = due_at(ledger, owner, now_ms)
         .into_iter()
         .enumerate()
         .map(|(index, (key, request))| (format!("P{}", index + 1), key, request))
@@ -124,40 +132,71 @@ fn a_prompt_waits_as_long_as_its_decision_takes() {
 }
 
 #[test]
-fn a_prompt_whose_run_hung_is_tried_once_more() {
-    let session = TerminalId::new();
-    let prompt = request("r1", "Push");
-    let mut ledger = Ledger::default();
-    ledger.observe(to_a([(session, prompt)]), none(), 0);
-    let turn = start(&mut ledger, A);
-    let (_, key, expected) = &turn.prompts[0];
-    ledger.end_turn(A);
-    assert!(ledger.retry(key, expected));
-    assert!(!ledger.retry(key, expected), "no turn is deciding it now");
-    let again = start(&mut ledger, A);
-    assert_eq!(again.prompts, turn.prompts);
-    ledger.end_turn(A);
-    assert!(!ledger.retry(key, expected), "given back only once");
-    assert_eq!(ledger.claim(key, expected, 1_000), Claim::Current);
-    assert!(due_for(&ledger, A).is_empty());
-}
-
-#[test]
-fn a_prompt_no_run_could_be_started_for_is_tried_once_more() {
+fn a_prompt_whose_runs_keep_failing_waits_longer_each_time_then_is_left() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");
     let mut ledger = Ledger::default();
     ledger.observe(to_a([(session, prompt.clone())]), none(), 0);
-    let (key, due) = due_for(&ledger, A).remove(0);
-    assert!(ledger.retry(&key, &due));
-    assert_eq!(due_for(&ledger, A).len(), 1, "it stays due");
-    assert!(!ledger.retry(&key, &due));
-    assert!(ledger.settle(&key, &due, 1_000));
+    let mut now = 0;
+    for wait in RETRY_AFTER_MS {
+        let turn = start_at(&mut ledger, A, now);
+        let (_, key, expected) = &turn.prompts[0];
+        ledger.end_turn(A);
+        assert!(ledger.retry(key, expected, now));
+        assert!(!ledger.is_active(), "it needs no close watch meanwhile");
+        assert!(due_at(&ledger, A, now + wait - 1).is_empty());
+        now += wait;
+    }
+    let turn = start_at(&mut ledger, A, now);
+    let (_, key, expected) = &turn.prompts[0];
+    ledger.end_turn(A);
+    assert!(!ledger.retry(key, expected, now), "tried often enough");
+    assert_eq!(ledger.claim(key, expected, now), Claim::Current);
     // One settled, or replaced by another request of its ID, isn't tried.
-    assert!(!ledger.retry(&key, &due));
+    assert!(!ledger.retry(key, expected, now));
     let mut ledger = Ledger::default();
     ledger.observe(to_a([(session, request("r1", "Force push"))]), none(), 0);
-    assert!(!ledger.retry(&key, &prompt));
+    assert!(!ledger.retry(key, &prompt, 0));
+    assert_eq!(due_for(&ledger, A).len(), 1);
+}
+
+#[test]
+fn prompts_of_a_failed_run_are_tried_one_at_a_time_and_hold_up_no_new_one() {
+    let session = TerminalId::new();
+    let mut ledger = Ledger::default();
+    let shown = |ids: &[&str]| to_a(ids.iter().map(|id| (session, request(id, "Push"))));
+    let ids = |due: Vec<(Key, chat::Request)>| -> Vec<String> {
+        due.into_iter().map(|((_, id), _)| id).collect()
+    };
+    let fail = |ledger: &mut Ledger, now| {
+        let turn = start_at(ledger, A, now);
+        ledger.end_turn(A);
+        for (_, key, request) in &turn.prompts {
+            assert!(ledger.retry(key, request, now));
+        }
+    };
+    ledger.observe(shown(&["a", "b", "c"]), none(), 0);
+    fail(&mut ledger, 0);
+    // One that arrives meanwhile is decided at once, and by itself.
+    ledger.observe(shown(&["a", "b", "c", "new"]), none(), 1);
+    assert_eq!(ids(due_at(&ledger, A, 1)), ["new"]);
+    ledger.observe(shown(&["a", "b", "c"]), none(), 2);
+
+    // Each gets a try of its own before any gets another.
+    let mut now = RETRY_AFTER_MS[0];
+    assert_eq!(ids(due_at(&ledger, A, now)), ["a"]);
+    fail(&mut ledger, now);
+    assert!(due_at(&ledger, A, now + RETRY_AFTER_MS[0]).is_empty());
+    now += RETRY_AFTER_MS[1];
+    assert_eq!(ids(due_at(&ledger, A, now)), ["b"]);
+
+    // A run that works shows the outage is over, so the rest follow at once.
+    let turn = start_at(&mut ledger, A, now);
+    ledger.end_turn(A);
+    ledger.recovered(A);
+    let (_, key, request) = &turn.prompts[0];
+    assert_eq!(ledger.claim(key, request, now), Claim::Current);
+    assert_eq!(ids(due_at(&ledger, A, now)), ["c"]);
 }
 
 #[test]
@@ -171,10 +210,6 @@ fn a_prompt_whose_run_an_update_stopped_is_not_held_against_it() {
     ledger.end_turn(A);
     assert!(ledger.give_back(key, expected));
     assert_eq!(due_for(&ledger, A).len(), 1);
-    // A hang afterwards still gets its second try.
-    start(&mut ledger, A);
-    ledger.end_turn(A);
-    assert!(ledger.retry(key, expected));
     // One answered meanwhile isn't given back.
     start(&mut ledger, A);
     ledger.observe(nothing(), none(), 1_000);

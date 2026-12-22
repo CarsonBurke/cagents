@@ -1022,8 +1022,9 @@ first, the automation's answer is dropped. A prompt has no time limit: when many
 arrive at once, they wait their turn. One is left for you when the automation
 can't tell what you'd want, and when it was already waiting as you turned the
 automation on. When a run fails, or is ended because it made no progress for six
-minutes, its prompts are tried once more in a new conversation, then left for
-you. Prompts still
+minutes, its prompts wait a minute and are then tried one at a time in a new
+conversation; new prompts don't wait behind them. The wait grows to 25 minutes
+while runs keep failing, and a prompt is left for you after its fourth. Prompts still
 undecided when cagents restarts are decided afterwards. Each decision appears in the
 session's transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its
