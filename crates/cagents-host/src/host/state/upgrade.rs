@@ -1202,33 +1202,36 @@ pub(super) fn restore_terminal_execution_authority(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .retained_agent_authority_source(source.id)?;
-    if !matches!(authority, Some(HostedSession::Terminal(_))) {
+    let Some(HostedSession::Terminal(stored)) = authority else {
         return Ok(());
-    }
+    };
     let successor = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .descriptor(0, source.id)
         .map_err(|error| error.message)?
         .session;
-    let mut retained = Vec::new();
-    for source in previous.iter().chain(std::iter::once(source)) {
-        retained.push(HostedSession::Terminal(source.clone()));
-        if let Some(proof) = source.continuity.live_proof() {
-            // Holder discovery records detached ownership. Capability issuance
-            // used the same process proof while it was attached to the daemon.
-            let mut attached = source.clone();
-            attached.continuity = TerminalContinuity::Live {
-                host_session_id: proof.host_session_id,
-                boot_id: proof.boot_id,
-                host_incarnation: proof.host_incarnation,
-            };
-            retained.push(HostedSession::Terminal(attached.clone()));
-            attached.resume_hint =
-                crate::model::agent_recovery::observed_hint_from_launch(&attached.launch);
-            retained.push(HostedSession::Terminal(attached));
+    if successor.continuity.live_proof().is_none() {
+        // An adopted terminal that finished draining before authority restore
+        // ran has no live process left to adopt into a successor proof, so
+        // never overwrite `agent_authorities` with proofless
+        // `RelaunchAvailable`. Still verify the stored authority belongs to
+        // this holder's authenticated lineage.
+        if previous
+            .iter()
+            .chain(std::iter::once(source))
+            .any(|known| super::super::model::same_authenticated_terminal(known, &stored))
+        {
+            return Ok(());
         }
+        return Err("The issuing capability belongs to another session lineage".into());
     }
+    let retained: Vec<HostedSession> = previous
+        .iter()
+        .chain(std::iter::once(source))
+        .cloned()
+        .map(HostedSession::Terminal)
+        .collect();
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2919,10 +2922,10 @@ pub(super) fn adopt_carried_terminal(
                     if !std::iter::once(&recovery.source)
                         .chain(&recovery.previous_sources)
                         .any(|source| {
-                            source.id == terminal.source.id
-                                && source.launch == terminal.source.launch
-                                && source.continuity.live_proof()
-                                    == terminal.source.continuity.live_proof()
+                            super::super::model::same_authenticated_terminal(
+                                source,
+                                &terminal.source,
+                            )
                         })
                     {
                         return Err("holder does not retain the checkpoint's issued lineage".into());
@@ -3241,4 +3244,136 @@ pub(super) fn close_failed_restore(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod terminal_authority_restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_terminal_execution_authority_preserves_valid_completed_authority_and_rejects_foreign()
+     {
+        use crate::{
+            agent_execution::HostedSession,
+            model::{BootId, HostIncarnation, HostSessionId},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let registry =
+            super::super::super::model::Registry::at(&directory.path().join("model.sqlite3"))
+                .unwrap();
+        let proof = |incarnation: &str| HostSessionProof {
+            host_session_id: HostSessionId::new("completed-authority"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new(incarnation),
+        };
+        let mut state = HostState::new(proof("daemon-c"));
+        state.register_client(0);
+        state.install_model(registry);
+        let host = Arc::new(HostLock::new(state));
+
+        let id = TerminalId::new();
+        let launch = crate::model::LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 0".into()],
+            working_directory: directory.path().to_path_buf(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let completed_session = TerminalSession {
+            id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: launch.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch.clone(),
+                last_exit: None,
+            },
+        };
+        let handle = crate::terminal::TerminalHandle::spawn(
+            completed_session.clone(),
+            Default::default(),
+            |_| {},
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !handle.is_completed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(handle.is_completed(), "fixture command must exit promptly");
+
+        host.lock()
+            .unwrap()
+            .finish_spawn(0, completed_session, handle, false)
+            .unwrap();
+        assert!(matches!(
+            host.lock()
+                .unwrap()
+                .descriptor(0, id)
+                .unwrap()
+                .session
+                .continuity,
+            TerminalContinuity::RelaunchAvailable { .. }
+        ));
+
+        let valid_source = TerminalSession {
+            id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: launch.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof("daemon-b").host_session_id,
+                boot_id: proof("daemon-b").boot_id,
+                host_incarnation: proof("daemon-b").host_incarnation,
+            },
+        };
+        let stored_valid = HostedSession::Terminal(TerminalSession {
+            resume_hint: Some("observed-hint".into()),
+            ..valid_source.clone()
+        });
+        let registry = super::super::super::agent_execution::registry(&host).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .fresh_agent_authority(&stored_valid)
+            .unwrap();
+
+        // Already-completed worker must NOT overwrite agent_authorities with
+        // proofless RelaunchAvailable when lineage matches.
+        restore_terminal_execution_authority(&host, &valid_source, &[]).unwrap();
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .retained_agent_authority_source(id)
+                .unwrap(),
+            Some(stored_valid)
+        );
+
+        // Even when completed, a foreign authority row must still be detected.
+        let foreign = HostedSession::Terminal(TerminalSession {
+            continuity: TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof("unrelated").host_session_id,
+                boot_id: proof("unrelated").boot_id,
+                host_incarnation: proof("unrelated").host_incarnation,
+            },
+            ..valid_source.clone()
+        });
+        registry
+            .lock()
+            .unwrap()
+            .fresh_agent_authority(&foreign)
+            .unwrap();
+        let error = restore_terminal_execution_authority(&host, &valid_source, &[]).unwrap_err();
+        assert!(
+            error.contains("belongs to another session lineage"),
+            "{error}"
+        );
+    }
 }

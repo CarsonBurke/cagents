@@ -132,7 +132,14 @@ fn unknown_pin_close_retains_original(
     assert!(original.owner.root.is_current() && original.owner.holder.is_current());
 }
 
-fn origin_body(root: &Path, count: usize, reserve_terminal_id: bool) {
+#[derive(Clone, Copy)]
+enum OriginLaunch {
+    Python,
+    ReservedShell,
+    ProviderLogin,
+}
+
+fn origin_body(root: &Path, count: usize, launch: OriginLaunch) {
     assert!((1..=2).contains(&count));
     let paths = RuntimePaths::discover().unwrap();
     let proof = HostSessionProof {
@@ -154,22 +161,32 @@ fn origin_body(root: &Path, count: usize, reserve_terminal_id: bool) {
         let mut source = session(&directory);
         // One actual process, no shell descendants or provider invocation.
         let program = "import pathlib,time\nwith open('launches','a') as f: f.write('launch\\n')\nprint('ORIGINAL_READY',flush=True)\nwhile not pathlib.Path('release').exists(): time.sleep(.005)";
-        if reserve_terminal_id {
+        let write_script = |name: &str| {
             use std::os::unix::fs::PermissionsExt;
-            let executable = directory.join("shell");
+            let executable = directory.join(name);
             fs::write(&executable, format!("#!/usr/bin/python3 -u\n{program}\n")).unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-            source.id = super::super::agent_execution::registry(&host)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .reserve_terminal_ids()
-                .unwrap()[0];
-            source.launch.program = executable.to_str().unwrap().into();
-            source.launch.arguments.clear();
-        } else {
-            source.launch.program = "/usr/bin/python3".into();
-            source.launch.arguments = vec!["-u".into(), "-c".into(), program.into()];
+            executable.to_str().unwrap().to_owned()
+        };
+        match launch {
+            OriginLaunch::ReservedShell => {
+                source.id = super::super::agent_execution::registry(&host)
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .reserve_terminal_ids()
+                    .unwrap()[0];
+                source.launch.program = write_script("shell");
+                source.launch.arguments.clear();
+            }
+            OriginLaunch::ProviderLogin => {
+                source.launch.program = write_script("claude");
+                source.launch.arguments = vec!["auth".into(), "login".into(), "--claudeai".into()];
+            }
+            OriginLaunch::Python => {
+                source.launch.program = "/usr/bin/python3".into();
+                source.launch.arguments = vec!["-u".into(), "-c".into(), program.into()];
+            }
         }
         source.continuity = TerminalContinuity::RelaunchAvailable {
             recipe: source.launch.clone(),
@@ -481,7 +498,7 @@ fn startup_recovery_and_exit_pending_keep_exact_close_available_until_foreign_ow
         return;
     };
     if let Ok(count) = std::env::var(ORIGIN) {
-        origin_body(&root, count.parse().unwrap(), false);
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
         return;
     }
     let (originals, mut pins) = foreign_originals(&root, NAME, 1);
@@ -571,7 +588,7 @@ fn reserved_terminal_keeps_its_same_boot_holder_and_capability() {
         return;
     };
     if let Ok(count) = std::env::var(ORIGIN) {
-        origin_body(&root, count.parse().unwrap(), true);
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::ReservedShell);
         return;
     }
     let (originals, mut pins) = foreign_originals(&root, &name, 1);
@@ -627,7 +644,7 @@ fn final_foreign_worker_completion_wakes_exit_after_other_recovery_owner_checked
         return;
     };
     if let Ok(count) = std::env::var(ORIGIN) {
-        origin_body(&root, count.parse().unwrap(), false);
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
         return;
     }
     let (originals, mut pins) = foreign_originals(&root, NAME, 2);
@@ -707,7 +724,7 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
         return;
     };
     if let Ok(count) = std::env::var(ORIGIN) {
-        origin_body(&root, count.parse().unwrap(), false);
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::Python);
         return;
     }
     // SAFETY: configure only this exact isolated child before its HOST threads.
@@ -859,4 +876,115 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
     prove_reply_admission_closed(&host);
     drop(rpc);
     drop(first);
+}
+
+#[test]
+fn repeated_orphan_adoption_preserves_provider_terminal_authority() {
+    const NAME: &str = "host::exit_drain_tests::startup_recovery_tests::repeated_orphan_adoption_preserves_provider_terminal_authority";
+    let Some(root) = private_runtime(NAME) else {
+        return;
+    };
+    if let Ok(count) = std::env::var(ORIGIN) {
+        origin_body(&root, count.parse().unwrap(), OriginLaunch::ProviderLogin);
+        return;
+    }
+    let (originals, mut pins) = foreign_originals(&root, NAME, 1);
+    let original = &originals[0];
+    assert!(
+        crate::model::agent_recovery::observed_hint_from_launch(&original.session.launch).is_some(),
+        "provider login launch must produce a launch-derived resume_hint"
+    );
+    let paths = RuntimePaths::discover().unwrap();
+
+    // First successor adopts the orphan, writing DetachedSameBoot +
+    // observed_hint_from_launch into agent_authorities while the holder keeps
+    // DetachedSameBoot + resume_hint: None.
+    let first_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("startup-exit-first"),
+        host_incarnation: HostIncarnation::new("first-successor"),
+        boot_id: daemon::read_boot_id().unwrap(),
+    };
+    {
+        let first_lease = HostLease::acquire(&paths, &first_proof).unwrap();
+        let mut first_state = HostState::new(first_proof.clone());
+        first_state.enable_holder_recovery();
+        first_state.register_client(0);
+        first_state.install_model(model::Registry::open().unwrap());
+        let first_host = Arc::new(state::HostLock::new(first_state));
+        state::restore_orphaned_holders(&first_host).unwrap();
+        assert_eq!(first_host.lock().unwrap().startup_recovery(), None);
+        let first_handle = same_original(&first_host, original);
+        {
+            let registry = super::super::agent_execution::registry(&first_host).unwrap();
+            let stored = registry
+                .lock()
+                .unwrap()
+                .retained_agent_authority_source(original.session.id)
+                .unwrap();
+            assert!(matches!(
+                stored,
+                Some(HostedSession::Terminal(ref session))
+                    if session.continuity.live_proof().as_ref() == Some(&first_proof)
+                        && matches!(session.continuity, TerminalContinuity::DetachedSameBoot { .. })
+                        && session.resume_hint.is_some()
+            ));
+        }
+        carry_back_to_holder(&first_host, original.session.id, &first_handle);
+        drop(first_handle);
+        drop(first_host);
+        drop(first_lease);
+    }
+
+    // Second successor runs full host::run and adopts the same orphan again; it
+    // must succeed instead of entering StartupState::Retained on the
+    // DetachedSameBoot + resume_hint row.
+    let (second_host, second_completed, second_running) = run_host();
+    assert_eq!(second_host.lock().unwrap().startup_recovery(), None);
+    let second_proof = second_host.lock().unwrap().proof().clone();
+    assert_ne!(second_proof.host_incarnation, first_proof.host_incarnation);
+    let second_handle = same_original(&second_host, original);
+    {
+        let registry = super::super::agent_execution::registry(&second_host).unwrap();
+        let stored = registry
+            .lock()
+            .unwrap()
+            .retained_agent_authority_source(original.session.id)
+            .unwrap();
+        assert!(matches!(
+            stored,
+            Some(HostedSession::Terminal(ref session))
+                if session.continuity.live_proof().as_ref() == Some(&second_proof)
+        ));
+    }
+
+    let mut rpc = Rpc::connect(&paths.socket);
+    assert!(matches!(
+        rpc.request(ClientRequest::Attach {
+            terminal_id: original.session.id,
+            after_generation: 0,
+            after_event_sequence: 0,
+        })
+        .unwrap(),
+        ServerResponse::Attached { terminal } if terminal.session.id == original.session.id
+    ));
+    assert!(matches!(
+        rpc.request(ClientRequest::CloseTerminalChecked {
+            terminal_id: original.session.id,
+            allow_active: true,
+        })
+        .unwrap(),
+        ServerResponse::TerminalCloseChecked {
+            terminal_id,
+            outcome: crate::terminal_ipc::TerminalCloseResult::Closed,
+        } if terminal_id == original.session.id
+    ));
+    assert!(matches!(
+        rpc.request(ClientRequest::Shutdown).unwrap(),
+        ServerResponse::ShutdownAccepted
+    ));
+    assert!(second_completed.recv_timeout(EVENTUALLY).unwrap().is_ok());
+    second_running.join().unwrap();
+    assert!(second_handle.worker_joined_for_test());
+    prove_foreign_reaped(&mut pins[0].0);
+    prove_foreign_reaped(&mut pins[0].1);
 }

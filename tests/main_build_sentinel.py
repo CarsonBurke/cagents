@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -1072,6 +1073,109 @@ if Path('warning-' + lane).exists():
         self.assertIsNone(sentinel.read_verdict(self.state, tips[-1]))
         self.assertNotIn("background_tests", state)
 
+    def test_a_pass_that_has_given_way_too_long_finishes_in_one_tick(self):
+        tested = self.with_evidence_tool()
+        first, *rest = sentinel.TEST_LANES
+        with self.slow_test_lanes():
+            self.tick()
+            self.assertEqual(self.recorded_tests(), [[tested, first]])
+            self.now += sentinel.TEST_PASS_YIELD_LIMIT
+            tip = self.commit("merge while the pass is overdue")
+            self.tick()
+        # The newer tip is still checked first; its evidence waits for the pass.
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], tip)
+        self.assertEqual(self.recorded_tests(), [[tested, lane] for lane in [first, *rest]])
+        self.assertTrue(sentinel.read_verdict(self.state, tested)["passed"])
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.evidence_builds(), [tested, tip])
+
+    def test_a_pass_that_becomes_overdue_between_lanes_stops_yielding(self):
+        with (self.slow_test_lanes(),
+              patch.object(sentinel, "TEST_PASS_YIELD_LIMIT", 2 * sentinel.MAIN_FETCH_INTERVAL)):
+            self.tick()
+            self.assertEqual(len(self.recorded_tests()), 1)
+            self.tick()
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+
+    def test_a_pass_that_becomes_overdue_during_a_lane_queues_for_the_next_one(self):
+        _, second, *_ = sentinel.TEST_LANES
+        with (self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST=second),
+              patch.object(sentinel, "TEST_PASS_YIELD_LIMIT", sentinel.MAIN_FETCH_INTERVAL)):
+            self.tick()
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+
+    def stopping_at(self, lane, status=None):
+        run = subprocess.run
+
+        def stop(args, *parameters, **options):
+            log = getattr(options.get("stdout"), "name", None)
+            if str(log).endswith(f"-test-{lane}.log"):
+                if status is None:
+                    raise KeyboardInterrupt
+                return subprocess.CompletedProcess(args, status)
+            return run(args, *parameters, **options)
+
+        return patch.object(sentinel.subprocess, "run", side_effect=stop)
+
+    def test_an_overdue_pass_interrupted_in_its_tick_keeps_the_lanes_it_finished(self):
+        interrupted = list(sentinel.TEST_LANES)[3]
+        with self.slow_test_lanes():
+            self.tick()
+        self.now += sentinel.TEST_PASS_YIELD_LIMIT
+        with self.stopping_at(interrupted), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.now += 120
+        self.tick()
+        # The interrupted lane never started, so each lane ran exactly once.
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in sentinel.TEST_LANES])
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+
+    def test_a_lane_that_a_restart_stopped_is_not_saved_as_finished(self):
+        first, second, *_ = sentinel.TEST_LANES
+        with self.stopping_at(first, status=128 + signal.SIGTERM):
+            with self.stopping_at(second), self.assertRaises(KeyboardInterrupt):
+                self.tick()
+        progress = json.loads((self.state / "state.json").read_text())["background_tests"]
+        self.assertEqual(progress["lanes"], {})
+
+    def test_a_pass_interrupted_in_its_first_lane_keeps_its_age(self):
+        first = next(iter(sentinel.TEST_LANES))
+        started = self.now
+        with self.stopping_at(first), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.now += 120
+        self.commit("merge while the host restarts")
+        with self.stopping_at(first), self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        progress = json.loads((self.state / "state.json").read_text())["background_tests"]
+        self.assertEqual(progress["since"], started)
+
+    def test_a_deferred_pass_that_an_exact_request_overtakes_leaves_no_age(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
+            self.tick()
+        tip = self.commit("release")
+        with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, tip)["passed"])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertIn("background_tests", state)
+        (self.state / "state.json").write_text(json.dumps({**state, "tested": tip}))
+        self.now += 120
+        self.tick()
+        self.assertNotIn("background_tests", json.loads((self.state / "state.json").read_text()))
+
+    def test_a_pass_deferred_onto_newer_tips_keeps_its_age_and_joins_the_queue(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
+            self.tick()
+            self.assertIsNone(sentinel.read_verdict(self.state, self.first))
+            self.now += sentinel.TEST_PASS_YIELD_LIMIT
+            tip = self.commit("merge during the deferral")
+            # One deferral is below the limit that ends yielding on its own.
+            self.tick()
+        self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
+
     def test_a_tip_is_kept_built_while_its_tests_wait_for_admission(self):
         tested = self.with_evidence_tool()
         with self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
@@ -1803,8 +1907,43 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
-        self.assertTrue(any(entry[:3] == ["issue", "comment", "42"] and "recovered" in entry[4]
-                            for entry in self.recorded()))
+        notifications = [entry for entry in self.recorded() if entry[0] == "issue"]
+        self.assertEqual([entry[1] for entry in notifications], ["list", "create", "comment", "close"])
+        self.assertIn("recovered", notifications[2][4])
+        self.assertEqual(notifications[3][2], "42")
+
+    def test_watcher_recovery_closes_the_issue_once_across_a_failed_call(self):
+        self.state.mkdir()
+        calls = []
+        failing = {"close"}
+
+        def github(path, state, *args):
+            calls.append(args[1])
+            if args[1] in failing:
+                raise sentinel.GitHubNotificationError("fixture outage")
+            return "[]" if args[1] == "list" else "https://github.com/fixture/repository/issues/42"
+
+        def status(error=None):
+            self.now += 120
+            with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
+                sentinel.report_watcher_status(self.state, "fixture/repository", error)
+
+        with patch.object(sentinel, "github", side_effect=github):
+            status(RuntimeError("first"))
+            status()
+            self.assertEqual(calls, ["list", "create", "comment", "close"])
+            # The same error returning before the close succeeded is reported again.
+            calls.clear()
+            status(RuntimeError("first"))
+            self.assertEqual(calls, ["edit", "reopen"])
+            calls.clear()
+            status()
+            failing.clear()
+            status()
+            status()
+        self.assertEqual(calls, ["comment", "close", "close"])
+        self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
+                         {"github_repository": "fixture/repository", "issue": 42})
 
     def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
         filename = "ignored-build-output"
@@ -1858,6 +1997,7 @@ if Path('warning-' + lane).exists():
         body = issue[issue.index("--body") + 1]
         self.assertIn("JSONDecodeError", body)
         self.assertIn("recovered", body)
+        self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == "issue"][-2:], ["create", "close"])
 
     def test_an_ordinary_directory_cannot_redirect_checkout_cleanup_to_the_parent(self):
         checkout = self.repo / ".worktrees/main-build-sentinel"

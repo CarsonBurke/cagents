@@ -1227,6 +1227,13 @@ impl Registry {
         if retained.is_empty() || retained.iter().any(|source| source.id() != successor.id()) {
             return Err("Agent adoption requires exact same-session holder lineage".into());
         }
+        if matches!(successor, HostedSession::Terminal(next) if !next
+            .continuity
+            .live_proof()
+            .is_some_and(|proof| proof.is_complete()))
+        {
+            return Err("Only proved live terminal lineage can adopt agent authority".into());
+        }
         if let Some(intent) = replacement {
             super::console_relaunch::require_current(tx, intent)?;
             if !matches!(successor, HostedSession::Chat(next) if
@@ -1247,7 +1254,12 @@ impl Registry {
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let recognizes = |source: &HostedSession| source == successor || retained.contains(source);
+        let recognizes = |stored: &HostedSession| {
+            same_authenticated_session(successor, stored)
+                || retained
+                    .iter()
+                    .any(|expected| same_authenticated_session(expected, stored))
+        };
         if let Some(authority) = &authority
             && !recognizes(&decode::<HostedSession>(authority)?)
         {
@@ -1286,18 +1298,24 @@ impl Registry {
                         .ok_or("The retained console does not match the durable provider pair")?;
                     agent.console = Some(terminal.clone());
                 }
-                changed = agent.session.as_ref() != Some(successor);
-                agent.session = Some(successor.clone());
+                let adopted = match (source, successor) {
+                    (HostedSession::Terminal(existing), HostedSession::Terminal(next)) => {
+                        HostedSession::Terminal(adopt_terminal_observations(existing, next))
+                    }
+                    _ => successor.clone(),
+                };
+                changed = agent.session.as_ref() != Some(&adopted);
+                agent.session = Some(adopted.clone());
                 changed |= if let Some(intent) = replacement {
                     super::views::adopt_authenticated_agent_pane_with_console(
                         tx,
                         agent.id,
                         retained,
-                        successor,
+                        &adopted,
                         Some(&intent.console),
                     )?
                 } else {
-                    super::views::adopt_authenticated_agent_pane(tx, agent.id, retained, successor)?
+                    super::views::adopt_authenticated_agent_pane(tx, agent.id, retained, &adopted)?
                 };
                 tx.execute(
                     "UPDATE agents SET record = ?2 WHERE id = ?1",
@@ -4638,6 +4656,52 @@ fn require_channel(db: &Connection, channel: ChannelId) -> Result<(), String> {
         return Err("The channel is no longer open".into());
     }
     Ok(())
+}
+
+/// Whether two terminal descriptors prove the same daemon-owned process
+/// incarnation. Mutable foreground/transcript observations (`resume_hint`,
+/// `transcript_path`) and client attachment (`Live` vs `DetachedSameBoot`) do
+/// not change which authenticated process holds authority, while terminal
+/// identity and a complete host proof must match.
+pub(in crate::host) fn same_authenticated_terminal(
+    a: &crate::model::TerminalSession,
+    b: &crate::model::TerminalSession,
+) -> bool {
+    a.same_terminal(b)
+        && a.continuity
+            .live_proof()
+            .is_some_and(|proof| b.continuity.can_resume_live(&proof))
+}
+
+/// Preserves dynamically observed `resume_hint` and `transcript_path` from
+/// `existing` when adopting `next` for the same terminal and `next` carries
+/// only absence or the launch-derived default hint.
+pub(super) fn adopt_terminal_observations(
+    existing: &crate::model::TerminalSession,
+    next: &crate::model::TerminalSession,
+) -> crate::model::TerminalSession {
+    let mut adopted = next.clone();
+    if adopted.same_terminal(existing) {
+        if adopted.transcript_path.is_none() {
+            adopted.transcript_path = existing.transcript_path.clone();
+        }
+        let launch_only = adopted.resume_hint.is_none()
+            || adopted.resume_hint
+                == crate::model::agent_recovery::observed_hint_from_launch(&adopted.launch);
+        if launch_only && existing.resume_hint.is_some() {
+            adopted.resume_hint = existing.resume_hint.clone();
+        }
+    }
+    adopted
+}
+
+fn same_authenticated_session(expected: &HostedSession, stored: &HostedSession) -> bool {
+    match (expected, stored) {
+        (HostedSession::Terminal(expected), HostedSession::Terminal(stored)) => {
+            same_authenticated_terminal(expected, stored)
+        }
+        _ => expected == stored,
+    }
 }
 
 pub(super) fn encode<T: serde::Serialize>(value: &T) -> Result<String, String> {
