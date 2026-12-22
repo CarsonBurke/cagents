@@ -32,7 +32,7 @@ pub struct Asked {
 }
 
 impl Asked {
-    pub fn of<S>(item: &Item<S>) -> Self {
+    pub fn of(item: &Item) -> Self {
         let named = ItemRef::of(item);
         let finished = item
             .pull_request
@@ -198,7 +198,9 @@ fn same_address(one: Option<&str>, other: Option<&str>) -> bool {
 /// The lines of `message` beneath each that names an item by one of `names`,
 /// up to the next that names any.
 fn sections(message: &[Option<&str>], names: &[String]) -> Vec<Range<usize>> {
-    let named = |line: &Option<&str>| line.and_then(named_in);
+    fn named<'a>(line: &Option<&'a str>) -> Option<&'a str> {
+        line.and_then(named_in)
+    }
     message
         .iter()
         .enumerate()
