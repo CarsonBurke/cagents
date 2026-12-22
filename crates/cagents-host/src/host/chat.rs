@@ -48,6 +48,8 @@ mod console_relaunch_tests;
 #[cfg(test)]
 mod failed_upgrade_stop_tests;
 pub(super) mod floor_history;
+#[cfg(test)]
+mod hidden_observation_tests;
 pub(super) mod history_retirement;
 #[cfg(test)]
 mod lost_agent_close_tests;
@@ -1010,6 +1012,7 @@ fn changed_for_instance(
         chats,
         clients,
         claude_settings,
+        unconfirmed_deliberate_closes,
         ..
     } = &mut *state;
     let Some(record) = chats.get_mut(&id) else {
@@ -1069,14 +1072,24 @@ fn changed_for_instance(
         // An old producer callback can consume the shared rearm after an ACK
         // but arrive here with a pre-ACK generation. Keep waiting subscribers
         // armed; only successful delivery in their own epoch coalesces future
-        // output.
-        if stream.subscribers.iter().any(|(client, visible)| {
+        // output. The daemon's own subscription has no delivery to coalesce
+        // into, and would otherwise rearm after every update of an agent's
+        // conversation for as long as it works. A close whose outcome is
+        // unknown waits for a newer generation the same way.
+        let unsettled = unconfirmed_deliberate_closes.get(&id).is_some_and(
+            |&(recorded_instance, recorded_gen)| {
+                recorded_instance == stream.execution_instance && *generation <= recorded_gen
+            },
+        );
+        let waiting = stream.subscribers.iter().any(|(client, visible)| {
             !visible
+                && clients.contains_key(client)
                 && stream
                     .observations
                     .get(client)
                     .is_none_or(|observation| !observation.notified)
-        }) {
+        });
+        if unsettled || waiting {
             stream.handle.observe_next_update();
         }
     }
