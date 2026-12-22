@@ -17,6 +17,7 @@
 //! When the daemon stops, is replaced or is updated, the bridge says so and
 //! exits; reconnecting starts the bridge that matches the daemon then running.
 
+mod account_view;
 mod conversation;
 mod details;
 mod overview;
@@ -237,6 +238,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::StartWork,
     api::Feature::MultipleImages,
     api::Feature::StepTitles,
+    api::Feature::StartChoices,
 ];
 
 /// How long the computer waits to take an answer given outside its

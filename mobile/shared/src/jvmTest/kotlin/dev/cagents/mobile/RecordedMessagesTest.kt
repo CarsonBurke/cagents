@@ -2,18 +2,20 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
+import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.DetailKind
-import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.RequestKind
@@ -22,6 +24,7 @@ import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.ServerLine
+import dev.cagents.mobile.protocol.StartAccount
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Surface
@@ -459,6 +462,20 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun startingWorkOffersModelsAndAccounts() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start choices")).welcome.supports(Feature.StartChoices))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartChoices))
+        val codex = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with models and accounts")).start).providers.single()
+        assertEquals(ModelChoice("gpt-5.5", "GPT-5.5", listOf("low", "high"), "low"), codex.models[0])
+        assertEquals("gpt-5.5", codex.defaultModel)
+        assertEquals("codex/system", codex.defaultAccount)
+        val (personal, work) = codex.accounts
+        assertEquals(StartAccount("codex/system", "Personal", "Pro", Allowance("Weekly", 57, 1700000000000)), personal)
+        assertTrue(work.limited && work.signedOut)
+        assertEquals(listOf("gpt-5.5-mini"), work.offer?.models?.map { it.id })
+    }
+
+    @Test
     fun aPhonePairedBeforeStartingWorkIsToldToPairAgain() {
         val withheld = assertIs<ServerLine.WelcomeLine>(server("welcome start work withheld")).welcome
         assertFalse(withheld.supports(Feature.StartWork))
@@ -541,6 +558,11 @@ class RecordedMessagesTest {
                 "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", "workspaceWrite",
                 "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94",
                 model = "gpt-5.5", reasoning = "high",
+            ),
+            "session.start on an account" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", null,
+                "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
+                model = "gpt-5.5-mini", account = "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46",
             ),
             // The worked example in docs/mobile-api.md.
             "notifications.register" to Call.RegisterPush(

@@ -2,7 +2,10 @@ package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
+import dev.cagents.mobile.protocol.StartAccount
+import dev.cagents.mobile.protocol.StartOffer
 import dev.cagents.mobile.protocol.StartProvider
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.WorkOptions
@@ -12,7 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
-// Starting work from the phone, as the desktop's New channel and New tab do:
+// Starting work from the phone, as the desktop's new chat does:
 // see docs/mobile-api.md#starting-work.
 
 /** What `session.start` answered: the agent it started, and its session once the computer has one. */
@@ -51,10 +54,11 @@ sealed interface Checkout {
 }
 
 /**
- * One press of Start: where, as what, on which provider, in which mode and
- * on which model and reasoning, with what first message. Each of
- * [permissionMode], [model] and [reasoning] is what the sheet showed; absent
- * is the provider's own default, never what the computer remembers.
+ * One press of Start: where, as what, on which provider and account, in
+ * which mode and on which model and reasoning, with what first message. Each
+ * of [permissionMode], [model] and [reasoning] is what the sheet showed;
+ * absent is the provider's own default, never what the computer remembers.
+ * Without an [account] the computer picks one.
  */
 data class StartRequest(
     val place: StartPlace,
@@ -64,6 +68,7 @@ data class StartRequest(
     val prompt: String,
     val model: String? = null,
     val reasoning: String? = null,
+    val account: String? = null,
 )
 
 /** What a start made: the channel the agent is in, and the agent. */
@@ -91,7 +96,12 @@ data class AgentChoice(
     val permissionMode: String? = null,
     val model: String? = null,
     val reasoning: String? = null,
+    val account: String? = null,
 )
+
+/** What [this] start's agent is, apart from its first message. */
+private val StartRequest.agent: AgentChoice
+    get() = AgentChoice(surface, provider, permissionMode, model, reasoning, account)
 
 /**
  * What a [WorkStarter] holds between presses of Start, small enough to keep
@@ -150,11 +160,14 @@ data class StartMemory(
 
     /**
      * Whether [prompt] isn't the first message the agent that may have
-     * started was asked for, as when the app was ended and couldn't keep a
-     * long one: a retry needs that message again. Until the agent may have
+     * started was asked for, as when the app was ended before it could keep
+     * it: a retry needs that message again. Until the agent may have
      * been asked for, any message will do.
      */
     fun lacksPrompt(prompt: String): Boolean = agentUnsure && agentKey != null && agentKey.prompt != fingerprint(prompt)
+
+    /** Whether [prompt] is the first message of the agent that [started]: sent, so no longer a draft. */
+    fun sent(prompt: String): Boolean = started != null && agentKey?.prompt == fingerprint(prompt)
 
     fun encode(): String = MemoryJson.encodeToString(serializer(), this)
 
@@ -170,12 +183,24 @@ data class StartMemory(
     }
 }
 
+/** What a [WorkStarter] asks of the computer; each fails as [RequestFailed] or [ConnectionLost]. */
+interface StartRemote {
+    /** Makes a worktree of [project] on the new [branch], and says its name. */
+    suspend fun createWorktree(project: String, branch: String): String
+
+    /** Adds [request]'s channel, and says its ID. */
+    suspend fun createChannel(request: Call.CreateChannel): String
+
+    /** Starts [request]'s agent, and says which it is. */
+    suspend fun startSession(request: Call.StartSession): StartedAgent
+}
+
 private val MemoryJson = Json { ignoreUnknownKeys = true }
 
 private fun fingerprint(prompt: String): String = "${prompt.length}:${prompt.hashCode()}"
 
 /**
- * Carries out one submission of the New channel sheet, however many times
+ * Carries out one submission of the New chat sheet, however many times
  * the person presses Start: the worktree, then the channel, then the agent,
  * each only until it is done. The channel's ID and the agent's idempotency
  * key are minted once by [newId] and kept across the retries, so a request
@@ -192,7 +217,7 @@ private fun fingerprint(prompt: String): String = "${prompt.length}:${prompt.has
  * concurrent use.
  */
 class WorkStarter(
-    private val remote: RemoteController,
+    private val remote: StartRemote,
     private val newId: () -> String,
     memory: StartMemory = StartMemory(),
 ) {
@@ -216,7 +241,7 @@ class WorkStarter(
         // Done already: nothing more is asked of the computer.
         memory.started?.let { return it }
         val place = memory.place ?: request.place
-        val agent = memory.agent ?: AgentChoice(request.surface, request.provider, request.permissionMode, request.model, request.reasoning)
+        val agent = memory.agent ?: request.agent
         // Every ID a request carries is minted and kept before the first is
         // sent, so a start the app was ended in the middle of goes again with them.
         val held = (place as? StartPlace.NewChannel)?.let { new ->
@@ -236,7 +261,7 @@ class WorkStarter(
             if (place is StartPlace.NewChannel) channelFor(place)
             val call = Call.StartSession(
                 channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
-                model = agent.model, reasoning = agent.reasoning,
+                model = agent.model, reasoning = agent.reasoning, account = agent.account,
             )
             val agentStarted = step(StartStep.Agent) { remote.startSession(call) }
             val done = Started(channel, agentStarted.agent, agentStarted.session)
@@ -466,6 +491,9 @@ sealed interface CheckoutChoice {
     data object New : CheckoutChoice
 }
 
+/** The model and reasoning effort the person chose, each null for the provider's own default. */
+data class ModelPick(val model: String?, val reasoning: String?)
+
 /**
  * What the person chose in the sheet, each null until they choose: the
  * computer's defaults fill in the rest once its options arrive.
@@ -475,18 +503,37 @@ data class StartChoices(
     val provider: String? = null,
     val permissionMode: String? = null,
     val checkout: CheckoutChoice = CheckoutChoice.Main,
+    /** By its ID; null leaves it to the computer, which may pick one as the agent starts. */
+    val account: String? = null,
+    val model: ModelPick? = null,
 ) {
     /** Chooses [kind]; a provider chosen that can't start as it gives way to the default. */
     fun withKind(kind: Surface, options: WorkOptions): StartChoices {
         val chosen = options.providers.firstOrNull { it.id == provider }
-        return copy(kind = kind, provider = provider.takeIf { chosen == null || kind in chosen.surfaces })
+        return if (chosen == null || kind in chosen.surfaces) copy(kind = kind) else forProvider(null).copy(kind = kind)
     }
 
     /** Chooses [provider]; the kind follows it when it can't start as the kind chosen. */
     fun withProvider(provider: StartProvider, options: WorkOptions): StartChoices {
-        val kind = resolve(options).kind
-        return copy(provider = provider.id, kind = if (kind != null && kind in provider.surfaces) kind else provider.kinds.firstOrNull())
+        val shown = resolve(options)
+        val kind = shown.kind
+        // The provider shown already keeps what was chosen of it.
+        val kept = if (provider.id == shown.provider?.id) copy(provider = provider.id) else forProvider(provider.id)
+        return kept.copy(kind = if (kind != null && kind in provider.surfaces) kind else provider.kinds.firstOrNull())
     }
+
+    /** An account, mode and model are one provider's own, so another starts from its defaults. */
+    private fun forProvider(provider: String?) = copy(provider = provider, permissionMode = null, account = null, model = null)
+
+    /**
+     * Chooses the model of [row], keeping the reasoning effort [shown] where
+     * that model offers it, as switching a conversation's model does.
+     */
+    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices =
+        copy(model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }))
+
+    /** Chooses the reasoning effort [level] of the model [shown], or with null that model's own. */
+    fun withReasoning(level: String?, shown: ResolvedStart): StartChoices = copy(model = ModelPick(shown.modelRow.id, level))
 
     /** What starts, by these choices and [options]'s defaults. */
     fun resolve(options: WorkOptions): ResolvedStart {
@@ -498,14 +545,23 @@ data class StartChoices(
         val agent = chosen?.takeIf { it in starts }
             ?: starts.firstOrNull { it.id == options.defaultProvider }
             ?: starts.firstOrNull()
-        val modes = agent?.permissionModes.orEmpty()
-        val mode = modes.firstOrNull { it.id == permissionMode } ?: modes.firstOrNull { it.id == agent?.defaultPermissionMode }
+        val accounts = agent?.accounts.orEmpty()
+        val account = accounts.firstOrNull { it.id == account } ?: accounts.firstOrNull { it.id == agent?.defaultAccount }
+        val offer = account?.offer ?: agent?.offer ?: StartOffer()
+        val modes = offer.permissionModes
+        val mode = modes.firstOrNull { it.id == permissionMode } ?: modes.firstOrNull { it.id == offer.defaultPermissionMode }
+        // Another account may not have the model chosen, or not at that
+        // effort. The one the computer remembers is there to choose even
+        // while its list isn't known.
+        val pick = model?.takeIf { pick -> pick.model == null || pick.model == offer.model || offer.models.any { it.id == pick.model } }
+            ?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
+            ?: ModelPick(offer.model, offer.reasoning)
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main
             is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main
             CheckoutChoice.New -> checkout.takeIf { options.canCreateWorktrees } ?: CheckoutChoice.Main
         }
-        return ResolvedStart(providers, kinds, kind, agent, mode, checkout)
+        return ResolvedStart(providers, kinds, kind, agent, mode, checkout, account, offer, pick.model, pick.reasoning)
     }
 }
 
@@ -520,7 +576,17 @@ data class ResolvedStart(
     /** Null when the provider takes none, or leaves it to its own default. */
     val permissionMode: PermissionMode?,
     val checkout: CheckoutChoice,
+    /** Null when there is no choice of one, or the computer picks it as the agent starts. */
+    val account: StartAccount? = null,
+    /** What [provider] offers on [account]. */
+    val offer: StartOffer = StartOffer(),
+    /** Null for the provider's own default, as is [reasoning]. */
+    val model: String? = null,
+    val reasoning: String? = null,
 ) {
+    /** The row of [StartOffer.modelRows] that starts. */
+    val modelRow: ModelRow get() = offer.modelRow(model)
+
     /**
      * The request Start sends for a new channel in [project] (when [channel]
      * is null) or a new agent in [channel]; null while something it needs is
@@ -543,7 +609,7 @@ data class ResolvedStart(
             }
             StartPlace.NewChannel(project, title.trim(), checkout)
         }
-        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, provider.model, provider.reasoning)
+        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, model, reasoning, account?.id)
     }
 }
 
@@ -553,19 +619,97 @@ data class ResolvedStart(
  * person sees what a retry sends.
  */
 fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
-    val offered = providers.firstOrNull { it.id == agent.provider }
-    val provider = (offered ?: StartProvider(agent.provider, surfaces = listOf(agent.surface)))
-        .copy(model = agent.model, reasoning = agent.reasoning)
-    val mode = agent.permissionMode?.let { id -> provider.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id) }
-    // A mode no longer offered is shown all the same, as the one sent.
-    val shown = provider.copy(permissionModes = provider.permissionModes + listOfNotNull(mode?.takeIf { it !in provider.permissionModes }))
+    val listed = providers.firstOrNull { it.id == agent.provider }
+    val provider = listed ?: StartProvider(agent.provider, surfaces = listOf(agent.surface))
+    val account = agent.account?.let { id -> provider.accounts.firstOrNull { it.id == id } ?: StartAccount(id, "An account no longer listed") }
+    val offer = account?.offer ?: provider.offer
+    val mode = agent.permissionMode?.let { id -> offer.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id) }
     return copy(
-        providers = providers.map { if (it.id == shown.id) shown else it } + listOfNotNull(shown.takeIf { offered == null }),
+        providers = providers + listOfNotNull(provider.takeIf { listed == null }),
         kinds = (kinds + agent.surface).distinct(),
         kind = agent.surface,
-        provider = shown,
+        provider = provider,
         permissionMode = mode,
+        account = account,
+        // A mode no longer offered is shown all the same, as the one sent.
+        offer = offer.copy(permissionModes = (offer.permissionModes + listOfNotNull(mode)).distinct()),
+        model = agent.model,
+        reasoning = agent.reasoning,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Models and accounts, as the desktop's pickers name them
+// ---------------------------------------------------------------------------
+
+/** Claude lists its default as a model of its own, under this ID. */
+private const val DEFAULT_ALIAS = "default"
+
+/** One row of the model list: a model by its [id], or with none the provider's own default. */
+data class ModelRow(
+    val id: String?,
+    val label: String,
+    /** The provider's default, whether or not it lists that as a model of its own. */
+    val isDefault: Boolean = false,
+    /** The efforts it offers, lowest first. */
+    val reasoning: List<String> = emptyList(),
+    /** The effort it runs at unless another is chosen, where the provider says. */
+    val defaultReasoning: String? = null,
+)
+
+/**
+ * The model list: the provider's default first, saying what it is where the
+ * provider has, then its other models. The model the default already names
+ * isn't listed twice, unless it is the one [chosen]. One chosen that the
+ * list doesn't have, as while it is unknown, is listed by its ID. The
+ * effort the computer remembers is one its model has, listed or not.
+ */
+fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
+    val alias = models.firstOrNull { it.id == DEFAULT_ALIAS }
+    val default = alias ?: models.firstOrNull { it.id == defaultModel }
+    val label = when {
+        default == null -> "Default model"
+        default.label.startsWith("default", ignoreCase = true) -> default.label
+        else -> "Default (${default.label})"
+    }
+    fun row(model: ModelChoice) = ModelRow(model.id, model.label, reasoning = model.reasoning, defaultReasoning = model.defaultReasoning)
+    return buildList {
+        add(ModelRow(alias?.id, label, isDefault = true, default?.reasoning.orEmpty(), default?.defaultReasoning))
+        models.filter { it != alias && (it.id == chosen || "Default (${it.label})" != label) }.mapTo(this, ::row)
+        if (chosen != null && none { it.id == chosen }) add(ModelRow(chosen, chosen))
+    }.distinctBy { it.id }.map { row ->
+        val remembered = reasoning?.takeIf { it !in row.reasoning && if (model == null) row.isDefault else row.id == model }
+        if (remembered == null) row else row.copy(reasoning = row.reasoning + remembered)
+    }
+}
+
+/** The row of [StartOffer.modelRows] for the model [id], or the default's for null. */
+fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows -> rows.firstOrNull { it.id == id } ?: rows.first() }
+
+/** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
+val ModelRow.defaultReasoningLabel: String
+    get() = defaultReasoning?.let { "Default (${reasoningLabel(it)})" } ?: "Default"
+
+/** What choosing [this] account means now, such as "Max 20x · Weekly: 57% left"; null when nothing is known of it. */
+fun StartAccount.standing(now: Long): String? = listOfNotNull(
+    plan,
+    when {
+        signedOut -> "Signed out"
+        allowance != null -> "${allowance.label}: ${allowance.leftPercent}% left"
+        limited -> "Limited"
+        else -> null
+    },
+    allowance?.resetsAt?.takeIf { it > now && (limited || allowance.leftPercent == 0) }?.let { "resets in ${shortSpan(it - now)}" },
+).joinToString(" · ").ifEmpty { null }
+
+/** How long until something, to the unit that matters: "4 min", "3 h", "2 d". */
+private fun shortSpan(ms: Long): String {
+    val minutes = (ms + 59_999) / 60_000
+    return when {
+        minutes < 60 -> "$minutes min"
+        minutes < 48 * 60 -> "${(minutes + 30) / 60} h"
+        else -> "${(minutes + 12 * 60) / (24 * 60)} d"
+    }
 }
 
 /** What the sheet shows while the new channel may have been made at [place] and is asked for again as it was. */
@@ -578,14 +722,6 @@ val Checkout.choice: CheckoutChoice
         is Checkout.Worktree -> CheckoutChoice.Worktree(name)
         is Checkout.NewWorktree -> CheckoutChoice.New
     }
-
-/** The model and reasoning a new agent of [this] provider starts on, as the sheet shows them, such as "haiku · low"; null when it leaves both to the provider. */
-val StartProvider.modelLabel: String? get() = modelLabel(model, reasoning)
-
-/** The model and reasoning [this] agent was asked for on, as [StartProvider.modelLabel] showed them. */
-val AgentChoice.modelLabel: String? get() = modelLabel(model, reasoning)
-
-private fun modelLabel(model: String?, reasoning: String?): String? = listOfNotNull(model, reasoning).joinToString(" · ").ifEmpty { null }
 
 /** The kinds [this] provider starts as that the sheet offers. */
 val StartProvider.kinds: List<Surface> get() = StartKinds.filter { it in surfaces }

@@ -1,10 +1,13 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.AgentChoice
 import dev.cagents.mobile.client.Checkout
 import dev.cagents.mobile.client.CheckoutChoice
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.ControllerConfig
+import dev.cagents.mobile.client.ModelPick
 import dev.cagents.mobile.client.RemoteController
+import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
 import dev.cagents.mobile.client.StartFailed
 import dev.cagents.mobile.client.StartMemory
@@ -15,21 +18,23 @@ import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
-import dev.cagents.mobile.client.fixedTo
+import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.describe
-import dev.cagents.mobile.client.modelLabel
+import dev.cagents.mobile.client.fixedTo
+import dev.cagents.mobile.client.modelRow
+import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.promptProblem
+import dev.cagents.mobile.client.reasoningLabel
+import dev.cagents.mobile.client.standing
+import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
+import dev.cagents.mobile.protocol.StartAccount
+import dev.cagents.mobile.protocol.StartOffer
 import dev.cagents.mobile.protocol.StartProvider
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.WorkOptions
-import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -39,6 +44,12 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 private const val PROJECT = "/home/person/shop/.git"
 
@@ -456,7 +467,7 @@ class StartWorkTest {
         val starter = WorkStarter(controller, newId)
         val codex = StartProvider("codex", "Codex", listOf(Surface.Chat), listOf(PermissionMode("workspaceWrite")), "workspaceWrite", "gpt-5.5", "high")
         val shown = StartChoices().resolve(WorkOptions(listOf(codex)))
-        assertEquals("gpt-5.5 · high", shown.provider?.modelLabel)
+        assertEquals("gpt-5.5 · High", modelLabel(shown))
         val request = assertNotNull(shown.request(PROJECT, "c1", "", "", "Fix the invoice totals."))
 
         var start = async { runCatching { starter.start(request) } }
@@ -466,11 +477,10 @@ class StartWorkTest {
         assertEquals("high", first.param("reasoning"))
         connection.error(first, "outcome_unknown", "The computer may or may not have started the agent")
         assertTrue((start.await().exceptionOrNull() as StartFailed).uncertain)
-        assertEquals("gpt-5.5 · high", starter.memory.agent?.modelLabel)
         // Whatever the computer offers by then, the sheet shows the agent a retry asks for.
         val reloaded = StartChoices().resolve(WorkOptions(listOf(codex.copy(defaultPermissionMode = null, model = "gpt-6", reasoning = null))))
         val fixed = reloaded.fixedTo(assertNotNull(starter.memory.agent))
-        assertEquals("gpt-5.5 · high", fixed.provider?.modelLabel)
+        assertEquals("gpt-5.5 · High", modelLabel(fixed))
         assertEquals("workspaceWrite", fixed.permissionMode?.id)
         assertEquals("workspaceWrite", StartChoices().resolve(WorkOptions()).fixedTo(starter.memory.agent!!).permissionMode?.id)
 
@@ -581,6 +591,112 @@ class StartWorkTest {
         assertEquals(CheckoutChoice.Main, resolved.checkout)
         assertEquals(CheckoutChoice.Main, StartChoices(checkout = CheckoutChoice.New).resolve(options.copy(canCreateWorktrees = false)).checkout)
         assertNull(StartChoices().resolve(WorkOptions()).provider)
+    }
+
+    private val opus = ModelChoice("opus", "Opus 5.5", listOf("low", "high"), "high")
+    private val fast = ModelChoice("haiku", "Haiku 5", listOf("low"))
+    private val twoAccounts = claude.copy(
+        models = listOf(ModelChoice("default", "Default (Opus 5.5)", listOf("low", "high"), "high"), opus, fast),
+        defaultModel = "default",
+        model = "haiku",
+        reasoning = "low",
+        accounts = listOf(
+            StartAccount("claude/system", "Personal"),
+            StartAccount("claude/work", "Work", offer = StartOffer(listOf(PermissionMode("manual")), models = listOf(opus), defaultModel = "opus")),
+        ),
+        defaultAccount = "claude/system",
+    )
+    private val choosable = WorkOptions(listOf(twoAccounts, terminalOnly), defaultProvider = "claude")
+
+    /** The model and effort [shown] starts with, as the sheet's row reads. */
+    private fun modelLabel(shown: ResolvedStart) =
+        listOfNotNull(shown.modelRow.label, shown.reasoning?.let(::reasoningLabel)).joinToString(" · ")
+
+    @Test
+    fun theModelAndEffortAreTheComputersUntilChosen() {
+        val shown = StartChoices().resolve(choosable)
+        assertEquals("Haiku 5 · Low", modelLabel(shown))
+        // The effort stays where the new model has it, and goes where it doesn't.
+        val high = StartChoices().withModel(shown.offer.modelRow("opus"), shown).let { it.withReasoning("high", it.resolve(choosable)) }
+        assertEquals("Opus 5.5 · High", modelLabel(high.resolve(choosable)))
+        val back = high.withModel(shown.offer.modelRow("haiku"), high.resolve(choosable)).resolve(choosable)
+        assertEquals("haiku" to null, back.model to back.reasoning)
+        // The provider's default is a choice of its own, over what the computer remembers.
+        val default = StartChoices().withModel(shown.offer.modelRows(shown.model).first(), shown).resolve(choosable)
+        assertEquals("Default (Opus 5.5) · Low", modelLabel(default))
+        assertEquals("Default (High)", default.modelRow.defaultReasoningLabel)
+        val request = assertNotNull(default.request(PROJECT, "c1", "", "", "Fix it."))
+        assertEquals("default" to "low", request.model to request.reasoning)
+        // A model gone since falls back to the computer's.
+        assertEquals("haiku", StartChoices(model = ModelPick("gone", "high")).resolve(choosable).model)
+    }
+
+    @Test
+    fun aRememberedModelTakesAnEffortWhileItsListIsUnknown() {
+        val unlisted = WorkOptions(listOf(claude.copy(models = emptyList(), model = "opus", reasoning = "high")))
+        val shown = StartChoices().resolve(unlisted)
+        assertEquals("opus · High", modelLabel(shown))
+        val own = StartChoices().withReasoning(null, shown)
+        assertEquals("opus" to null, own.resolve(unlisted).let { it.model to it.reasoning })
+        // And back: the effort the computer remembers stays listed.
+        assertEquals(listOf("high"), own.resolve(unlisted).modelRow.reasoning)
+        assertEquals("high", own.withReasoning("high", own.resolve(unlisted)).resolve(unlisted).reasoning)
+        assertEquals(null to null, StartChoices().withModel(shown.offer.modelRows("opus").first(), shown).resolve(unlisted).let { it.model to it.reasoning })
+    }
+
+    @Test
+    fun theModelListNamesTheDefaultOnce() {
+        val offer = twoAccounts.offer
+        assertEquals(listOf("Default (Opus 5.5)", "Haiku 5"), offer.modelRows("haiku").map { it.label })
+        assertEquals(listOf("Default (Opus 5.5)", "Opus 5.5", "Haiku 5"), offer.modelRows("opus").map { it.label })
+        // A provider that only marks one of its models, or says nothing.
+        val marked = StartOffer(models = listOf(opus, fast), defaultModel = "opus")
+        assertEquals(listOf(null to "Default (Opus 5.5)", "haiku" to "Haiku 5"), marked.modelRows(null).map { it.id to it.label })
+        assertEquals(listOf("low", "high"), marked.modelRow(null).reasoning)
+        assertEquals(listOf("Default model", "Opus 5.5", "Haiku 5"), StartOffer(models = listOf(opus, fast)).modelRows(null).map { it.label })
+        // Its list unknown, the model the computer remembers is still shown.
+        assertEquals(listOf("Default model", "gpt-5.5"), StartOffer(model = "gpt-5.5").modelRows("gpt-5.5").map { it.label })
+    }
+
+    @Test
+    fun anAccountBringsItsOwnModelsAndModes() {
+        val shown = StartChoices().resolve(choosable)
+        assertEquals("claude/system", shown.account?.id)
+        assertEquals("claude/system", shown.request(PROJECT, "c1", "", "", "Fix it.")?.account)
+        val work = StartChoices(account = "claude/work", permissionMode = "acceptEdits", model = ModelPick("haiku", "low")).resolve(choosable)
+        assertEquals("Default (Opus 5.5)", modelLabel(work))
+        assertNull(work.permissionMode)
+        assertEquals("claude/work", work.request(PROJECT, "c1", "", "", "Fix it.")?.account)
+        // Picked by the computer as it starts, none is named.
+        val switching = StartChoices().resolve(WorkOptions(listOf(twoAccounts.copy(defaultAccount = null))))
+        assertNull(switching.account)
+        assertNull(switching.request(PROJECT, "c1", "", "", "Fix it.")?.account)
+        // Another provider starts from its own defaults.
+        val codex = StartChoices(account = "claude/work", permissionMode = "manual", model = ModelPick(null, "low")).withProvider(terminalOnly, choosable)
+        assertEquals(StartChoices(Surface.Terminal, "codex"), codex)
+    }
+
+    @Test
+    fun aRetryShowsTheAccountItWasAskedForOn() {
+        val asked = AgentChoice(Surface.Chat, "claude", "manual", "opus", "high", account = "claude/work")
+        val fixed = StartChoices().resolve(choosable).fixedTo(asked)
+        assertEquals("Work", fixed.account?.label)
+        assertEquals("Opus 5.5 · High", modelLabel(fixed))
+        val gone = StartChoices().resolve(options).fixedTo(asked)
+        assertEquals("claude/work", gone.request(PROJECT, "c1", "", "", "Fix it.")?.account)
+        assertEquals("opus · High", modelLabel(gone))
+    }
+
+    @Test
+    fun anAccountSaysWhatItHasLeft() {
+        val now = 1_700_000_000_000
+        fun left(percent: Int, limited: Boolean = false) =
+            StartAccount("a", plan = "Max 20x", allowance = Allowance("Weekly", percent, now + 90 * 60_000), limited = limited).standing(now)
+        assertEquals("Max 20x · Weekly: 57% left", left(57))
+        assertEquals("Max 20x · Weekly: 0% left · resets in 2 h", left(0, limited = true))
+        assertEquals("Limited", StartAccount("a", limited = true).standing(now))
+        assertEquals("Signed out", StartAccount("a", signedOut = true).standing(now))
+        assertNull(StartAccount("a").standing(now))
     }
 
     @Test

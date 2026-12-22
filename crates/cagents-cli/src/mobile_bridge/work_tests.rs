@@ -405,6 +405,7 @@ fn options_offer_what_a_new_conversation_on_the_desktop_offers() {
         [api::Surface::Chat, api::Surface::Terminal]
     );
     let modes: Vec<_> = claude
+        .offer
         .permission_modes
         .iter()
         .map(|m| m.id.as_str())
@@ -412,13 +413,13 @@ fn options_offer_what_a_new_conversation_on_the_desktop_offers() {
     // Policy in the project forbids bypassing permissions.
     assert_eq!(modes, ["manual", "acceptEdits", "auto", "plan", "dontAsk"]);
     assert_eq!(
-        claude.default_permission_mode.as_deref(),
+        claude.offer.default_permission_mode.as_deref(),
         Some("acceptEdits")
     );
     // The model and effort last chosen, while no list says otherwise.
-    assert_eq!(claude.model.as_deref(), Some("opus"));
-    assert_eq!(claude.reasoning.as_deref(), Some("high"));
-    assert_eq!(options.providers[1].model, None);
+    assert_eq!(claude.offer.model.as_deref(), Some("opus"));
+    assert_eq!(claude.offer.reasoning.as_deref(), Some("high"));
+    assert_eq!(options.providers[1].offer.model, None);
     assert!(options.can_create_worktrees);
     assert_eq!(options.worktrees, ["feature"]);
     assert!(only_reads(&asked), "{asked:?}");
@@ -864,11 +865,12 @@ fn antigravity_starts_with_permissions_bypassed_from_the_phone() {
         .expect("Antigravity is offered");
     assert!(
         antigravity
+            .offer
             .permission_modes
             .iter()
             .any(|mode| mode.id == "bypassPermissions"),
         "{:?}",
-        antigravity.permission_modes
+        antigravity.offer.permission_modes
     );
 
     let repository = computer.checkout.repository.clone();
@@ -1142,6 +1144,7 @@ fn options_for_a_worktree_read_its_own_policy() {
             panic!("options");
         };
         options.providers[0]
+            .offer
             .permission_modes
             .iter()
             .any(|mode| mode.id == "bypassPermissions")
@@ -1305,7 +1308,7 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
         let Done::Options(options) = done.unwrap() else {
             panic!("options");
         };
-        options.providers.into_iter().next().unwrap()
+        options.providers.into_iter().next().unwrap().offer
     };
     computer.accounts = claude_accounts(
         &registry,
@@ -1365,7 +1368,7 @@ fn options_offer_the_models_of_the_account_a_start_runs_as() {
     let Done::Options(options) = done.unwrap() else {
         panic!("options");
     };
-    assert_eq!(options.providers[0].model.as_deref(), Some("opus"));
+    assert_eq!(options.providers[0].offer.model.as_deref(), Some("opus"));
 }
 
 #[test]
@@ -1480,6 +1483,7 @@ fn a_start_runs_on_the_account_the_desktop_would_and_reads_its_policy() {
             panic!("options");
         };
         options.providers[0]
+            .offer
             .permission_modes
             .iter()
             .any(|mode| mode.id == "bypassPermissions")
@@ -1574,4 +1578,199 @@ fn one_change_at_a_time_across_every_bridge() {
     assert!(asked.is_empty(), "{asked:?}");
     drop(bridge);
     assert!(main.join().unwrap().is_empty());
+}
+
+/// Two Claude accounts: the CLI's own login in `own`, and one the person
+/// linked in `other`, whose ID is returned.
+fn two_claude_accounts(
+    own: &Path,
+    other: &Path,
+) -> (
+    cagents::account::registry::Registry,
+    cagents::account::AccountId,
+) {
+    let mut registry = cagents::account::registry::Registry::default();
+    let key = uuid::Uuid::new_v4();
+    registry
+        .link(
+            Provider::Claude,
+            key,
+            other.to_path_buf(),
+            Some(own),
+            None,
+            1,
+        )
+        .unwrap();
+    let id = cagents::account::Account::linked(Provider::Claude, key, other.to_path_buf()).id();
+    (registry, id)
+}
+
+#[test]
+fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
+    let mut computer = Computer::new();
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work.path().join("settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    let (mut registry, linked) = two_claude_accounts(own.path(), work.path());
+    let system = cagents::account::Account::system(Provider::Claude);
+    registry.set_label(&system, Some("Personal".into()));
+    registry.set_default(&system);
+    let mut accounts = claude_accounts(
+        &registry,
+        own.path(),
+        json!([
+            {"id": "default", "label": "Default (Opus)", "reasoning": ["low", "high"]},
+            {"id": "opus", "label": "Opus", "reasoning": ["low", "high"]},
+        ]),
+    );
+    accounts["catalogs"]["Claude"]["reasoning_defaults"] = json!({"opus": "high"});
+    accounts["cache_keys"] = json!(std::collections::BTreeMap::from([(
+        &linked,
+        "claude:/work"
+    )]));
+    accounts["account_catalogs"] = json!({"claude:/work": {
+        "models": [{"id": "sonnet", "label": "Sonnet", "reasoning": []}],
+        "observed_at": 1,
+        "probed": true,
+    }});
+    computer.accounts = accounts.clone();
+    let claude = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        // A provider with one account has none to choose between.
+        assert!(options.providers[1].accounts.is_empty());
+        assert_eq!(options.providers[1].default_account, None);
+        options.providers.into_iter().next().unwrap()
+    };
+    let offered = claude(&computer);
+    let models = |offer: &api::StartOffer| -> Vec<String> {
+        offer.models.iter().map(|model| model.id.clone()).collect()
+    };
+    let bypasses = |offer: &api::StartOffer| {
+        offer
+            .permission_modes
+            .iter()
+            .any(|mode| mode.id == "bypassPermissions")
+    };
+    assert_eq!(models(&offered.offer), ["default", "opus"]);
+    assert_eq!(offered.offer.default_model.as_deref(), Some("default"));
+    assert_eq!(
+        offered.offer.models[1].default_reasoning.as_deref(),
+        Some("high")
+    );
+    assert!(bypasses(&offered.offer));
+    assert_eq!(offered.default_account, Some(system.id().to_string()));
+    let [personal, other] = offered.accounts.as_slice() else {
+        panic!("{:?}", offered.accounts);
+    };
+    // The account it would start on offers what the provider says already.
+    assert_eq!(
+        (personal.label.as_str(), &personal.offer),
+        ("Personal", &None)
+    );
+    assert_eq!(other.id, linked.to_string());
+    let own_offer = other.offer.as_ref().unwrap();
+    assert_eq!(models(own_offer), ["sonnet"]);
+    assert_eq!((&own_offer.model, &own_offer.default_model), (&None, &None));
+    assert!(!bypasses(own_offer));
+
+    // While automatic switching picks the account, none is the default.
+    let (switching, _) = two_claude_accounts(own.path(), work.path());
+    accounts["registry"] = json!(switching);
+    computer.accounts = accounts.clone();
+    let offered = claude(&computer);
+    assert_eq!(offered.accounts.len(), 2);
+    assert_eq!(offered.default_account, None);
+
+    // One whose folder is gone isn't offered, unless the project is set to it.
+    work.close().unwrap();
+    assert!(claude(&computer).accounts.is_empty());
+    let settled = registry
+        .accounts(None)
+        .into_iter()
+        .find(|account| account.id() == linked);
+    registry.set_default(&settled.unwrap());
+    accounts["registry"] = json!(registry);
+    computer.accounts = accounts;
+    let offered = claude(&computer);
+    assert_eq!(offered.accounts.len(), 2);
+    assert_eq!(offered.default_account, Some(linked.to_string()));
+}
+
+#[test]
+fn a_start_runs_on_the_account_the_phone_named_and_reads_its_policy_and_models() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work.path().join("settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    let (registry, linked) = two_claude_accounts(own.path(), work.path());
+    let mut accounts = claude_accounts(
+        &registry,
+        own.path(),
+        json!([{"id": "opus", "label": "Opus", "reasoning": []}]),
+    );
+    accounts["cache_keys"] = json!(std::collections::BTreeMap::from([(
+        &linked,
+        "claude:/work"
+    )]));
+    accounts["account_catalogs"] = json!({"claude:/work": {
+        "models": [{"id": "sonnet", "label": "Sonnet", "reasoning": []}],
+        "observed_at": 1,
+        "probed": true,
+    }});
+    computer.accounts = accounts;
+    let system = cagents::account::Account::system(Provider::Claude).id();
+    let start = |account: &str, choice: serde_json::Value| {
+        let mut params = start_params(channel, "claude");
+        params["account"] = json!(account);
+        for (key, value) in choice.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        computer.ask("session.start", params)
+    };
+
+    let (done, asked) = start(linked.as_str(), json!({"model": "sonnet"}));
+    done.unwrap();
+    let Some(ClientRequest::Agent {
+        operation:
+            Operation::Submit(Submit {
+                destination: Destination::New(spec),
+                ..
+            }),
+        ..
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(spec.account.as_ref(), Some(&linked));
+
+    // Another account's model, and a mode this one's policy forbids.
+    let bypass = json!({"permission_mode": "bypassPermissions"});
+    let (refused, _) = code(start(linked.as_str(), json!({"model": "opus"})));
+    assert_eq!(refused, api::ErrorCode::BadRequest);
+    let (refused, _) = code(start(linked.as_str(), bypass.clone()));
+    assert_eq!(refused, api::ErrorCode::NotAllowed);
+    assert!(start(system.as_str(), bypass).0.is_ok());
+
+    // An account removed since, or another provider's, starts nothing.
+    for missing in [
+        "claude/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44",
+        "codex/system",
+    ] {
+        let (refused, asked) = code(start(missing, json!({})));
+        assert_eq!(refused, api::ErrorCode::BadRequest);
+        assert!(only_reads(&asked));
+    }
 }
