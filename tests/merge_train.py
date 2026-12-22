@@ -633,6 +633,13 @@ class Queue(Fixture):
                 else:
                     self.assertLeft(number, train.LEFT_QUEUE, "CI's check Rust cli ended without judging it")
 
+    def test_ci_still_names_its_checks_and_steps_as_they_are_read_here(self):
+        workflow = (ROOT / ".github/workflows/rust.yml").read_text()
+        self.assertIn("name: Rust ${{ matrix.lane }}\n", workflow)
+        self.assertIn(f"lane: [{', '.join(sorted(train.CI_LANES))}]\n", workflow)
+        for step in train.CI_STEPS:
+            self.assertIn(f"- name: {step}\n", workflow)
+
     def test_a_lane_ci_has_yet_to_run_is_waited_for_and_not_run_here(self):
         cases = (({"Rust cli": "running"}, ["success"]), ({}, [None]), ({}, []))
         for number, (checks, runs) in enumerate(cases, 3):

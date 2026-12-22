@@ -97,7 +97,7 @@ ATTEMPTS = 5
 # Lanes and folders whose changes someone may see.
 VISIBLE, VISIBLE_FOLDERS = {"ui", "editor", "cef"}, ("mobile/", "website/")
 # The lanes GitHub CI runs on each pull request, as its check `Rust LANE`.
-CI_LANES = {"cli", "editor"}
+CI_LANES = set(script_loader.load_sibling(__file__, "rust_ci", "rust-ci", register=False).LANES)
 # The steps of that check's job that judge the lane.
 CI_STEPS = ("Build and lint", "Test")
 MERGED = "it is merged already"
