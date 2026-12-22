@@ -101,6 +101,12 @@ impl SavedDevice {
         }
     }
 
+    /// Whether this is still the profile `device` was connected with. One
+    /// that changed to another carrier isn't, even if it kept its `host`.
+    fn connects_with(&self, device: &Device) -> bool {
+        self.device == *device && self.other_carrier().is_none()
+    }
+
     /// The profile to connect with. A profile for a carrier this version
     /// doesn't know is refused, never dialled at its `host`: a newer version
     /// can leave one there for older readers, and SSH may find another
@@ -3150,7 +3156,7 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         .iter()
         .find(|saved| saved.device.name == device.name)
     {
-        return if existing.device == device && existing.other_carrier().is_none() {
+        return if existing.connects_with(&device) {
             sync_bindings_file(path, &config)
         } else {
             Err(io::Error::new(
