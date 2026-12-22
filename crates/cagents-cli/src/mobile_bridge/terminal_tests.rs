@@ -823,6 +823,48 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
     );
 }
 
+/// The daemon ends all of a phone's connections when what it may do changes.
+/// A terminal the phone was told had ended isn't followed when it reconnects.
+#[test]
+fn a_lost_connection_is_not_a_finished_terminal_while_the_bridge_may_be_ending() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = cagents::descriptor::bind(&socket).unwrap();
+    let session = TerminalId::new();
+    let proof = proof();
+    let (outbox, lines) = Outbox::new();
+    let watch = Watch::start(1, session, socket, proof.clone(), claim(), outbox).unwrap();
+    let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
+    lookup.reply(request, listed_terminal(session));
+    let mut daemon = accept_watch(&listener, proof, session, ActivityState::Working);
+    daemon.send(
+        None,
+        ServerMessage::Redraw {
+            terminal_id: session,
+            generation: 1,
+        },
+    );
+    let read = daemon.receive();
+    daemon.reply(
+        read.request_id,
+        ServerResponse::Snapshot {
+            terminal_id: session,
+            snapshot: Some(TerminalSnapshot::full(&frame(1, &["running"]))),
+        },
+    );
+    assert_eq!(ok_id(next_line(&lines)), 1);
+    next_screen(&lines);
+
+    drop(daemon);
+    assert!(lines.outgoing.recv_timeout(BRIDGE_ENDS / 2).is_err());
+    // Only that connection was lost.
+    let api::ServerLine::Event(api::Event::TerminalEnded(ending)) = next_line(&lines) else {
+        panic!("expected the terminal's end");
+    };
+    assert_eq!(ending.message, "The terminal connection ended.");
+    drop(watch);
+}
+
 #[test]
 fn a_slow_phone_gets_only_the_latest_queued_screen_before_the_end() {
     let (outbox, lines) = Outbox::new();

@@ -130,8 +130,9 @@ struct State {
 struct Bridge {
     claim: Claim,
     /// What its phone may do for as long as the connection is open: changing
-    /// that closes it.
-    allowed: Allowed,
+    /// that closes it. `None` until its claim is answered, and when that was
+    /// refused.
+    allowed: Option<Allowed>,
 }
 
 impl Default for State {
@@ -312,6 +313,18 @@ impl SharedPhoneAccess {
     }
 
     fn connect(&self, client: ClientId, claim: Claim) -> Result<Reply, ProtocolError> {
+        {
+            // It is a phone's from here on, whatever the answer.
+            let mut state = self.state();
+            if !state.ended.contains(&client) {
+                let claim = claim.clone();
+                let bridge = Bridge {
+                    claim,
+                    allowed: None,
+                };
+                state.bridges.insert(client, bridge);
+            }
+        }
         if self.state().record.is_err() {
             self.recover(&self.changing());
         }
@@ -336,7 +349,7 @@ impl SharedPhoneAccess {
             access::admit(&claim, &phones, |phone| record.allowed(phone)).map_err(refused)?;
         let bridge = Bridge {
             claim,
-            allowed: allowed.clone(),
+            allowed: Some(allowed.clone()),
         };
         state.bridges.insert(client, bridge);
         Ok(Reply::Connected(allowed))
@@ -350,10 +363,17 @@ impl SharedPhoneAccess {
             return Err(refused("What this phone may do here changed."));
         }
         match state.bridges.get(&client) {
-            Some(bridge) if !bridge.allowed.allows(Ability::TypeInTerminals) => Err(refused(
-                "This phone isn't allowed to type into terminals on this computer. Allow it \
-                 from the phone menu in cagents there.",
-            )),
+            Some(bridge)
+                if !bridge
+                    .allowed
+                    .as_ref()
+                    .is_some_and(|allowed| allowed.allows(Ability::TypeInTerminals)) =>
+            {
+                Err(refused(
+                    "This phone isn't allowed to type into terminals on this computer. Allow it \
+                     from the phone menu in cagents there.",
+                ))
+            }
             _ => Ok(()),
         }
     }

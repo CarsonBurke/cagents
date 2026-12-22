@@ -225,6 +225,10 @@ fn only_a_phone_allowed_to_type_types() {
     assert!(types(14));
     computer.remove(&key(2));
     assert!(!types(14));
+
+    // Nor does one whose phone was refused, though its connection stays open.
+    assert!(computer.connect_named(15, &key(2)).is_err());
+    assert!(!types(15));
 }
 
 #[test]

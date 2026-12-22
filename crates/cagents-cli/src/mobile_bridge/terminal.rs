@@ -15,7 +15,8 @@ use std::{
 use cagents_mobile_api as api;
 use cagents_terminal_client::HostedTerminalHandle;
 use crossbeam_channel::{
-    Receiver, Sender, TryRecvError, after, at, bounded, never, select_biased, unbounded,
+    Receiver, RecvTimeoutError, Sender, TryRecvError, after, at, bounded, never, select_biased,
+    unbounded,
 };
 use sha2::{Digest, Sha256};
 use unicode_width::UnicodeWidthStr;
@@ -43,6 +44,11 @@ const MAX_SCREEN_BYTES: usize = 32 * 1024;
 /// would only make a busy terminal capture frames no one sees, and push them
 /// to every other window showing it.
 const ACKNOWLEDGEMENT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a terminal's lost connection goes unmentioned. The daemon ends a
+/// phone's connections together, and a terminal said to have ended isn't
+/// followed again, so the phone should hear only that the bridge did.
+const BRIDGE_ENDS: Duration = Duration::from_secs(1);
 
 pub(super) struct Watch {
     pub session: TerminalId,
@@ -412,6 +418,15 @@ impl Publisher {
     }
 }
 
+/// How a followed terminal ends whose connection did, once it is known that
+/// the bridge isn't ending with it. `None` when the phone let it go.
+fn lost(stopped: &Receiver<()>, message: impl Into<String>) -> Option<api::Error> {
+    match stopped.recv_timeout(BRIDGE_ENDS) {
+        Err(RecvTimeoutError::Timeout) => Some(unavailable(message)),
+        _ => None,
+    }
+}
+
 pub(super) fn unavailable(message: impl Into<String>) -> api::Error {
     api::Error {
         open_url: None,
@@ -494,7 +509,7 @@ fn follow(
             recv(acknowledgement.due) -> _ => {}
             recv(updates) -> update => {
                 if update.is_err() {
-                    return Some(unavailable("The connection to the terminal ended."));
+                    return lost(&stopped, "The connection to the terminal ended.");
                 }
             }
             // The watch holds the sender for as long as it isn't stopped.
@@ -515,8 +530,10 @@ fn follow(
                 } => {
                     return Some(exited(exit_code, signal.as_deref()));
                 }
+                // A lost connection says so of a running agent too.
                 TerminalEvent::AgentActivityChanged(activity)
-                    if activity.is_none_or(|activity| activity.provider != provider) =>
+                    if activity.is_none_or(|activity| activity.provider != provider)
+                        && handle.has_current_attachment() =>
                 {
                     return Some(unavailable("The terminal is no longer running this agent."));
                 }
@@ -526,8 +543,9 @@ fn follow(
         match handle.current_attachment() {
             Ok(Some(_)) => {}
             Ok(None) if previous.is_none() => continue,
-            Ok(None) => return Some(unavailable("The terminal connection ended.")),
-            Err(message) => return Some(unavailable(message)),
+            Ok(None) => return lost(&stopped, "The terminal connection ended."),
+            Err(message) if previous.is_none() => return Some(unavailable(message)),
+            Err(message) => return lost(&stopped, message),
         }
 
         // The directory's provider can disappear between listing and attach,
@@ -540,6 +558,9 @@ fn follow(
             .agent_activity()
             .filter(|activity| activity.provider == provider)
         else {
+            if !handle.has_current_attachment() {
+                continue;
+            }
             return Some(unavailable("The terminal is no longer running this agent."));
         };
         let activity = translate::activity(activity.state);
