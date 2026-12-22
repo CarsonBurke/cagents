@@ -89,6 +89,7 @@ mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
+pub mod merging;
 pub mod request_ui;
 
 /// Indent per tree level, matching the sidebar's file tree.
@@ -185,6 +186,8 @@ pub struct Loaded {
     pub entries: Vec<DiffEntry>,
     /// A cheap unchanged refresh can leave the already loaded conversation intact.
     pub discussion_stamp: Option<String>,
+    /// Whether GitHub says it can be merged, where it was asked.
+    pub merge: Option<crate::github::Mergeability>,
 }
 
 /// The state of the load that owns the file list.
@@ -275,6 +278,7 @@ pub enum Action {
         action: Box<Action>,
     },
     Discussion(discussion_ui::Action),
+    Merging(merging::Action),
     SetSource(Option<ReviewSource>),
     Cached {
         generation: u64,
@@ -386,6 +390,7 @@ impl Action {
                 | Self::CacheSaved { .. }
                 | Self::ViewedApplied { .. }
                 | Self::ViewedBatchSummary { .. }
+                | Self::Merging(merging::Action::Answered { .. })
                 | Self::Discussion(
                     discussion_ui::Action::Loaded { .. }
                         | discussion_ui::Action::Finished { .. }
@@ -786,6 +791,7 @@ pub struct State {
     unavailable_link: Option<Url>,
     discussion: discussion_ui::DiscussionState,
     existing_checkout: checkout_ui::Confirmation,
+    merging: merging::Merging,
     /// The device a device window's review runs on. Checking a pull request
     /// out works this computer's worktrees, so the pane says where to do it
     /// instead of offering it.
@@ -1076,6 +1082,7 @@ impl State {
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
             checkout_device: None,
+            merging: merging::Merging::default(),
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -1268,7 +1275,8 @@ impl State {
             let base = if self.review_catch_up_owed {
                 self.review_catch_up_due
             } else {
-                self.last_refresh.map(|last| last + REVIEW_REFRESH_INTERVAL)
+                self.last_refresh
+                    .map(|last| last + self.merging.reread_after())
             }?;
             return Some(host_ready.map_or(base, |ready| base.max(ready)));
         }
@@ -1644,6 +1652,7 @@ impl State {
                 self.update(*action)
             }
             Action::Discussion(action) => self.update_discussion(action),
+            Action::Merging(action) => self.update_merging(action),
             Action::SetSource(source) => self.set_source(source),
             Action::BrowserFocused => self.refresh_if_due(Instant::now()),
             Action::LoadList => self.load_list(),
@@ -2547,6 +2556,7 @@ impl State {
 
     fn reset_target(&mut self) {
         self.existing_checkout.reset();
+        self.merging.forget_review();
         self.cache_loading = false;
         self.cache_dirty = false;
         self.cache_save_error = false;
@@ -2676,7 +2686,8 @@ impl State {
 
     /// Whether the open review is due its automatic read at `now`: idle,
     /// allowed by the host's shared GitHub pacing, and last read at least
-    /// [`REVIEW_REFRESH_INTERVAL`] ago (or owed after wake, reconnect, or a
+    /// [`REVIEW_REFRESH_INTERVAL`] ago, or a few seconds while GitHub works
+    /// out whether it can be merged (or owed after wake, reconnect, or a
     /// rate-limited read). The cadence and a return to the review both ask,
     /// so neither reads it more often than the other would.
     fn review_refresh_due(&self, now: Instant) -> bool {
@@ -2691,7 +2702,7 @@ impl State {
             && ((self.review_catch_up_owed
                 && matches!(self.load, LoadState::Ready | LoadState::Failed(_)))
                 || self.last_refresh.is_some_and(|last| {
-                    now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL
+                    now.saturating_duration_since(last) >= self.merging.reread_after()
                 }))
     }
 
@@ -2796,6 +2807,7 @@ impl State {
     /// Installs a load without undoing mutations which were pending or settled
     /// after this refresh started. A subsequent read can reconcile those marks.
     fn adopt(&mut self, loaded: &Loaded) {
+        self.merging.observe(loaded);
         if let Some(target) = &mut self.target {
             self.cache_dirty |= *target.pull_request != loaded.pull_request;
             target.pull_request = Arc::new(loaded.pull_request.clone());
@@ -3386,20 +3398,28 @@ impl State {
                     .into(),
             );
         }
+        // Said beneath the button in the one element, so that the controls
+        // after it keep their place when it comes and goes.
         rows.push(
-            widget::row::with_children(vec![
-                crate::ui_controls::FadeText::caption(self.progress_label())
-                    .width(Length::Fill)
-                    .into(),
-                self.review_control(modal_open),
-            ])
-            .spacing(space::M)
-            .align_y(Alignment::Center)
-            .padding(Padding {
-                top: space::S,
-                ..Padding::ZERO
-            })
-            .into(),
+            widget::column::with_capacity(2)
+                .push(
+                    widget::row::with_capacity(3)
+                        .push(
+                            crate::ui_controls::FadeText::caption(self.progress_label())
+                                .width(Length::Fill),
+                        )
+                        .push_maybe(self.merge_control(modal_open))
+                        .push(self.review_control(modal_open))
+                        .spacing(space::M)
+                        .align_y(Alignment::Center),
+                )
+                .push_maybe(self.merge_reason())
+                .spacing(space::XS)
+                .padding(Padding {
+                    top: space::S,
+                    ..Padding::ZERO
+                })
+                .into(),
         );
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
             rows.push(confirmation);
@@ -3435,13 +3455,16 @@ impl State {
     /// beneath it are named, and a notice that appeared as a new child would
     /// shift them by an index under a click already in flight.
     pub fn notice(&self, modal_open: bool) -> Element<'_, Action> {
+        let mut notices = self.merge_notices(modal_open);
+        notices.extend(self.discussion_notice(modal_open));
         let notice = self.pane_notice(modal_open);
-        match self.discussion_notice(modal_open) {
-            Some(discussion) => widget::column::with_children(vec![discussion, notice])
-                .width(Length::Fill)
-                .into(),
-            None => notice,
+        if notices.is_empty() {
+            return notice;
         }
+        notices.push(notice);
+        widget::column::with_children(notices)
+            .width(Length::Fill)
+            .into()
     }
 
     /// What the pane's main area says of a pull request that is still being
@@ -4926,6 +4949,7 @@ fn load_review(
                 truncated: false,
             },
             next_file_cursor: page.next_cursor,
+            merge: initial.merge,
             ..previous.clone()
         });
     }
@@ -4940,7 +4964,7 @@ fn load_review(
             )
         })?;
     let mut attempts = 0;
-    let (pull_request, context, page, range, discussion_stamp) = loop {
+    let (pull_request, context, page, range, discussion_stamp, merge) = loop {
         let snapshot = match initial.take() {
             Some(snapshot) => snapshot,
             None => api
@@ -4949,6 +4973,7 @@ fn load_review(
         };
         let context = snapshot.context;
         let files = snapshot.files;
+        let merge = snapshot.merge;
         let discussion_stamp = snapshot.metadata.map(|metadata| metadata.updated_at);
         let pull_request = api
             .pull_request(&key, cancellation)
@@ -4981,7 +5006,9 @@ fn load_review(
             head: commit(&context.head_oid)?,
         };
         match git.fetch_pull_request_range(&target.worktree, &fetch, cancellation) {
-            Ok(range) => break (pull_request, context, files, range, discussion_stamp),
+            Ok(range) => {
+                break (pull_request, context, files, range, discussion_stamp, merge);
+            }
             Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
                 attempts += 1;
             }
@@ -5007,6 +5034,7 @@ fn load_review(
         range,
         entries,
         discussion_stamp,
+        merge,
     })
 }
 
@@ -5031,6 +5059,11 @@ pub struct ScriptedApi {
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
     pub searches: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    /// What a refresh says of a pull request beyond its context and files.
+    pub refreshed: std::sync::Mutex<Option<(PullRequest, crate::github::Mergeability)>>,
+    /// The commit and method of each merge asked for.
+    pub merges: std::sync::Mutex<Vec<(String, crate::github::MergeMethod)>>,
+    pub merge_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -5051,12 +5084,42 @@ impl ScriptedApi {
             merge_base: Default::default(),
             search_pages: Default::default(),
             searches: Default::default(),
+            refreshed: Default::default(),
+            merges: Default::default(),
+            merge_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
         }
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl GitHubReviewApi for ScriptedApi {
+    fn review_refresh(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<crate::github::ReviewRefresh, crate::github::GitHubError> {
+        let refreshed = self.refreshed.lock().unwrap().clone();
+        let (metadata, merge) = refreshed.unzip();
+        Ok(crate::github::ReviewRefresh {
+            context: self.review_context(key, cancellation)?,
+            files: self.pull_request_file_page(key, None, cancellation)?,
+            metadata,
+            merge,
+        })
+    }
+
+    fn merge_pull_request(
+        &self,
+        _repository: &GitHubRepoKey,
+        _pull_request_id: &str,
+        head: &str,
+        method: crate::github::MergeMethod,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.merges.lock().unwrap().push((head.to_owned(), method));
+        Ok(self.merge_outcome.lock().unwrap().clone())
+    }
+
     fn search_pull_requests(
         &self,
         _repository: &GitHubRepoKey,
@@ -5354,6 +5417,7 @@ pub mod test_support {
         let head = Oid::parse("a".repeat(40)).unwrap();
         Loaded {
             discussion_stamp: None,
+            merge: None,
             pull_request: pull_request(1),
             context: ReviewContext {
                 pull_request_id: "PR_1".into(),

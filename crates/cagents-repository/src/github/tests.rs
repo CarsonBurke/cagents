@@ -1490,6 +1490,66 @@ fn submitting_picks_the_mutation_the_pending_state_needs() {
     assert!(!second.iter().any(|a| a.starts_with("body=")));
 }
 
+/// A merge names the commit it was judged by, and is never sent twice: a
+/// refusal is told from an answer that was lost.
+#[test]
+fn a_merge_names_its_head_and_is_sent_once() {
+    let refusal = |kind: &str| {
+        success(
+            format!(
+                r#"{{"data":{{"mergePullRequest":null}},"errors":[{{{kind}"message":"Head branch was modified."}}]}}"#
+            )
+            .as_bytes(),
+        )
+    };
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(br#"{"data":{"mergePullRequest":{"pullRequest":{"id":"PR_1","state":"MERGED"}}}}"#),
+        refusal(r#""type":"UNPROCESSABLE","#),
+        refusal(""),
+    ]));
+    let service = GitHubService::new("gh", fake.clone());
+    let head = "a".repeat(40);
+    let merge = |head: &str| {
+        service.merge_pull_request(
+            &repository(),
+            "PR_1",
+            head,
+            MergeMethod::Squash,
+            &CancellationToken::new(),
+        )
+    };
+    assert!(matches!(
+        merge(&head).unwrap(),
+        ReviewMutationOutcome::Applied(())
+    ));
+    let refused = merge(&head).unwrap();
+    assert!(
+        matches!(&refused, ReviewMutationOutcome::NotApplied { failure }
+            if failure.message == "GitHub refused: Head branch was modified."),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        merge(&head).unwrap(),
+        ReviewMutationOutcome::OutcomeUnknown { .. }
+    ));
+    assert!(merge("main").is_err(), "only a commit is merged at");
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(commands.len(), 3);
+    let arguments = argument_strings(&commands[0]);
+    for expected in [
+        "pullRequest=PR_1".to_owned(),
+        format!("head={head}"),
+        "method=SQUASH".to_owned(),
+    ] {
+        assert!(arguments.contains(&expected), "{expected}: {arguments:?}");
+    }
+    assert!(
+        arguments
+            .iter()
+            .any(|argument| argument.contains("expectedHeadOid:$head"))
+    );
+}
+
 #[test]
 fn viewed_and_resolved_toggles_name_the_matching_mutation() {
     let fake = Arc::new(FakeExecutor::with_outputs(vec![

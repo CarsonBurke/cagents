@@ -408,6 +408,14 @@ account, commit, and pending comment contents before sending. If a request's
 answer is lost, the pane asks you to check GitHub rather than silently posting
 it again. The same controls are available in ceditor's Pull requests panel.
 
+**Merge**, beside **Review**, merges the pull request at the commit you're
+looking at, the way GitHub offers you first, which its tooltip names. While
+GitHub doesn't find it ready, the button is off and the line beneath says why:
+conflicts, a failed or running check, a missing approval. One press asks once.
+If the branch has moved or a check has failed since, nothing is merged and the
+pane says so, even after you've gone on to another pull request. Nothing waits
+to merge later. For a project on another device, merge it there or on GitHub.
+
 Use **Create worktree from reviewed commit** in the PR header to work on that
 exact revision. The suggested branch includes the PR number and commit prefix;
 choose a new branch and destination before confirming. A later force-push does
