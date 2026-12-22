@@ -74,8 +74,22 @@ impl Adapter for Idle {
         Ok(Step::default())
     }
     fn command(&mut self, command: Command) -> Result<Step, String> {
-        if !matches!(command, Command::SetModel { .. }) {
-            return Err("No work is issued by this fixture".into());
+        match command {
+            Command::SetModel { .. } => {}
+            // The turn stays open.
+            Command::Prompt { .. } => {
+                return Ok(Step {
+                    events: vec![
+                        Event::TurnStarted,
+                        Event::Status {
+                            busy: true,
+                            detail: "Working".into(),
+                        },
+                    ],
+                    ..Step::default()
+                });
+            }
+            _ => return Err("No other work is issued by this fixture".into()),
         }
         Ok(Step {
             events: vec![Event::Session {
@@ -295,6 +309,12 @@ done
         .unwrap();
     }
 
+    /// The original goes on with its turn as if nobody had asked.
+    fn assert_working(&self) {
+        assert!(!self.handle.is_idle());
+        self.assert_untouched();
+    }
+
     /// The original goes on as if nobody had asked.
     fn assert_untouched(&self) {
         assert!(!self.handle.is_completed());
@@ -502,6 +522,42 @@ fn a_message_sent_after_a_move_reaches_the_new_accounts_provider_once() {
     assert_eq!(arrived.len(), 1, "{arrived:?}");
     assert!(arrived[0].contains("One more thing"), "{arrived:?}");
     assert!(chat.handle.is_completed());
+}
+
+/// Starts a turn that stays open.
+fn work(handle: &Handle) {
+    handle
+        .command(Command::Prompt {
+            text: "Carry on".into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        })
+        .unwrap();
+    crate::test_timing::eventually("the turn starting", || !handle.is_idle());
+}
+
+/// Closing the original would end the turn and whatever tool it runs.
+#[test]
+fn a_move_leaves_a_conversation_whose_turn_is_running() {
+    let mut chat = AccountMove::new(false);
+    work(&chat.handle);
+    // Whoever asks has seen the turn, so only the turn itself refuses.
+    chat.generation = chat.handle.snapshot(None).unwrap().generation;
+    let (response, steps) = chat.run(|_| {});
+    let refused = response.unwrap_err();
+    assert_eq!(steps, STEPS[..1], "{refused:?}");
+    chat.assert_working();
+}
+
+#[test]
+fn a_move_leaves_a_conversation_whose_turn_starts_while_its_history_is_copied() {
+    let chat = AccountMove::new(false);
+    let handle = chat.handle.clone();
+    let (response, steps) = chat.run(move |_| work(&handle));
+    let refused = response.unwrap_err();
+    assert_eq!(steps, STEPS[..1], "{refused:?}");
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
+    chat.assert_working();
 }
 
 /// A prompt on its way to the original when it was reserved is not left behind.
