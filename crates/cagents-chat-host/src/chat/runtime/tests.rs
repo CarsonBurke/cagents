@@ -6450,11 +6450,13 @@ fn claude_pipe_with_updates(
     (directory, handle)
 }
 
-/// The real-pipe deadline tests' initialization deadline: short enough to
-/// finish in seconds, and long enough for a busy host to start the fixture
-/// well within it. The arithmetic of the production budget is pinned by
+/// The real-pipe deadline tests' initialization deadlines. Only the quiet
+/// time after the fixture's first frame is short. A busy host can take
+/// seconds to start the fixture's interpreter, so its first frame keeps the
+/// production deadline. The arithmetic of the production budget is pinned by
 /// `startup_frames_extend_the_deadline_only_within_the_overall_limit`.
 const QUICK_STARTUP: StartupBudget = StartupBudget {
+    first_frame: IO_TIMEOUT,
     renewal: Duration::from_secs(4),
     limit: STARTUP_LIMIT,
 };
@@ -8697,24 +8699,31 @@ fn a_backlog_beyond_the_frame_budget_drains_after_eof() {
 fn startup_frames_extend_the_deadline_only_within_the_overall_limit() {
     let started = Instant::now();
     let at = |seconds| started + Duration::from_secs(seconds);
-    let expired = |progress, now| StartupBudget::PRODUCTION.expired(started, progress, now);
-    // No progress: the original 30 seconds.
-    assert!(!expired(started, at(30)));
-    assert!(expired(started, at(31)));
+    let expired = |last_frame, now| StartupBudget::PRODUCTION.expired(started, last_frame, now);
+    // No frame: the original 30 seconds.
+    assert!(!expired(None, at(30)));
+    assert!(expired(None, at(31)));
     // A frame earns another 30 seconds from when it arrived.
-    assert!(!expired(at(29), at(59)));
-    assert!(expired(at(29), at(60)));
+    assert!(!expired(Some(at(29)), at(59)));
+    assert!(expired(Some(at(29)), at(60)));
     // Frames forever cannot outlast the overall limit.
-    assert!(!expired(at(299), at(300)));
-    assert!(expired(at(300), at(301)));
+    assert!(!expired(Some(at(299)), at(300)));
+    assert!(expired(Some(at(300)), at(301)));
+    // The first frame has its own deadline, which a shorter renewal leaves
+    // alone and which no longer applies once a frame arrives.
+    let quick = |last_frame, now| QUICK_STARTUP.expired(started, last_frame, now);
+    assert!(!quick(None, at(30)));
+    assert!(quick(None, at(31)));
+    assert!(!quick(Some(at(20)), at(24)));
+    assert!(quick(Some(at(20)), at(25)));
 }
 
 #[test]
 fn claude_frames_keep_a_slow_startup_alive_through_the_real_pipe() {
     let _budget = QUICK_STARTUP.scope();
     // Each gap between frames fits within one renewal; both together do
-    // not. The first frame arrives before either gap, so the time the
-    // fixture takes to start is not part of them.
+    // not. The first frame arrives before either gap and has its own, longer
+    // deadline, so the time the fixture takes to start is not part of them.
     let gap = QUICK_STARTUP.renewal * 5 / 8;
     assert!(gap < QUICK_STARTUP.renewal && gap * 2 > QUICK_STARTUP.renewal);
     let (_directory, handle) = claude_initialization_pipe(&format!(
@@ -8743,13 +8752,20 @@ fn claude_frames_keep_a_slow_startup_alive_through_the_real_pipe() {
 
 #[test]
 fn claude_garbage_only_startup_still_fails_at_the_first_deadline_with_its_preview() {
-    let _budget = QUICK_STARTUP.scope();
-    // Wrapper output never stops and arrives several times per renewal, so
-    // a deadline that it renewed would never expire. It stays well under the
-    // eight consecutive ignored lines that end startup on their own.
+    // Without a frame the deadline runs from the launch, so starting the
+    // fixture is part of it here: leave a busy host most of it.
+    let _budget = StartupBudget {
+        first_frame: Duration::from_secs(10),
+        ..QUICK_STARTUP
+    }
+    .scope();
+    // Wrapper output never stops and arrives several times per deadline, so
+    // one that it renewed would never expire. At most six lines fit within
+    // it, under the eight consecutive ignored lines that end startup on
+    // their own.
     let (_directory, handle) = claude_initialization_pipe(
         "import time\n\
-             while True:\n    print('wrapper diagnostic', flush=True)\n    time.sleep(1)\n",
+             while True:\n    print('wrapper diagnostic', flush=True)\n    time.sleep(2)\n",
     );
     let snapshot = finish_initialization_pipe(&handle);
     let error = snapshot.error.as_deref().unwrap();
