@@ -1518,10 +1518,10 @@ while next_frame; do
                 # and the result that repeats its text.
                 if [ -s "$refused_login" ]; then
                     refusal=$(jq -Rs 'sub("\\s+$"; "")' "$refused_login")
-                    emit_record "$(jq -cn --arg turn "$turn" --argjson text "$refusal" \
-                        '{type:"assistant",uuid:("fixture-refused-"+$turn),error:"authentication_failed",isApiErrorMessage:true,message:{id:("fixture-refused-"+$turn),model:"<synthetic>",role:"assistant",content:[{type:"text",text:$text}]}}')"
-                    jq -cn --arg session "$session" --arg turn "$turn" --argjson text "$refusal" \
-                        '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:true,result:$text,session_id:$session}'
+                    emit_record "$(jq -cn --arg uuid "$uuid" --argjson text "$refusal" \
+                        '{type:"assistant",uuid:("fixture-refused-"+$uuid),error:"authentication_failed",isApiErrorMessage:true,message:{id:("fixture-refused-"+$uuid),model:"<synthetic>",role:"assistant",content:[{type:"text",text:$text}]}}')"
+                    jq -cn --arg session "$session" --arg uuid "$uuid" --argjson text "$refusal" \
+                        '{type:"result",uuid:("fixture-result-"+$uuid),subtype:"success",is_error:true,result:$text,session_id:$session}'
                     end_turn
                     continue
                 fi
