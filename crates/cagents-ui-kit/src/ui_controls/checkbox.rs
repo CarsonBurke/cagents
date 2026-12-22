@@ -26,7 +26,10 @@ use iced_accessibility::{
     accesskit::{Action, ActionRequest, Node, Rect, Role, Toggled},
 };
 
-use crate::design::{self, space};
+use crate::{
+    design::{self, space},
+    interaction::TipBody,
+};
 
 pub(super) mod tile;
 
@@ -214,6 +217,27 @@ impl<'a, Message> Checkbox<'a, Message> {
         self
     }
 
+    /// The checkbox under a tooltip that says what a press does, and by which
+    /// shortcut. Assistive technology hears the same after its name.
+    pub fn tip(mut self, tip: impl Into<TipBody<'a>>) -> Element<'a, Message>
+    where
+        Message: Clone + 'a,
+    {
+        let tip = tip.into();
+        // A disabled one shows no tooltip, having nothing to offer.
+        if self.description.is_none() && self.message().is_some() {
+            let name = self.name.as_deref().or(self.label.as_deref());
+            let title = Some(tip.title()).filter(|title| name != Some(*title));
+            let said: Vec<_> = title
+                .map(str::to_owned)
+                .into_iter()
+                .chain(tip.description())
+                .collect();
+            self.description = (!said.is_empty()).then(|| said.join("\n").into());
+        }
+        crate::interaction::tooltip(self, tip)
+    }
+
     /// What a press sends, if it can be pressed.
     fn message(&self) -> Option<&Message> {
         self.on_press.as_ref().filter(|_| !self.read_only)
@@ -231,16 +255,14 @@ impl<'a, Message> Checkbox<'a, Message> {
 
     fn look(&self, state: &State, bounds: Rectangle, cursor: mouse::Cursor) -> Look {
         let access = self.access();
+        let over = access == Access::Ready && cursor.is_over(bounds);
         Look {
             state: self.state,
             access,
-            pointer: match (
-                access == Access::Ready && cursor.is_over(bounds),
-                state.pressed,
-            ) {
-                (false, _) => Pointer::Away,
-                (true, false) => Pointer::Over,
+            pointer: match (over, state.pressed) {
                 (true, true) => Pointer::Down,
+                (true, false) if !state.touched => Pointer::Over,
+                _ => Pointer::Away,
             },
             quiet: self.quiet,
         }
@@ -257,6 +279,7 @@ impl<'a, Message> Checkbox<'a, Message> {
     ) where
         Message: Clone,
     {
+        touched(&mut state.touched, event);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
@@ -299,6 +322,18 @@ impl<'a, Message> Checkbox<'a, Message> {
             }
             _ => {}
         }
+    }
+}
+
+/// Keeps `touched` at whether the pointer was last a finger. One lifted off a
+/// checkbox leaves the pointer where it was, and hovers nothing.
+pub(super) fn touched(touched: &mut bool, event: &Event) {
+    match event {
+        Event::Touch(_) => *touched = true,
+        Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::ButtonPressed(_)) => {
+            *touched = false;
+        }
+        _ => {}
     }
 }
 
@@ -350,6 +385,7 @@ struct State {
     label: paragraph::Plain<<Renderer as text::Renderer>::Paragraph>,
     focus: Focus,
     pressed: bool,
+    touched: bool,
     motion: Motion,
 }
 

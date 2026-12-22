@@ -330,7 +330,9 @@ fn a_tap_presses_as_it_lifts() {
     let lifted = || Event::Touch(touch::Event::FingerLifted { id, position });
     let lost = || Event::Touch(touch::Event::FingerLost { id, position });
     assert_eq!(window.send(pressed()).0, []);
+    assert!(!window.shows_glyph(0));
     assert_eq!(window.send(lifted()).0, [Heard::Press(0)]);
+    assert!(window.shows_glyph(0), "a lifted finger hovers nothing");
     window.send(pressed());
     window.send(lost());
     assert_eq!(window.send(lifted()).0, []);

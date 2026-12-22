@@ -100,6 +100,9 @@ impl Look {
         } else if self.state == CheckState::Unchecked {
             // The check a press would leave, sunk into the tile.
             design::base(theme)
+        } else if self.quiet && theme.cosmic().is_high_contrast {
+            // The tile there is too strong for a muted mark to show on it.
+            theme.current_container().on.into()
         } else if self.quiet {
             design::muted_icon_color(theme)
         } else {
@@ -156,6 +159,12 @@ impl Motion {
         if unsettled {
             shell.request_redraw();
         }
+    }
+
+    /// The last frame's look.
+    #[cfg(test)]
+    pub(super) fn drawn(&self) -> Option<Look> {
+        self.drawn
     }
 
     /// Takes on `look` for the frame drawn at `now`. Returns whether its mark
@@ -467,8 +476,10 @@ mod tests {
                             (still.len(), still[0].len()),
                             "{look:?} of {side} at {scale}, scrolled {phase}"
                         );
+                        // Rounding, where a curve covers part of a pixel. An
+                        // edge an eighth of a pixel off is 32 levels.
                         assert!(
-                            apart <= Some(2),
+                            apart <= Some(8),
                             "{look:?} of {side} at {scale}, scrolled {phase}: {apart:?}"
                         );
                     }

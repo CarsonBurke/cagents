@@ -157,7 +157,8 @@ pub enum ViewedSync {
     Unknown,
     /// GitHub agrees with the mark shown.
     Settled,
-    /// A mutation is in flight; the mark shown is the optimistic one.
+    /// A mutation is in flight. The mark shown is the one last asked for,
+    /// which is sent once GitHub answers if it isn't what is on its way.
     Pending,
     /// The mutation's outcome could not be read. The mark shown is what was
     /// asked for; the next refresh reconciles it.
@@ -1875,6 +1876,7 @@ impl State {
                     shortfall.record(outcome);
                 }
                 let total = results.len();
+                let mut changed = None::<(bool, Vec<usize>)>;
                 for (path, viewed, outcome) in results {
                     let Some(index) = self.file_index(&path) else {
                         continue;
@@ -1884,6 +1886,16 @@ impl State {
                     }
                     self.pages.revalidate.remove(&path);
                     let file = &mut self.files[index];
+                    if file.viewed != viewed {
+                        // The user pressed it again since. A mark GitHub
+                        // didn't take leaves it as they want it now.
+                        file.sync = ViewedSync::Settled;
+                        if !matches!(outcome, ViewedOutcome::NotApplied(_)) {
+                            let wanted = std::mem::replace(&mut file.viewed, viewed);
+                            changed.get_or_insert((wanted, Vec::new())).1.push(index);
+                        }
+                        continue;
+                    }
                     match outcome {
                         ViewedOutcome::Applied => {
                             file.sync = ViewedSync::Settled;
@@ -1912,7 +1924,10 @@ impl State {
                     self.notice = Some(shortfall.summary(total));
                 }
                 self.cache_dirty = true;
-                ActionTask::none()
+                match changed {
+                    Some((viewed, files)) => self.set_viewed(files, viewed),
+                    None => ActionTask::none(),
+                }
             }
             Action::ViewedBatchSummary {
                 generation,
@@ -2915,6 +2930,8 @@ impl State {
 
     /// Optimistic marks settle one bounded aliased mutation chunk at a time.
     /// Each chunk checks the captured authority and yields progress to the UI.
+    /// A file whose last mark is still on its way only changes its mark here,
+    /// and [`Action::ViewedApplied`] sends it, so two never race.
     /// GitHub cannot make that read and the following mutation atomic.
     fn set_viewed(&mut self, indices: Vec<usize>, viewed: bool) -> ActionTask {
         if indices
@@ -2935,12 +2952,14 @@ impl State {
         let mut paths = Vec::new();
         for index in indices {
             let file = &mut self.files[index];
-            if matches!(file.sync, ViewedSync::Pending | ViewedSync::Unknown)
-                || file.viewed == viewed
-            {
+            if file.viewed == viewed {
                 continue;
             }
             file.viewed = viewed;
+            self.cache_dirty = true;
+            if file.sync == ViewedSync::Pending {
+                continue;
+            }
             file.sync = ViewedSync::Pending;
             self.pages.revalidate.remove(&file.entry.path);
             paths.push(file.entry.path.clone());
@@ -2948,7 +2967,6 @@ impl State {
         if paths.is_empty() {
             return ActionTask::none();
         }
-        self.cache_dirty = true;
         let repository = target.repository.clone();
         let pull_request_id = context.pull_request_id.clone();
         let authority = discussion::Authority {
@@ -3580,7 +3598,7 @@ impl State {
             // The shortcut marks the file the review shows.
             toggle_viewed.filter(|_| selected),
             // A mark on its way to GitHub already shows where it is going, so
-            // it isn't dimmed until it is there; another press is ignored.
+            // it isn't dimmed until it is there.
             (self.context.is_some() && !modal_open)
                 .then(|| self.fenced(Action::ToggleViewed(row.path.clone()))),
         ));
@@ -4375,11 +4393,9 @@ fn viewed_control<'a>(
     let mark = field::checkbox(viewed.unwrap_or(CheckState::Mixed))
         .name(format!("{} viewed", path.display()))
         .on_press_maybe(action);
-    crate::interaction::tooltip(
-        // The accent is for what someone marked.
-        if viewed.is_some() { mark } else { mark.quiet() },
-        crate::interaction::TipBody::from(tip).shortcut(chord.map(str::to_owned)),
-    )
+    // The accent is for what someone marked.
+    let mark = if viewed.is_some() { mark } else { mark.quiet() };
+    mark.tip(crate::interaction::TipBody::from(tip).shortcut(chord.map(str::to_owned)))
 }
 
 /// A one-letter change status, as review tools conventionally show it.
