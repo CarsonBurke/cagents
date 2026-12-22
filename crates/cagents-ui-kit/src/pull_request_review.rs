@@ -32,9 +32,9 @@ use crate::{
     },
     question::Question,
     repository::{
-        CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestRange, RepoPath,
-        RepositoryError, RepositoryService, ValidatedBranchName, build_file_tree,
-        line_change_counts,
+        CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
+        PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
+        build_file_tree, line_change_counts,
     },
     sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
     ui_controls::{Holds, Icon, icon_button},
@@ -4715,25 +4715,18 @@ fn load_review(
             }
             return Err("The signed-in account or pull request changed while loading viewed marks. It’s read again shortly.".into());
         }
-        let head = Oid::parse(context.head_oid.as_str()).map_err(|error| error.to_string())?;
-        match git.fetch_pull_request_range(
-            &target.worktree,
-            &remote,
-            target.pull_request.number,
-            &base_branch,
-            &head,
-            cancellation,
-        ) {
-            Ok(range) if range.base_tip.as_str() == context.base_oid => {
-                break (pull_request, context, files, range, discussion_stamp);
-            }
-            Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
+        let commit = |oid: &str| Oid::parse(oid).map_err(|error| error.to_string());
+        let fetch = PullRequestFetch {
+            remote: remote.clone(),
+            number: target.pull_request.number,
+            base_branch,
+            base: Some(commit(&context.base_oid)?),
+            head: commit(&context.head_oid)?,
+        };
+        match git.fetch_pull_request_range(&target.worktree, &fetch, cancellation) {
+            Ok(range) => break (pull_request, context, files, range, discussion_stamp),
+            Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
                 attempts += 1;
-            }
-            Ok(_) => {
-                return Err(
-                    "The pull request base moved while loading. It’s read again shortly.".into(),
-                );
             }
             Err(error) => return Err(error.to_string()),
         }

@@ -63,8 +63,13 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
                 command.arguments.iter().any(|arg| arg == argument),
                 "{command:?}"
             );
-            if argument.starts_with("+refs/") {
-                assert!(command.arguments.iter().any(|arg| arg == "origin"));
+            if argument.starts_with('+') {
+                for expected in ["origin", "+refs/pull/1/head:refs/cagents/pull/1/head"] {
+                    assert!(
+                        command.arguments.iter().any(|arg| arg == expected),
+                        "{command:?}"
+                    );
+                }
             }
             Ok(ProcessOutput {
                 success: true,
@@ -114,20 +119,16 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
             "--git-common-dir",
             "/fixture/review-remote-casing/.git\n".into(),
         ),
+        // The base is GitHub's `baseRefOid`, not wherever `main` now points.
         (
             "git",
-            "+refs/pull/1/head:refs/cagents/pull/1/head",
+            "+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:refs/cagents/pull/1/base",
             String::new(),
         ),
         (
             "git",
             "refs/cagents/pull/1/head^{commit}",
             format!("{}\n", "a".repeat(40)),
-        ),
-        (
-            "git",
-            "+refs/heads/main:refs/cagents/pull/1/base",
-            String::new(),
         ),
         (
             "git",
