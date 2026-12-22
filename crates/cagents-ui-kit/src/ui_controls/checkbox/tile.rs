@@ -334,8 +334,9 @@ mod tests {
     const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
     const PHASES: [f32; 5] = [0.0, 0.125, 0.4, 0.5, 0.875];
     /// How many of a pixel's 255 levels rounding can turn, where a curve
-    /// covers part of it: one of the renderer's sixteen samples. An edge an
-    /// eighth of a pixel off is twice that.
+    /// covers part of it: one of the renderer's sixteen samples. A filled
+    /// tile's edge an eighth of a pixel off is twice that. An empty one is too
+    /// faint to tell so finely, but is laid out the same.
     const ROUNDING: u8 = 16;
 
     fn look(state: CheckState, pointer: Pointer) -> Look {
