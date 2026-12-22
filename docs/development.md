@@ -1459,6 +1459,14 @@ The gate of a native evidence build runs on the build host itself, and so
 leaves the line only once the connection to it closes. A build that already has
 its slot ends with its caller.
 
+A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
+gets in line an hour before it came, because one run tests several finished
+pull requests. It passes builds that have waited less than that when it comes,
+and none that has waited longer. A place it leaves is kept like any other, from
+when it was first taken. The gate tells such a lane by the
+train's own worktree and the lock the train holds, not by a setting. The build
+`--evidence` adds starts on the build host itself and waits its ordinary turn.
+
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
 `tailscale nc`. The client stops and reaps the transport tree when its
@@ -1519,7 +1527,7 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait.
+`queue_ms` counts only its own wait. `train` marks a merge train's.
 
 For a direct offloaded `build`, `check`, `clippy` or `test` lease,
 `holds.log` can also carry
@@ -3077,8 +3085,9 @@ scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/trai
 `scripts/merge-train` merges each one's pushed head, or a local branch's, in
 the order given onto the current `origin/main`, checks the union out in
 `.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
-the changes reach. The build host may still run them one after another, in the
-slot that already holds this checkout's output. It works out the lanes as
+the changes reach. They go ahead of other builds that wait for a slot, up to
+[a limit](#building-on-another-host). The build host may still run them one after
+another, in the slot that already holds this checkout's output. It works out the lanes as
 `scripts/land-pr` does. The union is never pushed. A change that conflicts is
 left out, naming the files and which of the others edit them, and the rest go
 on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
