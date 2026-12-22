@@ -18,8 +18,10 @@ What it does:
   its conversation; a terminal agent's tab shows its screen as it changes,
   read-only.
 - **Attention.** What waits for your answer, then runs that failed, then
-  those that finished. Tapping one opens its channel on its tab, and Back
-  returns to Attention.
+  those that finished. A request whose line says all of it is answered on its
+  card, such as Allow once or Deny for a short command. The rest open over
+  the list with Review or Answer. Tapping a card opens its channel on its
+  tab, and Back returns to Attention.
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
