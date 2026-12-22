@@ -77,7 +77,8 @@ impl ItemRef {
 /// afterwards. Any session can read them; only the person writes.
 ///
 /// A comment is known by its ID alone: changing or removing one works
-/// whichever item it is filed under by now.
+/// whichever item it is filed under by now, and the records of several items
+/// can have the same one, as when two projects show one pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemRequest {
@@ -185,7 +186,7 @@ pub struct Comment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     /// The address of the pull request it is filed under. One left on a
-    /// branch gets the next that is open from it. It can be another than the
+    /// branch gets the first that a poll finds open from it later. It can be another than the
     /// item's: what still waits of an earlier one is shown with the branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,

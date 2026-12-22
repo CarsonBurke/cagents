@@ -187,7 +187,8 @@ fn admit_person<'a>(
     host: &'a SharedHost,
     authority: &Authority,
 ) -> Result<control_gate::Shared<'a>, ProtocolError> {
-    let admitted = client::control_gate(host)
+    let admitted = host
+        .control_gate()
         .shared_or_exit()
         .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
     client::ensure_control_open(host)?;
@@ -197,7 +198,7 @@ fn admit_person<'a>(
     Ok(admitted)
 }
 
-fn subject(item: &ItemRef) -> Result<Subject, String> {
+pub(super) fn subject(item: &ItemRef) -> Result<Subject, String> {
     let key = item.key.storage_key();
     // Only a key that reads back as itself still names the item later.
     if key.len() > MAX_NAME_BYTES

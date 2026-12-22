@@ -10,7 +10,10 @@ use crate::{
     work::ItemKey,
 };
 
-use super::store::{Store, commit_change, database, encode};
+use super::{
+    items::subject,
+    store::{Store, commit_change, database, encode},
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -162,15 +165,9 @@ impl Store {
             };
             size += encode(&comment)?.len();
             if current.as_ref() != Some(&names) {
-                let (project, key, pull_request) = &names;
-                let Some(key) = ItemKey::from_storage_key(key) else {
-                    tracing::warn!(id = %comment.id, key, "a kept comment names no candidate");
+                let Some(item) = named(&names) else {
+                    tracing::warn!(id = %comment.id, ?names, "a kept comment names no candidate");
                     continue;
-                };
-                let item = ItemRef {
-                    project: project.into(),
-                    key,
-                    pull_request: address(pull_request),
                 };
                 size += encode(&item)?.len();
                 if records.len() == max_items {
@@ -513,6 +510,24 @@ fn read_comment(row: &Row<'_>) -> Result<Comment> {
             None => None,
         },
     })
+}
+
+/// The item kept as a project, a key and a pull request. `None` when a request
+/// for what comes after it would not find its place again.
+fn named(names: &(String, String, String)) -> Option<ItemRef> {
+    let (project, key, pull_request) = names;
+    let item = ItemRef {
+        project: project.into(),
+        key: ItemKey::from_storage_key(key)?,
+        pull_request: address(pull_request),
+    };
+    let subject = subject(&item).ok()?;
+    let its_names = (
+        subject.project.unwrap_or_default(),
+        subject.key,
+        subject.pull_request.unwrap_or_default(),
+    );
+    (its_names == *names).then_some(item)
 }
 
 /// The address of a pull request from its canonical form.

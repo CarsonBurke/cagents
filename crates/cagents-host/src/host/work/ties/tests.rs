@@ -96,7 +96,8 @@ fn what_a_poll_learns_settles_the_comments() {
             .item
             .unwrap()
     };
-    work.shared().track(&project, "repo", 0, None);
+    // A poll needs a checkout that a scan found.
+    work.shared().track(&project, "repo", 0, None).local = Some(Default::default());
     assert_eq!(filed().pull_request, None);
 
     let repository = GitHubRepoKey::new("github.com", None, "me", "repo").unwrap();
