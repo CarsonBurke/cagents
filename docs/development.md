@@ -2772,7 +2772,8 @@ Keep each feature's payload independent of other features' layouts. Use the
 operation's shared request and reply types in the client, daemon and fixture.
 Record one framed request and reply in
 `tests/fixtures/wire-formats/capabilities/<feature>.json` and verify the
-bytes in Rust. Exercise the operation with and without a successful
+bytes in Rust. An operation with several kinds of request or reply records one
+of each, as `requests` or `responses`. Exercise the operation with and without a successful
 negotiation. Give an incompatible revision its own name and recording.
 Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
