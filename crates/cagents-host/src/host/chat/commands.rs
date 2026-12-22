@@ -153,6 +153,7 @@ pub(super) fn chat_command(
         chat::Command::SetModel { model, reasoning } => Some((model.clone(), reasoning.clone())),
         _ => None,
     };
+    let sets_mode = matches!(command, chat::Command::SetPermissionMode { .. });
     let outcome = if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
@@ -209,6 +210,9 @@ pub(super) fn chat_command(
             unavailable(String::from(error))
         }
     })?;
+    if sets_mode {
+        super::super::agent_execution::continuation::mode_chosen(host, chat_id);
+    }
     if let Some((model, reasoning)) = set_model {
         super::super::agent_execution::settings::sync_session_model_settings(
             host, chat_id, model, reasoning,

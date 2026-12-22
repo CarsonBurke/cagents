@@ -829,7 +829,90 @@ fn a_move_that_fails_reopens_the_conversation_where_it_was() {
     );
 }
 
+/// A process that can't be given the permission mode the conversation had
+/// takes no message, nor mail, until the person chooses a mode.
+#[test]
+fn nothing_runs_in_the_launch_mode_where_the_one_it_had_is_refused() {
+    if isolated("host::agent_execution::continuation::tests::nothing_runs_in_the_launch_mode_where_the_one_it_had_is_refused").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        refuse_modes(&accounts.other);
+    });
+    chat.choose_mode(chat.chat.id, "plan");
+    chat.run_out();
+    let successor = chat.assert_moved();
+    let handle = chat.handle(successor);
+    assert_ne!(handle.permission_mode().as_deref(), Some("plan"));
+    assert_eq!(chat.prompts().len(), 1, "it is not asked to go on");
+    let send = || super::super::admit_chat_input(&chat.host, successor, &handle);
+    assert_eq!(
+        send().map(drop).map_err(String::from),
+        Err(MODE_NOT_RESTORED.into())
+    );
+    assert!(super::super::begin_courier_work(&chat.host, successor, &handle).is_none());
+    assert_eq!(chat.prompts().len(), 1);
+
+    chat.command(
+        successor,
+        Command::SetPermissionMode {
+            mode: "acceptEdits".into(),
+        },
+    );
+    send().map_err(String::from).unwrap().finish(false);
+    super::super::begin_courier_work(&chat.host, successor, &handle)
+        .unwrap()
+        .finish(false);
+}
+
+/// One reopened under its own account gets the mode back too, with the next
+/// message where it could not be set before.
+#[test]
+fn a_conversation_reopened_after_a_failed_move_has_the_mode_it_had() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_reopened_after_a_failed_move_has_the_mode_it_had").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    chat.choose_mode(chat.chat.id, "plan");
+    let refusal = refuse_modes(&chat.accounts.default);
+    chat.run_out();
+    chat.settled();
+    let running = chat.running();
+    let [(reopened, _)] = running.as_slice() else {
+        panic!("one process runs the conversation: {running:?}");
+    };
+    assert_ne!(*reopened, chat.chat.id);
+    let handle = chat.handle(*reopened);
+    assert_ne!(handle.permission_mode().as_deref(), Some("plan"));
+    std::fs::remove_file(refusal).unwrap();
+    let work = super::super::admit_chat_input(&chat.host, *reopened, &handle)
+        .map_err(String::from)
+        .unwrap();
+    assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+    work.finish(false);
+    assert_eq!(chat.prompts().len(), 1);
+}
+
+/// A provider under `account` changes no permission mode while this is there.
+fn refuse_modes(account: &Account) -> PathBuf {
+    let refusal = account.resolved_home().unwrap().join("refuse-setting");
+    std::fs::write(&refusal, "set_permission_mode").unwrap();
+    refusal
+}
+
 impl Limited {
+    fn choose_mode(&self, chat: TerminalId, mode: &str) {
+        let handle = self.handle(chat);
+        eventually("the provider becoming ready", || handle.is_ready());
+        self.command(chat, Command::SetPermissionMode { mode: mode.into() });
+        eventually("the mode changing", || {
+            handle.permission_mode().as_deref() == Some(mode)
+        });
+    }
+
     fn scan_unless_moving(&self) {
         if !self.continuations().continuations().moving() {
             self.scan();

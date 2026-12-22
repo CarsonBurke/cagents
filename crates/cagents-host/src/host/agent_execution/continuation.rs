@@ -65,6 +65,9 @@ const POLL: Duration = Duration::from_millis(50);
 /// to open the conversation, and then to be ready.
 const CLOSE_WAIT: Duration = Duration::from_secs(60);
 
+/// Why a conversation takes no message in a mode it wasn't in before.
+const MODE_NOT_RESTORED: &str = "The permission mode this conversation had could not be set again after it changed accounts. Choose a permission mode, then send again.";
+
 #[derive(Default)]
 pub(super) struct Continuations {
     state: Mutex<State>,
@@ -78,6 +81,10 @@ struct State {
     ended: BTreeMap<TerminalId, Turn>,
     /// The accounts each conversation left, and when each is back.
     left: BTreeMap<Lineage, BTreeMap<AccountId, u64>>,
+    /// The permission mode each conversation, by its ID with its provider,
+    /// had when its process closed, until the next one has it. That starts in
+    /// the mode the conversation was launched with, which can allow more.
+    modes: BTreeMap<String, String>,
     moving: Option<Moving>,
 }
 
@@ -233,6 +240,15 @@ impl Continuations {
             .filter(|moving| moving.carries(chat))
             .map(|moving| moving.wrote = true)
             .is_some()
+    }
+
+    /// The next process of `conversation` is owed `mode`, or nothing.
+    fn owe(&self, conversation: &str, mode: Option<&String>) {
+        let mut state = self.state();
+        match mode {
+            Some(mode) => state.modes.insert(conversation.into(), mode.clone()),
+            None => state.modes.remove(conversation),
+        };
     }
 
     fn has_ended(&self, chat: TerminalId, turn: &Turn) -> bool {
@@ -842,6 +858,11 @@ impl Attempt<'_> {
             return Err(Outcome::left(Next::Look(None)).into());
         }
         let withdrawn = || self.ended() || self.wrote();
+        // From before a process that starts in the launch's mode can be
+        // reached, nothing begins a turn in that mode.
+        let conversation = source.launch.session_id.as_deref().unwrap_or_default();
+        self.continuations
+            .owe(conversation, kept.permission_mode.as_ref());
         let recovered = super::super::chat::recover_account(
             self.host,
             EXECUTION_CLIENT,
@@ -860,6 +881,7 @@ impl Attempt<'_> {
             Ok(_) => "The daemon did not attach the moved conversation".to_owned(),
             Err(failure) => {
                 if !original.is_completed() {
+                    self.continuations.owe(conversation, None);
                     if withdrawn() {
                         return Err(Outcome::left(Next::Settled).into());
                     }
@@ -881,10 +903,22 @@ impl Attempt<'_> {
         })
         .unwrap_or_else(|| Err("the daemon is closing or updating".into()));
         match reopened {
-            Ok(reopened) => Err(Box::new(Outcome {
-                successor: Some(reopened.session),
-                ..Outcome::left(Next::Settled)
-            })),
+            Ok(reopened) => {
+                let session = reopened.session;
+                if let Some(moving) = &mut self.continuations.state().moving {
+                    moving.successor = Some(session.id);
+                }
+                if let Err(error) = self
+                    .handle(&session)
+                    .and_then(|handle| self.restore(&session, &handle, kept))
+                {
+                    tracing::warn!(%chat, successor = %session.id, %error, "a reopened conversation doesn't have the settings it had");
+                }
+                Err(Box::new(Outcome {
+                    successor: Some(session),
+                    ..Outcome::left(Next::Settled)
+                }))
+            }
             Err(error) => {
                 tracing::warn!(%chat, %error, "a limited conversation could not be reopened after its move failed");
                 Err(Outcome::left(Next::Settled).into())
@@ -892,27 +926,45 @@ impl Attempt<'_> {
         }
     }
 
-    /// Sends `prompt` to the moved conversation once it has the settings it
-    /// had, unless the person has ended it or written first.
-    fn ask(&self, started: &chat::Session, kept: &Kept, prompt: String) -> Result<bool, String> {
-        let handle = self
-            .host
+    fn handle(&self, session: &chat::Session) -> Result<runtime::Handle, String> {
+        self.host
             .chat_presentation()
-            .handle(started.id)
-            .ok_or("the conversation is no longer hosted")?;
-        let turn = handle.turn_generation();
-        let ready = until(READY, &handle, |snapshot| snapshot.ready)
+            .handle(session.id)
+            .ok_or_else(|| "the conversation is no longer hosted".into())
+    }
+
+    /// Gives `started` the settings its conversation had. Until it has the
+    /// permission mode, it still owes that one.
+    fn restore(
+        &self,
+        started: &chat::Session,
+        handle: &runtime::Handle,
+        kept: &Kept,
+    ) -> Result<(), String> {
+        let ready = until(READY, handle, |snapshot| snapshot.ready)
             .ok_or("its provider did not become ready")?;
         let commands = kept.commands(&Kept::of(&ready));
         if !commands.is_empty() {
             for command in commands {
                 handle.try_command(command).map_err(String::from)?;
             }
-            until(CONFIRM, &handle, |snapshot| {
+            until(CONFIRM, handle, |snapshot| {
                 kept.commands(&Kept::of(snapshot)).is_empty()
             })
             .ok_or("its provider did not confirm the settings the conversation had")?;
         }
+        if let Some(conversation) = &started.launch.session_id {
+            self.continuations.owe(conversation, None);
+        }
+        Ok(())
+    }
+
+    /// Sends `prompt` to the moved conversation once it has the settings it
+    /// had, unless the person has ended it or written first.
+    fn ask(&self, started: &chat::Session, kept: &Kept, prompt: String) -> Result<bool, String> {
+        let handle = self.handle(started)?;
+        let turn = handle.turn_generation();
+        self.restore(started, &handle, kept)?;
         // An update that began meanwhile waits for this move to end.
         mailbox::with_open_control(self.host, || {
             if self.ended() || self.wrote() || handle.turn_generation() != turn {
@@ -972,6 +1024,95 @@ pub(in crate::host) fn arriving(host: &SharedHost, chat: TerminalId) -> bool {
             .as_ref()
             .is_some_and(|moving| moving.successor == Some(chat))
     })
+}
+
+/// The permission mode `chat` had before its process closed for another
+/// account, where the one it runs in now doesn't have it.
+pub(super) fn owed_mode(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+) -> Option<String> {
+    let courier = host.services().mailbox()?;
+    let continuations = courier.continuations();
+    if continuations.state().modes.is_empty() {
+        return None;
+    }
+    let conversation = conversation(host, chat)?;
+    let shown = handle.permission_mode();
+    let mut state = continuations.state();
+    if state
+        .moving
+        .as_ref()
+        .is_some_and(|moving| moving.source == chat)
+    {
+        return None;
+    }
+    let mode = state.modes.get(&conversation)?;
+    if shown.as_ref() != Some(mode) {
+        return Some(mode.clone());
+    }
+    // It may change from here on.
+    if state.moving.is_none() {
+        state.modes.remove(&conversation);
+        drop(state);
+        courier.wake();
+    }
+    None
+}
+
+/// Waits until `chat` has the permission mode it had before it changed
+/// accounts, and asks for that once more where the move could not set it.
+pub(super) fn restored(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+    until: Instant,
+) -> Result<(), runtime::Rejection> {
+    let mut asked = false;
+    while !handle.is_completed()
+        && let Some(mode) = owed_mode(host, chat, handle)
+    {
+        if Instant::now() >= until {
+            return Err(runtime::Rejection::Refused(MODE_NOT_RESTORED.into()));
+        }
+        if !asked && handle.is_ready() && !arriving(host, chat) {
+            asked = handle
+                .try_command(Command::SetPermissionMode { mode })
+                .is_ok();
+        }
+        std::thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+/// The person chose the permission mode of `chat`, in place of the one it had
+/// before it changed accounts.
+pub(in crate::host) fn mode_chosen(host: &SharedHost, chat: TerminalId) {
+    let Some(courier) = host.services().mailbox() else {
+        return;
+    };
+    let continuations = courier.continuations();
+    if continuations.state().modes.is_empty() {
+        return;
+    }
+    if let Some(conversation) = conversation(host, chat) {
+        let mut state = continuations.state();
+        // A move reads the mode itself just before it closes the original.
+        if state.moving.as_ref().is_some_and(|it| it.source == chat) {
+            return;
+        }
+        if state.modes.remove(&conversation).is_some() {
+            drop(state);
+            courier.wake();
+        }
+    }
+}
+
+/// The ID `chat`'s conversation has with its provider.
+fn conversation(host: &SharedHost, chat: TerminalId) -> Option<String> {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state.chats.get(&chat)?.current_session().launch.session_id
 }
 
 /// Whether a conversation is on its way to another account.
