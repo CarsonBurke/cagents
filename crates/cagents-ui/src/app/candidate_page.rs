@@ -1,7 +1,7 @@
 //! The page beside the list of work: the pull request pane directly after
 //! the Work pane, which shows whichever of the list's cards is selected.
 //!
-//! One pane serves every card, whatever its project. Moving the selection
+//! One pane in each strip serves every card, whatever its project. Moving the selection
 //! turns it to another pull request in place, and neither the keyboard nor
 //! the active pane leaves the list until the person asks for the page.
 use super::*;
@@ -193,14 +193,32 @@ impl Cagents {
     pub(super) fn page_directly_after(&self, list: CardId) -> Option<CardId> {
         let page = self.list_page()?;
         let mut order = self.workspace.order();
-        (order.find(|card| *card == list).is_some()
+        (order.any(|card| card == list)
             && self.utility_card(&CardKind::Work) == Some(list)
             && order.next() == Some(page))
         .then_some(page)
     }
 
+    /// Where the list goes in the strip on screen, which has its page from
+    /// before: directly before it. Anywhere else its rows could turn a page
+    /// out of view.
+    pub(super) fn list_insertion_indices(&self) -> Option<(usize, usize)> {
+        let (page, _) = self.held_page()?;
+        Some((
+            self.workspace.order().position(|card| card == page.pane)?,
+            self.durable
+                .cards
+                .iter()
+                .position(|card| card.id == page.pane)?,
+        ))
+    }
+
     fn page_on_screen(&self) -> Option<(&Page, &PullRequestPane)> {
         self.utility_card(&CardKind::Work)?;
+        self.held_page()
+    }
+
+    fn held_page(&self) -> Option<(&Page, &PullRequestPane)> {
         // The one turned last, where the person has handed another back.
         self.candidate_pages.iter().rev().find_map(|page| {
             let pane = self.page_pane(page.pane)?;

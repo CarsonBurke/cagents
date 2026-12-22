@@ -164,7 +164,7 @@ impl Cagents {
             existence: Existence::Open,
             kind,
         };
-        let (index, durable_index) = self.pane_insertion_indices();
+        let (index, durable_index) = self.utility_insertion_indices(&card.kind);
         let update = match self.workspace.add_card(
             WorkspaceCard::new(id, title, CardWidth::Fraction(card.width_fraction))
                 .expect("utility card has a valid width"),
@@ -188,10 +188,22 @@ impl Cagents {
         self.apply_viewport(update, true, DurableChange::Navigation)
     }
 
+    /// Where a utility pane of `kind` joins the strip on screen: beside the
+    /// focused card, or for the list of work before the page it left there.
+    fn utility_insertion_indices(&self, kind: &CardKind) -> (usize, usize) {
+        matches!(kind, CardKind::Work)
+            .then(|| self.list_insertion_indices())
+            .flatten()
+            .unwrap_or_else(|| self.pane_insertion_indices())
+    }
+
     /// Moves an open utility pane into the strip on screen, beside the
     /// focused card, out of whichever channel held it.
     pub(super) fn rehome_utility_card(&mut self, id: CardId) -> Task<Message> {
-        let (index, durable_index) = self.pane_insertion_indices();
+        let Some(kind) = self.card_state(id).map(|card| card.kind.clone()) else {
+            return Task::none();
+        };
+        let (index, durable_index) = self.utility_insertion_indices(&kind);
         let given_name = self.given_pane_name(id).map(str::to_owned);
         let durable = Arc::make_mut(&mut self.durable);
         let Some(from) = durable.cards.iter().position(|card| card.id == id) else {
