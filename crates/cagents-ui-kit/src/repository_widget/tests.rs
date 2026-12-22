@@ -1556,6 +1556,27 @@ fn reopening_files_restores_viewports_without_accepting_stale_loads() {
     assert!(visible.start <= restored && visible.end > restored);
 }
 
+/// A file of the same name in the next repository opens at its top.
+#[test]
+fn going_to_another_repository_forgets_where_the_open_file_was_left() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "Cargo.toml");
+    runtime.set_standalone(true);
+    drop(runtime.update(RepositoryAction::DiffViewport {
+        user_initiated: true,
+        card,
+        offset: 600.0,
+        height: 300.0,
+        horizontal: 0.0,
+    }));
+    let git = runtime.git.clone();
+    runtime.move_to(crate::model::ProjectId::new(), "/elsewhere".into(), git);
+    assert!(runtime.selected.is_none());
+    // The review that was open closes its file too.
+    drop(runtime.update(RepositoryAction::BackToFiles { card }));
+    assert!(runtime.retained_viewports.is_empty());
+}
+
 #[test]
 fn viewport_retention_evicts_old_paths_but_refreshes_revisited_paths() {
     let card = CardId::new();

@@ -1532,22 +1532,7 @@ impl RepositoryRuntime {
                 if self.descriptor.selected_file.is_some() || self.blocks_navigation() {
                     return Task::none();
                 }
-                self.retain_viewports();
-                self.preview_scroll_seen.set(None);
-                self.preview_user_scrolled.set(false);
-                self.pending_preview_scroll = None;
-                self.diff_scroll_seen.set(None);
-                self.retain_current_file_history();
-                self.push_lsp_close();
-                self.selected = None;
-                self.committed_selection = None;
-                self.document = DocumentState::None;
-                self.document_watch = None;
-                self.document_reading = false;
-                self.document_reload_pending = false;
-                self.diffs.clear();
-                self.basis_resolution = None;
-                self.source_surface = SourceSurface::Editor;
+                self.close_file();
                 self.initial_load(card)
             }
             RepositoryAction::ApplySourceSurface { card, diff } => {
