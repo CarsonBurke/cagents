@@ -714,7 +714,7 @@ To go through one conversation's work, press **Open in Candidates** on the
 Work header of its inspector. The filter field names the conversation, and the
 list follows it: work it starts later joins, and what it merged folds into one
 line. Pull requests of repositories that aren't open in Projects are listed too;
-they open, but can't be selected. The cross beside the name, `Escape`, or
+they open, but can't be selected. The cross beside the name, `Escape` in the list, or
 `Backspace` in the empty field brings the rest back. A project's right-click
 menu has **Open in Candidates** as well.
 

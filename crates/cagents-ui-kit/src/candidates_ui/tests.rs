@@ -227,6 +227,7 @@ fn a_conversations_work_is_listed_alone_until_the_person_leaves_it() {
     state.show_chat(named, Some(&Arc::new(did(vec![edited(&second, None)]))));
     assert!(state.ready());
     assert_eq!(shown(&state), ["Second", "1 merged"]);
+    assert_eq!(current(&state).as_deref(), Some("Second"));
     let controls = header_controls(&state);
     for name in ["Open the chat Rounding tiles", "Show everything"] {
         assert!(controls.iter().any(|found| found == name), "{controls:?}");
@@ -1818,6 +1819,46 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         &widths,
     );
     assert_eq!(selection, ["Select all 4", "Dismiss…", "Clear selection",]);
+}
+
+/// A long name leaves half the filter field to type in, and keeps its cross.
+#[test]
+fn a_conversations_long_name_leaves_room_to_type() {
+    let mut state = from_chat(conversation(Vec::new(), Vec::new()));
+    let name = "Work out why the tiles are rounded twice when a map is turned";
+    state.show_chat(Some((name, Provider::Claude)), None);
+    state.update(Action::Query("rounding".into()));
+    let work = work_ui::State::default();
+    let view = list::View {
+        state: &state,
+        work: &work,
+        modal_open: false,
+        daemon_health: &crate::daemon_health::State::Responsive,
+    };
+    for width in [1_200.0, 360.0, 285.0] {
+        let controls =
+            crate::ui_controls::accessibility_probe::control_bounds(view.header(), width);
+        let find = |name: &str| {
+            controls
+                .iter()
+                .find(|(found, _)| found == name)
+                .unwrap_or_else(|| panic!("{width}: no {name} in {controls:?}"))
+                .1
+        };
+        let field = find("Filter");
+        let chat = find(&format!("Open the chat {name}"));
+        let cross = find("Show everything");
+        assert!(chat.width >= 48.0, "{width}: {chat:?}");
+        assert!(chat.x + chat.width <= cross.x, "{width}: {controls:?}");
+        assert!(
+            (cross.width - crate::design::LINE_BODY).abs() < 0.5,
+            "{cross:?}"
+        );
+        assert!(
+            cross.x + cross.width <= field.center_x() + 0.5,
+            "{width}: {controls:?}"
+        );
+    }
 }
 
 #[test]

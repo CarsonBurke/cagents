@@ -1091,6 +1091,10 @@ impl State {
         };
         let first = chat.work.replace(Arc::clone(work)).is_none();
         self.reread(held && !first);
+        if first && self.cursor.is_none() {
+            // At the top of a list that was empty: nothing to scroll to.
+            drop(self.resume());
+        }
     }
 
     /// Works out and lists what is shown now, after it stopped or started
