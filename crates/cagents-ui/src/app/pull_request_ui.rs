@@ -371,6 +371,7 @@ impl Cagents {
                 _ => {}
             }
         }
+        self.show_candidates_board();
     }
 
     /// Shows the pull requests a poll just listed for `project` as the newest
@@ -1528,6 +1529,9 @@ mod tests {
                 review: None,
                 updated_at: String::new(),
                 read: None,
+                size: None,
+                created_at: None,
+                mergeable: None,
             });
         }
         drop(app.handle_pull_request_ui(action));
@@ -2834,6 +2838,9 @@ mod workload {
                     review: None,
                     updated_at: String::new(),
                     read: None,
+                    size: None,
+                    created_at: None,
+                    mergeable: None,
                 }),
                 observed_at_unix_ms: Some(1),
                 diff: None,

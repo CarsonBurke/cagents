@@ -996,6 +996,99 @@ fn an_agents_names_reach_an_older_client_only_as_names_it_knows() {
     assert_eq!(seen.title, pane.title);
 }
 
+/// What cards say of their work is new to an older client, which is sent the
+/// card it knows.
+#[test]
+fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
+    use crate::{
+        terminal_ipc::WORK_DESCRIPTIONS,
+        work::{Column, Item, ItemKey, PullRequest, PullRequestState, Size},
+    };
+
+    let size = Some(Size {
+        additions: 14,
+        deletions: 5,
+        files: 3,
+    });
+    let item = Item {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        key: ItemKey::Branch("fix/redirect".into()),
+        branch: Some("fix/redirect".into()),
+        worktree: None,
+        head: None,
+        comparison: None,
+        dirty: None,
+        pull_request: Some(PullRequest {
+            number: 7,
+            title: "Fix the redirect".into(),
+            url: "https://github.com/owner/repo/pull/7".into(),
+            state: PullRequestState::Open,
+            draft: false,
+            head_oid: "a".into(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: "2026-10-01T00:00:00Z".into(),
+            read: None,
+            size,
+            created_at: Some("2026-09-30T00:00:00Z".into()),
+            mergeable: Some(true),
+        }),
+        linear: None,
+        sessions: Vec::new(),
+        last_activity: None,
+        error: None,
+        column: Column::InReview,
+        derived: Column::InReview,
+        pinned: false,
+        head_comparison: None,
+        subject: Some("fix: keep the query on a redirect".into()),
+        summary: Some("Signing in lost the page asked for.".into()),
+        size,
+    };
+    // An older client's encoding is today's of a card without them, cut
+    // before them: three absent.
+    let older = WORK_DESCRIPTIONS - 1;
+    let pull_request = item.pull_request.as_ref().unwrap();
+    let known = PullRequest {
+        size: None,
+        created_at: None,
+        mergeable: None,
+        ..pull_request.clone()
+    };
+    assert_eq!(
+        [
+            encoding_for(older, || postcard::to_stdvec(pull_request)).unwrap(),
+            vec![0, 0, 0]
+        ]
+        .concat(),
+        postcard::to_stdvec(&known).unwrap()
+    );
+    let described = Item {
+        pull_request: None,
+        ..item.clone()
+    };
+    let known = Item {
+        subject: None,
+        summary: None,
+        size: None,
+        ..described.clone()
+    };
+    assert_eq!(
+        [
+            encoding_for(older, || postcard::to_stdvec(&described)).unwrap(),
+            vec![0, 0, 0]
+        ]
+        .concat(),
+        postcard::to_stdvec(&known).unwrap()
+    );
+
+    let bytes = postcard::to_stdvec(&(&item, 9u32)).unwrap();
+    let (seen, following): (Item, u32) = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!((&seen, following), (&item, 9));
+}
+
 #[test]
 fn conversation_pull_request_changed_files_is_omitted_for_older_clients_and_preserved_for_current()
 {

@@ -582,8 +582,12 @@ button in the sidebar opens it as a pane, and `cagents work` reads it from the
 command line.
 
 The pane shows one column per state below, or every card in one list newest
-first. The scope menu narrows it to one project, and search matches branches,
-projects, worktree paths, pull request titles and numbers, and Linear tickets.
+first. A card is called what its work does: its pull request's title, else the
+subject of its branch's first commit, else what the agent there calls it. Its
+branch is on the line beneath, and is the title only while nothing describes
+the work. The scope menu narrows the pane to one project, and search matches
+titles, branches, projects, worktree paths, pull request numbers and Linear
+tickets.
 The daemon pushes each changed board to open panes, so a commit, an edited file
 or a merged pull request moves its card on its own. While the pane is in view
 GitHub is checked every 30 seconds, and every pass while a check is running;
@@ -658,7 +662,7 @@ is the first of these that applies:
 | **Active** | An agent there is working or waiting |
 | **Landed** | Its pull request merged and nothing local remains beyond it: its status read clean, and it is at the merged head, behind it, or already in the default branch. A candidate for removal |
 | **Active** | The last local activity was within three hours |
-| **Stale** | No activity for `work_stale_after_days` days (default 7) |
+| **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
 | **In progress** | Everything else: commits, changes, drafts and closed drafts |
 
@@ -693,23 +697,49 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view lists the work agents filed for review with
-`cagents candidates create`. The **Candidates** button at the top right of the
-tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's
-**Open candidates** open the pane on it, and a worktree or pull request
-conversation with a candidate links to it.
+The Work pane's fourth view is one list of the work there is to go through:
+your open pull requests, drafts too, and every branch with commits of its own
+or uncommitted changes, in every open project. It opens on the pull requests.
+The two buttons at the right above the list, each with a count, show branches
+that have none yet or pull requests; press the one that is on for both. Your
+choice is remembered. The **Candidates** button at the top right of the tab
+bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's **Open
+candidates** open the pane on it.
 
-The view keeps itself current: while it is on screen in the focused window it
-reads the list again every 15 seconds and an open candidate every 5, and when
-the window regains focus or the pane comes back into view it reads a list
-older than that at once. When the list can't be read, the reason shows with
-**Try again**, beside the candidates read earlier if there are any.
+Each row names the work as its card on the board does and says when it last
+changed. Beneath are the first sentence of its description, the lines it adds
+and removes, how many files it changes and how its checks went. When an agent
+there waits for you, or something keeps the work from landing, such as a
+failing check or a merge conflict, that takes the description's place. A branch
+counts its commits since it left the default branch; hover its marks to see how
+much is not committed yet. Work nobody touched for as long as makes a card
+**Stale** waits behind one line at the end of the list.
+
+`↑` and `↓` move through the list while a pane beside it shows the pull request
+of the row you are on. `Enter` moves you into that pane, and pressing a row shows
+its pull request there too. A branch that has none yet opens its worktree on
+`Enter` or a press. `Space` selects the row, holding `Shift` selects as you move,
+and `Ctrl+A` selects every row listed. With the mouse, press the
+mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
+stay selected when a filter hides them, but are left alone until they are
+listed again. Rows keep their places while you go through them, and are put in
+order when you come back to the view.
+
+The filter finds rows that have every word you type in their title, description,
+project, branch, pull request number, Linear ticket or the agents working
+there. **Working** keeps only what an agent is on.
+
+An agent can file its branch for review with `cagents candidates create`, which
+gives the row a title and description of its own and a page to read them on.
+Until it has a pull request, press the branches button to list it. A worktree
+or conversation whose work was filed links to that page. A selection of filed
+work can be dismissed together.
 
 Candidates are on by default. To remove them, turn off **Show candidates**
 under **Settings → General → Work**. The view, its button, links, palette
 entry and shortcut then go away, and the window stops checking the daemon for
-candidates. Agents can still file them with the `cagents` CLI, and turning the
-setting back on lists them again.
+candidates. Agents can still file work with the `cagents` CLI, and it is there
+when you turn the setting back on.
 
 ### Preparing a worktree (`.cagents/worktree.toml`)
 

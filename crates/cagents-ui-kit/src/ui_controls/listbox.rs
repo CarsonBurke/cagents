@@ -19,7 +19,7 @@
 
 use std::{borrow::Cow, cell::RefCell, collections::HashMap};
 
-use cosmic::iced::advanced::widget::{Id, Operation, Tree};
+use cosmic::iced::advanced::widget::{Id, Operation, Tree, operation};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
 use cosmic::{Element, Renderer, Theme};
@@ -84,6 +84,7 @@ pub fn listbox<'a, Message: 'a>(
             label: Some(label.into()),
             held: None,
         },
+        passed: false,
     })
 }
 
@@ -107,6 +108,7 @@ pub fn held_listbox<'a, Message: 'a>(
             label: Some(label.into()),
             held: Some(active),
         },
+        passed: false,
     })
 }
 
@@ -124,6 +126,7 @@ pub fn menu<'a, Message: 'a>(
             label: Some(label.into()),
             held: None,
         },
+        passed: false,
     })
 }
 
@@ -144,6 +147,7 @@ pub fn held_menu<'a, Message: 'a>(
             label: Some(label.into()),
             held: Some(active),
         },
+        passed: false,
     })
 }
 
@@ -158,6 +162,7 @@ pub fn menu_item<'a, Message: 'a>(
             selected: None,
             place: None,
         },
+        passed: false,
     })
 }
 
@@ -175,6 +180,7 @@ pub fn option<'a, Message: 'a>(
             selected: Some(selected),
             place: None,
         },
+        passed: false,
     })
 }
 
@@ -195,6 +201,28 @@ pub fn option_of<'a, Message: 'a>(
             selected: Some(selected),
             place: Some((index, count)),
         },
+        passed: false,
+    })
+}
+
+/// An [`option_of`] a list box whose options themselves take the keyboard's
+/// focus as its keys move among them. The list is then one stop for Tab, at
+/// the option those keys go on from, which is `stop`: Tab passes the others.
+pub fn walked_option_of<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+    stop: bool,
+    index: usize,
+    count: usize,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::Item {
+            role: Role::ListBoxOption,
+            selected: Some(selected),
+            place: Some((index, count)),
+        },
+        passed: !stop,
     })
 }
 
@@ -222,6 +250,81 @@ enum Kind<'a> {
 struct Semantics<'a, Message> {
     content: Element<'a, Message>,
     role: Kind<'a>,
+    /// Whether Tab passes over the controls inside.
+    passed: bool,
+}
+
+/// An operation on controls that Tab passes over, unless one of them holds
+/// the focus it would move on from.
+struct Passed<'a>(&'a mut dyn Operation);
+
+impl Operation for Passed<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        self.0
+            .traverse(&mut |operation| operate(&mut Passed(operation)));
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.0.container(id, bounds);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.0
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        self.0.focusable(id, bounds, &mut PassedControl(state));
+    }
+
+    fn text_input(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::TextInput,
+    ) {
+        self.0.text_input(id, bounds, state);
+    }
+
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.0.text(id, bounds, text);
+    }
+
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.0.custom(id, bounds, state);
+    }
+}
+
+struct PassedControl<'a>(&'a mut dyn operation::Focusable);
+
+impl operation::Focusable for PassedControl<'_> {
+    fn is_focused(&self) -> bool {
+        self.0.is_focused()
+    }
+
+    fn focus(&mut self) {
+        self.0.focus();
+    }
+
+    fn unfocus(&mut self) {
+        self.0.unfocus();
+    }
+
+    fn is_focus_stop(&self) -> bool {
+        false
+    }
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
@@ -259,9 +362,13 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        let content = self.content.as_widget_mut();
+        let tree = &mut tree.children[0];
+        if self.passed {
+            content.operate(tree, layout, renderer, &mut Passed(operation));
+        } else {
+            content.operate(tree, layout, renderer, operation);
+        }
     }
 
     fn update(
@@ -510,6 +617,89 @@ mod tests {
         assert_eq!(option.role(), Role::ListBoxOption);
         assert_eq!(option.position_in_set(), Some(40));
         assert_eq!(option.size_of_set(), Some(120));
+    }
+
+    /// The options that Tab passes stay controls the application can focus,
+    /// and one that holds the focus is where Tab goes on from.
+    #[test]
+    fn tab_stops_once_in_a_list_box_whose_options_take_the_focus() {
+        use operation::focusable::{focus, focus_next};
+        let ids = ["a", "b", "c"].map(|name| option_id(format!("listbox-test.walked-{name}")));
+        let after = option_id("listbox-test.walked-after");
+        let renderer = headless_renderer();
+        let options = ids.iter().enumerate().map(|(index, id)| {
+            walked_option_of(
+                widget::button::text("Result").id(id.clone()).on_press(()),
+                false,
+                index == 1,
+                index,
+                3,
+            )
+        });
+        let mut element: Element<'_, ()> = widget::column::with_children(
+            options
+                .chain([widget::button::text("After")
+                    .id(after.clone())
+                    .on_press(())
+                    .into()])
+                .collect::<Vec<_>>(),
+        )
+        .into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        );
+        let mut operate = |operation: &mut dyn Operation| {
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, operation);
+        };
+        let focused = |operate: &mut dyn FnMut(&mut dyn Operation)| -> Vec<Id> {
+            let mut found = Focused::default();
+            operate(&mut found);
+            found.0
+        };
+        let tab = |operate: &mut dyn FnMut(&mut dyn Operation)| {
+            let mut next: Box<dyn Operation> = Box::new(focus_next::<()>());
+            loop {
+                operate(next.as_mut());
+                match next.finish() {
+                    operation::Outcome::Chain(chained) => next = chained,
+                    _ => break,
+                }
+            }
+        };
+        tab(&mut operate);
+        assert_eq!(focused(&mut operate), [ids[1].clone()]);
+        tab(&mut operate);
+        assert_eq!(focused(&mut operate), [after.clone()]);
+        operate(&mut focus::<()>(ids[0].clone()));
+        assert_eq!(focused(&mut operate), [ids[0].clone()]);
+        tab(&mut operate);
+        assert_eq!(focused(&mut operate), [ids[1].clone()]);
+    }
+
+    /// The controls that hold the focus.
+    #[derive(Default)]
+    struct Focused(Vec<Id>);
+
+    impl Operation for Focused {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0.extend(id.cloned());
+            }
+        }
     }
 
     /// A held list box is a modal naming its highlighted option, so the

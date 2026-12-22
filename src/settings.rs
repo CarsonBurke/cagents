@@ -448,6 +448,10 @@ const fn default_candidates_enabled() -> bool {
     true
 }
 
+const fn default_candidates_pull_request_filter() -> PullRequestFilter {
+    PullRequestFilter::With
+}
+
 const fn default_shortcut_defaults_revision() -> u32 {
     SHORTCUT_DEFAULTS_REVISION
 }
@@ -625,7 +629,7 @@ pub enum WorktreeSort {
 
 /// Which work the Worktrees and Candidates views list by its pull request:
 /// all of it, only what already has one, or only what has none yet, the
-/// work still to triage. Both views share the choice, and it outlives the
+/// work still to triage. Each view keeps its own choice, which outlives the
 /// window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1195,10 +1199,14 @@ pub struct AppSettings {
     /// daemon reads it from this file too; see `crate::work::stale_after_days`.
     #[serde(default = "default_work_stale_after_days")]
     pub work_stale_after_days: u16,
-    /// Whether the Worktrees and Candidates views list work by whether it
-    /// has a pull request.
+    /// Which work the Worktrees view lists by its pull request.
     #[serde(default)]
     pub work_pull_request_filter: PullRequestFilter,
+    /// Which work the Candidates view lists by its pull request. It starts
+    /// with what has one, drafts too: most branches without one are leftovers
+    /// that say nothing about themselves.
+    #[serde(default = "default_candidates_pull_request_filter")]
+    pub candidates_pull_request_filter: PullRequestFilter,
     /// Whether the window offers candidates, the work agents file for review
     /// with `cagents candidates create`: the Work pane's Candidates view, the
     /// header's button, the links to them and their shortcut. While off, the
@@ -1427,6 +1435,7 @@ impl Default for AppSettings {
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
             work_pull_request_filter: PullRequestFilter::Any,
+            candidates_pull_request_filter: default_candidates_pull_request_filter(),
             candidates_enabled: default_candidates_enabled(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,

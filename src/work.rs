@@ -13,8 +13,9 @@ pub use cagents_repository::work::{
     ConversationWorktree, DAY_MS, DEFAULT_STALE_AFTER_DAYS, DiffStat, Dirty, Forge, Head,
     HeadComparison, IssueState, ItemKey, Keep, LinearTicket, MAX_STALE_AFTER_DAYS, Project,
     PullRequest, PullRequestState, Read, Relation, Removal, RemovalPlan, Removed, Request, Review,
-    SavedSnapshot, Scope, TicketSource, TranscriptCoverage, Worktree, branch_display,
-    branch_identity, branch_name, last_activity, ticket_from_branch,
+    SavedSnapshot, Scope, Size, TicketSource, TranscriptCoverage, WorkSession, Worktree,
+    branch_display, branch_identity, branch_name, first_sentence, last_activity,
+    ticket_from_branch,
 };
 
 pub type Board = cagents_repository::work::Board<Session>;
@@ -56,6 +57,14 @@ pub struct Session {
 impl cagents_repository::work::WorkSession for Session {
     fn is_live(&self) -> bool {
         self.state == ActivityState::Working || self.state.waits_on_user()
+    }
+
+    fn is_agent(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.provider.and(self.title.as_deref())
     }
 }
 
@@ -134,6 +143,9 @@ mod tests {
             derived: Column::InProgress,
             pinned: false,
             head_comparison: None,
+            subject: None,
+            summary: None,
+            size: None,
         }
     }
 
@@ -157,6 +169,9 @@ mod tests {
             review: None,
             updated_at: "2026-10-21T00:00:00Z".into(),
             read: None,
+            size: None,
+            created_at: None,
+            mergeable: None,
         }
     }
 
@@ -308,6 +323,190 @@ mod tests {
         // Zero is treated as one day rather than making every card stale.
         card.last_activity = activity(12 * HOUR, ActivitySource::Commit);
         assert_eq!(derive_column(&card, NOW, 0), Column::InReview);
+    }
+
+    #[test]
+    fn a_change_to_its_pull_request_keeps_old_work_from_going_stale() {
+        let mut card = item();
+        card.last_activity = activity(30 * 24 * HOUR, ActivitySource::Commit);
+        card.pull_request = Some(PullRequest {
+            // Two days before `NOW`.
+            updated_at: "2027-01-13T08:00:00Z".into(),
+            ..pull_request(PullRequestState::Open, false)
+        });
+        assert_eq!(card.touched_at_unix_ms(), Some(NOW - 48 * HOUR));
+        assert_eq!(derive_column(&card, NOW, 7), Column::InReview);
+        assert_eq!(
+            column_changes_at(&card, NOW, 7),
+            Some(NOW + 5 * 24 * HOUR + 1)
+        );
+        // It is still not a change made here, however recent.
+        assert_eq!(derive_column(&card, NOW - 47 * HOUR, 7), Column::InReview);
+
+        // A date GitHub did not send leaves what happened here to say.
+        card.pull_request.as_mut().unwrap().updated_at = String::new();
+        assert_eq!(card.touched_at_unix_ms(), Some(NOW - 30 * 24 * HOUR));
+        assert_eq!(derive_column(&card, NOW, 7), Column::Stale);
+    }
+
+    #[test]
+    fn work_goes_by_the_best_words_anyone_has_for_it() {
+        let mut card = item();
+        card.key = ItemKey::Branch("fix/redirect".into());
+        assert_eq!(card.words(), None);
+        assert_eq!(card.title(), "fix/redirect");
+        let titled = |provider, title: &str| Session {
+            provider,
+            title: Some(title.into()),
+            ..session(ActivityState::Idle)
+        };
+        // A shell's title is where it is, not what the work is.
+        card.sessions = vec![titled(None, "~/repo")];
+        assert_eq!(card.words(), None);
+        card.sessions
+            .push(titled(Some(crate::agent::Provider::Claude), "Redirects"));
+        assert_eq!(card.title(), "Redirects");
+        card.subject = Some("fix: keep the query on a redirect".into());
+        assert_eq!(card.title(), "fix: keep the query on a redirect");
+        card.pull_request = Some(PullRequest {
+            title: "Redirects keep their query".into(),
+            ..pull_request(PullRequestState::Merged, false)
+        });
+        assert_eq!(card.title(), "Redirects keep their query");
+    }
+
+    #[test]
+    fn an_open_pull_request_counts_its_own_changes() {
+        let size = |additions| {
+            Some(Size {
+                additions,
+                ..Size::default()
+            })
+        };
+        let mut card = item();
+        card.size = size(3);
+        assert_eq!(card.size(), size(3));
+        card.pull_request = Some(pull_request(PullRequestState::Open, false));
+        assert_eq!(card.size(), size(3), "GitHub has not said");
+        card.pull_request.as_mut().unwrap().size = size(5);
+        assert_eq!(card.size(), size(5));
+        // Commits made after it merged are not in it.
+        card.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+        assert_eq!(card.size(), size(3));
+    }
+
+    #[test]
+    fn candidates_are_open_pull_requests_and_work_nothing_else_has() {
+        let project = Project {
+            repository: "/repo/.git".into(),
+            name: "repo".into(),
+            root: Some("/repo".into()),
+            base: Some("origin/main".into()),
+            scanned_at_unix_ms: None,
+            scan_error: None,
+            forge: Forge::NotGitHub,
+        };
+        let ahead = |ahead| {
+            Some(Comparison {
+                base: "origin/main".into(),
+                ahead,
+                behind: 3,
+            })
+        };
+        let changed = |paths| {
+            Some(Dirty {
+                paths,
+                ..Dirty::default()
+            })
+        };
+        let listed = |item: &Item| item.is_candidate(&project);
+
+        // Commits or uncommitted changes of its own make a branch one.
+        let mut branch = item();
+        assert!(!listed(&branch));
+        (branch.comparison, branch.dirty) = (ahead(0), changed(0));
+        branch.sessions = vec![session(ActivityState::Working)];
+        assert!(!listed(&branch), "an agent that has made nothing yet");
+        branch.comparison = ahead(1);
+        assert!(listed(&branch));
+        (branch.comparison, branch.dirty) = (ahead(0), changed(2));
+        assert!(listed(&branch));
+
+        // An open pull request always is, with or without a branch here.
+        for draft in [false, true] {
+            let mut open = item();
+            open.pull_request = Some(PullRequest {
+                contains_local_head: !draft,
+                ..pull_request(PullRequestState::Open, draft)
+            });
+            assert!(listed(&open));
+        }
+        // One that ended ends the work with it, down to files left behind,
+        // until there are commits it never had.
+        for state in [PullRequestState::Merged, PullRequestState::Closed] {
+            let mut ended = item();
+            (ended.comparison, ended.dirty) = (ahead(4), changed(1));
+            ended.pull_request = Some(pull_request(state, false));
+            assert!(!listed(&ended));
+            ended.pull_request.as_mut().unwrap().contains_local_head = false;
+            assert!(listed(&ended));
+        }
+
+        // What work lands on is not work, in whichever checkout.
+        for primary in [true, false] {
+            let mut checkout = item();
+            checkout.branch = Some("main".into());
+            checkout.worktree = Some(Worktree {
+                path: "/repo".into(),
+                primary,
+                locked: false,
+                created_at_unix_ms: None,
+            });
+            (checkout.comparison, checkout.dirty) = (ahead(2), changed(5));
+            assert!(!listed(&checkout));
+            checkout.branch = Some("fix/main".into());
+            assert!(listed(&checkout));
+
+            // With no default branch known, the primary checkout stands for
+            // it, and only uncommitted changes can be told.
+            let unknown = Project {
+                base: None,
+                ..project.clone()
+            };
+            checkout.comparison = None;
+            assert_eq!(checkout.is_candidate(&unknown), !primary);
+        }
+
+        // A detached head is nobody's until an agent is in it.
+        let mut detached = item();
+        detached.branch = None;
+        (detached.comparison, detached.dirty) = (ahead(2), changed(0));
+        assert!(!listed(&detached));
+        detached.sessions = vec![Session {
+            provider: None,
+            ..session(ActivityState::Idle)
+        }];
+        assert!(!listed(&detached), "a shell is not an agent");
+        detached.sessions = vec![session(ActivityState::Idle)];
+        assert!(listed(&detached));
+    }
+
+    #[test]
+    fn a_default_branch_is_known_by_its_own_name_and_its_remotes() {
+        let project = |base: Option<&str>| Project {
+            repository: "/repo/.git".into(),
+            name: "repo".into(),
+            root: None,
+            base: base.map(str::to_owned),
+            scanned_at_unix_ms: None,
+            scan_error: None,
+            forge: Forge::Pending,
+        };
+        assert!(project(Some("origin/main")).is_default_branch("main"));
+        assert!(project(Some("main")).is_default_branch("main"));
+        assert!(project(Some("origin/release/next")).is_default_branch("release/next"));
+        assert!(!project(Some("origin/release/next")).is_default_branch("next"));
+        assert!(!project(None).is_default_branch("main"));
     }
 
     #[test]

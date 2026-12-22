@@ -14,7 +14,7 @@ use super::{
     SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_COPY_ERRORS, TERMINAL_HOOKS,
     TERMINAL_LINEAGE_PROTOCOL, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS,
     UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
-    WORKTREE_HEAD_COMPARISON,
+    WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -182,6 +182,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
     ),
     ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
     (
+        "cagents::work::PullRequest",
+        &["size", "created_at", "mergeable"],
+        WORK_DESCRIPTIONS,
+    ),
+    (
         "cagents::work::ConversationWorktree",
         &["head_comparison"],
         WORKTREE_HEAD_COMPARISON,
@@ -190,6 +195,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::work::Item",
         &["head_comparison"],
         WORKTREE_HEAD_COMPARISON,
+    ),
+    (
+        "cagents::work::Item",
+        &["subject", "summary", "size"],
+        WORK_DESCRIPTIONS,
     ),
     (
         "cagents::work::ConversationPullRequests",

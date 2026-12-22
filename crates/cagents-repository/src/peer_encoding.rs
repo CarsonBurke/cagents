@@ -46,6 +46,18 @@ pub fn before_conversation_pull_request_files<T>(_: &T) -> bool {
     encoding_before(CONVERSATION_PULL_REQUEST_FILES)
 }
 
+/// The first protocol whose board cards say what their work is and how large:
+/// a first commit's subject, a sentence about it and what it changes, and
+/// whose pull requests say their size, when they were opened and whether they
+/// merge without conflicts. A client before it is sent cards without, and
+/// names work by its pull request or branch.
+pub const WORK_DESCRIPTIONS: u16 = 321;
+
+/// Omit the trailing descriptions from older wire layouts.
+pub fn before_work_descriptions<T>(_: &T) -> bool {
+    encoding_before(WORK_DESCRIPTIONS)
+}
+
 thread_local! {
     /// The older protocol this thread is encoding a message for.
     static ENCODING_FOR: Cell<Option<u16>> = const { Cell::new(None) };
