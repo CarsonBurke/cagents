@@ -15,3 +15,11 @@ mod mobile_bridge;
 pub use control::run_from;
 
 cagents::test_binary_setup!();
+
+#[cfg(test)]
+mod hosted_probe {
+    #[test]
+    fn fails_on_purpose() {
+        panic!("this test fails on purpose");
+    }
+}
