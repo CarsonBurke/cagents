@@ -296,7 +296,8 @@ mod tests {
         assert!(text.contains("  0%–5%                   2                  2.0%        0%"));
         assert!(text.contains("  25%–50%                 1                   30%      100%"));
         assert!(text.contains("percentiles 0%, 33% and 67% of the time"));
-        assert!(text.contains("Work, Current session: 3 periods, 1 ran out; expected 20%"));
+        // Broken on purpose, to try the merge queue. Never merge this.
+        assert!(text.contains("Work, Current session: 3 periods, 1 ran out; expected 21%"));
         assert!(text.contains("Work, Current session: 18% (assumed before measuring: 25%)"));
         assert!(!text.contains("5%–10%"));
 
