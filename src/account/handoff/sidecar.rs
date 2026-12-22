@@ -465,7 +465,7 @@ mod tests {
             } else {
                 &file
             };
-            fs::set_permissions(refused, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(refused, fs::Permissions::from_mode(0o0)).unwrap();
         }
         accounts.stage().publish().unwrap();
         fs::set_permissions(
