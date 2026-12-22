@@ -6,6 +6,7 @@
 //! it. The shared library re-exports each module under its old path.
 
 pub mod companion;
+pub mod credentials;
 #[doc(hidden)]
 pub mod descriptor;
 pub mod descriptor_frame;

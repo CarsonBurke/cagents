@@ -216,7 +216,7 @@ pub fn answer_repository(
     if !cagents::device::is_remote() {
         return run(
             request,
-            &RepositoryService::system("git"),
+            &RepositoryService::system("git").waits_for_hooks(),
             None,
             cancellation,
         )
