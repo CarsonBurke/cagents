@@ -393,7 +393,10 @@ until you allow it, whether or not agents may use the device:
 cagents device allow-prompts build-host
 ```
 
-Linking the device again turns it off, as it does agents. Once on, the oldest
+The switch is this computer's: it says whose prompts the automations here
+decide. A device takes answers from any computer linked to it, as it does
+agents' work, so unlink one you no longer trust with that. Linking the device
+again turns the switch off, as it does agents. Once on, the oldest
 such automation decides the device's prompts beside this computer's own, in the
 same runs, and each run is told which computer a prompt is from. The device's
 own automations come first: only prompts none of them covers are offered.
