@@ -1236,7 +1236,7 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                 say(f"dry run: {detail}; would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
                 # Whether that exact head could land now is what naming it asks.
-                if verdict == "wait" and expect_head is not None:
+                if verdict in ("wait", "held") and expect_head is not None:
                     return TIMED_OUT
                 return DRY_RUN_STATUS.get(verdict, 0)
             verdict, detail = wait_for_ci(root, repository, number, target, since, deadline, superseded)

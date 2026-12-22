@@ -414,6 +414,7 @@ def train(root, names, chosen, evidence, merge_only):
 
 QUEUE_COMMANDS = {"add", "run", "list", "drop"}
 PASSED, BROKE, REFUSED, WARNS, UNKNOWN = "passed", "failed", "does not compile", "has warnings", "no result"
+UNRUN = "not run"
 # What GitHub, Git or the network can fail with, and what a later try may not.
 PASSING_ERRORS = (Stop, OSError, ValueError, KeyError, subprocess.SubprocessError)
 
@@ -528,8 +529,8 @@ def fetch_change(root, directory, number=None):
 
 def ci_results(root, head, lanes):
     """What GitHub CI says of each of LANES at HEAD: PASSED, BROKE, UNKNOWN if
-    it ended without judging the lane, None while it hasn't said. One that CI
-    doesn't run, or had no reason to run when the head was pushed, is left out."""
+    it ended without judging the lane, UNRUN if it had no reason to run it when
+    the head was pushed, or no check for it yet, None while it hasn't said."""
     repository = f"repos/{land.origin_repository(root)}"
     path = f"{repository}/commits/{head}/check-runs?per_page=100"
     found = land.api(path)
@@ -549,14 +550,14 @@ def ci_results(root, head, lanes):
             elif all(steps.get(step) == "success" for step in CI_STEPS):
                 results[lane] = PASSED
             else:
-                del results[lane]
+                results[lane] = UNRUN
     if UNKNOWN in results.values() or any(f"Rust {lane}" not in checks for lane in lanes):
         # A run that waits for a runner, or for the one it supersedes, lists no
         # check yet, and a head just pushed no run. It couldn't land before
         # its CI ends anyway.
         runs = land.api(f"{repository}/actions/runs?head_sha={head}&event=pull_request&per_page=100")["workflow_runs"]
         if runs and all(run["conclusion"] for run in runs):
-            results = {lane: result for lane, result in results.items() if f"Rust {lane}" in checks}
+            results = {lane: result if f"Rust {lane}" in checks else UNRUN for lane, result in results.items()}
         else:
             results = {lane: None if result == UNKNOWN else result for lane, result in results.items()}
     return results
@@ -638,7 +639,7 @@ def land_one(root, directory, number, head):
     ask = (change.lanes & CI_LANES) - set(passes(look(directory), entry))
     results = ci_results(root, head, ask) if ask else {}
     ended = {result: ", ".join(f"Rust {lane}" for lane in sorted(results) if results[lane] == result)
-             for result in (BROKE, UNKNOWN)}
+             for result in (BROKE, UNKNOWN, UNRUN)}
     with recorded(directory) as state:
         entry = queued(state, number, head)
         if entry is None:
@@ -653,6 +654,11 @@ def land_one(root, directory, number, head):
         if ended[UNKNOWN]:
             leave(state, number, head, LEFT_QUEUE, f"CI's check {ended[UNKNOWN]} ended without judging it; run it "
                   "again there, then add this with --retry")
+            return False
+        if ended[UNRUN]:
+            # land-pr takes a lane that CI covers from nowhere else.
+            leave(state, number, head, LEFT_QUEUE, f"CI has not run {ended[UNRUN]}, which it needs; close and reopen "
+                  "the pull request to start it at the same head, then add this with --retry")
             return False
         if waits_for_union(state, entry):
             return False
@@ -759,11 +765,17 @@ def assemble(root, directory, unreadable=()):
     # something further.
     state = look(directory)
     entries = {id(change): queued(state, change.entry["number"], change.head) for change in changes}
+    fetched = {change.entry["number"] for change in changes if entries[id(change)]}
     union, riding, tried, needed = base, [], [], set()
+
+    def missing(change):
+        """What it would land with but can't be merged here, as GitHub didn't
+        say what it is now. No lane it passes without that would be of both."""
+        return [f"#{one['number']}" for one in together(state, entries[id(change)]) if one["number"] not in fetched]
 
     def board(change):
         nonlocal union
-        if change not in tried:
+        if change not in tried and not missing(change):
             tried.append(change)
             merged, on, _ = merge(root, union, [change])
             if on:
@@ -775,6 +787,10 @@ def assemble(root, directory, unreadable=()):
     for change in changes:
         entry = entries[id(change)]
         if not entry or not lacks(state, entry, change.lanes):
+            continue
+        if absent := missing(change):
+            say(f"{change.name} waits for the next union, because {' and '.join(absent)}, which it lands with, "
+                "could not be read")
             continue
         if not board(change):
             say(f"{change.name} waits for the next union, because it conflicts with another change")
@@ -1037,10 +1053,12 @@ def test_union(root, directory):
             if result == PASSED:
                 tested = [[change["number"], change["head"]] for change in union["changes"] if lane in change["lanes"]]
                 for change in riding(state):
-                    # One it has already rests on fewer changes, or as many.
-                    if lane in change["lanes"] and lane not in passes(state, queued(state, change["number"])):
-                        queued(state, change["number"])["passed"][lane] = {"on": union["sha"], "with": [
-                            other for other in tested if other[0] != change["number"]]}
+                    entry = queued(state, change["number"])
+                    beside = [other for other in tested if other[0] != change["number"]]
+                    # One it has already counts for more if it rests on nothing else.
+                    kept = passes(state, entry).get(lane)
+                    if lane in change["lanes"] and (kept is None or any(other not in beside for other in kept)):
+                        entry["passed"][lane] = {"on": union["sha"], "with": beside}
 
     # Passing with a change that has left meanwhile would count for nobody.
     pending = [lane for lane, result in union["lanes"].items()
@@ -1068,7 +1086,8 @@ def test_union(root, directory):
             # again unasked could go on for ever.
             with recorded(directory) as state:
                 for change in riding(state):
-                    if lane in change["lanes"]:
+                    # One that has passed the lane before only rode along.
+                    if lane in lacks(state, queued(state, change["number"])):
                         leave(state, change["number"], change["head"], LEFT_QUEUE,
                               f"{unknown}; add it with --retry to run that lane once more")
             continue
@@ -1154,20 +1173,24 @@ def follow(root, directory, number, head):
         entry = queued(state, number, head)
         now = [entry["passed"], ready(state, entry)]
         if now != tried or time.monotonic() >= again:
-            tried = now
+            tried, looked = now, number
             try:
                 waits = land_one(root, directory, number, head)
                 # What it lands with may have nobody of its own to look at it.
                 state = look(directory)
                 for one in together(state, entry) if (entry := queued(state, number, head)) else ():
                     if one is not entry and (one["lanes"] is None or one["ci"]):
+                        looked = one["number"]
                         waits = land_one(root, directory, one["number"], one["head"]) or waits
                 failed = 0
             except PASSING_ERRORS as error:
                 failed += 1
+                what = f"could not see whether #{looked} can land" + (
+                    f", which #{number} lands with" if looked != number else "")
                 if failed == ATTEMPTS:
+                    say(f"{what}: {error}")
                     raise
-                say(f"could not see whether #{number} can land, so it tries again in {LAND_RETRY} s: {error}")
+                say(f"{what}, so it tries again in {LAND_RETRY} s: {error}")
                 waits = True
             again = time.monotonic() + LAND_RETRY if waits else float("inf")
             continue

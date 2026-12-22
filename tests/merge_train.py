@@ -377,6 +377,7 @@ class Queue(Fixture):
 
     def setUp(self):
         super().setUp()
+        self.output = ""
         (self.root / "bin/mise").write_text(JUDGING_MISE)
         scripts = self.root / "scripts"
         scripts.mkdir()
@@ -625,9 +626,11 @@ class Queue(Fixture):
                 self.checks[self.head(number)] = {"Rust cli": end} if end else {"Contracts": "pass"}
                 (self.root / "commands").unlink(missing_ok=True)
                 status = self.add(number)
-                self.assertEqual(self.commands(), ["test:cli"] if end in ("skip", None) else [])
-                if end in ("pass", "skip", None):
+                self.assertEqual(self.commands(), [])
+                if end == "pass":
                     self.assertEqual(status, 0, self.output)
+                elif end in ("skip", None):
+                    self.assertLeft(number, train.LEFT_QUEUE, "CI has not run Rust cli, which it needs")
                 elif end in ("test", "build"):
                     self.assertLeft(number, train.FAILED, "CI's check Rust cli failed")
                 else:
@@ -782,6 +785,32 @@ class Queue(Fixture):
         union = train.look(self.directory)["union"]
         self.assertEqual(([change["number"] for change in union["changes"]], union["lanes"]), ([3, 2], {"ui": None}))
 
+    def test_nothing_rides_without_what_it_lands_with_and_cannot_be_read(self):
+        self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
+        self.pull(4, "src/a_four.rs", "four\n", also="src/four.rs")
+        self.queue(1, 3, 4)
+        self.passed(3, "host", 4)
+        self.passed(4, "host", 3)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            train.assemble(self.repo, self.directory, unreadable=(4,))
+        self.assertIn("#3 waits for the next union, because #4, which it lands with, could not be read", out.getvalue())
+        union = train.look(self.directory)["union"]
+        self.assertEqual([change["number"] for change in union["changes"]], [1])
+        train.assemble(self.repo, self.directory)
+        union = train.look(self.directory)["union"]
+        self.assertEqual([change["number"] for change in union["changes"]], [1, 3, 4])
+
+    def test_one_that_rides_along_waits_for_all_it_lands_with_too(self):
+        # #2 lands with #3 and #4, and #3 with neither.
+        self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
+        self.pull(4, "src/four.rs", "four\n")
+        self.queue(2, 3, 4)
+        self.passed(2, "host", 3, 4)
+        self.passed(3, "host")
+        train.assemble(self.repo, self.directory, unreadable=(4,))
+        union = train.look(self.directory)["union"]
+        self.assertEqual([change["number"] for change in union["changes"]], [3])
+
     def test_groups_that_conflict_take_turns(self):
         # Each group's finished change conflicts with what the other still has to test.
         self.pull(3, "src/one.rs", "three\n")
@@ -824,6 +853,48 @@ class Queue(Fixture):
         state = train.look(self.directory)
         self.assertEqual(train.passes(state, train.queued(state, 3)), {"ui": [], "host": []})
         self.assertEqual(train.passes(state, train.queued(state, 1)), {"ui": [[3, self.head(3)]]})
+
+    def test_a_pass_that_rests_on_something_else_gives_way_to_a_new_one(self):
+        # Kept, it would tie #3 to #2, which its new pass has nothing to do with.
+        self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
+        self.queue(1, 3, 2)
+        self.passed(3, "ui", 2)
+        train.assemble(self.repo, self.directory)
+        train.test_union(self.repo, self.directory)
+        state = train.look(self.directory)
+        self.assertEqual(train.passes(state, train.queued(state, 3))["ui"], [[1, self.one]])
+
+    def test_a_crash_sends_away_only_who_still_needs_the_lane(self):
+        self.pull(3, "src/a_three.rs", "three\n", also="src/three.rs")
+        self.queue(1, 3)
+        self.passed(3, "ui")
+        with contextlib.redirect_stdout(io.StringIO()):
+            for number in (1, 3):  # As a train does first; it says which lanes each reaches.
+                train.land_one(self.repo, self.directory, number, self.head(number))
+            train.assemble(self.repo, self.directory)
+            (self.root / "crash").touch()
+            for _ in range(2):
+                train.test_union(self.repo, self.directory)
+        self.assertLeft(1, train.LEFT_QUEUE, "ui ended without a result")
+        self.assertIsNotNone(train.queued(train.look(self.directory), 3))
+
+    def test_a_follower_names_what_could_not_be_read(self):
+        self.pull(3, "src/three.rs", "three\n")
+        self.queue(2, 3)
+        self.passed(2, "host", 3)
+        self.passed(3, "host", 2)
+        real = train.fetch_change
+
+        def fetch_change(root, directory, number=None):
+            if number == 3:
+                raise train.Stop(1, "HTTP 502")
+            return real(root, directory, number)
+
+        self.patch(train, "fetch_change", fetch_change)
+        self.patch(train, "ATTEMPTS", 2)
+        self.assertEqual(self.add(2), 1, self.output)
+        self.assertEqual(self.output.count("could not see whether #3 can land, which #2 lands with"), 2)
+        self.assertNotIn("could not see whether #2", self.output)
 
     def test_a_group_cut_off_while_landing_is_pointed_out(self):
         self.pull(3, "src/three.rs", "three\n")
