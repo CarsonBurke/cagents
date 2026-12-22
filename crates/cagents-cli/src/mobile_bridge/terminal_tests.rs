@@ -12,9 +12,9 @@ use cagents::{
     terminal::{
         CellSnapshot, CellStyle, CellText, RowSnapshot,
         ipc::{
-            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
-            ServerResponse, TerminalDescriptor, TerminalSnapshot, TerminalVisibility,
-            WireTerminalEvent, read_frame, write_frame,
+            ClientEnvelope, ClientRequest, FrameError, PROTOCOL_VERSION, ServerEnvelope,
+            ServerMessage, ServerResponse, TerminalDescriptor, TerminalSnapshot,
+            TerminalVisibility, WireTerminalEvent, read_frame, write_frame,
         },
     },
 };
@@ -137,6 +137,15 @@ impl FakeDaemon {
         request_id: Option<u64>,
         message: ServerMessage,
     ) {
+        self.try_send(request_id, message).unwrap();
+    }
+
+    /// [`Self::send`] to a client that may go at any time.
+    pub(in crate::mobile_bridge) fn try_send(
+        &mut self,
+        request_id: Option<u64>,
+        message: ServerMessage,
+    ) -> Result<(), FrameError> {
         write_frame(
             &mut self.stream,
             &ServerEnvelope {
@@ -146,7 +155,6 @@ impl FakeDaemon {
                 message,
             },
         )
-        .unwrap();
     }
 
     pub(in crate::mobile_bridge) fn reply(&mut self, request_id: u64, response: ServerResponse) {
