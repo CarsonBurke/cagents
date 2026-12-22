@@ -3482,10 +3482,14 @@ class Offload:
 
         if self.cancelled:
             return 128 + self.cancelled
-        if (held := self.held(base, top)) is not None:
-            status = self.build_held(held, base, top, workspace, cwd, metadata)
-            if status is not None:
-                return status
+        try:
+            held = self.held(base)
+            status = None if held is None else self.build_held(
+                held, base, top, workspace, cwd, metadata)
+        except Refusal as refusal:
+            return self.refuse(str(refusal))
+        if status is not None:
+            return status
         self.share_connection()
         try:
             status, slot = self.lease_slot(base, top)
@@ -3520,15 +3524,19 @@ class Offload:
         child.terminate()
         return child.wait()
 
-    def held(self, base, top):
-        """The slot an enclosing `--hold` holds for this checkout on this
-        build host, with its marker, lock and SSH control directory. A holder keeps its lock
-        while its lease lasts, so a lock anyone can take is a hold that has
-        ended, and the build leases a slot of its own."""
+    def held(self, base):
+        """The slot an enclosing `--hold` holds on this build host, with its
+        marker, lock and SSH control directory, or None outside a hold. It
+        serves every checkout of the repository, as each build sends the slot
+        its own sources by content. A holder keeps its lock while its lease
+        lasts, so a lock anyone can take is a hold that has ended, and the
+        build leases a slot of its own. Under a hold that lasts and cannot
+        serve this build, a slot of its own is refused: the held one would
+        stand idle while this waited, and enough such builds would hold every
+        slot, each waiting for one more."""
         try:
             held = json.loads(self.environment.get(HELD) or "null")
-            if not isinstance(held, dict) or (held.get("host"), held.get("base"), held.get("top")) \
-                    != (self.host, base, top):
+            if not isinstance(held, dict):
                 return None
             descriptor = os.open(held["lock"], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
         except (ValueError, KeyError, TypeError, OSError):
@@ -3536,18 +3544,31 @@ class Offload:
         try:
             if os.fstat(descriptor).st_uid != os.getuid():
                 return None
-            # The build host's own path to one of its slots: nothing else is
-            # a slot to build in.
-            slot = str(held["slot"])
-            if not (os.path.isabs(slot) and os.path.normpath(slot) == slot
-                    and re.fullmatch(r"slot-[0-9]+", os.path.basename(slot))):
-                return None
             fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return None
         except BlockingIOError:
-            return slot, held.get("marker"), held["lock"], held.get("control"), held.get("generation")
+            pass
         finally:
             os.close(descriptor)
+        instead = ("run this build outside that command, or run the command with "
+                   "`cargo-gate exec` without --hold, under which each build leases its own slot")
+        if held.get("host") != self.host:
+            raise Refusal(f"this runs inside a command that holds a build slot on {held.get('host')}, "
+                          f"and would wait for one on {self.host} too; {instead}")
+        if held.get("base") != base:
+            raise Refusal("this runs inside a command that holds a build slot for the repository "
+                          f"{os.path.basename(str(held.get('base')))}, and would wait for one for "
+                          f"{os.path.basename(base)} too; {instead}")
+        # The build host's own path to one of its slots: nothing else is a
+        # slot to build in.
+        slot = str(held.get("slot"))
+        if not (os.path.isabs(slot) and os.path.normpath(slot) == slot
+                and re.fullmatch(r"slot-[0-9]+", os.path.basename(slot))):
+            raise Refusal(f"this runs inside a command that holds a build slot, but {HELD} "
+                          f"does not name it; {instead}")
+        if held.get("generation") is None:
+            raise Refusal("this build hold predates lease fencing; finish it and start a new hold")
+        return slot, held.get("marker"), held["lock"], held.get("control"), held["generation"]
 
     def build_held(self, held, base, top, workspace, cwd, metadata):
         """Builds in the slot an enclosing `--hold` holds, or returns None
@@ -3563,12 +3584,10 @@ class Offload:
                 builds.fileno(), cancel_fd=self.cancel_reader,
                 deadline=None if deadline is None else deadline / 1e9,
             )
-            held = self.held(base, top)
+            held = self.held(base)
             if held is None:
                 return None
             slot, marker, _, control, generation = held
-            if generation is None:
-                return self.refuse("this build hold predates lease fencing; finish it and start a new hold")
             if marker and self.tests_there():
                 return self.refuse_marker(marker)
             self.control = control
@@ -4481,11 +4500,12 @@ class Hold(Offload):
             top, _, _, _, base = self.local(self.locate, admitting=True)
         except Refusal as refusal:
             return self.refuse(str(refusal))
-        held = self.held(base, top)
+        try:
+            held = self.held(base)
+        except Refusal as refusal:
+            return self.refuse(str(refusal))
         if held is not None:
-            # Already inside a hold of this checkout's: its slot serves.
-            if held[4] is None:
-                return self.refuse("this build hold predates lease fencing; finish it and start a new hold")
+            # Already inside a hold: its slot serves.
             return self.execute(dict(self.environment))
         if self.cancelled:
             return 128 + self.cancelled
