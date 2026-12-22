@@ -326,7 +326,7 @@ fn describe(item: &mut Item, local: &scan::Local, summary: Option<String>, sizes
     let own = item.head.as_ref().and_then(|head| local.own.of(&head.oid));
     item.subject = own.and_then(|own| own.subject.clone());
     item.summary = summary.or_else(|| own?.summary.clone());
-    item.size = own.and_then(|own| *sizes.get(&own.span)?);
+    item.size = own.and_then(|own| sizes.get(&own.span)?.size());
 }
 
 /// The pull request of `branch`, with the first sentence of its description.
@@ -444,7 +444,10 @@ fn short_ref(refname: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::own::{Commit, OwnCommits};
+    use super::super::{
+        own::{Commit, OwnCommits},
+        sizes::Measured,
+    };
     use super::*;
     use crate::work::{Checks, Review, Size};
     use crate::{github::GitHubRepoKey, work::Comparison};
@@ -730,12 +733,12 @@ mod tests {
                 ..Size::default()
             };
             let span = span(&fixture, head);
-            fixture.sizes.insert(span, Some(size));
+            fixture.sizes.insert(span, Measured::Size(size));
         }
         assert_eq!(said(&fixture, "unsent").2, Some(12));
         // One Git could not measure goes without.
         let span = span(&fixture, "landed-oid");
-        fixture.sizes.insert(span, None);
+        fixture.sizes.insert(span, Measured::Impossible);
         assert_eq!(said(&fixture, "landed").2, None);
 
         // A pull request speaks for its branch, and what it leaves out its

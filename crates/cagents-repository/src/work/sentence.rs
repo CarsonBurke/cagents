@@ -104,8 +104,11 @@ struct Block {
 
 impl Block {
     fn push(&mut self, text: &str) {
-        self.text
-            .extend(text.chars().filter(|character| !character.is_control()));
+        self.text.extend(
+            text.chars()
+                .map(|character| if character == '\t' { ' ' } else { character })
+                .filter(|character| !character.is_control()),
+        );
     }
 
     fn strong_starts(&mut self) {
@@ -202,7 +205,10 @@ fn abbreviated(before: &str) -> bool {
         .next()
         .unwrap_or_default()
         .trim_start_matches(['(', '[', '"', '\'']);
-    let initials = word.contains('.') && word.split('.').all(|letter| letter.chars().count() == 1);
+    let initials = word.contains('.')
+        && word
+            .split('.')
+            .all(|letter| letter.chars().count() == 1 && letter.contains(char::is_alphabetic));
     initials
         || ["vs", "cf", "approx", "incl"]
             .iter()
@@ -222,7 +228,8 @@ fn says_something(sentence: &str) -> bool {
 }
 
 /// Whether `text` only links the change to an issue or another change, such
-/// as "Fixes #12", "Part of owner/repo#3." or "Step 1 of #8 (follow-up to #7)".
+/// as "Fixes #12", "Part of owner/repo#3.", "Closes ABC-12" or "Step 1 of #8
+/// (follow-up to #7)". One that reverts another change says so.
 fn only_links(text: &str) -> bool {
     /// Words that relate one change to another and say nothing of either.
     const RELATIONS: &[&str] = &[
@@ -277,6 +284,7 @@ fn only_links(text: &str) -> bool {
         "with",
     ];
     let mut linked = false;
+    let mut ticketed = false;
     let mut others = 0;
     for word in text.split_whitespace() {
         let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
@@ -287,13 +295,32 @@ fn only_links(text: &str) -> bool {
                 .is_some_and(|(_, number)| number.starts_with(|c: char| c.is_ascii_digit()));
         if reference {
             linked = true;
+        } else if ticket(word) {
+            ticketed = true;
+        } else if matches!(word.to_ascii_lowercase().as_str(), "revert" | "reverts") {
+            return false;
         } else if word.contains(char::is_alphabetic)
             && !RELATIONS.contains(&word.to_ascii_lowercase().as_str())
         {
             others += 1;
         }
     }
-    linked && others < 2
+    // "UTF-8" is written as a ticket is, so any word beside one counts.
+    (linked && others < 2) || (ticketed && others == 0)
+}
+
+/// Whether `word` is written as an issue tracker's identifier, such as
+/// "ABC-12".
+fn ticket(word: &str) -> bool {
+    word.split_once('-').is_some_and(|(team, number)| {
+        team.len() > 1
+            && team.starts_with(|c: char| c.is_ascii_uppercase())
+            && team
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !number.is_empty()
+            && number.chars().all(|c| c.is_ascii_digit())
+    })
 }
 
 /// `sentence` on one line, cut at a word when it is too long to keep.
@@ -347,6 +374,8 @@ mod tests {
                 "Compares A vs. B, e.g. their sizes (i.e. bytes).",
             ),
             ("It says \"done.\" Then it stops.", "It says \"done.\""),
+            ("Bumps the client to 1.2. Next.", "Bumps the client to 1.2."),
+            ("Keeps\ttabs apart.", "Keeps tabs apart."),
             (
                 "Bumps v0.2.19 to v0.3 everywhere",
                 "Bumps v0.2.19 to v0.3 everywhere",
@@ -393,6 +422,7 @@ mod tests {
             "Fixes #7 (follow-up to #5, part of #3).\n\nKeeps the form open.",
             "Step 1 of [#8](https://example.com/8).\n\nKeeps the form open.",
             "See https://example.com/issues/8\n\nKeeps the form open.",
+            "Fixes ABC-12.\n\nKeeps the form open.",
         ] {
             assert_eq!(said(markdown), "Keeps the form open.", "{markdown}");
         }
@@ -404,6 +434,9 @@ mod tests {
             said("Reverts #8, which lost drafts."),
             "Reverts #8, which lost drafts."
         );
+        for whole in ["Reverts #8.", "Fixes UTF-8 names."] {
+            assert_eq!(said(whole), whole);
+        }
     }
 
     #[test]

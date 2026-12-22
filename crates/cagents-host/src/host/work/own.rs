@@ -12,7 +12,8 @@ use std::{
 
 /// A branch further ahead than this is another line of development rather
 /// than a change someone can read: it keeps its name and is not measured.
-pub(super) const MOST_COMMITS: u32 = 1000;
+/// GitHub lists no more of a pull request's commits either.
+pub(super) const MOST_COMMITS: u32 = 250;
 
 /// One commit the default branch lacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +86,12 @@ impl OwnCommits {
         } else {
             log(&missing)
         };
-        let known = if read.is_ok() { kept } else { previous };
+        // Commits that could not be read again stay those beyond the base
+        // they were read for, which the next read compares with.
+        let (known, base) = match &read {
+            Ok(_) => (kept, base),
+            Err(_) => (previous, previous.map_or(base, |previous| &previous.base)),
+        };
         let mut commits = known.map(|known| known.commits.clone()).unwrap_or_default();
         let answered = match read {
             Ok(read) => {
@@ -116,7 +122,7 @@ impl OwnCommits {
             asked: heads
                 .into_iter()
                 .filter(|(head, _)| {
-                    answered || kept.is_some_and(|kept| kept.asked.contains_key(*head))
+                    answered || known.is_some_and(|known| known.asked.contains_key(*head))
                 })
                 .map(|(head, branch)| (head.to_owned(), branch))
                 .collect(),
@@ -382,10 +388,21 @@ mod tests {
         let (_, asked) = read(Some(&own), "main", &["a", "b"], &[("b", &["fork"])]);
         assert_eq!(asked, ["b"]);
 
-        // Nor could they once the default branch had moved.
-        let own = failed(Some(&own), "main2", &["a"]);
-        assert_eq!(subject(&own, "a").as_deref(), Some("A"));
-        let (_, asked) = read(Some(&own), "main2", &["a"], &[("a", &["fork"])]);
-        assert_eq!(asked, ["a"]);
+        // Nor could they once the default branch had moved, which took some of
+        // them in: those go with the read that says so.
+        let (own, _) = read(
+            Some(&own),
+            "main",
+            &["c"],
+            &[("c", &["a"]), ("a", &["fork"])],
+        );
+        let own = failed(Some(&own), "main2", &["c"]);
+        assert_eq!(own.base(), "main");
+        assert_eq!(subject(&own, "c").as_deref(), Some("A"));
+        let (own, asked) = read(Some(&own), "main2", &["c"], &[("c", &["a"])]);
+        assert_eq!(asked, ["c"]);
+        assert_eq!(own.base(), "main2");
+        assert_eq!(subject(&own, "c").as_deref(), Some("C"));
+        assert_eq!(forks(&own, "c"), ["a"]);
     }
 }
