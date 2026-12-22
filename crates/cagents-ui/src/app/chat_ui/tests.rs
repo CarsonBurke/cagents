@@ -628,6 +628,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
         path: "shots/result.png".into(),
         description: "Generated image".into(),
         reference: None,
+        steered: false,
     };
     let mut cached = CachedItem::new(&content, runtime.syntax_theme);
     let shown = iced::widget::image::Handle::from_rgba(1, 1, vec![9, 8, 7, 255]);
@@ -794,6 +795,7 @@ fn only_literal_image_paths_are_offered_for_copying() {
         path: path.into(),
         description: String::new(),
         reference,
+        steered: false,
     };
     let path = |runtime: &Runtime, content: ItemContent| {
         images::clipboard::copyable_path(runtime, &content)
@@ -855,6 +857,7 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
                 path: path.into(),
                 description: "Image".into(),
                 reference: None,
+                steered: false,
             },
         )
     };
@@ -921,6 +924,7 @@ fn image_refresh_invalidates_tail_token_collisions_and_accepts_equal_content_rep
                 path: format!("/{prefix}/{}.png", "same-tail".repeat(20)),
                 description: "Image".into(),
                 reference: None,
+                steered: false,
             },
         )
     };
@@ -1006,6 +1010,7 @@ fn preview_item(id: &str) -> Arc<chat::Item> {
             path: format!("/{id}.png"),
             description: id.into(),
             reference: None,
+            steered: false,
         },
     )
 }
@@ -1357,6 +1362,7 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
                     path: format!("/image-{index}.png"),
                     description: "Image".into(),
                     reference: None,
+                    steered: false,
                 },
                 started_at: None,
                 at: None,
@@ -1380,6 +1386,7 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
             path: "/child.png".into(),
             description: "Child".into(),
             reference: None,
+            steered: false,
         },
     );
     let mut cached = CachedItem::new(&child.content, runtime.syntax_theme);
@@ -14175,6 +14182,7 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
                     path: attachment.path.to_str().unwrap().into(),
                     description: attachment.label(),
                     reference: attachment.reference.clone(),
+                    steered: false,
                 },
             )
         };
@@ -39159,6 +39167,7 @@ fn an_attached_file_opens_with_the_system_application() {
             path: path.into(),
             description: "Q3 budget.xlsx".into(),
             reference: None,
+            steered: false,
         },
         started_at: None,
         at: None,

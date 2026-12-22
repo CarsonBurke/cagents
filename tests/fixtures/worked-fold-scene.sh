@@ -19,10 +19,34 @@
 #                      folded, and the second, whose helper is still working
 #   worked-find        Find on words under the first exchange's fold
 #   worked-find-closed the same, once Find is closed again
+#
+# With `reading` (tests/fixtures/worked-fold-scene.sh reading), in a viewport
+# too short for a whole exchange, such as 1200x600, the conversation is a long
+# one, READING_EXCHANGES (12 unless set) more exchanges like the first before
+# the one that starts the helper. It shoots, and prints where on screen the
+# line being read was before and after, how the reader's place holds:
+#
+#   worked-reading           scrolled into the work of the exchange with the
+#                            helper, which is still working
+#   worked-reading-finished  the same moment, once the helper has finished
+#   worked-reading-last      scrolled into the work of the newest exchange
+#   worked-reading-followed  the same moment, once a message sent from
+#                            elsewhere has followed that exchange and been
+#                            answered
+#   worked-reading-moved-on  back at the exchange with the helper after all
+#                            of it
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
+mode=${1:-}
+case $mode in
+    '' | reading) ;;
+    *)
+        printf 'worked-fold-scene: unknown mode %s\n' "$mode" >&2
+        exit 2
+        ;;
+esac
 
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
@@ -43,9 +67,12 @@ shot() {
     evidence shot "worked-$1"
 }
 
+# Waits up to SECONDS for a COUNTth record whose name starts with NAME.
 wait_recorded() {
+    local found
     for _ in $(seq "$2"); do
-        if rg -q "\"uuid\":\"$1" "$config/projects" 2>/dev/null; then return 0; fi
+        found=$(rg -o --no-filename "\"uuid\":\"$1" "$config/projects" 2>/dev/null | wc -l)
+        if [ "$found" -ge "${3:-1}" ]; then return 0; fi
         sleep 1
     done
     printf 'worked-fold-scene: %s never arrived\n' "$1" >&2
@@ -53,9 +80,12 @@ wait_recorded() {
 }
 
 # Replays TURN's frames for the next message, sent with WORDS (or, for the
-# first, the agent spawned with them), and waits for its answer.
+# first, the agent spawned with them), and waits for its answer. Any further
+# arguments go to frames.py.
+declare -A sent=()
 turn() {
-    /usr/bin/python3 "$here/worked-fold-scene/frames.py" "$1" "$config/fixture-frames.jsonl.next"
+    sent[$1]=$((${sent[$1]:-0} + 1))
+    /usr/bin/python3 "$here/worked-fold-scene/frames.py" "$1" "$config/fixture-frames.jsonl.next" "${@:3}"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
     if [ -z "${agent:-}" ]; then
         agent=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
@@ -64,7 +94,7 @@ turn() {
     else
         evidence cli agent send "$agent" "$2" >/dev/null
     fi
-    wait_recorded "worked-$1-answer-" 60
+    wait_recorded "worked-$1-answer-" 60 "${sent[$1]}"
     sleep 2
 }
 
@@ -91,11 +121,84 @@ channel=$(evidence cli --json channel spawn --repository "$fixture/home/project"
 agent=
 turn fix 'The timer test is flaky; fix it.'
 open_channel
+if [ "$mode" = reading ]; then
+    for _ in $(seq "${READING_EXCHANGES:-12}"); do turn fix 'It flaked again; look once more.'; done
+fi
 turn survey 'Check whether other suites have the same race.'
-turn changelog 'Thanks. Add it to the changelog.'
+if [ "$mode" = reading ]; then
+    turn changelog 'Thanks. Add it to the changelog.' --helper-finishes survey-done
+else
+    turn changelog 'Thanks. Add it to the changelog.'
+fi
 rm -f "$config/fixture-frames.jsonl"
+
+# The vertical place of the first line on screen reading WORDS, or nothing.
+place() {
+    evidence drive --json observe | /usr/bin/python3 -c '
+import json, sys
+words = sys.argv[1]
+runs = [run for run in json.load(sys.stdin)["runs"] if words in run["text"]]
+if runs:
+    print(round(min(run["y"] for run in runs)))' "$1"
+}
+
+# Scrolls back until the line reading WORDS is clear of the top edge.
+back_to() {
+    local at
+    for _ in $(seq 60); do
+        at=$(place "$1")
+        if [ -n "$at" ] && [ "$at" -gt 90 ]; then
+            sleep 1
+            return 0
+        fi
+        evidence drive scroll --at 540,300 v -- -1 >/dev/null
+        sleep 0.3
+    done
+    printf 'worked-fold-scene: never came back to "%s"\n' "$1" >&2
+    return 1
+}
+
+# Says where the line reading WORDS is, having been at FROM before WHAT.
+held() {
+    local at
+    at=$(place "$1")
+    printf 'worked-fold-scene: the line being read was at %s, and at %s %s\n' \
+        "$2" "${at:-nowhere on screen}" "$3"
+}
+
+if [ "$mode" = reading ]; then
+    # Into the exchange's narration, above its helper's row: the reader is in
+    # the middle of its work.
+    evidence drive scroll --at 540,300 v -- 60 >/dev/null
+    back_to 'Starting a helper'
+    shot reading
+    was=$(place 'Starting a helper')
+    touch "$config/fixture-release.survey-done"
+    sleep 3
+    shot reading-finished
+    held 'Starting a helper' "$was" 'once the helper finished'
+    # From the end, the reader sends one more message, then scrolls back.
+    evidence drive scroll --at 540,300 v -- 60 >/dev/null
+    sleep 1
+    turn thanks 'Thanks!'
+    rm -f "$config/fixture-frames.jsonl"
+    # They scroll back a little, into its work, and a message arrives that
+    # they didn't send from here.
+    back_to "Checking the helper's report"
+    shot reading-last
+    was=$(place "Checking the helper's report")
+    turn release 'Put it in the release notes too.'
+    rm -f "$config/fixture-frames.jsonl"
+    shot reading-followed
+    held "Checking the helper's report" "$was" 'once a message followed it'
+    back_to 'Check whether other suites'
+    shot reading-moved-on
+    exit 0
+fi
+
 evidence drive scroll --at 400,400 v -- -60 >/dev/null
 sleep 1
+
 shot helper
 
 # Find words only the first exchange's folded narration holds, then close it

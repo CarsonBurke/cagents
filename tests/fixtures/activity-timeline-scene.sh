@@ -48,12 +48,16 @@
 #
 # With ACTIVITY_SCENE=steered it instead runs a shorter turn in the dark
 # theme, which the reader steers from the composer (Ctrl+Enter) right after
-# a word of narration, and shoots:
+# a word of narration, best in a viewport too short for the whole turn, such
+# as 1200x600, and shoots:
 #
 #   activity-dark-steered-live     the steered turn holding on a running
 #                                  command: the work before the steer, which
 #                                  the agent is still at, stays in view
 #   activity-dark-steered-finished the same turn answered, at its end
+#   activity-dark-steered-followed the same turn from its start, once two
+#                                  later messages have been answered and it
+#                                  has been out of view
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -81,9 +85,12 @@ shot() {
     evidence shot "activity-$label-$1"
 }
 
+# Waits up to SECONDS for a COUNTth record whose name starts with NAME.
 wait_recorded() {
+    local found
     for _ in $(seq "$2"); do
-        if rg -q "\"uuid\":\"$1" "$config/projects" 2>/dev/null; then return 0; fi
+        found=$(rg -o --no-filename "\"uuid\":\"$1" "$config/projects" 2>/dev/null | wc -l)
+        if [ "$found" -ge "${3:-1}" ]; then return 0; fi
         sleep 1
     done
     printf 'activity-timeline-scene: %s never arrived\n' "$1" >&2
@@ -253,7 +260,22 @@ if [ "$scene" = steered ]; then
     wait_recorded 'activity-steered-answer-' 120
     sleep 3
     shot steered-finished
-    rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold" "$config/fixture-release.activity-steer"
+    replies=0
+    for words in 'Open a pull request for it.' 'Did that push the last commit too?'; do
+        /usr/bin/python3 "$here/activity-timeline-scene/frames.py" --follow-up \
+            "$config/fixture-frames.jsonl.next" "$fixture/home/project"
+        mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+        evidence cli agent send "$agent" "$words" >/dev/null
+        replies=$((replies + 1))
+        wait_recorded 'activity-reply-answer-' 120 "$replies"
+        sleep 3
+        evidence drive scroll --at 400,300 v -- 60 >/dev/null
+        sleep 1
+    done
+    evidence drive scroll --at 400,300 v -- -60 >/dev/null
+    sleep 1
+    shot steered-followed
+    rm -f "$config/fixture-frames.jsonl" "$config"/fixture-release.activity-*
     exit 0
 fi
 
