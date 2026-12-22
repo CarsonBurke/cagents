@@ -554,6 +554,22 @@ fn late_child_reply_survives_committed_carry_and_final_save_failures_without_rec
     }
 }
 
+/// Admission reads only what the request is, never this capability.
+fn prepare_request(proof: &HostSessionProof) -> ClientRequest {
+    ClientRequest::PrepareUpgrade {
+        capability: crate::terminal_ipc::ShutdownCapability {
+            proof: proof.clone(),
+            token: String::new(),
+            inventory_generation: 0,
+            live_terminals: 0,
+            background_subagents: 0,
+            background_identity: String::new(),
+            expires_at_unix_ms: 0,
+        },
+        relaunch_agents: false,
+    }
+}
+
 #[test]
 fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_store_failure() {
     const NAME: &str =
@@ -642,7 +658,9 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
             }
         }
         let result = restore_upgrade(&successor);
-        assert_eq!(result.is_err(), fault != "none", "{fault}: {result:?}");
+        // Only a restore that cannot finish fails; one original whose commit is
+        // unknown is held by itself.
+        assert_eq!(result.is_err(), fault == "store", "{fault}: {result:?}");
         let handles = {
             let state = successor.lock().unwrap();
             assert_eq!(
@@ -683,7 +701,6 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
                     .join("reply-received")
                     .exists()
             );
-            assert!(result.as_ref().unwrap_err().contains("original ownership"));
         }
         for (position, (source, _)) in sources.iter().enumerate() {
             if fault == "commit" && position == 1 {
@@ -695,7 +712,48 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
                 b"\x1b[1;1R"
             );
         }
-        if fault != "none" {
+        if fault == "commit" {
+            use super::super::recovery_admission::admit;
+            {
+                let state = successor.lock().unwrap();
+                assert_eq!(state.startup_recovery(), None);
+                assert_eq!(state.original_hold(sources[0].0.id), None);
+                assert!(state.original_hold(sources[1].0.id).is_some());
+            }
+            assert_eq!(
+                successor.startup_state(),
+                crate::terminal_ipc::StartupState::Ready
+            );
+            assert!(store.load().unwrap().is_none(), "the update is finished");
+            let input = |terminal_id| ClientRequest::Input {
+                terminal_id,
+                bytes: b"typed".to_vec(),
+            };
+            admit(&successor, &input(sources[0].0.id)).unwrap();
+            for request in [
+                input(sources[1].0.id),
+                ClientRequest::Spawn {
+                    session: sources[1].0.clone(),
+                    options: TerminalSpawnOptions::default(),
+                },
+                ClientRequest::Shutdown,
+                prepare_request(&proof),
+            ] {
+                let refusal = admit(&successor, &request).unwrap_err();
+                assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+                assert!(!refusal.retryable);
+                assert!(
+                    refusal.message.contains(&sources[1].0.id.to_string()),
+                    "{refusal:?}"
+                );
+            }
+            successor.lock().unwrap().request_shutdown();
+            assert!(!successor.lock().unwrap().is_shutting_down());
+            assert!(successor.lock().unwrap().graceful_shutdown().0.is_empty());
+            assert!(owners.iter().all(|owner| owner.root.is_current()));
+            assert_eq!(handles[1].retained_startup_bytes_for_test(), b"\x1b[6n");
+        }
+        if fault == "store" {
             assert_eq!(
                 successor
                     .lock()
@@ -738,21 +796,16 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
             assert!(!successor.lock().unwrap().is_shutting_down());
             assert!(successor.lock().unwrap().graceful_shutdown().0.is_empty());
             assert!(owners.iter().all(|owner| owner.root.is_current()));
-            if fault == "commit" {
-                assert_eq!(store.load().unwrap().unwrap().phase, Phase::Restoring);
-                assert_eq!(handles[1].retained_startup_bytes_for_test(), b"\x1b[6n");
-            } else {
-                assert!(
-                    store.load().is_err(),
-                    "real checkpoint path failure must be observable"
-                );
-                let preserved: crate::upgrade::handoff::Checkpoint = serde_json::from_slice(
-                    &fs::read(store.path.with_extension("before-failure.json")).unwrap(),
-                )
-                .unwrap();
-                assert_eq!(preserved.phase, Phase::Restoring);
-                assert_eq!(preserved.carried.len(), 2);
-            }
+            assert!(
+                store.load().is_err(),
+                "real checkpoint path failure must be observable"
+            );
+            let preserved: crate::upgrade::handoff::Checkpoint = serde_json::from_slice(
+                &fs::read(store.path.with_extension("before-failure.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(preserved.phase, Phase::Restoring);
+            assert_eq!(preserved.carried.len(), 2);
         }
         // Existing public checked Close, not ordinary Stop or a new recovery
         // wire operation, deliberately authorizes each original destruction.
@@ -801,6 +854,11 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
             );
         }
         assert!(!successor.lock().unwrap().recovery_owns_work());
+        if fault == "commit" {
+            // Its Close ends the hold: this daemon can be updated again.
+            assert!(!successor.lifecycle().holds_originals());
+            super::super::recovery_admission::admit(&successor, &prepare_request(&proof)).unwrap();
+        }
         successor.lock().unwrap().request_shutdown();
         assert!(successor.lock().unwrap().is_shutting_down());
         if fault == "store" {
@@ -810,8 +868,6 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
                 &store.path,
             )
             .unwrap();
-        }
-        if fault != "none" {
             store.remove().unwrap();
         }
         drop(successor);
@@ -834,9 +890,9 @@ enum OrphanRegistryFault {
 }
 
 #[test]
-fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explicit_close() {
+fn orphan_registry_failure_holds_only_an_unpublished_original_until_explicit_close() {
     const NAME: &str =
-        "orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explicit_close";
+        "orphan_registry_failure_holds_only_an_unpublished_original_until_explicit_close";
     if isolated(NAME) {
         return;
     }
@@ -851,6 +907,8 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
     .enumerate()
     {
         let faulted = registry_fault != OrphanRegistryFault::None;
+        // A published original is this daemon's whatever becomes of its agent.
+        let held = registry_fault == OrphanRegistryFault::DamagedLayout;
         let case = root.join(format!("orphan-registry-{index}"));
         fs::create_dir(&case).unwrap();
         let mut proof = proof(&format!("orphan-registry-{index}"));
@@ -901,12 +959,12 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
                     .unwrap();
             }
         }
-        let result = restore_orphaned_holders(&successor);
-        assert_eq!(result.is_err(), faulted, "{result:?}");
+        restore_orphaned_holders(&successor).unwrap();
         let adopted = {
             let state = successor.lock().unwrap();
             assert_eq!(state.terminals.len(), 1);
-            assert_eq!(state.startup_recovery().is_some(), faulted);
+            assert_eq!(state.startup_recovery(), None);
+            assert_eq!(state.original_hold(source.id).is_some(), held);
             // Whether publication refused or committed, the kept original
             // resolves by the previous daemon's source.
             let record = &state.terminals[&source.id];
@@ -930,36 +988,50 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
             "launch\n"
         );
         if faulted {
-            let error = result.unwrap_err();
-            let expected = match registry_fault {
-                OrphanRegistryFault::DamagedLayout => "layout does not match published schema",
-                OrphanRegistryFault::UnreadableAuthority => "Stored agent execution is unreadable",
-                OrphanRegistryFault::None => unreachable!(),
-            };
-            assert!(error.contains(expected), "{error}");
+            assert_eq!(
+                successor.startup_state(),
+                crate::terminal_ipc::StartupState::Ready
+            );
             let (response, _, _) =
                 super::super::client::process_request(&successor, 0, ClientRequest::List).unwrap();
             assert!(
                 matches!(response, ServerResponse::Listed { terminals } if terminals.len() == 1)
             );
-            for request in [
-                ClientRequest::Input {
-                    terminal_id: source.id,
-                    bytes: b"must not execute".to_vec(),
-                },
-                ClientRequest::Resume {
-                    terminal_id: source.id,
-                    visible: true,
-                },
-                ClientRequest::Shutdown,
-            ] {
-                let error =
-                    super::super::client::process_request(&successor, 0, request).unwrap_err();
-                assert_eq!(error.code, ProtocolErrorCode::StartupRecoveryHeld);
+            if held {
+                for request in [
+                    ClientRequest::Input {
+                        terminal_id: source.id,
+                        bytes: b"must not execute".to_vec(),
+                    },
+                    ClientRequest::Resume {
+                        terminal_id: source.id,
+                        visible: true,
+                    },
+                    ClientRequest::Shutdown,
+                ] {
+                    let error =
+                        super::super::client::process_request(&successor, 0, request).unwrap_err();
+                    assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+                    assert!(
+                        error
+                            .message
+                            .contains("layout does not match published schema"),
+                        "{error:?}"
+                    );
+                }
+                successor.lock().unwrap().request_shutdown();
+                assert!(!successor.lock().unwrap().is_shutting_down());
+                assert!(successor.lock().unwrap().graceful_shutdown().0.is_empty());
+            } else {
+                super::super::recovery_admission::admit(
+                    &successor,
+                    &ClientRequest::Input {
+                        terminal_id: source.id,
+                        bytes: b"typed".to_vec(),
+                    },
+                )
+                .unwrap();
             }
-            successor.lock().unwrap().request_shutdown();
-            assert!(!successor.lock().unwrap().is_shutting_down());
-            assert!(successor.lock().unwrap().graceful_shutdown().0.is_empty());
             assert!(owner.root.is_current() && owner.holder.is_current());
             let error = super::super::client::process_request(
                 &successor,
@@ -1040,8 +1112,11 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
                 }
                 OrphanRegistryFault::None => unreachable!(),
             }
-            // Repairing the query does not retry adoption or clear quarantine.
-            assert!(successor.lock().unwrap().startup_recovery().is_some());
+            // Repairing the query does not retry adoption or clear the hold.
+            assert_eq!(
+                successor.lock().unwrap().original_hold(source.id).is_some(),
+                held
+            );
             assert_eq!(adopted.holder_identity(), Some(&owner));
         }
         let (response, _, _) = super::super::client::process_request(
@@ -1076,6 +1151,7 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
         assert!(adopted.worker_joined_for_test());
         processes.confirm_closed();
         assert!(!crate::daemon::holder_registry::retirement_pending(&owner).unwrap());
+        assert!(!successor.lifecycle().holds_originals());
         assert!(!successor.lock().unwrap().recovery_owns_work());
         successor.lock().unwrap().request_shutdown();
         assert!(successor.lock().unwrap().is_shutting_down());

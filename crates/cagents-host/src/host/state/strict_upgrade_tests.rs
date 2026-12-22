@@ -202,11 +202,12 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
                     "ALTER TABLE agent_authorities RENAME TO unavailable_agent_authorities",
                 )
                 .unwrap();
-            let error = restore_upgrade(&successor).unwrap_err();
-            assert!(error.contains("source publication failed"), "{error}");
+            restore_upgrade(&successor).unwrap();
             let adopted = {
                 let state = successor.lock().unwrap();
-                assert!(state.startup_recovery().is_some());
+                assert_eq!(state.startup_recovery(), None);
+                let reason = state.original_hold(source.id).unwrap();
+                assert!(reason.contains("source publication failed"), "{reason}");
                 // The kept original still resolves by the previous daemon's
                 // source, like one whose publication committed.
                 let record = &state.terminals[&source.id];

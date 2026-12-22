@@ -1522,9 +1522,8 @@ fn finish_terminal_close(
                     .into(),
             ));
         }
-        // Released was proved outside both locks. Clear only this original's
-        // startup slot while its exact record still exists, then compact it.
-        state.startup_closed(close.terminal, &close.handle);
+        // Released was proved outside both locks. Retiring the exact record
+        // settles this original's startup slot, and no other's.
         state.retire_terminal_if_current(close.terminal, &close.handle)
     };
     let retired =
