@@ -8483,11 +8483,20 @@ fn a_sole_account_that_is_out_still_sends() {
 fn a_new_chat_on_the_only_account_someone_uses_is_sent() {
     let (mut app, card, target) = draft_app();
     let only = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-    let default = app.known_account(&only).unwrap();
-    app.choose_accounts_for_test(|registry| registry.set_default(&default));
+    let account = app.known_account(&only).unwrap();
+    drop(
+        app.select_chat_draft_account(target, &account, true)
+            .unwrap(),
+    );
     report_codex_quota(&mut app, &only, false);
     chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("Hello"));
-    assert!(!app.draft_routes_through_daemon(target));
+    for default in [None, Some(&account)] {
+        app.choose_accounts_for_test(|registry| match default {
+            Some(default) => registry.set_default(default),
+            None => registry.set_automatic(Provider::Codex),
+        });
+        assert!(!app.draft_routes_through_daemon(target), "{default:?}");
+    }
     // Used too, it is.
     report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
     assert!(app.draft_routes_through_daemon(target));

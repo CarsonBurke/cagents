@@ -1447,7 +1447,7 @@ impl Cagents {
         // The skills a draft names were read from the account it shows, and
         // another account may not have them.
         if crate::chat::compose::names_skill(&text, &runtime.snapshot.skills)
-            || !self.routes_new_chats(provider)
+            || !self.routes_new_chat(provider, &launch.recipe)
             || draft_start_backend().is_some()
             || self.card_device(target.card) != crate::device::DeviceKey::Primary
             || self
