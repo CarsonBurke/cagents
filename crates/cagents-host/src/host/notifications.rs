@@ -264,7 +264,8 @@ impl Pending {
 
     /// This batch's work with `newer`, a later batch, applied after it, as if
     /// both had been queued as one: a later retirement withdraws an earlier
-    /// event for its session, and a later event replaces an earlier one.
+    /// event for its session, and a later event replaces an earlier one, unless
+    /// the earlier one [outlasts](Kind::outlasts) it.
     fn followed_by(mut self, newer: Pending) -> Pending {
         for target in newer.retired {
             let key = target.storage_key();
@@ -312,7 +313,17 @@ impl Pending {
     fn queue_event(&mut self, event: Event) {
         let target = event.target();
         let key = target.storage_key();
-        let replaces_existing = self.events.keys().any(|queued| queued.storage_key() == key);
+        let queued = self
+            .events
+            .iter()
+            .find(|(queued, _)| queued.storage_key() == key)
+            .map(|(_, queued)| queued.evidence.kind);
+        if matches!(target, Target::Session(_))
+            && queued.is_some_and(|queued| queued.outlasts(event.evidence.kind))
+        {
+            return;
+        }
+        let replaces_existing = queued.is_some();
         // Native callbacks have already fenced the exact session owner but
         // cannot replay a dropped outcome. Coalesce each session across a
         // journal outage rather than truncating it at the generic queue limit.
