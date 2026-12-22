@@ -393,6 +393,10 @@ until you allow it, whether or not agents may use the device:
 cagents device allow-prompts build-host
 ```
 
+The same switch is in the app: open the automation in the Automations pane and
+turn the device on under **Linked devices**, which also says when the device
+can't be reached or needs an update.
+
 The switch is this computer's: it says whose prompts the automations here
 decide. A device takes answers from any computer linked to it, as it does
 agents' work, so unlink one you no longer trust with that. Linking the device

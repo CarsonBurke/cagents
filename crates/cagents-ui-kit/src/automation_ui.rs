@@ -9,7 +9,7 @@ use crate::{
     automations::{
         Automation, Definition, Firing, HistoryCursor, PromptScope, Request, Response, RunDetail,
         Schedule, SchedulePattern, SessionMode, Summary, Visibility, When, builtin,
-        prompts::{Decision, Outcome},
+        prompts::{Decision, Outcome, PromptDevice},
     },
     design::space,
     ui_controls::Calendar,
@@ -193,6 +193,12 @@ pub enum Action {
     AllDecisions(bool),
     /// Opens the session a decision answered. The application handles it.
     OpenPromptSession(crate::model::TerminalId),
+    /// Lets the automations here decide the prompts waiting on this linked
+    /// device, or stops them.
+    AnswerDevice {
+        device: String,
+        allowed: bool,
+    },
     Confirm(u64),
     CancelConfirmation,
     History,
@@ -387,6 +393,8 @@ enum Pending {
     Decisions {
         id: Uuid,
     },
+    /// The linked devices whose prompts the automations here may decide.
+    PromptDevices,
 }
 
 impl Pending {
@@ -406,6 +414,7 @@ impl Pending {
                 | Self::RefreshRun { background: true }
                 | Self::RefreshOlderHistory { .. }
                 | Self::Decisions { .. }
+                | Self::PromptDevices
         )
     }
 }
@@ -1249,6 +1258,10 @@ pub struct State {
     /// The selected automation's decisions about permission prompts, when
     /// one starts it.
     decisions: Option<Decisions>,
+    /// The linked devices and whether the automations here decide their
+    /// prompts, once read. It is one setting for them all, not the selected
+    /// automation's own.
+    prompt_devices: Vec<PromptDevice>,
     /// The titles of the sessions open in the window, which name the
     /// sessions decisions answered.
     session_titles: HashMap<crate::model::TerminalId, String>,
@@ -1550,7 +1563,8 @@ impl State {
             | Action::Pause
             | Action::RunNow
             | Action::Remove
-            | Action::RestoreDefault => self.selected.is_some(),
+            | Action::RestoreDefault
+            | Action::AnswerDevice { .. } => self.selected.is_some(),
             Action::AddBuiltin(_) => true,
             Action::Trigger(index) => self.draft.as_ref().is_some_and(|draft| {
                 *index < TRIGGERS.len()
@@ -2000,7 +2014,7 @@ impl State {
     }
 
     /// The poll's reads of an open automation after its runs: decisions,
-    /// lifecycle receipts while shown, why the system paused it, then the
+    /// the linked devices it covers, lifecycle receipts while shown, why the system paused it, then the
     /// list beside it.
     fn read_after_history(&mut self) -> Option<Effect> {
         if self.shows_commands() {
@@ -2013,6 +2027,14 @@ impl State {
 
     /// The rest of the poll after the open automation's decisions.
     fn read_after_decisions(&mut self) -> Option<Effect> {
+        if self.selected.as_ref().is_some_and(covers_devices) {
+            return self.request(Pending::PromptDevices, Request::PromptDevices);
+        }
+        self.read_after_devices()
+    }
+
+    /// The rest of the poll after the linked devices.
+    fn read_after_devices(&mut self) -> Option<Effect> {
         self.read_lifecycle()
             .or_else(|| {
                 (!matches!(self.history_status, HistoryStatus::Failed(_)))
@@ -2444,6 +2466,16 @@ impl State {
                 }
                 return self.read_after_decisions();
             }
+            if let Pending::PromptDevices = pending {
+                // The section stays as it was when this can't be read: a
+                // background service that can't answer for devices has none
+                // to show, and any other failure fails the poll's other
+                // reads, which say so.
+                if let Ok(Response::PromptDevices(devices)) = result {
+                    self.prompt_devices = devices;
+                }
+                return self.read_after_devices();
+            }
             if let Pending::PauseCause { id, updated_ms } = pending {
                 // A cause that couldn't be read leaves the header as it was;
                 // the Lifecycle list can still be read on request.
@@ -2746,11 +2778,8 @@ impl State {
                         pending.command(),
                     );
                 }
-                Ok(
-                    Response::PromptAnswering(_)
-                    | Response::PromptDecisions(_)
-                    | Response::PromptDevices(_),
-                ) => {
+                Ok(Response::PromptDevices(devices)) => self.prompt_devices = devices,
+                Ok(Response::PromptAnswering(_) | Response::PromptDecisions(_)) => {
                     self.set_error(
                         "Unexpected permission prompt response".into(),
                         pending.command(),
@@ -2996,6 +3025,12 @@ impl State {
                         return self.read_decisions();
                     }
                 }
+            }
+            Action::AnswerDevice { device, allowed } => {
+                return self.request(
+                    Pending::Mutate,
+                    Request::SetPromptDevice { device, allowed },
+                );
             }
             Action::Trigger(index)
                 if index < TRIGGERS.len()
@@ -4148,6 +4183,13 @@ impl State {
                         }
                     }
                 }
+                if let Some(selected) = self
+                    .selected
+                    .as_ref()
+                    .filter(|selected| covers_devices(selected) && !self.prompt_devices.is_empty())
+                {
+                    content = content.push(self.devices_view(selected.enabled, busy));
+                }
                 if let Some(decisions) = self.decisions.as_ref().filter(|decisions| {
                     self.selected
                         .as_ref()
@@ -4517,7 +4559,77 @@ impl State {
     }
 }
 
+/// Whether an automation decides the prompts of linked devices too: one that
+/// answers in every project does, on each device a person turned it on for.
+fn covers_devices(automation: &Automation) -> bool {
+    matches!(
+        automation.definition.when,
+        When::PermissionPrompt {
+            scope: PromptScope::Everywhere
+        }
+    )
+}
+
+/// What stands under a linked device's switch: who decides its prompts, and
+/// what keeps an automation from reaching them.
+fn device_caption(device: &PromptDevice, enabled: bool) -> Cow<'_, str> {
+    use crate::device_trust::RelayState;
+    if !device.allowed {
+        return "Its prompts wait for you or its own automations".into();
+    }
+    match &device.state {
+        Some(RelayState::Connected) => "Connected".into(),
+        Some(RelayState::BackingOff { reason }) if !reason.trim().is_empty() => {
+            format!("Can't reach it: {}", reason.trim()).into()
+        }
+        Some(RelayState::BackingOff { .. }) => "Can't reach it; trying again".into(),
+        Some(RelayState::NeedsUpdate) => {
+            "Update cagents on it before its prompts can be decided here".into()
+        }
+        Some(RelayState::Connecting) => "Connecting…".into(),
+        None if enabled => "Connecting…".into(),
+        None => "Its prompts are decided once this automation is on".into(),
+    }
+}
+
 impl State {
+    /// The linked devices, each with a switch for deciding its prompts here.
+    fn devices_view(&self, enabled: bool, busy: bool) -> Element<'_, Action> {
+        widget::column::with_children(vec![
+            crate::design::title("Linked devices").into(),
+            crate::design::caption(
+                "Automations that answer in every project also decide the prompts waiting on the devices you turn on. An automation on the device itself goes first.",
+            )
+            .into(),
+        ])
+        .extend(self.prompt_devices.iter().map(|device| {
+            let name = device.device.clone();
+            let caption = crate::design::caption(device_caption(device, enabled));
+            widget::column::with_children(vec![
+                crate::ui_controls::field::toggle(device.allowed)
+                    .label(device.device.clone())
+                    .width(Length::Fill)
+                    .on_toggle_maybe((!busy).then_some(move |allowed| Action::AnswerDevice {
+                        device: name.clone(),
+                        allowed,
+                    }))
+                    .into(),
+                match &device.state {
+                    Some(
+                        crate::device_trust::RelayState::BackingOff { .. }
+                        | crate::device_trust::RelayState::NeedsUpdate,
+                    ) if device.allowed => caption,
+                    _ => caption.class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                }
+                .into(),
+            ])
+            .spacing(space::XXS)
+            .into()
+        }))
+        .spacing(space::S)
+        .into()
+    }
+
     /// What an automation that answers permission prompts decided: its
     /// latest decisions, or every one it kept, each opening its session.
     fn decisions_view<'a>(

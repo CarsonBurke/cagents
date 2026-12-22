@@ -9,7 +9,10 @@ pub(super) fn decision_row<'a>(
     session: Option<String>,
     calendar: &Calendar,
 ) -> Element<'a, Action> {
-    let mut caption = session.unwrap_or_else(|| "A session not open here".into());
+    let mut caption = match &decision.device {
+        Some(device) => format!("A session on {device}"),
+        None => session.unwrap_or_else(|| "A session not open here".into()),
+    };
     let reason = (!decision.reason.is_empty() && decision.outcome != Outcome::Superseded)
         .then(|| decision.reason.clone());
     if let Some(reason) = &reason {
@@ -17,18 +20,30 @@ pub(super) fn decision_row<'a>(
         caption.push_str(reason);
     }
     let at = crate::ui_controls::recorded_ms(decision.at_ms);
-    let mut row = crate::ui_controls::list_row(
-        None,
-        format!("{} · {}", decision.outcome.label(), decision.asked()),
-    )
-    .caption(caption);
+    let title = format!("{} · {}", decision.outcome.label(), decision.asked());
+    let mut row = crate::ui_controls::list_row(None, title.clone()).caption(caption);
     if let Some(at) = at {
         row = row.trailing(
             crate::design::caption(calendar.compact(at).text)
                 .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
         );
     }
-    let row = row.on_press(Action::OpenPromptSession(decision.session));
+    let row = if decision.device.is_none() {
+        row.on_press(Action::OpenPromptSession(decision.session))
+    } else {
+        // A session on a device can't be opened from here. The row is a
+        // record then, not a control turned off, so its text isn't dimmed.
+        row.label(
+            crate::ui_controls::fade_text(title)
+                .class(cosmic::theme::Text::Custom(|theme| {
+                    cosmic::iced::widget::text::Style {
+                        color: Some(theme.current_container().on.into()),
+                        ..Default::default()
+                    }
+                }))
+                .width(Length::Fill),
+        )
+    };
     // The caption is cut to one line; the whole reason is a hover away,
     // with the full time of the decision.
     match (reason, at.map(|at| calendar.full(at))) {

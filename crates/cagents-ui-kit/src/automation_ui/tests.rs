@@ -3785,6 +3785,168 @@ fn opening_an_automation_mid_poll_reads_no_list() {
     );
 }
 
+/// An automation that answers permission prompts, open and read.
+fn answering(scope: PromptScope) -> State {
+    let mut selected = automation();
+    selected.definition.when = When::PermissionPrompt { scope };
+    State {
+        rows: vec![selected.summary(None)],
+        selected: Some(selected),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        ..Default::default()
+    }
+}
+
+fn prompt_device(
+    device: &str,
+    allowed: bool,
+    state: Option<crate::device_trust::RelayState>,
+) -> PromptDevice {
+    PromptDevice {
+        device: device.into(),
+        allowed,
+        state,
+    }
+}
+
+/// Polls the open automation once, answering the read of the linked devices
+/// with `devices`. Returns the reads made.
+fn poll_devices(state: &mut State, devices: Result<Vec<PromptDevice>, String>) -> Vec<Request> {
+    let selected = state.selected.clone().unwrap();
+    let mut requests = Vec::new();
+    let mut effect = state.update(Action::Tick);
+    while let Some(Effect::Request { sequence, request }) = effect {
+        requests.push(request.clone());
+        let response = match request {
+            Request::Show { .. } => Ok(Response::Automation(Box::new(selected.clone()))),
+            Request::History { .. } => Ok(Response::History(history_page(vec![], false))),
+            Request::Audit { .. } => Ok(Response::Audit(crate::automations::LifecyclePage {
+                events: vec![],
+                next: None,
+                earlier_events_unavailable: false,
+            })),
+            Request::PromptDecisions { .. } => Ok(Response::PromptDecisions(vec![])),
+            Request::PromptDevices => devices.clone().map(Response::PromptDevices),
+            Request::List { .. } => Ok(Response::Listed(vec![selected.summary(None)])),
+            other => panic!("unexpected read {other:?}"),
+        };
+        effect = state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(response),
+        });
+    }
+    requests
+}
+
+#[test]
+fn only_an_automation_for_every_project_reads_the_linked_devices() {
+    let devices = vec![prompt_device("laptop", false, None)];
+    let mut everywhere = answering(PromptScope::Everywhere);
+    let requests = poll_devices(&mut everywhere, Ok(devices.clone()));
+    assert!(
+        requests.contains(&Request::PromptDevices),
+        "the page shows the devices it covers: {requests:?}"
+    );
+    assert!(
+        matches!(requests.last(), Some(Request::List { .. })),
+        "the rest of the poll follows: {requests:?}"
+    );
+    assert_eq!(everywhere.prompt_devices, devices);
+
+    let mut project = answering(PromptScope::Project);
+    let requests = poll_devices(&mut project, Ok(devices));
+    assert!(!requests.contains(&Request::PromptDevices), "{requests:?}");
+}
+
+#[test]
+fn a_service_that_cannot_answer_for_devices_leaves_the_page_as_it_was() {
+    let mut state = answering(PromptScope::Everywhere);
+    let requests = poll_devices(&mut state, Err("update the background service".into()));
+    assert!(matches!(requests.last(), Some(Request::List { .. })));
+    assert!(state.prompt_devices.is_empty());
+    assert!(state.error.is_none(), "{:?}", state.error);
+}
+
+#[test]
+fn a_devices_switch_takes_effect_at_once_and_says_when_it_did_not() {
+    let mut state = answering(PromptScope::Everywhere);
+    state.prompt_devices = vec![prompt_device("laptop", false, None)];
+    let turn_on = Action::AnswerDevice {
+        device: "laptop".into(),
+        allowed: true,
+    };
+    let Some(Effect::Request { sequence, request }) = state.update(turn_on.clone()) else {
+        panic!("the switch asks the service");
+    };
+    assert_eq!(
+        request,
+        Request::SetPromptDevice {
+            device: "laptop".into(),
+            allowed: true,
+        }
+    );
+    assert!(
+        state.update(turn_on.clone()).is_none(),
+        "one change at a time"
+    );
+    let on = vec![prompt_device(
+        "laptop",
+        true,
+        Some(crate::device_trust::RelayState::Connecting),
+    )];
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::PromptDevices(on.clone()))),
+    });
+    assert_eq!(state.prompt_devices, on);
+
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::AnswerDevice {
+        device: "laptop".into(),
+        allowed: false,
+    }) else {
+        panic!("the switch asks the service");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("laptop is not linked".into())),
+    });
+    assert_eq!(state.prompt_devices, on, "the switch shows what holds");
+    assert_eq!(state.error.as_deref(), Some("laptop is not linked"));
+}
+
+#[test]
+fn a_device_says_who_decides_its_prompts_and_what_is_in_the_way() {
+    use crate::device_trust::RelayState;
+    let caption = |allowed, state, enabled| {
+        device_caption(&prompt_device("laptop", allowed, state), enabled).into_owned()
+    };
+    assert_eq!(
+        caption(false, None, true),
+        "Its prompts wait for you or its own automations"
+    );
+    assert_eq!(
+        caption(true, Some(RelayState::Connected), true),
+        "Connected"
+    );
+    assert_eq!(caption(true, None, true), "Connecting…");
+    assert_eq!(
+        caption(true, None, false),
+        "Its prompts are decided once this automation is on"
+    );
+    assert_eq!(
+        caption(
+            true,
+            Some(RelayState::BackingOff {
+                reason: "connection refused".into()
+            }),
+            true
+        ),
+        "Can't reach it: connection refused"
+    );
+    assert!(caption(true, Some(RelayState::NeedsUpdate), true).starts_with("Update cagents"));
+}
+
 #[test]
 fn automation_lifecycle_create_receipt_retires_the_previous_selection_audit() {
     use crate::automations::LifecyclePage;
