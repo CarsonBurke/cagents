@@ -221,6 +221,15 @@ while IFS= read -r frame; do
           *) result='{}' ;;
         esac
       fi
+      # Refuses the setting a test names, under the account it spoils.
+      if [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-setting" ]; then
+        case "$frame" in
+          *"\"subtype\":\"$(cat "$CLAUDE_CONFIG_DIR/refuse-setting")\""*)
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not now"}}\n' "$id"
+            continue
+            ;;
+        esac
+      fi
       case "$frame" in
         # Stay in initialization until the test releases the provider.
         *'"subtype":"initialize"'*)

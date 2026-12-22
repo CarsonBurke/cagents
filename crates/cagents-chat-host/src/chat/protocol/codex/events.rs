@@ -329,11 +329,11 @@ impl Codex {
                 }
                 let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });
                 let message = format!(
-                    "{}: {}",
+                    "{}{}",
                     if matches!(pending, Pending::StopChild(_)) {
-                        "Codex could not stop the subagent"
+                        "Codex could not stop the subagent: "
                     } else {
-                        "Codex RPC error"
+                        crate::chat::CODEX_REFUSED_PREFIX
                     },
                     error["message"]
                         .as_str()

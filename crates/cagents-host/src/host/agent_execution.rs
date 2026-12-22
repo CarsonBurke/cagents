@@ -2471,6 +2471,9 @@ pub(super) fn begin_work(
     begin_work_locked(&mut state, chat, handle).unwrap_or_default()
 }
 
+/// How long new work waits for a conversation that is pausing or changing
+/// accounts.
+const SETTLING: Duration = Duration::from_secs(6);
 /// Why a conversation between two accounts takes no message yet.
 const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
 
@@ -2482,7 +2485,7 @@ pub(super) fn admit_chat_input(
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, chat::runtime::Rejection> {
     use chat::runtime::Rejection;
-    let until = Instant::now() + Duration::from_secs(6);
+    let until = Instant::now() + SETTLING;
     let taken_back = continuation::wrote(host, chat);
     loop {
         // Where a conversation goes on, it first gets back the settings it
@@ -2494,6 +2497,7 @@ pub(super) fn admit_chat_input(
             }
             return Err(Rejection::Refused(CHANGING_ACCOUNTS.into()));
         }
+        continuation::restored(host, chat, handle, until)?;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // Waiting for a conversation that changes accounts would only find it
         // closed. Once it is, its original refuses input itself. A move the
@@ -2534,6 +2538,9 @@ pub(super) fn begin_courier_work(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Option<WorkAttempt> {
+    if continuation::owed_mode(host, chat, handle).is_some() {
+        return None;
+    }
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     if state.chat_availability(chat) == super::chat::Availability::Retiring {
         return None;
@@ -2562,6 +2569,9 @@ pub(super) fn submit_work(
     handle: &chat::runtime::Handle,
     submit: impl FnOnce() -> Result<(), chat::runtime::Rejection>,
 ) -> Result<(), chat::runtime::Rejection> {
+    if let Some(host) = host {
+        continuation::restored(host, chat, handle, Instant::now() + SETTLING)?;
+    }
     let work = host.map_or_else(WorkAttempt::default, |host| begin_work(host, chat, handle));
     let result = submit();
     work.finish(!matches!(result, Err(chat::runtime::Rejection::Refused(_))));
@@ -3134,11 +3144,14 @@ pub(super) fn close_owned(
             .account_moves
             .contains_key(&session.id)
     {
-        // It was to end here, so it isn't asked to go on under the next one.
-        continuation::closed(host, session.id);
-        return Err(
-            "The agent's conversation is changing accounts. Close the agent once it has.".into(),
-        );
+        // It was to end here, so one that moves by itself isn't asked to go
+        // on under the next account, and ends once it is there.
+        return Err(if continuation::closed_wherever(host, session.id) {
+            "The agent's conversation is changing accounts and closes once it has. If the agent is still open after that, close it again."
+        } else {
+            "The agent's conversation is changing accounts. Close the agent once it has."
+        }
+        .into());
     }
     if ended {
         super::chat::codex_reconnect::reconcile_startup(host, &registry, id)?;

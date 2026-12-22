@@ -1909,13 +1909,15 @@ impl Cagents {
             );
             return Task::none();
         }
-        // A conversation from before cagents kept how firmly it holds to its
-        // account was free to move because it was on the default. It is no
-        // longer, so from here on it says so itself.
-        if submit.is_some()
-            && account::routing::Hold::recorded(&replacement.launch.recipe).is_none()
-        {
-            account::routing::Hold::Preferred.record(&mut replacement.launch.recipe);
+        use account::routing::Hold;
+        if submit.is_none() {
+            // The person chose this account for it.
+            Hold::Pinned.record(&mut replacement.launch.recipe);
+        } else if Hold::recorded(&replacement.launch.recipe).is_none() {
+            // A conversation from before cagents kept how firmly it holds to
+            // its account was free to move because it was on the default. It
+            // is no longer, so from here on it says so itself.
+            Hold::Preferred.record(&mut replacement.launch.recipe);
         }
         if !chat::is_account_recovery(&source, &replacement) {
             self.say_in_chat(
