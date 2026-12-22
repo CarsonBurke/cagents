@@ -910,10 +910,15 @@ fn start_with_interrupt(
     if agent.closed {
         return Err("The agent is closed".into());
     }
-    // A usage limit stopped it, and the courier decides how it goes on. Its
-    // own prompt must not be sent twice.
+    // It was sent, and a usage limit stopped it. The courier decides how it
+    // goes on, and its own prompt must not be sent twice.
     if held {
-        return Ok((Start::Queued { behind: None }, None));
+        return Ok((
+            Start::Sent {
+                resumed: host.execution().is_reopened_run(id),
+            },
+            None,
+        ));
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.

@@ -11,7 +11,8 @@ use super::{
 use crate::{
     account::{UsageStatus, routing::AUTOMATIC_MARKER},
     agent_execution::{
-        Accepted, Authority, Control, Destination, Operation, Reply, Run, State as RunState, Submit,
+        Accepted, Authority, Control, Destination, Operation, Reply, Run, Start, State as RunState,
+        Submit,
     },
     host::client::process_request,
     model::{AgentId, LaunchRecipe},
@@ -702,16 +703,7 @@ impl LimitedAgent {
     }
 
     fn submit(&self, prompt: &str) -> RunId {
-        submitted(
-            &self.chat.host,
-            Submit {
-                name: None,
-                destination: Destination::Existing(self.agent),
-                prompt: prompt.into(),
-                idempotency_key: prompt.into(),
-            },
-        )
-        .id
+        submitted(&self.chat.host, follow_up(self.agent, prompt)).id
     }
 
     /// Runs out, and holds the decision about it back.
@@ -741,6 +733,15 @@ impl LimitedAgent {
     }
 }
 
+fn follow_up(agent: AgentId, prompt: &str) -> Submit {
+    Submit {
+        name: None,
+        destination: Destination::Existing(agent),
+        prompt: prompt.into(),
+        idempotency_key: prompt.into(),
+    }
+}
+
 fn submitted(host: &SharedHost, request: Submit) -> Run {
     super::super::submit(host, &Authority::default(), request)
         .unwrap()
@@ -764,6 +765,16 @@ fn an_agents_run_goes_on_under_an_account_with_room_as_the_same_run() {
     let run = agent.stopped_and_undecided();
     let next = agent.submit("and then this");
     agent.chat.scan();
+    // Its owner asking again learns that it was sent, and sends it no more.
+    let (again, start) = super::super::prompt(
+        &agent.chat.host,
+        &Authority::default(),
+        follow_up(agent.agent, "USAGE_LIMIT"),
+        false,
+    )
+    .unwrap();
+    assert_eq!((again.run.id, again.created), (run, false));
+    assert_eq!(start, Start::Sent { resumed: false });
     assert!(agent.is_held(run));
     assert_eq!(agent.chat.prompts().len(), 2);
 
@@ -973,8 +984,14 @@ fn a_run_goes_on_where_it_was_once_no_limit_stops_it() {
     let run = agent.stopped_and_undecided();
     let held = held_runs(&agent.chat.host).unwrap();
     let since = held[&agent.chat.chat.id].stopped_ms;
-    let look =
-        |at| Continuations::default().settle_held(&agent.chat.host, &held, &BTreeMap::new(), at);
+    let look = |at| {
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &BTreeMap::new(),
+            at,
+        )
+    };
     let sure = after(since, RETRY);
     assert_eq!(look(since), Some(sure), "the limit may not have been read");
     assert!(agent.is_held(run));
@@ -1008,8 +1025,14 @@ fn a_held_run_outlasts_a_manual_move_and_ends_when_it_is_too_old() {
         .unwrap()
         .account_moves
         .insert(between, TerminalId::new());
-    let look =
-        |at| Continuations::default().settle_held(&agent.chat.host, &held, &BTreeMap::new(), at);
+    let look = |at| {
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &BTreeMap::new(),
+            at,
+        )
+    };
     assert_eq!(look(since), Some(after(since, RETRY)));
     let last = after(since, RECENT);
     assert_eq!(look(last), Some(last + 1));

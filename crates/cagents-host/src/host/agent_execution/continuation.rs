@@ -258,7 +258,7 @@ impl Continuations {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Option<u64> {
-        let held = match held_runs(host) {
+        let mut held = match held_runs(host) {
             Ok(held) => held,
             Err(error) => {
                 tracing::warn!(%error, "cannot read the agent runs a usage limit stopped");
@@ -269,11 +269,18 @@ impl Continuations {
         if self.moving() {
             return None;
         }
-        let mut due = self.settle_held(host, &held, limits, now);
+        let stopped_runs: BTreeSet<_> = held.keys().copied().collect();
+        let mut due = self.settle_held(host, &mut held, limits, now);
         for (chat, stop) in open {
             let Some(limit) = limits.get(&chat) else {
                 continue;
             };
+            // Its run ended at the limit just now, so its agent's owner
+            // decides what comes next, not a move.
+            if stopped_runs.contains(&chat) && !held.contains_key(&chat) {
+                self.settle(chat, stop.turn, Next::Settled);
+                continue;
+            }
             let run = held.get(&chat).map(|held| held.run);
             let next = match self.judge(courier, host, chat, stop, run, now) {
                 Ok(Verdict::Leave) => Next::Settled,
@@ -293,27 +300,29 @@ impl Continuations {
             self.settle(chat, stop.turn, next);
             if next == Next::Settled
                 && let Some(run) = run
+                && !give_up(host, run)
             {
-                give_up(host, run);
+                due = sooner(due, after(now, RETRY));
             }
             if let Next::Look(Some(at)) = next {
-                due = Some(due.map_or(at, |due: u64| due.min(at)));
+                due = sooner(due, at);
             }
         }
         due
     }
 
     /// Decides the held runs whose conversation no limit stops any more, or
-    /// whose stop was already left as it is. Returns when to look again.
+    /// whose stop was already left as it is, and leaves in `held` those still
+    /// undecided. Returns when to look again.
     fn settle_held(
         &self,
         host: &SharedHost,
-        held: &BTreeMap<TerminalId, HeldRun>,
+        held: &mut BTreeMap<TerminalId, HeldRun>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
-        for (chat, held) in held {
+        held.retain(|chat, held| {
             let settled = self
                 .state()
                 .stops
@@ -325,39 +334,41 @@ impl Continuations {
                 .filter(|handle| !handle.is_completed());
             // Too old to start by itself, or a person took the agent over.
             let until = after(held.stopped_ms, RECENT);
-            if !held.may_go_on || now > until {
-                give_up(host, held.run);
-                continue;
-            }
             let next = match (settled, handle) {
+                _ if !held.may_go_on || now > until => None,
                 // Followed, and looked at below.
-                (Some(false), Some(_)) => u64::MAX,
+                (Some(false), Some(_)) => Some(u64::MAX),
                 (None, Some(handle)) => {
                     // The run and the limit are read apart, so one just
                     // stopped may show no limit yet.
                     let sure = after(held.stopped_ms, RETRY);
                     if limits.contains_key(chat) {
-                        u64::MAX
+                        Some(u64::MAX)
                     } else if now < sure {
-                        sure
+                        Some(sure)
                     } else if handle.takes_courier() {
-                        go_on(host, held.run, *chat, chat::CONTINUE_PAST_LIMIT);
-                        continue;
+                        if !go_on(host, held.run, *chat, chat::CONTINUE_PAST_LIMIT) {
+                            due = sooner(due, after(now, RETRY));
+                        }
+                        return false;
                     } else {
-                        u64::MAX
+                        Some(u64::MAX)
                     }
                 }
                 // The person is moving it, and it goes on where it arrives.
-                (_, None) if is_starting(host, *chat) => after(now, RETRY),
-                _ => {
-                    give_up(host, held.run);
-                    continue;
+                (_, None) if is_starting(host, *chat) => Some(after(now, RETRY)),
+                _ => None,
+            };
+            let Some(next) = next else {
+                if !give_up(host, held.run) {
+                    due = sooner(due, after(now, RETRY));
                 }
+                return false;
             };
             // One still undecided when it is too old ends then.
-            let next = next.min(until.saturating_add(1));
-            due = Some(due.map_or(next, |due| due.min(next)));
-        }
+            due = sooner(due, next.min(until.saturating_add(1)));
+            true
+        });
         due
     }
 
@@ -1084,7 +1095,11 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
         return;
     }
     match held_runs(host) {
-        Ok(held) => held.values().for_each(|held| give_up(host, held.run)),
+        Ok(held) => {
+            for held in held.values() {
+                give_up(host, held.run);
+            }
+        }
         Err(error) => {
             tracing::warn!(%error, "cannot read the agent runs a usage limit stopped");
         }
@@ -1101,25 +1116,32 @@ fn may_go_on(host: &SharedHost, run: RunId) -> bool {
     })
 }
 
-/// Fails the held `run` with the limit that stopped it.
-fn give_up(host: &SharedHost, run: RunId) {
-    change(host, run, |registry| registry.give_up_held_run(run, now()));
+/// The earlier of `due`, if anything is, and `at`.
+fn sooner(due: Option<u64>, at: u64) -> Option<u64> {
+    Some(due.map_or(at, |due| due.min(at)))
 }
 
-/// Has the held `run` go on in `chat` with `prompt`.
-fn go_on(host: &SharedHost, run: RunId, chat: TerminalId, prompt: &str) {
+/// Fails the held `run` with the limit that stopped it. False where that
+/// could not be recorded.
+fn give_up(host: &SharedHost, run: RunId) -> bool {
+    change(host, run, |registry| registry.give_up_held_run(run, now()))
+}
+
+/// Has the held `run` go on in `chat` with `prompt`. False where that could
+/// not be recorded.
+fn go_on(host: &SharedHost, run: RunId, chat: TerminalId, prompt: &str) -> bool {
     change(host, run, |registry| {
         registry.carry_on_held_run(run, chat, prompt)
-    });
+    })
 }
 
 /// Tells everyone watching the agents, the courier included, of a held run
-/// that `settle` changed.
+/// that `settle` changed. False where it failed to.
 fn change(
     host: &SharedHost,
     run: RunId,
     settle: impl FnOnce(&mut super::super::model::Registry) -> Result<bool, String>,
-) {
+) -> bool {
     let changed = registry(host).and_then(|registry| {
         let changed = settle(&mut registry.lock().unwrap_or_else(|p| p.into_inner()))?;
         if changed {
@@ -1132,10 +1154,12 @@ fn change(
             if let Some(courier) = host.services().mailbox() {
                 courier.wake();
             }
+            true
         }
-        Ok(false) => {}
+        Ok(false) => true,
         Err(error) => {
             tracing::warn!(%run, %error, "cannot settle an agent run a usage limit stopped");
+            false
         }
     }
 }
