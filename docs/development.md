@@ -2630,9 +2630,8 @@ does while the run it supersedes is ending.
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token, no secrets and no cache. At most five jobs of a lane run at
-once over all pull requests and the rest queue, since releases, Pages and the
-script contracts share the same runners.
+read-only token, no secrets and no cache. They wait only for a runner, which they
+share with releases, Pages and the script contracts.
 
 To test a commit that isn't a pull request, such as a merge train's union, push
 it to a branch under `merge-train/` and name it when starting the workflow:
@@ -2641,11 +2640,9 @@ it to a branch under `merge-train/` and name it when starting the workflow:
 gh workflow run rust.yml -R CarsonBurke/cagents --ref merge-train/NAME -f lanes=cli,editor -f sha=SHA
 ```
 
-Such a run doesn't take one of the pull requests' five places for a lane, so it
-waits only for a runner. It is refused unless that branch is at exactly SHA, and
-the branch must contain the workflow. The job of a lane you didn't name passes
-without running anything, so take each lane's result from its own
-`verdict.json`.
+It is refused unless that branch is at exactly SHA, and the branch must contain
+the workflow. The job of a lane you didn't name passes without running anything,
+so take each lane's result from its own `verdict.json`.
 
 #### Script contracts
 

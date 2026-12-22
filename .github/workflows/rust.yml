@@ -45,20 +45,6 @@ jobs:
       fail-fast: false
       matrix:
         lane: [cli, editor]
-    # At most five jobs of a lane run at once over all pull requests, and the
-    # rest queue: releases, Pages and the script contracts share the runners.
-    # Consecutive runs take consecutive places, by their number's last digit.
-    # A merge train's union, which several pull requests wait for, queues
-    # behind none of them.
-    concurrency:
-      group: >-
-        rust-${{ matrix.lane }}-${{
-        github.event_name == 'workflow_dispatch' && github.run_id ||
-        (endsWith(github.run_number, '0') || endsWith(github.run_number, '5')) && 'a' ||
-        (endsWith(github.run_number, '1') || endsWith(github.run_number, '6')) && 'b' ||
-        (endsWith(github.run_number, '2') || endsWith(github.run_number, '7')) && 'c' ||
-        (endsWith(github.run_number, '3') || endsWith(github.run_number, '8')) && 'd' || 'e' }}
-      queue: max
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
