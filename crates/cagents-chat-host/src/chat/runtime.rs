@@ -1132,23 +1132,31 @@ struct Actor {
     idle_frame_buffer_capacity: Arc<AtomicUsize>,
 }
 
-/// How long an unfinished initialization may go without a valid frame, and
-/// how long frames can keep extending it.
+/// How long an unfinished initialization may take to produce its first valid
+/// frame, how long it may then go without another, and how long frames can
+/// keep extending it. A provider on a pipe has to start within the first of
+/// these; one on a WebSocket is timed from the end of the handshake.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StartupBudget {
+    pub(super) first_frame: Duration,
     pub(super) renewal: Duration,
     pub(super) limit: Duration,
 }
 
 impl StartupBudget {
     pub(super) const PRODUCTION: Self = Self {
+        first_frame: IO_TIMEOUT,
         renewal: IO_TIMEOUT,
         limit: STARTUP_LIMIT,
     };
 
     /// Each valid frame earns a fresh `renewal`, up to `limit` overall.
-    fn expired(self, started: Instant, last_progress: Instant, now: Instant) -> bool {
-        now.duration_since(last_progress) > self.renewal || now.duration_since(started) > self.limit
+    fn expired(self, started: Instant, last_frame: Option<Instant>, now: Instant) -> bool {
+        let quiet = match last_frame {
+            Some(at) => now.duration_since(at) > self.renewal,
+            None => now.duration_since(started) > self.first_frame,
+        };
+        quiet || now.duration_since(started) > self.limit
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
@@ -1178,8 +1186,10 @@ impl StartupBudget {
     }
 }
 
-/// Shorten the quiet startup interval for providers launched on the fixture's
-/// thread while using the production actor and transport.
+/// Shorten how long providers launched on the fixture's thread may go quiet
+/// after their first frame, while using the production actor and transport.
+/// The first frame keeps its production deadline, so a slow start is not
+/// mistaken for the stall under test.
 #[cfg(any(test, feature = "test-support"))]
 #[must_use = "the budget applies only while the guard lives"]
 pub fn scope_provider_startup_budget_for_test(renewal: Duration) -> impl Drop {
