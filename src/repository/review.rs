@@ -24,6 +24,7 @@ use crate::github::{
     ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest, SubmittedReview,
     review_requests,
 };
+use crate::github_file::GitHubFile;
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 
 /// The Git a pull request review reads its checkout with: the review's
@@ -75,6 +76,19 @@ pub trait PullRequestGit: Send + Sync {
         retain: &[u64],
         cancellation: &CancellationToken,
     ) -> Result<Vec<u64>, RepositoryError>;
+
+    /// The file a link names, if it can be read without asking GitHub and is
+    /// no larger than `limit`: see [`RepositoryService::linked_file`].
+    fn linked_file(
+        &self,
+        worktree: &Path,
+        file: &GitHubFile,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<u8>>, RepositoryError> {
+        let _ = (worktree, file, limit, cancellation);
+        Ok(None)
+    }
 }
 
 impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
@@ -135,6 +149,16 @@ impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
             |number| retain.contains(&number),
             cancellation,
         )
+    }
+
+    fn linked_file(
+        &self,
+        worktree: &Path,
+        file: &GitHubFile,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<u8>>, RepositoryError> {
+        RepositoryService::linked_file(self, worktree, file, limit, cancellation)
     }
 }
 

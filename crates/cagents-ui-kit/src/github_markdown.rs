@@ -8,8 +8,11 @@
 
 mod arrange;
 mod links;
+mod pictures;
 mod read;
 mod view;
+
+pub use pictures::{MAX_BYTES as MAX_PICTURE_BYTES, Reader as PictureReader, Unread};
 
 use crate::{
     code_fence::Fences, github::GitHubRepoKey, settings::SyntaxTheme, table_layout::Measure,
@@ -89,6 +92,7 @@ pub struct Article {
     items: Arc<[Item]>,
     outline: Outline,
     fences: Fences,
+    pictures: pictures::Pictures,
     /// Whether sections start open.
     open: bool,
     /// The sections opened or folded by hand, by where they are, against how
@@ -103,12 +107,20 @@ pub enum Action {
     /// Opens the section there if it is folded, and folds it if it is open.
     Turn(usize),
     Open(Uri),
+    /// The picture at this address was read, or why it wasn't.
+    Pictured {
+        url: Uri,
+        number: u64,
+        picture: Result<iced::widget::image::Handle, Unread>,
+    },
+    /// Reads the picture at this address again.
+    Reread(Uri),
 }
 
 impl Action {
     /// Whether this only brings what was already asked for.
     pub fn is_completion(&self) -> bool {
-        matches!(self, Self::Read(_))
+        matches!(self, Self::Read(_) | Self::Pictured { .. })
     }
 }
 
@@ -130,6 +142,7 @@ impl Article {
             items: Arc::from([]),
             outline: Outline::default(),
             fences: Fences::default(),
+            pictures: pictures::Pictures::default(),
             open,
             turned: HashSet::new(),
         }
@@ -201,6 +214,18 @@ impl Article {
                 None
             }
             Action::Open(uri) => Some(uri),
+            Action::Pictured {
+                url,
+                number,
+                picture,
+            } => {
+                self.pictures.answer(&url, number, picture);
+                None
+            }
+            Action::Reread(url) => {
+                self.pictures.forget(&url);
+                None
+            }
         }
     }
 
@@ -226,6 +251,7 @@ impl Article {
             .map(|(index, _)| index)
             .collect();
         self.items = document.items.into();
+        self.pictures.keep(&self.items);
         self.outline = document.outline;
         self.fences.sync(self.theme, [&self.items]);
     }

@@ -2,7 +2,8 @@
 //! is open, and what an opening review goes on to from there.
 
 use super::*;
-use crate::github_markdown::{self, Article};
+use crate::github_file::GitHubPicture;
+use crate::github_markdown::{self, Article, PictureReader, Unread};
 
 /// What an opening review goes on to once its files are known, when it is not
 /// to stay on the description.
@@ -31,6 +32,25 @@ impl Description {
     }
 }
 
+/// Reads a description's pictures: from the project's own copy where it has
+/// them, as it has those on a branch that was fetched, and else from GitHub.
+fn picture_reader(
+    api: Arc<dyn GitHubReviewApi>,
+    git: ReviewGit,
+    worktree: PathBuf,
+) -> PictureReader {
+    const LIMIT: usize = github_markdown::MAX_PICTURE_BYTES;
+    Arc::new(move |picture, cancellation| {
+        if let GitHubPicture::File(file) = picture
+            && let Ok(Some(bytes)) = git.linked_file(&worktree, file, LIMIT, cancellation)
+        {
+            return Ok(bytes);
+        }
+        api.picture(picture, LIMIT, cancellation)
+            .map_err(|error| Unread::from_github(&error))
+    })
+}
+
 impl State {
     /// Has reviews open on their description, its sections `open` or else
     /// folded. Without it a review opens on the file it was left on.
@@ -45,10 +65,12 @@ impl State {
 
     /// Opens every section of every description this pane shows, or folds
     /// them.
-    pub fn set_descriptions_open(&mut self, open: bool) {
+    #[must_use = "the pictures of what opens are still to be read"]
+    pub fn set_descriptions_open(&mut self, open: bool) -> iced::Task<Action> {
         if let Some(description) = &mut self.description {
             description.article.set_open(open);
         }
+        self.read_pictures()
     }
 
     /// Whether the pane shows a review's description, or is about to: its
@@ -67,8 +89,13 @@ impl State {
         let Some(body) = &target.pull_request.body else {
             return ActionTask::none();
         };
-        description
-            .article
+        let article = &mut description.article;
+        article.set_picture_reader(picture_reader(
+            self.api.clone(),
+            self.git.clone(),
+            target.worktree.clone(),
+        ));
+        article
             .show(body, Some(&target.repository))
             .map(Action::Description)
     }
@@ -84,12 +111,23 @@ impl State {
         description.article.show_now(text, Some(&target.repository));
     }
 
-    pub(super) fn update_description(&mut self, action: github_markdown::Action) {
-        if let Some(description) = &mut self.description
-            && let Some(link) = description.article.update(action)
+    pub(super) fn update_description(&mut self, action: github_markdown::Action) -> ActionTask {
+        let Some(description) = &mut self.description else {
+            return ActionTask::none();
+        };
+        if let Some(link) = description.article.update(action)
             && let Ok(url) = Url::parse(&link)
         {
             self.effects.push(Effect::OpenUrl(url));
+        }
+        self.read_pictures()
+    }
+
+    /// Reads the pictures of what is open of the description.
+    fn read_pictures(&mut self) -> ActionTask {
+        match &mut self.description {
+            Some(description) => description.article.read_pictures().map(Action::Description),
+            None => ActionTask::none(),
         }
     }
 

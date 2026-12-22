@@ -315,8 +315,12 @@ section below as one line, the heading and the first sentence, which opens in
 place when you press it. **Expand all sections**, above the description, opens
 them all, and descriptions you read later start the way you left it. Choosing a
 file shows its diff instead; **Description**, above the files, leads back.
-Pictures are links, and a description with parts written in HTML, which aren't
-shown, says so and links to GitHub.
+Pictures kept on GitHub, dropped into the description or committed to a
+repository, are shown, two side by side in a table too; press one to open it
+there. They are read with your GitHub account, so those of a private repository
+show as well. A picture kept anywhere else is a link, and isn't loaded. A
+description with parts written in HTML, which aren't shown, says so and links
+to GitHub.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without

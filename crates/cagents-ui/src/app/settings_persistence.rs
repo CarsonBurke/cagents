@@ -923,7 +923,7 @@ impl Cagents {
             }
         }
         if previous.expand_description_sections != self.settings.expand_description_sections {
-            self.synchronize_descriptions();
+            tasks.push(self.synchronize_descriptions());
         }
         if previous.editor_auto_save != self.settings.editor_auto_save {
             let auto_save = self.settings.editor_auto_save;

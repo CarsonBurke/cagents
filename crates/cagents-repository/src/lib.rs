@@ -12,6 +12,7 @@ pub mod git;
 pub mod github;
 #[doc(hidden)]
 pub mod github_failure;
+pub mod github_file;
 pub mod github_identity;
 #[doc(hidden)]
 pub mod github_rate_limit;

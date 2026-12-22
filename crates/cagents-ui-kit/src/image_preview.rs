@@ -148,7 +148,7 @@ mod tests {
     use super::*;
 
     fn laid_out(mut element: Element<'static, ()>, width: f32) -> Size {
-        let renderer = crate::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         element
             .as_widget_mut()

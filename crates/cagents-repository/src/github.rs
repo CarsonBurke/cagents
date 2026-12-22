@@ -29,6 +29,7 @@ pub mod checkout;
 mod command_context;
 mod conditional;
 mod numbered;
+mod pictures;
 pub mod polling;
 mod repo_cache;
 pub use crate::github_status as pr_status;
@@ -228,6 +229,7 @@ impl Drop for CheckPermit<'_> {
     }
 }
 
+use crate::github_file::GitHubPicture;
 pub use crate::github_identity::{GitHubRepoKey, GitHubValidationError, PullRequestKey};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1353,6 +1355,16 @@ pub trait GitHubReviewApi: Send + Sync {
         ))
     }
 
+    /// The bytes of a picture GitHub keeps, if there are no more than `limit`.
+    fn picture(
+        &self,
+        _picture: &GitHubPicture,
+        _limit: usize,
+        _cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, GitHubError> {
+        Err(GitHubError::Inspection("Pictures are unavailable".into()))
+    }
+
     /// Whether the budget of the gh this asks admits a read of `host` now,
     /// as [`polling::ready`] answers for this computer's.
     fn polling_ready(&self, host: &str, manual: bool) -> bool {
@@ -1418,6 +1430,12 @@ pub enum GitHubError {
 }
 
 impl GitHubError {
+    /// Whether GitHub has no such thing, or doesn't show it to this account.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Process(failure)
+            if String::from_utf8_lossy(&failure.stderr).contains("(HTTP 404)"))
+    }
+
     /// What a surface reports about this failure: for a `gh` that exited
     /// non-zero, the line it wrote about why, rather than its exit status.
     ///
@@ -2896,6 +2914,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
 }
 
 impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
+    fn picture(
+        &self,
+        picture: &GitHubPicture,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, GitHubError> {
+        GitHubService::picture(self, picture, limit, cancellation)
+    }
+
     fn review_request_page(
         &self,
         repository: &GitHubRepoKey,

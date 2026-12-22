@@ -1,8 +1,13 @@
 //! Draws an [`Article`]: how it opens, then a line for each section.
 
-use super::{Action, Article, Section};
+use super::{
+    Action, Article, Section,
+    pictures::{Picture, Unread},
+    read::plain,
+};
 use crate::{
     design::{self, space},
+    image_preview,
     table_layout::Columns,
     text_selection::{self, markdown_blocks},
     ui_controls::{self, FadeText, Icon},
@@ -32,6 +37,10 @@ const NARROW_HEADINGS: f32 = 112.0;
 const WIDE: f32 = 560.0;
 /// Above and below a section.
 const SECTION_AIR: f32 = 5.0;
+/// The ring around a picture that is hovered or has the keyboard.
+const PICTURE_RING: u16 = 2;
+/// The room a picture has before its size is known.
+const PICTURE_ROOM: f32 = 120.0;
 
 /// Where a section is pressed to fold it: its first line.
 fn section_head() -> f32 {
@@ -156,6 +165,30 @@ impl<'a> Page<'a> {
         .into()
     }
 
+    /// The link to a picture that isn't shown, and why it isn't.
+    fn unread(
+        &self,
+        settings: Settings,
+        url: &'a Uri,
+        alt: &Text,
+        why: Unread,
+    ) -> Element<'a, Action> {
+        let link = markdown_blocks::paragraph(settings, alt, None, Action::Open);
+        let mut said = widget::row::with_capacity(2)
+            .push(design::caption(why.said()))
+            .spacing(space::XS)
+            .align_y(Alignment::Center);
+        if why.may_pass() {
+            said = said.push(
+                ui_controls::button::quiet("Try again").on_press(Action::Reread(url.clone())),
+            );
+        }
+        widget::column::with_capacity(2)
+            .push(link)
+            .push(said.wrap())
+            .into()
+    }
+
     fn table_row(
         &self,
         widths: &Columns,
@@ -210,6 +243,47 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
 
     fn task(&self, settings: Settings, done: bool) -> Element<'a, Action> {
         markdown_blocks::task(settings, done)
+    }
+
+    fn image(
+        &self,
+        settings: Settings,
+        url: &'a Uri,
+        _title: &'a str,
+        alt: &Text,
+    ) -> Element<'a, Action> {
+        let name = plain(alt);
+        let size = match self.article.pictures.get(url) {
+            Some(Picture::Shown(handle)) => {
+                let picture = button::custom(image_preview::image(handle.clone()))
+                    .name(format!("Open {name} on GitHub"))
+                    .class(ui_controls::control_style(false, None))
+                    .padding(PICTURE_RING)
+                    .on_press(Action::Open(url.clone()));
+                return crate::interaction::tooltip(picture, name).into();
+            }
+            Some(Picture::Unread(why)) => return self.unread(settings, url, alt, *why),
+            Some(Picture::Reading { size, .. }) => *size,
+            None => None,
+        };
+        let room = match size {
+            Some((width, height)) => image_preview::room(width, height),
+            None => widget::container(Space::new())
+                .width(Length::Fill)
+                .height(PICTURE_ROOM)
+                .class(design::surface(
+                    Some(design::sunken),
+                    [design::RADIUS_S; 4],
+                    false,
+                ))
+                .into(),
+        };
+        let note = widget::container(FadeText::caption("Loading picture…"))
+            .padding([0.0, space::S])
+            .center(Length::Fill);
+        widget::container(cosmic::iced::widget::stack![room, note])
+            .padding(PICTURE_RING)
+            .into()
     }
 
     fn code_block(

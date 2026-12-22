@@ -80,6 +80,7 @@ pub use cagents_os::fs_watch;
 pub use cagents_os::git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
+pub use cagents_repository::github_file;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
 #[doc(hidden)]

@@ -1869,14 +1869,10 @@ impl State {
                 self.go_on_to(number, description::Landing::LastFile);
                 ActionTask::none()
             }
-            Action::Description(action) => {
-                self.update_description(action);
-                ActionTask::none()
-            }
+            Action::Description(action) => self.update_description(action),
             Action::SetDescriptionsOpen(open) => {
-                self.set_descriptions_open(open);
                 self.effects.push(Effect::DescriptionsOpen(open));
-                ActionTask::none()
+                self.set_descriptions_open(open)
             }
             Action::SelectFile(path) => {
                 self.select_file(path);

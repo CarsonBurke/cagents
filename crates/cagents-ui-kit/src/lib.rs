@@ -54,6 +54,8 @@ pub mod file_manager;
 pub mod fingerprint;
 pub mod github_markdown;
 pub mod image_clipboard;
+pub mod image_decode;
+pub mod image_preview;
 pub mod image_surface;
 pub mod input_trace;
 pub mod inspector;

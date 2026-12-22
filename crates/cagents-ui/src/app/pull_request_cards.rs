@@ -347,7 +347,7 @@ impl Cagents {
         }
         if let Some(open) = descriptions_open {
             self.settings.expand_description_sections = open;
-            self.synchronize_descriptions();
+            tasks.push(self.synchronize_descriptions());
             tasks.push(self.save_settings_task(false));
         }
         for url in links {
@@ -366,13 +366,18 @@ impl Cagents {
 
     /// Shows every pull request's description with its sections open, or
     /// folded, as the settings say.
-    pub(super) fn synchronize_descriptions(&mut self) {
+    pub(super) fn synchronize_descriptions(&mut self) -> Task<Message> {
         let open = self.settings.expand_description_sections;
-        for runtime in self.cards.values_mut() {
-            if let CardRuntime::PullRequests(pane) = runtime {
-                pane.review.set_descriptions_open(open);
-            }
-        }
+        Task::batch(self.cards.iter_mut().filter_map(|(&card, runtime)| {
+            let CardRuntime::PullRequests(pane) = runtime else {
+                return None;
+            };
+            Some(
+                pane.review
+                    .set_descriptions_open(open)
+                    .map(move |action| Message::PullRequestReview { card, action }),
+            )
+        }))
     }
 
     /// Repository panes have no engine surface to hydrate. Start their reads

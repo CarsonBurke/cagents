@@ -1,7 +1,8 @@
 //! Reads a description with the Markdown parser its review's comments use, then
-//! adds what GitHub adds to it: links nobody marked up.
+//! adds what GitHub adds to it: links nobody marked up. Pictures that aren't
+//! shown are links too.
 
-use super::{Table, links};
+use super::{Table, links, pictures};
 use crate::{code_fence, github::GitHubRepoKey, table_layout::Measure};
 use cosmic::widget::markdown::{self, Bullet, Column, Item, Row, Run, Text};
 use pulldown_cmark::{Event, Parser};
@@ -45,7 +46,14 @@ fn finish(
     for item in items {
         match item {
             Item::Heading(_, text) | Item::Paragraph(text) => *text = linked(text, repository),
-            Item::Image { url, title, alt } => *item = Item::Paragraph(picture(url, title, alt)),
+            Item::Image { url, title, alt } => {
+                let named = picture(url, title, alt);
+                if pictures::shown(url, repository).is_some() {
+                    *alt = named;
+                } else {
+                    *item = Item::Paragraph(named);
+                }
+            }
             Item::List { bullets, .. } => {
                 for bullet in bullets {
                     let (Bullet::Point { items } | Bullet::Task { items, .. }) = bullet;
@@ -73,13 +81,20 @@ fn finish(
     }
 }
 
-/// How much room each of a table's columns wants. A cell holds text alone.
+/// The room a picture wants in a table: most of a line, but no less than it
+/// takes to make something of it. Those side by side come out as wide as each
+/// other.
+const PICTURE: Measure = Measure { line: 64, word: 20 };
+
+/// How much room each of a table's columns wants. A cell holds text and
+/// pictures alone.
 fn measures(columns: &[Column], rows: &[Row]) -> Box<[Measure]> {
     let of_items = |items: &[Item]| {
         items
             .iter()
             .filter_map(|item| match item {
                 Item::Paragraph(text) => Some(Measure::of_text(&plain(text))),
+                Item::Image { .. } => Some(PICTURE),
                 _ => None,
             })
             .fold(Measure::default(), Measure::max)
@@ -164,7 +179,7 @@ fn joined(text: &Text) -> Vec<Run> {
     joined
 }
 
-/// A picture is a link to it, named as its author did.
+/// A picture as a link to it, named as its author did.
 fn picture(url: &str, title: &str, alt: &Text) -> Text {
     let alt = plain(alt);
     let name = [alt.trim(), title.trim()]
@@ -297,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_is_a_link_named_as_its_author_did() {
+    fn a_picture_kept_elsewhere_is_a_link_named_as_its_author_did() {
         for (written, line) in [
             (
                 "![The **list**](https://example.com/a.png)",
@@ -315,6 +330,50 @@ mod tests {
         ] {
             assert_eq!(drawn(written), [line], "{written}");
         }
+    }
+
+    #[test]
+    fn a_picture_github_keeps_is_shown_and_always_has_a_name() {
+        let url = "https://github.com/octo-org/fixture-app/blob/main/shots/a.png?raw=true";
+        for (written, name) in [
+            (format!("![The **list**]({url})"), "The list"),
+            (format!("![]({url} \"The list\")"), "The list"),
+            (format!("![]({url})"), "Picture"),
+        ] {
+            let read = read(&written, Some(&repository()));
+            let [
+                Item::Image {
+                    url: shown, alt, ..
+                },
+            ] = &read.items[..]
+            else {
+                panic!("{written}: {:?}", read.items);
+            };
+            assert_eq!((shown.as_str(), plain(alt).as_str()), (url, name));
+        }
+        assert_eq!(drawn_without_repository(url), "Picture");
+    }
+
+    /// What a picture at `url` says in a text about no repository.
+    fn drawn_without_repository(url: &str) -> String {
+        let read = read(&format!("![]({url})"), None);
+        let [Item::Paragraph(text)] = &read.items[..] else {
+            panic!("{:?}", read.items);
+        };
+        plain(text)
+    }
+
+    #[test]
+    fn pictures_side_by_side_are_as_wide_as_each_other() {
+        let url = "https://github.com/octo-org/fixture-app/blob/main/shots/a.png";
+        let read = read(
+            &format!(
+                "| Before | After it was changed |\n| --- | --- |\n| ![]({url}) | ![]({url}) |"
+            ),
+            Some(&repository()),
+        );
+        let table = read.tables.values().next().unwrap();
+        assert_eq!(*table.measures, [PICTURE, PICTURE]);
     }
 
     #[test]
